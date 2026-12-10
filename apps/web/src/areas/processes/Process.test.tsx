@@ -50,6 +50,7 @@ const KINDS = [
   "Code",
   "Read a base",
   "Agent task",
+  "Parallel fan-out",
   "Policy check",
   "Debate",
   "Wait",
@@ -1102,5 +1103,104 @@ describe("the dry run's answers", () => {
     expect(givenAnswers(spec, new Map())).toEqual({});
     expect(givenAnswers(spec, new Map([["constructor", " reject "]]))).toEqual({ constructor: "reject" });
     expect(givenAnswers(spec, new Map([["toString", "reject"]]))).toEqual({});
+  });
+});
+
+describe("worker tools and parallel fan-out configuration", () => {
+  test("agent_task edits tools, skills and maxTurns and strips them when cleared", async () => {
+    const { app } = await openEditor();
+    const check = await openStep(app, "Check the invoice");
+    await app.user.click(check.getByRole("checkbox", { name: "Search wiki" }));
+    await app.user.click(check.getByRole("checkbox", { name: "Query base" }));
+    await app.user.type(check.getByRole("textbox", { name: "Skills" }), "triage, billing");
+    await app.user.type(check.getByRole("spinbutton", { name: "Max turns" }), "5");
+    await back(app);
+
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0].config).toEqual({
+      instructions: "Match the invoice to the order.",
+      tools: ["search_wiki", "query_base"],
+      skills: ["triage", "billing"],
+      maxTurns: 5,
+    });
+
+    await app.user.click(mode("Document"));
+    const again = await openStep(app, "Check the invoice");
+    await app.user.click(again.getByRole("checkbox", { name: "Search wiki" }));
+    await app.user.click(again.getByRole("checkbox", { name: "Query base" }));
+    await app.user.clear(again.getByRole("textbox", { name: "Skills" }));
+    await app.user.clear(again.getByRole("spinbutton", { name: "Max turns" }));
+    await back(app);
+
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0].config).toEqual({
+      instructions: "Match the invoice to the order.",
+    });
+  });
+
+  test("fan_out edits map and orchestrate modes cleanly and renders distinctly on the flow canvas", async () => {
+    const { app } = await openEditor(undefined, "usr_ana", ONBOARD, "Onboard a client");
+    await app.user.selectOptions(screen.getByRole("combobox", { name: "Kind of step" }), "fan_out");
+    await app.user.click(screen.getByRole("button", { name: "Add step" }));
+    const step = await openStep(app, "Parallel fan-out");
+
+    const itemsPath = step.getByRole("textbox", { name: "Items path" });
+    expect(itemsPath).toHaveProperty("value", "$.input.items");
+    await app.user.clear(itemsPath);
+    await app.user.type(itemsPath, "input.accounts");
+    await app.user.clear(step.getByRole("textbox", { name: "Instructions" }));
+    await app.user.type(step.getByRole("textbox", { name: "Instructions" }), "Audit each account.");
+    await app.user.click(step.getByRole("checkbox", { name: "Search wiki" }));
+    await app.user.type(step.getByRole("textbox", { name: "Skills" }), "audit");
+    await app.user.type(step.getByRole("spinbutton", { name: "Max turns" }), "4");
+    await app.user.type(step.getByRole("spinbutton", { name: "Max parallel subagents" }), "6");
+    await app.user.type(step.getByRole("spinbutton", { name: "Max items" }), "25");
+    await app.user.selectOptions(step.getByRole("combobox", { name: "When an item fails" }), "fail_fast");
+    await app.user.type(step.getByRole("textbox", { name: "Reduce instructions" }), "Summarize findings.");
+    await app.user.selectOptions(step.getByRole("combobox", { name: /^Model/ }), "Claude Opus 5.5");
+
+    await back(app, "Onboard a client");
+    await app.user.click(mode("Code"));
+    expect(JSON.parse(code()).steps[0]).toMatchObject({
+      kind: "fan_out",
+      model: { model: "claude-opus-5-5" },
+      config: {
+        mode: "map",
+        itemsPath: "input.accounts",
+        instructions: "Audit each account.",
+        tools: ["search_wiki"],
+        skills: ["audit"],
+        maxTurns: 4,
+        maxConcurrency: 6,
+        maxItems: 25,
+        onItemError: "fail_fast",
+        reduceInstructions: "Summarize findings.",
+      },
+    });
+
+    // Flow canvas styles fan_out distinctly with violet tone and concurrency subtitle.
+    await app.user.click(mode("Flow"));
+    const canvas = await screen.findByRole("region", { name: "Process flow" });
+    const node = canvas.querySelector<HTMLElement>(
+      '.react-flow__node[data-id="fan_out-1"] .work-graph__node',
+    );
+    expect(node?.getAttribute("data-tone")).toBe("violet");
+    expect(node?.textContent).toContain("Map over items · up to 6 parallel");
+
+    // Switching to orchestrate drops itemsPath; switching back to map restores a valid default.
+    await app.user.click(mode("Document"));
+    const editing = await openStep(app, "Parallel fan-out");
+    await app.user.selectOptions(editing.getByRole("combobox", { name: "Mode" }), "orchestrate");
+    expect(editing.queryByRole("textbox", { name: "Items path" }) === null).toBe(true);
+    await back(app, "Onboard a client");
+    await app.user.click(mode("Code"));
+    const orchestrateConfig = JSON.parse(code()).steps[0].config;
+    expect(orchestrateConfig.mode).toBe("orchestrate");
+    expect("itemsPath" in orchestrateConfig).toBe(false);
+
+    await app.user.click(mode("Document"));
+    const backToMap = await openStep(app, "Parallel fan-out");
+    await app.user.selectOptions(backToMap.getByRole("combobox", { name: "Mode" }), "map");
+    expect(backToMap.getByRole("textbox", { name: "Items path" })).toHaveProperty("value", "$.input.items");
   });
 });

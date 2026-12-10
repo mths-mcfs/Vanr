@@ -4,12 +4,17 @@
 // A step runs on its sector, never on an agent: an `agentId` an older spec still carries is kept as it is and never
 // offered.
 import { useApiQuery } from "@vanr/client/react";
+import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/engine/process-spec";
+import { Checkbox, Field } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
 import { EFFECT_CLASSES, MUTATE_OPERATIONS, MUTATE_TARGETS, type ProcessStep } from "./spec.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3600_000;
+const FAN_OUT_MODES = ["map", "orchestrate"] as const;
+const FAN_OUT_ON_ITEM_ERROR = ["continue", "fail_fast"] as const;
+const DEFAULT_ITEMS_PATH = "$.input.items";
 
 /** The config with `key` set, or without it when the value is empty. */
 function withOptional<C extends object, K extends string, V>(config: C, key: K, value: V | undefined | "") {
@@ -53,6 +58,35 @@ function ModelField({ step, onChange }: { step: ProcessStep; onChange: (step: Pr
       options={options}
       onChange={(model) => onChange(withModel(step, model))}
     />
+  );
+}
+
+/** Read-only sector lookup tools an ephemeral worker (`agent_task` or `fan_out`) may opt into. */
+function WorkerToolsField({
+  value,
+  onChange,
+}: {
+  value: readonly SectorWorkerTool[];
+  onChange: (tools: SectorWorkerTool[]) => void;
+}) {
+  const t = useMessages("processes");
+  const toggle = (tool: SectorWorkerTool, checked: boolean) => {
+    const next = checked
+      ? SECTOR_WORKER_TOOLS.filter((each) => each === tool || value.includes(each))
+      : value.filter((each) => each !== tool);
+    onChange(next);
+  };
+  return (
+    <Field label={t("field.tools")} hint={t("field.tools.hint")}>
+      {SECTOR_WORKER_TOOLS.map((tool) => (
+        <Checkbox
+          key={tool}
+          label={t(`workerTool.${tool}`)}
+          checked={value.includes(tool)}
+          onCheckedChange={(checked) => toggle(tool, checked === true)}
+        />
+      ))}
+    </Field>
   );
 }
 
@@ -105,6 +139,137 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
             multiline
             value={step.config.instructions}
             onChange={(instructions) => onChange({ ...step, config: { ...step.config, instructions } })}
+          />
+          <WorkerToolsField
+            value={step.config.tools ?? []}
+            onChange={(tools) => onChange({ ...step, config: withOptional(step.config, "tools", tools) })}
+          />
+          <IdListField
+            label={t("field.skills")}
+            hint={t("field.skills.hint")}
+            value={step.config.skills ?? []}
+            onChange={(skills) => onChange({ ...step, config: withOptional(step.config, "skills", skills) })}
+          />
+          <NumberField
+            label={t("field.maxTurns")}
+            hint={t("field.maxTurns.hint")}
+            min={1}
+            max={8}
+            value={step.config.maxTurns}
+            onChange={(maxTurns) =>
+              onChange({ ...step, config: withOptional(step.config, "maxTurns", maxTurns) })
+            }
+          />
+          <ModelField step={step} onChange={onChange} />
+        </>
+      );
+    case "fan_out":
+      return (
+        <>
+          <ChoiceField
+            label={t("field.fanOutMode")}
+            value={step.config.mode}
+            options={FAN_OUT_MODES.map((value) => ({ value, label: t(`fanOut.mode.${value}`) }))}
+            onChange={(mode) => {
+              if (mode === "orchestrate") {
+                onChange({
+                  ...step,
+                  config: withOptional({ ...step.config, mode }, "itemsPath", undefined),
+                });
+              } else {
+                const itemsPath = step.config.itemsPath?.trim() ? step.config.itemsPath : DEFAULT_ITEMS_PATH;
+                onChange({ ...step, config: { ...step.config, mode, itemsPath } });
+              }
+            }}
+          />
+          {step.config.mode !== "orchestrate" && (
+            <TextField
+              label={t("field.itemsPath")}
+              hint={t("field.itemsPath.hint")}
+              mono
+              value={step.config.itemsPath ?? ""}
+              onChange={(itemsPath) =>
+                onChange({
+                  ...step,
+                  config: withOptional(
+                    step.config,
+                    "itemsPath",
+                    itemsPath.trim() === "" ? undefined : itemsPath,
+                  ),
+                })
+              }
+            />
+          )}
+          <TextField
+            label={t("field.instructions")}
+            multiline
+            value={step.config.instructions}
+            onChange={(instructions) => onChange({ ...step, config: { ...step.config, instructions } })}
+          />
+          <WorkerToolsField
+            value={step.config.tools ?? []}
+            onChange={(tools) => onChange({ ...step, config: withOptional(step.config, "tools", tools) })}
+          />
+          <IdListField
+            label={t("field.skills")}
+            hint={t("field.skills.hint")}
+            value={step.config.skills ?? []}
+            onChange={(skills) => onChange({ ...step, config: withOptional(step.config, "skills", skills) })}
+          />
+          <NumberField
+            label={t("field.maxTurns")}
+            hint={t("field.maxTurns.hint")}
+            min={1}
+            max={8}
+            value={step.config.maxTurns}
+            onChange={(maxTurns) =>
+              onChange({ ...step, config: withOptional(step.config, "maxTurns", maxTurns) })
+            }
+          />
+          <NumberField
+            label={t("field.maxConcurrency")}
+            hint={t("field.maxConcurrency.hint")}
+            min={1}
+            max={50}
+            value={step.config.maxConcurrency}
+            onChange={(maxConcurrency) =>
+              onChange({ ...step, config: withOptional(step.config, "maxConcurrency", maxConcurrency) })
+            }
+          />
+          <NumberField
+            label={t("field.maxItems")}
+            hint={t("field.maxItems.hint")}
+            min={1}
+            max={100}
+            value={step.config.maxItems}
+            onChange={(maxItems) =>
+              onChange({ ...step, config: withOptional(step.config, "maxItems", maxItems) })
+            }
+          />
+          <ChoiceField
+            label={t("field.onItemError")}
+            value={step.config.onItemError ?? "continue"}
+            options={FAN_OUT_ON_ITEM_ERROR.map((value) => ({
+              value,
+              label: t(`fanOut.onItemError.${value}`),
+            }))}
+            onChange={(onItemError) => onChange({ ...step, config: { ...step.config, onItemError } })}
+          />
+          <TextField
+            label={t("field.reduceInstructions")}
+            hint={t("field.reduceInstructions.hint")}
+            multiline
+            value={step.config.reduceInstructions ?? ""}
+            onChange={(reduceInstructions) =>
+              onChange({
+                ...step,
+                config: withOptional(
+                  step.config,
+                  "reduceInstructions",
+                  reduceInstructions.trim() === "" ? undefined : reduceInstructions,
+                ),
+              })
+            }
           />
           <ModelField step={step} onChange={onChange} />
         </>

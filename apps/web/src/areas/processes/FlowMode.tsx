@@ -15,6 +15,7 @@ import type { ProcessSpec, ProcessStep } from "./spec.ts";
 /** The canvas's palette, by the step kinds a person adds most; the document view offers every kind. */
 const PALETTE_KINDS = [
   "agent_task",
+  "fan_out",
   "wait_decision",
   "business_ci",
   "connector_action",
@@ -49,18 +50,45 @@ export function FlowMode({
 
   const card = useMemo(
     () =>
-      (step: ProcessStep, entry: boolean): StepCardData => ({
-        title: step.title || step.id,
-        eyebrow: t(`kind.${step.kind}`),
-        ...(entry ? { badge: t("flow.entry") } : {}),
-        awaitingDecision: step.kind === "wait_decision",
-        tone: step.kind === "wait_decision" ? "warning" : step.kind === "agent_task" ? "accent" : "neutral",
-        details: [
-          { label: t("flow.detail.id"), value: step.id },
-          { label: t("flow.detail.kind"), value: t(`kind.${step.kind}`) },
-        ],
-        action: { label: t("flow.openInDocument"), onActivate: () => open.current(step.id) },
-      }),
+      (step: ProcessStep, entry: boolean): StepCardData => {
+        const fanOut = step.kind === "fan_out" ? step.config : null;
+        const fanOutMode = fanOut === null ? undefined : t(`fanOut.mode.${fanOut.mode}`);
+        return {
+          title: step.title || step.id,
+          eyebrow: t(`kind.${step.kind}`),
+          ...(fanOut !== null && fanOutMode !== undefined
+            ? {
+                subtitle:
+                  fanOut.maxConcurrency !== undefined
+                    ? t("flow.fanOut.summary", { mode: fanOutMode, max: fanOut.maxConcurrency })
+                    : fanOutMode,
+              }
+            : {}),
+          ...(entry ? { badge: t("flow.entry") } : {}),
+          awaitingDecision: step.kind === "wait_decision",
+          tone:
+            step.kind === "wait_decision"
+              ? "warning"
+              : step.kind === "fan_out"
+                ? "violet"
+                : step.kind === "agent_task"
+                  ? "accent"
+                  : "neutral",
+          details: [
+            { label: t("flow.detail.id"), value: step.id },
+            { label: t("flow.detail.kind"), value: t(`kind.${step.kind}`) },
+            ...(fanOut !== null && fanOutMode !== undefined
+              ? [
+                  { label: t("flow.detail.mode"), value: fanOutMode },
+                  ...(fanOut.maxConcurrency !== undefined
+                    ? [{ label: t("flow.detail.concurrency"), value: String(fanOut.maxConcurrency) }]
+                    : []),
+                ]
+              : []),
+          ],
+          action: { label: t("flow.openInDocument"), onActivate: () => open.current(step.id) },
+        };
+      },
     [t],
   );
   const projected = useMemo(() => specToGraph(spec, card), [spec, card]);
@@ -79,7 +107,12 @@ export function FlowMode({
       palette: PALETTE_KINDS.map((kind) => ({
         kind,
         label: t(`kind.${kind}`),
-        data: { title: t(`kind.${kind}`), eyebrow: t(`kind.${kind}`), stepKind: kind } satisfies StepCardData,
+        data: {
+          title: t(`kind.${kind}`),
+          eyebrow: t(`kind.${kind}`),
+          ...(kind === "fan_out" ? { tone: "violet" as const } : {}),
+          stepKind: kind,
+        } satisfies StepCardData,
       })),
       labels: {
         addFirst: t("flow.addFirst"),

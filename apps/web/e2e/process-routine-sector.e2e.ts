@@ -358,4 +358,159 @@ test.describe("processes, routines and the sector kill switch", () => {
     const accepted = await api.post(`${base}/processes/${processId}/runs`, { data: {} });
     expect(accepted.status()).toBe(201);
   });
+
+  test("a sector's concurrency cap and a parallel map fan_out process run and show each subagent's result", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const FANOUT_SECTOR = "Catalog";
+    const FANOUT_PROCESS = "Batch item review";
+    const FANOUT_STEP = "Review items";
+
+    const owner = await seedUser({ workspace: "Fan-Out Journey" });
+    const api = await apiAs(owner);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const home = `/workspace/${owner.workspace.id}`;
+    const createdSector = await api.post(`${base}/sectors`, {
+      data: { name: FANOUT_SECTOR, description: "Parallel catalog checks." },
+    });
+    expect(createdSector.status()).toBe(201);
+    const { sector } = (await createdSector.json()) as { sector: { id: string } };
+    await signIn(owner);
+
+    // 1. Configure maxConcurrency in the sector's Settings screen and confirm it persists.
+    await page.goto(`${home}/sectors/${sector.id}`);
+    await page
+      .getByRole("main")
+      .getByRole("link", { name: t("sectors", "settings.title") })
+      .click();
+    const profileForm = page.getByRole("form", { name: t("sectors", "profile.title") });
+    const concurrencyField = profileForm.getByRole("textbox", {
+      name: t("sectors", "profile.maxConcurrency"),
+    });
+    await concurrencyField.fill("4");
+    await profileForm.getByRole("button", { name: t("sectors", "profile.save") }).click();
+    await expect(page.getByText(t("sectors", "profile.saved"), { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(
+      page
+        .getByRole("form", { name: t("sectors", "profile.title") })
+        .getByRole("textbox", { name: t("sectors", "profile.maxConcurrency") }),
+    ).toHaveValue("4");
+    const sectorAfter = await api.get(`${base}/sectors/${sector.id}`);
+    expect(sectorAfter.ok()).toBe(true);
+    expect(
+      ((await sectorAfter.json()) as { sector: { executionProfile: { maxConcurrency?: number } } }).sector
+        .executionProfile.maxConcurrency,
+    ).toBe(4);
+
+    // 2. Create and publish a process with a map fan_out step (fake provider cannot emit orchestrate JSON arrays).
+    await page.goto(`${home}/processes`);
+    await page
+      .getByRole("button", { name: t("processes", "list.new") })
+      .first()
+      .click();
+    await page.getByRole("combobox", { name: t("processes", "new.sector") }).click();
+    await page.getByRole("option", { name: FANOUT_SECTOR, exact: true }).click();
+    await page.getByRole("textbox", { name: t("processes", "new.name"), exact: true }).fill(FANOUT_PROCESS);
+    await page.getByRole("button", { name: t("processes", "new.create") }).click();
+    const processId = await idIn(page, "processes");
+    await expect(page.getByRole("heading", { level: 1, name: FANOUT_PROCESS })).toBeVisible();
+
+    await page.getByRole("combobox", { name: t("processes", "doc.addKind") }).selectOption("fan_out");
+    await page.getByRole("button", { name: t("processes", "doc.addStep") }).click();
+    await stepRow(page, t, t("processes", "kind.fan_out")).click();
+    const stepRegion = page.getByRole("region", { name: t("processes", "kind.fan_out"), exact: true });
+    await stepRegion
+      .getByRole("textbox", { name: t("processes", "doc.step.title"), exact: true })
+      .fill(FANOUT_STEP);
+    const namedStep = page.getByRole("region", { name: FANOUT_STEP, exact: true });
+    await expect(
+      namedStep.getByRole("combobox", { name: t("processes", "field.fanOutMode"), exact: true }),
+    ).toHaveValue("map");
+    await namedStep.getByRole("textbox", { name: t("processes", "field.itemsPath") }).fill("input.items");
+    await namedStep
+      .getByRole("textbox", { name: t("processes", "field.instructions"), exact: true })
+      .fill("Review this catalog item.");
+    await namedStep.getByRole("spinbutton", { name: t("processes", "field.maxConcurrency") }).fill("2");
+    await page.getByRole("link", { name: t("processes", "process.back", { name: FANOUT_PROCESS }) }).click();
+
+    await mode(page, t, "flow").click();
+    const canvas = page.getByRole("region", { name: t("processes", "flow.label") });
+    await expect(canvas.locator('.work-graph__node[data-tone="violet"]')).toContainText(FANOUT_STEP);
+    await mode(page, t, "document").click();
+
+    await (await moreActions(page, t))
+      .getByRole("menuitem", { name: t("processes", "process.save") })
+      .click();
+    await expect(page.getByText(t("processes", "save.done"), { exact: true })).toBeVisible();
+
+    await toolbar(page, t)
+      .getByRole("button", { name: t("processes", "process.publish") })
+      .click();
+    const publishing = page.getByRole("dialog", { name: t("processes", "publish.title", { n: 1 }) });
+    await publishing.getByRole("button", { name: t("processes", "publish.confirm") }).click();
+    await expect(page.getByText(t("processes", "publish.done", { n: 1 }), { exact: true })).toBeVisible();
+    await expect(
+      toolbar(page, t).getByRole("button", { name: t("processes", "process.publish") }),
+    ).toHaveCount(0);
+
+    // 3. Start the process via the Start dialog passing items in JSON input.
+    await (await moreActions(page, t))
+      .getByRole("menuitem", { name: t("processes", "process.start") })
+      .click();
+    const startDialog = page.getByRole("dialog", { name: t("processes", "start.title") });
+    await startDialog
+      .getByRole("textbox", { name: t("processes", "start.input") })
+      .fill(JSON.stringify({ items: [{ id: "Alpha" }, { id: "Beta" }] }));
+    await startDialog.getByRole("button", { name: t("processes", "start.confirm") }).click();
+    const runId = await idIn(page, "runs");
+
+    // 4. Wait for completion and inspect the parallel subagent breakdown on the ProcessRun screen.
+    await expect
+      .poll(
+        async () => {
+          const answer = await api.get(`${base}/processes/${processId}/runs/${runId}`);
+          expect(answer.ok()).toBe(true);
+          const { run } = (await answer.json()) as { run: { status: string; error: string | null } };
+          if (run.status === "failed") throw new Error(`Fan-out run failed: ${run.error ?? "unknown"}`);
+          return run.status;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe("succeeded");
+
+    await page.reload();
+    const stepButton = page.getByRole("button", { name: new RegExp(FANOUT_STEP) });
+    await expect(stepButton).toContainText(t("processes", "run.fanOut.counts", { succeeded: 2, total: 2 }));
+    const breakdown = page.getByRole("group", {
+      name: t("processes", "run.fanOut.title", { step: FANOUT_STEP }),
+    });
+    await expect(breakdown).toContainText(t("processes", "run.fanOut.mode.map"));
+    await expect(breakdown).toContainText(
+      t("processes", "run.fanOut.summaryCounts", { succeeded: 2, failed: 0, total: 2 }),
+    );
+    const items = breakdown
+      .getByRole("list", { name: t("processes", "run.fanOut.items") })
+      .getByRole("listitem");
+    await expect(items).toHaveCount(2);
+    await expect(items.filter({ hasText: "Alpha" })).toContainText(
+      t("processes", "run.fanOut.item.succeeded"),
+    );
+    await expect(items.filter({ hasText: "Beta" })).toContainText(
+      t("processes", "run.fanOut.item.succeeded"),
+    );
+
+    // Step drawer must never leak internal `_risk` or `_progress`.
+    await stepButton.click();
+    const drawer = page.getByRole("dialog", {
+      name: t("processes", "run.step.drawer", { step: FANOUT_STEP }),
+    });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByRole("figure")).not.toContainText("_risk");
+    await expect(drawer.getByRole("figure")).not.toContainText("_progress");
+  });
 });
