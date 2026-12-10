@@ -31,23 +31,53 @@
     max-width: 28rem;
   }
 
-  .work__filters {
+  /* The bar over the issues: the search, then the one menu that narrows them, the view switch, the "more"
+     menu and the screen's one primary action. */
+  .work-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-3) var(--vr-space-6);
-    margin-block: var(--vr-space-4) var(--vr-space-5);
+    gap: var(--vr-space-3);
+    margin-block-end: var(--vr-space-2);
   }
 
-  .work__chips {
+  .work-bar__search {
+    flex: 1 1 14rem;
+    max-width: 22rem;
+  }
+
+  .work-bar__end {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: var(--vr-space-2);
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
+    margin-inline-start: auto;
+  }
+
+  .work-bar__views {
+    max-width: 18rem;
+  }
+
+  .work-bar__views .vr-button__content {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* An issue's number before its title, in the subtle color. */
+  .work-row__number {
+    margin-inline-end: var(--vr-space-1);
+    color: var(--vr-fg-subtle);
+    font-weight: var(--vr-weight-regular);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-row.is-selected {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-back {
+    margin-inline-start: calc(var(--vr-space-2) * -1);
   }
 
   /* ---------- the stage's tone ---------- */
@@ -86,20 +116,17 @@
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(15rem, 1fr);
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-6);
     align-items: start;
     overflow-x: auto;
-    padding-block-end: var(--vr-space-4);
+    padding-block: var(--vr-space-2) var(--vr-space-4);
   }
 
   .work-lane {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-3);
     min-width: 0;
-    padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
   }
 
   .work-lane__head {
@@ -107,33 +134,24 @@
     align-items: center;
     gap: var(--vr-space-2);
     min-height: var(--vr-control-sm);
-    padding-inline: var(--vr-space-1);
+    padding-inline: 4px;
   }
 
   .work-lane__name {
     margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-strong);
-    color: var(--vr-fg);
   }
 
   .work-lane__count {
-    margin-inline-start: auto;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
+    margin: 0;
     font-variant-numeric: tabular-nums;
   }
 
   .work-lane__empty {
     margin: 0;
-    padding: var(--vr-space-4) var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    padding: var(--vr-space-3) 4px;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-subtle);
-    text-align: center;
   }
 
   .work-lane__cards {
@@ -149,9 +167,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3);
-    border: var(--vr-border) solid transparent;
-    border-radius: var(--vr-radius-2);
+    padding: 0.875rem 0.875rem 0.875rem 1.125rem;
+    border-radius: 14px;
     background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
     color: var(--vr-fg);
@@ -159,13 +176,11 @@
   }
 
   .work-card:hover {
-    background-color: var(--vr-bg-overlay);
+    background-color: var(--vr-bg-hover);
   }
 
   .work-card.is-lifted {
     box-shadow: none;
-    border-style: dashed;
-    border-color: var(--vr-accent);
     background-color: var(--vr-accent-wash);
   }
 
@@ -176,16 +191,15 @@
   }
 
   .work-card__number,
-  .work-issue__number,
-  .work-table__number {
+  .work-issue__number {
     color: var(--vr-fg-muted);
     font-variant-numeric: tabular-nums;
   }
 
   .work-card__number {
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .work-card__grab {
@@ -200,6 +214,7 @@
     background-color: transparent;
     color: var(--vr-fg-subtle);
     cursor: grab;
+    opacity: 0;
   }
 
   /* The peek button sits right after the grip, both at the head's end. */
@@ -222,10 +237,24 @@
     color: var(--vr-on-accent);
   }
 
+  /* The grip and the peek show on the card's hover and while focus is in it; a carried card keeps them.
+     The whole card stays draggable and its title opens it. */
+  .work-card:hover .work-card__grab,
+  .work-card:focus-within .work-card__grab,
+  .work-card.is-lifted .work-card__grab {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .work-card__grab {
+      opacity: 1;
+    }
+  }
+
   .work-card__title {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-strong);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
     color: var(--vr-fg);
     text-decoration: none;
     overflow-wrap: anywhere;
@@ -239,14 +268,27 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    gap: var(--vr-space-1) var(--vr-space-3);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
   .work-card__who {
     margin-inline-start: auto;
+  }
+
+  .work-card__note {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  /* The agent's session state, after its name. */
+  .work-card__state::before {
+    content: "·";
+    margin-inline: var(--vr-space-1);
+    color: var(--vr-fg-subtle);
   }
 
   /* ---------- the marks ---------- */
@@ -310,80 +352,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* ---------- the list ---------- */
-
-  .work-table {
-    overflow-x: auto;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-table table {
-    width: 100%;
-    border-collapse: separate;
-    border-spacing: 0 2px;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-table th {
-    padding: var(--vr-space-2) var(--vr-space-3);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
-    text-align: start;
-    white-space: nowrap;
-  }
-
-  .work-table td {
-    padding: var(--vr-space-3);
-    background-color: var(--vr-bg-raised);
-    vertical-align: top;
-  }
-
-  .work-table td:first-child {
-    border-start-start-radius: var(--vr-radius-2);
-    border-end-start-radius: var(--vr-radius-2);
-  }
-
-  .work-table td:last-child {
-    border-start-end-radius: var(--vr-radius-2);
-    border-end-end-radius: var(--vr-radius-2);
-  }
-
-  .work-table tbody tr:hover td {
-    background-color: var(--vr-bg-overlay);
-  }
-
-  .work-table tbody tr[aria-selected="true"] td {
-    background-color: var(--vr-accent-wash);
-  }
-
-  .work-table__title {
-    display: block;
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
-    overflow-wrap: anywhere;
-  }
-
-  .work-table__marks {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin-block-start: var(--vr-space-1);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-table__stage,
-  .work-table__priority {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    white-space: nowrap;
-  }
-
   /* ---------- the new-issue form ---------- */
 
   .work-form {
@@ -396,6 +364,16 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
     gap: var(--vr-space-4);
+  }
+
+  /* The new issue's settings: one group of rows, each with its control on the right. */
+  .work-form__group .vr-row__value {
+    flex: 0 1 15rem;
+    min-width: 0;
+  }
+
+  .work-form__select {
+    width: 100%;
   }
 
   /* ---------- one issue ---------- */
@@ -419,69 +397,12 @@
     overflow-wrap: anywhere;
   }
 
-  .work-issue__state {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-issue__layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
-    gap: var(--vr-space-8);
-    align-items: start;
-  }
-
-  .work-issue__main {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
-    min-width: 0;
-    max-width: 44rem;
-  }
-
-  .work-issue__side {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    min-width: 0;
-    padding: var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-issue__work {
-    margin: 0;
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-issue__work.is-working {
-    background-color: var(--vr-accent-wash);
-    color: var(--vr-fg);
-  }
-
-  .work-issue__work.is-blocked {
-    background-color: var(--vr-warning-wash);
-    color: var(--vr-fg);
-  }
-
-  .work-issue__ask,
-  .work-issue__links,
   .work-section {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-3);
   }
 
-  .work-issue__links ul,
   .work-checklist {
     display: flex;
     flex-direction: column;
@@ -489,13 +410,6 @@
     margin: 0;
     padding: 0;
     list-style: none;
-  }
-
-  .work-issue__links li {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    overflow-wrap: anywhere;
   }
 
   .work-timeline {
@@ -514,28 +428,211 @@
     color: var(--vr-fg-muted);
   }
 
-  .work-timeline__comment {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
+  /* The identity: the title wraps instead of being cut, the column's control sits quiet beside "more". */
+  .work-issue__identity .vr-identity__name {
+    overflow-wrap: anywhere;
   }
 
-  .work-timeline__who {
-    margin: 0 0 var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .work-issue__identity .vr-identity__trailing {
+    gap: var(--vr-space-1);
   }
 
-  .work-comment {
+  .work-issue__state {
+    width: auto;
+    max-width: 12rem;
+    font-size: var(--vr-text-md);
+  }
+
+  /* The issue that isn't here: one sentence on the sheet, then the way back as a row. */
+  .work-issue__missing {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-1);
+    margin: 0 4px var(--vr-space-5);
   }
 
-  .work-comment__send {
-    display: flex;
+  .work-issue__lead {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  /* The description is text on the sheet, at reading width, between the identity and the groups. */
+  .work-issue__description {
+    margin: var(--vr-space-6) 4px 0;
+    max-width: 38rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+  }
+
+  .work-issue__quiet,
+  .work-issue__quiet .vr-row__title {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-issue__description .work-issue__quiet {
+    color: var(--vr-fg-subtle);
+  }
+
+  /* A value edited in place reads as the value until it is pointed at or focused. */
+  .work-issue__edit .vr-row__value .vr-control {
+    width: auto;
+    max-width: 14rem;
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-md);
+    text-align: end;
     justify-content: flex-end;
+  }
+
+  .work-issue__edit .vr-row__value .vr-control:hover,
+  .work-issue__edit .vr-row__value .vr-control:focus-visible,
+  .work-issue__edit .vr-row__value .vr-control[data-state="open"] {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-issue__edit .vr-row__value input.vr-control {
+    min-width: 7rem;
+  }
+
+  /* A row whose words are a sentence: it wraps instead of being cut. */
+  .work-issue__note .vr-row__title {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-issue__note code {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  .work-issue__key {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-issue__spark {
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-issue__sessions {
+    margin-top: 1.125rem;
+  }
+
+  .work-issue__link {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .work-issue__link:hover {
+    text-decoration: underline;
+  }
+
+  /* The activity: events as quiet lines, comments as conversation, the person's own on the right. */
+  .work-log {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-log__event {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-log__event:first-child {
+    margin-top: 0;
+  }
+
+  .work-log__event svg {
+    flex: none;
+    align-self: center;
+  }
+
+  .work-log__event time,
+  .work-log__who time {
+    flex: none;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+  }
+
+  .work-log__comment {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: var(--vr-space-5) 4px 0;
+    max-width: 38rem;
+  }
+
+  .work-log__comment:first-child {
+    margin-top: 0;
+  }
+
+  .work-log__who {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-log__text {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .work-log__comment.is-mine {
+    align-self: flex-end;
+    align-items: flex-end;
+    max-width: 30rem;
+  }
+
+  .work-log__comment.is-mine .work-log__text {
+    padding: 10px 15px;
+    border-radius: 18px 18px 6px 18px;
+    background-color: var(--vr-bg-sunken);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  /* The comment box: one raised field with the send button inside it, as in a conversation. */
+  .work-composer {
+    position: relative;
+    margin-top: var(--vr-space-6);
+    border-radius: 20px;
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .work-composer__field {
+    min-height: 4.5rem;
+    padding: var(--vr-space-4) 3.5rem var(--vr-space-4) 1.25rem;
+    border-radius: 20px;
+    background-color: transparent;
+    box-shadow: none;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+    resize: none;
+  }
+
+  .work-composer__send {
+    position: absolute;
+    right: var(--vr-space-3);
+    bottom: var(--vr-space-3);
+    border-radius: var(--vr-radius-pill);
   }
 
   /* ---------- written text ---------- */
@@ -587,21 +684,549 @@
 
   /* ---------- the calendar ---------- */
 
-  .work-cal__head {
-    margin-block-end: 0;
+  /* The calendar is a real grid on the sheet: hairlines in the line color instead of boxes, the days' names and
+     numbers in the subtle color, today's number raised. What a day holds are small raised rows, each with a
+     marker of who does it (a sector's tone, or the agent's face). */
+
+  .work-cal__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3) var(--vr-space-5);
+    margin-block-end: var(--vr-space-6);
   }
 
-  .work-cal__nav {
+  .work-cal__nav,
+  .work-cal__actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
   }
 
-  .work-cal__bar {
+  .work-cal__caret {
+    margin-inline-start: 2px;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal__range {
+    margin: 0 0 0 var(--vr-space-2);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-cal-entry:focus-visible,
+  .work-cal-date:focus-visible,
+  .work-cal-hour__time:focus-visible,
+  .work-cal-cell__more:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-cal__empty {
+    margin: 0 0 var(--vr-space-4);
+    color: var(--vr-fg-muted);
+  }
+
+  /* The agent's proposals: one group as wide as the grid, a row each, opened in place. */
+  .work-cal__bar + .vr-group-label {
+    margin-top: 0;
+  }
+
+  .work-cal-proposals {
+    margin-block-end: var(--vr-space-10);
+  }
+
+  .work-cal-proposal > * {
+    position: relative;
+  }
+
+  .work-cal-proposal > * + *::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+  }
+
+  .work-cal-proposal__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  /* When, and the agent's reason, can be long: they wrap instead of running out of the group. */
+  .work-cal-proposal .vr-row__value {
+    flex: 0 1 auto;
+    white-space: normal;
+    text-align: end;
+  }
+
+  /* A week: seven columns split by hairlines, each with its name, its number and its rows. */
+
+  .work-cal-week {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    min-height: 26rem;
+    padding-block-end: var(--vr-space-4);
+  }
+
+  .work-cal-col + .work-cal-col {
+    border-inline-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col[data-drop],
+  .work-cal-hour[data-drop] {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-cal-col__head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    min-height: 2.75rem;
+    padding: var(--vr-space-1) var(--vr-space-1) var(--vr-space-1) var(--vr-space-3);
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col__weekday,
+  .work-cal-month__weekday {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .work-cal-date {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.75rem;
+    height: 1.75rem;
+    margin: 0;
+    padding: 0 var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-pill);
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button.work-cal-date {
+    cursor: pointer;
+  }
+
+  button.work-cal-date:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  /* A day's "+" shows while the pointer or the focus is on the day. */
+  .work-cal-add {
+    margin-inline-start: auto;
+    color: var(--vr-fg-subtle);
+    opacity: 0;
+  }
+
+  .work-cal-col:hover .work-cal-add,
+  .work-cal-col:focus-within .work-cal-add {
+    opacity: 1;
+  }
+
+  /* What a day holds: small raised rows. Busy time from another calendar has nothing to open, so it lies flat. */
+
+  .work-cal-entries {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-cal-col > .work-cal-entries {
+    padding-inline: var(--vr-space-2);
+  }
+
+  .work-cal-entry {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    width: 100%;
+    min-height: 2rem;
+    margin: 0;
+    padding: 0.375rem var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    text-align: start;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .work-cal-entry[data-kind="busy"] {
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg-muted);
+    cursor: default;
+  }
+
+  .work-cal-entry[draggable="true"] {
+    cursor: grab;
+  }
+
+  .work-cal-entry__time {
+    flex: none;
+    color: var(--vr-fg-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-cal-entry__title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .work-cal-entry[data-skipped] .work-cal-entry__title,
+  .work-cal-row--skipped .vr-row__title,
+  .work-cal-struck {
+    color: var(--vr-fg-muted);
+    text-decoration: line-through;
+  }
+
+  .work-cal-entry__repeat {
+    flex: none;
+    align-self: center;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal-mark {
+    flex: none;
+    align-self: flex-start;
+    width: 0.5rem;
+    height: 0.5rem;
+    margin-block-start: 0.375rem;
+    border-radius: 3px;
+  }
+
+  .work-cal-mark--agent {
+    display: inline-flex;
+    width: auto;
+    height: auto;
+    margin-block-start: 2px;
+  }
+
+  .vr-row__leading > .work-cal-mark {
+    margin-block-start: 0;
+  }
+
+  .work-cal-mark--agent .vr-sigil {
+    --_size: 1rem;
+  }
+
+  .work-cal-mark[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-tile);
+  }
+
+  .work-cal-mark[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-tile);
+  }
+
+  .work-cal-mark[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-tile);
+  }
+
+  .work-cal-mark[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-tile);
+  }
+
+  .work-cal-mark[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-tile);
+  }
+
+  .work-cal-mark[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-tile);
+  }
+
+  .work-cal-mark[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-tile);
+  }
+
+  .work-cal-mark[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-tile);
+  }
+
+  /* A month: six weeks of cells under the weekdays' names; a day's number opens that day. */
+
+  .work-cal-month {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-month__weekday {
+    padding: 0 var(--vr-space-3) var(--vr-space-2);
+  }
+
+  .work-cal-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    min-height: 7.5rem;
+    padding: var(--vr-space-1) var(--vr-space-1) var(--vr-space-2);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-cell:not(:nth-child(7n + 1)) {
+    border-inline-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-cell > .work-cal-date {
+    align-self: flex-start;
+  }
+
+  .work-cal-cell[data-outside] > .work-cal-date {
+    color: var(--vr-fg-disabled);
+  }
+
+  .work-cal-col[data-today] .work-cal-date,
+  .work-cal-cell[data-today] > .work-cal-date {
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .work-cal-cell .work-cal-entry {
+    min-height: 1.75rem;
+    padding-block: 0.25rem;
+  }
+
+  .work-cal-cell .work-cal-entry .work-cal-entry__title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .work-cal-cell__more {
+    align-self: flex-start;
+    margin: 0;
+    padding: 0 var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    cursor: pointer;
+  }
+
+  .work-cal-cell__more:hover {
+    color: var(--vr-fg);
+  }
+
+  /* On a phone the cell shows a dot for a day with something in it, instead of its rows. */
+  .work-cal-cell__dot {
+    display: none;
+  }
+
+  /* A day by the hour: one line an hour, its time a button that opens a new event there. */
+
+  .work-cal-dayview__head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--vr-space-2);
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-cal-dayview__head > .work-cal-entries {
+    flex: 1 1 auto;
+  }
+
+  .work-cal-hour {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    align-items: start;
+    gap: var(--vr-space-3);
+    min-height: 2.75rem;
+    padding-block: var(--vr-space-1);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-hour:last-child {
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-hour__time {
+    align-self: stretch;
+    margin: 0;
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .work-cal-hour__time:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  /* The agenda and the routines that run on an event are lists: groups of rows. */
+
+  .work-cal-agenda,
+  .work-cal-onevent {
+    max-width: 47.5rem;
+  }
+
+  /* The calendar's dialogs are made of a group: the dialog is the raised box, and its groups are its rows. */
+
+  .work-cal-dialog {
+    gap: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 14px;
+    background-color: var(--vr-bg-raised);
+    background-image: none;
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .work-cal-dialog .vr-dialog__body {
+    gap: 0;
+  }
+
+  .work-cal-dialog .vr-group {
+    border-radius: 0;
+    background-color: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
+
+  .work-cal-dialog .vr-group-label {
+    margin: 0;
+    padding: var(--vr-space-5) 1.125rem var(--vr-space-1);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-agenda > section:first-child > .vr-group-label {
+    margin-top: 0;
+  }
+
+  /* Today's day in the agenda: its label reads as the text color, stronger and underlined. */
+  .work-cal-agenda > section[data-today] > .vr-group-label {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  /* A row of a group that holds a sentence or a control instead of a key and its value. */
+  .work-cal-free {
+    padding: var(--vr-space-3) 1.125rem;
+    overflow-wrap: anywhere;
+  }
+
+  .work-cal-free[data-tone="muted"] {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-cal-free[data-tone="decision"] {
+    color: var(--vr-decision);
+  }
+
+  .work-cal-free:has(> .work-cal-free__key) {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+  }
+
+  .work-cal-free__key + span {
+    color: var(--vr-fg-muted);
+    text-align: end;
+  }
+
+  .work-cal-scope,
+  .work-cal-connect__kind {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2) var(--vr-space-5);
+  }
+
+  .work-cal-form__pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: var(--vr-space-3);
+  }
+
+  /* Connecting calendars: a sub-view of groups, each followed by what it does in a quiet line. */
+
+  .work-cal-back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin-block-end: var(--vr-space-5);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .work-cal-back:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-cal-connect__about {
+    margin: var(--vr-space-3) 4px 0;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal-connect__about + .vr-group {
+    margin-block-start: var(--vr-space-10);
+  }
+
+  .work-cal-connect__made {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--vr-space-3) var(--vr-space-5);
+    align-items: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .work-cal-connect__made .vr-field {
+    flex: 1 1 16rem;
+  }
+
+  .work-cal-connect__tools {
+    display: inline-flex;
+    gap: 2px;
   }
 
   .work-choice {
@@ -644,7 +1269,6 @@
     outline-offset: 1px;
   }
 
-  .work-cal__empty,
   .work-note {
     margin: 0 0 var(--vr-space-4);
     padding: var(--vr-space-3) var(--vr-space-4);
@@ -653,708 +1277,6 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
-  }
-
-  .work-week {
-    display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
-    gap: var(--vr-space-1);
-  }
-
-  .work-day {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    min-height: 14rem;
-    padding: var(--vr-space-2);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-day[data-today] {
-    background-color: var(--vr-accent-wash);
-  }
-
-  .work-day[data-drop] {
-    background-color: var(--vr-bg-active);
-    outline: 2px dashed var(--vr-accent);
-    outline-offset: -3px;
-  }
-
-  .work-day__head {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-  }
-
-  .work-day__name {
-    display: flex;
-    align-items: baseline;
-    gap: var(--vr-space-1);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-day__date {
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-xl);
-    line-height: var(--vr-text-xl-lh);
-    font-weight: var(--vr-weight-regular);
-    color: var(--vr-fg);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .work-day__today {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-accent);
-  }
-
-  .work-day__head .vr-button {
-    margin-inline-start: auto;
-  }
-
-  .work-day__entries {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  /* What the agents will do sits under its own name, at the foot of the day. */
-  .work-day__agents {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin-block-start: auto;
-    padding-block-start: var(--vr-space-2);
-  }
-
-  .work-day__rule {
-    margin: 0;
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-subtle);
-  }
-
-  .work-entry {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0 var(--vr-space-2);
-    width: 100%;
-    padding: var(--vr-space-1) var(--vr-space-2);
-    border: 0;
-    border-inline-start: 2px solid var(--vr-line-control);
-    border-radius: var(--vr-radius-1);
-    box-shadow: var(--vr-shadow-control);
-    background-color: var(--vr-bg-raised);
-    color: var(--vr-fg);
-    font: inherit;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    text-align: start;
-    text-decoration: none;
-    overflow-wrap: anywhere;
-    cursor: pointer;
-  }
-
-  .work-entry:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  .work-entry:focus-visible {
-    outline: 2px solid var(--vr-focus);
-    outline-offset: 1px;
-  }
-
-  .work-entry--event {
-    border-inline-start-color: var(--vr-accent);
-  }
-
-  .work-entry--event[data-all-day] {
-    background-color: var(--vr-accent-wash);
-  }
-
-  .work-entry--event[draggable="true"] {
-    cursor: grab;
-  }
-
-  .work-entry--due {
-    border-inline-start-color: var(--vr-warning-fg);
-  }
-
-  .work-entry--busy {
-    border-inline-start-color: var(--vr-fg-subtle);
-    background-color: var(--vr-bg-sunken);
-    background-image: repeating-linear-gradient(
-      135deg,
-      var(--vr-bg-sunken) 0 6px,
-      var(--vr-bg-canvas) 6px 12px
-    );
-    color: var(--vr-fg-muted);
-    box-shadow: none;
-    cursor: default;
-  }
-
-  .work-entry--session svg {
-    align-self: center;
-    color: var(--vr-fg-muted);
-  }
-
-  /* An agent's line: its own ink on the edge, its wash behind; a run is dashed, since it hasn't happened. */
-
-  .work-entry[data-tone="teal"],
-  .work-agent-chip[data-tone="teal"] {
-    border-inline-start-color: var(--vr-agent-teal-ink);
-    background-color: var(--vr-agent-teal-wash);
-  }
-
-  .work-entry--session[data-tone="teal"] svg {
-    color: var(--vr-agent-teal-ink);
-  }
-
-  .work-entry[data-tone="cobalt"],
-  .work-agent-chip[data-tone="cobalt"] {
-    border-inline-start-color: var(--vr-agent-cobalt-ink);
-    background-color: var(--vr-agent-cobalt-wash);
-  }
-
-  .work-entry--session[data-tone="cobalt"] svg {
-    color: var(--vr-agent-cobalt-ink);
-  }
-
-  .work-entry[data-tone="amber"],
-  .work-agent-chip[data-tone="amber"] {
-    border-inline-start-color: var(--vr-agent-amber-ink);
-    background-color: var(--vr-agent-amber-wash);
-  }
-
-  .work-entry--session[data-tone="amber"] svg {
-    color: var(--vr-agent-amber-ink);
-  }
-
-  .work-entry[data-tone="rose"],
-  .work-agent-chip[data-tone="rose"] {
-    border-inline-start-color: var(--vr-agent-rose-ink);
-    background-color: var(--vr-agent-rose-wash);
-  }
-
-  .work-entry--session[data-tone="rose"] svg {
-    color: var(--vr-agent-rose-ink);
-  }
-
-  .work-entry[data-tone="violet"],
-  .work-agent-chip[data-tone="violet"] {
-    border-inline-start-color: var(--vr-agent-violet-ink);
-    background-color: var(--vr-agent-violet-wash);
-  }
-
-  .work-entry--session[data-tone="violet"] svg {
-    color: var(--vr-agent-violet-ink);
-  }
-
-  .work-entry[data-tone="moss"],
-  .work-agent-chip[data-tone="moss"] {
-    border-inline-start-color: var(--vr-agent-moss-ink);
-    background-color: var(--vr-agent-moss-wash);
-  }
-
-  .work-entry--session[data-tone="moss"] svg {
-    color: var(--vr-agent-moss-ink);
-  }
-
-  .work-entry[data-tone="clay"],
-  .work-agent-chip[data-tone="clay"] {
-    border-inline-start-color: var(--vr-agent-clay-ink);
-    background-color: var(--vr-agent-clay-wash);
-  }
-
-  .work-entry--session[data-tone="clay"] svg {
-    color: var(--vr-agent-clay-ink);
-  }
-
-  .work-entry[data-tone="ink"],
-  .work-agent-chip[data-tone="ink"] {
-    border-inline-start-color: var(--vr-agent-ink-ink);
-    background-color: var(--vr-agent-ink-wash);
-  }
-
-  .work-entry--session[data-tone="ink"] svg {
-    color: var(--vr-agent-ink-ink);
-  }
-
-  .work-entry--run {
-    border-inline-start-style: dashed;
-  }
-
-  .work-entry--run[data-skipped] {
-    background-color: transparent;
-    box-shadow: none;
-    color: var(--vr-fg-subtle);
-    text-decoration: line-through;
-  }
-
-  .work-entry__time {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .work-entry__repeat {
-    color: var(--vr-fg-subtle);
-  }
-
-  .work-month {
-    display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
-    gap: var(--vr-space-1);
-  }
-
-  .work-month__weekday {
-    padding: var(--vr-space-1) var(--vr-space-2);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-month__cell {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    min-width: 0;
-    min-height: 7rem;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-month__cell[data-outside] {
-    background-color: transparent;
-  }
-
-  .work-month__cell[data-today] {
-    background-color: var(--vr-accent-wash);
-  }
-
-  .work-month__date,
-  .work-month__more {
-    align-self: flex-start;
-    padding: 0 var(--vr-space-1);
-    border: 0;
-    border-radius: var(--vr-radius-1);
-    background-color: transparent;
-    color: var(--vr-fg);
-    font: inherit;
-    cursor: pointer;
-  }
-
-  .work-month__date {
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* Today's fill is close to the other days' in the light theme. */
-  .work-month__cell[data-today] .work-month__date {
-    font-weight: var(--vr-weight-strong);
-    text-decoration: underline;
-    text-underline-offset: 0.18em;
-  }
-
-  .work-month__cell[data-outside] .work-month__date {
-    color: var(--vr-fg-subtle);
-  }
-
-  .work-month__more {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-month__date:hover,
-  .work-month__more:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  .work-month__date:focus-visible,
-  .work-month__more:focus-visible {
-    outline: 2px solid var(--vr-focus);
-    outline-offset: 1px;
-  }
-
-  /* One day by the hour: the time in a narrow column, what starts in that hour beside it. */
-  .work-dayview {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    max-width: 44rem;
-  }
-
-  .work-dayview__hours {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .work-dayview__hour {
-    display: grid;
-    grid-template-columns: 4rem minmax(0, 1fr);
-    gap: var(--vr-space-2);
-    min-height: 2.5rem;
-    padding: var(--vr-space-1) var(--vr-space-2);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-dayview__hour[data-drop] {
-    background-color: var(--vr-bg-active);
-    outline: 2px dashed var(--vr-accent);
-    outline-offset: -3px;
-  }
-
-  /* One lane per agent: its name in its ink over its own entries. */
-
-  .work-doer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-  }
-
-  .work-doer__name {
-    margin: 0;
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-doer[data-tone="amber"] .work-doer__name {
-    color: var(--vr-agent-amber-ink);
-  }
-
-  .work-doer[data-tone="clay"] .work-doer__name {
-    color: var(--vr-agent-clay-ink);
-  }
-
-  .work-doer[data-tone="cobalt"] .work-doer__name {
-    color: var(--vr-agent-cobalt-ink);
-  }
-
-  .work-doer[data-tone="ink"] .work-doer__name {
-    color: var(--vr-agent-ink-ink);
-  }
-
-  .work-doer[data-tone="moss"] .work-doer__name {
-    color: var(--vr-agent-moss-ink);
-  }
-
-  .work-doer[data-tone="rose"] .work-doer__name {
-    color: var(--vr-agent-rose-ink);
-  }
-
-  .work-doer[data-tone="teal"] .work-doer__name {
-    color: var(--vr-agent-teal-ink);
-  }
-
-  .work-doer[data-tone="violet"] .work-doer__name {
-    color: var(--vr-agent-violet-ink);
-  }
-
-  .work-dayview__time {
-    padding: 0;
-    border: 0;
-    background: none;
-    text-align: start;
-    cursor: pointer;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .work-dayview__time:hover {
-    color: var(--vr-fg);
-  }
-
-  .work-agenda {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    max-width: 44rem;
-  }
-
-  .work-agenda__day {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-agenda__name {
-    margin: 0;
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-lg);
-    line-height: var(--vr-text-lg-lh);
-    font-weight: var(--vr-weight-regular);
-  }
-
-  .work-agenda__day[data-today] .work-agenda__name {
-    color: var(--vr-accent);
-    font-weight: var(--vr-weight-strong);
-    text-decoration: underline;
-    text-underline-offset: 0.2em;
-  }
-
-  .work-agenda .work-day__agents {
-    margin-block-start: 0;
-  }
-
-  .work-onevent {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    margin-block-end: var(--vr-space-4);
-  }
-
-  .work-onevent ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .work-agent-chip {
-    padding: 2px var(--vr-space-2);
-    border: var(--vr-border) dashed var(--vr-line-control);
-    border-inline-start-width: 2px;
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-bg-sunken);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg);
-  }
-
-  .work-proposals {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin-block-end: var(--vr-space-5);
-  }
-
-  .work-proposals ul {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr));
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .work-proposal {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  /* Something an agent left for a person to decide: an amber bar, set in from the card's edge. */
-  .work-proposal[data-open]::before,
-  .work-card-box[data-open]::before {
-    content: "";
-    position: absolute;
-    inset-block: var(--vr-space-3);
-    inset-inline-start: 0;
-    width: 3px;
-    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
-    background-color: var(--vr-decision);
-  }
-
-  .work-proposal p {
-    margin: 0;
-  }
-
-  .work-proposal__by {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-proposal__title {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .work-proposal__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin-block-start: var(--vr-space-2);
-  }
-
-  .work-proposal__times {
-    margin: 0;
-    padding-inline-start: var(--vr-space-4);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-proposal__state {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-proposal__state[data-state="confirmed"] {
-    color: var(--vr-success-fg);
-  }
-
-  .work-history {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .work-history__item {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-3);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-history__item p {
-    flex-basis: 100%;
-    margin: 0;
-  }
-
-  .work-history__undone {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-subtle);
-  }
-
-  .work-run--skipped {
-    text-decoration: line-through;
-  }
-
-  .work-connect {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
-  }
-
-  .work-connect__part {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .work-connect__part > p {
-    margin: 0;
-  }
-
-  .work-connect__actions,
-  .work-connect__made {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: var(--vr-space-2);
-  }
-
-  .work-connect__made .vr-field {
-    flex: 1 1 16rem;
-  }
-
-  .work-connect__form {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
-    align-items: end;
-    gap: var(--vr-space-2);
-  }
-
-  .work-connect__kind {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: var(--vr-space-4);
-  }
-
-  .work-connect__creds {
-    grid-column: 1 / -1;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
-    gap: var(--vr-space-2);
-  }
-
-  .work-connect__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .work-connect__row {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-connect__row > div {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .work-connect__row p {
-    margin: 0;
-    overflow-wrap: anywhere;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-connect__name {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .work-connect__error {
-    color: var(--vr-danger-fg);
-  }
-
-  .work-month__count {
-    display: none;
   }
 
   .work-facts {
@@ -1388,10 +1310,6 @@
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
     font-variant-numeric: tabular-nums;
-  }
-
-  .work-scope {
-    margin-block-start: var(--vr-space-4);
   }
 
   /* ---------- routines ---------- */
@@ -1954,49 +1872,69 @@
   }
 
   @media (max-width: 720px) {
-    .work-week {
+    .work-cal-week {
       grid-template-columns: minmax(0, 1fr);
     }
 
-    .work-day {
+    .work-cal-col {
       min-height: 0;
     }
 
-    .work-day__agents {
-      margin-block-start: 0;
+    .work-cal-col + .work-cal-col {
+      border-inline-start: 0;
     }
 
-    .work-month__cell {
+    /* No pointer to rest on a day: its "+" stays. */
+    .work-cal-add {
+      opacity: 1;
+    }
+
+    .work-cal-cell {
       min-height: 4rem;
     }
 
-    .work-month__cell .work-day__entries,
-    .work-month__more {
+    .work-cal-cell .work-cal-entries,
+    .work-cal-cell__more {
       display: none;
     }
 
-    .work-month__count {
+    .work-cal-cell__dot {
       display: block;
       align-self: center;
       width: var(--vr-space-2);
       height: var(--vr-space-2);
       border-radius: 50%;
-      background-color: var(--vr-accent);
+      background-color: var(--vr-fg-subtle);
     }
 
-    .work-connect__form,
-    .work-connect__creds {
+    .work-cal-form__pair {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* A proposal's row: the face, the title and the action on the first line, who suggests it and
+       when on their own lines under them, wrapped rather than cut. */
+    .work-cal-proposal > .vr-row:first-child {
+      flex-wrap: wrap;
+      row-gap: var(--vr-space-1);
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__trailing {
+      order: 1;
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__detail,
+    .work-cal-proposal > .vr-row:first-child > .vr-row__value {
+      order: 2;
+      flex: 1 1 100%;
+      justify-content: flex-start;
+      white-space: normal;
+      text-align: start;
     }
 
     .work-board {
       grid-auto-flow: row;
       grid-auto-columns: auto;
       overflow-x: visible;
-    }
-
-    .work-issue__layout {
-      grid-template-columns: minmax(0, 1fr);
     }
   }
 }
@@ -2017,19 +1955,6 @@
 
   .work-actions--start {
     justify-content: flex-start;
-  }
-
-  .work-stack {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .work-section__head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
   }
 
   .work-error {
@@ -2063,90 +1988,10 @@
     margin: 0;
   }
 
-  /* ---------- the agent's session ---------- */
-
-  .work-session {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-session + .work-session {
-    margin-block-start: var(--vr-space-2);
-  }
-
-  .work-session__head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-session p {
-    margin: 0;
-  }
-
-  .work-session__brief dl {
-    display: grid;
-    gap: var(--vr-space-2);
-    margin: var(--vr-space-2) 0 0;
-  }
-
-  .work-session__brief dt {
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-  }
-
-  .work-session__brief dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .work-session__acts {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-session__acts code {
-    font-family: var(--vr-font-mono);
-    font-size: 0.92em;
-  }
-
-  .work-session__text {
-    overflow-wrap: anywhere;
-  }
-
-  .work-session__failed {
-    margin-inline-start: var(--vr-space-2);
-    color: var(--vr-danger);
-  }
-
-  .work-session__older summary {
-    color: var(--vr-fg-muted);
-    cursor: pointer;
-  }
-
   /* ---------- relations, criteria, evidence ---------- */
 
-  .work-relations__list,
-  .work-criteria-edit,
   .work-evidence,
   .work-fields-admin,
-  .work-sessions__list,
   .work-filter__rules {
     display: flex;
     flex-direction: column;
@@ -2156,59 +2001,67 @@
     list-style: none;
   }
 
-  .work-relations__list li,
-  .work-relations__add,
-  .work-criteria-edit li {
+  /* Adding a blocker: the picker takes the room the buttons leave. */
+  .work-relations__actions {
+    flex-wrap: wrap;
+  }
+
+  .work-relations__add {
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
+    flex: 1 1 14rem;
+    min-width: 0;
   }
 
-  .work-relations__add > :first-child,
-  .work-criteria-edit li > :first-child {
+  .work-relations__add > :first-child {
     flex: 1 1 auto;
     min-width: 0;
   }
 
-  .work-relation {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .work-relations p {
-    margin: 0;
-  }
-
-  .work-criterion__extra {
+  /* A criterion: its box and words wrap; what the agent said of it sits under them, quiet. */
+  .work-criterion .vr-row__title {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    padding-inline-start: var(--vr-space-6);
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-criterion--edit .vr-row__title {
+    padding-block: 0;
   }
 
   .work-check {
-    display: inline-flex;
+    display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-2);
     margin: 0;
-    color: var(--vr-warning-fg);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    padding-inline-start: var(--vr-space-6);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-regular);
   }
 
-  .work-check.is-ok {
+  .work-check svg {
+    flex: none;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-check.is-ok svg {
     color: var(--vr-success-fg);
   }
 
-  .work-check__reason {
+  .work-check__verdict {
     color: var(--vr-fg);
-    overflow-wrap: anywhere;
+  }
+
+  .work-check__by {
+    color: var(--vr-fg-subtle);
   }
 
   .work-evidence__row {
@@ -2227,37 +2080,7 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* ---------- AI boxes: the check and the triage ---------- */
-
-  .work-ai {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-3);
-    background-color: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
-  }
-
-  .work-ai summary,
-  .work-ai h2 {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    cursor: pointer;
-  }
-
-  .work-ai p {
-    margin: 0;
-  }
-
   /* ---------- typed fields ---------- */
-
-  .work-fields {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
 
   .work-fields-admin li {
     display: grid;
@@ -2287,17 +2110,14 @@
   /* ---------- the AND/OR filter and saved views ---------- */
 
   .work-views {
-    display: flex;
-    flex: 0 1 auto;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: var(--vr-space-2);
+    min-width: 14rem;
+    max-width: 20rem;
   }
 
-  .work-views__pick {
-    flex: 0 1 16rem;
+  .work-filter__match {
+    align-self: flex-start;
     width: auto;
-    min-width: 10rem;
+    min-width: 11rem;
   }
 
   .work-filter {
@@ -2326,27 +2146,19 @@
     align-items: flex-start;
   }
 
-  .work-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
   /* ---------- the board: selection, the column's agent, the peek ---------- */
 
   .work-card.is-selected {
-    border-color: var(--vr-accent);
-    box-shadow: 0 0 0 1px var(--vr-accent);
+    background-color: var(--vr-bg-hover);
+    box-shadow:
+      var(--vr-shadow-card),
+      inset 3px 0 0 var(--vr-accent);
   }
 
   .work-card__agent {
     display: inline-flex;
     align-items: center;
     gap: var(--vr-space-1);
-    color: var(--vr-fg);
   }
 
   .work-lane__agent {
@@ -2354,10 +2166,11 @@
     align-items: center;
     gap: var(--vr-space-1);
     min-height: var(--vr-control-sm);
+    margin-inline-start: auto;
     padding-inline: var(--vr-space-1);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .work-lane__agent--button {
@@ -2375,6 +2188,23 @@
   .work-lane__agent--button:focus-visible {
     outline: 2px solid var(--vr-focus);
     outline-offset: 1px;
+  }
+
+  /* A column with no agent offers the action only on its header's hover and on focus. */
+  .work-lane__agent--button.is-idle {
+    opacity: 0;
+  }
+
+  .work-lane__head:hover .work-lane__agent--button.is-idle,
+  .work-lane__agent--button.is-idle:focus-visible,
+  .work-lane__agent--button.is-idle[data-state="open"] {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .work-lane__agent--button.is-idle {
+      opacity: 1;
+    }
   }
 
   .work-split {
@@ -2403,52 +2233,23 @@
     box-shadow: var(--vr-shadow-float);
   }
 
-  .work-detail--peek .work-issue__layout {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--vr-space-5);
-  }
-
-  .work-detail--peek .work-issue__side {
-    padding: 0;
-    background: none;
-    box-shadow: none;
-  }
-
-  /* The peek is a card already: what is a card on the page is a well in it. */
-  .work-detail--peek :is(.work-session, .work-timeline__comment) {
+  /* The peek is raised already: its groups sit in it as wells, not as boxes on a box. */
+  .work-detail--peek .vr-group {
     background-color: var(--vr-bg-sunken);
     box-shadow: none;
+  }
+
+  .work-detail--peek .work-composer {
+    box-shadow: var(--vr-shadow-well);
+    background-color: var(--vr-bg-sunken);
   }
 
   .work-detail__actions {
-    display: inline-flex;
+    display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: var(--vr-space-2);
-    margin-inline-start: auto;
-  }
-
-  .work-sessions {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
-  }
-
-  .work-sessions__list {
-    gap: 2px;
-    margin-block-start: var(--vr-space-2);
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .work-sessions__list li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
+    margin-block-end: var(--vr-space-3);
   }
 
   .work-commands {
@@ -2460,13 +2261,13 @@
   }
 
   .work-commands__item {
-    padding: var(--vr-space-2);
-    border-radius: var(--vr-radius-1);
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
     cursor: pointer;
   }
 
   .work-commands__item.is-lit {
-    background-color: var(--vr-accent-wash);
+    background-color: var(--vr-bg-hover);
   }
 
   .work-shortcuts {

@@ -12,7 +12,7 @@ import {
   useVanrClient,
 } from "@vanr/client/react";
 import { type ActorRef, can, type Debate, type DebateSpeaker } from "@vanr/contract";
-import { useToast, type WorkStatus } from "@vanr/ui";
+import { SECTOR_TONES, type SectorTone, useToast } from "@vanr/ui";
 import { useCallback, useMemo, useRef } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
@@ -201,16 +201,26 @@ export function stateOf(debate: Debate, userId: string): DebateState {
   return "arguing";
 }
 
-/** The badge each state wears: its glyph says the state without the color. */
-export const STATE_BADGE: Record<DebateState, WorkStatus> = {
-  yourTurn: "awaiting-reply",
-  arguing: "running",
-  waitingPeople: "awaiting-reply",
-  summing: "running",
-  stuck: "failed",
-  done: "done",
-  canceled: "paused",
-};
+/** The states a person acts on, written in amber wherever the debate shows. */
+export const waitsOnMe = (state: DebateState, debate: Debate, userId: string) =>
+  state === "yourTurn" || (state === "stuck" && startedBy(debate, userId));
+
+/** A sector always wears the same tone: picked from its id, so every screen agrees. */
+export function sectorTone(sectorId: string): SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
+}
+
+/** The sectors seated at a debate, in speaking order. */
+export function sectorsOf(debate: Pick<Debate, "speakers" | "sectorIds">): string[] {
+  return [
+    ...new Set([
+      ...debate.speakers.filter((seat) => seat.type === "sector").map((seat) => seat.id),
+      ...(debate.sectorIds ?? []),
+    ]),
+  ];
+}
 
 /** Who sits at the table, in speaking order; an agent that only reads the debate comes after. */
 export function seatsOf(debate: Pick<Debate, "speakers" | "agentIds" | "userIds">): DebateSpeaker[] {

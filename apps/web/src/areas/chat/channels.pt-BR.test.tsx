@@ -16,7 +16,8 @@ describe("canais em português", () => {
     await app.user.type(within(dialog).getByRole("textbox", { name: "Nome" }), "Sala do Forno");
     expect(within(dialog).getByText("Vai ficar #sala-do-forno")).toBeDefined();
     await app.user.click(within(dialog).getByRole("button", { name: "Cancelar" }));
-    await app.user.click(await screen.findByRole("button", { name: /^\d+ no canal$/ }));
+    await app.user.click(await screen.findByRole("button", { name: "Mais deste canal" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Pessoas" }));
     expect(await screen.findByRole("dialog", { name: "Pessoas em #general" })).toBeDefined();
   });
 
@@ -28,7 +29,8 @@ describe("canais em português", () => {
       signedInAs: "usr_jonas",
       languages: ["pt-BR"],
     });
-    await app.user.click(await screen.findByRole("button", { name: "Ajustes" }));
+    await app.user.click(await screen.findByRole("button", { name: "Mais deste canal" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Ajustes" }));
     const dialog = await screen.findByRole("dialog", { name: "Configurações de #print-queue" });
     const budget = within(dialog).getByRole("textbox", { name: /Orçamento mensal/ });
     // O ponto é separador de milhar: "1.000" não é um dólar.

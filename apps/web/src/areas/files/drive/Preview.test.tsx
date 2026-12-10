@@ -15,22 +15,24 @@ describe("a file's preview", () => {
     const open = await dialog("Release plan");
     expect(within(open).getByText(/Ship the press calendar in March/)).toBeDefined();
     expect(within(open).getByTestId("files-version").textContent).toBe("Version 2 of 2");
-    expect(within(open).getByRole("complementary", { name: "About this file" }).textContent).toContain(
-      "Made byAna Beatriz Souza, 6 days ago",
-    );
+    const about = within(open).getByRole("list", { name: "About this file" });
+    expect(about.textContent).toContain("KindDocument");
+    expect(about.textContent).toContain("Made byAna Beatriz Souza, 6 days ago");
+    expect(about.textContent).toContain("Last changed byAna Beatriz Souza, 2 days ago");
+    expect(about.textContent).toContain("WhereOnly in Files");
     const history = within(open).getByRole("list", { name: "History" });
     expect(
       within(history)
         .getAllByRole("button")
         .map((button) => button.textContent),
     ).toEqual([
-      "Version 2Ana Beatriz Souza, 2 days agoMoved to March",
+      "Version 2Ana Beatriz Souza, 2 days agoMoved to MarchShown",
       "Version 1Ana Beatriz Souza, 6 days ago",
     ]);
     await app.user.click(within(history).getByRole("button", { name: /^Version 1/ }));
     await waitFor(() => expect(within(open).getByTestId("files-version").textContent).toBe("Version 1 of 2"));
     expect(app.address()).toBe(`${PATH}?file=fil_plan&v=1`);
-    expect(within(open).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(open).queryByRole("button", { name: "Edit" }) === null).toBe(true);
     await app.user.click(within(open).getByRole("button", { name: "Show the latest version" }));
     await waitFor(() => expect(within(open).getByTestId("files-version").textContent).toBe("Version 2 of 2"));
   });
@@ -41,6 +43,9 @@ describe("a file's preview", () => {
     const app = await renderApp({ path: `${PATH}?file=fil_notes`, signedInAs: "usr_ana", server });
     const open = await dialog("field-notes.txt");
     expect(within(open).getByText("Ink drying times by paper weight.")).toBeDefined();
+    const about = within(open).getByRole("list", { name: "About this file" });
+    expect(about.textContent).toContain("Size2 kB, text/plain");
+    expect(about.textContent).toContain("Where#design");
     await app.user.upload(
       within(open).getByTestId("files-new-version"),
       new File([new Uint8Array(9)], "field-notes.txt", { type: "text/plain" }),
@@ -85,7 +90,8 @@ describe("a file's preview", () => {
   test("moving a file to the trash closes the preview, and its author restores it from there", async () => {
     const app = await renderApp({ path: `${PATH}?file=fil_plan`, signedInAs: "usr_ana" });
     const open = await dialog("Release plan");
-    await app.user.click(within(open).getByRole("button", { name: "Move to trash" }));
+    await app.user.click(within(open).getByRole("button", { name: "More for this file" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Move to trash" }));
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
     expect(app.address()).toBe(PATH);
     await waitFor(() =>
@@ -93,13 +99,15 @@ describe("a file's preview", () => {
         true,
       ),
     );
-    await app.user.click(screen.getByRole("button", { name: "Trash" }));
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Trash" }));
     const trash = await screen.findByRole("list", { name: "Deleted files" });
     const row = within(trash).getByText("Release plan").closest("li");
     expect(row?.textContent).toContain("30 days left");
     await app.user.click(within(trash).getByRole("button", { name: "Restore Release plan" }));
     await waitFor(() => expect(within(trash).queryByText("Release plan") === null).toBe(true));
-    await app.user.click(screen.getByRole("button", { name: "Back to files" }));
+    const path = screen.getByRole("navigation", { name: "Where you are" });
+    await app.user.click(within(path).getByRole("button", { name: "Files" }));
     expect(
       await within(await screen.findByRole("list", { name: "Files" })).findByText("Release plan"),
     ).toBeDefined();
@@ -126,7 +134,9 @@ describe("the trash", () => {
     const trash = await screen.findByRole("list", { name: "Deleted files" });
     const old = within(trash).getByText("Old flyer").closest("li");
     expect(old?.textContent).toContain("2 days left");
-    expect(old?.textContent).toContain("Its author or an admin can restore it");
+    expect(old?.textContent).toContain("Made by Jonas Lind");
+    expect(within(trash).queryByRole("button", { name: "Restore Old flyer" }) === null).toBe(true);
+    expect(screen.getByText(/Only a file's author or an admin can restore it\./)).toBeDefined();
     const mine = within(trash).getByText("Draft poster").closest("li");
     expect(mine?.textContent).toContain("29 days left");
     expect(within(trash).getByRole("button", { name: "Restore Draft poster" })).toBeDefined();

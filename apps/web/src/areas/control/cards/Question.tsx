@@ -1,5 +1,5 @@
-// The agent's question in the middle of a run, as the conversation shows it: the agent, the question
-// and its choices. Only the person who was asked answers (anyone, for a question no person asked),
+// The agent's question in the middle of a run, as the conversation shows it: a compact group with the
+// question, who asks, and its choices. Only the person who was asked answers (anyone, for a question no person asked),
 // by a choice here or by replying in the conversation. While a choice is on its way the others wait
 // and the chosen one shows its progress. `question.closed` refetches the conversation, which closes
 // the card.
@@ -7,11 +7,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { AgentQuestion } from "@vanr/contract";
-import { AgentSigil, Button, StatusBadge } from "@vanr/ui";
+import { Button, Group, GroupActions, IdentityRow } from "@vanr/ui";
+import { MessageCircleQuestion } from "lucide-react";
 import { useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { type Directory, type Me, useOutcome } from "../shared.tsx";
+import { type Directory, Line, type Me, SourceTile, useOutcome } from "../shared.tsx";
 
 export function QuestionCard({
   workspaceId,
@@ -61,21 +62,22 @@ export function QuestionCard({
   };
 
   return (
-    <section className="control-card" data-open={open || undefined} aria-label={title}>
-      <header className="approval__head">
-        <AgentSigil agentId={question.agentId} name="" aria-hidden="true" size="sm" />
-        <span className="approval__asks">{title}</span>
-        {open && <StatusBadge status="awaiting-reply" label={t("question.waiting")} />}
-      </header>
-      <p className="control-card__text">{question.text}</p>
+    <Group role="region" aria-label={title} className="control-compact" data-open={open || undefined}>
+      <IdentityRow
+        tile={<SourceTile agentId={question.agentId} icon={MessageCircleQuestion} size="sm" />}
+        name={question.text}
+        nameAs="p"
+        description={title}
+        value={open ? t("question.waiting") : undefined}
+        valueTone="decision"
+      />
       {question.choices.length > 0 && (
-        <fieldset className="control-choices">
-          <legend className="vr-visually-hidden">{t("question.choices")}</legend>
+        <GroupActions role="group" aria-label={t("question.choices")} className="control-choices">
           {question.choices.map((choice) => (
             <Button
               key={choice}
               size="sm"
-              variant={question.answer === choice ? "primary" : "secondary"}
+              variant={question.answer === choice ? "primary" : "quiet"}
               aria-pressed={question.answer === choice}
               disabled={!open || !mine || (sending !== null && sending !== choice)}
               loading={sending === choice}
@@ -84,9 +86,9 @@ export function QuestionCard({
               {choice}
             </Button>
           ))}
-        </fieldset>
+        </GroupActions>
       )}
-      <p className="control-note">
+      <Line>
         {question.status === "answered"
           ? t("question.answered", {
               name: directory.personName(question.responderUserId),
@@ -97,7 +99,7 @@ export function QuestionCard({
             : mine
               ? t("question.orReply")
               : t("question.waitingFor", { name: directory.personName(question.askedUserId) })}
-      </p>
-    </section>
+      </Line>
+    </Group>
   );
 }

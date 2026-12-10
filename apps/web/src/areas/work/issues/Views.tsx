@@ -1,7 +1,7 @@
-// Saved views and their AND/OR filter: picking a view applies its filter; the Filter button opens the
-// builder (rules and, at the first level, groups inside: "(A and B) or C"), which saves as a new view
-// (personal or the workspace's) or updates the open one when the person made it. How a filter is judged is
-// in filter.ts.
+// Saved views and their AND/OR filter, in one compact menu with who the issues are with and the canceled
+// ones: picking a view applies its filter; "Edit the filter" opens the builder (rules and, at the first
+// level, groups inside: "(A and B) or C"), which saves as a new view (personal or the workspace's) or
+// updates the open one when the person made it. How a filter is judged is in filter.ts.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   IssueColumn,
@@ -12,8 +12,25 @@ import type {
   IssueFilterRule,
   IssueView,
 } from "@vanr/contract";
-import { Button, Chip, Dialog, DialogContent, Field, Input, Select, SelectItem, Switch } from "@vanr/ui";
-import { Plus, SlidersHorizontal, X } from "lucide-react";
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  Field,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuSeparator,
+  MenuTrigger,
+  Select,
+  SelectItem,
+  Switch,
+} from "@vanr/ui";
+import { Eye, EyeOff, Plus, SlidersHorizontal, X } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import {
@@ -42,6 +59,10 @@ const VIEW_NAME_MAX = 60;
 const FIELD_TEXT_MAX = 2000;
 /** The picker's "All issues": no saved view. */
 export const ALL_ISSUES = "all";
+
+/** Who the issues shown are with. */
+export const OWNERS = ["all", "mine", "people", "agents", "unassigned"] as const;
+export type Owner = (typeof OWNERS)[number];
 
 /** The number a value box holds, or null while it holds none (empty, or half typed like "-" or "1e"). */
 const numberIn = (text: string): number | null => {
@@ -256,18 +277,18 @@ export function FilterBuilder({
   const blank: IssueFilterRule = { key: "status", op: "is", value: null };
   return (
     <div className={depth > 1 ? "work-filter work-filter--nested" : "work-filter"}>
-      <fieldset className="work-chips">
-        <legend className="vr-visually-hidden">{t("filter.match")}</legend>
+      <Select
+        className="work-filter__match"
+        aria-label={t("filter.match")}
+        value={filter.match}
+        onValueChange={(match) => onChange({ ...filter, match: match === "any" ? "any" : "all" })}
+      >
         {(["all", "any"] as const).map((match) => (
-          <Chip
-            key={match}
-            selected={filter.match === match}
-            onSelectedChange={() => onChange({ ...filter, match })}
-          >
+          <SelectItem key={match} value={match}>
             {t(`filter.match.${match}`)}
-          </Chip>
+          </SelectItem>
         ))}
-      </fieldset>
+      </Select>
       <ul className="work-filter__rules">
         {filter.rules.map((rule, at) =>
           isGroup(rule) ? (
@@ -331,21 +352,32 @@ export function FilterBuilder({
   );
 }
 
-/** The views bar: the saved view picked, the filter button and clearing it. */
-export function ViewBar({
+/**
+ * The one control that narrows the issues: the saved view, who they are with, the canceled ones, and the
+ * filter's builder. Its label says what is applied.
+ */
+export function ViewMenu({
   workspaceId,
   viewId,
   onView,
   filter,
   onFilter,
+  owner,
+  onOwner,
+  showCanceled,
+  onShowCanceled,
   ctx,
 }: {
   workspaceId: string;
-  /** The saved view picked (or ALL_ISSUES); kept by the screen, so it outlives the bar. */
+  /** The saved view picked (or ALL_ISSUES); kept by the screen, so it outlives the menu. */
   viewId: string;
   onView: (viewId: string) => void;
   filter: IssueFilter;
   onFilter: (filter: IssueFilter) => void;
+  owner: Owner;
+  onOwner: (owner: Owner) => void;
+  showCanceled: boolean;
+  onShowCanceled: (show: boolean) => void;
   ctx: Ctx;
 }) {
   const t = useMessages("work");
@@ -376,29 +408,56 @@ export function ViewBar({
     const view = views.data?.find((each: IssueView) => each.id === id);
     onFilter(view === undefined ? EMPTY_FILTER : view.filter);
   };
+  const applied = active?.name ?? (count > 0 ? t("filter.titleCount", { count }) : t("views.all"));
+  const label = owner === "all" ? applied : `${applied} · ${t(`tracker.owner.${owner}`)}`;
 
   return (
-    <div className="work-views">
-      <Select className="work-views__pick" aria-label={t("views.label")} value={viewId} onValueChange={pick}>
-        <SelectItem value={ALL_ISSUES}>{t("views.all")}</SelectItem>
-        {(views.data ?? []).map((view) => (
-          <SelectItem key={view.id} value={view.id}>
-            {view.shared ? `${view.name} · ${t("views.sharedTag")}` : view.name}
-          </SelectItem>
-        ))}
-      </Select>
-      <Button
-        icon={<SlidersHorizontal size={14} />}
-        variant={count > 0 ? "primary" : "secondary"}
-        onClick={() => setOpen(true)}
-      >
-        {count > 0 ? t("filter.titleCount", { count }) : t("filter.title")}
-      </Button>
-      {count > 0 && (
-        <Button variant="ghost" onClick={() => pick(ALL_ISSUES)}>
-          {t("filter.clear")}
-        </Button>
-      )}
+    <>
+      <Menu>
+        <MenuTrigger asChild>
+          <Button variant="quiet" icon={<SlidersHorizontal size={16} />} className="work-bar__views">
+            {label}
+          </Button>
+        </MenuTrigger>
+        <MenuContent align="end" className="work-views">
+          <MenuLabel>{t("views.label")}</MenuLabel>
+          <MenuRadioGroup value={viewId} onValueChange={pick}>
+            <MenuRadioItem value={ALL_ISSUES}>{t("views.all")}</MenuRadioItem>
+            {(views.data ?? []).map((view) => (
+              <MenuRadioItem key={view.id} value={view.id}>
+                {view.shared ? `${view.name} · ${t("views.sharedTag")}` : view.name}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+          <MenuSeparator />
+          <MenuLabel>{t("tracker.owner")}</MenuLabel>
+          <MenuRadioGroup
+            value={owner}
+            onValueChange={(value) => onOwner(OWNERS.find((each) => each === value) ?? "all")}
+          >
+            {OWNERS.map((each) => (
+              <MenuRadioItem key={each} value={each}>
+                {t(`tracker.owner.${each}`)}
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+          <MenuSeparator />
+          <MenuItem icon={<SlidersHorizontal size={16} />} onSelect={() => setOpen(true)}>
+            {t("filter.edit")}
+          </MenuItem>
+          {count > 0 && (
+            <MenuItem icon={<X size={16} />} onSelect={() => pick(ALL_ISSUES)}>
+              {t("filter.clear")}
+            </MenuItem>
+          )}
+          <MenuItem
+            icon={showCanceled ? <EyeOff size={16} /> : <Eye size={16} />}
+            onSelect={() => onShowCanceled(!showCanceled)}
+          >
+            {showCanceled ? t("tracker.hideCanceled") : t("tracker.showCanceled")}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
       {open && (
         <Dialog open onOpenChange={(next) => !next && setOpen(false)}>
           <DialogContent
@@ -472,6 +531,6 @@ export function ViewBar({
           </DialogContent>
         </Dialog>
       )}
-    </div>
+    </>
   );
 }

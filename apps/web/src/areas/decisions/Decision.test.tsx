@@ -30,14 +30,12 @@ describe("an item's page, by kind", () => {
   test("an approval shows the exact effect, its class, and approve or reject", async () => {
     await openItem("dec_approval");
     expect(screen.getByRole("heading", { level: 1, name: "Post in #print-queue" })).toBeDefined();
-    expect(screen.getByRole("meter", { name: "Effect" }).getAttribute("aria-valuenow")).toBe("2");
-    const effect = within(await screen.findByRole("region", { name: "What would happen" }));
+    expect(screen.getByText("Acts outside the workspace")).toBeDefined();
+    const effect = within(await screen.findByRole("group", { name: "What would happen" }));
     expect(effect.getByText("post_message")).toBeDefined();
     expect(effect.getByText("The Hartley proofs are ready for pickup.")).toBeDefined();
-    expect(await screen.findByRole("button", { name: "Approve" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Reject" })).toBeDefined();
-    // The sidebar has an area of that name too: this one is the item's own link.
-    expect(within(screen.getByRole("main")).getByRole("link", { name: "Approvals" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Approve post" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Refuse" })).toBeDefined();
   });
 
   test("A3: a waiting approval shows why the gate asks, the run's risk flags and a misleading link", async () => {
@@ -58,23 +56,28 @@ describe("an item's page, by kind", () => {
           },
         })),
     });
-    const effect = within(await screen.findByRole("region", { name: "What would happen" }));
-    const gate = within(effect.getByRole("region", { name: "Why it needs you" }));
-    expect(gate.getByText("The run read outside content and wants to send something outside.")).toBeDefined();
+    const effect = within(await screen.findByRole("group", { name: "What would happen" }));
+    // The first reason is the head's "why it stopped"; the risk flags follow in a group of their own.
+    expect(
+      await screen.findByText("The run read outside content and wants to send something outside."),
+    ).toBeDefined();
+    const gate = within(screen.getByRole("group", { name: "Why it needs you" }));
     expect(gate.getByText("Read outside content: hartley.example/brief")).toBeDefined();
     expect(gate.getByText("Acts outside: post_message")).toBeDefined();
-    const misleading = effect
-      .getByText("hartley.example/proofs → https://elsewhere.example/login")
-      .closest("li");
+    const misleading = effect.getByText(
+      "hartley.example/proofs → https://elsewhere.example/login",
+    ).parentElement;
     expect(misleading?.getAttribute("data-misleading")).toBe("true");
     expect(
       within(misleading as HTMLElement).getByText("The text shows one address and the link goes to another."),
     ).toBeDefined();
     expect(
-      effect.getByText("hartley.example/pickup").closest("li")?.getAttribute("data-misleading"),
-    ).toBeNull();
+      effect.getByText("hartley.example/pickup").parentElement?.getAttribute("data-misleading") === null,
+    ).toBe(true);
     // What cannot be undone is approved with the danger button.
-    expect((await screen.findByRole("button", { name: "Approve" })).className).toContain("vr-button--danger");
+    expect((await screen.findByRole("button", { name: "Approve post" })).className).toContain(
+      "vr-button--danger",
+    );
   });
 
   test("A3: a command the policy stopped says what it deletes", async () => {
@@ -88,9 +91,8 @@ describe("an item's page, by kind", () => {
           },
         })),
     });
-    const gate = within(await screen.findByRole("region", { name: "Why it needs you" }));
     expect(
-      gate.getByText(
+      await screen.findByText(
         "The command deletes (/srv/proofs, /srv/archive). A delete the command reader recognizes asks a person.",
       ),
     ).toBeDefined();
@@ -101,22 +103,21 @@ describe("an item's page, by kind", () => {
     expect(screen.getByText("No rule covers this case")).toBeDefined();
     expect(screen.getByRole("textbox", { name: "Decision" })).toBeDefined();
     expect(screen.getByRole("group", { name: "Write it down" })).toBeDefined();
+    expect(screen.getByText("The refund policy says nothing about rush orders.")).toBeDefined();
     expect(screen.getByRole("link", { name: "Conversation" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/channel/ch_general`,
     );
-    expect(screen.getByRole("link", { name: "Sector" }).getAttribute("href")).toBe(
-      `/workspace/${WORKSPACE}/sectors/sec_print`,
+    expect(screen.getByRole("link", { name: "Process" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/processes`,
     );
-    // The sidebar has an area of that name too: this one is the item's own link.
-    expect(within(screen.getByRole("main")).getByRole("link", { name: "Processes" })).toBeDefined();
   });
 
   test("a process question offers its options only, when it takes no free answer", async () => {
     await openItem("dec_ask");
     expect(screen.getByText("A process step waits for your answer.")).toBeDefined();
-    expect(screen.getByRole("radio", { name: "Matte" })).toBeDefined();
-    expect(screen.getByRole("radio", { name: "Gloss" })).toBeDefined();
-    expect(screen.queryByRole("radio", { name: "Another answer" }) === null).toBe(true);
+    expect(screen.getByRole("button", { name: "Matte" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Gloss" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Your answer" }) === null).toBe(true);
     expect(screen.queryByRole("textbox", { name: "Decision" }) === null).toBe(true);
   });
 
@@ -127,7 +128,7 @@ describe("an item's page, by kind", () => {
         if (ask) ask.payload = { ...ask.payload, allowFreeText: true };
       },
     });
-    await app.user.click(screen.getByRole("radio", { name: "Another answer" }));
+    expect(screen.getByRole("button", { name: "Matte" })).toBeDefined();
     await app.user.type(screen.getByRole("textbox", { name: "Your answer" }), "Linen");
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "Linen" }));
@@ -135,13 +136,13 @@ describe("an item's page, by kind", () => {
 
   test("a debate between sectors shows the synthesis, the strongest objection and the sectors", async () => {
     await openItem("dec_debate");
-    const debate = within(screen.getByRole("region", { name: "The debate" }));
-    expect(debate.getByText("Take them, with a 30% surcharge.")).toBeDefined();
-    expect(debate.getByText("Strongest objection")).toBeDefined();
-    expect(debate.getByText("The night crew is already short.")).toBeDefined();
-    expect(await debate.findByText("Sales")).toBeDefined();
-    expect(screen.getByRole("radio", { name: "Accept the synthesis" })).toBeDefined();
-    expect(screen.getByRole("radio", { name: "Uphold the objection" })).toBeDefined();
+    expect(screen.getByText("Take them, with a 30% surcharge.")).toBeDefined();
+    expect(screen.getByText("Strongest objection")).toBeDefined();
+    expect(screen.getByText("The night crew is already short.")).toBeDefined();
+    const table = within(screen.getByRole("list", { name: "Sectors at the table" }));
+    expect(await table.findByText("Sales")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Accept the synthesis" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Uphold the objection" })).toBeDefined();
     expect(screen.getByRole("link", { name: "Debate" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/debates/deb_rush`,
     );
@@ -161,9 +162,9 @@ describe("an item's page, by kind", () => {
       },
     });
     expect(screen.queryByRole("link", { name: "Debate" }) === null).toBe(true);
-    expect(
-      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
-    ).toBe(`/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`);
+    expect(screen.getByRole("link", { name: "Process" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`,
+    );
     // An empty process id names no run: the link falls back to the processes list (G5).
     cleanup();
     await openItem("dec_gap", {
@@ -172,9 +173,9 @@ describe("an item's page, by kind", () => {
         if (gap) gap.payload = { ...gap.payload, processId: "" };
       },
     });
-    expect(
-      within(screen.getByRole("main")).getByRole("link", { name: "Processes" }).getAttribute("href"),
-    ).toBe(`/workspace/${WORKSPACE}/processes`);
+    expect(screen.getByRole("link", { name: "Process" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/processes`,
+    );
   });
 
   test("a process step's gap or objection offers approve or reject only (S1)", async () => {
@@ -186,12 +187,11 @@ describe("an item's page, by kind", () => {
             Object.assign(each, { subjectKind: "process_step", subjectId: "step_x", processRunId: "prun_7" });
         },
       });
-      expect(screen.getByRole("radio", { name: "Approve: the step goes on" })).toBeDefined();
-      expect(screen.getByRole("radio", { name: "Reject: the step stops" })).toBeDefined();
+      expect(screen.getByRole("button", { name: "Approve step" })).toBeDefined();
+      expect(screen.getByRole("button", { name: "Refuse" })).toBeDefined();
       expect(screen.queryByRole("textbox", { name: "Decision" }) === null).toBe(true);
-      expect(screen.queryByRole("radio", { name: "Accept the synthesis" }) === null).toBe(true);
-      await app.user.click(screen.getByRole("radio", { name: "Approve: the step goes on" }));
-      await app.user.click(screen.getByRole("button", { name: "Decide" }));
+      expect(screen.queryByRole("button", { name: "Accept the synthesis" }) === null).toBe(true);
+      await app.user.click(screen.getByRole("button", { name: "Approve step" }));
       await waitFor(() => expect(state.resolved.at(-1)?.body).toMatchObject({ choice: "approve" }));
       cleanup();
     }
@@ -201,17 +201,36 @@ describe("an item's page, by kind", () => {
     await openItem("dec_premise");
     expect(screen.getByText("What the data shows now")).toBeDefined();
     expect(screen.getByText("Tinta Sul stopped selling cyan in October.")).toBeDefined();
-    expect(screen.getByRole("radio", { name: "The page needs updating" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Update the page" })).toBeDefined();
   });
 
   test("a promotion conflict lists the pages it conflicts with", async () => {
     await openItem("dec_promote");
-    const conflicts = within(screen.getByRole("region", { name: "Conflicts found when promoting" }));
-    expect(conflicts.getByText("Old press rules")).toBeDefined();
-    expect(conflicts.getByText("Says to oil the rollers daily")).toBeDefined();
-    expect(conflicts.getByText("Checked on version 2 of the page.")).toBeDefined();
+    // One conflict: the head names it and says why. More would get a group listing them all.
+    expect(screen.getByText("Old press rules")).toBeDefined();
+    expect(screen.getByText("Says to oil the rollers daily")).toBeDefined();
+    expect(screen.getByText("Version checked")).toBeDefined();
+    expect(screen.queryByRole("group", { name: "Conflicts found when promoting" }) === null).toBe(true);
+    cleanup();
+    await openItem("dec_promote", {
+      setup: ({ state }) => {
+        const promote = state.items.find((each) => each.id === "dec_promote");
+        if (promote)
+          promote.payload = {
+            ...promote.payload,
+            conflicts: [
+              { pageId: "pg_old", title: "Old press rules", reason: "Says to oil the rollers daily" },
+              { pageId: "pg_ink", title: "Ink suppliers", reason: "Names a supplier that closed" },
+            ],
+          };
+      },
+    });
+    expect(screen.getByText("Old press rules and 1 more")).toBeDefined();
+    const all = within(screen.getByRole("group", { name: "Conflicts found when promoting" }));
+    expect(all.getByText("Ink suppliers")).toBeDefined();
+    expect(all.getByText("Names a supplier that closed")).toBeDefined();
     // No sector: no precedent to keep.
-    expect(screen.getByRole("checkbox", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
+    expect(screen.getByRole("switch", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
   });
 
   test("a desk handoff links to the conversation and writes nothing down", async () => {
@@ -220,7 +239,7 @@ describe("an item's page, by kind", () => {
     expect(screen.getByRole("link", { name: "Desk conversation" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/desk/dconv_1`,
     );
-    expect(screen.getByRole("radio", { name: "I'm handling it" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "I'm handling it" })).toBeDefined();
     expect(screen.queryByRole("group", { name: "Write it down" }) === null).toBe(true);
   });
 });
@@ -229,7 +248,7 @@ describe("deciding", () => {
   test("approving sends the hash of the effect shown", async () => {
     const { app, state } = await openItem("dec_approval");
     await app.user.type(await screen.findByRole("textbox", { name: "Note" }), "Go ahead");
-    await app.user.click(screen.getByRole("button", { name: "Approve" }));
+    await app.user.click(screen.getByRole("button", { name: "Approve post" }));
     await waitFor(() =>
       expect(state.resolved.at(-1)).toEqual({
         decisionId: "dec_approval",
@@ -237,12 +256,12 @@ describe("deciding", () => {
       }),
     );
     expect(await screen.findByText("Outcome")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Approve" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Approve post" }) === null).toBe(true);
   });
 
   test("rejecting runs nothing, so it sends no hash", async () => {
     const { app, state } = await openItem("dec_approval");
-    await app.user.click(await screen.findByRole("button", { name: "Reject" }));
+    await app.user.click(await screen.findByRole("button", { name: "Refuse" }));
     await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "reject" }));
   });
 
@@ -250,7 +269,7 @@ describe("deciding", () => {
     const { app, state } = await openItem("dec_approval", {
       setup: ({ state }) => state.hashes.set("apr_post", "hash_post_2"),
     });
-    await app.user.click(await screen.findByRole("button", { name: "Approve" }));
+    await app.user.click(await screen.findByRole("button", { name: "Approve post" }));
     const callout = await screen.findByRole("alert");
     expect(within(callout).getByText("This item changed since you opened it")).toBeDefined();
     expect(
@@ -270,10 +289,9 @@ describe("deciding", () => {
 
   test("an item someone else decided first is a 409 too, not a silent failure", async () => {
     const { app, state } = await openItem("dec_ask");
-    await app.user.click(screen.getByRole("radio", { name: "Gloss" }));
     const ask = state.items.find((each) => each.id === "dec_ask");
     if (ask) ask.status = "resolved";
-    await app.user.click(screen.getByRole("button", { name: "Decide" }));
+    await app.user.click(screen.getByRole("button", { name: "Gloss" }));
     const callout = await screen.findByRole("alert");
     expect(
       within(callout).getByText("Someone already decided this. Reload to see the outcome."),
@@ -282,13 +300,13 @@ describe("deciding", () => {
 
   test("a process question takes the picked option", async () => {
     const { app, state } = await openItem("dec_ask");
-    await app.user.click(screen.getByRole("button", { name: "Decide" }));
-    expect(await screen.findByText("Pick or write an answer first.")).toBeDefined();
-    expect(state.resolved.length).toBe(0);
-    await app.user.click(screen.getByRole("radio", { name: "Gloss" }));
-    await app.user.click(screen.getByRole("button", { name: "Decide" }));
-    await waitFor(() => expect(state.resolved.at(-1)?.body).toEqual({ choice: "Gloss" }));
-    expect(await screen.findByText("Gloss", { selector: "dd" })).toBeDefined();
+    await app.user.type(screen.getByRole("textbox", { name: "Note" }), "Thicker stock");
+    await app.user.click(screen.getByRole("button", { name: "Gloss" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)?.body).toEqual({ choice: "Gloss", note: "Thicker stock" }),
+    );
+    const outcome = within(await screen.findByRole("group", { name: "Outcome" }));
+    expect(outcome.getByText("Gloss")).toBeDefined();
   });
 
   test("S4/A5: Reload reads the approval again, so the next approve sends the effect's current hash", async () => {
@@ -296,7 +314,7 @@ describe("deciding", () => {
       setup: ({ state }) => state.hashes.set("apr_post", "hash_post_2"),
     });
     const { app, state } = fake;
-    await app.user.click(await screen.findByRole("button", { name: "Approve" }));
+    await app.user.click(await screen.findByRole("button", { name: "Approve post" }));
     const callout = await screen.findByRole("alert");
     // The request was edited meanwhile: the server now holds the new hash.
     editApproval(fake, (approval) => ({ ...approval, payloadHash: "hash_post_2" }));
@@ -306,7 +324,7 @@ describe("deciding", () => {
       expect(app.server.calls.filter((call) => call.method === "getApproval").length).toBeGreaterThan(reads),
     );
     await waitFor(() => expect(screen.queryByRole("alert") === null).toBe(true));
-    await app.user.click(screen.getByRole("button", { name: "Approve" }));
+    await app.user.click(screen.getByRole("button", { name: "Approve post" }));
     await waitFor(() => expect(state.resolved.at(-1)?.body.payloadHash).toBe("hash_post_2"));
     expect(await screen.findByText("Outcome")).toBeDefined();
   });
@@ -377,14 +395,14 @@ describe("who answers", () => {
       role: "lead" as const,
       createdAt: "2026-11-01T00:00:00Z",
     };
-    const { app } = await openItem("dec_debate", {
+    await openItem("dec_debate", {
       as: "usr_iris",
       setup: ({ state }) => state.members.push(lead),
     });
     expect(
       await screen.findByText("Only the sector's leads and workspace admins decide this."),
     ).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Decide" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Accept the synthesis" }) === null).toBe(true);
     cleanup();
     // The same debate kept to the lead's own sector is theirs to answer.
     await openItem("dec_debate", {
@@ -395,10 +413,10 @@ describe("who answers", () => {
         if (debate) debate.payload = { ...debate.payload, sectors: ["sec_print"] };
       },
     });
-    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Accept the synthesis" })).toBeDefined();
     cleanup();
     await openItem("dec_debate");
-    expect(await screen.findByRole("button", { name: "Decide" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Accept the synthesis" })).toBeDefined();
   });
 
   test("a lead of the item's sector answers it", async () => {
@@ -418,7 +436,7 @@ describe("who answers", () => {
   test("an approval is decided by its agent's owner only", async () => {
     await openItem("dec_approval", { as: "usr_iris" });
     expect(await screen.findByText("Only the agent's owner decides this request.")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Approve" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Approve post" }) === null).toBe(true);
   });
 
   test("a closed item reads only, with who decided, the answer and what was written", async () => {
@@ -439,7 +457,7 @@ describe("who answers", () => {
           });
       },
     });
-    const outcome = within(screen.getByRole("region", { name: "Outcome" }));
+    const outcome = within(screen.getByRole("group", { name: "Outcome" }));
     expect(await outcome.findByText(/^Decided by Ana Beatriz Souza/)).toBeDefined();
     expect(outcome.getByText("Refund half")).toBeDefined();
     expect(outcome.getByText("Rush jobs share the risk")).toBeDefined();

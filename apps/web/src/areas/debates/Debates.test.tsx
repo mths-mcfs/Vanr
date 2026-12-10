@@ -9,7 +9,23 @@ import { usdText } from "./shared.tsx";
 const WORKSPACE = "workspace_birchwood";
 const LIST = `/workspace/${WORKSPACE}/debates`;
 
-const article = (name: string) => screen.queryByRole("article", { name });
+const METRICS = `${LIST}?view=metrics`;
+
+/** A debate's row: a link named by its question, its sectors and its state. */
+const link = (question: string) =>
+  screen.queryAllByRole("link").find((each) => each.textContent?.startsWith(question)) ?? null;
+const row = (list: ReturnType<typeof within>, question: string) => {
+  const found = list.getAllByRole("link").find((each: HTMLElement) => each.textContent?.startsWith(question));
+  if (found === undefined) throw new Error(`no row for ${question}`);
+  return found;
+};
+
+/** A figure of the numbers: the value its row shows beside the label. */
+async function figure(label: string): Promise<string | undefined> {
+  const numbers = within(await screen.findByRole("list", { name: "How debates went in the last 90 days" }));
+  const item = numbers.getAllByRole("listitem").find((each) => each.textContent?.startsWith(label));
+  return item?.textContent?.slice(label.length);
+}
 
 /**
  * A fake server with the workspace's sectors (Print, which Íris leads and Jonas is in; Support, paused; Shipping;
@@ -29,51 +45,41 @@ const refresh = (app: Awaited<ReturnType<typeof renderApp>>) =>
   });
 
 describe("the debates", () => {
-  test("what needs the person and what is being argued come first, and are not listed again", async () => {
+  test("running first, what waits on the person at the top, then the concluded with how they ended", async () => {
     await renderApp({ path: LIST, signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "Debates" });
-    const you = within(screen.getByRole("region", { name: "Needs you (1)" }));
-    const paper = within(you.getByRole("article", { name: "Which paper supplier do we keep?" }));
-    expect(paper.getByText("Your turn")).toBeDefined();
-    expect(paper.getByText("Round 1 of 2")).toBeDefined();
-    expect(paper.getByText("Ana Beatriz Souza, waited on")).toBeDefined();
-    const live = within(screen.getByRole("region", { name: "Being argued now (1)" }));
-    const ink = within(live.getByRole("article", { name: "Should we switch to refillable ink?" }));
-    expect(ink.getByText("Opening answers, still sealed")).toBeDefined();
-    expect(ink.getByText("Tally, thinking")).toBeDefined();
-    const rest = within(screen.getByRole("list", { name: "Everything else" }));
-    // While blind, the row never says which agent got stuck: that would give away its letter.
-    const hours = within(rest.getByRole("article", { name: "Do we open on Saturdays?" }));
-    expect(hours.getByText("A participant is taking longer than expected")).toBeDefined();
-    expect(hours.queryByText(/Stuck on/) === null).toBe(true);
-    expect(rest.queryByRole("article", { name: "Which paper supplier do we keep?" }) === null).toBe(true);
-    // A finished debate is not in the ongoing view.
-    expect(article("Which logo goes on the new sign?") === null).toBe(true);
+    const running = within(await screen.findByRole("list", { name: "Running" }));
+    const rows = running.getAllByRole("link");
+    // Ana's turn comes first, in amber words: "Your turn".
+    expect(rows[0]?.textContent).toContain("Which paper supplier do we keep?");
+    expect(within(rows[0] as HTMLElement).getByText("Your turn")).toBeDefined();
+    expect(within(row(running, "Should we switch to refillable ink?")).getByText("Arguing")).toBeDefined();
+    // Íris opened the stuck one: it says stuck, and the reason waits on its page.
+    expect(within(row(running, "Do we open on Saturdays?")).getByText("Stuck")).toBeDefined();
+    expect(running.queryByText(/Which logo/) === null).toBe(true);
+    const concluded = within(screen.getByRole("list", { name: "Concluded" }));
+    expect(
+      within(row(concluded, "Which logo goes on the new sign?")).getByText("Verdict accepted"),
+    ).toBeDefined();
   });
 
-  test("the views and the search list one result without groups", async () => {
+  test("the search narrows both groups, and the more menu keeps only the debates the person takes part in", async () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("tab", { name: "Finished" }));
-    const logo = within(await screen.findByRole("article", { name: "Which logo goes on the new sign?" }));
-    expect(logo.getByText("Concluded")).toBeDefined();
-    expect(article("Should we switch to refillable ink?") === null).toBe(true);
-    expect(screen.queryByRole("region", { name: "Needs you (1)" }) === null).toBe(true);
-
-    await app.user.click(screen.getByRole("tab", { name: "Ongoing" }));
+    await screen.findByRole("list", { name: "Running" });
     // A participant's name finds the debates they sit at.
     await app.user.type(screen.getByRole("searchbox", { name: "Find a debate" }), "tally");
-    await waitFor(() => expect(article("Which paper supplier do we keep?") === null).toBe(true));
-    expect(screen.getByRole("article", { name: "Should we switch to refillable ink?" })).toBeDefined();
+    await waitFor(() => expect(link("Which paper supplier do we keep?") === null).toBe(true));
+    expect(link("Should we switch to refillable ink?") !== null).toBe(true);
+    expect(screen.queryByRole("list", { name: "Concluded" }) === null).toBe(true);
     await app.user.type(screen.getByRole("searchbox", { name: "Find a debate" }), "zzz");
-    expect(await screen.findByText("Nothing matches. Clear the search or pick another view.")).toBeDefined();
-  });
+    expect(await screen.findByText("Nothing matches. Clear the search or show all debates.")).toBeDefined();
+    await app.user.clear(screen.getByRole("searchbox", { name: "Find a debate" }));
 
-  test("yours: the debates the person opened or sits at", async () => {
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
-    await app.user.click(await screen.findByRole("tab", { name: "Yours" }));
-    await screen.findByRole("article", { name: "Which logo goes on the new sign?" });
-    expect(screen.getByRole("article", { name: "Which paper supplier do we keep?" })).toBeDefined();
-    expect(article("Do we open on Saturdays?") === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Only the ones I take part in" }));
+    await waitFor(() => expect(app.address()).toContain("mine=1"));
+    await waitFor(() => expect(link("Do we open on Saturdays?") === null).toBe(true));
+    expect(link("Which logo goes on the new sign?") !== null).toBe(true);
+    expect(link("Which paper supplier do we keep?") !== null).toBe(true);
   });
 
   test("a debate in a channel the person doesn't read is not there, nor counted", async () => {
@@ -102,30 +108,27 @@ describe("the debates", () => {
       }),
     );
     const app = await renderApp({ path: LIST, signedInAs: "usr_iris", server });
-    await app.user.click(await screen.findByRole("tab", { name: "Finished" }));
-    await screen.findByRole("article", { name: "Which logo goes on the new sign?" });
-    expect(article("Do we sell the shop?") === null).toBe(true);
-    await app.user.click(screen.getByText("How debates went in the last 90 days"));
-    const figures = await screen.findByText("Concluded", { selector: "dt" });
-    expect(figures.nextElementSibling?.textContent).toBe("1");
+    const concluded = within(await screen.findByRole("list", { name: "Concluded" }));
+    expect(concluded.getByRole("link", { name: /Which logo goes on the new sign\?/ })).toBeDefined();
+    expect(link("Do we sell the shop?") === null).toBe(true);
+    await app.user.click(screen.getByRole("link", { name: "How debates went in the last 90 days" }));
+    expect(await figure("Concluded")).toBe("1");
   });
 
   test("the numbers show spend only to who may see it", async () => {
-    const asOwner = await renderApp({ path: LIST, signedInAs: "usr_ana" });
-    await asOwner.user.click(await screen.findByText("How debates went in the last 90 days"));
+    const asOwner = await renderApp({ path: METRICS, signedInAs: "usr_ana" });
     expect(await screen.findByText("Average cost per debate")).toBeDefined();
     expect(screen.getByText("$0.0123")).toBeDefined();
     asOwner.unmount();
 
-    const asMember = await renderApp({ path: LIST, signedInAs: "usr_iris" });
-    await asMember.user.click(await screen.findByText("How debates went in the last 90 days"));
+    await renderApp({ path: METRICS, signedInAs: "usr_iris" });
     await screen.findByText("Verdict accepted");
     expect(screen.queryByText("Average cost per debate") === null).toBe(true);
   });
 
   test("the numbers are written in the person's language, and count what moved", async () => {
     const server = newServer();
-    const logo = server.debates.debates.find((row) => row.id === "deb_logo");
+    const logo = server.debates.debates.find((each) => each.id === "deb_logo");
     if (logo === undefined) throw new Error("the seed has no logo debate");
     logo.posts = [
       server.debates.post("pst_a", 1, { type: "agent", id: "agt_ledger" }, "B", "Convinced.", {
@@ -137,30 +140,29 @@ describe("the debates", () => {
       server.debates.debates.push(
         server.debates.make(WORKSPACE, { id: `deb_old${n}`, title: `Old ${n}`, status: "done", phase: null }),
       );
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByText("How debates went in the last 90 days"));
-    const settled = await screen.findByText("Concluded", { selector: "dt" });
-    expect(settled.nextElementSibling?.textContent).toBe("1,234");
+    await renderApp({ path: METRICS, signedInAs: "usr_ana", server });
+    expect(await figure("Concluded")).toBe("1,234");
     expect(screen.getByText("1 of 1 challenged")).toBeDefined();
   });
 
   test("the numbers that did not load say so and load on retry", async () => {
     const server = newServer();
     server.force("listDebateMetrics", { kind: "error", status: 503, code: "unavailable" }, 4);
-    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByText("How debates went in the last 90 days"));
+    const app = await renderApp({ path: METRICS, signedInAs: "usr_ana", server });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent?.includes("The numbers could not be loaded")).toBe(true);
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Verdict accepted")).toBeDefined();
   });
 
-  test("no debates yet: an invitation to start one", async () => {
+  test("no debates yet: one sentence and the way to start one", async () => {
     const server = newServer();
     server.debates.debates = [];
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
-    expect(await screen.findByText("No debates yet")).toBeDefined();
-    expect(screen.getAllByRole("button", { name: "Start a debate" }).length).toBeGreaterThan(0);
+    expect(
+      await screen.findByText("No debates yet. Ask a question and pick the sectors that argue it."),
+    ).toBeDefined();
+    expect(screen.getByRole("button", { name: "Start a debate" })).toBeDefined();
   });
 
   test("a list that did not load says so and loads on retry", async () => {
@@ -169,13 +171,13 @@ describe("the debates", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The debates could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("article", { name: "Which paper supplier do we keep?" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: /Which paper supplier do we keep\?/ })).toBeDefined();
   });
 
   test("a debate that changes elsewhere shows here without a reload", async () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
-    await screen.findByRole("article", { name: "Should we switch to refillable ink?" });
-    const ink = app.server.debates.debates.find((row) => row.id === "deb_ink");
+    const running = within(await screen.findByRole("list", { name: "Running" }));
+    const ink = app.server.debates.debates.find((each) => each.id === "deb_ink");
     if (ink === undefined) throw new Error("the seed has no ink debate");
     Object.assign(ink, {
       status: "stalled",
@@ -183,8 +185,10 @@ describe("the debates", () => {
       stallInfo: { agentId: "agt_tally", pseudonym: null, reason: "Out of time", round: 0 },
     });
     await act(async () => app.server.emit(WORKSPACE, { type: "debate.updated", debateId: "deb_ink" }));
-    expect(await screen.findByText("A participant is taking longer than expected")).toBeDefined();
-    expect(screen.getAllByText("A participant is taking longer than expected").length).toBe(2);
+    // Ana opened the ink debate: now it is stuck and waits on her.
+    await waitFor(() =>
+      expect(within(row(running, "Should we switch to refillable ink?")).getByText("Stuck")).toBeDefined(),
+    );
   });
 });
 
@@ -193,21 +197,31 @@ describe("starting a debate", () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(dialog.getByText("Pick a sector to see what this can cost.")).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    expect(form.getByText("Pick a sector to see what this can cost.")).toBeDefined();
     // No agent is offered: sectors sit at the table, and the Principal Agent sums it up.
-    expect(dialog.queryByRole("checkbox", { name: "Scout" }) === null).toBe(true);
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Do we print on recycled paper?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Shipping" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Print" }));
-    expect(dialog.getByRole("checkbox", { name: "1. Shipping" })).toBeDefined();
-    expect(dialog.getByRole("checkbox", { name: "2. Print" })).toBeDefined();
-    await app.user.click(dialog.getByRole("checkbox", { name: "Íris Valença" }));
-    expect(dialog.getByRole("checkbox", { name: "3. Íris Valença" })).toBeDefined();
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Rounds of challenge" }), "2 rounds");
+    expect(form.queryByRole("switch", { name: "Scout" }) === null).toBe(true);
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Do we print on recycled paper?");
+    await app.user.click(await form.findByRole("switch", { name: "Shipping" }));
+    await app.user.click(form.getByRole("switch", { name: "Print" }));
+    expect(form.getByRole("switch", { name: "1. Shipping" })).toBeDefined();
+    expect(form.getByRole("switch", { name: "2. Print" })).toBeDefined();
+    await app.user.click(form.getByRole("switch", { name: "Íris Valença" }));
+    expect(form.getByRole("switch", { name: "3. Íris Valença" })).toBeDefined();
+    // How it runs is one row: its settings open as a sub-view of the form, and what was typed stays.
+    const runs = form.getByRole("link", { name: /^How it runs/ });
+    expect(runs.textContent).toContain("A decision, default rounds");
+    await app.user.click(runs);
+    await chooseOption(app, await form.findByRole("combobox", { name: "Rounds of challenge" }), "2 rounds");
+    await app.user.click(screen.getByRole("link", { name: "Start a debate" }));
+    expect(((await form.findByRole("textbox", { name: /^Question/ })) as HTMLInputElement).value).toBe(
+      "Do we print on recycled paper?",
+    );
+    expect(form.getByRole("switch", { name: "1. Shipping" }).getAttribute("aria-checked")).toBe("true");
+    expect(form.getByRole("link", { name: /^How it runs/ }).textContent).toContain("A decision, 2 rounds");
     // The owner sees the ceiling in dollars: 2 sectors × 3 rounds + the synthesis.
-    expect(await dialog.findByText("At most 7 model calls, up to $0.2975")).toBeDefined();
-    await app.user.click(dialog.getByRole("button", { name: "Start" }));
+    expect(await form.findByText("At most 7 model calls, up to $0.2975")).toBeDefined();
+    await app.user.click(form.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const made = app.server.debates.debates.at(-1);
     expect(made?.title).toBe("Do we print on recycled paper?");
@@ -232,26 +246,26 @@ describe("starting a debate", () => {
     const { server, sectors } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
-    expect(await dialog.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    await app.user.click(form.getByRole("switch", { name: "Shipping" }));
+    expect(await form.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
     const shipping = sectors.sectors.find((sector) => sector.id === "sec_shipping");
     if (shipping === undefined) throw new Error("the seed has no Shipping");
     shipping.archivedAt = "2026-11-14T12:00:00.000Z";
     await refresh(app);
-    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Shipping/ }) === null).toBe(true));
-    expect(dialog.getByText("Shipping is no longer available and was taken off the table.")).toBeDefined();
+    await waitFor(() => expect(form.queryByRole("switch", { name: /Shipping/ }) === null).toBe(true));
+    expect(form.getByText("Shipping is no longer available and was taken off the table.")).toBeDefined();
     // Only Print is left at the table: the ceiling and what is sent drop Shipping.
-    expect(await dialog.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
+    expect(await form.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
     // Shipping coming back doesn't bring the pick back: it stays off the table until picked again.
     shipping.archivedAt = null;
     await refresh(app);
-    const back = await dialog.findByRole("checkbox", { name: "Shipping" });
+    const back = await form.findByRole("switch", { name: "Shipping" });
     expect(back.getAttribute("aria-checked")).toBe("false");
-    expect(dialog.getByRole("checkbox", { name: "1. Print" })).toBeDefined();
-    await app.user.click(dialog.getByRole("button", { name: "Start" }));
+    expect(form.getByRole("switch", { name: "1. Print" })).toBeDefined();
+    await app.user.click(form.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     expect(app.server.debates.debates.at(-1)?.sectorIds).toEqual(["sec_print"]);
   });
@@ -265,46 +279,44 @@ describe("starting a debate", () => {
       sectors.sectors.push({ ...base, id: `sec_${name.toLowerCase()}`, name, slug: name.toLowerCase() });
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which tree?");
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which tree?");
     for (const name of ["Shipping", "Print", ...names])
-      await app.user.click(await dialog.findByRole("checkbox", { name }));
+      await app.user.click(await form.findByRole("switch", { name }));
     // Shipping leaves while the form is open, and a ninth sector takes its place.
     base.archivedAt = "2026-11-14T12:00:00.000Z";
     await refresh(app);
-    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Shipping/ }) === null).toBe(true));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Support" }));
-    expect(dialog.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
+    await waitFor(() => expect(form.queryByRole("switch", { name: /Shipping/ }) === null).toBe(true));
+    await app.user.click(form.getByRole("switch", { name: "Support" }));
+    expect(form.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
     // Shipping comes back, but not picked: it left the table and stays off it, so the table stays at eight.
     base.archivedAt = null;
     await refresh(app);
-    const back = await dialog.findByRole("checkbox", { name: "Shipping" });
+    const back = await form.findByRole("switch", { name: "Shipping" });
     expect(back.getAttribute("aria-checked")).toBe("false");
     expect(back.hasAttribute("disabled")).toBe(true);
-    expect(dialog.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
+    expect(form.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
   });
 
   test("a person removed from the workspace leaves the table, and the order closes up", async () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    await app.user.click(await dialog.findByRole("checkbox", { name: /Íris/ }));
-    await app.user.click(await dialog.findByRole("checkbox", { name: /Tomás/ }));
-    expect(dialog.getByRole("checkbox", { name: "3. Tomás Eriksen" })).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    await app.user.click(await form.findByRole("switch", { name: /Íris/ }));
+    await app.user.click(await form.findByRole("switch", { name: /Tomás/ }));
+    expect(form.getByRole("switch", { name: "3. Tomás Eriksen" })).toBeDefined();
     const at = app.server.state.members.findIndex(
       (m) => m.workspaceId === WORKSPACE && m.userId === "usr_iris",
     );
     app.server.state.members.splice(at, 1);
     await refresh(app);
-    await waitFor(() => expect(dialog.queryByRole("checkbox", { name: /Íris/ }) === null).toBe(true));
-    expect(dialog.getByRole("checkbox", { name: "2. Tomás Eriksen" })).toBeDefined();
-    expect(
-      dialog.getByText("Íris Valença is no longer available and was taken off the table."),
-    ).toBeDefined();
-    await app.user.click(dialog.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(form.queryByRole("switch", { name: /Íris/ }) === null).toBe(true));
+    expect(form.getByRole("switch", { name: "2. Tomás Eriksen" })).toBeDefined();
+    expect(form.getByText("Íris Valença is no longer available and was taken off the table.")).toBeDefined();
+    await app.user.click(form.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const made = app.server.debates.debates.at(-1);
     expect(made?.userIds).toEqual(["usr_tomas"]);
@@ -318,42 +330,48 @@ describe("starting a debate", () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_iris", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
     // Íris leads Print: Shipping and Support aren't hers to seat.
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    expect(dialog.queryByRole("checkbox", { name: "Shipping" }) === null).toBe(true);
-    expect(dialog.queryByRole("checkbox", { name: "Support" }) === null).toBe(true);
-    expect(await dialog.findByText("At most 3 model calls")).toBeDefined();
-    expect(dialog.queryByText(/\$/) === null).toBe(true);
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    expect(form.queryByRole("switch", { name: "Shipping" }) === null).toBe(true);
+    expect(form.queryByRole("switch", { name: "Support" }) === null).toBe(true);
+    expect(await form.findByText("At most 3 model calls")).toBeDefined();
+    expect(form.queryByText(/\$/) === null).toBe(true);
   });
 
   test("wrong answers, cap and deadline hold the form, and say why", async () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    const start = dialog.getByRole("button", { name: "Start" });
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    const start = form.getByRole("button", { name: "Start" });
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
     expect(start.hasAttribute("disabled")).toBe(false);
 
-    await app.user.type(dialog.getByRole("textbox", { name: "Possible answers" }), "Laser\n Laser \n");
+    await app.user.click(form.getByRole("link", { name: /^How it runs/ }));
+    await app.user.type(await form.findByRole("textbox", { name: "Possible answers" }), "Laser\n Laser \n");
     expect(
-      dialog.getByText("Give 2 to 8 different answers of up to 200 characters each, or none."),
+      form.getByText("Give 2 to 8 different answers of up to 200 characters each, or none."),
     ).toBeDefined();
     expect(start.hasAttribute("disabled")).toBe(true);
-    await app.user.type(dialog.getByRole("textbox", { name: "Possible answers" }), "\nInkjet");
+    await app.user.type(form.getByRole("textbox", { name: "Possible answers" }), "\nInkjet");
     expect(start.hasAttribute("disabled")).toBe(false);
 
-    await app.user.type(dialog.getByRole("textbox", { name: "Spending cap (%)" }), "250");
-    expect(dialog.getByText("Use a number from 0.1 to 100.")).toBeDefined();
+    await app.user.type(form.getByRole("textbox", { name: "Spending cap (%)" }), "250");
+    expect(form.getByText("Use a number from 0.1 to 100.")).toBeDefined();
     expect(start.hasAttribute("disabled")).toBe(true);
-    await app.user.clear(dialog.getByRole("textbox", { name: "Spending cap (%)" }));
+    await app.user.clear(form.getByRole("textbox", { name: "Spending cap (%)" }));
 
-    const deadline = dialog.getByLabelText("Deadline");
+    const deadline = form.getByLabelText("Deadline");
     await app.user.type(deadline, "2020-01-01T10:00");
-    expect(dialog.getByText("Pick a moment in the future.")).toBeDefined();
+    expect(form.getByText("Pick a moment in the future.")).toBeDefined();
     expect(start.hasAttribute("disabled")).toBe(true);
+    // Back on the form, the row says something in it holds the start.
+    await app.user.click(screen.getByRole("link", { name: "Start a debate" }));
+    expect((await form.findByRole("link", { name: /^How it runs/ })).textContent).toContain(
+      "Something here needs fixing",
+    );
   });
 
   test("a refused start stays in the form with the server's reason", async () => {
@@ -361,12 +379,12 @@ describe("starting a debate", () => {
     server.force("createDebate", { kind: "error", status: 400, code: "debate.sector_repeated" }, 1);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    await app.user.click(dialog.getByRole("button", { name: "Start" }));
-    expect(await dialog.findByText("Seat each sector once.")).toBeDefined();
-    expect(dialog.getByRole("textbox", { name: /^Question/ })).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    await app.user.click(form.getByRole("button", { name: "Start" }));
+    expect(await form.findByText("Seat each sector once.")).toBeDefined();
+    expect(form.getByRole("textbox", { name: /^Question/ })).toBeDefined();
     expect(server.debates.debates.some((row) => row.title === "Which printer first?")).toBe(false);
   });
 
@@ -374,10 +392,10 @@ describe("starting a debate", () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    const start = dialog.getByRole("button", { name: "Start" });
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    const start = form.getByRole("button", { name: "Start" });
     // Both in the same tick: the button's pending state has not reached the screen yet.
     await act(async () => {
       fireEvent.click(start);
@@ -391,14 +409,14 @@ describe("starting a debate", () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_tomas", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(await dialog.findByText(/You aren't in any sector yet/)).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    expect(await form.findByText(/You aren't in any sector yet/)).toBeDefined();
     app.unmount();
     await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const admin = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(await admin.findByRole("checkbox", { name: "Print" })).toBeDefined();
-    expect(admin.queryByRole("checkbox", { name: "Wholesale" }) === null).toBe(true);
+    const admin = within(await screen.findByRole("form", { name: "Start a debate" }));
+    expect(await admin.findByRole("switch", { name: "Print" })).toBeDefined();
+    expect(admin.queryByRole("switch", { name: "Wholesale" }) === null).toBe(true);
   });
 
   test("the sectors that did not load say so and load on retry", async () => {
@@ -406,10 +424,10 @@ describe("starting a debate", () => {
     server.force("listSectors", { kind: "error", status: 503, code: "unavailable" }, 4);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(await dialog.findByText("The sectors could not be loaded")).toBeDefined();
-    await app.user.click(dialog.getAllByRole("button", { name: "Retry" })[0] as HTMLElement);
-    expect(await dialog.findByRole("checkbox", { name: "Print" })).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    expect(await form.findByText("The sectors could not be loaded")).toBeDefined();
+    await app.user.click(form.getAllByRole("button", { name: "Retry" })[0] as HTMLElement);
+    expect(await form.findByRole("switch", { name: "Print" })).toBeDefined();
   });
 
   test("money the server leaves out is never shown as zero", () => {
@@ -435,36 +453,38 @@ describe("starting a debate", () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    expect(await dialog.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    expect(await form.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
     const held = server.hold("estimateDebate");
-    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
-    expect(await dialog.findByText("Working out the cost…")).toBeDefined();
-    expect(dialog.queryByText("At most 3 model calls, up to $0.1275") === null).toBe(true);
+    await app.user.click(form.getByRole("switch", { name: "Shipping" }));
+    expect(await form.findByText("Working out the cost…")).toBeDefined();
+    expect(form.queryByText("At most 3 model calls, up to $0.1275") === null).toBe(true);
     held.release();
-    expect(await dialog.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
+    expect(await form.findByText("At most 5 model calls, up to $0.2125")).toBeDefined();
   });
 
   test("roles and the calibrated style go with the start, and a table with no sector debating can't start", async () => {
     const { server } = withSectors();
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Start a debate" }));
-    expect(dialog.getByText("Pick who sits at the table first.")).toBeDefined();
-    await app.user.type(dialog.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
-    await app.user.click(await dialog.findByRole("checkbox", { name: "Print" }));
-    await app.user.click(dialog.getByRole("checkbox", { name: "Shipping" }));
-    const start = dialog.getByRole("button", { name: "Start" });
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    // Nobody sits yet: there is no one to give a role to, so no roles group.
+    expect(form.queryAllByRole("heading", { name: "Roles" }).length).toBe(0);
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    await app.user.click(form.getByRole("switch", { name: "Shipping" }));
+    const start = form.getByRole("button", { name: "Start" });
 
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Print" }), "Devil's advocate");
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Shipping" }), "Devil's advocate");
-    expect(dialog.getByRole("alert").textContent).toBe("Keep at least one sector as a debater.");
+    await chooseOption(app, form.getByRole("combobox", { name: "Role of Print" }), "Devil's advocate");
+    await chooseOption(app, form.getByRole("combobox", { name: "Role of Shipping" }), "Devil's advocate");
+    expect(form.getByRole("alert").textContent).toBe("Keep at least one sector as a debater.");
     expect(start.hasAttribute("disabled")).toBe(true);
 
-    await chooseOption(app, dialog.getByRole("combobox", { name: "Shipping" }), "Debater");
-    expect(dialog.queryByText("Keep at least one sector as a debater.") === null).toBe(true);
-    await chooseOption(app, dialog.getByRole("combobox", { name: "How they argue" }), "Calibrated");
+    await chooseOption(app, form.getByRole("combobox", { name: "Role of Shipping" }), "Debater");
+    expect(form.queryByText("Keep at least one sector as a debater.") === null).toBe(true);
+    await app.user.click(form.getByRole("link", { name: /^How it runs/ }));
+    await chooseOption(app, await form.findByRole("combobox", { name: "How they argue" }), "Calibrated");
     await app.user.click(start);
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const call = app.server.calls.filter((each) => each.method === "createDebate").at(-1);

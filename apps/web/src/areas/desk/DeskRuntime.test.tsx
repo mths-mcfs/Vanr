@@ -927,7 +927,7 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
   });
 });
 
-describe("Desk conversation status chips", () => {
+describe("Desk conversation status", () => {
   const runtime = (r: Partial<T.DeskConversationRuntime>): T.DeskConversationRuntime => ({
     sectorId: null,
     sectorName: null,
@@ -942,7 +942,7 @@ describe("Desk conversation status chips", () => {
     return found;
   };
 
-  test("show the open handoff, the run started from the conversation and the sector, each linking to its page", async () => {
+  test("say the open handoff and the run started from the conversation, and the details name the sector, each linking to its page", async () => {
     const { server } = withDeskRuntime();
     conv(server, "conv_wa_1").runtime = runtime({
       sectorId: "sec_sales",
@@ -963,9 +963,13 @@ describe("Desk conversation status chips", () => {
     expect(handoff.getAttribute("href")).toBe(`/workspace/${WS}/decisions/dec_handoff`);
     const run = within(chips).getByRole("link", { name: "Orçamento: running" });
     expect(run.getAttribute("href")).toBe(`/workspace/${WS}/processes/prc_intake/runs/run_intake_1`);
-    const sectorLink = within(chips).getByRole("link", { name: "Sector: Vendas" });
-    expect(sectorLink.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
     expect(within(chips).queryByText("No sector · auto-reply paused") === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Details" }));
+    const details = await screen.findByRole("dialog", { name: "Conversation details" });
+    expect(within(details).getByRole("heading", { name: "Vendas" })).toBeDefined();
+    const sectorLink = within(details).getByRole("link", { name: /Vendas/ });
+    expect(sectorLink.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
+    await app.user.keyboard("{Escape}");
 
     // Another conversation, on an unbound bridge: auto-reply paused, and Camila's handoff is not its own.
     await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
@@ -973,30 +977,31 @@ describe("Desk conversation status chips", () => {
     const other = await screen.findByRole("list", { name: "Conversation status" });
     expect(within(other).getByText("No sector · auto-reply paused")).toBeDefined();
     expect(within(other).queryByText("Handed off to a person") === null).toBe(true);
-    expect(within(other).queryByText("Sector: Vendas") === null).toBe(true);
   });
 
-  test("pausing the sector or rebinding the bridge updates an open conversation's chips without a new message", async () => {
+  test("pausing the sector or rebinding the bridge updates an open conversation's status without a new message", async () => {
     const { server } = withDeskRuntime();
     const c = conv(server, "conv_wa_1");
     c.runtime = runtime({ sectorId: "sec_sales", sectorName: "Vendas" });
     await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
-    const chips = await screen.findByRole("list", { name: "Conversation status" });
-    await within(chips).findByRole("link", { name: "Sector: Vendas" });
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+    // A sector that answers as usual has nothing to say.
+    expect(screen.queryByRole("list", { name: "Conversation status" }) === null).toBe(true);
 
     await act(async () => {
       c.runtime = runtime({ sectorId: "sec_sales", sectorName: "Vendas", autoReplyStop: "sector_paused" });
       server.emit(WS, { type: "sector.updated", sectorId: "sec_sales" });
     });
+    const status = await screen.findByRole("list", { name: "Conversation status" });
     expect(
-      await within(chips).findByRole("link", { name: "Sector paused: Vendas · auto-reply stopped" }),
+      await within(status).findByRole("link", { name: "Sector paused: Vendas · auto-reply stopped" }),
     ).toBeDefined();
 
     await act(async () => {
       c.runtime = runtime({ autoReplyStop: "no_sector" });
       server.emit(WS, { type: "desk.bridge_updated", bridgeId: c.bridgeId });
     });
-    expect(await within(chips).findByText("No sector · auto-reply paused")).toBeDefined();
+    expect(await screen.findByText("No sector · auto-reply paused")).toBeDefined();
   });
 
   test("a paused or archived sector reads as stopped, with its name", async () => {

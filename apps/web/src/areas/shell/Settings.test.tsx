@@ -42,18 +42,28 @@ describe("the settings frame", () => {
 });
 
 describe("general settings", () => {
+  const value = (label: string) => (screen.getByLabelText(label) as HTMLInputElement).value;
+
   test("a member reads them but cannot change them", async () => {
-    await renderApp({ path: at("general"), signedInAs: "usr_iris" });
-    const name = await screen.findByLabelText("Name");
-    expect((name as HTMLInputElement).value).toBe("Birchwood Labs");
-    expect((name as HTMLInputElement).readOnly).toBe(true);
+    const app = await renderApp({ path: at("general"), signedInAs: "usr_iris" });
+    expect(await screen.findByRole("heading", { level: 3, name: "Birchwood Labs" })).toBeDefined();
     expect(screen.getByText("Only admins can change these settings.")).toBeDefined();
+    expect(screen.getByText("Europe/Lisbon")).toBeDefined();
+    expect(screen.queryByRole("button", { name: /^Birchwood Labs Only admins/ }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: /Time zone/ }) === null).toBe(true);
     expect(screen.getByRole("switch", { name: /Approval reviewer/ }).hasAttribute("disabled")).toBe(true);
-    expect(screen.queryByRole("button", { name: "Save" }) === null).toBe(true);
+    // The context opens to be read in full, with nothing to save.
+    await app.user.click(screen.getByRole("button", { name: /Context for the agent/ }));
+    const dialog = await screen.findByRole("dialog", { name: "What the agent knows about this workspace" });
+    expect((within(dialog).getByLabelText("Context for the agent") as HTMLTextAreaElement).readOnly).toBe(
+      true,
+    );
+    expect(within(dialog).queryByRole("button", { name: "Save" }) === null).toBe(true);
   });
 
   test("an admin renames the workspace; the frame follows", async () => {
     const app = await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
+    await app.user.click(await screen.findByRole("button", { name: /^Birchwood Labs You/ }));
     const name = await screen.findByLabelText("Name");
     await app.user.clear(name);
     await app.user.type(name, "Birchwood Press");
@@ -61,44 +71,50 @@ describe("general settings", () => {
     expect(await screen.findByText("Workspace settings saved.")).toBeDefined();
     expect(app.server.settings.get("workspace_birchwood")?.name).toBe("Birchwood Press");
     expect(await screen.findByRole("button", { name: "Birchwood Press, workspace menu" })).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Save" }) === null).toBe(true);
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
   });
 
   test("an empty name or an unknown time zone is caught before saving", async () => {
     const app = await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
+    await app.user.click(await screen.findByRole("button", { name: /^Birchwood Labs You/ }));
     await app.user.clear(await screen.findByLabelText("Name"));
     expect(screen.getByText("The workspace needs a name.")).toBeDefined();
-    await app.user.type(screen.getByLabelText("Name"), "Birchwood");
-    const zone = screen.getByLabelText("Time zone");
+    expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
+    await app.user.click(screen.getByRole("button", { name: /Time zone/ }));
+    const zone = await screen.findByLabelText("Time zone");
     await app.user.clear(zone);
     await app.user.type(zone, "Mars/Olympus");
     expect(screen.getByText(/not a time zone this browser knows/)).toBeDefined();
     expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
-    await app.user.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect((screen.getByLabelText("Time zone") as HTMLInputElement).value).toBe("Europe/Lisbon");
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
+    await app.user.click(screen.getByRole("button", { name: /Time zone/ }));
+    expect(value("Time zone")).toBe("Europe/Lisbon");
   });
 
-  test("an edit made while Save is on its way stays a draft", async () => {
+  test("an edit made while Save is on its way stays open", async () => {
     const server = newServer();
     const held = server.hold("updateSettings");
     const app = await renderApp({ path: at("general"), signedInAs: "usr_jonas", server });
-    const name = await screen.findByLabelText("Name");
-    await app.user.type(name, " Press");
+    await app.user.click(await screen.findByRole("button", { name: /Time zone/ }));
+    const zone = await screen.findByLabelText("Time zone");
+    await app.user.clear(zone);
+    await app.user.type(zone, "Europe/Paris");
     await app.user.click(screen.getByRole("button", { name: "Save" }));
-    await app.user.type(screen.getByLabelText("Time zone"), "x");
+    await app.user.type(zone, "x");
     held.release();
     await screen.findByText("Workspace settings saved.");
-    expect((screen.getByLabelText("Time zone") as HTMLInputElement).value).toBe("Europe/Lisbonx");
+    expect(value("Time zone")).toBe("Europe/Parisx");
   });
 
   test("a draft never follows the person to another workspace", async () => {
     const app = await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
+    await app.user.click(await screen.findByRole("button", { name: /^Birchwood Labs You/ }));
     await app.user.type(await screen.findByLabelText("Name"), " Draft");
     await act(() => app.runtime.router.navigate({ to: "/workspace/workspace_nightshift/settings/general" }));
-    await waitFor(() =>
-      expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Night Shift"),
-    );
-    expect(screen.queryByRole("button", { name: "Save" }) === null).toBe(true);
+    // Jonas owns Night Shift: its identity opens the name's editor, with nothing carried over.
+    expect(await screen.findByRole("button", { name: /^Night Shift You own/ })).toBeDefined();
+    expect(screen.queryByRole("dialog") === null).toBe(true);
   });
 
   test("the approval reviewer is turned on at once", async () => {
@@ -115,7 +131,7 @@ describe("general settings", () => {
     const alert = await within(section()).findByRole("alert");
     expect(alert.textContent).toContain("The workspace settings could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByLabelText("Name")).toBeDefined();
+    expect(await screen.findByRole("button", { name: /^Birchwood Labs You/ })).toBeDefined();
   });
 
   test("loading: the section says it is busy", async () => {
@@ -124,13 +140,21 @@ describe("general settings", () => {
     await renderApp({ path: at("general"), signedInAs: "usr_jonas", server });
     expect(await within(section()).findByText("Loading")).toBeDefined();
     held.release();
-    await screen.findByLabelText("Name");
+    await screen.findByText("Europe/Lisbon");
   });
 });
 
 describe("the profile", () => {
-  test("changes the name and the handle; a taken handle is refused", async () => {
+  test("shows who the person is, with their handle and time zone", async () => {
+    await renderApp({ path: at("profile"), signedInAs: "usr_iris" });
+    expect(await screen.findByRole("button", { name: /^Íris Valença iris@/ })).toBeDefined();
+    expect(screen.getByText("iris@birchwood.example")).toBeDefined();
+    expect(screen.getByText("@iris")).toBeDefined();
+  });
+
+  test("changes the handle; a taken handle is refused", async () => {
     const app = await renderApp({ path: at("profile"), signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: /Handle/ }));
     const handle = await screen.findByLabelText("Handle");
     await app.user.clear(handle);
     await app.user.type(handle, "jonas");
@@ -144,10 +168,12 @@ describe("the profile", () => {
       app.server.state.members.find((m) => m.userId === "usr_iris" && m.workspaceId === "workspace_birchwood")
         ?.handle,
     ).toBe("iris-v");
+    expect(await screen.findByText("@iris-v")).toBeDefined();
   });
 
   test("a handle out of the rules is caught before saving", async () => {
     const app = await renderApp({ path: at("profile"), signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: /Handle/ }));
     const handle = await screen.findByLabelText("Handle");
     await app.user.clear(handle);
     await app.user.type(handle, "-x");
@@ -157,7 +183,10 @@ describe("the profile", () => {
 });
 
 describe("storage", () => {
+  const openEditor = async (app: Awaited<ReturnType<typeof renderApp>>) =>
+    app.user.click(await screen.findByRole("button", { name: /Store files/ }));
   const fill = async (app: Awaited<ReturnType<typeof renderApp>>, endpoint: string) => {
+    await openEditor(app);
     await app.user.click(await screen.findByRole("radio", { name: /In an S3-compatible bucket/ }));
     await app.user.type(screen.getByLabelText(/Endpoint/), endpoint);
     await app.user.type(screen.getByLabelText("Region"), "auto");
@@ -168,9 +197,11 @@ describe("storage", () => {
 
   test("an admin tests a bucket, saves it, and starts copying the files already here", async () => {
     const app = await renderApp({ path: at("storage"), signedInAs: "usr_jonas" });
+    await openEditor(app);
     expect((await screen.findByRole("radio", { name: /On this server/ })).getAttribute("aria-checked")).toBe(
       "true",
     );
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
     await fill(app, `https://${FAKE_BUCKET_HOST}`);
     await app.user.click(screen.getByRole("button", { name: "Test the bucket" }));
     expect(await screen.findByText("The bucket passed the test")).toBeDefined();
@@ -178,7 +209,9 @@ describe("storage", () => {
     await app.user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("New files now go to the bucket.")).toBeDefined();
     expect(app.server.storage.get("workspace_birchwood")?.config.kind).toBe("s3");
-    expect(await screen.findByText(/Saved keys: …1234 and …5678/)).toBeDefined();
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    expect(await screen.findByText("…1234 and …5678")).toBeDefined();
+    expect(screen.getByText("birchwood-files")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Copy files to the bucket" }));
     expect(await screen.findByText("Copying: 0 of 12 files.")).toBeDefined();
   });
@@ -229,6 +262,6 @@ describe("storage", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The storage settings could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByRole("radiogroup")).toBeDefined());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Store files/ })).toBeDefined());
   });
 });

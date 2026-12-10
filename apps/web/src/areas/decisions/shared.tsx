@@ -1,17 +1,26 @@
-// What the decision screens share: the workspace's sectors by id (name, tone, paused), the signed-in
-// person and what they may resolve, and the pieces every item wears (its sector, its effect, its age).
+// What the decision screens share: the workspace's sectors and processes by id, the signed-in person and
+// what they may resolve, and what every item wears at its head (its tile, where it came from, when it is due).
 import { useApiQuery } from "@vanr/client/react";
-import { can, type DecisionItem, type Role, type Sector } from "@vanr/contract";
-import { EffectScaleBar, SECTOR_TONES, SectorBadge, type SectorTone } from "@vanr/ui";
+import { can, type DecisionItem, type DecisionKind, type Role, type Sector } from "@vanr/contract";
+import { SECTOR_TONES, type SectorTone, Tile, type TileSize } from "@vanr/ui";
+import {
+  BookOpen,
+  CircleHelp,
+  Headset,
+  ListChecks,
+  type LucideIcon,
+  MessagesSquare,
+  ShieldCheck,
+  TriangleAlert,
+} from "lucide-react";
 import { useMemo } from "react";
 import { namesOtherSector } from "../../frame/waiting.ts";
-import { useMessages } from "../../i18n/react.tsx";
-import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useSession } from "../../session/react.tsx";
 
-/** A day: an item due sooner than this is urgent. */
-const URGENT_MS = 86_400_000;
+/** How far ahead a due date is still named by its weekday ("until Friday"). */
+const WEEK_MS = 6 * 86_400_000;
 
 /** A sector always wears the same tone: picked from its id, so every screen agrees. */
 export function sectorTone(sectorId: string): SectorTone {
@@ -25,13 +34,29 @@ export type Sectors = {
   byId: (sectorId: string | null) => Sector | undefined;
 };
 
-/** The workspace's live sectors. Until they load (or when they can't), an item shows no sector badge. */
+/** The workspace's live sectors. Until they load (or when they can't), an item names no sector. */
 export function useSectors(workspaceId: string): Sectors {
   const query = useApiQuery("listSectors", { workspaceId });
   return useMemo(() => {
     const list = (query.data ?? []).filter((sector) => sector.archivedAt === null);
     const map = new Map(list.map((sector) => [sector.id, sector]));
     return { list, byId: (sectorId) => (sectorId === null ? undefined : map.get(sectorId)) };
+  }, [query.data]);
+}
+
+/** The process an item came from, by the id its payload names; null when it names none or it can't be read. */
+export type Processes = { nameOf: (item: Pick<DecisionItem, "payload">) => string | null };
+
+export function useProcesses(workspaceId: string): Processes {
+  const query = useApiQuery("listProcesses", { workspaceId }, { retry: false });
+  return useMemo(() => {
+    const map = new Map((query.data ?? []).map((process) => [process.id, process.name]));
+    return {
+      nameOf: (item) => {
+        const id = item.payload.processId;
+        return typeof id === "string" ? (map.get(id) ?? null) : null;
+      },
+    };
   }, [query.data]);
 }
 
@@ -48,9 +73,8 @@ export type MayResolve = { state: "yes" | "no" | "loading" } | { state: "failed"
 
 /**
  * Whether the person may resolve an item that is not an approval: a workspace admin, or a lead of the
- * item's sector unless it is a debate naming another sector. The server decides; this only keeps the answer form
- * away from who would be refused.
- * An approval's item asks the approval itself (`decidable`).
+ * item's sector unless it is a debate naming another sector. The server decides; this only keeps the answer
+ * away from who would be refused. An approval's item asks the approval itself (`decidable`).
  */
 export function useMayResolve(
   workspaceId: string,
@@ -72,50 +96,70 @@ export function useMayResolve(
   return { state: lead ? "yes" : "no" };
 }
 
-export function SectorTag({ sectors, sectorId }: { sectors: Sectors; sectorId: string | null }) {
-  const t = useMessages("decisions");
-  const sector = sectors.byId(sectorId);
-  if (sector === undefined) return null;
+/** The glyph of each kind, on the tone of the sector the item comes from. */
+const KIND_ICONS: Record<DecisionKind, LucideIcon> = {
+  action_approval: ShieldCheck,
+  knowledge_gap: CircleHelp,
+  process_ask: ListChecks,
+  cross_sector_debate: MessagesSquare,
+  premise_challenged: TriangleAlert,
+  wiki_promote_conflict: BookOpen,
+  desk_handoff: Headset,
+};
+
+export function ItemTile({ item, size }: { item: Pick<DecisionItem, "kind" | "sectorId">; size?: TileSize }) {
   return (
-    <SectorBadge
-      name={sector.name}
-      tone={sectorTone(sector.id)}
-      {...(sector.status === "paused" && { pausedLabel: t("sector.paused") })}
+    <Tile
+      tone={item.sectorId === null ? "ink" : sectorTone(item.sectorId)}
+      icon={KIND_ICONS[item.kind]}
+      {...(size !== undefined && { size })}
     />
   );
 }
 
-export function EffectTag({ effect }: { effect: DecisionItem["effect"] }) {
+/** Under the item's name: its sector and the process it came from, or its kind when no process is known. */
+export function useOrigin(
+  sectors: Sectors,
+  processes: Processes,
+): (item: Pick<DecisionItem, "kind" | "sectorId" | "payload">) => string {
   const t = useMessages("decisions");
-  if (effect === null) return null;
-  return <EffectScaleBar effect={effect} label={t("effect.label")} description={t(`effect.${effect}`)} />;
-}
-
-/** How pressing an open item is: past its due time, due within a day, or neither. */
-export function useUrgency(): (item: Pick<DecisionItem, "dueAt" | "status">) => "overdue" | "soon" | null {
-  const clock = useClock();
   return (item) => {
-    if (item.status !== "pending" || item.dueAt === null) return null;
-    const left = Date.parse(item.dueAt) - clock.now();
-    if (Number.isNaN(left)) return null;
-    if (left <= 0) return "overdue";
-    return left <= URGENT_MS ? "soon" : null;
+    const kind = t(`kind.${item.kind}`);
+    const sector = sectors.byId(item.sectorId)?.name;
+    if (sector === undefined) return kind;
+    const process = processes.nameOf(item);
+    return process === null ? t("origin.sector", { sector, kind }) : t("origin.process", { sector, process });
   };
 }
 
-/** When the item was asked, and when it is due if that presses. */
-export function ItemTiming({ item }: { item: Pick<DecisionItem, "createdAt" | "dueAt" | "status"> }) {
+export type Due = { text: string; pressing: boolean };
+
+/**
+ * When an open item is due, in words: late or due today press (the decision tone); a later day is only said.
+ * A closed item, or one with no due time, says nothing.
+ */
+export function useDue(): (item: Pick<DecisionItem, "dueAt" | "status">) => Due | null {
   const t = useMessages("decisions");
-  const when = useRelativeTime();
-  const urgency = useUrgency()(item);
-  return (
-    <span className="decision-timing">
-      <span>{t("item.asked", { when: when(item.createdAt) })}</span>
-      {urgency !== null && item.dueAt !== null && (
-        <span className="decision-timing__due" data-urgency={urgency}>
-          {urgency === "overdue" ? t("item.overdue") : t("item.dueSoon", { when: when(item.dueAt) })}
-        </span>
-      )}
-    </span>
-  );
+  const { locale } = useLocale();
+  const clock = useClock();
+  return (item) => {
+    if (item.status !== "pending" || item.dueAt === null) return null;
+    const due = Date.parse(item.dueAt);
+    if (Number.isNaN(due)) return null;
+    const now = clock.now();
+    if (due <= now) return { text: t("due.late"), pressing: true };
+    if (new Date(due).toDateString() === new Date(now).toDateString())
+      return { text: t("due.today"), pressing: true };
+    if (due - now <= WEEK_MS)
+      return {
+        text: t("due.weekday", { day: new Intl.DateTimeFormat(locale, { weekday: "long" }).format(due) }),
+        pressing: false,
+      };
+    return {
+      text: t("due.date", {
+        date: new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(due),
+      }),
+      pressing: false,
+    };
+  };
 }

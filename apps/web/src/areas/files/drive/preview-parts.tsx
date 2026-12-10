@@ -4,7 +4,7 @@
 import { type ArgsOf, isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { FileContent, FileDetail } from "@vanr/contract";
-import { Button, Callout, Chip } from "@vanr/ui";
+import { Button, Callout } from "@vanr/ui";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ScreenError, ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
@@ -56,17 +56,6 @@ export function useBlobUrl(
     };
   }, [client, key, enabled, attempt]);
   return { url, failed, retry: () => setAttempt((n) => n + 1) };
-}
-
-/** Where the reading of the file's text stands: working, done with its pages, or failed and why. */
-function ExtractChip({ content }: { content: UploadedContent }) {
-  const t = useMessages("files");
-  if (content.extract === "none" || (content.extract === "ready" && content.totalPages === 0)) return null;
-  if (content.extract === "ready") return <Chip>{t("extract.ready", { count: content.totalPages })}</Chip>;
-  if (content.extract === "failed") {
-    return <Chip className="files__chip--failed">{t("extract.failed")}</Chip>;
-  }
-  return <Chip>{t("extract.working")}</Chip>;
 }
 
 /** The text read from each page; the page the search cited is marked and scrolled into view. */
@@ -258,7 +247,7 @@ function Uploaded({
     view = <ExtractedText workspaceId={workspaceId} detail={detail} {...(page !== undefined && { page })} />;
   else {
     view = (
-      <p className="page__muted">
+      <p className="drive__note">
         {t("preview.binary", {
           type: content.detectedType ?? content.contentType,
           size: formatBytes(content.size, locale),
@@ -268,7 +257,6 @@ function Uploaded({
   }
   return (
     <div className="files__stack">
-      <ExtractChip content={content} />
       {view}
       {type.startsWith("audio/") && content.totalPages > 0 && (
         <ExtractedText workspaceId={workspaceId} detail={detail} />
