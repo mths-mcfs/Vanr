@@ -139,8 +139,9 @@ export function useFollowEnd(loaded: boolean) {
         return;
       }
       // Upward movement detaches even inside NEAR_END_PX; clamping ignores elastic overscroll bounce at the end.
+      // A top that went down only because the content got shorter (a pill or a card gone) is still the end.
       const below = maxTop - clampedTop;
-      if (clampedTop < lastTop.current) atEnd.current = false;
+      if (clampedTop < lastTop.current && below > 1) atEnd.current = false;
       else if (below < NEAR_END_PX && (clampedTop > lastTop.current || below <= 1)) atEnd.current = true;
       lastTop.current = clampedTop;
     },
