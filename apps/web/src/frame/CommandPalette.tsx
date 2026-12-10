@@ -1,21 +1,19 @@
-// Mod+K: accent-folded fuzzy search across open tabs, channels, agents, workspace areas and frame
-// actions via MiniSearch, always falling back to full workspace search.
-import { useQueries } from "@tanstack/react-query";
-import { queryKey, shouldRetry, useApiQuery, useVanrClient } from "@vanr/client/react";
+// Mod+K, or the "search or ask" field of the top bar: accent-folded fuzzy search across channels, the
+// Principal Agent, workspace areas and frame actions via MiniSearch, always falling back to full
+// workspace search.
+import { useApiQuery } from "@vanr/client/react";
 import { AgentSigil, Dialog, DialogContent, Icon } from "@vanr/ui";
-import { Hash, Keyboard, type LucideIcon, Moon, PanelLeft, Search, Settings, Sun } from "lucide-react";
+import { Bell, Hash, Keyboard, type LucideIcon, Moon, PanelLeft, Search, Sun } from "lucide-react";
 import MiniSearch from "minisearch";
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useGo, useGoToAddress } from "../app/navigation.tsx";
+import { useGo } from "../app/navigation.tsx";
 import { useAppearance } from "../app/theme.tsx";
-import { useLookup, useMessages } from "../i18n/react.tsx";
-import { href } from "../routes.ts";
-import { addressOf, useMediaQuery } from "./hooks.ts";
-import { AREA_ROUTES, sectionOf } from "./sections.ts";
-import { type Tab, tabId } from "./TabStore.ts";
+import { useMessages } from "../i18n/react.tsx";
+import { useMediaQuery } from "./hooks.ts";
+import { AREA_ROUTES, placeOf } from "./sections.ts";
 
 type FocusTarget = "content" | "opener" | "dialog";
-type GroupId = "tabs" | "channels" | "agents" | "areas" | "actions";
+type GroupId = "channels" | "agents" | "areas" | "actions";
 
 type Item = {
   id: string;
@@ -25,14 +23,12 @@ type Item = {
   run: () => void;
   /** Where focus goes once the palette closes. */
   focusAfter: FocusTarget;
-  /** Target address for deduplicating open tabs against channels, agents and areas. */
-  address?: string;
 };
 
 type Group = { id: GroupId; items: readonly Item[] };
 
-const GROUP_ORDER: readonly GroupId[] = ["tabs", "channels", "agents", "areas", "actions"];
-const LIMITED_GROUPS: ReadonlySet<GroupId> = new Set(["tabs", "channels", "agents"]);
+const GROUP_ORDER: readonly GroupId[] = ["channels", "agents", "areas", "actions"];
+const LIMITED_GROUPS: ReadonlySet<GroupId> = new Set(["channels", "agents"]);
 
 /** How many of each group show: the field is the way to the others. */
 const SHOWN = 6;
@@ -91,9 +87,6 @@ type PaletteProps = {
   listCollapsed: boolean;
   onToggleList: () => void;
   onOpenShortcuts: () => void;
-  tabs: readonly Tab[];
-  activeTab: string | undefined;
-  heard: ReadonlyMap<string, string>;
   /** Where focus goes once it closes: the screen it led to, or what it was opened from. */
   focusContent: () => void;
   focusOpener: () => void;
@@ -128,32 +121,17 @@ export function CommandPalette({ open, onOpenChange, focusContent, focusOpener, 
   );
 }
 
-function tabIcon(tab: Tab): ReactNode {
-  if (tab.routeId === "channel") return <Icon icon={Hash} size="sm" />;
-  const { agentId } = tab.params;
-  if (agentId !== undefined && tab.routeId !== "agentMemory") {
-    return <AgentSigil agentId={agentId} name="" size="sm" aria-hidden="true" />;
-  }
-  return <Icon icon={sectionOf(tab.routeId)?.icon ?? Settings} size="sm" />;
-}
-
 function Commands({
   workspaceId,
   listCollapsed,
   onToggleList,
   onOpenShortcuts,
-  tabs,
-  activeTab,
-  heard,
   onPick,
-}: Pick<
-  PaletteProps,
-  "workspaceId" | "listCollapsed" | "onToggleList" | "onOpenShortcuts" | "tabs" | "activeTab" | "heard"
-> & { onPick: (item: Item) => void }) {
+}: Pick<PaletteProps, "workspaceId" | "listCollapsed" | "onToggleList" | "onOpenShortcuts"> & {
+  onPick: (item: Item) => void;
+}) {
   const t = useMessages("shell");
-  const lookup = useLookup("shell");
   const go = useGo();
-  const goToAddress = useGoToAddress();
   const { appearance, change } = useAppearance();
   const prefersDark = useMediaQuery("(prefers-color-scheme: dark)");
   const dark = appearance.theme === "system" ? prefersDark : appearance.theme === "dark";
@@ -162,165 +140,46 @@ function Commands({
   const base = useId();
   const list = useRef<HTMLDivElement>(null);
 
-  const otherTabs = useMemo(() => tabs.filter((tab) => tabId(tab) !== activeTab), [tabs, activeTab]);
-  const hasPersonDmTab = otherTabs.some((tab) => tab.routeId === "dmPerson");
-  const hasWikiPageTab = otherTabs.some((tab) => tab.routeId === "wikiPage");
-  const baseIds = useMemo(
-    () => [
-      ...new Set(
-        otherTabs.flatMap((tab) =>
-          (tab.routeId === "base" || tab.routeId === "baseRow") && tab.params.baseId
-            ? [tab.params.baseId]
-            : [],
-        ),
-      ),
-    ],
-    [otherTabs],
-  );
-
-  const client = useVanrClient();
   const channels = useApiQuery("listChannels", { workspaceId }).data;
   const dms = useApiQuery("getDms", { workspaceId }).data;
   const agents = useApiQuery("listAgents", { workspaceId }).data;
-  const people = useApiQuery("getPeople", { workspaceId }, { enabled: hasPersonDmTab }).data;
-  const wikiPages = useApiQuery("listWikiPages", { workspaceId }, { enabled: hasWikiPageTab }).data;
-  const baseQueries = useQueries({
-    queries: baseIds.map((baseId) => ({
-      queryKey: queryKey(client, "getBase", { workspaceId, baseId }),
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        client.call("getBase", { workspaceId, baseId }, { signal }),
-      retry: shouldRetry,
-    })),
-  });
-  const basesById = useMemo(() => {
-    const map = new Map<string, NonNullable<(typeof baseQueries)[number]["data"]>>();
-    for (let i = 0; i < baseIds.length; i++) {
-      const id = baseIds[i];
-      const data = baseQueries[i]?.data;
-      if (id !== undefined && data !== undefined) map.set(id, data);
-    }
-    return map;
-  }, [baseIds, baseQueries]);
   const typed = query.trim();
 
   const allItems = useMemo((): readonly Item[] => {
     const icon = (glyph: LucideIcon) => <Icon icon={glyph} size="sm" />;
     const direct = new Set((dms ?? []).map((dm) => dm.channelId));
 
-    const tabLabel = (tab: Tab): string => {
-      const id = tabId(tab);
-      const { routeId, params } = tab;
-      const isChat = routeId === "channel" || routeId === "dmPerson";
-      const fallback = (isChat ? undefined : heard.get(id)) ?? lookup(`route.${routeId}`) ?? "";
-      const room = channels?.find((channel) => channel.id === params.channelId);
-      const dm = dms?.find(
-        (each) =>
-          (routeId === "channel" && each.channelId === params.channelId) ||
-          (routeId === "dmPerson" && each.with.type === "person" && each.with.id === params.userId),
-      );
-      const agentName = agents?.find((each) => each.id === params.agentId)?.name;
-      switch (routeId) {
-        case "channel":
-          return dm?.with.name ?? room?.name ?? fallback;
-        case "dmPerson":
-          return dm?.with.name ?? people?.find((person) => person.userId === params.userId)?.name ?? fallback;
-        case "agent":
-          return agentName ?? fallback;
-        case "issue":
-          return t("tabs.issue", { number: params.issueSeq ?? "" });
-        case "wikiPage":
-          return wikiPages === undefined
-            ? fallback
-            : (wikiPages.find((page) => page.slug === params.pageId)?.title ??
-                lookup("route.wikiPage") ??
-                "");
-        case "base":
-        case "baseRow": {
-          const baseData = params.baseId === undefined ? undefined : basesById.get(params.baseId);
-          if (baseData === undefined) return fallback;
-          const view =
-            baseData.views.length > 1
-              ? baseData.views.find((each) => each.id === tab.search.view)?.name
-              : undefined;
-          return view === undefined ? baseData.title : t("tabs.view", { base: baseData.title, view });
-        }
-        case "settings":
-          return lookup(`settings.${params.section}`) ?? fallback;
-        default:
-          return fallback;
-      }
-    };
-
-    const tabItems: Item[] = otherTabs.flatMap((tab) => {
-      const label = tabLabel(tab);
-      if (label === "") return [];
-      const address = addressOf(tab);
-      return [
-        {
-          id: `tab-${tabId(tab)}`,
-          group: "tabs" as const,
-          label,
-          icon: tabIcon(tab),
-          focusAfter: "content" as const,
-          address,
-          run: () => void goToAddress(address),
-        },
-      ];
-    });
-    const tabAddresses = new Set(tabItems.map((item) => item.address).filter(Boolean));
-
     const channelItems: Item[] = (channels ?? [])
       .filter((channel) => channel.isMember && !direct.has(channel.id))
-      .flatMap((channel) => {
-        const address = href("channel", { workspaceId, channelId: channel.id });
-        if (tabAddresses.has(address)) return [];
-        return [
-          {
-            id: `channel-${channel.id}`,
-            group: "channels" as const,
-            label: channel.name,
-            icon: icon(Hash),
-            focusAfter: "content" as const,
-            address,
-            run: () => void go("channel", { workspaceId, channelId: channel.id }),
-          },
-        ];
-      });
+      .map((channel) => ({
+        id: `channel-${channel.id}`,
+        group: "channels" as const,
+        label: channel.name,
+        icon: icon(Hash),
+        focusAfter: "content" as const,
+        run: () => void go("channel", { workspaceId, channelId: channel.id }),
+      }));
 
     // The workspace's one agent, talked to in its own place.
     const agentItems: Item[] = (agents ?? [])
       .filter((agent) => agent.isPrimary === true && agent.archivedAt === null)
-      .flatMap((agent) => {
-        const address = href("principal", { workspaceId });
-        if (tabAddresses.has(address)) return [];
-        return [
-          {
-            id: `agent-${agent.id}`,
-            group: "agents" as const,
-            label: agent.name,
-            icon: <AgentSigil agentId={agent.id} name="" size="sm" aria-hidden="true" />,
-            focusAfter: "content" as const,
-            address,
-            run: () => void go("principal", { workspaceId }),
-          },
-        ];
-      });
+      .map((agent) => ({
+        id: `agent-${agent.id}`,
+        group: "agents" as const,
+        label: agent.name,
+        icon: <AgentSigil agentId={agent.id} name="" size="sm" aria-hidden="true" />,
+        focusAfter: "content" as const,
+        run: () => void go("principal", { workspaceId }),
+      }));
 
-    const areaItems: Item[] = AREA_ROUTES.flatMap((route) => {
-      const address = href(route, { workspaceId });
-      if (tabAddresses.has(address)) return [];
-      return [
-        {
-          id: `area-${route}`,
-          group: "areas" as const,
-          label: t(`route.${route}`),
-          icon: icon(sectionOf(route)?.icon ?? Search),
-          focusAfter: "content" as const,
-          address,
-          run: () => void go(route, { workspaceId }),
-        },
-      ];
-    });
+    const areaItems: Item[] = AREA_ROUTES.map((route) => ({
+      id: `area-${route}`,
+      group: "areas" as const,
+      label: t(`route.${route}`),
+      icon: icon(placeOf(route)?.icon ?? Bell),
+      focusAfter: "content" as const,
+      run: () => void go(route, { workspaceId }),
+    }));
 
     const actionItems: Item[] = [
       {
@@ -349,27 +208,8 @@ function Commands({
       },
     ];
 
-    return [...tabItems, ...channelItems, ...agentItems, ...areaItems, ...actionItems];
-  }, [
-    otherTabs,
-    heard,
-    channels,
-    dms,
-    agents,
-    people,
-    wikiPages,
-    basesById,
-    dark,
-    listCollapsed,
-    t,
-    lookup,
-    go,
-    goToAddress,
-    workspaceId,
-    change,
-    onToggleList,
-    onOpenShortcuts,
-  ]);
+    return [...channelItems, ...agentItems, ...areaItems, ...actionItems];
+  }, [channels, dms, agents, dark, listCollapsed, t, go, workspaceId, change, onToggleList, onOpenShortcuts]);
 
   const groups = useMemo((): readonly Group[] => {
     const ranked = rankPaletteItems(allItems, typed);
