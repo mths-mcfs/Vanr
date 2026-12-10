@@ -176,204 +176,51 @@
     color: var(--vr-info-fg);
   }
 
-  /* The access matrix: agents down, connections across; the agent column stays put while it scrolls. */
-  .grid-wrap {
-    max-width: 100%;
-    overflow-x: auto;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
+  /* Access: a level picker at the end of a connection's row; a sentence or a wait in a muted line. */
+  .access-row__level {
+    min-inline-size: 10.5rem;
   }
 
-  .grid {
-    min-width: 100%;
-    border-collapse: separate;
-    border-spacing: 0 2px;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .grid th,
-  .grid td {
-    padding: var(--vr-space-2) var(--vr-space-3);
-    text-align: start;
-    white-space: nowrap;
-  }
-
-  .grid thead th {
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .grid tbody td {
-    background-color: var(--vr-bg-raised);
-  }
-
-  .grid th[scope="row"],
-  .grid thead th:first-child {
-    position: sticky;
-    inset-inline-start: 0;
-    z-index: 1;
-  }
-
-  .grid th[scope="row"] {
-    border-start-start-radius: var(--vr-radius-2);
-    border-end-start-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .grid tbody td:last-child {
-    border-start-end-radius: var(--vr-radius-2);
-    border-end-end-radius: var(--vr-radius-2);
-  }
-
-  /* An agent with everything: its cells are moot, and read as such. */
-  .grid tr[data-everything="true"] td + td > * {
-    opacity: 0.55;
-  }
-
-  .grid td[data-level="none"] .vr-select {
+  [data-everything="true"] .access-row__level {
     color: var(--vr-fg-subtle);
   }
 
-  /* Usage: the month's figure, its meter, and the rows by kind and by agent. */
-  .spend {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-5);
+  .access-muted {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
   }
 
-  .spend__total {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-5);
-  }
-
-  .spend__since {
-    margin: 0;
-    font-size: var(--vr-text-sm);
+  .access-note,
+  .usage-note {
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
-  .spend__figure {
+  /* The label of the spend by kind, with the period picker on its right. */
+  .usage-period {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+    margin: 2.125rem 4px 0.625rem;
+  }
+
+  .usage-period > .vr-group-label {
     margin: 0;
   }
 
-  .spend__amount {
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-2xl);
-    line-height: var(--vr-text-2xl-lh);
-    font-variant-numeric: tabular-nums;
-    font-weight: var(--vr-weight-strong);
+  .usage-period__control {
+    inline-size: auto;
+    min-inline-size: 9rem;
   }
 
-  .spend__of {
-    color: var(--vr-fg-muted);
-  }
-
-  .spend__why {
-    max-width: 40rem;
-  }
-
-  .spend__part {
+  .usage-default {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .spend-meter {
-    display: block;
-    inline-size: 100%;
-    block-size: 6px;
-    appearance: none;
-    border: 0;
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-bg-sunken);
-  }
-
-  .spend-meter::-webkit-meter-bar {
-    border: 0;
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-bg-sunken);
-  }
-
-  .spend-meter::-webkit-meter-optimum-value,
-  .spend-meter::-webkit-meter-suboptimum-value,
-  .spend-meter::-webkit-meter-even-less-good-value {
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-accent);
-  }
-
-  .spend-meter::-moz-meter-bar {
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-accent);
-  }
-
-  .spend-meter[data-tone="near"]::-webkit-meter-optimum-value {
-    background: var(--vr-warning-fg);
-  }
-
-  .spend-meter[data-tone="near"]::-moz-meter-bar {
-    background: var(--vr-warning-fg);
-  }
-
-  .spend-meter[data-tone="over"]::-webkit-meter-optimum-value {
-    background: var(--vr-danger-fg);
-  }
-
-  .spend-meter[data-tone="over"]::-moz-meter-bar {
-    background: var(--vr-danger-fg);
-  }
-
-  .spend-list {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-    list-style: none;
-  }
-
-  .spend-list__row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    align-items: baseline;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .spend-list__row--agent .spend-meter {
-    grid-column: 1 / -1;
-  }
-
-  .spend-list__name {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .spend-list__calls {
-    font-size: var(--vr-text-sm);
-    color: var(--vr-fg-muted);
-  }
-
-  .spend-list__amount {
-    font-variant-numeric: tabular-nums;
-    text-align: end;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-  }
-
-  .spend__default {
-    max-width: 24rem;
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-4) 1.125rem;
   }
 
   @media (max-width: 40rem) {
