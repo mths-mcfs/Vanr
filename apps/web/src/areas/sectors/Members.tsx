@@ -1,58 +1,70 @@
-// The sector's people: each with their role, a lead runs the sector and a member works in it. Its lead
-// or an admin adds people from the workspace, changes a role or takes someone out, after a confirmation.
-// Each row keeps its own change and its own error. An archived sector takes no new person and no role
-// change; taking someone out still works there, as on the server.
-import type { UseQueryResult } from "@tanstack/react-query";
-import type { ApiError } from "@vanr/client";
+// The sector's people, a sub-view of its page: each with their role, a lead runs the sector and a member
+// works in it. Its lead or an admin adds people from the workspace, changes a role or takes someone out,
+// after a confirmation. Each row keeps its own change and its own error. An archived sector takes no new
+// person and no role change; taking someone out still works there, as on the server. Only the sector's
+// members and the workspace's admins see who is in it: anyone else is told so.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorMember, SectorMemberRole } from "@vanr/contract";
-import { Button, Callout, ConfirmDialog, EmptyState, Field, Select, SelectItem } from "@vanr/ui";
+import {
+  Avatar,
+  Button,
+  Callout,
+  ConfirmDialog,
+  Field,
+  Group,
+  GroupActions,
+  Row,
+  Select,
+  SelectItem,
+} from "@vanr/ui";
 import { type FormEvent, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { SectorTabProps } from "./access.ts";
 import { isArchived } from "./shared.ts";
-import { TabState } from "./TabState.tsx";
+import { SheetNote, TabState } from "./TabState.tsx";
 
 const ROLES: readonly SectorMemberRole[] = ["lead", "member"];
 const asRole = (value: string): SectorMemberRole => ROLES.find((each) => each === value) ?? "member";
 
-type Props = SectorTabProps & { members: UseQueryResult<SectorMember[], ApiError> };
-
-export function Members({ workspaceId, sector, access, members }: Props) {
+export function PeopleView({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
+  const members = useApiQuery("listSectorMembers", { workspaceId, sectorId: sector.id });
   const people = useApiQuery("listMembers", { workspaceId });
   const nameOf = (userId: string) => people.data?.find((person) => person.userId === userId)?.name ?? userId;
   const archived = isArchived(sector);
+  const label = t("people.title");
 
   return (
-    <div className="sector-access">
-      <h3 className="sector-tab__title">{t("members.title")}</h3>
-      <p className="sector-tab__intro">{t("members.intro")}</p>
-      <TabState query={members} failed={t("members.failed")}>
+    <>
+      <TabState
+        query={members}
+        label={label}
+        failed={t("members.failed")}
+        forbidden={t("access.forbidden.body")}
+      >
         {(list) =>
           list.length === 0 ? (
-            <EmptyState title={t("members.empty.title")} description={t("members.empty.body")} />
+            <SheetNote label={label}>{t("members.empty")}</SheetNote>
           ) : (
-            <ul className="sector-rows" aria-label={t("members.title")}>
+            <Group label={label} list>
               {[...list]
                 .sort(
                   (a, b) => a.role.localeCompare(b.role) || nameOf(a.userId).localeCompare(nameOf(b.userId)),
                 )
                 .map((member) => (
-                  <li key={member.userId}>
-                    <MemberRow
-                      workspaceId={workspaceId}
-                      sectorId={sector.id}
-                      member={member}
-                      name={nameOf(member.userId)}
-                      self={member.userId === access.me}
-                      manage={access.manage}
-                      archived={archived}
-                    />
-                  </li>
+                  <MemberRow
+                    key={member.userId}
+                    workspaceId={workspaceId}
+                    sectorId={sector.id}
+                    member={member}
+                    name={nameOf(member.userId)}
+                    self={member.userId === access.me}
+                    manage={access.manage}
+                    archived={archived}
+                  />
                 ))}
-            </ul>
+            </Group>
           )
         }
       </TabState>
@@ -66,7 +78,7 @@ export function Members({ workspaceId, sector, access, members }: Props) {
             .sort((a, b) => a.name.localeCompare(b.name))}
         />
       )}
-    </div>
+    </>
   );
 }
 
@@ -104,59 +116,61 @@ function MemberRow({
     remove.mutate({ workspaceId, sectorId, userId: member.userId }, { onSettled: () => setAsking(false) });
   };
   return (
-    <article className="sector-row" aria-label={name}>
-      <div className="sector-row__main">
-        <span className="sector-row__title">{name}</span>
-        {error !== null && <Callout tone="danger">{describe(error)}</Callout>}
-      </div>
-      <div className="sector-row__side">
-        {manage && !archived ? (
-          <Select
-            size="sm"
-            aria-label={t("members.roleOf", { name })}
-            value={member.role}
-            disabled={busy}
-            onValueChange={(value) => {
-              if (busy) return;
-              remove.reset();
-              set.mutate({ workspaceId, sectorId, userId: member.userId, body: { role: asRole(value) } });
-            }}
-          >
-            {ROLES.map((role) => (
-              <SelectItem key={role} value={role}>
-                {t(`role.${role}`)}
-              </SelectItem>
-            ))}
-          </Select>
-        ) : (
-          <span className="sector-row__detail">{t(`role.${member.role}`)}</span>
-        )}
-        {manage && (
-          <Button
-            ref={removeTrigger}
-            size="sm"
-            variant="ghost"
-            aria-label={t("members.removeOf", { name })}
-            disabled={busy}
-            onClick={() => setAsking(true)}
-          >
-            {t("members.remove")}
-          </Button>
-        )}
-      </div>
-      <ConfirmDialog
-        open={asking}
-        onOpenChange={(open) => !open && setAsking(false)}
-        title={t("members.remove.title", { name })}
-        description={t(self ? "members.remove.self" : "members.remove.body")}
-        confirmLabel={t("members.remove")}
-        cancelLabel={common("action.cancel")}
-        tone="danger"
-        confirming={remove.isPending}
-        returnFocus={() => removeTrigger.current?.focus()}
-        onConfirm={doRemove}
-      />
-    </article>
+    <Row
+      leading={<Avatar name={name} size="sm" />}
+      title={name}
+      {...(error !== null && { detail: describe(error) })}
+      {...(!manage && { value: t(`role.${member.role}`) })}
+      trailing={
+        manage ? (
+          <span className="sector-row-tools">
+            {archived ? (
+              <span>{t(`role.${member.role}`)}</span>
+            ) : (
+              <Select
+                size="sm"
+                aria-label={t("members.roleOf", { name })}
+                value={member.role}
+                disabled={busy}
+                onValueChange={(value) => {
+                  if (busy) return;
+                  remove.reset();
+                  set.mutate({ workspaceId, sectorId, userId: member.userId, body: { role: asRole(value) } });
+                }}
+              >
+                {ROLES.map((role) => (
+                  <SelectItem key={role} value={role}>
+                    {t(`role.${role}`)}
+                  </SelectItem>
+                ))}
+              </Select>
+            )}
+            <Button
+              ref={removeTrigger}
+              size="sm"
+              variant="quiet"
+              aria-label={t("members.removeOf", { name })}
+              disabled={busy}
+              onClick={() => setAsking(true)}
+            >
+              {t("members.remove")}
+            </Button>
+            <ConfirmDialog
+              open={asking}
+              onOpenChange={(open) => !open && setAsking(false)}
+              title={t("members.remove.title", { name })}
+              description={t(self ? "members.remove.self" : "members.remove.body")}
+              confirmLabel={t("members.remove")}
+              cancelLabel={common("action.cancel")}
+              tone="danger"
+              confirming={remove.isPending}
+              returnFocus={() => removeTrigger.current?.focus()}
+              onConfirm={doRemove}
+            />
+          </span>
+        ) : null
+      }
+    />
   );
 }
 
@@ -182,40 +196,46 @@ function AddMember({
     if (!picked || add.isPending) return;
     add.mutate({ workspaceId, sectorId, userId, body: { role } }, { onSuccess: () => setUserId("") });
   };
-  if (candidates.length === 0) return <p className="sector-tab__note">{t("members.everyone")}</p>;
+  if (candidates.length === 0) return <SheetNote>{t("members.everyone")}</SheetNote>;
   return (
-    <form className="sector-inline-form" aria-label={t("members.add")} onSubmit={submit}>
-      <Field label={t("members.person")}>
-        <Select
-          value={userId}
-          disabled={add.isPending}
-          onValueChange={(value) => {
-            if (add.isPending) return;
-            add.reset();
-            setUserId(value);
-          }}
-          placeholder={t("members.person.pick")}
-        >
-          {candidates.map((person) => (
-            <SelectItem key={person.id} value={person.id}>
-              {person.name}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
-      <Field label={t("members.role")}>
-        <Select value={role} disabled={add.isPending} onValueChange={(value) => setRole(asRole(value))}>
-          {ROLES.map((each) => (
-            <SelectItem key={each} value={each}>
-              {t(`role.${each}`)}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
-      <Button type="submit" variant="primary" disabled={!picked} loading={add.isPending}>
-        {t("members.add")}
-      </Button>
-      {add.isError && <Callout tone="danger">{describe(add.error)}</Callout>}
+    <form aria-label={t("members.add")} onSubmit={submit}>
+      <Group label={t("members.add")}>
+        <div className="sector-fields">
+          <Field label={t("members.person")}>
+            <Select
+              value={userId}
+              disabled={add.isPending}
+              onValueChange={(value) => {
+                if (add.isPending) return;
+                add.reset();
+                setUserId(value);
+              }}
+              placeholder={t("members.person.pick")}
+            >
+              {candidates.map((person) => (
+                <SelectItem key={person.id} value={person.id}>
+                  {person.name}
+                </SelectItem>
+              ))}
+            </Select>
+          </Field>
+          <Field label={t("members.role")}>
+            <Select value={role} disabled={add.isPending} onValueChange={(value) => setRole(asRole(value))}>
+              {ROLES.map((each) => (
+                <SelectItem key={each} value={each}>
+                  {t(`role.${each}`)}
+                </SelectItem>
+              ))}
+            </Select>
+          </Field>
+          {add.isError && <Callout tone="danger">{describe(add.error)}</Callout>}
+        </div>
+        <GroupActions>
+          <Button type="submit" variant="primary" disabled={!picked} loading={add.isPending}>
+            {t("members.add")}
+          </Button>
+        </GroupActions>
+      </Group>
     </form>
   );
 }

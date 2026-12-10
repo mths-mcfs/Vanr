@@ -96,6 +96,27 @@ const decision = (
   ...fields,
 });
 
+const run = (
+  fields: Partial<T.ProcessRun> & Pick<T.ProcessRun, "id" | "processId" | "sectorId" | "status">,
+): T.ProcessRun => ({
+  costUsd: 0,
+  createdAt: AT,
+  error: null,
+  errorCode: null,
+  finishedAt: null,
+  input: {},
+  mode: "live",
+  output: null,
+  routineId: null,
+  startedAt: AT,
+  startedBy: null,
+  trigger: "manual",
+  version: 1,
+  wait: null,
+  wouldDo: null,
+  ...fields,
+});
+
 export class FakeSectors {
   sectors: T.Sector[] = [
     sector({
@@ -173,6 +194,16 @@ export class FakeSectors {
       sectorId: "sec_support",
     }),
   ];
+  /** The processes' runs, newest first. Refund requests waits on a person's answer to the card question. */
+  runs: T.ProcessRun[] = [
+    run({
+      id: "prun_refund",
+      processId: "proc_refunds",
+      sectorId: "sec_print",
+      status: "waiting",
+      wait: { kind: "decision", decisionItemId: "dec_card", stepId: "ask", until: null },
+    }),
+  ];
   /** The channels that belong to a sector; any other is the whole workspace's. */
   channelSectors = new Map([["ch_print", "sec_print"]]);
   pages: T.WikiPageSummary[] = [
@@ -192,6 +223,21 @@ export class FakeSectors {
     page({ slug: "refund-faq", title: "Refund FAQ", sectorId: "sec_support", docKind: "faq_external" }),
   ];
 
+  /** The bases the sector's pages hold; the fake bases are held by no page. */
+  bases: T.BaseSummary[] = [
+    {
+      id: "base_stock",
+      createdBy: { type: "person", id: "usr_ana" },
+      icon: null,
+      kind: "database",
+      page: { slug: "paper-suppliers", title: "Paper suppliers" },
+      rowCount: 42,
+      tableId: "tbl_stock",
+      title: "Paper stock",
+      updatedAt: AT,
+    },
+  ];
+
   constructor(private readonly server: FakeServer) {
     const operations: unknown = Reflect.get(server, "fileOperations");
     if (typeof operations !== "object" || operations === null) throw new Error("the fake server changed");
@@ -204,6 +250,13 @@ export class FakeSectors {
       if (answer.status !== 200) return answer;
       const body = answer.body as { pages: T.WikiPageSummary[] };
       return reply(200, { pages: [...body.pages, ...this.pages] });
+    };
+    const bases = own.listBases;
+    own.listBases = (params, session, raw) => {
+      const answer = bases?.(params, session, raw) ?? reply(200, { bases: [] });
+      if (answer.status !== 200) return answer;
+      const body = answer.body as { bases: T.BaseSummary[] };
+      return reply(200, { bases: [...body.bases, ...this.bases] });
     };
     // The fake chat's channels have no sector either: the list says which sector owns each.
     own.listChannels = (_params, session) => {
@@ -490,6 +543,15 @@ export class FakeSectors {
         Object.assign(row, { status: "active", pausedReason: null });
         return reply(200, { process: row });
       }, true),
+      // Newest first, as the server pages them; only the sector's members and admins read them.
+      listProcessRuns: within((scope, params) => {
+        const row = this.processes.find((each) => each.id === params.processId);
+        if (row === undefined) return fail(404, "not_found", "Process not found");
+        if (!this.access(scope, row.sectorId).member) return fail(403, "forbidden", "Forbidden");
+        const limit = Math.min(Math.max(Number(params.limit ?? 20) || 20, 1), 100);
+        const runs = this.runs.filter((each) => each.processId === row.id).slice(0, limit);
+        return reply(200, { runs, nextCursor: null });
+      }),
       // Newest raised first, a page at a time; the cursor is the last id of the page before.
       // Mirrors decisions/service.ts:158: an outsider still sees action_approval items for their own agents.
       listDecisions: within((scope, params) => {

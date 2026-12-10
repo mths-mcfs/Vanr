@@ -1,8 +1,9 @@
-// A sector's settings: its name and what it is for (its lead or an admin), its monthly cap (an admin), how its
+// The last group of a sector's page, with the rows that open what it may use and its settings, and the
+// settings sub-view: its name and what it is for (its lead or an admin), its monthly cap (an admin), how its
 // own model calls run (model, fast model and effort: its lead or an admin; the credential and runner: an admin),
 // and, for an admin, archiving or deleting it. Only a sector with no history can be deleted; the server
 // answers 409 `sector.has_history` for any other, and the person is offered to archive it instead. An
-// archived sector takes no change, so it shows none of this.
+// archived sector takes no change, so it has no settings to open.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorExecutionProfile, SectorPatch } from "@vanr/contract";
@@ -11,10 +12,12 @@ import {
   Callout,
   ConfirmDialog,
   Field,
+  Group,
+  GroupActions,
   Input,
+  Row,
   Select,
   SelectItem,
-  Surface,
   Textarea,
   useToast,
 } from "@vanr/ui";
@@ -25,15 +28,41 @@ import { useMessages } from "../../i18n/react.tsx";
 import { type SectorTabProps, sectorChanged } from "./access.ts";
 import { useResources } from "./resources.ts";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
+import { SectorLink } from "./TabState.tsx";
 
-export function SectorSettings(props: SectorTabProps) {
-  const { access, sector } = props;
-  if (!access.manage || isArchived(sector)) return null;
+/** The rows that open what the sector may use (its members and admins) and its settings (its lead or an admin). */
+export function SetupGroup({ workspaceId, sector, access }: SectorTabProps) {
+  const t = useMessages("sectors");
+  const seesAccess = !(access.known && !access.member);
+  const configures = access.manage && !isArchived(sector);
+  if (!seesAccess && !configures) return null;
+  return (
+    <Group label={t("setup.title")}>
+      {seesAccess && (
+        <Row
+          kind="property"
+          title={t("grants.title")}
+          link={<SectorLink workspaceId={workspaceId} sectorId={sector.id} view="access" />}
+        />
+      )}
+      {configures && (
+        <Row
+          kind="property"
+          title={t("settings.title")}
+          link={<SectorLink workspaceId={workspaceId} sectorId={sector.id} view="settings" />}
+        />
+      )}
+    </Group>
+  );
+}
+
+/** The settings sub-view; the page opens it only for the sector's lead or an admin, and never once archived. */
+export function SettingsView(props: SectorTabProps) {
   return (
     <>
       <SettingsForm {...props} />
       <ExecutionProfileForm {...props} />
-      {access.admin && <DangerZone {...props} />}
+      {props.access.admin && <DangerZone {...props} />}
     </>
   );
 }
@@ -78,41 +107,42 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
     );
   };
   return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("settings.title")}>
-      <h2 className="sector-block__title">{t("settings.title")}</h2>
-      <form className="sector-form" onSubmit={submit}>
-        <Field label={t("field.name")} required>
-          <Input value={name} maxLength={NAME_MAX} onChange={(event) => edit("name")(event.target.value)} />
-        </Field>
-        <Field label={t("field.description")}>
-          <Textarea
-            value={description}
-            maxLength={DESCRIPTION_MAX}
-            rows={3}
-            onChange={(event) => edit("description")(event.target.value)}
-          />
-        </Field>
-        {access.admin && (
-          <Field
-            label={t("field.budget")}
-            hint={t("field.budget.hint")}
-            {...(!cap.ok && { error: t("field.budget.invalid") })}
-          >
-            <Input
-              inputMode="decimal"
-              value={budget}
-              onChange={(event) => edit("budget")(event.target.value)}
+    <form aria-label={t("settings.title")} onSubmit={submit}>
+      <Group label={t("settings.title")}>
+        <div className="sector-fields">
+          <Field label={t("field.name")} required>
+            <Input value={name} maxLength={NAME_MAX} onChange={(event) => edit("name")(event.target.value)} />
+          </Field>
+          <Field label={t("field.description")}>
+            <Textarea
+              value={description}
+              maxLength={DESCRIPTION_MAX}
+              rows={3}
+              onChange={(event) => edit("description")(event.target.value)}
             />
           </Field>
-        )}
-        {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
-        <div className="sector-form__actions">
+          {access.admin && (
+            <Field
+              label={t("field.budget")}
+              hint={t("field.budget.hint")}
+              {...(!cap.ok && { error: t("field.budget.invalid") })}
+            >
+              <Input
+                inputMode="decimal"
+                value={budget}
+                onChange={(event) => edit("budget")(event.target.value)}
+              />
+            </Field>
+          )}
+          {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
+        </div>
+        <GroupActions>
           <Button variant="primary" type="submit" disabled={!ready} loading={update.isPending}>
             {t("settings.save")}
           </Button>
-        </div>
-      </form>
-    </Surface>
+        </GroupActions>
+      </Group>
+    </form>
   );
 }
 
@@ -257,77 +287,78 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const runnerName = profile.runnerId ? resources.name("runner", profile.runnerId) : t("profile.runner.none");
 
   return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("profile.title")}>
-      <h2 className="sector-block__title">{t("profile.title")}</h2>
-      <p className="sector-block__intro">{t("profile.intro")}</p>
-      <form className="sector-form" onSubmit={submit}>
-        <Field label={t("profile.model")} hint={t("profile.model.hint")}>
-          <Select value={model} disabled={update.isPending} onValueChange={edit("model")}>
-            {modelItems(profile.model)}
-          </Select>
-        </Field>
-        <Field label={t("profile.fastModel")} hint={t("profile.fastModel.hint")}>
-          <Select value={fastModel} disabled={update.isPending} onValueChange={edit("fastModel")}>
-            {modelItems(profile.fastModel)}
-          </Select>
-        </Field>
-        <Field label={t("profile.effort")}>
-          <Select value={effort} disabled={update.isPending} onValueChange={edit("effort")}>
-            <SelectItem value={UNSET}>{t("profile.default")}</SelectItem>
-            {EFFORTS.map((each) => (
-              <SelectItem key={each} value={each}>
-                {t(`profile.effort.${each}`)}
-              </SelectItem>
-            ))}
-          </Select>
-        </Field>
-        {access.admin ? (
-          <>
-            <Field label={t("profile.credential")} hint={t("profile.credential.hint")}>
-              <Select value={credentialId} disabled={update.isPending} onValueChange={edit("credentialId")}>
-                <SelectItem value={UNSET}>{t("profile.credential.none")}</SelectItem>
-                {granted("credential", profile.credentialId).map((id) => (
-                  <SelectItem key={id} value={id}>
-                    {resources.name("credential", id)}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-            <Field label={t("profile.runner")} hint={t("profile.runner.hint")}>
-              <Select value={runnerId} disabled={update.isPending} onValueChange={edit("runnerId")}>
-                <SelectItem value={UNSET}>{t("profile.runner.none")}</SelectItem>
-                {granted("runner", profile.runnerId).map((id) => (
-                  <SelectItem key={id} value={id}>
-                    {resources.name("runner", id)}
-                  </SelectItem>
-                ))}
-              </Select>
-            </Field>
-          </>
-        ) : (
-          <>
-            <dl className="sector-card__facts" aria-label={t("profile.adminOnly.title")}>
-              <div>
-                <dt>{t("profile.credential")}</dt>
-                {/* Unnamed: a lead may not list the workspace's credentials. */}
-                <dd>{t(profile.credentialId ? "profile.credential.own" : "profile.credential.none")}</dd>
-              </div>
-              <div>
-                <dt>{t("profile.runner")}</dt>
-                <dd>{runnerName}</dd>
-              </div>
-            </dl>
-            <p className="sector-block__note">{t("profile.adminOnly")}</p>
-          </>
-        )}
-        {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
-        <div className="sector-form__actions">
+    <form aria-label={t("profile.title")} onSubmit={submit}>
+      <Group label={t("profile.title")}>
+        <div className="sector-fields">
+          <p className="sector-fields__note">{t("profile.intro")}</p>
+          <Field label={t("profile.model")} hint={t("profile.model.hint")}>
+            <Select value={model} disabled={update.isPending} onValueChange={edit("model")}>
+              {modelItems(profile.model)}
+            </Select>
+          </Field>
+          <Field label={t("profile.fastModel")} hint={t("profile.fastModel.hint")}>
+            <Select value={fastModel} disabled={update.isPending} onValueChange={edit("fastModel")}>
+              {modelItems(profile.fastModel)}
+            </Select>
+          </Field>
+          <Field label={t("profile.effort")}>
+            <Select value={effort} disabled={update.isPending} onValueChange={edit("effort")}>
+              <SelectItem value={UNSET}>{t("profile.default")}</SelectItem>
+              {EFFORTS.map((each) => (
+                <SelectItem key={each} value={each}>
+                  {t(`profile.effort.${each}`)}
+                </SelectItem>
+              ))}
+            </Select>
+          </Field>
+          {access.admin ? (
+            <>
+              <Field label={t("profile.credential")} hint={t("profile.credential.hint")}>
+                <Select value={credentialId} disabled={update.isPending} onValueChange={edit("credentialId")}>
+                  <SelectItem value={UNSET}>{t("profile.credential.none")}</SelectItem>
+                  {granted("credential", profile.credentialId).map((id) => (
+                    <SelectItem key={id} value={id}>
+                      {resources.name("credential", id)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              </Field>
+              <Field label={t("profile.runner")} hint={t("profile.runner.hint")}>
+                <Select value={runnerId} disabled={update.isPending} onValueChange={edit("runnerId")}>
+                  <SelectItem value={UNSET}>{t("profile.runner.none")}</SelectItem>
+                  {granted("runner", profile.runnerId).map((id) => (
+                    <SelectItem key={id} value={id}>
+                      {resources.name("runner", id)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              </Field>
+            </>
+          ) : (
+            <>
+              <dl className="sector-facts" aria-label={t("profile.adminOnly.title")}>
+                <div>
+                  <dt>{t("profile.credential")}</dt>
+                  {/* Unnamed: a lead may not list the workspace's credentials. */}
+                  <dd>{t(profile.credentialId ? "profile.credential.own" : "profile.credential.none")}</dd>
+                </div>
+                <div>
+                  <dt>{t("profile.runner")}</dt>
+                  <dd>{runnerName}</dd>
+                </div>
+              </dl>
+              <p className="sector-fields__note">{t("profile.adminOnly")}</p>
+            </>
+          )}
+          {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
+        </div>
+        <GroupActions>
           <Button variant="primary" type="submit" disabled={!ready} loading={update.isPending}>
             {t("profile.save")}
           </Button>
-        </div>
-      </form>
-    </Surface>
+        </GroupActions>
+      </Group>
+    </form>
   );
 }
 
@@ -371,29 +402,32 @@ function DangerZone({ workspaceId, sector }: SectorTabProps) {
   const failure = archive.error ?? (hasHistory ? null : remove.error);
 
   return (
-    <Surface as="section" variant="panel" className="sector-block" aria-label={t("danger.title")}>
-      <h2 className="sector-block__title">{t("danger.title")}</h2>
-      <p className="sector-block__intro">{t("danger.intro")}</p>
-      {hasHistory && (
-        <Callout
-          tone="warning"
-          title={t("delete.hasHistory.title")}
-          actions={
-            <Button onClick={() => setAsking("archive")} loading={archive.isPending}>
-              {t("archive.action")}
-            </Button>
-          }
-        >
-          {t("delete.hasHistory.body")}
-        </Callout>
-      )}
-      {failure !== null && <Callout tone="danger">{describe(failure)}</Callout>}
-      <div className="sector-form__actions">
-        <Button onClick={() => setAsking("archive")}>{t("archive.action")}</Button>
+    <Group label={t("danger.title")}>
+      <div className="sector-fields">
+        <p className="sector-fields__note">{t("danger.intro")}</p>
+        {hasHistory && (
+          <Callout
+            tone="warning"
+            title={t("delete.hasHistory.title")}
+            actions={
+              <Button onClick={() => setAsking("archive")} loading={archive.isPending}>
+                {t("archive.action")}
+              </Button>
+            }
+          >
+            {t("delete.hasHistory.body")}
+          </Callout>
+        )}
+        {failure !== null && <Callout tone="danger">{describe(failure)}</Callout>}
+      </div>
+      <GroupActions>
+        <Button variant="quiet" onClick={() => setAsking("archive")}>
+          {t("archive.action")}
+        </Button>
         <Button variant="danger" onClick={() => setAsking("delete")} disabled={hasHistory}>
           {t("delete.action")}
         </Button>
-      </div>
+      </GroupActions>
       <ConfirmDialog
         open={asking === "archive"}
         onOpenChange={(open) => !open && setAsking(null)}
@@ -415,6 +449,6 @@ function DangerZone({ workspaceId, sector }: SectorTabProps) {
         confirming={remove.isPending}
         onConfirm={doDelete}
       />
-    </Surface>
+    </Group>
   );
 }
