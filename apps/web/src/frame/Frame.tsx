@@ -308,7 +308,15 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     goWork: () => void go("assignments", { workspaceId }),
   });
 
-  const openRunPanel = useCallback((next: string) => setRun({ workspaceId, runId: next }), [workspaceId]);
+  const openRunPanel = useCallback(
+    (next: string) => {
+      // The panel opens on the page, behind the drawer: opening a run from the drawer leaves it.
+      drawerLeft.current = true;
+      setDrawerOpen(false);
+      setRun({ workspaceId, runId: next });
+    },
+    [workspaceId],
+  );
   const closeRunPanel = useCallback(() => setRun(null), []);
   const layout = useMemo(
     () => ({ listCollapsed, toggleList, openRunPanel, closeRunPanel }),
