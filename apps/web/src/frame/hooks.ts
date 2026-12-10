@@ -1,20 +1,7 @@
 // Small pieces the frame needs from the browser and the router.
 import { useLocation, useMatches } from "@tanstack/react-router";
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
-import { useRuntime } from "../app/context.tsx";
-import { useGoToAddress } from "../app/navigation.tsx";
-import { fillPath, href, paramNames, ROUTE_IDS, ROUTES, type RouteId } from "../routes.ts";
-import { arrive, type Destination, isOnItsWay, type Tab, tabId } from "./TabStore.ts";
+import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import { ROUTE_IDS, ROUTES, type RouteId } from "../routes.ts";
 
 /** What a screen may ask of the frame around it. */
 export type FrameLayout = {
@@ -35,7 +22,7 @@ export function useFrameLayout(): FrameLayout {
   return value;
 }
 
-/** At this width and above the sidebar sits beside the content; below it, it is a drawer. */
+/** At this width and above the context column sits beside the sheet; below it, it is a drawer. */
 export const DOCKED_SIDEBAR_QUERY = "(min-width: 900px)";
 
 /** Whether a media query matches, following the window. True where the browser cannot say. */
@@ -61,81 +48,17 @@ export function useCurrentRouteId(): RouteId | undefined {
   return ROUTE_IDS.find((id) => ROUTES[id].path === trim(fullPath));
 }
 
-/** The open address as a destination, or undefined outside the route table. */
-function useDestination(): Destination | undefined {
-  const routeId = useCurrentRouteId();
-  // The match and not the location: while the next screen loads, the location is already ahead of it.
-  const address = useMatches({
-    select: (matches) => JSON.stringify([matches.at(-1)?.params ?? {}, matches.at(-1)?.search ?? {}]),
+/** A string parameter of the open route, path or query, or undefined. */
+export function useCurrentParam(name: string): string | undefined {
+  return useMatches({
+    select: (matches) => {
+      const match = matches.at(-1);
+      const params: Record<string, unknown> = match?.params ?? {};
+      const search: Record<string, unknown> = match?.search ?? {};
+      const value = params[name] ?? search[name];
+      return typeof value === "string" ? value : undefined;
+    },
   });
-  return useMemo(() => {
-    if (routeId === undefined) return undefined;
-    const [raw, query]: [Record<string, unknown>, Record<string, unknown>] = JSON.parse(address);
-    const params: Record<string, string> = {};
-    for (const name of paramNames(ROUTES[routeId].path)) {
-      const value = raw[name];
-      if (typeof value !== "string" || value === "") return undefined;
-      params[name] = value;
-    }
-    const search = Object.fromEntries(
-      Object.entries(query).flatMap(([key, value]) =>
-        typeof value === "string" && value !== "" ? [[key, value]] : [],
-      ),
-    );
-    return { routeId, params, search };
-  }, [routeId, address]);
-}
-
-export const addressOf = (tab: Tab) => fillPath(ROUTES[tab.routeId].path, tab.params, tab.search);
-
-/** The open tabs of the workspace. Arriving at a place opens its tab, or goes back to it. */
-export function useTabs(userId: string, workspaceId: string) {
-  const { tabs: store, router } = useRuntime();
-  const goToAddress = useGoToAddress();
-  const here = useDestination();
-  const [tabs, setTabs] = useState(() => store.read(userId, workspaceId));
-  const last = useRef<{ id: string; index: number | undefined } | null>(null);
-  const save = useCallback(
-    (next: readonly Tab[]) => {
-      store.write(userId, workspaceId, next);
-      setTabs(next);
-    },
-    [store, userId, workspaceId],
-  );
-  const onItsWay = here !== undefined && isOnItsWay(here);
-  // Before the paint, so a tab never shows up a frame after its screen.
-  useLayoutEffect(() => {
-    if (here === undefined || here.params.workspaceId !== workspaceId) return;
-    if (onItsWay) {
-      last.current = null;
-      return;
-    }
-    const id = tabId(here);
-    const { location } = router.state;
-    // The place in the history is this screen's only while the router is not on its way to another.
-    const settled = trim(location.pathname) === fillPath(ROUTES[here.routeId].path, here.params);
-    const index = settled ? location.state.__TSR_index : undefined;
-    const before = last.current;
-    // The address took the place of the one before it in the history.
-    const from = index !== undefined && before?.index === index ? before.id : undefined;
-    last.current = { id, index };
-    save(arrive(store.read(userId, workspaceId), here, from));
-  }, [here, onItsWay, store, userId, workspaceId, router, save]);
-  const active = here === undefined || onItsWay ? undefined : tabId(here);
-  const close = useCallback(
-    (id: string) => {
-      // Read again: another window of the same person may have opened some since.
-      const open = store.read(userId, workspaceId);
-      const at = open.findIndex((tab) => tabId(tab) === id);
-      const rest = open.filter((_, index) => index !== at);
-      save(rest);
-      if (id !== active) return;
-      const next = rest[at] ?? rest[at - 1];
-      void goToAddress(next === undefined ? href("home", { workspaceId }) : addressOf(next));
-    },
-    [store, userId, workspaceId, active, save, goToAddress],
-  );
-  return { tabs, active, close };
 }
 
 /** Runs `handler` every time the address changes (not on the first render). */

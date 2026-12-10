@@ -31,7 +31,7 @@ test("a member is not offered the connectors and the server refuses their change
   const sections = page.getByRole("navigation", { name: t("shell", "settings.sections") });
   await expect(sections.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
   await expect(sections.getByRole("link", { name: t("shell", "settings.connectors") })).toHaveCount(0);
-  await expect(page.getByRole("list", { name: t("control", "svc.title") })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: t("control", "conn.offers") })).toHaveCount(0);
   const refused = await page.request.post(`/api/v1/workspaces/${owner.workspace.id}/connectors/custom`, {
     data: { serverUrl: double.url, nextPath: "/" },
   });
@@ -48,11 +48,13 @@ test("an owner adds an MCP server, reviews what each tool may do, and the decisi
   const owner = await seedUser({ workspace: "Connectors Journey" });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/settings/connectors`);
-  const mine = page.getByRole("region", { name: t("control", "mcp.title") });
-  await expect(mine.getByText(t("control", "mcp.none"))).toBeVisible();
-  await expect(page.getByRole("list", { name: t("control", "svc.title") })).toBeVisible();
-
-  await mine.getByRole("button", { name: t("control", "mcp.add") }).click();
+  const offers = page.getByRole("list", { name: t("control", "conn.offers") });
+  await expect(offers).toBeVisible();
+  await offers
+    .getByRole("button", {
+      name: t("control", "conn.connectNamed", { name: t("control", "mcp.offerTitle") }),
+    })
+    .click();
   const add = page.getByRole("dialog", { name: t("control", "mcp.addTitle") });
   await add.getByLabel(t("control", "mcp.address")).fill(double.url);
   await add.getByLabel(t("control", "mcp.name")).fill("Ledger tools");
@@ -81,10 +83,7 @@ test("an owner adds an MCP server, reviews what each tool may do, and the decisi
   await expect(review).toHaveCount(0);
 
   await page.reload();
-  const listed = page
-    .getByRole("list", { name: t("control", "mcp.title") })
-    .getByRole("listitem")
-    .filter({ hasText: "Ledger tools" });
+  const listed = page.getByRole("group", { name: "Ledger tools" });
   await expect(listed).toContainText(t("control", "mcp.toolCount", { count: 2 }));
   await expect(listed).not.toContainText(t("control", "mcp.waiting", { count: 2 }));
 
@@ -119,10 +118,11 @@ test("an outside agent with a member's token reads what the member reads, and ne
 
   await signIn(member);
   await page.goto(`/workspace/${workspaceId}/settings/mcp`);
-  const part = page.getByRole("region", { name: t("control", "mcpToken.title") });
+  const part = page.locator("body");
+  await expect(page.getByRole("form", { name: t("control", "mcpToken.title") })).toBeVisible();
   await part.getByLabel(t("control", "mcpToken.name")).fill("Laptop");
   await part.getByRole("button", { name: t("control", "mcpToken.create") }).click();
-  const command = await part.locator(".mcp-access__command").textContent();
+  const command = await part.getByText(/claude mcp add/).textContent();
   const token = /Bearer (\S+)"/.exec(command ?? "")?.[1];
   expect(token).toBeDefined();
 
@@ -146,7 +146,7 @@ test("an outside agent with a member's token reads what the member reads, and ne
 
   await part.getByRole("button", { name: t("control", "mcpToken.done") }).click();
   await part.getByRole("button", { name: t("control", "mcpToken.revokeOne", { name: "Laptop" }) }).click();
-  await expect(part.getByText(t("control", "mcpToken.empty"))).toBeVisible();
+  await expect(part.getByRole("list", { name: t("control", "mcpToken.list") })).toHaveCount(0);
   const refused = await page.request.post("/api/mcp", {
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     data: { jsonrpc: "2.0", id: 2, method: "tools/list" },

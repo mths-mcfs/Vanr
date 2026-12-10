@@ -1,13 +1,13 @@
 // The receipt of what an agent changed from one message (a post, a reminder, a memory, a page), with
 // undo and redo while the window is open. A post or an email waits in the send queue first: the
-// receipt counts the seconds down, and undoing then cancels it. The approval card shows it once the
-// approved action ran, and the conversation shows it under the agent's answer. Who may undo follows
-// the server's rule (queue.ts); the button disappears when the window closes.
+// receipt counts the seconds down, and undoing then cancels it. The approval's group shows its rows
+// once the approved action ran; the conversation shows it as a compact group of its own under the
+// agent's answer. Who may undo follows the server's rule (queue.ts); the button disappears when the
+// window closes.
 
 import { useApiMutation } from "@vanr/client/react";
 import type { AgentAction, Message } from "@vanr/contract";
-import { Button } from "@vanr/ui";
-import { Undo2 } from "lucide-react";
+import { Button, Group, Row } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useClock, useSecondsUntil } from "../../../platform/clock.tsx";
@@ -29,17 +29,24 @@ function useWindowTick(actions: readonly AgentAction[]): number {
   return now;
 }
 
-export function ActionReceipt({
-  workspaceId,
-  message,
-  me,
-  directory,
-}: {
+type ReceiptProps = {
   workspaceId: string;
   message: Message;
   me: Me;
   directory: Directory;
-}) {
+};
+
+/** The receipt under the agent's answer in a conversation: a compact group of its own. */
+export function ActionReceipt(props: ReceiptProps) {
+  return (
+    <Group className="control-compact">
+      <ReceiptRows {...props} />
+    </Group>
+  );
+}
+
+/** The receipt's rows, for a group that already holds them (the approval's). */
+export function ReceiptRows({ workspaceId, message, me, directory }: ReceiptProps) {
   const t = useMessages("control");
   const outcome = useOutcome();
   const now = useWindowTick(message.actions);
@@ -68,29 +75,33 @@ export function ActionReceipt({
   };
 
   return (
-    <section className="receipt" aria-label={t("receipt.label")}>
-      <header className="receipt__head">
-        <Undo2 aria-hidden="true" size={14} />
-        <span>{t("receipt.count", { count: message.actions.length })}</span>
-        {undoable.length > 1 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            loading={busy === "all"}
-            disabled={busy !== null}
-            onClick={() =>
-              void run("all", async () => {
-                const result = await undoAll.mutateAsync({ workspaceId, messageId: message.id });
-                if (result.failed.length > 0)
-                  outcome.warn(t("receipt.partial", { count: result.failed.length }));
-              })
-            }
-          >
-            {t("receipt.undoAll")}
-          </Button>
-        )}
-      </header>
-      <ul className="receipt__list">
+    <section className="control-receipt" aria-label={t("receipt.label")}>
+      {message.actions.length > 1 && (
+        <Row
+          kind="property"
+          title={t("receipt.count", { count: message.actions.length })}
+          trailing={
+            undoable.length > 1 ? (
+              <Button
+                size="sm"
+                variant="quiet"
+                loading={busy === "all"}
+                disabled={busy !== null}
+                onClick={() =>
+                  void run("all", async () => {
+                    const result = await undoAll.mutateAsync({ workspaceId, messageId: message.id });
+                    if (result.failed.length > 0)
+                      outcome.warn(t("receipt.partial", { count: result.failed.length }));
+                  })
+                }
+              >
+                {t("receipt.undoAll")}
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
+      <ul className="control-receipt__list">
         {message.actions.map((action) => (
           <ActionRow
             key={action.id}
@@ -135,43 +146,48 @@ function ActionRow({
     queue !== null
       ? (lookup(`queued.${action.kind === "mail_sent" ? "mail_sent" : "message_posted"}`, title) ?? "")
       : (lookup(`kind.${action.kind}`, title) ?? action.kind);
+  const state = queue?.queued && seconds > 0 ? "queued" : action.revertedAt ? "undone" : "done";
+  const notes = [
+    queue?.queued && seconds > 0 && (
+      <span key="timer" role="timer">
+        {t("receipt.sendsIn", { count: seconds })}
+      </span>
+    ),
+    queue !== null && (queue.sending || (queue.queued && seconds === 0)) && (
+      <span key="sending">{t("receipt.sending")}</span>
+    ),
+    queue?.failed && (
+      <span key="failed" className="control-receipt__failed">
+        {t("receipt.notSent", { error: queue.failed })}
+      </span>
+    ),
+    action.revertedAt !== null && (
+      <span key="reverted">
+        {queue !== null ? t("receipt.canceled", { name: reverter }) : t("receipt.undone", { name: reverter })}
+      </span>
+    ),
+  ].filter(Boolean);
   return (
-    <li
-      className="receipt__item"
-      data-state={queue?.queued && seconds > 0 ? "queued" : action.revertedAt ? "undone" : "done"}
-    >
-      <span className="receipt__text">{text}</span>
-      {queue?.queued && seconds > 0 && (
-        <span className="receipt__meta" role="timer">
-          {t("receipt.sendsIn", { count: seconds })}
-        </span>
-      )}
-      {queue !== null && (queue.sending || (queue.queued && seconds === 0)) && (
-        <span className="receipt__meta">{t("receipt.sending")}</span>
-      )}
-      {queue?.failed && (
-        <span className="receipt__meta receipt__meta--failed">
-          {t("receipt.notSent", { error: queue.failed })}
-        </span>
-      )}
-      {action.revertedAt !== null && (
-        <span className="receipt__meta">
-          {queue !== null
-            ? t("receipt.canceled", { name: reverter })
-            : t("receipt.undone", { name: reverter })}
-        </span>
-      )}
-      {button !== null && (
-        <Button
-          size="sm"
-          variant="secondary"
-          loading={busy === action.id}
-          disabled={busy !== null}
-          onClick={() => onToggle(button)}
-        >
-          {button === "undo" ? t("receipt.undo") : t("receipt.redo")}
-        </Button>
-      )}
+    <li className="control-receipt__item" data-state={state}>
+      <Row
+        kind="property"
+        className="control-fact"
+        title={text}
+        value={notes.length > 0 ? notes : undefined}
+        trailing={
+          button === null ? undefined : (
+            <Button
+              size="sm"
+              variant="quiet"
+              loading={busy === action.id}
+              disabled={busy !== null}
+              onClick={() => onToggle(button)}
+            >
+              {button === "undo" ? t("receipt.undo") : t("receipt.redo")}
+            </Button>
+          )
+        }
+      />
     </li>
   );
 }

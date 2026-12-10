@@ -115,8 +115,9 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-2) var(--vr-space-4);
-    color: var(--vr-fg-muted);
+    min-height: var(--vr-space-12);
+    padding: var(--vr-space-2) var(--vr-space-4) var(--vr-space-2) var(--vr-space-6);
+    color: var(--vr-fg-subtle);
   }
 
   .chat__topic {
@@ -124,8 +125,8 @@
     min-width: 0;
     margin: 0;
     overflow: hidden;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -249,33 +250,32 @@
 
   .chat-day {
     margin: 0;
-    padding-block: var(--vr-space-4) var(--vr-space-2);
+    padding-block: var(--vr-space-8) var(--vr-space-1);
     color: var(--vr-fg-subtle);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-regular);
-    text-align: center;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
   }
 
   /* ---------- One message ---------- */
 
+  /* A calm log: who and when once per run of messages, the text at reading size, no box around it. */
   .chat-message {
     position: relative;
     display: grid;
     grid-template-columns: var(--vr-control-md) minmax(0, 1fr);
     align-items: start;
     gap: var(--vr-space-3);
-    padding-block: var(--vr-space-3) var(--vr-space-1);
+    padding-block: var(--vr-space-5) var(--vr-space-1);
     border-radius: var(--vr-radius-2);
   }
 
   .chat-message[data-continued] {
-    padding-block-start: 0;
+    padding-block-start: var(--vr-space-1);
   }
 
   .chat-message__mark > * {
-    --_size: 1.875rem;
+    --_size: 1.75rem;
   }
 
   .chat-message__main {
@@ -290,6 +290,8 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: var(--vr-space-2);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-message__author {
@@ -299,28 +301,26 @@
   .chat-message__time,
   .chat-message__flag {
     color: var(--vr-fg-subtle);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-message__time {
-    font-family: var(--vr-font-mono);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
 
   .chat-message__actions {
     position: absolute;
-    top: calc(-1 * var(--vr-space-2));
+    top: calc(-1 * var(--vr-space-3));
     right: 0;
     z-index: var(--vr-z-raised);
     display: flex;
     gap: var(--vr-border);
     padding: var(--vr-space-1);
     border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-overlay);
-    box-shadow:
-      0 0 0 var(--vr-border) var(--vr-line),
-      var(--vr-shadow-card);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
   }
 
   /* Hidden until wanted, but never out of the tab order: tabbing onto them shows them. */
@@ -362,8 +362,9 @@
   .chat-body {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-3);
     max-width: 68ch;
+    font-size: var(--vr-text-lg);
     line-height: var(--vr-text-lg-lh);
     overflow-wrap: anywhere;
   }
@@ -400,10 +401,13 @@
   }
 
   .chat-body pre {
-    padding: var(--vr-space-3);
+    padding: var(--vr-space-3) var(--vr-space-4);
     overflow-x: auto;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-body pre code {
@@ -414,7 +418,7 @@
   /* Editorial code blocks: tokenized syntax highlighting, unified diffs, and copy button. */
   .chat-code {
     --chat-shiki-foreground: var(--vr-fg);
-    --chat-shiki-background: var(--vr-bg-sunken);
+    --chat-shiki-background: var(--vr-bg-raised);
     --chat-shiki-token-constant: var(--vr-agent-teal-ink);
     --chat-shiki-token-string: var(--vr-success-fg);
     --chat-shiki-token-string-expression: var(--vr-success-fg);
@@ -447,9 +451,9 @@
     flex-direction: column;
     max-width: 100%;
     overflow: hidden;
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .chat-code__bar {
@@ -457,12 +461,10 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-1) var(--vr-space-2) var(--vr-space-1) var(--vr-space-3);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    background-color: var(--vr-bg-raised);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    padding: var(--vr-space-1) var(--vr-space-2) 0 var(--vr-space-4);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-code__lang {
@@ -687,8 +689,9 @@
     color: var(--vr-accent-fg);
   }
 
-  /* What the person themselves wrote. */
-  .chat-message[data-mine] .chat-body {
+  /* What the person themselves wrote, in the conversation with the Principal Agent. Between people
+     every message is plain text on the sheet. */
+  .chat--principal .chat-message[data-mine] .chat-body {
     width: fit-content;
     max-width: 100%;
     padding: var(--vr-space-2) var(--vr-space-4);
@@ -696,7 +699,7 @@
     background-color: var(--vr-bg-hover);
   }
 
-  .chat-message[data-mine] .chat-body :not(pre) > code {
+  .chat--principal .chat-message[data-mine] .chat-body :not(pre) > code {
     background-color: var(--vr-bg-active);
   }
 
@@ -744,8 +747,8 @@
     gap: var(--vr-space-1);
     margin: 0;
     color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-note--danger {
@@ -769,10 +772,23 @@
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
+    width: fit-content;
+    max-width: 100%;
+    padding: var(--vr-space-2) var(--vr-space-4) var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-files a {
-    color: var(--vr-accent-fg);
+    color: var(--vr-fg);
+    text-decoration: none;
+  }
+
+  .chat-files a:hover {
+    text-decoration: underline;
   }
 
   .chat-files__gone {
@@ -808,16 +824,22 @@
     gap: var(--vr-space-1);
     height: var(--vr-control-sm);
     padding-inline: var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-line);
+    border: 0;
     border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-canvas);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
   }
 
+  .chat-reaction:hover,
+  .chat-message:is(:hover, :focus-within) .chat-reaction {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg-muted);
+  }
+
   .chat-reaction[aria-pressed="true"] {
-    border-color: var(--vr-accent);
     background-color: var(--vr-accent-wash);
     color: var(--vr-accent-fg);
   }
@@ -1095,11 +1117,11 @@
   /* ---------- Below the history ---------- */
 
   .chat-typing {
-    min-height: var(--vr-text-sm-lh);
+    min-height: var(--vr-text-md-lh);
     margin-block: 0;
     color: var(--vr-fg-subtle);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat__offline {
@@ -1374,6 +1396,7 @@
     outline-offset: var(--vr-border);
   }
 
+  /* A thread: one quiet line on top, then the root message and its replies, with no box around them. */
   .chat-thread {
     display: flex;
     flex: 1;
@@ -1391,42 +1414,35 @@
     display: flex;
     flex-shrink: 0;
     flex-wrap: wrap;
-    align-items: flex-start;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-2);
-  }
-
-  .chat-thread__titles {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    min-width: 0;
-  }
-
-  .chat-thread__title {
-    margin: 0;
+    align-items: center;
+    gap: var(--vr-space-1) var(--vr-space-3);
+    min-height: 3rem;
+    padding: var(--vr-space-2) var(--vr-space-3) var(--vr-space-2) var(--vr-space-4);
+    color: var(--vr-fg-muted);
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-    overflow-wrap: anywhere;
   }
 
-  .chat-thread__where {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .chat-thread__fill {
+    flex: 1;
   }
 
-  .chat-thread__where a,
   .chat-thread__back,
-  .chat--thread .chat__head a {
-    color: var(--vr-accent-fg);
+  .chat-thread__where {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .chat-thread__back:hover,
+  .chat-thread__where:hover {
+    color: var(--vr-fg);
+  }
+
+  .chat-thread__state {
+    color: var(--vr-fg-subtle);
   }
 
   .chat-thread__controls,
@@ -1436,13 +1452,6 @@
     gap: var(--vr-space-1);
   }
 
-  /* Beside its channel there is room for the title or for these, not for both. */
-  .chat-thread:not([data-page]) .chat-thread__controls {
-    flex-basis: 100%;
-    flex-wrap: wrap;
-    margin-inline-start: calc(-1 * var(--vr-space-2));
-  }
-
   .chat-thread__scroll {
     flex: 1;
     min-height: 0;
@@ -1450,95 +1459,119 @@
     padding: var(--vr-space-3) var(--vr-space-4);
   }
 
+  /* Between the root and its replies: how many there are, said quietly. */
   .chat-thread__count {
     margin: 0;
-    padding-block: var(--vr-space-3) var(--vr-space-1);
+    padding-block: var(--vr-space-4) var(--vr-space-2);
     color: var(--vr-fg-subtle);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .chat-thread .chat-composer {
     padding-inline: var(--vr-space-4);
   }
 
-  .chat-thread__back {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-  }
-
+  /* On its own page the thread is the conversation column: 680px, centered, the composer under it. */
   .chat-thread[data-page] {
-    max-width: calc(var(--_measure) + 2 * var(--vr-space-4));
+    box-sizing: border-box;
     width: 100%;
+    max-width: calc(42.5rem + 2 * var(--_gutter));
     margin-inline: auto;
+    padding-inline: var(--_gutter);
   }
 
-  /* The list of threads. */
-  .chat-threads {
-    max-width: 60rem;
+  .chat-thread[data-page] > .chat-thread__head {
+    padding-inline: 0;
   }
 
-  .chat-threads__tools {
+  .chat-thread[data-page] > .chat-thread__scroll {
+    padding: var(--vr-space-6) 0 var(--vr-space-4);
+  }
+
+  .chat-thread[data-page] .chat-composer {
+    padding-inline: 0;
+  }
+
+  /* A thread that is gone or didn't load: one sentence and the way on. */
+  .chat-thread-gone__title {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .chat-thread-gone__text {
+    margin: var(--vr-space-1) 0 var(--vr-space-4);
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-thread-gone__actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--vr-space-3) var(--vr-space-5);
+    gap: var(--vr-space-4);
+  }
+
+  .chat-thread-gone .chat-thread__back {
+    font-size: var(--vr-text-md);
+  }
+
+  /* The list of threads: a search and the one choice of which threads, then a group per day. */
+  .chat-threads__tools {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-3);
   }
 
   .chat-threads__tools > :first-child {
-    flex: 1 1 16rem;
-    max-width: 24rem;
+    flex: 1;
+    min-width: 0;
   }
 
-  .chat-threads__list {
+  .chat-threads__which {
+    flex: none;
+  }
+
+  .chat-threads__chevron {
+    margin-inline-start: var(--vr-space-2);
+  }
+
+  /* Nothing to list: one sentence on the sheet, and the way back to every thread when narrowed. */
+  .chat-threads__empty {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .chat-threads__row {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .chat-threads__link {
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-strong);
-    text-decoration: none;
-  }
-
-  .chat-threads__link:hover {
-    text-decoration: underline;
-  }
-
-  .chat-threads__meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-3);
+    align-items: flex-start;
+    gap: var(--vr-space-3);
+    margin-top: 2.125rem;
+    padding-inline: 4px;
     color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
   }
 
-  .chat-threads__last {
-    max-width: 72ch;
-    overflow: hidden;
-    color: var(--vr-fg-subtle);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .chat-threads__empty > p {
+    margin: 0;
+  }
+
+  /* A thread an agent is working in: a lit dot where the chevron would be, as in the sidebar. */
+  .chat-threads__working {
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+  }
+
+  .chat-threads__working::before {
+    content: "";
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: 50%;
+    background-color: var(--vr-accent);
+  }
+
+  .chat-threads__more {
+    display: flex;
+    justify-content: center;
+    margin-top: 1.125rem;
   }
 
   /* ---------- Channels: making, finding, people, settings, pins ---------- */
@@ -1573,91 +1606,119 @@
     gap: var(--vr-space-4);
   }
 
-  .chat-pick {
-    display: flex;
-    flex-direction: column;
-    max-height: 22rem;
-    margin: 0;
-    padding: 0;
-    overflow-y: auto;
-    list-style: none;
-  }
-
-  .chat-pick__row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-1) var(--vr-space-3);
-    padding: var(--vr-space-2) 0;
-    border-bottom: var(--vr-border) solid var(--vr-line);
-  }
-
-  .chat-pick__row--stack {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
-  .chat-pick__name {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .chat-pick__topic {
-    flex-basis: 100%;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .chat-pick__person {
-    display: flex;
-    flex: 1;
-    align-items: center;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-1);
-    border: 0;
-    border-radius: var(--vr-radius-1);
-    background: none;
-    color: var(--vr-fg);
-    text-align: start;
-    cursor: pointer;
-  }
-
-  /* Presence beside the name, in words and a dot: seen, not only read out. */
-  .chat-pick__presence {
+  /* Presence beside a person's name, in words and a dot: seen, not only read out. */
+  .chat-presence {
     display: inline-flex;
     align-items: center;
     gap: var(--vr-space-1);
-    margin-inline-start: auto;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
   }
 
-  .chat-pick__presence::before {
+  .chat-presence::before {
     content: "";
     width: var(--vr-space-2);
     height: var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-fg-muted);
+    border: var(--vr-border) solid var(--vr-fg-subtle);
     border-radius: 50%;
   }
 
-  .chat-pick__presence[data-online]::before {
+  .chat-presence[data-online]::before {
     border-color: var(--vr-success-fg);
     background-color: var(--vr-success-fg);
   }
 
-  .chat-pick__person:hover {
-    background-color: var(--vr-bg-hover);
+  /* The drawer of a channel's people, pins or settings: the sheet's surface, with groups on it. */
+  .chat-drawer.vr-drawer--floating[data-side] {
+    border: 0;
+    border-radius: 18px;
+    background-color: var(--vr-bg-canvas);
+    background-image: none;
   }
 
-  .chat-pick__person:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: var(--vr-border);
+  .chat-drawer__body {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding: var(--vr-space-4) var(--vr-space-4) var(--vr-space-6);
+  }
+
+  .chat-drawer__close {
+    align-self: flex-end;
+  }
+
+  .chat-drawer__body > .vr-group-label:nth-child(2) {
+    margin-top: var(--vr-space-2);
+  }
+
+  .chat-drawer__add {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin-top: 2.125rem;
+  }
+
+  .chat-drawer__empty {
+    padding: var(--vr-space-2) var(--vr-space-1);
+  }
+
+  .chat-drawer__form {
+    margin-top: var(--vr-space-2);
+  }
+
+  .chat-drawer__fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-4) 1.125rem;
+  }
+
+  /* A topic grows with its text instead of offering the browser's resize handle. */
+  .chat-drawer__fields textarea,
+  .chat-form textarea {
+    field-sizing: content;
+    min-height: calc(2 * var(--vr-text-md-lh) + 2 * var(--vr-space-2));
+    resize: none;
+  }
+
+  .chat-pin {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-3) 1.125rem;
+  }
+
+  .chat-pin__author {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .chat-pin__text {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+  }
+
+  /* An empty conversation: one sentence on the sheet; the composer below is the way in. */
+  .chat-empty {
+    margin: 0;
+    padding-block: 2.5rem;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+  }
+
+  .chat-missing__text {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .chat-missing__title {
+    margin: 0 0 var(--vr-space-1);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
   }
 
   @media (max-width: 40rem) {
@@ -1811,12 +1872,11 @@
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
-    margin-block: var(--vr-space-2);
-    color: var(--vr-accent);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-strong);
-    text-transform: uppercase;
+    margin-block: var(--vr-space-3) var(--vr-space-1);
+    color: var(--vr-accent-fg);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
   }
 
   .chat-new::before {
@@ -1936,14 +1996,14 @@
     max-width: 100%;
     width: calc(var(--vr-space-12) * 5);
     padding: var(--vr-space-1);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
+    border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
   }
 
   .chat-attachment[data-state="failed"],
   .chat-attachment[data-state="tooBig"] {
-    border-color: var(--vr-danger-fg);
+    background-color: var(--vr-danger-wash);
   }
 
   .chat-attachment__thumb {
@@ -2001,7 +2061,7 @@
     background-color: var(--vr-accent);
   }
 
-  /* A private draft: drawn apart from the conversation (a dashed edge), with who alone sees it. */
+  /* A private draft: a raised group apart from the conversation, with who alone sees it. */
   .chat-drafts {
     display: flex;
     flex-direction: column;
@@ -2013,9 +2073,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) dashed var(--vr-line-control);
-    border-radius: var(--vr-radius-3);
+    padding: var(--vr-space-4) var(--vr-space-4) var(--vr-space-3) 1.125rem;
+    border-radius: 14px;
     background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
   }

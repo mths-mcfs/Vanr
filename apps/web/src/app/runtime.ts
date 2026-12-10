@@ -3,7 +3,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import type { RouterHistory } from "@tanstack/react-router";
 import { createWebApi, type WebApi, type WebTransport } from "../api/index.ts";
-import { createTabStore, type TabStore } from "../frame/TabStore.ts";
 import { detectLocale, type Locale } from "../i18n/locales.ts";
 import type { Clock } from "../platform/clock.tsx";
 import type { KeyValueStore } from "../platform/storage.ts";
@@ -22,13 +21,11 @@ export type AppRuntime = {
   session: Session;
   gate: SessionGate;
   drafts: DraftStore;
-  /** The open tabs of each workspace. */
-  tabs: TabStore;
   router: AppRouter;
   /** Where the real-time connection of a workspace opens its socket. */
   openSocket: SocketSource;
   clock: Clock;
-  /** Choices that outlive the tab: language, appearance, sidebar, last workspace, open tabs. */
+  /** Choices that outlive the tab: language, appearance, sidebar, last workspace. */
   store: KeyValueStore;
   /** The interface language: the starting one, then whatever the person picks. */
   language: { current: Locale };
@@ -68,9 +65,8 @@ export function createRuntime(options: RuntimeOptions): AppRuntime {
   let sendToSignIn = () => {};
   let renew = () => {};
   let sessionUnknown = () => {};
-  const tabs = createTabStore(options.store);
   const gate = createSessionGate({
-    belongings: [drafts, tabs],
+    belongings: [drafts],
     onEnded: () => sendToSignIn(),
     renew: () => renew(),
   });
@@ -104,7 +100,6 @@ export function createRuntime(options: RuntimeOptions): AppRuntime {
     session,
     gate,
     drafts,
-    tabs,
     router,
     openSocket: options.openSocket,
     clock: options.clock,

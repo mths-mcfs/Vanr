@@ -1,11 +1,19 @@
 import { useVanrClient } from "@vanr/client/react";
-import { Button, Field, Input, Spinner } from "@vanr/ui";
+import { Field, Input, Spinner } from "@vanr/ui";
 import { useState } from "react";
 import { z } from "zod";
 import { AppLink, useSearch } from "../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { linkToken } from "../../session/redirect.ts";
-import { AccountForm, AccountPage, emailProblem, ServerProblem, useOnce, useSubmit } from "./shared.tsx";
+import {
+  AccountForm,
+  AccountPage,
+  emailProblem,
+  PrimaryAction,
+  ServerProblem,
+  useOnce,
+  useSubmit,
+} from "./shared.tsx";
 
 /** Sign-up is closed and the person has no invitation: they can leave an email. */
 export function WaitlistForm({
@@ -32,7 +40,7 @@ export function WaitlistForm({
     <>
       {t("signUp.toSignIn.lead")}{" "}
       <AppLink
-        className="app-link"
+        className="account__link"
         route="login"
         params={{}}
         {...(redirect !== undefined && { search: { redirect } })}
@@ -47,12 +55,12 @@ export function WaitlistForm({
       <AccountPage
         title={t("waitlist.done.title")}
         why={t("waitlist.done.body", { email: joined })}
-        footer={footer}
+        after={footer}
       />
     );
   }
   return (
-    <AccountPage title={t("waitlist.title")} why={t("waitlist.why")} footer={footer}>
+    <AccountPage title={t("waitlist.title")} why={t("waitlist.why")} after={footer}>
       <AccountForm
         onSubmit={() => {
           setChecked(true);
@@ -74,11 +82,9 @@ export function WaitlistForm({
           />
         </Field>
         <ServerProblem error={submit.error} waitUntil={submit.waitUntil} onRetry={() => void submit.run()} />
-        <div className="acct__actions">
-          <Button type="submit" variant="primary" size="lg" loading={submit.busy}>
-            {t("waitlist.submit")}
-          </Button>
-        </div>
+        <PrimaryAction type="submit" loading={submit.busy}>
+          {t("waitlist.submit")}
+        </PrimaryAction>
       </AccountForm>
     </AccountPage>
   );
@@ -100,13 +106,15 @@ export function WaitlistConfirmScreen() {
   }
   if (confirmation === "failed" || confirmation === "idle") {
     return (
-      <AccountPage title={t("waitlist.confirm.failed.title")} why={t("waitlist.confirm.failed.body")}>
-        <p>
-          <AppLink className="app-link" route="signup" params={{}}>
+      <AccountPage
+        title={t("waitlist.confirm.failed.title")}
+        why={t("waitlist.confirm.failed.body")}
+        after={
+          <AppLink className="account__link" route="signup" params={{}}>
             {t("waitlist.confirm.again")}
           </AppLink>
-        </p>
-      </AccountPage>
+        }
+      />
     );
   }
   return (

@@ -9,19 +9,19 @@ import {
   type ConnectorTaskInput,
   can,
 } from "@vanr/contract";
-import { AgentSigil, Button, Field, Input, Select, SelectItem, StatusBadge, type WorkStatus } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, IdentityRow, Input, Select, SelectItem } from "@vanr/ui";
+import { Plug } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
-import { type Directory, type Me, mayManageAgents, useOutcome } from "../shared.tsx";
-
-const BADGE: Record<ConnectorTaskCard["status"], WorkStatus> = {
-  working: "running",
-  input_required: "awaiting-reply",
-  completed: "done",
-  failed: "failed",
-  expired: "failed",
-  cancelled: "paused",
-};
+import {
+  type Directory,
+  Line,
+  type Me,
+  mayManageAgents,
+  Passage,
+  SourceTile,
+  useOutcome,
+} from "../shared.tsx";
 
 type Values = Record<string, Record<string, string>>;
 
@@ -123,23 +123,26 @@ export function ConnectorTaskCardView({
   };
 
   return (
-    <section
-      className="control-card"
-      data-open={card.status === "input_required" || undefined}
+    <Group
+      role="region"
       aria-label={title}
+      className="control-compact"
+      data-open={card.status === "input_required" || undefined}
     >
-      <header className="approval__head">
-        <AgentSigil agentId={agentId} name="" aria-hidden="true" size="sm" />
-        <span className="approval__asks">{title}</span>
-        <StatusBadge status={BADGE[card.status]} label={t(`task.status.${card.status}`)} />
-      </header>
-      <p className="control-note">{t("task.tool", { tool: card.tool })}</p>
-      {card.statusMessage && !card.result && <p className="control-card__text">{card.statusMessage}</p>}
+      <IdentityRow
+        tile={<SourceTile agentId={agentId} icon={Plug} size="sm" />}
+        name={title}
+        nameAs="p"
+        description={t("task.tool", { tool: card.tool })}
+        value={t(`task.status.${card.status}`)}
+        valueTone={card.status === "input_required" ? "decision" : "muted"}
+      />
+      {card.statusMessage && !card.result && <Line>{card.statusMessage}</Line>}
       {asking && (
         <>
           {card.forms.map((form) => (
-            <fieldset key={form.key} className="control-task__form">
-              <legend className="control-card__text">{form.message}</legend>
+            <fieldset key={form.key} className="control-passage control-task__form">
+              <legend className="control-passage__label">{form.message}</legend>
               {form.fields.map((field) => (
                 <Field key={field.key} label={field.title} required={field.required}>
                   {control(form.key, field)}
@@ -148,9 +151,9 @@ export function ConnectorTaskCardView({
             </fieldset>
           ))}
           {mine ? (
-            <div className="approval__actions">
+            <GroupActions>
               <Button
-                variant="secondary"
+                variant="quiet"
                 loading={sending === "decline"}
                 disabled={busy}
                 onClick={() => send(true)}
@@ -165,29 +168,26 @@ export function ConnectorTaskCardView({
               >
                 {t("task.send")}
               </Button>
-            </div>
+            </GroupActions>
           ) : (
-            <p className="control-note">
-              {t("task.waitingFor", { name: directory.personName(card.answerer) })}
-            </p>
+            <Line>{t("task.waitingFor", { name: directory.personName(card.answerer) })}</Line>
           )}
         </>
       )}
       {card.result !== null && (
-        <>
-          <p className="control-note">{t(card.isError ? "task.failedWith" : "task.result")}</p>
-          <pre className="control-task__result" data-error={card.isError || undefined}>
+        <Passage label={t(card.isError ? "task.failedWith" : "task.result")}>
+          <pre className="control-exact" data-error={card.isError || undefined}>
             {card.result}
           </pre>
-        </>
+        </Passage>
       )}
       {open && mayCancel && (
-        <div className="approval__actions">
-          <Button variant="ghost" size="sm" loading={cancel.isPending} disabled={busy} onClick={onCancel}>
+        <GroupActions>
+          <Button variant="quiet" size="sm" loading={cancel.isPending} disabled={busy} onClick={onCancel}>
             {t("task.cancel")}
           </Button>
-        </div>
+        </GroupActions>
       )}
-    </section>
+    </Group>
   );
 }

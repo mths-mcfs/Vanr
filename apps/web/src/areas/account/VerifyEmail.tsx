@@ -1,4 +1,4 @@
-import { Button, Spinner } from "@vanr/ui";
+import { Spinner } from "@vanr/ui";
 import { useState } from "react";
 import { z } from "zod";
 import { useAuth } from "../../api/index.ts";
@@ -8,7 +8,7 @@ import { useMessages } from "../../i18n/react.tsx";
 import { href } from "../../routes.ts";
 import { useSession } from "../../session/react.tsx";
 import { linkToken } from "../../session/redirect.ts";
-import { AccountPage, LoadFailed, ServerProblem, useOnce, useSubmit } from "./shared.tsx";
+import { AccountPage, LoadFailed, PrimaryAction, ServerProblem, useOnce, useSubmit } from "./shared.tsx";
 
 const Search = z.object({ token: z.string().optional(), error: z.string().optional() });
 const NO_SEARCH: z.infer<typeof Search> = {};
@@ -38,13 +38,15 @@ export function VerifyEmailScreen() {
     );
   }
   return (
-    <AccountPage title={t("verify.done.title")} why={t("verify.done.body")}>
-      <p>
-        <AppLink className="app-link" route="root" params={{}}>
+    <AccountPage
+      title={t("verify.done.title")}
+      why={t("verify.done.body")}
+      after={
+        <AppLink className="account__link" route="root" params={{}}>
           {t("verify.done.continue")}
         </AppLink>
-      </p>
-    </AccountPage>
+      }
+    />
   );
 }
 
@@ -72,16 +74,14 @@ function LinkFailed() {
       ) : sentTo !== undefined ? (
         <p role="status">{t("verify.resent", { email: sentTo })}</p>
       ) : me === null ? (
-        <p>
-          <AppLink
-            className="app-link"
-            route="login"
-            params={{}}
-            search={{ redirect: href("verifyEmail", {}, { error: "expired" }) }}
-          >
-            {t("verify.signInFirst")}
-          </AppLink>
-        </p>
+        <AppLink
+          className="account__link"
+          route="login"
+          params={{}}
+          search={{ redirect: href("verifyEmail", {}, { error: "expired" }) }}
+        >
+          {t("verify.signInFirst")}
+        </AppLink>
       ) : (
         me !== undefined && (
           <>
@@ -90,11 +90,9 @@ function LinkFailed() {
               waitUntil={resend.waitUntil}
               onRetry={() => void resend.run()}
             />
-            <div className="acct__actions">
-              <Button variant="primary" size="lg" loading={resend.busy} onClick={() => void resend.run()}>
-                {t("verify.resend")}
-              </Button>
-            </div>
+            <PrimaryAction loading={resend.busy} onClick={() => void resend.run()}>
+              {t("verify.resend")}
+            </PrimaryAction>
           </>
         )
       )}
