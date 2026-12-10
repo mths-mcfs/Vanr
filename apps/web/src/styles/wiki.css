@@ -19,7 +19,6 @@
 
   /* ---------- index ---------- */
 
-  .wiki-index__head,
   .wiki-page__head {
     display: flex;
     flex-wrap: wrap;
@@ -28,181 +27,121 @@
     gap: var(--vr-space-4);
   }
 
-  .wiki-index__actions {
+  /* The bar above the groups: the search, the tag filter, the "more" menu and the new page. A
+     sub-view holds only the way back. */
+  .wiki-index__bar {
     display: flex;
-    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
     gap: var(--vr-space-2);
   }
 
-  .wiki-index {
-    display: grid;
-    grid-template-columns: var(--_beside) minmax(0, var(--_measure));
-    gap: var(--vr-space-8);
-    align-items: start;
-  }
-
-  .wiki-index__tree {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .wiki-index__tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    border: 0;
+  .wiki-index__bar > .wiki-index__search {
+    flex: 1 1 auto;
     min-width: 0;
   }
 
-  .wiki-index__folder > summary {
+  .wiki-index__bar:has(> :only-child) {
+    justify-content: flex-start;
+  }
+
+  .wiki-index > .vr-callout,
+  .wiki-index__bar + .vr-group {
+    margin-top: var(--vr-space-6);
+  }
+
+  .wiki-index__note {
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
-    padding: var(--vr-space-1) 0;
-    cursor: pointer;
-    list-style: none;
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg);
+    margin: var(--vr-space-6) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
   }
 
-  .wiki-index__folder > summary::-webkit-details-marker {
-    display: none;
+  .wiki-index > .vr-empty {
+    margin-top: var(--vr-space-12);
   }
 
-  .wiki-index__folder > summary:focus-visible {
-    outline: 2px solid var(--vr-focus);
-    outline-offset: 2px;
-    border-radius: var(--vr-radius-1);
-  }
-
-  .wiki-index__folder[open] .wiki-index__chevron {
-    transform: rotate(90deg);
-  }
-
-  .wiki-index__count {
-    margin-inline-start: auto;
-    color: var(--vr-fg-subtle);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .wiki-index__pages {
-    margin: 0;
-    padding: 0 0 var(--vr-space-2) var(--vr-space-6);
-    list-style: none;
-  }
-
-  .wiki-index__link {
+  /* What sets a page apart: small quiet marks after the title, never a chip. */
+  .wiki-index__marks {
     display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-1) 0;
-    color: var(--vr-fg);
-    text-decoration: none;
-  }
-
-  .wiki-index__link:hover .wiki-index__title {
-    text-decoration: underline;
-  }
-
-  .wiki-index__link:focus-visible {
-    outline: 2px solid var(--vr-focus);
-    outline-offset: 2px;
-    border-radius: var(--vr-radius-1);
-  }
-
-  .wiki-index__link svg {
+    gap: 6px;
+    margin-inline-start: var(--vr-space-2);
+    vertical-align: -2px;
     color: var(--vr-fg-subtle);
   }
 
-  .wiki-index__side {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
+  /* The tree: a step in is 2rem, the folder icon and its gap, so a page lines up under its folder's
+     name. The hairline above a row starts where its text does. */
+  .vr-row.wiki-tree--d1 {
+    padding-inline-start: 3.125rem;
   }
 
-  .wiki-index__heading,
+  .vr-row.wiki-tree--d2 {
+    padding-inline-start: 5.125rem;
+  }
+
+  .vr-row.wiki-tree--d3 {
+    padding-inline-start: 7.125rem;
+  }
+
+  .vr-row.wiki-tree--d4 {
+    padding-inline-start: 9.125rem;
+  }
+
+  .vr-row.wiki-tree--d5 {
+    padding-inline-start: 11.125rem;
+  }
+
+  .vr-row.wiki-tree--d6 {
+    padding-inline-start: 13.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d1)::before {
+    left: 3.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d2)::before {
+    left: 5.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d3)::before {
+    left: 7.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d4)::before {
+    left: 9.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d5)::before {
+    left: 11.125rem;
+  }
+
+  .vr-group > .vr-group__item:has(> .wiki-tree--d6)::before {
+    left: 13.125rem;
+  }
+
+  .vr-row.wiki-tree__folder {
+    min-height: 3.125rem;
+  }
+
+  .wiki-tree__folder .vr-row__leading,
+  .wiki-tree__folder .vr-row__trailing {
+    color: var(--vr-fg-subtle);
+  }
+
+  .wiki-tree__folder .vr-row__title {
+    color: var(--vr-fg-muted);
+  }
+
   .wiki-side__heading {
     margin: 0 0 var(--vr-space-2);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-strong);
     color: var(--vr-fg-muted);
-  }
-
-  .wiki-index__cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .wiki-index__card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    background: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-3);
-    box-shadow: var(--vr-shadow-card);
-    color: var(--vr-fg);
-  }
-
-  .wiki-index__card .wiki-index__link {
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .wiki-index__excerpt {
-    margin: 0;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .wiki-index__by {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-1) var(--vr-space-2);
-    margin: auto 0 0;
-    padding-block-start: var(--vr-space-1);
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .wiki-index__when {
-    margin-inline-start: auto;
-    color: var(--vr-fg-subtle);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-  }
-
-  .wiki-index__ranked {
-    margin: 0;
-    padding-inline-start: var(--vr-space-5);
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .wiki-index__ranked li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
   }
 
   .wiki-form {
@@ -213,47 +152,14 @@
 
   /* ---------- trash ---------- */
 
-  .wiki-trash {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-ring);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .wiki-trash__row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-3);
-    background: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg);
-  }
-
-  .wiki-trash__what {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    min-width: 0;
-  }
-
-  .wiki-trash__title {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .wiki-trash__meta {
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .wiki-trash__folder {
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
   }
 
   .wiki-trash__actions {
-    display: flex;
-    gap: var(--vr-space-2);
+    display: inline-flex;
+    gap: var(--vr-space-1);
   }
 
   /* ---------- page ---------- */
@@ -1790,51 +1696,39 @@
 
   /* ---------- Wiki Git sync ---------- */
 
-  .wiki-git {
+  .vr-tile.wiki-git__tile {
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-git__form {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
+    padding: 1.125rem;
   }
 
-  .wiki-git__row {
+  /* The fields sit in the sheet's color, so they show on the raised group around them. */
+  .wiki-git__form .vr-control {
+    background-color: var(--vr-bg-canvas);
+  }
+
+  .wiki-git__pair {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--vr-space-3);
   }
 
-  .wiki-git__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .wiki-git__summary {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-bg-sunken);
-  }
-
-  .wiki-git__stats {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .wiki-git__conflicts {
-    margin: 0;
-    padding-inline-start: var(--vr-space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
+  /* A conflict's reason is a sentence: it wraps instead of being cut. */
+  .wiki-git__conflict .vr-row__detail {
+    flex: 2 1 0;
+    padding-block: var(--vr-space-1);
+    white-space: normal;
   }
 
   /* ---------- narrow screens ---------- */
 
   @container (max-width: 46rem) {
-    .wiki-index,
     .wiki-page__body {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -1856,6 +1750,10 @@
 
     .wiki-history__versions {
       max-height: 30vh;
+    }
+
+    .wiki-git__pair {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 }
