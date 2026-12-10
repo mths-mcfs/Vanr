@@ -1,7 +1,7 @@
 /*
- * The web's own layout: the account column, the frame and its sidebar, and a page. Everything is
- * drawn with the @vanr/ui tokens; a color, a size or a face that is not a token does not belong
- * here (src/styles/styles.test.ts checks it). Components live in @vanr/ui, not in this file.
+ * The web's own layout: the account column, the frame (rail, card, column, top bar, sheet), and a
+ * page. Everything is drawn with the @vanr/ui tokens; a color, a size or a face that is not a token
+ * does not belong here (src/styles/styles.test.ts checks it). Components live in @vanr/ui, not in this file.
  */
 @import "@vanr/ui/styles.css";
 
@@ -84,7 +84,6 @@
     flex-direction: column;
     gap: var(--vr-space-6);
     padding: var(--vr-space-8);
-    background-image: var(--vr-grain-float);
     box-shadow: var(--vr-shadow-float);
   }
 
@@ -186,79 +185,58 @@
     }
   }
 
-  /* ---------- Frame: the desk, the window on it, and the sheet inside the window ---------- */
+  /* ---------- Frame: the rail on the desk, and one card beside it ---------- */
 
+  /* The page and the rail are one darker plane with grain. Everything else is the card: the context
+     column, the top bar and the sheet, all smooth. The frame is always darker than the sheet. */
   .frame {
     --_gap: var(--vr-space-2);
-    --_rail: 3.5rem;
-    position: relative;
-    isolation: isolate;
     display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-columns: 4rem minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
     height: 100%;
-    padding: var(--_gap) var(--_gap) var(--_gap) 0;
     background-color: var(--vr-bg-desk);
     background-image: var(--vr-grain-desk);
   }
 
-  /* Everything but the rail is on it: the list column, the tabs and the sheet. */
-  .frame__window {
-    position: absolute;
-    inset: var(--_gap) var(--_gap) var(--_gap) var(--_rail);
-    z-index: -1;
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-    background-image: var(--vr-grain-chrome);
-    box-shadow:
-      0 0 0 var(--vr-border) var(--vr-line),
-      var(--vr-shadow-card);
-  }
-
-  .frame__sidebar {
-    min-height: 0;
-  }
-
-  .frame__main {
-    display: flex;
-    flex-direction: column;
+  .frame__card {
+    display: grid;
+    grid-template-columns: 15.75rem minmax(0, 1fr);
+    grid-template-rows: 3rem minmax(0, 1fr);
     min-width: 0;
     min-height: 0;
+    margin: var(--_gap) var(--_gap) var(--_gap) 0;
+    overflow: hidden;
+    border-radius: 18px;
+    background-color: var(--vr-bg-sunken);
+    box-shadow: var(--vr-shadow-card);
   }
 
-  .frame__header {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    gap: var(--vr-space-1);
-    height: 2.75rem;
-    padding: var(--vr-space-1) var(--vr-space-2) 0;
+  .frame[data-column="hidden"] .frame__card,
+  .frame[data-column="drawer"] .frame__card {
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  /* The open tab and the sheet are one surface: the same color, the same grain laid out from the same
-     corner, and no line between them. */
-  .frame__sheet,
-  .tab[data-selected] {
-    background-color: var(--vr-bg-canvas);
-    background-image: var(--vr-grain-sheet);
-    background-attachment: fixed;
+  .frame__column {
+    grid-row: 1 / 3;
+    grid-column: 1;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
 
+  /* The sheet: where a screen renders. Smooth, no line around it, rounded where it meets the column. */
   .frame__sheet {
     position: relative;
     display: flex;
-    flex: 1;
+    grid-row: 2;
+    grid-column: -2 / -1;
     flex-direction: column;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
-    border-radius: var(--vr-radius-3);
-    border-top-right-radius: 0;
-    border-bottom-left-radius: 0;
-  }
-
-  .frame[data-sidebar="hidden"] .frame__sheet {
-    border-top-left-radius: 0;
-    border-bottom-left-radius: var(--vr-radius-3);
+    border-top-left-radius: 14px;
+    background-color: var(--vr-bg-canvas);
   }
 
   .frame__content {
@@ -271,286 +249,59 @@
     outline: none;
   }
 
-  /* On a narrow window the window is all there is: the rail and the list are in the drawer. */
-  .frame[data-sidebar="drawer"] {
+  /* On a narrow window the card is all there is: the rail and the column are in the drawer. */
+  .frame[data-column="drawer"] {
     --_gap: 0px;
-    --_rail: 0px;
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .frame[data-sidebar="drawer"] .frame__window,
-  .frame[data-sidebar="drawer"] .frame__sheet {
+  .frame[data-column="drawer"] .frame__card {
     border-radius: 0;
+    box-shadow: none;
   }
 
-  /* Inside the native desktop window, the OS frame owns the outer chrome. */
-  .frame[data-desktop="true"] {
-    --_gap: 0px;
-    padding: 0;
-    background-color: var(--vr-bg-sunken);
-    background-image: var(--vr-grain-chrome);
+  .frame[data-column="drawer"] .frame__sheet {
+    border-top-left-radius: 0;
   }
 
-  .frame[data-desktop="true"] .frame__sheet {
-    border-bottom-right-radius: 0;
-  }
-
-  .frame[data-desktop="true"][data-desktop-platform="macos"] .frame__header {
-    padding-inline-start: var(--vr-space-3);
-  }
-
-  /* ---------- Tabs ---------- */
-
-  .tabs {
-    display: flex;
-    flex: 0 1 auto;
-    align-self: stretch;
-    align-items: flex-end;
-    min-width: 0;
-    padding-inline: var(--vr-space-2);
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .tab {
-    position: relative;
-    display: flex;
-    flex: 0 1 auto;
-    align-items: center;
-    min-width: 7.5rem;
-    max-width: 13rem;
-    height: 2.25rem;
-    border-radius: var(--vr-radius-3) var(--vr-radius-3) 0 0;
-    color: var(--vr-fg-muted);
-  }
-
-  .tab:hover {
-    color: var(--vr-fg);
-  }
-
-  .tab[data-selected] {
-    flex-shrink: 0;
-    color: var(--vr-fg);
-  }
-
-  /* The sheet flows up into the open tab: a curve at each foot of it. */
-  .tab[data-selected]::before,
-  .tab[data-selected]::after {
-    content: "";
-    position: absolute;
-    bottom: 0;
-    width: var(--vr-space-2);
-    height: var(--vr-space-2);
-    background: inherit;
-    pointer-events: none;
-  }
-
-  .tab[data-selected]::before {
-    right: 100%;
-    mask: radial-gradient(
-      circle at 0 0,
-      transparent var(--vr-space-2),
-      black calc(var(--vr-space-2) + 0.5px)
-    );
-  }
-
-  .tab[data-selected]::after {
-    left: 100%;
-    mask: radial-gradient(
-      circle at 100% 0,
-      transparent var(--vr-space-2),
-      black calc(var(--vr-space-2) + 0.5px)
-    );
-  }
-
-  .tab__link {
-    display: flex;
-    flex: 1;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    height: 100%;
-    padding-inline: var(--vr-space-3) var(--vr-space-6);
-    border-radius: inherit;
-    color: inherit;
-    text-decoration: none;
-  }
-
-  .tab__link:focus-visible {
-    outline-offset: calc(var(--vr-ring) * -1);
-  }
-
-  .tab__link > .vr-icon {
-    flex-shrink: 0;
-  }
-
-  .tab__sigil {
-    --_size: 1rem;
-    flex-shrink: 0;
-  }
-
-  .tab__title {
-    min-width: 0;
-    overflow: hidden;
-    font-weight: var(--vr-weight-medium);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .tab[data-selected] .tab__title {
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .tab__unread {
-    flex-shrink: 0;
-    width: 0.375rem;
-    height: 0.375rem;
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-fg-muted);
-  }
-
-  .tab__close {
-    position: absolute;
-    right: var(--vr-space-1);
-    display: grid;
-    place-items: center;
-    width: 1.25rem;
-    height: 1.25rem;
-    padding: 0;
-    border: 0;
-    border-radius: var(--vr-radius-1);
-    background: none;
-    color: var(--vr-fg-muted);
-    opacity: 0;
-    cursor: pointer;
-  }
-
-  .tab:hover .tab__close,
-  .tab[data-selected] .tab__close {
-    opacity: 1;
-  }
-
-  .tab__close:hover {
-    background-color: var(--vr-bg-active);
-    color: var(--vr-fg);
-  }
-
-  /* ---------- Who is at work ---------- */
-
-  .at-work {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    margin-inline-start: auto;
-  }
-
-  .at-work__button {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    height: 1.875rem;
-    padding-inline: var(--vr-space-1) var(--vr-space-3);
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-control);
-    color: var(--vr-fg);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  /* Only the button opens the run; the count alone (sectors' own runs) is not pressed. */
-  button.at-work__button {
-    cursor: pointer;
-  }
-
-  button.at-work__button:hover {
-    background-color: var(--vr-bg-hover);
-  }
-
-  .at-work__button[aria-expanded="true"] {
-    background-color: var(--vr-bg-active);
-  }
-
-  .at-work__faces {
-    display: flex;
-  }
-
-  .at-work__faces > * + * {
-    margin-inline-start: calc(var(--vr-space-1) * -1);
-  }
-
-  .at-work__count {
-    white-space: nowrap;
-  }
-
-  .at-work__loading {
-    width: 4rem;
-  }
-
-  .at-work__failed {
-    max-width: 18rem;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  @media (max-width: 600px) {
-    /* The faces say it; the words stay for assistive tech. */
-    .at-work__count,
-    .at-work__failed > span {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-
-    .at-work__button {
-      padding-inline-end: var(--vr-space-2);
-    }
-  }
-
-  /* ---------- Rail ---------- */
-
-  .side {
+  .frame__drawer {
     display: flex;
     height: 100%;
     min-height: 0;
-    color: var(--vr-fg);
   }
+
+  /* Inside the native desktop window, the OS frame owns the outer chrome. */
+  .frame[data-desktop="true"] .frame__card {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  /* ---------- Rail: on the frame, apart from the card ---------- */
 
   .rail {
     display: flex;
     flex-direction: column;
-    flex-shrink: 0;
     align-items: center;
-    gap: var(--vr-space-5);
-    width: 3.5rem;
-    padding-block: var(--vr-space-1);
+    gap: 6px;
+    min-height: 0;
+    padding: var(--vr-space-3) 0 14px;
     overflow-y: auto;
     scrollbar-width: none;
-  }
-
-  .vr-drawer .rail {
-    padding-block: var(--vr-space-3);
-    background-color: var(--vr-bg-desk);
-    background-image: var(--vr-grain-desk);
+    color: var(--vr-fg);
   }
 
   .rail__workspace {
     display: grid;
     flex-shrink: 0;
     place-items: center;
-    width: 2.125rem;
-    height: 2.125rem;
+    width: 2.25rem;
+    height: 2.25rem;
+    margin-bottom: 14px;
     padding: 0;
     border: 0;
-    border-radius: 10px;
+    border-radius: 11px;
     background-color: var(--vr-bg-inverse);
-    box-shadow: var(--vr-shadow-control);
     color: var(--vr-fg-inverse);
     font-size: var(--vr-text-md);
     font-weight: var(--vr-weight-strong);
@@ -560,7 +311,7 @@
   .rail__places {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-1);
+    gap: 6px;
     margin: 0;
     padding: 0;
     list-style: none;
@@ -569,15 +320,21 @@
   .rail__place {
     position: relative;
     display: grid;
+    flex-shrink: 0;
     place-items: center;
-    width: 2.25rem;
-    height: 2.25rem;
+    width: 2.625rem;
+    height: 2.625rem;
     padding: 0;
     border: 0;
-    border-radius: 10px;
+    border-radius: 13px;
     background: none;
     color: var(--vr-fg-muted);
     cursor: pointer;
+  }
+
+  .rail__place > .vr-icon {
+    width: 1.3125rem;
+    height: 1.3125rem;
   }
 
   .rail__place:hover {
@@ -585,25 +342,41 @@
     color: var(--vr-fg);
   }
 
-  .rail__place[aria-current],
-  .rail__place[data-state="open"][aria-haspopup] {
-    background-color: var(--vr-bg-raised);
+  /* The open place takes the sheet's color. */
+  .rail__place[aria-current] {
+    background-color: var(--vr-bg-canvas);
     box-shadow: var(--vr-shadow-control);
     color: var(--vr-fg);
   }
 
-  .rail__dot {
+  /* What waits for the person's decision: the only count in the shell. */
+  .rail__badge {
     position: absolute;
-    top: var(--vr-space-1);
-    right: var(--vr-space-1);
-    width: 0.5rem;
-    height: 0.5rem;
+    top: 3px;
+    right: 2px;
+    min-width: var(--vr-space-4);
+    height: var(--vr-space-4);
+    padding-inline: var(--vr-space-1);
     border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-fg-muted);
+    background-color: var(--vr-decision);
+    box-shadow: 0 0 0 2px var(--vr-bg-desk);
+    color: var(--vr-bg-desk);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-strong);
+    text-align: center;
   }
 
-  .rail__dot[data-decision] {
-    background-color: var(--vr-decision);
+  /* Something unread: a dot, never a number. */
+  .rail__dot {
+    position: absolute;
+    top: var(--vr-space-2);
+    right: var(--vr-space-2);
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg);
+    box-shadow: 0 0 0 2px var(--vr-bg-desk);
   }
 
   .rail__foot {
@@ -624,184 +397,383 @@
     cursor: pointer;
   }
 
-  /* ---------- The list column: where to go, and who to talk to ---------- */
+  /* ---------- The context column: only what belongs to the open place ---------- */
 
-  .side__list {
+  .col {
     display: flex;
     flex-direction: column;
-    width: 15.875rem;
     min-width: 0;
-    min-height: 0;
-  }
-
-  .vr-drawer .side__list {
-    flex: 1;
-    width: auto;
-  }
-
-  .side__head {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-1) var(--vr-space-3);
-  }
-
-  /* The way to anything: reads as a field, opens the palette. */
-  .side__search {
-    display: flex;
-    flex: 1;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    height: var(--vr-control-md);
-    padding-inline: var(--vr-space-3) var(--vr-space-2);
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-active);
-    box-shadow: var(--vr-shadow-well);
-    color: var(--vr-fg-muted);
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .side__search:hover {
+    padding: 0 10px var(--vr-space-3) var(--vr-space-3);
     color: var(--vr-fg);
   }
 
-  .side__search > span:not(.side__shortcut) {
+  .col__head {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 10px;
+    height: 3rem;
+    padding-inline: var(--vr-space-2) 2px;
+  }
+
+  .col__title {
+    display: flex;
     flex: 1;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .col__title > span {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .side__shortcut {
-    flex-shrink: 0;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-xs);
-  }
-
-  .side__scroll {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    min-height: 0;
-    padding: var(--vr-space-2) var(--vr-space-2) var(--vr-space-3);
-    overflow-y: auto;
-  }
-
-  .side__group {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .side__group--pairs {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    font-size: var(--vr-text-sm);
-    white-space: nowrap;
-  }
-
-  .side__link {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
-    min-height: 1.75rem;
-    padding-inline: var(--vr-space-3) var(--vr-space-2);
-    border-radius: var(--vr-radius-2);
-    color: var(--vr-fg-muted);
-    text-decoration: none;
-  }
-
-  .side__link:hover {
-    background-color: var(--vr-bg-hover);
-    color: var(--vr-fg);
-  }
-
-  .side__link[aria-current="page"] {
-    background-color: var(--vr-bg-raised);
+  .col__add.vr-button {
+    width: 1.875rem;
+    height: 1.875rem;
+    border: 0;
+    border-radius: 9px;
+    background-color: var(--vr-bg-canvas);
     box-shadow: var(--vr-shadow-control);
     color: var(--vr-fg);
-    font-weight: var(--vr-weight-strong);
   }
 
-  .side__count {
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    font-weight: var(--vr-weight-regular);
-    color: var(--vr-fg-muted);
+  .col__group {
+    display: flex;
+    flex-direction: column;
+    margin-top: 10px;
   }
 
-  .side__band-title {
-    margin-bottom: var(--vr-space-1);
-    padding-inline: var(--vr-space-3) var(--vr-space-2);
+  .col__group + .col__group {
+    margin-top: 18px;
+  }
+
+  .col__label {
+    margin: 0 var(--vr-space-2) 6px;
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-medium);
     color: var(--vr-fg-subtle);
   }
 
+  .col__items {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  /* An item of the column, and the chat area's links in it. */
+  .col__item,
+  .side__link {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 2rem;
+    padding: 0 var(--vr-space-2);
+    border: 0;
+    border-radius: 9px;
+    background: none;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    text-align: start;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .col__item:hover,
+  .side__link:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .col__item[aria-current="page"],
+  .side__link[aria-current="page"] {
+    background-color: var(--vr-bg-canvas);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .col__item--two {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    min-height: 2.875rem;
+    padding-block: 6px;
+  }
+
+  .col__item-head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .col__item-sub {
+    overflow: hidden;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-subtle);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .col__name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .col__meta {
+    flex-shrink: 0;
+    margin-left: auto;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
+  }
+
+  /* The agent's run is going. */
+  .col__live {
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-success-fg);
+    box-shadow: 0 0 0 3px var(--vr-success-wash);
+  }
+
+  /* A sector's tone: on its small marker only. */
+  .col__tone {
+    flex-shrink: 0;
+    width: 9px;
+    height: 9px;
+    border-radius: 3px;
+    background-color: var(--vr-fg-subtle);
+  }
+
+  .col__tone[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-ink);
+  }
+
+  .col__tone[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-ink);
+  }
+
+  .col__tone[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-ink);
+  }
+
+  .col__tone[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-ink);
+  }
+
+  .col__tone[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-ink);
+  }
+
+  .col__tone[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-ink);
+  }
+
+  .col__tone[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-ink);
+  }
+
+  .col__tone[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-ink);
+  }
+
+  .col__quiet,
   .side__quiet {
-    padding-inline: var(--vr-space-3);
+    padding-inline: var(--vr-space-2);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-subtle);
   }
 
-  .side__waiting {
-    justify-content: flex-start;
-    min-height: 2.75rem;
-  }
-
-  /* Being where a request is answered does not make it the open conversation. */
-  .side__waiting[aria-current="page"]:not(:hover) {
-    background: none;
-    box-shadow: none;
-  }
-
-  .side__waiting[aria-current="page"] {
-    font-weight: var(--vr-weight-regular);
-  }
-
-  .side__waiting > :first-child {
+  /* An unread conversation in the column: a dot, the number left to assistive tech. */
+  .side__count {
     flex-shrink: 0;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    margin-left: auto;
+    overflow: hidden;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg);
+    color: transparent;
   }
 
-  .side__waiting-text {
-    display: grid;
+  /* The rail and the column in the drawer of a narrow window, and the rail under macOS's buttons. */
+  .frame__drawer > .col {
+    flex: 1;
     min-width: 0;
+    overflow-y: auto;
   }
 
-  .side__waiting-who {
+  .vr-drawer .rail {
+    background-color: var(--vr-bg-desk);
+    background-image: var(--vr-grain-desk);
+  }
+
+  .frame[data-desktop="true"][data-desktop-platform="macos"] .rail {
+    padding-top: var(--vr-space-10);
+  }
+
+  /* ---------- Top bar: on the card, above the sheet ---------- */
+
+  .bar {
     display: flex;
+    grid-row: 1;
+    grid-column: -2 / -1;
+    align-items: flex-end;
+    min-width: 0;
+    padding-inline: var(--vr-space-1) 10px;
+  }
+
+  .bar > .vr-button {
+    flex-shrink: 0;
+    align-self: center;
+    margin-right: 26px;
+  }
+
+  /* The way home: a quiet link. On Home it reads as where you are by its ink and weight alone. */
+  .bar__home {
+    display: flex;
+    flex-shrink: 0;
     align-items: center;
     gap: var(--vr-space-2);
+    height: 1.875rem;
+    margin-bottom: 9px;
+    padding: 0 var(--vr-space-3) 0 10px;
+    border-radius: 9px;
+    color: var(--vr-fg-muted);
+    font-weight: var(--vr-weight-medium);
+    text-decoration: none;
+  }
+
+  .bar__home:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .bar__home[data-here] {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-strong);
   }
 
-  .side__waiting-what {
+  .bar__end {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 3rem;
+    margin-left: auto;
+  }
+
+  /* Where a screen's action and its "more" menu land (TopBarAction, TopBarMore). */
+  .bar__slot {
+    display: contents;
+  }
+
+  .bar__bell {
+    position: relative;
+    display: grid;
+    flex-shrink: 0;
+    place-items: center;
+    width: 1.875rem;
+    height: 1.875rem;
+    border-radius: 9px;
+    color: var(--vr-fg-muted);
+  }
+
+  .bar__bell:hover,
+  .bar__bell[aria-current="page"] {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .bar__dot {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg);
+    box-shadow: 0 0 0 2px var(--vr-bg-sunken);
+  }
+
+  /* The way to anything: a sunken well, not an outlined box. It opens the palette. */
+  .bar__ask {
+    display: flex;
+    flex-shrink: 1;
+    align-items: center;
+    gap: var(--vr-space-2);
+    width: 15.625rem;
+    min-width: 0;
+    height: 1.875rem;
+    margin-left: var(--vr-space-1);
+    padding: 0 7px 0 10px;
+    border: 0;
+    border-radius: 9px;
+    background-color: var(--vr-bg-desk);
+    box-shadow: var(--vr-shadow-well);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    cursor: pointer;
+  }
+
+  .bar__ask:hover {
+    color: var(--vr-fg);
+  }
+
+  .bar__ask-text {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    text-align: start;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .side__decision {
+  .bar__kbd {
     flex-shrink: 0;
-    width: 0.375rem;
-    height: 0.375rem;
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-decision);
+    padding-inline: 6px;
+    border-radius: 6px;
+    background-color: var(--vr-bg-sunken);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  @media (max-width: 600px) {
+    .bar > .vr-button {
+      margin-right: var(--vr-space-2);
+    }
+
+    .bar__ask {
+      width: auto;
+    }
+
+    .bar__ask-text,
+    .bar__kbd {
+      display: none;
+    }
   }
 
   /* ---------- Personalize ---------- */
@@ -2002,10 +1974,6 @@
     .notice__actions {
       grid-column: 1;
       grid-row: auto;
-    }
-
-    .frame__search span {
-      display: none;
     }
   }
 }
