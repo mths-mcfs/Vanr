@@ -15,7 +15,9 @@ import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
 import { wikiTxWriter } from "../wiki-official";
 import {
+  DEFAULT_SECTOR_CONCURRENCY,
   EffectNotSent,
+  MAX_SECTOR_CONCURRENCY,
   type ProcessExecutors,
   ProcessMotor,
   type ProcessMotorOptions,
@@ -179,10 +181,14 @@ beforeEach(async () => {
 afterEach(() => motor.stop());
 
 /** A published process with `spec`, whose version is `n`. */
-async function published(spec: Omit<ProcessSpec, "version" | "name" | "triggers">, name = "P") {
+async function published(
+  spec: Omit<ProcessSpec, "version" | "name" | "triggers">,
+  name = "P",
+  sectorId = sector,
+) {
   const id = newId("prc");
   const full = { version: 1, name, triggers: [{ kind: "manual" }], ...spec };
-  await deps.db.insert(processes).values({ id, workspaceId: ws, sectorId: sector, name, draftSpec: full });
+  await deps.db.insert(processes).values({ id, workspaceId: ws, sectorId, name, draftSpec: full });
   const access = await processAccess(deps.db, me, id);
   await publishProcess(deps.db, access, { by: ana.id, note: null, at: new Date() });
   return id;
@@ -792,6 +798,291 @@ describe("slots", () => {
     await until(async () => (await runOf(id)).status === "succeeded");
     expect(motor.busy(sector)).toBe(0);
     for (const r of waiting) await motor.cancel({ id: runId(r), workspaceId: ws }, null);
+  });
+
+  test("per-sector maxConcurrency runs sector A at 4 and sector B at 1 concurrently without starving either", async () => {
+    expect(DEFAULT_SECTOR_CONCURRENCY).toBe(8);
+    expect(MAX_SECTOR_CONCURRENCY).toBe(50);
+
+    const sectorA = newId("sec");
+    const sectorB = newId("sec");
+    await deps.db.insert(schema.sectors).values([
+      {
+        id: sectorA,
+        workspaceId: ws,
+        name: "Sector A",
+        slug: `sector-a-${sectorA}`,
+        executionProfile: { maxConcurrency: 4 },
+      },
+      {
+        id: sectorB,
+        workspaceId: ws,
+        name: "Sector B",
+        slug: `sector-b-${sectorB}`,
+        executionProfile: { maxConcurrency: 1 },
+      },
+    ]);
+
+    let activeA = 0;
+    let peakA = 0;
+    let doneA = 0;
+    let activeB = 0;
+    let peakB = 0;
+    let doneB = 0;
+
+    let wave4Ready!: () => void;
+    const wave4 = new Promise<void>((r) => {
+      wave4Ready = r;
+    });
+    let wave4Hit = false;
+
+    await swapMotor({
+      executors: {
+        ...executors,
+        code: {
+          async run(ctx) {
+            if (ctx.sectorId === sectorA) {
+              activeA++;
+              peakA = Math.max(peakA, activeA);
+              if (activeA === 4) {
+                wave4Hit = true;
+                wave4Ready();
+              }
+              if (!wave4Hit) await wave4;
+              await Bun.sleep(25);
+              activeA--;
+              doneA++;
+              return { output: { sector: "A" } };
+            }
+            activeB++;
+            peakB = Math.max(peakB, activeB);
+            await Bun.sleep(15);
+            activeB--;
+            doneB++;
+            return { output: { sector: "B" } };
+          },
+        },
+      },
+    });
+
+    const procA = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PA",
+      sectorA,
+    );
+    const procB = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PB",
+      sectorB,
+    );
+
+    const launches = await Promise.all([
+      ...Array.from({ length: 6 }, () => launch(procA)),
+      ...Array.from({ length: 6 }, () => launch(procB)),
+    ]);
+    const ids = launches.map(runId);
+
+    await until(
+      async () => (await Promise.all(ids.map((id) => runOf(id)))).every((r) => r.status === "succeeded"),
+      10_000,
+    );
+
+    expect(peakA).toBe(4);
+    expect(peakB).toBe(1);
+    expect(doneA).toBe(6);
+    expect(doneB).toBe(6);
+    expect(motor.busy(sectorA)).toBe(0);
+    expect(motor.busy(sectorB)).toBe(0);
+  });
+
+  test("explicit stepsPerSector acts as a hard cap and concurrent stepExecute at capacity returns busy cleanly", async () => {
+    const cappedSector = newId("sec");
+    await deps.db.insert(schema.sectors).values({
+      id: cappedSector,
+      workspaceId: ws,
+      name: "Hard Capped",
+      slug: `hard-capped-${cappedSector}`,
+      executionProfile: { maxConcurrency: 4 },
+    });
+
+    let active = 0;
+    let peak = 0;
+    await swapMotor({
+      stepsPerSector: 1,
+      executors: {
+        ...executors,
+        code: {
+          async run() {
+            active++;
+            peak = Math.max(peak, active);
+            await Bun.sleep(15);
+            active--;
+            return { output: { ok: true } };
+          },
+        },
+      },
+    });
+
+    const pid = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PC",
+      cappedSector,
+    );
+    const ids = (await Promise.all(Array.from({ length: 3 }, () => launch(pid)))).map(runId);
+    await until(
+      async () => (await Promise.all(ids.map((id) => runOf(id)))).every((r) => r.status === "succeeded"),
+      10_000,
+    );
+    expect(peak).toBe(1);
+
+    // Direct concurrent admission check: when a sector with maxConcurrency=1 has one running step,
+    // a second stepExecute returns "busy" without failing or running its executor.
+    const singleSector = newId("sec");
+    await deps.db.insert(schema.sectors).values({
+      id: singleSector,
+      workspaceId: ws,
+      name: "Single",
+      slug: `single-${singleSector}`,
+      executionProfile: { maxConcurrency: 1 },
+    });
+    const singleProc = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PS",
+      singleSector,
+    );
+    await motor.stop();
+
+    const r1 = newId("prun");
+    const r2 = newId("prun");
+    await deps.db.insert(processRuns).values([
+      {
+        id: r1,
+        workspaceId: ws,
+        sectorId: singleSector,
+        processId: singleProc,
+        version: 1,
+        status: "running",
+        mode: "live",
+        trigger: "manual",
+        input: {},
+      },
+      {
+        id: r2,
+        workspaceId: ws,
+        sectorId: singleSector,
+        processId: singleProc,
+        version: 1,
+        status: "running",
+        mode: "live",
+        trigger: "manual",
+        input: {},
+      },
+    ]);
+
+    let releaseFirst!: () => void;
+    let firstEntered!: () => void;
+    const holdFirst = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const firstActive = new Promise<void>((r) => {
+      firstEntered = r;
+    });
+    let ranSecond = false;
+    const cfg = {
+      budget,
+      stepsPerSector: MAX_SECTOR_CONCURRENCY,
+      executors: {
+        code: {
+          async run(ctx: { runId: string }) {
+            if (ctx.runId === r1) {
+              firstEntered();
+              await holdFirst;
+            } else {
+              ranSecond = true;
+            }
+            return { output: { ok: true } };
+          },
+        },
+      },
+    } as never;
+
+    const firstDone = stepExecute(deps, cfg, r1, "work", 1);
+    await firstActive;
+    const secondWhileBusy = await stepExecute(deps, cfg, r2, "work", 1);
+    expect(secondWhileBusy).toBe("busy");
+    expect(ranSecond).toBe(false);
+    const [r2StepPending] = await stepsOf(r2);
+    expect(r2StepPending?.status).toBe("pending");
+
+    releaseFirst();
+    expect(await firstDone).toBe("done");
+    expect(await stepExecute(deps, cfg, r2, "work", 1)).toBe("done");
+    expect(ranSecond).toBe(true);
+  });
+
+  test("running step re-entry drains after maxConcurrency is lowered while pending steps still back off (O1)", async () => {
+    const drainSector = newId("sec");
+    await deps.db.insert(schema.sectors).values({
+      id: drainSector,
+      workspaceId: ws,
+      name: "Drain",
+      slug: `drain-${drainSector}`,
+      executionProfile: { maxConcurrency: 1 },
+    });
+    const pid = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PD",
+      drainSector,
+    );
+    await motor.stop();
+
+    const [r1, r2, r3] = [newId("prun"), newId("prun"), newId("prun")];
+    const runRow = (id: string) => ({
+      id,
+      workspaceId: ws,
+      sectorId: drainSector,
+      processId: pid,
+      version: 1,
+      status: "running" as const,
+      mode: "live" as const,
+      trigger: "manual" as const,
+      input: {},
+    });
+    await deps.db.insert(processRuns).values([runRow(r1), runRow(r2), runRow(r3)]);
+    // Two steps were already running before an admin lowered maxConcurrency to 1.
+    await deps.db.insert(processRunSteps).values([
+      {
+        id: newId("pstep"),
+        workspaceId: ws,
+        runId: r1,
+        stepId: "work",
+        attempt: 1,
+        kind: "deterministic_code",
+        status: "running",
+        startedAt: new Date(),
+      },
+      {
+        id: newId("pstep"),
+        workspaceId: ws,
+        runId: r2,
+        stepId: "work",
+        attempt: 1,
+        kind: "deterministic_code",
+        status: "running",
+        startedAt: new Date(),
+      },
+    ]);
+
+    const cfg = { budget, executors, stepsPerSector: MAX_SECTOR_CONCURRENCY } as never;
+    // A third pending run still gets busy while running >= 1.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
+    // Both already-running steps re-enter and complete instead of returning busy forever.
+    expect(await stepExecute(deps, cfg, r1, "work", 1)).toBe("done");
+    // Still 1 running step (r2), so pending r3 keeps backing off.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
+    expect(await stepExecute(deps, cfg, r2, "work", 1)).toBe("done");
+    // Once drained to 0 running, pending r3 is admitted and completes.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("done");
   });
 });
 

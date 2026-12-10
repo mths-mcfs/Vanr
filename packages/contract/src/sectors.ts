@@ -48,13 +48,15 @@ export interface SectorPolicy {
 }
 
 /**
- * How the sector's own model calls run: model, effort, token cap, and the credential and runner they use (each one
- * must be granted to the sector). Missing fields fall back to the workspace's defaults.
+ * How the sector's own model calls run: model, effort, token cap, concurrency limit, and the credential and runner
+ * they use (each one must be granted to the sector). Missing fields fall back to the workspace's defaults.
  */
 export interface SectorExecutionProfile {
   credentialId?: string | null;
   effort?: "high" | "low" | "medium";
   fastModel?: string;
+  /** Maximum active steps or subagents this sector runs concurrently (1..50; null clears back to default). */
+  maxConcurrency?: number | null;
   maxTokens?: number;
   model?: string;
   runnerId?: string | null;

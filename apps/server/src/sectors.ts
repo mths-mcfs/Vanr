@@ -125,7 +125,11 @@ export async function sectorsOf(
 }
 
 /** The sector, only inside its workspace: another workspace's sector does not exist for the caller. */
-export async function sectorIn(db: Db, workspaceId: string, sectorId: string): Promise<SectorRow | null> {
+export async function sectorIn(
+  db: Db | Tx,
+  workspaceId: string,
+  sectorId: string,
+): Promise<SectorRow | null> {
   const [row] = await db
     .select()
     .from(sectors)
@@ -144,15 +148,37 @@ const hasHistory = () =>
 
 /**
  * Updates the sector only while it is live: the archive check is part of the write, so an archive that committed
- * after the caller read the sector wins (409). When nothing changed for another reason (`extra`), the row as saved.
+ * after the caller read the sector wins (409). When `set` is a function, it runs inside a transaction with the
+ * sector row locked (`FOR NO KEY UPDATE`) so partial JSON writes merge against the committed row atomically.
+ * When nothing changed for another reason (`extra`), the row as saved.
  */
 async function updateLive(
   db: Db,
   sector: SectorRow,
-  set: Partial<typeof sectors.$inferInsert>,
+  set:
+    | Partial<typeof sectors.$inferInsert>
+    | ((tx: Tx, live: SectorRow) => Promise<Partial<typeof sectors.$inferInsert>>),
   extra?: SQL,
 ): Promise<SectorRow> {
   const where = and(eq(sectors.id, sector.id), eq(sectors.workspaceId, sector.workspaceId));
+  if (typeof set === "function") {
+    return db.transaction(async (tx) => {
+      const [live] = await tx.select().from(sectors).where(where).for("no key update");
+      if (!live) throw sectorNotFound();
+      if (live.archivedAt) throw archived();
+      const values = await set(tx, live);
+      const [row] = await tx
+        .update(sectors)
+        .set(values)
+        .where(and(where, isNull(sectors.archivedAt), extra))
+        .returning();
+      if (row) return row;
+      const now = await sectorIn(tx, sector.workspaceId, sector.id);
+      if (!now) throw sectorNotFound();
+      if (now.archivedAt) throw archived();
+      return now;
+    });
+  }
   const [row] = await db
     .update(sectors)
     .set(set)
@@ -247,20 +273,24 @@ export async function createSector(
 }
 
 /**
- * The execution profile a write leaves. Model, fast model, effort and token cap are replaced as sent. The credential and
- * the runner are an admin's: one left out keeps the current one, null clears it, and one set must be live and granted
- * to the sector for use (`sectorUses`), or the write is refused (fail closed). A new sector holds no grants yet, so it
- * starts with neither. The run checks the credential's grant again, so a later revoke still stops it.
+ * The execution profile a write leaves. Model, fast model, effort and token cap are replaced as sent. The credential,
+ * runner and concurrency limit are an admin's: one left out keeps the current one, null clears it, and a credential or
+ * runner set must be live and granted to the sector for use (`sectorUses`), or the write is refused (fail closed). A
+ * new sector holds no grants yet, so it starts with no credential or runner. The run checks the credential's grant
+ * again, so a later revoke still stops it.
  */
 async function nextProfile(
-  db: Db,
+  db: Db | Tx,
   access: Pick<SectorAccess, "sector" | "admin"> | null,
   current: SectorExecutionProfile,
   asked: SectorExecutionProfile,
 ): Promise<SectorExecutionProfile> {
-  const { credentialId, runnerId, ...rest } = asked;
-  if ((credentialId !== undefined || runnerId !== undefined) && access?.admin === false)
-    throw forbidden("Only an admin sets a sector's credential and runner");
+  const { credentialId, runnerId, maxConcurrency, ...rest } = asked;
+  if (
+    (credentialId !== undefined || runnerId !== undefined || maxConcurrency !== undefined) &&
+    access?.admin === false
+  )
+    throw forbidden("Only an admin sets a sector's credential, runner and concurrency limit");
   const granted = async (kind: "credential" | "runner", id: string) => {
     const sector = access?.sector;
     if (sector && (await sectorUses(db, sector, kind, id))) return;
@@ -273,14 +303,16 @@ async function nextProfile(
   const next: SectorExecutionProfile = { ...rest };
   const credential = credentialId === undefined ? current.credentialId : credentialId;
   const runner = runnerId === undefined ? current.runnerId : runnerId;
+  const concurrency = maxConcurrency === undefined ? current.maxConcurrency : maxConcurrency;
   if (credential) next.credentialId = credential;
   if (runner) next.runnerId = runner;
+  if (concurrency != null) next.maxConcurrency = concurrency;
   return next;
 }
 
 /**
- * Name, description and the profile's model, effort and tokens: the lead's. Budget, policy and the profile's credential
- * and runner: an admin's.
+ * Name, description and the profile's model, effort and tokens: the lead's. Budget, policy and the profile's
+ * credential, runner and concurrency limit: an admin's.
  */
 export async function updateSector(db: Db, access: SectorAccess, patch: SectorPatch, at: Date) {
   const { sector } = access;
@@ -292,9 +324,19 @@ export async function updateSector(db: Db, access: SectorAccess, patch: SectorPa
   if (patch.description !== undefined) set.description = patch.description;
   if (patch.budgetPerMonthUsd !== undefined) set.budgetPerMonthUsd = patch.budgetPerMonthUsd;
   if (patch.policy !== undefined) set.policy = patch.policy satisfies SectorPolicy;
-  if (patch.executionProfile !== undefined)
-    set.executionProfile = await nextProfile(db, access, sector.executionProfile, patch.executionProfile);
-  return updateLive(db, sector, set);
+  const profile = patch.executionProfile;
+  if (profile === undefined) return updateLive(db, sector, set);
+  if (
+    (profile.credentialId !== undefined ||
+      profile.runnerId !== undefined ||
+      profile.maxConcurrency !== undefined) &&
+    !access.admin
+  )
+    throw forbidden("Only an admin sets a sector's credential, runner and concurrency limit");
+  return updateLive(db, sector, async (tx, live) => ({
+    ...set,
+    executionProfile: await nextProfile(tx, { ...access, sector: live }, live.executionProfile, profile),
+  }));
 }
 
 /** The kill switch. Pausing a paused sector keeps the first pause (its time, author and reason). */

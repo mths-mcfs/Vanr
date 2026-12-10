@@ -218,6 +218,8 @@ describe("coordinator sector tools", () => {
         ["update_sector", { sector: "sales", policy: { requireSandbox: true } }],
         ["update_sector", { sector: "sales", executionProfile: { credentialId: null } }],
         ["update_sector", { sector: "sales", executionProfile: { runnerId: null } }],
+        ["update_sector", { sector: "sales", executionProfile: { maxConcurrency: 4 } }],
+        ["update_sector", { sector: "sales", executionProfile: { maxConcurrency: null } }],
         ["pause_sector", { sector: "sales", reason: "Holiday" }],
         ["resume_sector", { sector: "ops" }],
         ["manage_sector_grant", { action: "revoke", sector: "sales", grantId: w.credentialGrant }],
@@ -371,6 +373,16 @@ describe("coordinator sector tools", () => {
           "Only workspace admins set",
         ],
         [
+          "update_sector",
+          { sector: "sales", executionProfile: { maxConcurrency: 4 } },
+          "Only workspace admins set",
+        ],
+        [
+          "update_sector",
+          { sector: "sales", executionProfile: { maxConcurrency: null } },
+          "Only workspace admins set",
+        ],
+        [
           "manage_sector_grant",
           { action: "grant", sector: "sales", resourceKind: "credential", resourceId: w.credential },
           "Only workspace admins grant",
@@ -460,6 +472,69 @@ describe("coordinator sector tools", () => {
       expect(refused.result.isError).toBe(true);
       expect(refused.result.content).toContain("Grant the credential to the sector for use first");
       expect((await sectorRow(w.sector.sales)).executionProfile.credentialId).toBe(w.credential);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S5/O1: admin sets maxConcurrency with approval; lead model edit skips approval and keeps maxConcurrency",
+    async () => {
+      const w = await world();
+      // Admin creates a sector with maxConcurrency.
+      const created = await asking(w, w.ana, "create_sector", {
+        name: "Workers",
+        executionProfile: { maxConcurrency: 6 },
+      });
+      expect(created.result.isError).toBe(false);
+      const [workers] = await server.deps.db
+        .select()
+        .from(sectors)
+        .where(and(eq(sectors.workspaceId, w.workspaceId), eq(sectors.slug, "workers")));
+      expect(workers?.executionProfile).toEqual({ maxConcurrency: 6 });
+
+      // Admin sets maxConcurrency = 4 on sales (asks for approval).
+      const set = await asking(w, w.ana, "update_sector", {
+        sector: "sales",
+        executionProfile: { maxConcurrency: 4 },
+      });
+      expect(set.cards).toHaveLength(1);
+      expect(set.result.isError).toBe(false);
+      expect((await sectorRow(w.sector.sales)).executionProfile).toEqual({
+        model: "claude-sonnet-5-5",
+        fastModel: "claude-haiku-5-5",
+        effort: "high",
+        maxTokens: 4000,
+        maxConcurrency: 4,
+      });
+
+      // Lead edits effort without touching maxConcurrency: no approval card and maxConcurrency stays 4.
+      const leadEdit = await asking(w, w.beto, "update_sector", {
+        sector: "sales",
+        executionProfile: { effort: "low" },
+      });
+      expect(leadEdit.cards).toEqual([]);
+      expect(leadEdit.result.isError).toBe(false);
+      expect((await sectorRow(w.sector.sales)).executionProfile).toEqual({
+        model: "claude-sonnet-5-5",
+        fastModel: "claude-haiku-5-5",
+        effort: "low",
+        maxTokens: 4000,
+        maxConcurrency: 4,
+      });
+
+      // Admin resets maxConcurrency to default with null (asks for approval).
+      const cleared = await asking(w, w.ana, "update_sector", {
+        sector: "sales",
+        executionProfile: { maxConcurrency: null },
+      });
+      expect(cleared.cards).toHaveLength(1);
+      expect(cleared.result.isError).toBe(false);
+      expect((await sectorRow(w.sector.sales)).executionProfile).toEqual({
+        model: "claude-sonnet-5-5",
+        fastModel: "claude-haiku-5-5",
+        effort: "low",
+        maxTokens: 4000,
+      });
     },
     SERVER_TEST_MS,
   );
