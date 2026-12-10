@@ -701,60 +701,84 @@ describe("Desk queue and conversation", () => {
 });
 
 describe("Settings -> Bridges", () => {
-  test("admin lists, creates, tests, rotates secret, pauses/resumes and revokes bridges with zero Chatwoot copy", async () => {
+  const absent = (el: HTMLElement | null) => expect(el === null).toBe(true);
+  /** The open bridge's group, opened from the list when the list shows. */
+  const group = async (app: Awaited<ReturnType<typeof renderApp>>, label: string) => {
+    const open = screen.queryByRole("group", { name: label });
+    if (open !== null) return open;
+    const list = await screen.findByRole("region", { name: "Desk bridges" });
+    await app.user.click(within(list).getByRole("link", { name: new RegExp(`^${label}`) }));
+    return screen.findByRole("group", { name: label });
+  };
+
+  test("admin lists, connects, tests, rotates secret, turns off and on and revokes bridges with zero Chatwoot copy", async () => {
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
-    const list = await screen.findByRole("list", { name: "Desk bridges" });
+    const list = await screen.findByRole("region", { name: "Desk bridges" });
     expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
 
-    // Create a WhatsApp Z-API bridge and inspect one-time secret banner.
-    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
-    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Provider" }), "Z-API");
+    // Connect a WhatsApp Z-API bridge and inspect the one-time secrets.
+    await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
+    let dialog = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await app.user.click(within(dialog).getByRole("button", { name: /^WhatsApp/ }));
+    dialog = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await chooseOption(app, await within(dialog).findByRole("combobox", { name: "Provider" }), "Z-API");
     await app.user.type(within(dialog).getByLabelText("Bridge name"), "WhatsApp Vendas Sul");
     await app.user.type(within(dialog).getByLabelText("Server URL"), "https://api.z-api.example");
     await app.user.type(within(dialog).getByLabelText("Instance ID"), "INST-901");
     await app.user.type(within(dialog).getByLabelText("API token"), "tok-secret-901");
     await app.user.click(within(dialog).getByRole("button", { name: "Create bridge" }));
 
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials of WhatsApp Vendas Sul now/)).toBeDefined();
     expect(screen.getByText(/^whsec_brg_/)).toBeDefined();
     expect(screen.getByText(/\?token=whsec_brg_/)).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
-    expect(screen.queryByText(/Save these webhook credentials now/)).toBeNull();
+    absent(screen.queryByText(/Save the webhook credentials/));
 
-    // Test, rotate, pause/resume and revoke on the newly created bridge row.
-    const row = screen.getByText("WhatsApp Vendas Sul").closest("li") as HTMLElement;
+    // Test, rotate, turn off and on, and revoke the new bridge.
+    const row = await group(app, "WhatsApp Vendas Sul");
     await app.user.click(within(row).getByRole("button", { name: "Test connection" }));
     expect(await within(row).findByText(/Connected to WhatsApp Vendas Sul/)).toBeDefined();
 
-    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
+    await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Vendas Sul" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Rotate secret" }));
     const rotateDialog = await screen.findByRole("alertdialog");
     await app.user.click(within(rotateDialog).getByRole("button", { name: "Rotate secret" }));
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials/)).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
-    await app.user.click(within(row).getByRole("button", { name: "Pause" }));
-    expect(await within(row).findByText("Paused")).toBeDefined();
-    await app.user.click(within(row).getByRole("button", { name: "Resume" }));
-    expect(await within(row).findByText("Active")).toBeDefined();
+    const on = within(row).getByRole("switch", { name: "On" });
+    await app.user.click(on);
+    expect(await within(row).findByText("Turned off: customer messages don't arrive")).toBeDefined();
+    await app.user.click(on);
+    expect(await within(row).findByText("Receives messages; no sector answers them yet")).toBeDefined();
 
-    await app.user.click(within(row).getByRole("button", { name: "Revoke bridge" }));
+    // Answering on its own is one switch on the bridge.
+    const auto = within(row).getByRole("switch", { name: "Answers on its own" });
+    await app.user.click(auto);
+    await waitFor(() => expect(auto.getAttribute("aria-checked")).toBe("true"));
+    expect(app.server.calls.findLast((c) => c.method === "updateDeskBridge")?.params.autoReplyEnabled).toBe(
+      true,
+    );
+
+    await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Vendas Sul" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Revoke bridge" }));
     const revokeDialog = await screen.findByRole("alertdialog");
     await app.user.click(within(revokeDialog).getByRole("button", { name: "Revoke bridge" }));
-    await waitFor(() => expect(screen.queryByText("WhatsApp Vendas Sul")).toBeNull());
+    await waitFor(() => absent(screen.queryByText("WhatsApp Vendas Sul")));
   });
 
   test("email bridge shows Data sources link when no IMAP mailbox exists, and selects one when connected", async () => {
     const server = newServer();
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
-    await screen.findByRole("list", { name: "Desk bridges" });
+    await screen.findByRole("region", { name: "Desk bridges" });
 
-    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
-    await app.user.click(within(dialog).getByRole("tab", { name: "Email" }));
-    expect(await within(dialog).findByRole("link", { name: "Connect one in Data sources" })).toBeDefined();
-    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await app.user.click(within(dialog).getByRole("button", { name: /^Email/ }));
+    expect(await screen.findByRole("link", { name: "Connect one in Data sources" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => absent(screen.queryByRole("dialog")));
 
     server.connections.mail.push({
       id: "mail_desk_1",
@@ -770,24 +794,34 @@ describe("Settings -> Bridges", () => {
       disabledActions: [],
     });
 
-    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
-    const dialog2 = await screen.findByRole("dialog", { name: "Add bridge" });
-    await app.user.click(within(dialog2).getByRole("tab", { name: "Email" }));
-    const combo = await within(dialog2).findByRole("combobox", { name: "IMAP mailbox" });
+    await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
+    const dialog2 = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await app.user.click(within(dialog2).getByRole("button", { name: /^Email/ }));
+    const combo = await screen.findByRole("combobox", { name: "IMAP mailbox" });
     await chooseOption(app, combo, "Suporte Birchwood · suporte@birchwood.example");
-    await app.user.type(within(dialog2).getByLabelText("Bridge name"), "E-mail Suporte");
-    await app.user.click(within(dialog2).getByRole("button", { name: "Create bridge" }));
+    const form = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await app.user.type(within(form).getByLabelText("Bridge name"), "E-mail Suporte");
+    await app.user.click(within(form).getByRole("button", { name: "Create bridge" }));
     expect(await screen.findByText("E-mail Suporte")).toBeDefined();
   });
 
   test("requires Meta App Secret on create, destination switch, and secret rotation", async () => {
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
-    await screen.findByRole("list", { name: "Desk bridges" });
+    await screen.findByRole("region", { name: "Desk bridges" });
 
     // Create WhatsApp Cloud API bridge: disabled until 16+ char Meta App Secret is entered.
-    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
-    const dialog = await screen.findByRole("dialog", { name: "Add bridge" });
-    await chooseOption(app, within(dialog).getByRole("combobox", { name: "Provider" }), "WhatsApp Cloud API");
+    await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Connect a bridge" })).getByRole("button", {
+        name: /^WhatsApp/,
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await chooseOption(
+      app,
+      await within(dialog).findByRole("combobox", { name: "Provider" }),
+      "WhatsApp Cloud API",
+    );
     await app.user.type(within(dialog).getByLabelText("Bridge name"), "WhatsApp Cloud Oficial");
     await app.user.type(within(dialog).getByLabelText("Phone number ID"), "555123456789");
     await app.user.type(within(dialog).getByLabelText("API token"), "meta-access-token-1");
@@ -804,18 +838,20 @@ describe("Settings -> Bridges", () => {
     expect(createBtn.hasAttribute("disabled")).toBe(false);
     await app.user.click(createBtn);
 
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials/)).toBeDefined();
     expect(screen.getByText("meta-app-secret-0123456789abcdef")).toBeDefined();
     const createCall = app.server.calls.find((c) => c.method === "createDeskBridge");
     expect(createCall?.params.webhookSecret).toBe("meta-app-secret-0123456789abcdef");
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
     // Rotate verify token only (leaving Meta App Secret blank) preserves saved signing secret.
-    const row = screen.getByText("WhatsApp Cloud Oficial").closest("li") as HTMLElement;
-    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
-    const verifyOnlyDialog = await screen.findByRole("dialog", {
-      name: /Rotate secret for WhatsApp Cloud Oficial/,
-    });
+    const row = await group(app, "WhatsApp Cloud Oficial");
+    const rotate = async () => {
+      await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Cloud Oficial" }));
+      await app.user.click(await screen.findByRole("menuitem", { name: "Rotate secret" }));
+      return screen.findByRole("dialog", { name: /Rotate secret for WhatsApp Cloud Oficial/ });
+    };
+    const verifyOnlyDialog = await rotate();
     const verifyOnlySubmit = within(verifyOnlyDialog).getByRole("button", { name: "Rotate secret" });
     expect(verifyOnlySubmit.hasAttribute("disabled")).toBe(false);
     await app.user.type(
@@ -825,7 +861,7 @@ describe("Settings -> Bridges", () => {
     await app.user.click(verifyOnlySubmit);
 
     expect(await screen.findByText("meta-verify-only-0123456789abcdef")).toBeDefined();
-    expect(screen.queryByText(/Webhook secret:/)).toBeNull();
+    absent(screen.queryByText("Webhook secret"));
     const verifyOnlyCall = app.server.calls.findLast((c) => c.method === "rotateDeskBridgeSecret");
     expect(verifyOnlyCall?.params.webhookSecret).toBeUndefined();
     expect(verifyOnlyCall?.params.verifyToken).toBe("meta-verify-only-0123456789abcdef");
@@ -836,10 +872,7 @@ describe("Settings -> Bridges", () => {
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
     // Rotate secret on Meta bridge with explicit New Meta App Secret updates signing secret.
-    await app.user.click(within(row).getByRole("button", { name: "Rotate secret" }));
-    const rotateDialog = await screen.findByRole("dialog", {
-      name: /Rotate secret for WhatsApp Cloud Oficial/,
-    });
+    const rotateDialog = await rotate();
     const rotateSubmit = within(rotateDialog).getByRole("button", { name: "Rotate secret" });
     await app.user.type(within(rotateDialog).getByLabelText("New Meta App Secret (optional)"), "short");
     expect(rotateSubmit.hasAttribute("disabled")).toBe(true);
@@ -857,8 +890,8 @@ describe("Settings -> Bridges", () => {
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
     // Destination switch on Meta bridge requires BOTH new API token and new Meta App Secret.
-    await app.user.click(within(row).getByRole("button", { name: "Edit" }));
-    const editDialog = await screen.findByRole("dialog", { name: "Edit WhatsApp Cloud Oficial" });
+    await app.user.click(within(row).getByRole("link", { name: /^Connection/ }));
+    const editDialog = await screen.findByRole("dialog", { name: "Connection" });
     const saveBtn = within(editDialog).getByRole("button", { name: "Save bridge" });
     expect(saveBtn.hasAttribute("disabled")).toBe(false);
     const refInput = within(editDialog).getByLabelText("Phone number ID");
@@ -878,19 +911,20 @@ describe("Settings -> Bridges", () => {
     expect(saveBtn.hasAttribute("disabled")).toBe(false);
     await app.user.click(saveBtn);
 
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials/)).toBeDefined();
     expect(screen.getByText("meta-destination-secret-9876543210")).toBeDefined();
   });
 
   test("destination edits require new API token, support clearing Z-API clientToken, and show rotated secret banner", async () => {
     const server = newServer();
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
-    await screen.findByRole("list", { name: "Desk bridges" });
+    await screen.findByRole("region", { name: "Desk bridges" });
 
     // Edit UAZAPI bridge server URL -> requires new API token and shows returned rotated secret banner.
-    const uazRow = screen.getByText("WhatsApp Comercial").closest("li") as HTMLElement;
-    await app.user.click(within(uazRow).getByRole("button", { name: "Edit" }));
-    const editUaz = await screen.findByRole("dialog", { name: "Edit WhatsApp Comercial" });
+    const uazRow = await group(app, "WhatsApp Comercial");
+    await app.user.click(within(uazRow).getByRole("link", { name: /^Connection/ }));
+    const editUaz = await screen.findByRole("dialog", { name: "Connection" });
+    expect(within(editUaz).getByText("https://vanr.test/api/v1/desk/webhooks/brg_wa_uazapi")).toBeDefined();
     const saveUaz = within(editUaz).getByRole("button", { name: "Save bridge" });
     expect(within(editUaz).getByPlaceholderText("Leave blank to keep the saved token")).toBeDefined();
     expect(saveUaz.hasAttribute("disabled")).toBe(false);
@@ -907,14 +941,23 @@ describe("Settings -> Bridges", () => {
     expect(saveUaz.hasAttribute("disabled")).toBe(false);
     await app.user.click(saveUaz);
 
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials/)).toBeDefined();
     expect(screen.getByText(/^whsec_brg_wa_uazapi_v/)).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
+    // Saving the connection keeps the bridge open; connecting another starts from the list.
+    expect(await screen.findByRole("group", { name: "WhatsApp Comercial" })).toBeDefined();
+    await app.user.click(screen.getByRole("link", { name: "All bridges" }));
+
     // Create Z-API bridge with clientToken, clear it, and test destination switch requirement.
-    await app.user.click(screen.getByRole("button", { name: "Add bridge" }));
-    const createZ = await screen.findByRole("dialog", { name: "Add bridge" });
-    await chooseOption(app, within(createZ).getByRole("combobox", { name: "Provider" }), "Z-API");
+    await app.user.click(await screen.findByRole("button", { name: "Connect a bridge" }));
+    await app.user.click(
+      within(await screen.findByRole("dialog", { name: "Connect a bridge" })).getByRole("button", {
+        name: /^WhatsApp/,
+      }),
+    );
+    const createZ = await screen.findByRole("dialog", { name: "Connect a bridge" });
+    await chooseOption(app, await within(createZ).findByRole("combobox", { name: "Provider" }), "Z-API");
     await app.user.type(within(createZ).getByLabelText("Bridge name"), "Z-API Norte");
     await app.user.type(within(createZ).getByLabelText("Server URL"), "https://api.z-api.example");
     await app.user.type(within(createZ).getByLabelText("Instance ID"), "INST-A");
@@ -923,9 +966,9 @@ describe("Settings -> Bridges", () => {
     await app.user.click(within(createZ).getByRole("button", { name: "Create bridge" }));
     await app.user.click(await screen.findByRole("button", { name: "Done, hide secrets" }));
 
-    const zRow = screen.getByText("Z-API Norte").closest("li") as HTMLElement;
-    await app.user.click(within(zRow).getByRole("button", { name: "Edit" }));
-    const editZ = await screen.findByRole("dialog", { name: "Edit Z-API Norte" });
+    const zRow = await group(app, "Z-API Norte");
+    await app.user.click(within(zRow).getByRole("link", { name: /^Connection/ }));
+    const editZ = await screen.findByRole("dialog", { name: "Connection" });
     const instInput = within(editZ).getByLabelText("Instance ID");
     await app.user.clear(instInput);
     await app.user.type(instInput, "INST-B");
@@ -937,7 +980,7 @@ describe("Settings -> Bridges", () => {
     expect(saveZ.hasAttribute("disabled")).toBe(false);
     await app.user.click(saveZ);
 
-    expect(await screen.findByText(/Save these webhook credentials now/)).toBeDefined();
+    expect(await screen.findByText(/Save the webhook credentials/)).toBeDefined();
     const updateCalls = app.server.calls.filter((c) => c.method === "updateDeskBridge");
     expect(updateCalls.at(-1)?.params.clientToken).toBe("");
     const zBridge = server.desk.bridges.find((b) => b.label === "Z-API Norte");
@@ -948,21 +991,25 @@ describe("Settings -> Bridges", () => {
     const origClipboard = navigator.clipboard;
     try {
       const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas" });
-      await screen.findByRole("list", { name: "Desk bridges" });
+      const row = await group(app, "WhatsApp Comercial");
+      const copyWebhook = async () => {
+        await app.user.click(within(row).getByRole("button", { name: "More for WhatsApp Comercial" }));
+        await app.user.click(await screen.findByRole("menuitem", { name: "Copy webhook address" }));
+      };
 
       Object.defineProperty(navigator, "clipboard", {
         value: { writeText: () => Promise.reject(new Error("denied")) },
         configurable: true,
       });
-      await app.user.click(screen.getByRole("button", { name: "Copy WhatsApp Comercial" }));
+      await copyWebhook();
       expect(await screen.findByText("Could not copy to clipboard.")).toBeDefined();
-      expect(screen.queryByText("Copied to clipboard.")).toBeNull();
+      absent(screen.queryByText("Copied to clipboard."));
 
       Object.defineProperty(navigator, "clipboard", {
         value: { writeText: () => Promise.resolve() },
         configurable: true,
       });
-      await app.user.click(screen.getByRole("button", { name: "Copy WhatsApp Comercial" }));
+      await copyWebhook();
       expect(await screen.findByText("Copied to clipboard.")).toBeDefined();
     } finally {
       Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
@@ -986,14 +1033,13 @@ describe("Settings -> Bridges", () => {
       disabledActions: [],
     });
     const app = await renderApp({ path: BRIDGES, signedInAs: "usr_jonas", server });
-    await screen.findByRole("list", { name: "Desk bridges" });
-
-    const emailRow = screen.getByText("Atendimento por e-mail").closest("li") as HTMLElement;
-    await app.user.click(within(emailRow).getByRole("button", { name: "Edit" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit Atendimento por e-mail" });
+    const emailRow = await group(app, "Atendimento por e-mail");
+    await app.user.click(within(emailRow).getByRole("link", { name: /^Connection/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Connection" });
     expect(await within(dialog).findByText("No active IMAP mailbox is connected yet.")).toBeDefined();
     expect(within(dialog).getByRole("button", { name: "Save bridge" }).hasAttribute("disabled")).toBe(true);
     await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => absent(screen.queryByRole("dialog")));
 
     // Add a different active IMAP account -> stale selection still blocks Save until operator selects active one.
     server.connections.mail.push({
@@ -1009,8 +1055,8 @@ describe("Settings -> Bridges", () => {
       confirmActions: [],
       disabledActions: [],
     });
-    await app.user.click(within(emailRow).getByRole("button", { name: "Edit" }));
-    const dialog2 = await screen.findByRole("dialog", { name: "Edit Atendimento por e-mail" });
+    await app.user.click(within(emailRow).getByRole("link", { name: /^Connection/ }));
+    const dialog2 = await screen.findByRole("dialog", { name: "Connection" });
     expect(
       await within(dialog2).findByText(
         "The previously linked IMAP mailbox is no longer active. Choose an active mailbox to save.",

@@ -54,17 +54,25 @@ describe("Atendimento (pt-BR)", () => {
       languages: ["pt-BR"],
     });
 
-    expect(await screen.findByRole("heading", { level: 2, name: "Pontes" })).toBeDefined();
-    const list = await screen.findByRole("list", { name: "Pontes de atendimento" });
+    const list = await screen.findByRole("region", { name: "Pontes de atendimento" });
     expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Nova ponte" })).toBeDefined();
-    expect(within(list).getAllByRole("button", { name: "Testar conexão" }).length).toBeGreaterThan(0);
-    expect(within(list).getAllByRole("button", { name: "Girar segredo" }).length).toBeGreaterThan(0);
-    expect(within(list).getAllByRole("button", { name: "Revogar ponte" }).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Conectar uma ponte" })).toBeDefined();
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
+    expect(
+      within(list).getByRole("link", {
+        name: /^Facebook Birchwood Labs\s*Desligada: as mensagens dos clientes não chegam/,
+      }),
+    ).toBeDefined();
 
-    const igRow = within(list).getByText("Instagram @birchwoodprint").closest("li") as HTMLElement;
-    await app.user.click(within(igRow).getByRole("button", { name: "Girar segredo" }));
+    await app.user.click(within(list).getByRole("link", { name: /^Instagram @birchwoodprint/ }));
+    const ig = await screen.findByRole("group", { name: "Instagram @birchwoodprint" });
+    expect(within(ig).getByRole("button", { name: "Testar conexão" })).toBeDefined();
+    expect(within(ig).getByRole("link", { name: /^Como fala/ })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Todas as pontes" })).toBeDefined();
+    await app.user.click(
+      within(ig).getByRole("button", { name: "Mais opções de Instagram @birchwoodprint" }),
+    );
+    await app.user.click(await screen.findByRole("menuitem", { name: "Girar segredo" }));
     const rotateDialog = await screen.findByRole("dialog", { name: /Girar o segredo de Instagram/ });
     const secretField = within(rotateDialog).getByLabelText("Novo App Secret da Meta (opcional)");
     const rotateBtn = within(rotateDialog).getByRole("button", { name: "Girar segredo" });

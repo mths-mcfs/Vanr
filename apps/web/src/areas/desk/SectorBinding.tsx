@@ -1,9 +1,23 @@
 import { useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
+import { Network } from "lucide-react";
+import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
+import { ChoiceList } from "./ChoiceList.tsx";
 
 const NONE = "__none__";
+
+/** A sector's tone, the same on every screen: picked from its id. */
+export function sectorTone(sectorId: string): UI.SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return UI.SECTOR_TONES[hash % UI.SECTOR_TONES.length] ?? "ink";
+}
+
+export function SectorTile({ sectorId, size = "sm" }: { sectorId: string; size?: UI.TileSize }) {
+  return <UI.Tile tone={sectorTone(sectorId)} icon={Network} size={size} />;
+}
 
 /**
  * Where the bound intake process stands. The runtime offers `trigger_sector_process` only for an active process,
@@ -34,19 +48,13 @@ export function useIntake(workspaceId: string, sectorId: string | null, intakePr
             : bound.status === "active"
               ? { kind: "active" }
               : { kind: "inactive", process: bound };
-  return { active: all.filter((p) => p.status === "active"), state };
+  return { active: all.filter((p) => p.status === "active"), state, bound };
 }
 
-/** The banner of a bridge with no sector: it never replies on its own until it has one (P4). */
-export function UnboundBanner() {
-  const t = useMessages("desk");
-  return (
-    <UI.Callout tone="warning" title={t("deskRuntime.unbound.title")}>
-      <p>{t("deskRuntime.unbound.body")}</p>
-    </UI.Callout>
-  );
-}
-
+/**
+ * The sector the bridge answers for, through the Principal Agent, and the one process a new conversation may start.
+ * Each is a row; its chevron opens the choices in place.
+ */
 export function SectorBinding({
   workspaceId,
   sectorId,
@@ -59,82 +67,128 @@ export function SectorBinding({
   onChange: (next: { sectorId: string | null; intakeProcessId: string | null }) => void;
 }) {
   const t = useMessages("desk");
+  const [picking, setPicking] = useState<"sector" | "intake" | null>(null);
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: {} });
   const intake = useIntake(workspaceId, sectorId, intakeProcessId);
   const sectors = (sectorsQuery.data ?? []).filter((s) => s.archivedAt === null);
   const bound = sectors.find((s) => s.id === sectorId);
   const status = (p: T.Process) => (p.status === "active" ? "" : t(`deskRuntime.intake.status.${p.status}`));
   const st = intake.state;
-  // The bound process stays visible (and selected) when it is not one the bridge may start, so the warning has a name.
+  // The bound process stays listed (and chosen) when it is not one the bridge may start, so the warning has a name.
   const stuck =
     st.kind === "inactive"
       ? {
-          id: st.process.id,
+          value: st.process.id,
           label: t("deskRuntime.intake.inactiveOption", {
             name: st.process.name,
             status: status(st.process),
           }),
         }
       : st.kind === "missing" && intakeProcessId
-        ? { id: intakeProcessId, label: t("deskRuntime.intake.missing") }
+        ? { value: intakeProcessId, label: t("deskRuntime.intake.missing") }
         : null;
 
-  return (
-    <section className="desk-grid" aria-label={t("deskRuntime.sector.section")}>
-      <h3 className="desk-strong desk-section-title">{t("deskRuntime.sector.section")}</h3>
-      {sectorId === null && <UnboundBanner />}
-      {bound?.status === "paused" && (
-        <UI.Callout tone="warning">{t("deskRuntime.sector.pausedNotice", { name: bound.name })}</UI.Callout>
-      )}
-      <UI.Field
+  if (picking === "sector")
+    return (
+      <ChoiceList
         label={t("deskRuntime.sector.label")}
-        hint={t("deskRuntime.sector.hint")}
-        error={sectorsQuery.isError ? t("deskRuntime.sector.failed") : undefined}
-      >
-        <UI.Select
-          value={sectorId ?? NONE}
-          onValueChange={(v) => onChange({ sectorId: v === NONE ? null : v, intakeProcessId: null })}
-        >
-          <UI.SelectItem value={NONE}>{t("deskRuntime.sector.none")}</UI.SelectItem>
-          {sectors.map((s) => (
-            <UI.SelectItem key={s.id} value={s.id}>
-              {s.status === "paused" ? t("deskRuntime.sector.pausedOption", { name: s.name }) : s.name}
-            </UI.SelectItem>
-          ))}
-        </UI.Select>
-      </UI.Field>
-      <UI.Field
+        note={t("deskRuntime.sector.hint")}
+        value={sectorId ?? NONE}
+        choices={[
+          { value: NONE, label: t("deskRuntime.sector.none") },
+          ...sectors.map((s) => ({
+            value: s.id,
+            label: s.status === "paused" ? t("deskRuntime.sector.pausedOption", { name: s.name }) : s.name,
+            leading: <SectorTile sectorId={s.id} />,
+          })),
+        ]}
+        onPick={(v) => {
+          if (v !== (sectorId ?? NONE)) onChange({ sectorId: v === NONE ? null : v, intakeProcessId: null });
+          setPicking(null);
+        }}
+        onBack={() => setPicking(null)}
+      />
+    );
+
+  if (picking === "intake")
+    return (
+      <ChoiceList
         label={t("deskRuntime.intake.label")}
-        hint={t(sectorId === null ? "deskRuntime.intake.needsSector" : "deskRuntime.intake.hint")}
-        disabled={sectorId === null}
-      >
-        <UI.Select
-          value={intakeProcessId ?? NONE}
+        note={t("deskRuntime.intake.hint")}
+        value={intakeProcessId ?? NONE}
+        choices={[
+          { value: NONE, label: t("deskRuntime.intake.none") },
+          ...intake.active.map((p) => ({ value: p.id, label: p.name })),
+          ...(stuck ? [{ ...stuck, disabled: true }] : []),
+        ]}
+        onPick={(v) => {
+          onChange({ sectorId, intakeProcessId: v === NONE ? null : v });
+          setPicking(null);
+        }}
+        onBack={() => setPicking(null)}
+      />
+    );
+
+  const sectorName =
+    sectorId === null
+      ? t("deskRuntime.sector.none")
+      : (bound?.name ?? (sectorsQuery.isPending ? "" : t("bridges.sectorUnknown")));
+  const intakeName =
+    intakeProcessId === null
+      ? t("deskRuntime.intake.none")
+      : st.kind === "missing" || st.kind === "failed"
+        ? t("deskRuntime.intake.missing")
+        : (intake.bound?.name ?? "");
+
+  return (
+    <>
+      <UI.Group>
+        <UI.Row
+          title={sectorName}
+          leading={sectorId !== null ? <SectorTile sectorId={sectorId} /> : undefined}
+          value={bound?.status === "paused" ? t("deskRuntime.sector.pausedValue") : undefined}
+          trailing="chevron"
+          onClick={() => setPicking("sector")}
+        />
+        <UI.Row
+          kind="property"
+          title={t("deskRuntime.intake.label")}
+          value={sectorId === null ? t("deskRuntime.intake.needsSector") : intakeName}
+          trailing="chevron"
           disabled={sectorId === null}
-          onValueChange={(v) => onChange({ sectorId, intakeProcessId: v === NONE ? null : v })}
-        >
-          <UI.SelectItem value={NONE}>{t("deskRuntime.intake.none")}</UI.SelectItem>
-          {intake.active.map((p) => (
-            <UI.SelectItem key={p.id} value={p.id}>
-              {p.name}
-            </UI.SelectItem>
-          ))}
-          {stuck && (
-            <UI.SelectItem key={stuck.id} value={stuck.id} disabled>
-              {stuck.label}
-            </UI.SelectItem>
-          )}
-        </UI.Select>
-      </UI.Field>
+          onClick={() => setPicking("intake")}
+        />
+      </UI.Group>
+      {sectorsQuery.isError && (
+        <p className="bridges-note" data-tone="bad">
+          {t("deskRuntime.sector.failed")}
+        </p>
+      )}
+      {sectorId === null && (
+        <p className="bridges-note" data-tone="warn">
+          {t("deskRuntime.unbound.body")}
+        </p>
+      )}
+      {bound?.status === "paused" && (
+        <p className="bridges-note" data-tone="warn">
+          {t("deskRuntime.sector.pausedNotice", { name: bound.name })}
+        </p>
+      )}
       {st.kind === "inactive" && (
-        <UI.Callout tone="warning">
+        <p className="bridges-note" data-tone="warn">
           {t("deskRuntime.intake.inactiveNotice", { name: st.process.name, status: status(st.process) })}
-        </UI.Callout>
+        </p>
       )}
       {st.kind === "missing" && (
-        <UI.Callout tone="warning">{t("deskRuntime.intake.missingNotice")}</UI.Callout>
+        <p className="bridges-note" data-tone="warn">
+          {t("deskRuntime.intake.missingNotice")}
+        </p>
       )}
-      {st.kind === "failed" && <UI.Callout tone="warning">{t("deskRuntime.intake.failed")}</UI.Callout>}
-    </section>
+      {st.kind === "failed" && (
+        <p className="bridges-note" data-tone="warn">
+          {t("deskRuntime.intake.failed")}
+        </p>
+      )}
+    </>
   );
 }

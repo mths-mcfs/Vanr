@@ -1,161 +1,146 @@
 import { useApiQuery } from "@vanr/client/react";
 import * as UI from "@vanr/ui";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
-import {
-  ALWAYS_ON_TOOL,
-  DEBOUNCE_PRESETS,
-  DEFAULT_DEBOUNCE_MS,
-  DESK_TOOLS,
-  type DeskTool,
-  MAX_DEBOUNCE_MS,
-} from "./deskRuntime.ts";
+import { ChoiceList } from "./ChoiceList.tsx";
+import { DEBOUNCE_PRESETS, DEFAULT_DEBOUNCE_MS, MAX_DEBOUNCE_MS } from "./deskRuntime.ts";
 
 const DEFAULT = "default";
 /** The model choice that leaves replies to the sector's profile. */
 const SECTOR_MODEL = "__sector__";
-const CUSTOM = "custom";
 
-/** What a tool needs granted before the runtime offers it, as a message key. */
-const NEEDS: Partial<Record<DeskTool, "bases" | "calendars" | "intake">> = {
-  catalog_search: "bases",
-  calendar_check: "calendars",
-  trigger_sector_process: "intake",
-};
+const isPreset = (ms: number) => (DEBOUNCE_PRESETS as readonly number[]).includes(ms);
 
+/**
+ * The bridge's limits as key-value rows: which model writes the replies and how long it waits for a customer to
+ * finish typing. The exact wait in milliseconds, a number nobody should need, sits behind "Advanced".
+ */
 export function RuntimeTuning({
   model,
   debounceMs,
-  tools,
-  has,
   onModelChange,
   onDebounceChange,
-  onToolsChange,
 }: {
   /** The bridge's own reply model; null: the sector's. */
   model: string | null;
   debounceMs: number | null;
-  tools: DeskTool[];
-  /**
-   * What is granted, so a tool switched on without it can say so. `intake`: an active intake process; one that
-   * isn't active (or couldn't be checked) is `intakeInactive`.
-   */
-  has: { bases: boolean; calendars: boolean; intake: boolean; intakeInactive: boolean };
   onModelChange: (model: string | null) => void;
   onDebounceChange: (ms: number | null) => void;
-  onToolsChange: (next: DeskTool[]) => void;
 }) {
   const t = useMessages("desk");
-  const preset = (ms: number | null) =>
-    ms === null ? DEFAULT : (DEBOUNCE_PRESETS as readonly number[]).includes(ms) ? String(ms) : CUSTOM;
-  const [choice, setChoice] = useState(() => preset(debounceMs));
-  // The custom field keeps what was typed: an empty field is out of range, not zero.
+  const [picking, setPicking] = useState<"model" | "debounce" | null>(null);
+  const [advanced, setAdvanced] = useState(() => debounceMs !== null && !isPreset(debounceMs));
+  // The exact field keeps what was typed: an empty field is out of range, not zero.
   const [raw, setRaw] = useState(() => String(debounceMs ?? DEFAULT_DEBOUNCE_MS));
-  const seconds = (ms: number) => t("deskRuntime.debounce.seconds", { n: ms / 1000 });
-  const outOfRange =
-    debounceMs !== null && (!Number.isInteger(debounceMs) || debounceMs < 0 || debounceMs > MAX_DEBOUNCE_MS);
-
-  return (
-    <section className="desk-grid" aria-label={t("deskRuntime.tuning.section")}>
-      <h3 className="desk-strong desk-section-title">{t("deskRuntime.tuning.section")}</h3>
-      <ReplyModel model={model} onChange={onModelChange} />
-      <UI.Field label={t("deskRuntime.debounce.label")} hint={t("deskRuntime.debounce.hint")}>
-        <UI.Select
-          value={choice}
-          onValueChange={(v) => {
-            setChoice(v);
-            if (v === DEFAULT) onDebounceChange(null);
-            else if (v !== CUSTOM) onDebounceChange(Number(v));
-            else {
-              const ms = debounceMs ?? DEFAULT_DEBOUNCE_MS;
-              setRaw(String(ms));
-              onDebounceChange(ms);
-            }
-          }}
-        >
-          <UI.SelectItem value={DEFAULT}>
-            {t("deskRuntime.debounce.default", { value: seconds(DEFAULT_DEBOUNCE_MS) })}
-          </UI.SelectItem>
-          {DEBOUNCE_PRESETS.map((ms) => (
-            <UI.SelectItem key={ms} value={String(ms)}>
-              {ms === 0 ? t("deskRuntime.debounce.none") : seconds(ms)}
-            </UI.SelectItem>
-          ))}
-          <UI.SelectItem value={CUSTOM}>{t("deskRuntime.debounce.custom")}</UI.SelectItem>
-        </UI.Select>
-      </UI.Field>
-      {choice === CUSTOM && (
-        <UI.Field
-          label={t("deskRuntime.debounce.customLabel")}
-          hint={t("deskRuntime.debounce.customHint", { max: MAX_DEBOUNCE_MS })}
-          error={outOfRange ? t("deskRuntime.debounce.outOfRange") : undefined}
-        >
-          <UI.Input
-            type="number"
-            inputMode="numeric"
-            min={0}
-            max={MAX_DEBOUNCE_MS}
-            step={100}
-            value={raw}
-            onChange={(e) => {
-              setRaw(e.target.value);
-              onDebounceChange(e.target.value.trim() === "" ? Number.NaN : Number(e.target.value));
-            }}
-          />
-        </UI.Field>
-      )}
-
-      <fieldset className="desk-fieldset desk-grid">
-        <legend className="desk-strong desk-sm">{t("deskRuntime.tools.label")}</legend>
-        <p className="desk-sm desk-muted">{t("deskRuntime.tools.lead")}</p>
-        {DESK_TOOLS.map((tool) => {
-          const always = tool === ALWAYS_ON_TOOL;
-          const on = always || tools.includes(tool);
-          const need = NEEDS[tool];
-          const missing = on && need !== undefined && !has[need];
-          const needKey = need === "intake" && has.intakeInactive ? "intakeInactive" : need;
-          return (
-            <div key={tool} className="desk-grid">
-              <UI.Switch
-                label={t(`deskRuntime.tool.${tool}`)}
-                hint={t(always ? "deskRuntime.tools.alwaysOn" : `deskRuntime.toolHint.${tool}`)}
-                checked={on}
-                disabled={always}
-                onCheckedChange={(v) => onToolsChange(v ? [...tools, tool] : tools.filter((x) => x !== tool))}
-              />
-              {missing && needKey && (
-                <p className="desk-tone desk-sm" data-tone="warn">
-                  {t(`deskRuntime.toolNeeds.${needKey}`)}
-                </p>
-              )}
-            </div>
-          );
-        })}
-      </fieldset>
-    </section>
-  );
-}
-
-/** The models the workspace can run, and the saved one even when it no longer offers it. */
-function ReplyModel({ model, onChange }: { model: string | null; onChange: (model: string | null) => void }) {
-  const t = useMessages("desk");
   const models = useApiQuery("listModels", {}).data?.models ?? [];
   const runnable = models.filter((each) => each.available);
+  const seconds = (ms: number) => t("deskRuntime.debounce.seconds", { n: ms / 1000 });
+  const presetLabel = (ms: number) => (ms === 0 ? t("deskRuntime.debounce.none") : seconds(ms));
+  const outOfRange =
+    debounceMs !== null && (!Number.isInteger(debounceMs) || debounceMs < 0 || debounceMs > MAX_DEBOUNCE_MS);
+  const modelLabel =
+    model === null
+      ? t("deskRuntime.model.sector")
+      : (models.find((each) => each.id === model)?.label ?? model);
+  const waitLabel =
+    debounceMs === null
+      ? t("deskRuntime.debounce.default", { value: seconds(DEFAULT_DEBOUNCE_MS) })
+      : outOfRange
+        ? t("deskRuntime.debounce.invalid")
+        : isPreset(debounceMs)
+          ? presetLabel(debounceMs)
+          : t("deskRuntime.debounce.ms", { n: debounceMs });
+
+  if (picking === "model")
+    return (
+      <ChoiceList
+        label={t("deskRuntime.model.label")}
+        note={t("deskRuntime.model.hint")}
+        value={model ?? SECTOR_MODEL}
+        choices={[
+          { value: SECTOR_MODEL, label: t("deskRuntime.model.sector") },
+          // The saved model stays listed even when the workspace no longer offers it.
+          ...(model !== null && !runnable.some((each) => each.id === model)
+            ? [{ value: model, label: modelLabel }]
+            : []),
+          ...runnable.map((each) => ({ value: each.id, label: each.label })),
+        ]}
+        onPick={(v) => {
+          onModelChange(v === SECTOR_MODEL ? null : v);
+          setPicking(null);
+        }}
+        onBack={() => setPicking(null)}
+      />
+    );
+
+  if (picking === "debounce")
+    return (
+      <ChoiceList
+        label={t("deskRuntime.debounce.label")}
+        note={t("deskRuntime.debounce.hint")}
+        value={debounceMs === null ? DEFAULT : String(debounceMs)}
+        choices={[
+          {
+            value: DEFAULT,
+            label: t("deskRuntime.debounce.default", { value: seconds(DEFAULT_DEBOUNCE_MS) }),
+          },
+          ...DEBOUNCE_PRESETS.map((ms) => ({ value: String(ms), label: presetLabel(ms) })),
+        ]}
+        onPick={(v) => {
+          const ms = v === DEFAULT ? null : Number(v);
+          onDebounceChange(ms);
+          setRaw(String(ms ?? DEFAULT_DEBOUNCE_MS));
+          setPicking(null);
+        }}
+        onBack={() => setPicking(null)}
+      />
+    );
+
   return (
-    <UI.Field label={t("deskRuntime.model.label")} hint={t("deskRuntime.model.hint")}>
-      <UI.Select value={model ?? SECTOR_MODEL} onValueChange={(v) => onChange(v === SECTOR_MODEL ? null : v)}>
-        <UI.SelectItem value={SECTOR_MODEL}>{t("deskRuntime.model.sector")}</UI.SelectItem>
-        {model !== null && !runnable.some((each) => each.id === model) && (
-          <UI.SelectItem value={model}>
-            {models.find((each) => each.id === model)?.label ?? model}
-          </UI.SelectItem>
-        )}
-        {runnable.map((each) => (
-          <UI.SelectItem key={each.id} value={each.id}>
-            {each.label}
-          </UI.SelectItem>
-        ))}
-      </UI.Select>
-    </UI.Field>
+    <UI.Group>
+      <UI.Row
+        kind="property"
+        title={t("deskRuntime.model.label")}
+        value={modelLabel}
+        trailing="chevron"
+        onClick={() => setPicking("model")}
+      />
+      <UI.Row
+        kind="property"
+        title={t("deskRuntime.debounce.label")}
+        value={waitLabel}
+        trailing="chevron"
+        onClick={() => setPicking("debounce")}
+      />
+      <UI.Row
+        kind="property"
+        title={t("deskRuntime.advanced")}
+        trailing={<UI.Icon icon={advanced ? ChevronUp : ChevronDown} />}
+        onClick={() => setAdvanced((open) => !open)}
+      />
+      {advanced && (
+        <div className="bridges-field">
+          <UI.Field
+            label={t("deskRuntime.debounce.customLabel")}
+            hint={t("deskRuntime.debounce.customHint", { max: MAX_DEBOUNCE_MS })}
+            error={outOfRange ? t("deskRuntime.debounce.outOfRange") : undefined}
+          >
+            <UI.Input
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={MAX_DEBOUNCE_MS}
+              step={100}
+              value={raw}
+              onChange={(e) => {
+                setRaw(e.target.value);
+                onDebounceChange(e.target.value.trim() === "" ? Number.NaN : Number(e.target.value));
+              }}
+            />
+          </UI.Field>
+        </div>
+      )}
+    </UI.Group>
   );
 }

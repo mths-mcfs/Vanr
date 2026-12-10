@@ -558,42 +558,202 @@
     color: var(--vr-success-fg);
   }
 
+  /* Settings -> Bridges: a group per bridge; its parts open in dialogs made of one group. */
   .bridges {
+    max-width: 42.5rem;
+  }
+
+  .bridges-back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin: 0 0 var(--vr-space-3);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .bridges-back:hover {
+    color: var(--vr-fg);
+  }
+
+  /* A bridge on the list: the whole row opens it, the switch beside the name stays its own control. */
+  .bridges-open {
     display: grid;
-    gap: var(--vr-space-4);
-    max-width: 52rem;
+    min-width: 0;
+    color: inherit;
+    text-decoration: none;
   }
 
-  .bridges__list {
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
+  .bridges-open::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  .bridges-open:focus-visible {
+    outline: none;
+  }
+
+  .bridges-open:focus-visible::after {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: -2px;
+  }
+
+  .bridges-item:has(.bridges-open:hover) {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .bridges-open__name,
+  .bridges-open__state {
     overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .bridges__row {
+  .bridges-open__state {
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-item__end {
+    position: relative;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
     gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    border-bottom: var(--vr-border) solid var(--vr-line);
-    border-inline-start: 3px solid var(--vr-success-fg);
-    background-color: var(--vr-bg-raised);
   }
 
-  .bridges__row:last-child {
-    border-bottom: 0;
+  .bridges-item__chevron {
+    width: 15px;
+    height: 15px;
+    color: var(--vr-fg-subtle);
   }
 
-  .bridges__row[data-state="paused"] {
-    border-inline-start-color: var(--vr-warning-fg);
+  .bridges-tile {
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg);
   }
 
-  .bridges__code {
-    padding: 2px var(--vr-space-2);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-bg-sunken);
+  .bridges-tile svg {
+    width: 1.375rem;
+    height: 1.375rem;
+  }
+
+  .vr-tile--sm.bridges-tile svg {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+
+  .bridges-actions {
+    align-items: center;
+  }
+
+  .bridges-actions__result {
+    margin-inline-end: auto;
+    padding-inline-start: 0.25rem;
+  }
+
+  .bridges-tone[data-tone="ok"] {
+    color: var(--vr-success-fg);
+  }
+
+  .bridges-tone[data-tone="warn"],
+  .bridges-note[data-tone="warn"] {
+    color: var(--vr-warning-fg);
+  }
+
+  .bridges-tone[data-tone="bad"],
+  .bridges-note[data-tone="bad"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .bridges-note {
+    margin: 0.625rem 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-note--footer {
+    margin: 0 auto 0 0;
+    align-self: center;
+  }
+
+  .bridges-note-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+    margin-top: 0.625rem;
+  }
+
+  .bridges-note-row > .bridges-note {
+    margin: 0 4px;
+  }
+
+  .bridges-dialog,
+  .bridges-fieldset {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .bridges-fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .bridges-dialog > .vr-group + .vr-group,
+  .bridges-dialog > .bridges-note + .vr-group {
+    margin-top: 1.125rem;
+  }
+
+  .bridges-fieldset > section {
+    margin-top: var(--vr-space-6);
+  }
+
+  .bridges-dialog > :first-child,
+  .bridges-fieldset > :first-child {
+    margin-top: 0;
+  }
+
+  .bridges-fields > .vr-field,
+  .bridges-field {
+    padding: 0.875rem 1.125rem;
+  }
+
+  .bridges-field__text {
+    margin: 0 0 var(--vr-space-1);
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-wrap .vr-row__detail {
+    white-space: normal;
+  }
+
+  .bridges-copy {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px var(--vr-space-3);
+    padding: 0.75rem 0.875rem 0.75rem 1.125rem;
+  }
+
+  .bridges-copy__label {
+    color: var(--vr-fg-muted);
+  }
+
+  .bridges-code {
+    grid-column: 1;
     font-family: var(--vr-font-mono);
     font-size: 0.92em;
     overflow-wrap: anywhere;
+  }
+
+  .bridges-copy > .vr-button {
+    grid-column: 2;
+    grid-row: 1 / span 2;
   }
 
   /* What the sector did in a conversation: one quiet line each, amber only when it waits for a person. */
@@ -622,22 +782,6 @@
   .desk-did [data-tone="decision"] {
     color: var(--vr-decision);
     font-weight: var(--vr-weight-medium);
-  }
-
-  /* The customer-service settings of a bridge. */
-  .desk-runtime {
-    gap: var(--vr-space-5);
-  }
-
-  .desk-fieldset {
-    min-width: 0;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .desk-fieldset > legend {
-    padding: 0;
   }
 
   .desk-section-title {
@@ -674,12 +818,5 @@
   .desk-faq__empty {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-medium);
-  }
-
-  .desk-grant {
-    padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
   }
 }
