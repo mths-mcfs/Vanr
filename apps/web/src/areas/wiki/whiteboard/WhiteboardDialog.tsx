@@ -4,7 +4,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import { Button, Callout, Dialog, DialogContent, EmptyState, Field, Icon, Input } from "@vanr/ui";
+import { Button, Callout, Dialog, DialogContent, Field, Group, Icon, Input, Row } from "@vanr/ui";
 import { ArrowLeft, PenTool, Plus } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { ScreenError, ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
@@ -135,7 +135,7 @@ export function WhiteboardDialog({
             <div className="wiki-whiteboard__nav">
               <Button
                 size="sm"
-                variant="ghost"
+                variant="quiet"
                 icon={<Icon icon={ArrowLeft} />}
                 onClick={() => {
                   setSelectedId(null);
@@ -239,22 +239,19 @@ export function WhiteboardDialog({
                 namespace="wiki"
               />
             ) : boards.length === 0 ? (
-              <EmptyState title={t("whiteboard.empty.title")} description={t("whiteboard.empty.body")} />
+              <p className="wiki-whiteboard__empty">{t("whiteboard.empty.body")}</p>
             ) : (
-              <ul className="wiki-whiteboard__items" aria-label={t("whiteboard.title")}>
+              <Group aria-label={t("whiteboard.title")}>
                 {boards.map((board) => (
-                  <li key={board.id}>
-                    <button
-                      type="button"
-                      className="wiki-whiteboard__item"
-                      onClick={() => setSelectedId(board.id)}
-                    >
-                      <Icon icon={PenTool} />
-                      <span>{board.title}</span>
-                    </button>
-                  </li>
+                  <Row
+                    key={board.id}
+                    title={board.title}
+                    leading={<Icon icon={PenTool} />}
+                    trailing="chevron"
+                    onClick={() => setSelectedId(board.id)}
+                  />
                 ))}
-              </ul>
+              </Group>
             )}
           </div>
         )}

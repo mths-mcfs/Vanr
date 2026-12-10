@@ -1,10 +1,10 @@
-// A wiki page: its title, the properties on top and the live block editor. Editing changes the page's
-// shared draft, kept in sync with everyone on the page and saved by the server on its own; "Publish"
-// makes it a version. A change an agent proposes stands by its passage in the text too, to accept or
-// reject there. The header says who changed it last, the version, the lock, who is here and
-// where the draft stands. Under the title, whose knowledge it is (the workspace's or a sector's), its kind and
-// whether it is official, made so through the wiki's CI. Beside it, the outline, the links, who reads it and the
-// premises of the page watched against a Base.
+// A wiki page: the document itself in a reading column, its title as the first line. Reading is the default;
+// "Edit" (`?mode=edit`) makes the same live document writable. Editing changes the page's shared draft, kept
+// in sync with everyone on the page and saved by the server on its own; "Publish" makes it a version. A change
+// an agent proposes stands by its passage in the text, to accept or reject there, and a passage selected
+// offers a comment by it. The bar above says where the page is, who is here and where the draft stands.
+// Everything else about the page (its facts, where it stands as knowledge, its properties, comments,
+// watched premises, links, history and who reads it) is one drawer opened from the "more" menu (About.tsx).
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -20,21 +20,23 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
+  Screen,
   useToast,
 } from "@vanr/ui";
 import {
   Check,
   EyeOff,
   History,
+  Info,
   Lock,
   LockOpen,
   MessageSquarePlus,
   MoreHorizontal,
+  Pencil,
   Pin,
   PinOff,
   Trash2,
   Undo2,
-  UserCheck,
   UserRoundCheck,
   Users,
 } from "lucide-react";
@@ -48,17 +50,10 @@ import { href } from "../../../routes.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
-import {
-  ActorFace,
-  linkResolver,
-  REFRESH_MS,
-  TITLE_MAX,
-  useActorName,
-  useRole,
-  useWikiRefresh,
-} from "../shared.tsx";
+import { linkResolver, REFRESH_MS, TITLE_MAX, useActorName, useRole, useWikiRefresh } from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
-import { AccessDialog, accessSummary } from "./Access.tsx";
+import { ABOUT_VIEWS, AboutDrawer, AboutMain, type AboutView } from "./About.tsx";
+import { AccessView, accessSummary } from "./Access.tsx";
 import {
   Annotations,
   anchorFor,
@@ -69,17 +64,25 @@ import {
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
-import { HistoryDialog } from "./History.tsx";
-import { PageVersionChangedError, PromotionDrawer } from "./Promotion.tsx";
+import { HistoryView } from "./History.tsx";
+import { Links } from "./Links.tsx";
+import { PageVersionChangedError, PromotionView } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
-import { SidePanel } from "./SidePanel.tsx";
 import { Watchers } from "./Watchers.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
 /** A target with a file extension other than Markdown names an attachment. */
 const ATTACHMENT = /\.[a-z0-9]{2,12}$/i;
-/** `?at=Heading`: the heading a link to this page points at, scrolled to once the editor is ready. */
-const PageAddress = z.object({ at: z.string().max(400).optional() });
+/**
+ * `?at=Heading`: the heading a link to this page points at, scrolled to once the editor is ready.
+ * `?mode=edit`: the page is being edited. `?about=`: the drawer is open, on this view.
+ */
+const PageAddress = z.object({
+  at: z.string().max(400).optional(),
+  mode: z.enum(["edit"]).optional(),
+  about: z.enum(ABOUT_VIEWS).optional(),
+});
+type Address = z.infer<typeof PageAddress>;
 const NO_ANCHOR: z.infer<typeof PageAddress> = {};
 
 export function WikiPageScreen() {
@@ -114,10 +117,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // The actions on their way, each on its own: one ending never clears another's progress.
   const [busy, setBusy] = useState<ReadonlySet<Exclude<Busy, null>>>(new Set());
   const [title, setTitle] = useState<string | null>(null);
-  const [history, setHistory] = useState(false);
   const [openWhiteboardId, setOpenWhiteboardId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [sharing, setSharing] = useState(false);
   // Who reads the page is being saved: restricting moves it to a new address and closes this live document.
   const [restricting, setRestricting] = useState(false);
   const restrictingNow = useRef(false);
@@ -128,14 +129,45 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [picked, setPicked] = useState<Picked | null>(null);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
-  const [promoting, setPromoting] = useState(false);
   const [syncedDirty, setSyncedDirty] = useState(false);
   const editor = useRef<EditorHandle>(null);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
   const mayWrite = useRef(true);
   const unpublishedNow = useRef(false);
-  const { at } = useSearch(PageAddress, NO_ANCHOR);
+  const address = useSearch(PageAddress, NO_ANCHOR);
+  const { at, about } = address;
+  const editing = address.mode === "edit";
+  const addressNow = useRef(address);
+  addressNow.current = address;
+  /** Changes the page's address: the drawer's view, or reading and editing. */
+  const goTo = useCallback(
+    (change: Partial<Address>) => {
+      const next: Record<string, string | undefined> = {};
+      for (const [key, value] of Object.entries({ ...addressNow.current, ...change }))
+        if (value !== undefined) next[key] = value;
+      void go("wikiPage", { workspaceId, pageId: slug }, { search: next });
+    },
+    [go, slug, workspaceId],
+  );
+  const openAbout = useCallback((view: AboutView | undefined) => goTo({ about: view }), [goTo]);
+  const setMode = (mode: Address["mode"]) => goTo({ mode });
+  const sheet = useRef<HTMLElement>(null);
+  /** Where the selection's tool stands, by the passage, in the reading column. */
+  const [pickedAt, setPickedAt] = useState<{ top: number; left: number } | null>(null);
+  const onPick = useCallback((next: Picked | null) => {
+    setPicked(next);
+    // The editor can still hold a selection the window gave up, as after a click outside it.
+    const selection = next === null ? null : window.getSelection();
+    const range = selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    const box = sheet.current?.getBoundingClientRect();
+    const rect = range?.getBoundingClientRect();
+    setPickedAt(
+      rect === undefined || box === undefined
+        ? null
+        : { top: rect.top - box.top - 40, left: Math.max(0, rect.left - box.left) },
+    );
+  }, []);
   /** The `?at=` heading the live editor reached: a new one in the address is sought again. */
   const reachedAnchor = useRef<string | null>(null);
   // Not found or not readable any more (a restriction, a trash): what was read of it before leaves the
@@ -192,7 +224,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setDeleting(false);
         // Who reads the page is the creator's or an admin's: a lock or a lost read takes it away. The
         // close this person's own restriction causes leaves their save to finish.
-        if (!restrictingNow.current) setSharing(false);
+        if (!restrictingNow.current && addressNow.current.about === "access") openAbout("page");
       }
       if (event.type === "publish_failed" || event.type === "draft_save_failed")
         setFailure(
@@ -200,7 +232,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         );
       void refresh();
     },
-    [refresh, t],
+    [openAbout, refresh, t],
   );
   const live = useLive(workspaceId, slug, p !== undefined, onEvent);
 
@@ -382,13 +414,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
       return (
-        <div className="page wiki">
-          <h1 className="page__title">{t("page.missing.title")}</h1>
-          <p className="page__lead">{t("page.missing.body")}</p>
+        <Screen width="narrow" className="wiki-missing">
+          <h1 className="wiki-missing__title">{t("page.missing.title")}</h1>
+          <p className="wiki-missing__body">{t("page.missing.body")}</p>
           <Button variant="primary" onClick={() => create(slug)}>
             {t("page.missing.create")}
           </Button>
-        </div>
+        </Screen>
       );
     if (page.isError)
       return (
@@ -416,13 +448,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // controls rest too, but the writes already waiting their turn still go: they are finished first.
   const mayEdit = p.editable && live.status !== "denied" && !live.readOnly;
   const canWrite = mayEdit && !restricting;
-  const editable = canWrite && source?.kind === "live";
+  const editable = canWrite && editing && source?.kind === "live";
   mayWrite.current = mayEdit;
   const dirty = live.touched || syncedDirty || p.draft?.dirty === true;
   // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
   const unpublished = dirty || live.unsynced > 0;
   unpublishedNow.current = unpublished;
   const agentName = (id: string) => agents.data?.find((agent) => agent.id === id)?.name;
+  const mayPublish = canWrite && dirty && conflict === null && live.status === "synced";
 
   /** Runs one action of the page at a time, shows its failure, and reads the wiki again after it. */
   const run = async (what: Exclude<Busy, null>, action: () => Promise<void>): Promise<boolean> => {
@@ -582,9 +615,79 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 ? { tone: "warning" as const, text: t("draft.unpublished") }
                 : { tone: "success" as const, text: t("draft.published", { version: p.version }) };
 
+  const pendingProposals = canWrite
+    ? (review.notes.data?.proposals ?? []).filter((proposal) => proposal.status === "pending").length
+    : 0;
+  const aboutTitle = (view: AboutView) => {
+    switch (view) {
+      case "page":
+        return t("side.label");
+      case "properties":
+        return t("props.label");
+      case "notes":
+        return t("about.notes");
+      case "watchers":
+        return t("watchers.title");
+      case "links":
+        return t("about.links");
+      case "history":
+        return t("history.title", { title: p.title });
+      case "access":
+        return t("access.title", { title: p.title });
+      case "promotion":
+        return t("promotion.title", { title: p.title });
+    }
+  };
+  // A tool this person may not use now (who reads it, the promotion) shows the drawer's first view instead.
+  // Their own restriction closes the live document: the access view stays until its save finishes.
+  const view: AboutView | undefined =
+    about === "access" && !(p.accessEditable && (!denied || restricting))
+      ? "page"
+      : about === "promotion" && !governs
+        ? "page"
+        : about;
+  const governance = (
+    <GovernanceBar
+      workspaceId={workspaceId}
+      page={p}
+      role={role}
+      userId={userId}
+      editable={canWrite}
+      governs={governs}
+      unpublished={unpublished}
+      busy={busy.has("meta")}
+      onMeta={writeMeta}
+      onPromote={() => openAbout("promotion")}
+    />
+  );
+  const comment = () => {
+    if (picked === null) return;
+    // A comment holds to the published text. A passage written since isn't there yet (nor should it hold
+    // to the same words elsewhere), and one across Markdown marks (bold, a link) has no exact place in it:
+    // the person is told instead of making an orphan. Unpublished changes make the editor's text differ
+    // from the published one: the passage is sought in the published text read the editor's way, so
+    // formatting nearby is no difference.
+    const published = dirty ? editor.current?.textOf(p.body) : undefined;
+    const found = anchorFor(p.body, picked);
+    if (dirty && (published == null || !inPublished(published, picked)))
+      setFailure(new Error(t("comments.publishFirst")));
+    else if (found.position === undefined) setFailure(new Error(t("comments.cantAnchor")));
+    else {
+      setFailure(null);
+      setAnchor(found);
+      openAbout("notes");
+    }
+  };
+
   return (
-    <div className="page wiki wiki-page">
-      <header className="wiki-page__head">
+    <div
+      className="wiki-page"
+      // The text moves aside for the drawer's narrow views; the wide ones (history, promotion) cover it.
+      data-drawer={
+        view === undefined ? undefined : view === "history" || view === "promotion" ? "wide" : "narrow"
+      }
+    >
+      <header className="wiki-page__bar">
         <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
           <AppLink route="wiki" params={{ workspaceId }}>
             {t("index.title")}
@@ -606,145 +709,117 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         <span className="wiki-page__status" role="status" data-tone={status.tone}>
           {status.text}
         </span>
-        {canWrite && dirty && conflict === null && live.status === "synced" && (
-          <Button
-            variant="primary"
-            icon={<Icon icon={Check} />}
-            loading={busy.has("publish")}
-            onClick={() => void publish()}
-          >
-            {t("draft.publish")}
-          </Button>
+        {p.locked && (
+          <span className="wiki-page__flag">
+            <Icon icon={Lock} /> {t("page.locked")}
+          </span>
         )}
-        <Menu>
-          <MenuTrigger asChild>
-            <Button variant="ghost" icon={<Icon icon={MoreHorizontal} />} aria-label={t("page.actions")} />
-          </MenuTrigger>
-          <MenuContent align="end">
-            <MenuItem icon={<Icon icon={History} />} onSelect={() => setHistory(true)}>
-              {t("page.history")}
-            </MenuItem>
-            {canWrite && dirty && (
-              <MenuItem icon={<Icon icon={Undo2} />} onSelect={() => void discard()}>
-                {t("draft.discard")}
+        {p.restricted && (
+          <span className="wiki-page__flag">
+            <Icon icon={EyeOff} /> {accessSummary(p, t)}
+          </span>
+        )}
+        <span className="wiki-page__actions">
+          {pendingProposals > 0 && (
+            <Button variant="ghost" className="wiki-page__waiting" onClick={() => openAbout("notes")}>
+              {t("proposals.title", { count: pendingProposals })}
+            </Button>
+          )}
+          {canWrite && !editing && (
+            <Button variant="primary" icon={<Icon icon={Pencil} />} onClick={() => setMode("edit")}>
+              {t("page.edit")}
+            </Button>
+          )}
+          {canWrite && editing && (
+            <>
+              {mayPublish && (
+                <Button variant="quiet" onClick={() => setMode(undefined)}>
+                  {t("page.done")}
+                </Button>
+              )}
+              {mayPublish ? (
+                <Button
+                  variant="primary"
+                  icon={<Icon icon={Check} />}
+                  loading={busy.has("publish")}
+                  onClick={() => void publish()}
+                >
+                  {t("draft.publish")}
+                </Button>
+              ) : (
+                <Button variant="primary" onClick={() => setMode(undefined)}>
+                  {t("page.done")}
+                </Button>
+              )}
+            </>
+          )}
+          <Menu>
+            <MenuTrigger asChild>
+              <Button variant="ghost" icon={<Icon icon={MoreHorizontal} />} aria-label={t("page.actions")} />
+            </MenuTrigger>
+            <MenuContent align="end">
+              <MenuItem icon={<Icon icon={Info} />} onSelect={() => openAbout("page")}>
+                {t("side.label")}
               </MenuItem>
-            )}
-            {!denied && (
-              // Pinning stays open on a locked page: any member may pin, as the server allows.
-              <MenuItem
-                icon={<Icon icon={p.pinned ? PinOff : Pin} />}
-                onSelect={() =>
-                  void run("pin", async () => {
-                    await api.pinWikiPage({ workspaceId, pageId: slug, body: { pinned: !p.pinned } });
-                  })
-                }
-              >
-                {p.pinned ? t("page.unpin") : t("page.pin")}
+              <MenuItem icon={<Icon icon={History} />} onSelect={() => openAbout("history")}>
+                {t("page.history")}
               </MenuItem>
-            )}
-            {admin && !denied && (
-              <MenuItem
-                icon={<Icon icon={p.locked ? LockOpen : Lock} />}
-                onSelect={() =>
-                  void run("lock", async () => {
-                    await api.lockWikiPage({ workspaceId, pageId: slug, body: { locked: !p.locked } });
-                  })
-                }
-              >
-                {p.locked ? t("page.unlock") : t("page.lock")}
-              </MenuItem>
-            )}
-            {p.accessEditable && !denied && (
-              <MenuItem icon={<Icon icon={Users} />} onSelect={() => setSharing(true)}>
-                {t("access.open")}
-              </MenuItem>
-            )}
-            {canWrite && (
-              <MenuItem
-                icon={<Icon icon={UserRoundCheck} />}
-                onSelect={() =>
-                  void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
-                }
-              >
-                {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
-              </MenuItem>
-            )}
-            {mayDelete && (
-              <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setDeleting(true)}>
-                {t("page.delete")}
-              </MenuItem>
-            )}
-          </MenuContent>
-        </Menu>
+              {p.accessEditable && !denied && (
+                <MenuItem icon={<Icon icon={Users} />} onSelect={() => openAbout("access")}>
+                  {t("access.open")}
+                </MenuItem>
+              )}
+              {canWrite && dirty && (
+                <MenuItem icon={<Icon icon={Undo2} />} onSelect={() => void discard()}>
+                  {t("draft.discard")}
+                </MenuItem>
+              )}
+              {!denied && (
+                // Pinning stays open on a locked page: any member may pin, as the server allows.
+                <MenuItem
+                  icon={<Icon icon={p.pinned ? PinOff : Pin} />}
+                  onSelect={() =>
+                    void run("pin", async () => {
+                      await api.pinWikiPage({ workspaceId, pageId: slug, body: { pinned: !p.pinned } });
+                    })
+                  }
+                >
+                  {p.pinned ? t("page.unpin") : t("page.pin")}
+                </MenuItem>
+              )}
+              {admin && !denied && (
+                <MenuItem
+                  icon={<Icon icon={p.locked ? LockOpen : Lock} />}
+                  onSelect={() =>
+                    void run("lock", async () => {
+                      await api.lockWikiPage({ workspaceId, pageId: slug, body: { locked: !p.locked } });
+                    })
+                  }
+                >
+                  {p.locked ? t("page.unlock") : t("page.lock")}
+                </MenuItem>
+              )}
+              {canWrite && (
+                <MenuItem
+                  icon={<Icon icon={UserRoundCheck} />}
+                  onSelect={() =>
+                    void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
+                  }
+                >
+                  {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
+                </MenuItem>
+              )}
+              {mayDelete && (
+                <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setDeleting(true)}>
+                  {t("page.delete")}
+                </MenuItem>
+              )}
+            </MenuContent>
+          </Menu>
+        </span>
       </header>
-      <div className="wiki-page__body">
-        <article className="wiki-doc">
-          {canWrite ? (
-            <input
-              className="wiki-doc__title"
-              aria-label={t("page.title")}
-              value={title ?? p.title}
-              maxLength={TITLE_MAX}
-              onChange={(event) => setTitle(event.target.value)}
-              onBlur={() => {
-                const next = (title ?? p.title).trim();
-                if (next !== "" && next !== p.title) void rename(next);
-                else setTitle(null);
-              }}
-              onKeyDown={(event) => {
-                // The Enter that ends an input method's composition only picks the text.
-                if (event.nativeEvent.isComposing) return;
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  editor.current?.focus();
-                } else if (event.key === "Escape") setTitle(null);
-              }}
-            />
-          ) : (
-            <h1 className="wiki-doc__title">{p.title}</h1>
-          )}
-          <p className="wiki-page__meta">
-            <ActorFace actor={p.updatedBy} name={name(p.updatedBy)} />
-            {t("page.updated", { who: name(p.updatedBy), when: when(p.updatedAt), version: p.version })}
-            {p.locked && (
-              <span className="wiki-page__lock">
-                <Icon icon={Lock} /> {t("page.locked")}
-              </span>
-            )}
-            {p.restricted && (
-              <span className="wiki-page__restricted">
-                <Icon icon={EyeOff} /> {accessSummary(p, t)}
-              </span>
-            )}
-          </p>
-          <GovernanceBar
-            workspaceId={workspaceId}
-            page={p}
-            role={role}
-            userId={userId}
-            editable={canWrite}
-            governs={governs}
-            unpublished={unpublished}
-            busy={busy.has("meta")}
-            onMeta={writeMeta}
-            onPromote={() => setPromoting(true)}
-          />
-          {schema.data !== undefined && (
-            <PropsBar
-              workspaceId={workspaceId}
-              page={p}
-              defs={schema.data.defs}
-              editable={canWrite}
-              busy={busy.has("meta")}
-              onMeta={writeMeta}
-              onMove={(folder) =>
-                run("move", async () => {
-                  await api.moveWikiPage({ workspaceId, pageId: slug, body: { folder } });
-                })
-              }
-              onDefs={(defs) => run("meta", () => saveDefs(defs))}
-            />
-          )}
+      <Screen width="narrow" className="wiki-page__column">
+        <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
           {failure !== null && (
             <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
               {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
@@ -757,14 +832,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               title={t("draft.conflictTitle")}
               actions={
                 <>
-                  <Button size="sm" variant="ghost" onClick={() => setHistory(true)}>
+                  <Button size="sm" variant="quiet" onClick={() => openAbout("history")}>
                     {t("draft.seeHistory")}
                   </Button>
                   {canWrite && live.status === "synced" && (
                     <>
                       <Button
                         size="sm"
-                        variant="ghost"
+                        variant="quiet"
                         loading={busy.has("discard")}
                         onClick={() => void discard()}
                       >
@@ -787,68 +862,56 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             </Callout>
           )}
           {live.status === "denied" && (
-            <p className="page__muted" role="note">
+            <p className="wiki-doc__note" role="note">
               {t("draft.readOnlyBody")}
             </p>
           )}
-          <div className="wiki-doc__tools">
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Icon icon={MessageSquarePlus} />}
-              disabled={picked === null}
-              onClick={() => {
-                if (picked === null) return;
-                // A comment holds to the published text. A passage written since isn't there yet (nor
-                // should it hold to the same words elsewhere), and one across Markdown marks (bold, a
-                // link) has no exact place in it: the person is told instead of making an orphan.
-                // Unpublished changes make the editor's text differ from the published one: the passage
-                // is sought in the published text read the editor's way, so formatting nearby is no
-                // difference.
-                const published = dirty ? editor.current?.textOf(p.body) : undefined;
-                const found = anchorFor(p.body, picked);
-                if (dirty && (published == null || !inPublished(published, picked)))
-                  setFailure(new Error(t("comments.publishFirst")));
-                else if (found.position === undefined) setFailure(new Error(t("comments.cantAnchor")));
-                else {
-                  setFailure(null);
-                  setAnchor(found);
-                }
-              }}
-            >
-              {t("comments.onSelection")}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="wiki-provenance__toggle"
-              icon={<Icon icon={UserCheck} />}
-              aria-pressed={showProvenance}
-              onClick={() => setShowProvenance((on) => !on)}
-            >
-              {t("provenance.toggle")}
-            </Button>
-          </div>
           {showProvenance && (
             <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
               {provenanceQuery.isPending ? (
-                <span className="page__muted">{common("state.loading")}</span>
+                <span>{common("state.loading")}</span>
               ) : provenanceQuery.isError ? (
-                <span className="page__muted">{t("provenance.failed")}</span>
+                <span>{t("provenance.failed")}</span>
               ) : provenanceCounts !== null ? (
                 <>
-                  <span className="wiki-provenance__pill wiki-provenance__pill--person">
+                  <span className="wiki-provenance__count wiki-provenance__count--person">
                     {t("provenance.humanCount", { count: provenanceCounts.human })}
                   </span>
-                  <span className="wiki-provenance__pill wiki-provenance__pill--agent">
+                  <span className="wiki-provenance__count wiki-provenance__count--agent">
                     {t("provenance.agentCount", { count: provenanceCounts.agent })}
                   </span>
-                  {provenanceData?.hasLiveEdits && (
-                    <span className="wiki-provenance__live">{t("provenance.liveNote")}</span>
-                  )}
+                  {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
                 </>
               ) : null}
             </section>
+          )}
+          {canWrite && editing ? (
+            <>
+              {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
+              <h1 className="vr-visually-hidden">{p.title}</h1>
+              <input
+                className="wiki-doc__title"
+                aria-label={t("page.title")}
+                value={title ?? p.title}
+                maxLength={TITLE_MAX}
+                onChange={(event) => setTitle(event.target.value)}
+                onBlur={() => {
+                  const next = (title ?? p.title).trim();
+                  if (next !== "" && next !== p.title) void rename(next);
+                  else setTitle(null);
+                }}
+                onKeyDown={(event) => {
+                  // The Enter that ends an input method's composition only picks the text.
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    editor.current?.focus();
+                  } else if (event.key === "Escape") setTitle(null);
+                }}
+              />
+            </>
+          ) : (
+            <h1 className="wiki-doc__title">{p.title}</h1>
           )}
           {source !== null && source.kind === "static" && p.body.trim() === "" ? (
             <p className="wiki-doc__empty">{t("page.empty")}</p>
@@ -874,79 +937,136 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     editable={canWrite}
                   />
                 )}
-                onPick={setPicked}
+                onPick={onPick}
                 onReady={onEditorReady}
               />
             )
           )}
+          {picked !== null && pickedAt !== null && (
+            // The selection's one tool, on the raised surface by the passage.
+            <div className="wiki-selection" style={pickedAt}>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<Icon icon={MessageSquarePlus} />}
+                // The passage stays selected while the button is pressed.
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={comment}
+              >
+                {t("comments.onSelection")}
+              </Button>
+            </div>
+          )}
         </article>
-        <SidePanel
-          workspaceId={workspaceId}
-          page={p}
-          agentName={agentName}
-          onHeading={(text, nth) => editor.current?.scrollToHeading(text, nth)}
-          onCreate={create}
+      </Screen>
+      {view !== undefined && (
+        <AboutDrawer
+          view={view}
+          title={aboutTitle(view)}
+          holdOpen={restricting}
+          onBack={() => openAbout("page")}
+          onClose={() => openAbout(undefined)}
         >
-          <Annotations
-            workspaceId={workspaceId}
-            page={{ ...p, editable: canWrite }}
-            draft={anchor}
-            onDraftDone={() => setAnchor(null)}
-            review={review}
-          />
-          <Watchers workspaceId={workspaceId} page={p} role={role} userId={userId} editable={canWrite} />
-        </SidePanel>
-      </div>
-      {sharing && (
-        <AccessDialog
-          workspaceId={workspaceId}
-          page={p}
-          userId={userId}
-          beforeSave={async () => {
-            // The field writes already accepted go to the page's current address first.
-            await queue.current;
-            return settle(live.live);
-          }}
-          onBusy={setRestricting}
-          onClose={() => setSharing(false)}
-          onSaved={(saved) => {
-            void refresh();
-            // Restricting gives the page a new address, so the old one no longer tells it exists. This
-            // view stays as it is until the new address opens its own.
-            if (saved.slug !== slug) {
-              setMoving(true);
-              void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
-            } else setSharing(false);
-          }}
-        />
-      )}
-      {promoting && governs && (
-        <PromotionDrawer
-          workspaceId={workspaceId}
-          page={p}
-          unpublished={unpublished}
-          confirmPublished={confirmPublished}
-          onClose={() => setPromoting(false)}
-          onDone={() => void refresh()}
-        />
+          {view === "page" ? (
+            <AboutMain
+              workspaceId={workspaceId}
+              page={{ ...p, editable: canWrite }}
+              review={review}
+              agentName={agentName}
+              mayShare={p.accessEditable && !denied}
+              governance={governance}
+              provenance={showProvenance}
+              onProvenance={setShowProvenance}
+              onView={openAbout}
+            />
+          ) : view === "properties" ? (
+            schema.data === undefined ? (
+              <ScreenLoading />
+            ) : (
+              <PropsBar
+                workspaceId={workspaceId}
+                page={p}
+                defs={schema.data.defs}
+                editable={canWrite}
+                busy={busy.has("meta")}
+                onMeta={writeMeta}
+                onMove={(folder) =>
+                  run("move", async () => {
+                    await api.moveWikiPage({ workspaceId, pageId: slug, body: { folder } });
+                  })
+                }
+                onDefs={(defs) => run("meta", () => saveDefs(defs))}
+              />
+            )
+          ) : view === "notes" ? (
+            <Annotations
+              workspaceId={workspaceId}
+              page={{ ...p, editable: canWrite }}
+              draft={anchor}
+              onDraftDone={() => setAnchor(null)}
+              review={review}
+            />
+          ) : view === "watchers" ? (
+            <Watchers workspaceId={workspaceId} page={p} role={role} userId={userId} editable={canWrite} />
+          ) : view === "links" ? (
+            <Links
+              workspaceId={workspaceId}
+              page={p}
+              onHeading={(text, nth) => editor.current?.scrollToHeading(text, nth)}
+              onCreate={create}
+            />
+          ) : view === "history" ? (
+            <HistoryView
+              workspaceId={workspaceId}
+              page={{ ...p, editable: canWrite }}
+              onRestored={(saved, from) => {
+                openAbout(undefined);
+                toast.push({
+                  tone: "success",
+                  title: t("history.restored", { from, version: saved.version }),
+                });
+                void refresh();
+              }}
+            />
+          ) : view === "access" ? (
+            <AccessView
+              workspaceId={workspaceId}
+              page={p}
+              userId={userId}
+              beforeSave={async () => {
+                // The field writes already accepted go to the page's current address first.
+                await queue.current;
+                return settle(live.live);
+              }}
+              onBusy={setRestricting}
+              onClose={() => openAbout("page")}
+              onSaved={(saved) => {
+                void refresh();
+                // Restricting gives the page a new address, so the old one no longer tells it exists. This
+                // view stays as it is until the new address opens its own.
+                if (saved.slug !== slug) {
+                  setMoving(true);
+                  void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
+                } else openAbout("page");
+              }}
+            />
+          ) : (
+            <PromotionView
+              workspaceId={workspaceId}
+              page={p}
+              unpublished={unpublished}
+              confirmPublished={confirmPublished}
+              onClose={() => openAbout("page")}
+              onDone={() => void refresh()}
+            />
+          )}
+        </AboutDrawer>
       )}
       {openWhiteboardId !== null && (
         <WhiteboardDialog
           workspaceId={workspaceId}
           initialFileId={openWhiteboardId}
           onClose={() => setOpenWhiteboardId(null)}
-        />
-      )}
-      {history && (
-        <HistoryDialog
-          workspaceId={workspaceId}
-          page={{ ...p, editable: canWrite }}
-          onClose={() => setHistory(false)}
-          onRestored={(saved, from) => {
-            setHistory(false);
-            toast.push({ tone: "success", title: t("history.restored", { from, version: saved.version }) });
-            void refresh();
-          }}
         />
       )}
       <ConfirmDialog

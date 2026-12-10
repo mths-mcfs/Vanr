@@ -17,8 +17,7 @@ import {
   type WikiDocStatus,
   type WikiPage,
 } from "@vanr/contract";
-import { Button, ConfirmDialog, Field, Icon, SECTOR_TONES, SectorBadge, Select, SelectItem } from "@vanr/ui";
-import { Archive, BadgeCheck, FilePen, Undo2 } from "lucide-react";
+import { Button, ConfirmDialog, Group, GroupActions, Row, Select, SelectItem } from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { MetaWrite } from "./Props.tsx";
@@ -47,13 +46,6 @@ type Confirming = {
   kind: WikiDocKind;
   sectorId: string | null;
 };
-
-/** A sector's badge tone, the same for the same sector everywhere on the screen. */
-export function sectorTone(id: string) {
-  let hash = 0;
-  for (const char of id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
-}
 
 /**
  * Whether this person governs the page's official status, as the server decides it: an admin always; for a
@@ -225,110 +217,118 @@ export function GovernanceBar({
           };
   const pending = confirming === null ? null : confirmText(confirming);
 
+  const notes = [
+    governs && editable && unpublished && t("governance.publishFirst"),
+    status !== "official" &&
+      !governs &&
+      editable &&
+      (sectorId === null ? t("governance.onlyAdmins") : t("governance.onlyLeads")),
+  ].filter((note): note is string => typeof note === "string");
+  const promote = status !== "official" && governs && editable;
+  const toDraft = governs && editable && status !== "draft";
+  const archive = governs && editable && status !== "archived";
+
   return (
     <section className="wiki-governance" aria-label={t("governance.label")} data-status={status}>
-      <span className="wiki-governance__status" data-status={status} role="note">
-        <Icon icon={status === "official" ? BadgeCheck : status === "archived" ? Archive : FilePen} />
-        {t(`governance.status.${status}`)}
-      </span>
-      {fieldsEditable ? (
-        <>
-          <Field label={t("governance.scope")}>
-            <Select
-              value={sectorId ?? GLOBAL}
-              disabled={busy || held || !scopeEditable}
-              onValueChange={(value) => {
-                const next = value === GLOBAL ? null : value;
-                if (next !== sectorId) write({ sectorId: next });
-              }}
-            >
-              {(sectorId === null || mayPut(null)) && (
-                <SelectItem value={GLOBAL}>{t("governance.global")}</SelectItem>
-              )}
-              {options.map((sector) => (
-                <SelectItem key={sector.id} value={sector.id}>
-                  {sector.name}
-                </SelectItem>
-              ))}
-            </Select>
-          </Field>
-          <Field label={t("governance.kind")}>
-            <Select
-              value={kind}
-              disabled={busy || held}
-              onValueChange={(value) => {
-                const next = DOC_KINDS.find((each) => each === value);
-                if (next !== undefined && next !== kind) write({ docKind: next });
-              }}
-            >
-              {DOC_KINDS.map((each) => (
-                <SelectItem key={each} value={each}>
-                  {t(`governance.kind.${each}`)}
-                </SelectItem>
-              ))}
-            </Select>
-          </Field>
-        </>
-      ) : (
-        <span className="wiki-governance__facts">
-          {sectorId === null ? (
-            <span>{t("governance.global")}</span>
-          ) : (
-            <SectorBadge
-              name={known?.name ?? t("governance.sectorHidden")}
-              tone={sectorTone(sectorId)}
-              aria-label={t("governance.sectorOf", { sector: known?.name ?? t("governance.sectorHidden") })}
-            />
-          )}
-          <span>{t(`governance.kind.${kind}`)}</span>
-        </span>
-      )}
-      <span className="wiki-governance__actions">
-        {status !== "official" && governs && editable && (
-          <Button
-            size="sm"
-            variant="primary"
-            icon={<Icon icon={BadgeCheck} />}
-            disabled={unpublished}
-            onClick={onPromote}
-          >
-            {t("governance.promote")}
-          </Button>
+      <Group label={t("governance.label")}>
+        <Row
+          kind="property"
+          title={t("governance.state")}
+          value={
+            <span className="wiki-governance__status" data-status={status} role="note">
+              {t(`governance.status.${status}`)}
+            </span>
+          }
+        />
+        <Row
+          kind="property"
+          title={t("governance.scope")}
+          value={
+            fieldsEditable ? (
+              <Select
+                size="sm"
+                aria-label={t("governance.scope")}
+                value={sectorId ?? GLOBAL}
+                disabled={busy || held || !scopeEditable}
+                onValueChange={(value) => {
+                  const next = value === GLOBAL ? null : value;
+                  if (next !== sectorId) write({ sectorId: next });
+                }}
+              >
+                {(sectorId === null || mayPut(null)) && (
+                  <SelectItem value={GLOBAL}>{t("governance.global")}</SelectItem>
+                )}
+                {options.map((sector) => (
+                  <SelectItem key={sector.id} value={sector.id}>
+                    {sector.name}
+                  </SelectItem>
+                ))}
+              </Select>
+            ) : sectorId === null ? (
+              t("governance.global")
+            ) : (
+              (known?.name ?? t("governance.sectorHidden"))
+            )
+          }
+        />
+        <Row
+          kind="property"
+          title={t("governance.kind")}
+          value={
+            fieldsEditable ? (
+              <Select
+                size="sm"
+                aria-label={t("governance.kind")}
+                value={kind}
+                disabled={busy || held}
+                onValueChange={(value) => {
+                  const next = DOC_KINDS.find((each) => each === value);
+                  if (next !== undefined && next !== kind) write({ docKind: next });
+                }}
+              >
+                {DOC_KINDS.map((each) => (
+                  <SelectItem key={each} value={each}>
+                    {t(`governance.kind.${each}`)}
+                  </SelectItem>
+                ))}
+              </Select>
+            ) : (
+              t(`governance.kind.${kind}`)
+            )
+          }
+        />
+        {(promote || toDraft || archive) && (
+          <GroupActions>
+            {archive && (
+              <Button
+                variant="quiet"
+                disabled={busy || unpublished}
+                onClick={() => write({ docStatus: "archived" })}
+              >
+                {t("governance.archive")}
+              </Button>
+            )}
+            {toDraft && (
+              <Button variant="quiet" disabled={busy} onClick={() => write({ docStatus: "draft" })}>
+                {t("governance.toDraft")}
+              </Button>
+            )}
+            {promote && (
+              <Button variant="primary" disabled={unpublished} onClick={onPromote}>
+                {t("governance.promote")}
+              </Button>
+            )}
+          </GroupActions>
         )}
-        {governs && editable && status !== "draft" && (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<Icon icon={Undo2} />}
-            disabled={busy}
-            onClick={() => write({ docStatus: "draft" })}
-          >
-            {t("governance.toDraft")}
-          </Button>
-        )}
-        {governs && editable && status !== "archived" && (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<Icon icon={Archive} />}
-            disabled={busy || unpublished}
-            onClick={() => write({ docStatus: "archived" })}
-          >
-            {t("governance.archive")}
-          </Button>
-        )}
-      </span>
-      {governs && editable && unpublished && (
-        <p className="wiki-governance__note">{t("governance.publishFirst")}</p>
-      )}
+      </Group>
+      {notes.map((note) => (
+        <p key={note} className="wiki-governance__note">
+          {note}
+        </p>
+      ))}
       {outdated && (
         <p className="wiki-governance__note" role="alert">
           {t("governance.changed")}
-        </p>
-      )}
-      {status !== "official" && !governs && editable && (
-        <p className="wiki-governance__note">
-          {sectorId === null ? t("governance.onlyAdmins") : t("governance.onlyLeads")}
         </p>
       )}
       <ConfirmDialog

@@ -25,9 +25,14 @@ describe("a wiki em português", () => {
 
   test("a página diz quem alterou, o estado do rascunho e o histórico", async () => {
     const app = await renderApp({ path: `${W}/press-checklist`, ...pt });
-    await screen.findByRole("textbox", { name: "Título da página" });
-    expect(screen.getByText(/Alterada por Scout ontem, versão 2/)).toBeDefined();
+    await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+    expect(screen.getByRole("button", { name: "Editar" })).toBeDefined();
     expect(screen.getByRole("status").textContent).toBe("Conectando…");
+    await app.user.click(screen.getByRole("button", { name: "Ações da página" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Sobre esta página" }));
+    const about = await screen.findByRole("dialog", { name: "Sobre esta página" });
+    expect(within(about).getByText("Scout, ontem")).toBeDefined();
+    expect(within(about).getByText("Versão 2")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Ações da página" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Histórico de versões" }));
     const dialog = await screen.findByRole("dialog", { name: "Histórico de Press checklist" });

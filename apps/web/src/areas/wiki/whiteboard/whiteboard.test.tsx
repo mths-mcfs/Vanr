@@ -333,7 +333,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
 
     expect(await screen.findByText("This whiteboard file could not be read")).toBeDefined();
-    expect(screen.queryByTestId("mock-excalidraw")).toBeNull();
+    expect(screen.queryByTestId("mock-excalidraw") === null).toBe(true);
   });
 
   test("keeps .canvas files isolated on CanvasView (XYFlow) and never mounts WhiteboardView", async () => {
@@ -383,7 +383,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
 
     expect(await screen.findByRole("region", { name: "Canvas preview: isolated.canvas" })).toBeDefined();
-    expect(screen.queryByTestId("mock-excalidraw")).toBeNull();
+    expect(screen.queryByTestId("mock-excalidraw") === null).toBe(true);
   });
 
   test("follows Vanr dark theme setting cleanly", async () => {
@@ -628,7 +628,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     // Clicking "Save over version 2" sends parentVersion=2 and succeeds (version 3)!
     await app.user.click(screen.getByRole("button", { name: "Save over version 2" }));
     await waitFor(() => expect(boardFile?.versions.length).toBe(3));
-    expect(screen.queryByText("A newer whiteboard version was saved")).toBeNull();
+    expect(screen.queryByText("A newer whiteboard version was saved") === null).toBe(true);
   });
 
   test("Finding 8: synchronizes live whiteboard edits between two co-editors over shared socket room", async () => {
@@ -1203,7 +1203,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect(v2?.content.text).not.toContain("peer_b_ellipse");
     expect(v3?.content.text).toContain("rect_1");
     expect(v3?.content.text).toContain("peer_b_ellipse");
-    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
     expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -1284,7 +1284,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
     await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
     expect(fileRecord.versions.find((v) => v.version === 3)?.content.text).not.toContain("rect_1");
-    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
     expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -1382,7 +1382,7 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
 
     await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
-    expect(screen.queryByRole("button", { name: "Reload latest" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reload latest" }) === null).toBe(true);
     expect(fileRecord.versions.find((v) => v.version === 3)?.content.text).toContain("rect_1");
     app.unmount();
   });

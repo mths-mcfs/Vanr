@@ -28,7 +28,8 @@ test("edit a page together: each sees the other's change before it is published"
   const teammate = await seedUser({ joins: { by: owner } });
   const title = "Shift handover";
   const slug = await createPage(await apiAs(owner), owner, { title, body: "Doors open at nine." });
-  const address = `/workspace/${owner.workspace.id}/wiki/${slug}`;
+  // Both open the page to edit it.
+  const address = `/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`;
 
   await signIn(owner);
   await page.goto(address);
@@ -239,7 +240,7 @@ test("comment on text not published yet: the person is told to publish, and it n
   const title = "Kitchen";
   const slug = await createPage(await apiAs(owner), owner, { title, body: "The oven is hot." });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
@@ -358,7 +359,7 @@ test("comment on published text near formatting while the page has unpublished c
     body: "# Kitchen\n\nThe **oven** is hot. See [[Ink suppliers]] for more.\n\n## Closing\n\n- Wipe the bench before you leave.\n\nThe deliveries come on Mondays and Thursdays, before the doors open at nine.",
   });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
@@ -496,7 +497,7 @@ test("accept a proposal: an agent's change lands on the page as a new version", 
   await propose(api, owner, slug, { oldStr: "Cover the oven.", newStr: "Cover the oven and switch it off." });
 
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?about=notes`);
   const proposals = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
   await expect(proposals.getByText("Cover the oven and switch it off.")).toBeVisible();
   await proposals.getByRole("button", { name: t("wiki", "proposals.accept") }).click();
@@ -533,7 +534,7 @@ for (const colorScheme of ["light", "dark"] as const)
 
     await page.emulateMedia({ colorScheme });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
     const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
     await expect(editor).toHaveAttribute("contenteditable", "true");
     const change = editor.getByRole("region", { name: t("wiki", "proposals.by", { who: "Scribe" }) });
@@ -583,7 +584,7 @@ for (const colorScheme of ["light", "dark"] as const)
 
     await page.emulateMedia({ colorScheme });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
     const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
     await expect(editor).toHaveAttribute("contenteditable", "true");
     wrong.length = 0;
@@ -736,7 +737,7 @@ test("a proposal on a passage someone rewrites is by the page alone, never by an
   const slug = await createPage(api, owner, { title, body: "Prepare.\n\nWash.\n\nPack.\n\nThe end." });
   await propose(api, owner, slug, { oldStr: "Wash.", newStr: "Scrub." });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit&about=notes`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   const change = editor.getByRole("region", { name: t("wiki", "proposals.by", { who: "Scribe" }) });
   const marks = editor.locator(".wiki-proposed__passage, .wiki-proposed__old");
@@ -791,7 +792,7 @@ test("a proposal on a line of a quoted code block strikes that alone, also once 
   const slug = await createPage(api, owner, { title, body });
   await propose(api, owner, slug, { oldStr: "\n> ana", newStr: "\n> axa" });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(editor).toHaveAttribute("contenteditable", "true");
   await expect(editor.locator(".wiki-proposed__old")).toHaveText(["n"]);
@@ -845,7 +846,7 @@ for (const { what, blocks, oldStr, newStr, opens, steps } of [
     const slug = await createPage(api, owner, { title, body: blocks.join("\n\n") });
     await propose(api, owner, slug, { oldStr, newStr });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+    await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
     const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
     const shows = () =>
       editor.evaluate((root) => {
@@ -907,7 +908,7 @@ test("a table's controls and its / menu add rows and align a column, and the pag
   const body = "| Item | Price |\n| ---- | ----- |\n| Rye | 12 |\n\nAll in reais.";
   const slug = await createPage(api, owner, { title, body });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(editor).toHaveAttribute("contenteditable", "true");
   const price = editor.getByRole("cell", { name: "12" });
@@ -971,7 +972,7 @@ test("a wide table beside a proposal scrolls in the text column: no cell lies un
   // Narrow enough to squeeze the text, wide enough to keep the proposal beside it.
   await page.setViewportSize({ width: 820, height: 900 });
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit&about=notes`);
   const proposals = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
   const accept = proposals.getByRole("button", { name: t("wiki", "proposals.accept") });
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
@@ -1012,7 +1013,7 @@ test("accept a proposal that no longer applies: the person is told, and nothing 
   if (!edited.ok()) throw new Error(`edit: HTTP ${edited.status()} ${await edited.text()}`);
 
   await signIn(owner);
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}`);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?about=notes`);
   const proposals = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
   await proposals.getByRole("button", { name: t("wiki", "proposals.accept") }).click();
   await expect(page.getByText(t("wiki", "proposals.staleCount", { count: 1 })).first()).toBeVisible();
@@ -1055,7 +1056,9 @@ test("a shared address with ?at= opens the page at that heading", async ({
     server.onMessage((message) => setTimeout(() => socket.send(message), 1200));
   });
   // Opened straight from the address, as a new tab or a shared link would.
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?at=${encodeURIComponent("Closing")}`);
+  await page.goto(
+    `/workspace/${owner.workspace.id}/wiki/${slug}?at=${encodeURIComponent("Closing")}&mode=edit`,
+  );
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();

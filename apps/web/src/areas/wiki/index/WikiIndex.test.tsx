@@ -132,7 +132,7 @@ describe("the wiki index", () => {
     await app.user.type(within(dialog).getByLabelText(/First text/), "Welcome aboard.");
     await app.user.click(within(dialog).getByRole("button", { name: "Create page" }));
     await waitFor(() => expect(app.address()).toBe(`${PATH}/onboarding`));
-    expect(await screen.findByRole("textbox", { name: "Page title" })).toBeDefined();
+    expect(await screen.findByRole("heading", { level: 1, name: "Onboarding" })).toBeDefined();
   });
 
   test("Enter in any field of the form creates the page", async () => {

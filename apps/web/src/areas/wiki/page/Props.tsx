@@ -1,4 +1,4 @@
-// The top of a page: its folder, tags, other titles and the properties the workspace defines. Whoever
+// A page's properties, a view of its drawer: its folder, tags, other titles and the properties the workspace defines. Whoever
 // may edit the page changes them in place (Enter or leaving the field saves, Escape goes back);
 // everyone else reads them. A value goes through `updateWikiPageMeta` on the page's version, tried
 // once more on the fresh version when someone saved in between. A new property is a new definition
@@ -8,6 +8,8 @@ import type { WikiDocKind, WikiPage, WikiPropDef } from "@vanr/contract";
 import {
   Button,
   Checkbox,
+  Group,
+  GroupActions,
   Icon,
   Input,
   Menu,
@@ -15,6 +17,7 @@ import {
   MenuItem,
   MenuSeparator,
   MenuTrigger,
+  Row,
   Select,
   SelectItem,
 } from "@vanr/ui";
@@ -410,72 +413,70 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
     }
   };
 
+  const row = (key: string, label: string, field: ReactNode) => (
+    <Row key={key} kind="property" className="wiki-props__row" title={label} value={field} />
+  );
+
   return (
     <section className="wiki-props" aria-label={t("props.label")} aria-busy={busy}>
-      <dl className="wiki-props__list">
-        <div className="wiki-props__row">
-          <dt>{t("props.folder")}</dt>
-          <dd>
-            <InlineText
-              label={t("props.folder")}
-              editable={editable}
-              value={page.folder}
-              maxLength={FOLDER_MAX}
-              onSave={(next) => void onMove(next.trim())}
-            />
-          </dd>
-        </div>
-        <div className="wiki-props__row">
-          <dt>{t("props.tags")}</dt>
-          <dd>
-            <WordList
-              label={t("props.tags")}
-              words={page.tags}
-              prefix="#"
-              editable={editable}
-              maxCount={TAGS_MAX}
-              maxLength={TAG_LENGTH}
-              onChange={(tags) => void onMeta({ tags })}
-            />
-          </dd>
-        </div>
-        <div className="wiki-props__row">
-          <dt>{t("props.altTitles")}</dt>
-          <dd>
-            <WordList
-              label={t("props.altTitles")}
-              words={page.altTitles}
-              editable={editable}
-              onChange={(altTitles) => void onMeta({ altTitles })}
-            />
-          </dd>
-        </div>
-        {shown.map((def) => (
-          <div key={def.id} className="wiki-props__row">
-            <dt>{def.name}</dt>
-            <dd>{valueField(def)}</dd>
-          </div>
-        ))}
-      </dl>
+      <Group>
+        {row(
+          "folder",
+          t("props.folder"),
+          <InlineText
+            label={t("props.folder")}
+            editable={editable}
+            value={page.folder}
+            maxLength={FOLDER_MAX}
+            onSave={(next) => void onMove(next.trim())}
+          />,
+        )}
+        {row(
+          "tags",
+          t("props.tags"),
+          <WordList
+            label={t("props.tags")}
+            words={page.tags}
+            prefix="#"
+            editable={editable}
+            maxCount={TAGS_MAX}
+            maxLength={TAG_LENGTH}
+            onChange={(tags) => void onMeta({ tags })}
+          />,
+        )}
+        {row(
+          "altTitles",
+          t("props.altTitles"),
+          <WordList
+            label={t("props.altTitles")}
+            words={page.altTitles}
+            editable={editable}
+            onChange={(altTitles) => void onMeta({ altTitles })}
+          />,
+        )}
+        {shown.map((def) => row(def.id, def.name, valueField(def)))}
+      </Group>
       {editable && creating === null && (
-        <Menu>
-          <MenuTrigger asChild>
-            <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />}>
-              {t("props.addProperty")}
-            </Button>
-          </MenuTrigger>
-          <MenuContent>
-            {addable.map((def) => (
-              <MenuItem key={def.id} onSelect={() => setAdded((list) => [...list, def.id])}>
-                {def.name}
+        <div className="wiki-props__more">
+          <Menu>
+            <MenuTrigger asChild>
+              <Button size="sm" variant="quiet" icon={<Icon icon={Plus} />}>
+                {t("props.addProperty")}
+              </Button>
+            </MenuTrigger>
+            <MenuContent>
+              {addable.map((def) => (
+                <MenuItem key={def.id} onSelect={() => setAdded((list) => [...list, def.id])}>
+                  {def.name}
+                </MenuItem>
+              ))}
+              {addable.length > 0 && <MenuSeparator />}
+              <MenuItem onSelect={() => setCreating({ name: "", type: "text" })}>
+                {t("props.newProperty")}
               </MenuItem>
-            ))}
-            {addable.length > 0 && <MenuSeparator />}
-            <MenuItem onSelect={() => setCreating({ name: "", type: "text" })}>
-              {t("props.newProperty")}
-            </MenuItem>
-          </MenuContent>
-        </Menu>
+            </MenuContent>
+          </Menu>
+        </div>
       )}
       {editable && creating !== null && (
         <form
@@ -492,34 +493,46 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
             });
           }}
         >
-          <Input
-            size="sm"
-            aria-label={t("props.newName")}
-            placeholder={t("props.newName")}
-            value={creating.name}
-            onChange={(event) => setCreating({ ...creating, name: event.target.value })}
-          />
-          <Select
-            size="sm"
-            aria-label={t("props.newType")}
-            value={creating.type}
-            onValueChange={(type) => {
-              const picked = NEW_TYPES.find((each) => each === type);
-              if (picked !== undefined) setCreating({ ...creating, type: picked });
-            }}
-          >
-            {NEW_TYPES.map((type) => (
-              <SelectItem key={type} value={type}>
-                {t(`props.type.${type}`)}
-              </SelectItem>
-            ))}
-          </Select>
-          <Button size="sm" type="submit" variant="primary" disabled={creating.name.trim() === ""}>
-            {t("props.create")}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setCreating(null)}>
-            {t("props.cancel")}
-          </Button>
+          <Group label={t("props.newProperty")}>
+            {row(
+              "name",
+              t("props.newName"),
+              <Input
+                size="sm"
+                aria-label={t("props.newName")}
+                placeholder={t("props.newName")}
+                value={creating.name}
+                onChange={(event) => setCreating({ ...creating, name: event.target.value })}
+              />,
+            )}
+            {row(
+              "type",
+              t("props.newType"),
+              <Select
+                size="sm"
+                aria-label={t("props.newType")}
+                value={creating.type}
+                onValueChange={(type) => {
+                  const picked = NEW_TYPES.find((each) => each === type);
+                  if (picked !== undefined) setCreating({ ...creating, type: picked });
+                }}
+              >
+                {NEW_TYPES.map((type) => (
+                  <SelectItem key={type} value={type}>
+                    {t(`props.type.${type}`)}
+                  </SelectItem>
+                ))}
+              </Select>,
+            )}
+            <GroupActions>
+              <Button size="sm" variant="quiet" onClick={() => setCreating(null)}>
+                {t("props.cancel")}
+              </Button>
+              <Button size="sm" type="submit" variant="primary" disabled={creating.name.trim() === ""}>
+                {t("props.create")}
+              </Button>
+            </GroupActions>
+          </Group>
         </form>
       )}
     </section>

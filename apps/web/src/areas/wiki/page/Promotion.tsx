@@ -13,8 +13,6 @@ import type { WikiPage } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Drawer,
-  DrawerContent,
   Field,
   Icon,
   Input,
@@ -58,7 +56,7 @@ const NO_FIX: Fix = { note: "", edits: [{ id: -1, oldStr: "", newStr: "" }] };
 export const blocks = (report: WikiPromotionReport) =>
   report.brokenLinks.length > 0 || report.contradictions.length > 0 || report.uncheckedNeighbors > 0;
 
-export function PromotionDrawer({
+export function PromotionView({
   workspaceId,
   page,
   unpublished,
@@ -203,254 +201,224 @@ export function PromotionDrawer({
   const reasonMissing = reason.trim() === "";
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent
-        side="right"
-        title={t("promotion.title", { title: page.title })}
-        className="wiki-promotion"
-      >
-        <header className="wiki-promotion__head">
-          <h2 className="wiki-promotion__title">
-            <Icon icon={BadgeCheck} /> {t("promotion.title", { title: page.title })}
-          </h2>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<Icon icon={X} />}
-            aria-label={common("action.close")}
-            onClick={onClose}
-          />
-        </header>
-        <div className="wiki-promotion__body">
-          {checking ? (
-            <div aria-busy="true" className="wiki-promotion__checking">
-              <p role="status">{t("promotion.checking")}</p>
-              <Skeleton />
-            </div>
-          ) : report === null ? (
-            <Callout
-              tone="danger"
-              role="alert"
-              title={t("promotion.checkFailed")}
-              actions={
-                <Button size="sm" onClick={() => void check()}>
-                  {common("action.retry")}
-                </Button>
-              }
-            >
-              {failure === null ? null : describe(failure)}
-            </Callout>
-          ) : (
-            <>
-              <p className="wiki-promotion__lead">
-                {t("promotion.checked", { version: report.version, count: report.neighbors.length })}
-              </p>
-              {report.testModel && <Callout tone="info">{t("promotion.testModel")}</Callout>}
-              {report.outOfBudget && <Callout tone="warning">{t("promotion.outOfBudget")}</Callout>}
-              {stale && (
-                <Callout
-                  tone="warning"
-                  role="alert"
-                  title={t("promotion.staleTitle")}
-                  actions={
-                    <Button size="sm" variant="primary" onClick={() => void check()}>
-                      {t("promotion.checkAgain")}
-                    </Button>
+    <div className="wiki-promotion">
+      <div className="wiki-promotion__body">
+        {checking ? (
+          <div aria-busy="true" className="wiki-promotion__checking">
+            <p role="status">{t("promotion.checking")}</p>
+            <Skeleton />
+          </div>
+        ) : report === null ? (
+          <Callout
+            tone="danger"
+            role="alert"
+            title={t("promotion.checkFailed")}
+            actions={
+              <Button size="sm" variant="quiet" onClick={() => void check()}>
+                {common("action.retry")}
+              </Button>
+            }
+          >
+            {failure === null ? null : describe(failure)}
+          </Callout>
+        ) : (
+          <>
+            <p className="wiki-promotion__lead">
+              {t("promotion.checked", { version: report.version, count: report.neighbors.length })}
+            </p>
+            {report.testModel && <Callout tone="info">{t("promotion.testModel")}</Callout>}
+            {report.outOfBudget && <Callout tone="warning">{t("promotion.outOfBudget")}</Callout>}
+            {stale && (
+              <Callout
+                tone="warning"
+                role="alert"
+                title={t("promotion.staleTitle")}
+                actions={
+                  <Button size="sm" variant="primary" onClick={() => void check()}>
+                    {t("promotion.checkAgain")}
+                  </Button>
+                }
+              >
+                {t("promotion.stale")}
+              </Callout>
+            )}
+            {unpublished && (
+              <Callout tone="warning" role="alert" title={t("promotion.unpublishedTitle")}>
+                {t("promotion.unpublished")}
+              </Callout>
+            )}
+            <Approved workspaceId={workspaceId} document={report.document} />
+            <Findings workspaceId={workspaceId} report={report} />
+            {!blocked ? (
+              <Callout tone="success" title={t("promotion.clear")}>
+                {t("promotion.clearBody")}
+              </Callout>
+            ) : (
+              <section className="wiki-promotion__resolve" aria-label={t("promotion.resolve")}>
+                <h3 className="wiki-promotion__subhead">{t("promotion.resolve")}</h3>
+                <RadioGroup
+                  aria-label={t("promotion.resolve")}
+                  value={resolution ?? ""}
+                  onValueChange={(value) =>
+                    setResolution(
+                      value === "cancel" ? "cancel" : value === "propose" ? "propose" : "override",
+                    )
                   }
                 >
-                  {t("promotion.stale")}
-                </Callout>
-              )}
-              {unpublished && (
-                <Callout tone="warning" role="alert" title={t("promotion.unpublishedTitle")}>
-                  {t("promotion.unpublished")}
-                </Callout>
-              )}
-              <Approved workspaceId={workspaceId} document={report.document} />
-              <Findings workspaceId={workspaceId} report={report} />
-              {!blocked ? (
-                <Callout tone="success" title={t("promotion.clear")}>
-                  {t("promotion.clearBody")}
-                </Callout>
-              ) : (
-                <section className="wiki-promotion__resolve" aria-label={t("promotion.resolve")}>
-                  <h3 className="wiki-promotion__subhead">{t("promotion.resolve")}</h3>
-                  <RadioGroup
-                    aria-label={t("promotion.resolve")}
-                    value={resolution ?? ""}
-                    onValueChange={(value) =>
-                      setResolution(
-                        value === "cancel" ? "cancel" : value === "propose" ? "propose" : "override",
-                      )
-                    }
-                  >
-                    <Radio value="cancel" label={t("promotion.cancel")} hint={t("promotion.cancelHint")} />
-                    <Radio
-                      value="override"
-                      label={t("promotion.override")}
-                      hint={t("promotion.overrideHint")}
-                    />
-                    {conflicting.length > 0 && (
-                      <Radio
-                        value="propose"
-                        label={t("promotion.propose")}
-                        hint={t("promotion.proposeHint")}
-                      />
-                    )}
-                  </RadioGroup>
-                  {resolution === "override" && (
-                    <Field label={t("promotion.reason")} hint={t("promotion.reasonHint")} required>
-                      <Textarea
-                        rows={3}
-                        value={reason}
-                        maxLength={REASON_MAX}
-                        onChange={(changed) => setReason(changed.target.value)}
-                      />
-                    </Field>
+                  <Radio value="cancel" label={t("promotion.cancel")} hint={t("promotion.cancelHint")} />
+                  <Radio
+                    value="override"
+                    label={t("promotion.override")}
+                    hint={t("promotion.overrideHint")}
+                  />
+                  {conflicting.length > 0 && (
+                    <Radio value="propose" label={t("promotion.propose")} hint={t("promotion.proposeHint")} />
                   )}
-                  {resolution === "propose" &&
-                    conflicting.map(({ page: other, summary }) => {
-                      const fix = fixOf(other.slug);
-                      return (
-                        <fieldset key={other.slug} className="wiki-promotion__fix">
-                          <legend className="wiki-promotion__fix-title">
-                            {t("promotion.fixFor", { title: other.title })}
-                          </legend>
-                          <p className="wiki-promotion__summary">{summary}</p>
-                          {fix.edits.map((edit, index) => (
-                            <div key={edit.id} className="wiki-promotion__edit">
-                              <Field
-                                label={t("promotion.oldStr", { n: index + 1 })}
-                                hint={t("promotion.oldStrHint")}
-                              >
-                                <Textarea
-                                  rows={2}
-                                  value={edit.oldStr}
-                                  onChange={(changed) =>
-                                    setFix(other.slug, {
-                                      ...fix,
-                                      edits: fix.edits.map((each) =>
-                                        each.id === edit.id
-                                          ? { ...each, oldStr: changed.target.value }
-                                          : each,
-                                      ),
-                                    })
-                                  }
-                                />
-                              </Field>
-                              <Field label={t("promotion.newStr", { n: index + 1 })}>
-                                <Textarea
-                                  rows={2}
-                                  value={edit.newStr}
-                                  onChange={(changed) =>
-                                    setFix(other.slug, {
-                                      ...fix,
-                                      edits: fix.edits.map((each) =>
-                                        each.id === edit.id
-                                          ? { ...each, newStr: changed.target.value }
-                                          : each,
-                                      ),
-                                    })
-                                  }
-                                />
-                              </Field>
-                              {fix.edits.length > 1 && (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  icon={<Icon icon={X} />}
-                                  onClick={() =>
-                                    setFix(other.slug, {
-                                      ...fix,
-                                      edits: fix.edits.filter((each) => each.id !== edit.id),
-                                    })
-                                  }
-                                >
-                                  {t("promotion.removeEdit")}
-                                </Button>
-                              )}
-                            </div>
-                          ))}
-                          {fix.edits.length < EDITS_MAX && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={<Icon icon={Plus} />}
-                              onClick={() =>
-                                setFix(other.slug, { ...fix, edits: [...fix.edits, blankEdit()] })
-                              }
+                </RadioGroup>
+                {resolution === "override" && (
+                  <Field label={t("promotion.reason")} hint={t("promotion.reasonHint")} required>
+                    <Textarea
+                      rows={3}
+                      value={reason}
+                      maxLength={REASON_MAX}
+                      onChange={(changed) => setReason(changed.target.value)}
+                    />
+                  </Field>
+                )}
+                {resolution === "propose" &&
+                  conflicting.map(({ page: other, summary }) => {
+                    const fix = fixOf(other.slug);
+                    return (
+                      <fieldset key={other.slug} className="wiki-promotion__fix">
+                        <legend className="wiki-promotion__fix-title">
+                          {t("promotion.fixFor", { title: other.title })}
+                        </legend>
+                        <p className="wiki-promotion__summary">{summary}</p>
+                        {fix.edits.map((edit, index) => (
+                          <div key={edit.id} className="wiki-promotion__edit">
+                            <Field
+                              label={t("promotion.oldStr", { n: index + 1 })}
+                              hint={t("promotion.oldStrHint")}
                             >
-                              {t("promotion.addEdit")}
-                            </Button>
-                          )}
-                          <Field label={t("promotion.note")}>
-                            <Input
-                              value={fix.note}
-                              maxLength={NOTE_MAX}
-                              onChange={(changed) =>
-                                setFix(other.slug, { ...fix, note: changed.target.value })
-                              }
-                            />
-                          </Field>
-                        </fieldset>
-                      );
-                    })}
-                </section>
-              )}
-              {failure !== null && (
-                <Callout tone="danger" role="alert">
-                  {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
-                </Callout>
-              )}
-            </>
-          )}
-        </div>
-        <footer className="wiki-promotion__foot">
-          <Button variant="ghost" onClick={onClose}>
-            {common("action.close")}
-          </Button>
-          {report !== null && !checking && !stale && (
-            <>
-              {!blocked && !unpublished && (
-                <Button
-                  variant="primary"
-                  icon={<Icon icon={BadgeCheck} />}
-                  loading={sending}
-                  onClick={() => void promote("plain")}
-                >
-                  {t("promotion.confirm")}
-                </Button>
-              )}
-              {blocked && resolution === "cancel" && (
-                <Button loading={sending} onClick={() => void promote("cancel")}>
-                  {t("promotion.confirmCancel")}
-                </Button>
-              )}
-              {blocked && !unpublished && resolution === "override" && (
-                <Button
-                  variant="primary"
-                  loading={sending}
-                  disabled={reasonMissing}
-                  onClick={() => void promote("override")}
-                >
-                  {t("promotion.confirmOverride")}
-                </Button>
-              )}
-              {blocked && !unpublished && resolution === "propose" && (
-                <Button
-                  variant="primary"
-                  loading={sending}
-                  disabled={proposals.length === 0}
-                  onClick={() => void promote("propose")}
-                >
-                  {t("promotion.confirmPropose", { count: proposals.length })}
-                </Button>
-              )}
-            </>
-          )}
-        </footer>
-      </DrawerContent>
-    </Drawer>
+                              <Textarea
+                                rows={2}
+                                value={edit.oldStr}
+                                onChange={(changed) =>
+                                  setFix(other.slug, {
+                                    ...fix,
+                                    edits: fix.edits.map((each) =>
+                                      each.id === edit.id ? { ...each, oldStr: changed.target.value } : each,
+                                    ),
+                                  })
+                                }
+                              />
+                            </Field>
+                            <Field label={t("promotion.newStr", { n: index + 1 })}>
+                              <Textarea
+                                rows={2}
+                                value={edit.newStr}
+                                onChange={(changed) =>
+                                  setFix(other.slug, {
+                                    ...fix,
+                                    edits: fix.edits.map((each) =>
+                                      each.id === edit.id ? { ...each, newStr: changed.target.value } : each,
+                                    ),
+                                  })
+                                }
+                              />
+                            </Field>
+                            {fix.edits.length > 1 && (
+                              <Button
+                                size="sm"
+                                variant="quiet"
+                                icon={<Icon icon={X} />}
+                                onClick={() =>
+                                  setFix(other.slug, {
+                                    ...fix,
+                                    edits: fix.edits.filter((each) => each.id !== edit.id),
+                                  })
+                                }
+                              >
+                                {t("promotion.removeEdit")}
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                        {fix.edits.length < EDITS_MAX && (
+                          <Button
+                            size="sm"
+                            variant="quiet"
+                            icon={<Icon icon={Plus} />}
+                            onClick={() => setFix(other.slug, { ...fix, edits: [...fix.edits, blankEdit()] })}
+                          >
+                            {t("promotion.addEdit")}
+                          </Button>
+                        )}
+                        <Field label={t("promotion.note")}>
+                          <Input
+                            value={fix.note}
+                            maxLength={NOTE_MAX}
+                            onChange={(changed) => setFix(other.slug, { ...fix, note: changed.target.value })}
+                          />
+                        </Field>
+                      </fieldset>
+                    );
+                  })}
+              </section>
+            )}
+            {failure !== null && (
+              <Callout tone="danger" role="alert">
+                {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
+              </Callout>
+            )}
+          </>
+        )}
+      </div>
+      <footer className="wiki-about__foot">
+        <Button variant="quiet" onClick={onClose}>
+          {common("action.close")}
+        </Button>
+        {report !== null && !checking && !stale && (
+          <>
+            {!blocked && !unpublished && (
+              <Button
+                variant="primary"
+                icon={<Icon icon={BadgeCheck} />}
+                loading={sending}
+                onClick={() => void promote("plain")}
+              >
+                {t("promotion.confirm")}
+              </Button>
+            )}
+            {blocked && resolution === "cancel" && (
+              <Button variant="quiet" loading={sending} onClick={() => void promote("cancel")}>
+                {t("promotion.confirmCancel")}
+              </Button>
+            )}
+            {blocked && !unpublished && resolution === "override" && (
+              <Button
+                variant="primary"
+                loading={sending}
+                disabled={reasonMissing}
+                onClick={() => void promote("override")}
+              >
+                {t("promotion.confirmOverride")}
+              </Button>
+            )}
+            {blocked && !unpublished && resolution === "propose" && (
+              <Button
+                variant="primary"
+                loading={sending}
+                disabled={proposals.length === 0}
+                onClick={() => void promote("propose")}
+              >
+                {t("promotion.confirmPropose", { count: proposals.length })}
+              </Button>
+            )}
+          </>
+        )}
+      </footer>
+    </div>
   );
 }
 
