@@ -1,13 +1,25 @@
-// The frame of a workspace, in three planes: the desk with the rail, the window with the list column
-// and the tabs, and the sheet with the open area's screen. It owns the one real-time connection and
-// the data the first two show; areas render inside the sheet and reach the frame by `useFrameLayout`.
+// The frame of a workspace. The page and the rail are one darker plane; everything else is one card on
+// it, holding the context column of the open place, the top bar and the sheet where the open screen
+// renders. There are no tabs: a person moves with the rail, the column, the links of a screen, the
+// command palette and the browser's own back and forward. The frame owns the one real-time connection
+// and the data the rail, the column and the top bar show; a screen reaches the frame with
+// `useFrameLayout` and puts its actions in the top bar with `TopBarAction` and `TopBarMore`.
 
 import { Outlet, useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
-import { AgentLookProvider, Banner, Button, Drawer, DrawerContent, Icon } from "@vanr/ui";
-import { Menu, PanelLeft, Plus } from "lucide-react";
-import { lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AgentLookProvider, Banner, Button, Drawer, DrawerContent } from "@vanr/ui";
+import {
+  lazy,
+  type MouseEvent,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import { useRuntime } from "../app/context.tsx";
 import { AppLink, useGo } from "../app/navigation.tsx";
@@ -24,21 +36,20 @@ import {
 } from "../realtime/react.tsx";
 import { useSession } from "../session/react.tsx";
 import { rememberWorkspace } from "../session/session.ts";
-import { AtWork } from "./AtWork.tsx";
-import { principalAtWork } from "./at-work.ts";
+import { Column } from "./Column.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import {
   DOCKED_SIDEBAR_QUERY,
   FrameLayoutContext,
+  useCurrentRouteId,
   useFrameHotkeys,
   useMediaQuery,
   useOnNavigate,
-  useTabs,
 } from "./hooks.ts";
+import { Rail } from "./Rail.tsx";
 import { ShortcutsDialog } from "./ShortcutsDialog.tsx";
-import { Sidebar } from "./Sidebar.tsx";
-import { TabBar } from "./TabBar.tsx";
-import { useWaitingDecisions } from "./waiting.ts";
+import { TopBar, TopBarSlotsContext } from "./TopBar.tsx";
+import { type NavCount, useWaitingDecisions } from "./waiting.ts";
 
 const FloatingRunPanel = lazy(() => import("./FloatingRunPanel.tsx"));
 
@@ -166,12 +177,18 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
   const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
+  // Where a screen's actions go in the top bar (see TopBar.tsx).
+  const [actionSlot, setActionSlot] = useState<HTMLDivElement | null>(null);
+  const [moreSlot, setMoreSlot] = useState<HTMLDivElement | null>(null);
+  const slots = useMemo(() => ({ action: actionSlot, more: moreSlot }), [actionSlot, moreSlot]);
   const content = useRef<HTMLElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   // What opened the drawer or the palette, and whether a navigation is what closed the drawer: where
   // focus goes after.
   const opener = useRef<Element | null>(null);
   const drawerLeft = useRef(false);
+  // A place picked on the drawer's rail opens with the drawer still open, to choose from its column.
+  const placePicked = useRef(false);
   const focusContent = useCallback(() => content.current?.focus(), []);
   const focusOpener = useCallback(() => {
     const from = opener.current;
@@ -180,6 +197,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   }, []);
 
   const agents = useApiQuery("listAgents", scope, { staleTime: AGENTS_FRESH_MS });
+  const principal = agents.data?.find((agent) => agent.isPrimary === true && agent.archivedAt === null);
   // A run in a channel this browser does not follow announces itself to no one here: it is asked for.
   const runs = useApiQuery("listActiveRuns", scope, {
     staleTime: OVERVIEW_FRESH_MS,
@@ -202,35 +220,49 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   useInvalidateOn("budget.cap_reached", { method: "getOverview", args: scope });
   useInvalidateOn("run.completed", { method: "getOverview", args: scope });
 
+  // Something unread in a conversation lights a dot on the Conversations place, never a number.
+  const channels = useApiQuery("listChannels", scope).data;
+  const dms = useApiQuery("getDms", scope).data ?? [];
+  const deskConversations =
+    useApiQuery("listDeskConversations", { workspaceId, query: { status: "open" } }, { staleTime: 30_000 })
+      .data ?? [];
+  const direct = new Set(dms.map((dm) => dm.channelId));
+  const unread =
+    dms.some((dm) => dm.unread > 0) ||
+    (channels ?? []).some(
+      (channel) => channel.isMember && !direct.has(channel.id) && channel.unreadCount > 0,
+    ) ||
+    deskConversations.some((conversation) => conversation.unreadCount > 0);
+  const news = notices.data !== undefined && notices.data.badge + notices.data.fyi > 0;
+  // A count shows only once it is known; while it loads, or once a refresh failed, the place shows none.
+  const decisions: NavCount | undefined =
+    overview.data === undefined || overview.isError || waiting.state !== "ready"
+      ? undefined
+      : waiting.truncated
+        ? { count: waiting.count, atLeast: true }
+        : waiting.count;
+
   useEffect(() => rememberWorkspace(store, workspaceId), [store, workspaceId]);
   useEffect(() => setRun((open) => (open?.workspaceId === workspaceId ? open : null)), [workspaceId]);
   useOnNavigate(() => {
+    if (placePicked.current) {
+      placePicked.current = false;
+      return;
+    }
     // Opening the drawer clears this, so it only ever speaks for the drawer that is open now.
     drawerLeft.current = true;
     setDrawerOpen(false);
   });
 
-  const tabs = useTabs(me.user.id, workspaceId);
-  const [heard, setHeard] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const { active } = tabs;
-  const onTitle = useCallback(
-    (title: string) => {
-      if (active === undefined) return;
-      setHeard((known) => (known.get(active) === title ? known : new Map(known).set(active, title)));
-    },
-    [active],
-  );
-  // A channel that left the list may be one the person lost: nothing heard from a thread or an
-  // assignment of it stays on a tab. The open screen says again what it is called.
-  const channels = useApiQuery("listChannels", scope).data;
-  const listed = useRef<ReadonlySet<string>>(new Set());
-  useEffect(() => {
-    if (channels === undefined) return;
-    const now = new Set(channels.map((channel) => channel.id));
-    const left = [...listed.current].some((id) => !now.has(id));
-    listed.current = now;
-    if (left) setHeard((known) => new Map([...known].filter(([id]) => id === active)));
-  }, [channels, active]);
+  // Following a link closes the drawer even when it leads where the person already is, which is
+  // no navigation. A place picked on the drawer's rail is the exception.
+  const leaveDrawer = (event: MouseEvent) => {
+    if (!(event.target instanceof Element) || event.target.closest("a[href]") === null) return;
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (placePicked.current) return;
+    drawerLeft.current = true;
+    setDrawerOpen(false);
+  };
 
   const listCollapsed = docked ? hidden : !drawerOpen;
   const toggleList = useCallback(() => {
@@ -283,156 +315,140 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     [listCollapsed, toggleList, openRunPanel, closeRunPanel],
   );
 
-  const working =
-    agents.isPending || runs.isPending
-      ? "loading"
-      : agents.isError || runs.isError
-        ? "failed"
-        : principalAtWork(agents.data, runs.data);
-  const sidebar = (
-    <Sidebar
+  const onHome = useCurrentRouteId() === "home";
+  const rail = (
+    <Rail
       me={me}
       workspace={workspace}
-      counts={{
-        notifications: notices.isError ? "failed" : notices.isPending ? "loading" : notices.data.badge,
-        decisions:
-          overview.isError || waiting.state === "failed"
-            ? "failed"
-            : overview.isPending || waiting.state === "loading"
-              ? "loading"
-              : waiting.truncated
-                ? { count: waiting.count, atLeast: true }
-                : waiting.count,
-      }}
-      onRetryCounts={() => {
-        void notices.refetch();
-        void overview.refetch();
-        waiting.retry();
-      }}
-      collapsed={docked && hidden}
-      onSearch={togglePalette}
+      principal={principal}
+      decisions={decisions}
+      unread={unread}
       focusContent={focusContent}
+      onPlace={
+        docked
+          ? undefined
+          : () => {
+              placePicked.current = true;
+            }
+      }
+    />
+  );
+  const column = (
+    <Column
+      workspace={workspace}
+      principal={principal}
+      runs={runs.data ?? []}
+      openRunPanel={openRunPanel}
+      openRun={runId}
+      panelId={RUN_PANEL}
     />
   );
 
   return (
     <FrameLayoutContext.Provider value={layout}>
-      <div
-        className="frame"
-        data-sidebar={docked ? (hidden ? "hidden" : "docked") : "drawer"}
-        data-desktop={desktop.active ? "true" : undefined}
-        data-desktop-platform={desktop.active && desktop.platform ? desktop.platform : undefined}
-      >
-        <button type="button" className="app-skip" onClick={focusContent}>
-          {t("skip")}
-        </button>
-        {!desktop.active && <div className="frame__window" aria-hidden="true" />}
-        {docked ? (
-          <aside className="frame__sidebar" aria-label={t("sidebar.label")}>
-            {sidebar}
-          </aside>
-        ) : (
-          <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
-            <DrawerContent
-              title={t("sidebar.label")}
-              onCloseAutoFocus={(event) => {
-                // Dismissed (Escape, a press outside): back to what opened it. Closed by going
-                // somewhere: to the content of where the person went. Never left on the page itself.
-                event.preventDefault();
-                if (paletteOpen) return;
-                if (drawerLeft.current) focusContent();
-                else focusOpener();
-                drawerLeft.current = false;
-              }}
-            >
-              {/* What the list still has to load never takes the screen behind it away. */}
-              <Suspense fallback={null}>{sidebar}</Suspense>
-            </DrawerContent>
-          </Drawer>
-        )}
-        <div className="frame__main">
-          <header className="frame__header">
-            <Button
-              ref={toggle}
-              variant="ghost"
-              icon={<Icon icon={docked ? PanelLeft : Menu} />}
-              aria-label={docked ? t(hidden ? "sidebar.show" : "sidebar.hide") : t("sidebar.open")}
-              aria-expanded={!listCollapsed}
-              onClick={toggleList}
-            />
-            <TabBar tabs={tabs.tabs} active={active} heard={heard} onClose={tabs.close} />
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<Icon icon={Plus} size="sm" />}
-              aria-label={t("tabs.new")}
-              onClick={togglePalette}
-            />
-            <AtWork
-              atWork={working}
-              open={runId !== undefined}
-              panelId={RUN_PANEL}
-              onToggle={() => {
-                const open = typeof working === "object" ? working.open : null;
-                if (runId !== undefined) closeRunPanel();
-                else if (open !== null) openRunPanel(open);
-              }}
-              onRetry={() => {
-                void agents.refetch();
-                void runs.refetch();
-              }}
-            />
-          </header>
-          <div className="frame__sheet">
-            <ConnectionBanner />
-            <main className="frame__content" id="content" tabIndex={-1} ref={content}>
-              <TitleScopeProvider scope={workspace.name} onTitle={onTitle}>
-                <Suspense fallback={<ScreenLoading />}>
-                  <Outlet />
-                </Suspense>
-              </TitleScopeProvider>
-            </main>
-            {runId !== undefined && (
-              <Suspense fallback={null}>
-                <FloatingRunPanel
-                  id={RUN_PANEL}
-                  workspaceId={workspaceId}
-                  runId={runId}
-                  working={runs.data ?? []}
-                  onOpen={openRunPanel}
-                  onClose={() => {
-                    closeRunPanel();
-                    // The last run ended with the panel open: the button that opened it is gone.
-                    requestAnimationFrame(() => {
-                      if (document.activeElement === document.body) focusContent();
-                    });
-                  }}
-                />
-              </Suspense>
+      <TopBarSlotsContext.Provider value={slots}>
+        <div
+          className="frame"
+          data-column={docked ? (hidden ? "hidden" : "shown") : "drawer"}
+          data-desktop={desktop.active ? "true" : undefined}
+          data-desktop-platform={desktop.active && desktop.platform ? desktop.platform : undefined}
+        >
+          <button type="button" className="app-skip" onClick={focusContent}>
+            {t("skip")}
+          </button>
+          {docked ? (
+            rail
+          ) : (
+            <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
+              <DrawerContent
+                title={t("sidebar.label")}
+                onCloseAutoFocus={(event) => {
+                  // Dismissed (Escape, a press outside): back to what opened it. Closed by going
+                  // somewhere: to the content of where the person went. Never left on the page itself.
+                  event.preventDefault();
+                  if (paletteOpen) return;
+                  if (drawerLeft.current) focusContent();
+                  else focusOpener();
+                  drawerLeft.current = false;
+                }}
+              >
+                {/* What the column still has to load never takes the screen behind it away. */}
+                {/* biome-ignore lint/a11y/useKeyWithClickEvents: a link answers Enter with a click, so keys reach this too. */}
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: it only listens for the links inside it. */}
+                <div className="frame__drawer" onClick={leaveDrawer}>
+                  {rail}
+                  <Suspense fallback={null}>{column}</Suspense>
+                </div>
+              </DrawerContent>
+            </Drawer>
+          )}
+          <div className="frame__card">
+            {docked && !hidden && (
+              <aside className="frame__column" aria-label={t("sidebar.label")}>
+                {column}
+              </aside>
             )}
+            <TopBar
+              workspaceId={workspaceId}
+              docked={docked}
+              listCollapsed={listCollapsed}
+              onToggleList={toggleList}
+              toggleRef={toggle}
+              home={onHome}
+              news={news}
+              agentName={principal?.name}
+              onAsk={togglePalette}
+              actionSlot={setActionSlot}
+              moreSlot={setMoreSlot}
+            />
+            <div className="frame__sheet">
+              <ConnectionBanner />
+              <main className="frame__content" id="content" tabIndex={-1} ref={content}>
+                <TitleScopeProvider scope={workspace.name}>
+                  <Suspense fallback={<ScreenLoading />}>
+                    <Outlet />
+                  </Suspense>
+                </TitleScopeProvider>
+              </main>
+              {runId !== undefined && (
+                <Suspense fallback={null}>
+                  <FloatingRunPanel
+                    id={RUN_PANEL}
+                    workspaceId={workspaceId}
+                    runId={runId}
+                    working={runs.data ?? []}
+                    onOpen={openRunPanel}
+                    onClose={() => {
+                      closeRunPanel();
+                      // The run ended with the panel open: the item that opened it is gone.
+                      requestAnimationFrame(() => {
+                        if (document.activeElement === document.body) focusContent();
+                      });
+                    }}
+                  />
+                </Suspense>
+              )}
+            </div>
           </div>
+          <CommandPalette
+            workspaceId={workspaceId}
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            listCollapsed={listCollapsed}
+            onToggleList={toggleList}
+            onOpenShortcuts={openShortcuts}
+            focusContent={focusContent}
+            focusOpener={focusOpener}
+          />
+          <ShortcutsDialog
+            open={shortcutsOpen}
+            onOpenChange={setShortcutsOpen}
+            focusOpener={() => {
+              if (!paletteOpen) focusOpener();
+            }}
+          />
         </div>
-        <CommandPalette
-          workspaceId={workspaceId}
-          open={paletteOpen}
-          onOpenChange={setPaletteOpen}
-          listCollapsed={listCollapsed}
-          onToggleList={toggleList}
-          onOpenShortcuts={openShortcuts}
-          tabs={tabs.tabs}
-          activeTab={active}
-          heard={heard}
-          focusContent={focusContent}
-          focusOpener={focusOpener}
-        />
-        <ShortcutsDialog
-          open={shortcutsOpen}
-          onOpenChange={setShortcutsOpen}
-          focusOpener={() => {
-            if (!paletteOpen) focusOpener();
-          }}
-        />
-      </div>
+      </TopBarSlotsContext.Provider>
     </FrameLayoutContext.Provider>
   );
 }
