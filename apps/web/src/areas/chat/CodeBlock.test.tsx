@@ -356,6 +356,24 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     }
   });
 
+  test("content that gets shorter at the end (a pill gone) keeps following what arrives next", () => {
+    const s = setupScroller();
+    try {
+      scrollToEnd(s.box);
+      expect(s.getScrollTop()).toBe(800);
+      // Something under the last message goes away: the browser clamps the top from 800 to 700.
+      s.setScrollHeight(900);
+      s.scrollTo(700);
+      expect(s.hook.result.current.atEnd.current).toBe(true);
+      // The rows measured taller next are followed to the very end.
+      s.setScrollHeight(1400);
+      s.fireResize();
+      expect(s.getScrollTop()).toBe(1200);
+    } finally {
+      s.cleanupObserver();
+    }
+  });
+
   test("wheel-up within NEAR_END_PX stays detached, while elastic overscroll bounce stays attached", () => {
     const s = setupScroller();
     try {
