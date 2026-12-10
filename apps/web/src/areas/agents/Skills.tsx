@@ -508,7 +508,11 @@ function ImportForm({ workspaceId }: { workspaceId: string }) {
   const go = useGo();
   const [url, setUrl] = useState("");
   const importing = useApiMutation("importSkill", {
-    invalidates: () => [{ method: "listSkills" as const, args: { workspaceId } }],
+    // The agent's list too: it is what says whether the new skill is in use.
+    invalidates: () => [
+      { method: "listSkills" as const, args: { workspaceId } },
+      { method: "listAgentSkills" as const, args: { workspaceId } },
+    ],
   });
   return (
     <form
@@ -564,7 +568,10 @@ function SkillForm({ workspaceId, skill }: { workspaceId: string; skill: SkillDe
   const [description, setDescription] = useState(skill?.description ?? "");
   const [text, setText] = useState(skill?.body ?? "");
   const invalidates = () => [{ method: "listSkills" as const, args: { workspaceId } }];
-  const create = useApiMutation("createSkill", { invalidates });
+  const create = useApiMutation("createSkill", {
+    // The agent's list too: it is what says whether the new skill is in use.
+    invalidates: () => [...invalidates(), { method: "listAgentSkills" as const, args: { workspaceId } }],
+  });
   const update = useApiMutation("updateSkill", {
     invalidates: (args) => [
       ...invalidates(),
