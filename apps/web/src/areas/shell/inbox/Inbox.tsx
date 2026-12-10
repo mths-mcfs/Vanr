@@ -1,147 +1,79 @@
-// The inbox: what needs the person ("Action needed": open requests, DMs, mentions), what is only
-// worth knowing ("FYI") and everything, with filters. Open requests come first, the rest by day.
-// Opening a notice marks it read and goes where it came from; "done" takes it out of the inbox,
-// "snooze" hides it until a time, and "remind me" keeps it and brings it back to the top then.
+// The inbox: what reached the person, newest first, one group per day. Each row says what happened,
+// where, and when; opening it marks it read and goes to the thing itself. Its menu holds "done" (out of
+// the inbox), "keep" (past the retention), "snooze" (hidden until a time) and "remind me" (kept, and
+// back on top then). Open requests that wait for an answer are not listed: they have their own place.
 // Real time: the notification events refetch the first page and the counts through the client's
 // invalidation table; the older pages loaded here are patched from the same events.
 import { useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
-import type { AppNotification, NotificationCounts, NotificationFilter } from "@vanr/contract";
+import type { AppNotification, NotificationFilter, NotificationKind } from "@vanr/contract";
 import {
+  AgentSigil,
+  Avatar,
   Button,
-  Chip,
-  EmptyState,
+  Group,
+  GroupLabel,
   Icon,
   Menu,
   MenuContent,
   MenuItem,
+  MenuLabel,
   MenuSeparator,
   MenuTrigger,
-  StatusBadge,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-  type WorkStatus,
+  Row,
+  Screen,
+  Switch,
+  Tile,
 } from "@vanr/ui";
-import { AlarmClock, BellRing, Check, CheckCheck, Pin, SlidersHorizontal } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  Bell,
+  CalendarDays,
+  CircleDot,
+  ListChecks,
+  type LucideIcon,
+  MessagesSquare,
+  MoreHorizontal,
+  Repeat,
+  Server,
+} from "lucide-react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useClock } from "../../../platform/clock.tsx";
 import { useOutcome } from "../settings/shared.tsx";
-import {
-  ALL_TAB_FILTERS,
-  destinationOf,
-  joinPages,
-  laterOptions,
-  NOTICE_DAYS,
-  noticeDayOf,
-  TABS,
-  type Tab,
-  tabOf,
-} from "./notices.ts";
+import { byDay, destinationOf, joinPages, laterOptions, type NoticeDay } from "./notices.ts";
 
 const PAGE = 50;
 
-const FILTERS = ["action_needed", "fyi", ...ALL_TAB_FILTERS] as const;
+/** `filter` is "unread" or nothing; an older address (`?filter=fyi`) reads as the whole list. */
 const Search = z.object({
-  filter: z.enum(FILTERS).optional(),
+  filter: z.string().max(40).optional(),
   open: z.string().min(1).max(200).optional(),
 });
 const NO_SEARCH: z.infer<typeof Search> = {};
 
-const WORK_STATUS: Record<NonNullable<AppNotification["workState"]>, WorkStatus> = {
-  running: "running",
-  done: "done",
-  failed: "failed",
-  stopped: "paused",
-  blocked_on_you: "awaiting-reply",
-  due: "awaiting-reply",
-};
-
 export function InboxScreen() {
-  const t = useMessages("inbox");
   const shell = useMessages("shell");
   const go = useGo();
   const { workspaceId } = useRouteParams("notifications");
   const search = useSearch(Search, NO_SEARCH);
-  const filter: NotificationFilter = search.filter ?? "action_needed";
-  const counts = useApiQuery("listNotificationCounts", { workspaceId });
+  const filter: NotificationFilter = search.filter === "unread" ? "unread" : "all";
   useDocumentTitle(shell("route.notifications"));
   useOpenFromLink(workspaceId, search.open, filter);
 
   const setFilter = (next: NotificationFilter) =>
-    void go("notifications", { workspaceId }, { search: { filter: next }, replace: true });
-  const tab = tabOf(filter);
+    void go(
+      "notifications",
+      { workspaceId },
+      { search: next === "unread" ? { filter: next } : {}, replace: true },
+    );
 
   return (
-    <div className="page page--wide inbox">
-      <header className="inbox__head">
-        <div>
-          <h1 className="page__title">{shell("route.notifications")}</h1>
-          {counts.data !== undefined && (
-            <p className="page__muted">
-              {counts.data.unread > 0 ? t("unread", { count: counts.data.unread }) : t("allRead")}
-            </p>
-          )}
-        </div>
-        <AppLink className="app-link inbox__prefs" route="notificationSettings" params={{ workspaceId }}>
-          <Icon icon={SlidersHorizontal} />
-          {t("preferences")}
-        </AppLink>
-      </header>
-      <Tabs
-        value={tab}
-        onValueChange={(next) => {
-          const chosen = TABS.find((candidate) => candidate === next);
-          if (chosen !== undefined) setFilter(chosen);
-        }}
-      >
-        <TabsList aria-label={t("tabs")}>
-          {TABS.map((name) => (
-            <TabsTrigger key={name} value={name}>
-              <TabLabel tab={name} counts={counts.data} />
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        {TABS.map((name) => (
-          <TabsContent key={name} value={name} className="inbox__panel">
-            {name === "all" && (
-              <fieldset className="inbox__filters">
-                <legend className="vr-visually-hidden">{t("filters")}</legend>
-                {ALL_TAB_FILTERS.map((option) => (
-                  <Chip key={option} selected={filter === option} onSelectedChange={() => setFilter(option)}>
-                    {option === "all" || counts.data === undefined || counts.data[option] === 0
-                      ? t(`show.${option}`)
-                      : t("show.counted", { label: t(`show.${option}`), count: counts.data[option] })}
-                  </Chip>
-                ))}
-              </fieldset>
-            )}
-            {tab === name && <NoticeList key={filter} workspaceId={workspaceId} filter={filter} />}
-          </TabsContent>
-        ))}
-      </Tabs>
-      <p className="page__muted inbox__retention">{t("retention")}</p>
-    </div>
-  );
-}
-
-function TabLabel({ tab, counts }: { tab: Tab; counts: NotificationCounts | undefined }) {
-  const t = useMessages("inbox");
-  const count = tab === "action_needed" ? counts?.actionNeeded : tab === "fyi" ? counts?.fyi : undefined;
-  return (
-    <>
-      {t(`tab.${tab}`)}
-      {count !== undefined && count > 0 && (
-        <span className="inbox__count">
-          <span aria-hidden="true">{count > 99 ? "99+" : count}</span>
-          <span className="vr-visually-hidden">{t("tabCount", { count })}</span>
-        </span>
-      )}
-    </>
+    <Screen className="inbox">
+      <h1 className="vr-visually-hidden">{shell("route.notifications")}</h1>
+      <NoticeList key={filter} workspaceId={workspaceId} filter={filter} setFilter={setFilter} />
+    </Screen>
   );
 }
 
@@ -161,14 +93,29 @@ function useOpenFromLink(workspaceId: string, open: string | undefined, filter: 
         return go(destination.route, destination.params);
       })
       // A notice that is gone (or leads nowhere) leaves the person in the inbox.
-      .catch(() => go("notifications", { workspaceId }, { search: { filter }, replace: true }));
+      .catch(() =>
+        go(
+          "notifications",
+          { workspaceId },
+          { search: filter === "unread" ? { filter } : {}, replace: true },
+        ),
+      );
   }, [client, go, open, workspaceId, filter]);
 }
 
-function NoticeList({ workspaceId, filter }: { workspaceId: string; filter: NotificationFilter }) {
+function NoticeList({
+  workspaceId,
+  filter,
+  setFilter,
+}: {
+  workspaceId: string;
+  filter: NotificationFilter;
+  setFilter: (next: NotificationFilter) => void;
+}) {
   const t = useMessages("inbox");
   const client = useVanrClient();
   const clock = useClock();
+  const go = useGo();
   const outcome = useOutcome("inbox");
   const first = useApiQuery("listNotifications", { workspaceId, query: { filter, limit: PAGE } });
   // The pages after the first: loaded on demand, and loaded again from the first page's cursor every
@@ -250,11 +197,12 @@ function NoticeList({ workspaceId, filter }: { workspaceId: string; filter: Noti
     }
   }, [first.dataUpdatedAt, first.isFetching]);
 
-  const changed = () => [
-    { method: "listNotifications" as const, args: { workspaceId } },
-    { method: "listNotificationCounts" as const, args: { workspaceId } },
-  ];
-  const readAll = useApiMutation("markNotificationAllRead", { invalidates: changed });
+  const readAll = useApiMutation("markNotificationAllRead", {
+    invalidates: () => [
+      { method: "listNotifications" as const, args: { workspaceId } },
+      { method: "listNotificationCounts" as const, args: { workspaceId } },
+    ],
+  });
 
   if (first.isPending) return <ScreenLoading />;
   if (first.isError) {
@@ -268,17 +216,9 @@ function NoticeList({ workspaceId, filter }: { workspaceId: string; filter: Noti
     );
   }
 
-  const items = joinPages(first.data.items, extra?.items ?? []);
+  // An open request waits for an answer in the decision queue, which lists it already.
+  const items = joinPages(first.data.items, extra?.items ?? []).filter((notice) => !notice.waiting);
   const cursor = extra === null ? first.data.nextCursor : extra.cursor;
-  const { counts } = first.data;
-  // Whether this filter has something unread. The counts say so exactly for everything and for FYI;
-  // for the other filters, the loaded notices do once the list is complete.
-  const unreadHere =
-    filter === "all" || filter === "unread"
-      ? counts.unread > 0
-      : filter === "fyi"
-        ? counts.fyi > 0
-        : items.some((notice) => notice.readAt === null) || (cursor !== null && counts.unread > 0);
 
   const loadMore = async () => {
     if (cursor === null) return;
@@ -300,84 +240,132 @@ function NoticeList({ workspaceId, filter }: { workspaceId: string; filter: Noti
     }
   };
 
-  const waiting = items.filter((notice) => notice.waiting);
-  const rest = items.filter((notice) => !notice.waiting);
-  const now = clock.now();
+  const tools = (
+    <div className="inbox__tools">
+      <Switch
+        label={t("onlyUnread")}
+        labelPosition="start"
+        checked={filter === "unread"}
+        onCheckedChange={(on) => setFilter(on ? "unread" : "all")}
+      />
+      <Menu>
+        <MenuTrigger asChild>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Icon icon={MoreHorizontal} size="sm" />}
+            aria-label={t("more")}
+            loading={readAll.isPending}
+          />
+        </MenuTrigger>
+        <MenuContent align="end">
+          <MenuItem
+            disabled={first.data.counts.unread === 0}
+            onSelect={() =>
+              readAll.mutate(
+                { workspaceId, body: { filter } },
+                {
+                  onSuccess: (result) =>
+                    outcome.done(t(result.ids.length === 0 ? "readAllNone" : "readAllDone")),
+                  onError: outcome.failed,
+                },
+              )
+            }
+          >
+            {t("readAll")}
+          </MenuItem>
+          <MenuItem onSelect={() => void go("notificationSettings", { workspaceId })}>
+            {t("preferences")}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+    </div>
+  );
 
+  const sections = byDay(items, clock.now());
   return (
     <>
-      <div className="inbox__tools">
-        <Button
-          size="sm"
-          icon={<Icon icon={CheckCheck} size="sm" />}
-          disabled={!unreadHere}
-          loading={readAll.isPending}
-          onClick={() =>
-            readAll.mutate(
-              { workspaceId, body: { filter } },
-              {
-                onSuccess: (result) =>
-                  outcome.done(t(result.ids.length === 0 ? "readAllNone" : "readAllDone")),
-                onError: outcome.failed,
-              },
-            )
-          }
-        >
-          {t(filter === "all" ? "readAll" : "readFiltered")}
-        </Button>
-      </div>
-      {items.length === 0 ? (
-        <EmptyState
-          className="page__narrow"
-          title={t(`empty.${filter}.title`)}
-          description={t(`empty.${filter}.body`)}
-        />
+      {sections.length === 0 ? (
+        <>
+          <div className="inbox__head">{tools}</div>
+          <p className="inbox__empty">{filter === "unread" ? t("empty.unread") : t("empty.all")}</p>
+        </>
       ) : (
-        <div className="inbox__groups">
-          {waiting.length > 0 && (
-            <NoticeGroup label={t("group.waiting")} notices={waiting} workspaceId={workspaceId} />
-          )}
-          {NOTICE_DAYS.map(({ day }) => {
-            const list = rest.filter((notice) => noticeDayOf(notice.updatedAt, now) === day);
-            return list.length === 0 ? null : (
-              <NoticeGroup key={day} label={t(`group.${day}`)} notices={list} workspaceId={workspaceId} />
-            );
-          })}
-          {cursor !== null && (
-            <div>
-              <Button variant="ghost" loading={loadingMore} onClick={() => void loadMore()}>
-                {t("loadMore")}
-              </Button>
-            </div>
-          )}
+        sections.map((section, index) => (
+          <DayGroup
+            key={section.key}
+            day={section.day}
+            notices={section.notices}
+            workspaceId={workspaceId}
+            tools={index === 0 ? tools : undefined}
+          />
+        ))
+      )}
+      {cursor !== null && (
+        <div className="inbox__older">
+          <Button variant="quiet" loading={loadingMore} onClick={() => void loadMore()}>
+            {t("loadMore")}
+          </Button>
         </div>
       )}
     </>
   );
 }
 
-function NoticeGroup({
-  label,
+/** "Today", "Yesterday", then the date: "Monday, December 7", with the year when it is not this one. */
+function useDayLabel() {
+  const t = useMessages("inbox");
+  const { locale } = useLocale();
+  const clock = useClock();
+  return (day: NoticeDay) => {
+    if (day.day !== "date") return t(`day.${day.day}`);
+    const sameYear = new Date(day.start).getFullYear() === new Date(clock.now()).getFullYear();
+    const text = new Intl.DateTimeFormat(locale, {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      ...(sameYear ? {} : { year: "numeric" }),
+    }).format(new Date(day.start));
+    return text.charAt(0).toLocaleUpperCase(locale) + text.slice(1);
+  };
+}
+
+function DayGroup({
+  day,
   notices,
   workspaceId,
+  tools,
 }: {
-  label: string;
+  day: NoticeDay;
   notices: readonly AppNotification[];
   workspaceId: string;
+  /** The list's own controls, on the first label's line. */
+  tools?: ReactNode;
 }) {
+  const labelId = useId();
+  const labelOf = useDayLabel();
+  const label = <GroupLabel id={labelId}>{labelOf(day)}</GroupLabel>;
   return (
-    <section className="inbox__group" aria-label={label}>
-      <h2 className="inbox__group-title">{label}</h2>
-      <ul className="inbox__list">
+    <>
+      {tools === undefined ? (
+        label
+      ) : (
+        <div className="inbox__head">
+          {label}
+          {tools}
+        </div>
+      )}
+      {/* Each line holds the row and its menu, so the group is a list written by hand. */}
+      <Group list={false} role="list" aria-labelledby={labelId}>
         {notices.map((notice) => (
           <NoticeRow key={notice.id} notice={notice} workspaceId={workspaceId} />
         ))}
-      </ul>
-    </section>
+      </Group>
+    </>
   );
 }
 
-/** Names of who did it: people from the workspace, agents from the team. */
+/** Names of who did it: people from the workspace, the agent from the team. */
 function useActorNames(workspaceId: string) {
   const people = useApiQuery("getPeople", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
@@ -387,24 +375,37 @@ function useActorNames(workspaceId: string) {
       : people.data?.find((person) => person.userId === actor.id)?.name;
 }
 
+/** The glyph of a notice no one in particular sent: a routine, a runner, an event. */
+const KIND_ICON: Partial<Record<NotificationKind, LucideIcon>> = {
+  routine_alert: Repeat,
+  routine_report: Repeat,
+  runner_connected: Server,
+  calendar_change: CalendarDays,
+  calendar_proposal: CalendarDays,
+  debate_synthesis: MessagesSquare,
+  debate_turn: MessagesSquare,
+  issue_discussion: CircleDot,
+  issue_ownership: CircleDot,
+  issue_progress: CircleDot,
+  assignment_finished: ListChecks,
+  assignment_stopped: ListChecks,
+};
+
+/** Kinds whose sentence already names the place (`{label}`), so the detail says something else. */
+const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set(["calendar_change", "calendar_proposal"]);
+
 function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspaceId: string }) {
   const t = useMessages("inbox");
   const { locale } = useLocale();
-  const clock = useClock();
-  const go = useGo();
-  const outcome = useOutcome("inbox");
   const nameOf = useActorNames(workspaceId);
-  const invalidates = () => [
-    { method: "listNotifications" as const, args: { workspaceId } },
-    { method: "listNotificationCounts" as const, args: { workspaceId } },
-  ];
-  const read = useApiMutation("markNotificationRead", { invalidates });
-  const complete = useApiMutation("completeNotification", { invalidates });
-  const save = useApiMutation("saveNotification", { invalidates });
-  const snooze = useApiMutation("snoozeNotification", { invalidates });
-  const remind = useApiMutation("remindNotification", { invalidates });
-  const ids = { workspaceId, notificationId: notice.id };
+  const read = useApiMutation("markNotificationRead", {
+    invalidates: () => [
+      { method: "listNotifications" as const, args: { workspaceId } },
+      { method: "listNotificationCounts" as const, args: { workspaceId } },
+    ],
+  });
 
+  const actor = notice.actors[0];
   const names = notice.actors.map(nameOf).filter((name): name is string => name !== undefined);
   const who =
     names.length === 0
@@ -412,169 +413,167 @@ function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspace
       : names.length > 2
         ? t("whoMany", { name: names[0] ?? "", count: names.length - 1 })
         : new Intl.ListFormat(locale, { type: "conjunction" }).format(names);
-  const headline = t(
-    notice.kind === "mention" && notice.source.label !== undefined
-      ? "kind.mentionWhere"
-      : `kind.${notice.kind}`,
-    {
-      who,
-      count: notice.count,
-      label: notice.source.label ?? "",
-      emojis: (notice.latest.emojis ?? []).join(" "),
-    },
+  const sentence = t(`kind.${notice.kind}`, {
+    who,
+    count: notice.count,
+    label: notice.source.label ?? "",
+    emojis: (notice.latest.emojis ?? []).join(" "),
+  });
+  const where =
+    (LABEL_IN_SENTENCE.has(notice.kind) ? undefined : notice.source.label) ??
+    notice.latest.title ??
+    notice.latest.quote ??
+    notice.latest.text;
+  const unread = notice.readAt === null;
+  const markRead = () => {
+    if (unread) read.mutate({ workspaceId, notificationId: notice.id, body: { read: true } });
+  };
+
+  const leading =
+    actor?.type === "agent" ? (
+      <Tile size="sm">
+        <AgentSigil agentId={actor.id} name="" aria-hidden="true" />
+      </Tile>
+    ) : actor !== undefined ? (
+      <Avatar name={names[0] ?? who} size="lg" aria-hidden="true" />
+    ) : (
+      <Tile size="sm" tone="ink" icon={KIND_ICON[notice.kind] ?? Bell} />
+    );
+  const title = (
+    <>
+      {unread && <span className="vr-visually-hidden">{`${t("unreadMark")} `}</span>}
+      {sentence}
+    </>
   );
-  const snippet = notice.latest.text ?? notice.latest.quote ?? notice.latest.title;
+  const value = (
+    <time dateTime={notice.updatedAt}>
+      {new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(
+        new Date(notice.updatedAt),
+      )}
+    </time>
+  );
+  const mark = <span className="inbox__mark">{unread && <span className="inbox__dot" />}</span>;
+  const destination = destinationOf(notice, workspaceId);
+
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a Row inside a list Group renders its own <li>, so the line that also holds the menu is a listitem by role.
+    <div role="listitem" className="inbox__item" data-unread={unread || undefined}>
+      {destination === undefined ? (
+        <Row
+          leading={leading}
+          title={title}
+          detail={where}
+          value={value}
+          trailing={mark}
+          onClick={markRead}
+        />
+      ) : (
+        <Row
+          leading={leading}
+          title={title}
+          detail={where}
+          value={value}
+          trailing={mark}
+          link={<AppLink route={destination.route} params={destination.params} onClick={markRead} />}
+        />
+      )}
+      <NoticeMenu notice={notice} workspaceId={workspaceId} />
+    </div>
+  );
+}
+
+function NoticeMenu({ notice, workspaceId }: { notice: AppNotification; workspaceId: string }) {
+  const t = useMessages("inbox");
+  const { locale } = useLocale();
+  const clock = useClock();
+  const outcome = useOutcome("inbox");
+  const invalidates = () => [
+    { method: "listNotifications" as const, args: { workspaceId } },
+    { method: "listNotificationCounts" as const, args: { workspaceId } },
+  ];
+  const complete = useApiMutation("completeNotification", { invalidates });
+  const save = useApiMutation("saveNotification", { invalidates });
+  const snooze = useApiMutation("snoozeNotification", { invalidates });
+  const remind = useApiMutation("remindNotification", { invalidates });
+  const ids = { workspaceId, notificationId: notice.id };
+  const busy = complete.isPending || save.isPending || snooze.isPending || remind.isPending;
   const time = (iso: string) =>
     new Intl.DateTimeFormat(locale, { weekday: "short", hour: "2-digit", minute: "2-digit" }).format(
       new Date(iso),
     );
-  const unread = notice.readAt === null;
-
-  const open = async () => {
-    if (unread) read.mutate({ ...ids, body: { read: true } });
-    const destination = destinationOf(notice, workspaceId);
-    if (destination !== undefined) await go(destination.route, destination.params);
-  };
+  const later = laterOptions(clock.now());
 
   return (
-    <li className="notice" data-unread={unread || undefined} data-waiting={notice.waiting || undefined}>
-      <button type="button" className="notice__open" onClick={() => void open()}>
-        {unread && <span className="vr-visually-hidden">{`${t("unreadMark")} `}</span>}
-        <span className="notice__headline">{headline}</span>
-      </button>
-      {snippet !== undefined && snippet !== "" && <p className="notice__snippet">{snippet}</p>}
-      <p className="notice__why">
-        <span className="notice__reason">{t(`reason.${notice.reason}`)}</span>
-        {notice.ruleId !== null && <span>{t("byRule")}</span>}
-        {notice.remindAt !== null && <span>{t("remindAt", { time: time(notice.remindAt) })}</span>}
-        <time dateTime={notice.updatedAt} className="notice__time">
-          {relativeTime(notice.updatedAt, clock.now(), locale)}
-        </time>
-      </p>
-      {notice.workState !== null && (
-        <StatusBadge
-          className="notice__state"
-          status={WORK_STATUS[notice.workState]}
-          label={t(`workState.${notice.workState}`)}
-        />
-      )}
-      <div className="notice__actions">
-        {/* An open request leaves the inbox by itself once it is answered: "done" is for the rest. */}
-        {!notice.waiting && (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<Icon icon={Check} size="sm" />}
-            loading={complete.isPending}
-            onClick={() => complete.mutate({ ...ids, body: { done: true } }, { onError: outcome.failed })}
-          >
-            {t("done")}
-          </Button>
-        )}
+    <Menu>
+      <MenuTrigger asChild>
         <Button
           size="sm"
           variant="ghost"
-          icon={<Icon icon={Pin} size="sm" />}
-          aria-label={t("save")}
-          aria-pressed={notice.savedAt !== null}
-          loading={save.isPending}
-          onClick={() =>
+          className="inbox__item-menu"
+          icon={<Icon icon={MoreHorizontal} size="sm" />}
+          aria-label={t("noticeMenu")}
+          loading={busy}
+        />
+      </MenuTrigger>
+      <MenuContent align="end">
+        <MenuItem
+          onSelect={() => complete.mutate({ ...ids, body: { done: true } }, { onError: outcome.failed })}
+        >
+          {t("done")}
+        </MenuItem>
+        <MenuItem
+          onSelect={() =>
             save.mutate(
               { ...ids, body: { saved: notice.savedAt === null } },
               {
-                onSuccess: (next) => {
-                  outcome.done(t(next.savedAt === null ? "unsavedDone" : "savedDone"));
-                },
+                onSuccess: (next) => outcome.done(t(next.savedAt === null ? "unsavedDone" : "savedDone")),
                 onError: outcome.failed,
               },
             )
           }
-        />
-        <Menu>
-          <MenuTrigger asChild>
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Icon icon={AlarmClock} size="sm" />}
-              aria-label={t("snooze")}
-              loading={snooze.isPending}
-            />
-          </MenuTrigger>
-          <MenuContent>
-            {laterOptions(clock.now()).map((option) => (
-              <MenuItem
-                key={option.key}
-                onSelect={() =>
-                  snooze.mutate(
-                    { ...ids, body: { until: option.at.toISOString() } },
-                    {
-                      onSuccess: () => {
-                        outcome.done(t("snoozedDone", { time: time(option.at.toISOString()) }));
-                      },
-                      onError: outcome.failed,
-                    },
-                  )
-                }
-              >
-                {t(`snoozeFor.${option.key}`)}
-              </MenuItem>
-            ))}
-          </MenuContent>
-        </Menu>
-        <Menu>
-          <MenuTrigger asChild>
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Icon icon={BellRing} size="sm" />}
-              aria-label={t("remind")}
-              aria-pressed={notice.remindAt !== null}
-              loading={remind.isPending}
-            />
-          </MenuTrigger>
-          <MenuContent>
-            {laterOptions(clock.now()).map((option) => (
-              <MenuItem
-                key={option.key}
-                onSelect={() =>
-                  remind.mutate(
-                    { ...ids, body: { at: option.at.toISOString() } },
-                    { onError: outcome.failed },
-                  )
-                }
-              >
-                {t(`remindFor.${option.key}`)}
-              </MenuItem>
-            ))}
-            {notice.remindAt !== null && (
-              <>
-                <MenuSeparator />
-                <MenuItem
-                  onSelect={() => remind.mutate({ ...ids, body: { at: null } }, { onError: outcome.failed })}
-                >
-                  {t("remindClear")}
-                </MenuItem>
-              </>
-            )}
-          </MenuContent>
-        </Menu>
-      </div>
-    </li>
+        >
+          {t(notice.savedAt === null ? "save" : "unsave")}
+        </MenuItem>
+        <MenuSeparator />
+        <MenuLabel>{t("snooze")}</MenuLabel>
+        {later.map((option) => (
+          <MenuItem
+            key={option.key}
+            onSelect={() =>
+              snooze.mutate(
+                { ...ids, body: { until: option.at.toISOString() } },
+                {
+                  onSuccess: () => outcome.done(t("snoozedDone", { time: time(option.at.toISOString()) })),
+                  onError: outcome.failed,
+                },
+              )
+            }
+          >
+            {t(`snoozeFor.${option.key}`)}
+          </MenuItem>
+        ))}
+        <MenuSeparator />
+        <MenuLabel>
+          {notice.remindAt === null ? t("remind") : t("remindAt", { time: time(notice.remindAt) })}
+        </MenuLabel>
+        {later.map((option) => (
+          <MenuItem
+            key={option.key}
+            onSelect={() =>
+              remind.mutate({ ...ids, body: { at: option.at.toISOString() } }, { onError: outcome.failed })
+            }
+          >
+            {t(`remindFor.${option.key}`)}
+          </MenuItem>
+        ))}
+        {notice.remindAt !== null && (
+          <MenuItem
+            onSelect={() => remind.mutate({ ...ids, body: { at: null } }, { onError: outcome.failed })}
+          >
+            {t("remindClear")}
+          </MenuItem>
+        )}
+      </MenuContent>
+    </Menu>
   );
-}
-
-const UNITS: readonly [Intl.RelativeTimeFormatUnit, number][] = [
-  ["minute", 60_000],
-  ["hour", 3_600_000],
-  ["day", 86_400_000],
-  ["week", 604_800_000],
-];
-
-/** "5 minutes ago", "yesterday", "3 weeks ago", in the interface language. */
-function relativeTime(iso: string, now: number, locale: string): string {
-  const elapsed = Date.parse(iso) - now;
-  const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
-  let unit: (typeof UNITS)[number] = ["minute", 60_000];
-  for (const candidate of UNITS) if (Math.abs(elapsed) >= candidate[1]) unit = candidate;
-  return format.format(Math.round(elapsed / unit[1]), unit[0]);
 }

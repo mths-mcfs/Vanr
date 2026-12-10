@@ -116,7 +116,6 @@ describe("states the default accent can't tell apart by color", () => {
   test.each([
     [".work-cal-cell[data-today] > .work-cal-date", ["font-weight", "background-color"]],
     [".work-cal-agenda > section[data-today] > .vr-group-label", ["font-weight", "text-decoration"]],
-    ['.notice__actions [aria-pressed="true"]', ["background-color", "border-color"]],
   ])("%s has a cue besides its text color", (selector, cues) => {
     const body = css.split(`${selector} {`)[1]?.split("}")[0] ?? "";
     expect(cues.filter((property) => !new RegExp(`(^|[;\\s])${property}:`).test(body))).toEqual([]);
