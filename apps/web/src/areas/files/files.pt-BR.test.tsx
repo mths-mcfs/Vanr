@@ -37,13 +37,17 @@ describe("arquivos em português", () => {
     expect(screen.getByText(/Só quem criou o arquivo ou um administrador pode restaurá-lo\./)).toBeDefined();
   });
 
-  test("a busca pede dois caracteres e mostra os resultados", async () => {
+  test("a busca agrupa os resultados por tipo e leva a pergunta ao agente", async () => {
     const app = await renderApp({ path: `${W}/search`, ...pt });
-    expect(await screen.findByText("Digite pelo menos dois caracteres para buscar")).toBeDefined();
+    expect(
+      await screen.findByText("Encontre páginas, mensagens, arquivos e linhas que você pode ver."),
+    ).toBeDefined();
     await app.user.type(screen.getByRole("searchbox", { name: "Buscar no espaço de trabalho" }), "drying");
-    const results = await screen.findByRole("list", { name: "Resultados" });
-    expect(within(results).getByText("Arquivo")).toBeDefined();
-    await app.user.click(screen.getByRole("button", { name: "Perguntar" }));
-    expect(await screen.findByText("Respondido pelo modelo de teste, não por um modelo real.")).toBeDefined();
+    const files = await screen.findByRole("list", { name: "Arquivos" });
+    expect(within(files).getByRole("link", { name: /field-notes\.txt/ })).toBeDefined();
+    await app.user.type(screen.getByRole("searchbox", { name: "Buscar no espaço de trabalho" }), " zebra");
+    expect(await screen.findByText("Nada corresponde a “drying zebra”.")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Perguntar a Scout" }));
+    expect(await screen.findByDisplayValue("drying zebra")).toBeDefined();
   });
 });
