@@ -2,7 +2,7 @@
 // recorded as what it would do. An example of what the trigger would bring stands in for the email or the call.
 import { useApiMutation } from "@vanr/client/react";
 import type { Routine } from "@vanr/contract";
-import { Button, Callout, Dialog, DialogContent, Field, Radio, RadioGroup, Textarea } from "@vanr/ui";
+import { Button, Callout, Field, Group, GroupActions, Radio, RadioGroup, Textarea } from "@vanr/ui";
 import { useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -14,12 +14,11 @@ export function RoutineTest({
   workspaceId,
   routine,
   onClose,
-  onStarted,
 }: {
   workspaceId: string;
   routine: Routine;
+  /** Back to the routine: after a test started (its run shows there), or to cancel. */
   onClose: () => void;
-  onStarted: () => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -49,31 +48,24 @@ export function RoutineTest({
       {
         onSuccess: () => {
           outcome.done(t("recur.testStarted", { name: routine.name }));
-          onStarted();
           onClose();
         },
       },
     );
 
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        title={t("recur.testTitle", { name: routine.name })}
-        closeLabel={common("action.close")}
-        footer={
-          <>
-            <Button variant="ghost" onClick={onClose}>
-              {common("action.cancel")}
-            </Button>
-            <Button variant="primary" loading={test.isPending} onClick={start}>
-              {t("recur.testStart")}
-            </Button>
-          </>
-        }
-      >
-        <div className="work-form">
-          <p className="work-note">{t("recur.testHelp")}</p>
-          {routine.draft !== null && (
+    <form
+      className="work-routine-form"
+      aria-label={t("recur.testTitle", { name: routine.name })}
+      onSubmit={(submitted) => {
+        submitted.preventDefault();
+        start();
+      }}
+    >
+      <Group>
+        <p className="work-routine-field work-routine-field--note">{t("recur.testHelp")}</p>
+        {routine.draft !== null && (
+          <div className="work-routine-field">
             <Field label={t("recur.testWhich")}>
               <RadioGroup
                 value={which}
@@ -83,7 +75,9 @@ export function RoutineTest({
                 <Radio value="published" label={t("recur.testPublished")} />
               </RadioGroup>
             </Field>
-          )}
+          </div>
+        )}
+        <div className="work-routine-field">
           <Field label={t("recur.testSample")} hint={t("recur.testSampleHint")}>
             <Textarea
               rows={4}
@@ -92,13 +86,21 @@ export function RoutineTest({
               onChange={(changed) => setSample(changed.target.value)}
             />
           </Field>
-          {test.isError && (
-            <Callout tone="danger" role="alert">
-              {describe(test.error)}
-            </Callout>
-          )}
         </div>
-      </DialogContent>
-    </Dialog>
+        <GroupActions>
+          <Button variant="quiet" onClick={onClose}>
+            {common("action.cancel")}
+          </Button>
+          <Button variant="primary" type="submit" loading={test.isPending}>
+            {t("recur.testStart")}
+          </Button>
+        </GroupActions>
+      </Group>
+      {test.isError && (
+        <Callout tone="danger" role="alert">
+          {describe(test.error)}
+        </Callout>
+      )}
+    </form>
   );
 }

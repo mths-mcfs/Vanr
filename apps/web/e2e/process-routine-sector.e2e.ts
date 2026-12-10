@@ -233,7 +233,7 @@ test.describe("processes, routines and the sector kill switch", () => {
       .getByRole("button", { name: t("work", "recur.new") })
       .first()
       .click();
-    const routineForm = page.getByRole("dialog", { name: t("work", "recur.new") });
+    const routineForm = page.getByRole("form", { name: t("work", "recur.new") });
     await routineForm.getByRole("textbox", { name: t("work", "recur.form.name"), exact: true }).fill(ROUTINE);
     await routineForm
       .getByRole("textbox", { name: t("work", "recur.form.instruction") })
@@ -262,14 +262,24 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByText(t("work", "recur.form.created", { name: ROUTINE }), { exact: true }),
     ).toBeVisible();
 
-    // It stays bound to the process after a reload, on the server as on the page.
+    // The new routine opens, and stays bound to the process after a reload, on the server as on the page.
     await page.reload();
-    const routine = page.getByRole("article", { name: ROUTINE });
+    const routine = page.getByRole("region", { name: ROUTINE });
+    // A workspace event doesn't fit the sentence under the name: it says what the routine starts.
     await expect(
-      routine.getByText(t("work", "recur.where.processNamed", { process: PROCESS }), { exact: true }),
+      routine.getByText(
+        t("work", "recur.sentenceWhere", {
+          where: t("work", "recur.where.processNamed", { process: PROCESS }),
+        }),
+        { exact: true },
+      ),
     ).toBeVisible();
     await expect(
-      routine.getByText(t("work", "recur.when.event", { event: t("work", "recur.domain.base.row_created") })),
+      routine
+        .getByRole("group", { name: t("work", "recur.schedule") })
+        .getByText(t("work", "recur.when.event", { event: t("work", "recur.domain.base.row_created") }), {
+          exact: true,
+        }),
     ).toBeVisible();
     const { routines } = (await (await api.get(`${base}/routines`)).json()) as {
       routines: {

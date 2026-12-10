@@ -1,4 +1,4 @@
-// Visual graph view of a routine: models ONLY the actual contract flow
+// A routine's graph, a sub-view of its screen drawn straight on the sheet: models ONLY the actual contract flow
 // triggers -> agent -> target channel/destination, or triggers -> the process it starts (the server launches the
 // process straight from the fire, with no agent or instruction between), with zero invented multi-step chains.
 import { useApiQuery } from "@vanr/client/react";
@@ -227,6 +227,7 @@ export default function RoutineGraph({
 
   return (
     <GraphCanvas
+      className="work-routine-graph"
       ariaLabel={t("recur.graph.label")}
       nodes={graph.nodes}
       edges={graph.edges}
