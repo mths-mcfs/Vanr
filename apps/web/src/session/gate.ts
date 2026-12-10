@@ -21,7 +21,7 @@ export type SessionGate = {
 };
 
 export function createSessionGate(deps: {
-  /** Drafts, open tabs. */
+  /** Drafts. */
   belongings: readonly Belongings[];
   /** Sends the person to sign in, keeping where they were. */
   onEnded: () => void;

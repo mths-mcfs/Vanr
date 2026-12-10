@@ -14,6 +14,13 @@ export type AppLinkProps<Id extends RouteId> = Omit<ComponentPropsWithRef<"a">, 
   search?: Search;
   /** Marks the link as current only on this exact address, not on the addresses under it. */
   exact?: boolean;
+  /**
+   * Whether the link is the open one, when its address alone cannot tell: two links to one address
+   * with different queries, or one that stands for several routes. Given, only an exact match of the
+   * address and its query also marks it, so it must be true on that address too. Left out, the
+   * address decides, as `exact` says.
+   */
+  current?: boolean;
 };
 
 /** A link to a route. It carries `aria-current="page"` while its address is open. */
@@ -22,6 +29,7 @@ export function AppLink<Id extends RouteId>({
   params,
   search,
   exact = false,
+  current,
   ...props
 }: AppLinkProps<Id>) {
   return (
@@ -30,8 +38,12 @@ export function AppLink<Id extends RouteId>({
       to={ROUTES[route].path}
       params={params}
       {...(search !== undefined && { search })}
-      activeOptions={{ exact, includeSearch: false }}
-      activeProps={{ "aria-current": "page" }}
+      {...(current === undefined
+        ? { activeOptions: { exact, includeSearch: false }, activeProps: { "aria-current": "page" } }
+        : {
+            activeOptions: { exact: true, includeSearch: true },
+            "aria-current": current ? ("page" as const) : undefined,
+          })}
     />
   );
 }

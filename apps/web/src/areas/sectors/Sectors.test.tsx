@@ -94,8 +94,9 @@ describe("the sectors list", () => {
 
   test("a list that fails says so and tries again", async () => {
     const { server } = setup();
-    // The first call and its three retries fail; the person's retry gets through.
-    server.force("listSectors", { kind: "error", status: 500, code: "internal" }, 4);
+    // The first call and its three retries fail, for the hub and for the frame's column (which asks for
+    // the archived ones too); the person's retry gets through.
+    server.force("listSectors", { kind: "error", status: 500, code: "internal" }, 8);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The sectors could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
