@@ -1,18 +1,77 @@
+import { useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { Building2, HandHelping, Workflow } from "lucide-react";
+import { Building2, CircleAlert, CircleCheck, HandHelping, Workflow } from "lucide-react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 
 /** A run still in flight: anything but a run that ended. */
 const LIVE_RUN: ReadonlySet<T.ProcessRunStatus> = new Set(["queued", "running", "waiting", "paused"]);
 
+/** A sector's tone, the same on every screen: picked from its id. */
+export function sectorTone(sectorId: string): UI.SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return UI.SECTOR_TONES[hash % UI.SECTOR_TONES.length] ?? "ink";
+}
+
 /**
- * Where the conversation stands outside its messages, as the server reads it for this viewer: an open handoff to a
- * person, the latest process run started from it, and the sector its bridge answers for, or why the bridge won't
- * reply on its own (no sector, or a paused or archived one).
+ * Who the conversation belongs to: the sector its bridge answers for, as the identity row of the details, and in one
+ * sentence whether it answers here on its own. A bridge bound to no sector says auto-reply is paused.
  */
-export function ConversationStatusChips({
+export function SectorIdentity({
+  workspaceId,
+  conversation,
+}: {
+  workspaceId: string;
+  conversation: T.DeskConversation;
+}) {
+  const t = useMessages("desk");
+  const r = conversation.runtime;
+  const sectorId = r?.sectorId ?? null;
+  const sectors = useApiQuery(
+    "listSectors",
+    { workspaceId, query: {} },
+    { enabled: sectorId !== null && !r?.sectorName },
+  );
+  if (sectorId === null)
+    return (
+      <UI.IdentityRow
+        tile={<UI.Tile tone="ink" icon={Building2} />}
+        name={t("sector.none")}
+        description={t("sector.noneBody")}
+        nameAs="h3"
+      />
+    );
+  const name = r?.sectorName ?? sectors.data?.find((s) => s.id === sectorId)?.name ?? t("sector.unknown");
+  const stop = r?.autoReplyStop ?? null;
+  const description =
+    stop === "sector_archived"
+      ? t("sector.archived")
+      : stop === "sector_paused"
+        ? t("sector.paused")
+        : conversation.autoReplyOverride === "off"
+          ? t("sector.quiet")
+          : conversation.autoReplyOverride === "on"
+            ? t("sector.answers")
+            : t("sector.answersWithBridge");
+  return (
+    <UI.IdentityRow
+      tile={<UI.Tile tone={sectorTone(sectorId)} icon={Building2} />}
+      name={name}
+      description={description}
+      nameAs="h3"
+      link={<AppLink route="sector" params={{ workspaceId, sectorId }} />}
+    />
+  );
+}
+
+/**
+ * What the sector did in the conversation, one quiet line each: the handoff to a person (in the decision tone, since it
+ * waits for one), the latest process run started from it, and why the bridge won't reply on its own (no sector, or a
+ * paused or archived one).
+ */
+export function ConversationStatus({
   workspaceId,
   conversation,
 }: {
@@ -25,56 +84,47 @@ export function ConversationStatusChips({
   const run = r.processRun;
   const stop = r.autoReplyStop;
   const name = r.sectorName ?? "";
+  if (!r.handoffDecisionId && !run && !stop) return null;
 
   return (
-    <ul className="desk-list desk-row desk-wrap desk-chips" aria-label={t("chips.label")}>
+    <ul className="desk-did" aria-label={t("state.label")}>
       {r.handoffDecisionId && (
-        <li>
-          <AppLink
-            className="desk-chip-link"
-            route="decision"
-            params={{ workspaceId, decisionId: r.handoffDecisionId }}
-          >
-            <UI.Chip data-tone="warn" icon={<UI.Icon icon={HandHelping} size="sm" />}>
-              {t("chips.handoff")}
-            </UI.Chip>
+        <li data-tone="decision">
+          <AppLink route="decision" params={{ workspaceId, decisionId: r.handoffDecisionId }}>
+            <UI.Icon icon={HandHelping} size="sm" />
+            {t("state.handoff")}
           </AppLink>
         </li>
       )}
       {run && (
-        <li>
-          <AppLink
-            className="desk-chip-link"
-            route="processRun"
-            params={{ workspaceId, processId: run.processId, runId: run.id }}
-          >
-            <UI.Chip
-              data-tone={LIVE_RUN.has(run.status) ? "info" : run.status === "failed" ? "bad" : "ok"}
-              icon={<UI.Icon icon={Workflow} size="sm" />}
-            >
-              {t("chips.process", { name: run.processName, status: t(`chips.run.${run.status}`) })}
-            </UI.Chip>
+        <li data-tone={run.status === "waiting" ? "decision" : undefined}>
+          <AppLink route="processRun" params={{ workspaceId, processId: run.processId, runId: run.id }}>
+            <UI.Icon
+              icon={
+                LIVE_RUN.has(run.status) ? Workflow : run.status === "succeeded" ? CircleCheck : CircleAlert
+              }
+              size="sm"
+            />
+            {t("state.process", { name: run.processName, status: t(`state.run.${run.status}`) })}
           </AppLink>
         </li>
       )}
-      {r.sectorId && (
+      {r.sectorId && (stop === "sector_paused" || stop === "sector_archived") && (
         <li>
-          <AppLink className="desk-chip-link" route="sector" params={{ workspaceId, sectorId: r.sectorId }}>
-            <UI.Chip data-tone={stop ? "warn" : undefined} icon={<UI.Icon icon={Building2} size="sm" />}>
-              {stop === "sector_archived"
-                ? t("chips.sectorArchived", { name })
-                : stop === "sector_paused"
-                  ? t("chips.sectorPaused", { name })
-                  : t("chips.sector", { name })}
-            </UI.Chip>
+          <AppLink route="sector" params={{ workspaceId, sectorId: r.sectorId }}>
+            <UI.Icon icon={Building2} size="sm" />
+            {stop === "sector_archived"
+              ? t("state.sectorArchived", { name })
+              : t("state.sectorPaused", { name })}
           </AppLink>
         </li>
       )}
       {stop === "no_sector" && (
         <li>
-          <UI.Chip data-tone="warn" icon={<UI.Icon icon={Building2} size="sm" />}>
-            {t("chips.unbound")}
-          </UI.Chip>
+          <span>
+            <UI.Icon icon={Building2} size="sm" />
+            {t("state.unbound")}
+          </span>
         </li>
       )}
     </ul>

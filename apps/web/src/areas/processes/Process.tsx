@@ -1,40 +1,76 @@
-// One process: its working copy shown three ways (document, flow, code) over the same spec, what still keeps it
-// from being published, and its life: save, publish, dry run, start a run, pause, archive, delete, its versions
-// and its runs. Switching views never loses an edit: the code view keeps the person until its text is a spec,
-// and keeps that text while they look at another panel. The editor starts from what the server holds when the
-// screen opens and follows it while there is nothing unsaved. What would replace or leave unsaved changes (code
-// that is not a spec yet included) asks first: opening or restoring a version, starting a run. Only a sector
-// lead or a workspace admin is offered the changes, while the process is not archived; anyone else reads, with
-// every view locked.
+// One process: who it is (its sector, what starts it, whether it is published), its working copy shown three ways
+// (document, flow, code) over the same spec, what still keeps it from being published, and its life: save,
+// publish, start a run, pause, archive, delete, its versions, dry runs and runs. The versions, the dry run, the
+// runs and each step of the document are sub-views with their own address (`?panel=…`, `?step=…`), so the
+// browser's back works and the working copy stays in memory while the person looks at them. Switching views never
+// loses an edit: the code view keeps the person until its text is a spec, and keeps that text while they look at
+// another sub-view. The editor starts from what the server holds when the screen opens and follows it while there
+// is nothing unsaved. What would replace or leave unsaved changes (code that is not a spec yet included) asks
+// first: opening or restoring a version, starting a run. Only a sector lead or a workspace admin is offered the
+// changes, while the process is not archived; anyone else reads, with every view locked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process } from "@vanr/contract";
-import { Button, Callout, ConfirmDialog, Tabs, TabsContent, TabsList, TabsTrigger } from "@vanr/ui";
-import { FlaskConical, Play, Save, Upload } from "lucide-react";
-import { useMemo, useState } from "react";
-import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
+import {
+  Button,
+  Callout,
+  ConfirmDialog,
+  Group,
+  GroupLabel,
+  IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuSeparator,
+  MenuTrigger,
+  Row,
+  Screen,
+  Tile,
+} from "@vanr/ui";
+import { ChevronLeft, Ellipsis, Workflow } from "lucide-react";
+import { type ReactElement, useMemo, useState } from "react";
+import { z } from "zod";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type BrokenCode, CodeMode } from "./CodeMode.tsx";
-import { DocumentMode } from "./DocumentMode.tsx";
+import { DocumentMode, StepView } from "./DocumentMode.tsx";
 import { FlowMode } from "./FlowMode.tsx";
 import { PublishDialog, StartRunDialog } from "./Lifecycle.tsx";
 import { RunsPanel } from "./Runs.tsx";
-import { SimulateDialog } from "./Simulate.tsx";
+import { SimulatePanel } from "./Simulate.tsx";
 import {
   IssueList,
-  ProcessState,
   processKeys,
+  sectorTone,
+  useDateTime,
   useManagedSectors,
   useOutcome,
   useSectors,
 } from "./shared.tsx";
-import { blankSpec, issuesOf, type ProcessSpec, readSpec, sameSpec } from "./spec.ts";
+import {
+  blankSpec,
+  issuesByStep,
+  issuesOf,
+  type ProcessSpec,
+  type ProcessTrigger,
+  readSpec,
+  sameSpec,
+} from "./spec.ts";
 import { VersionsPanel } from "./Versions.tsx";
 
 export const MODES = ["document", "flow", "code"] as const;
 export type Mode = (typeof MODES)[number];
-const PANELS = ["edit", "runs", "versions"] as const;
-type Panel = (typeof PANELS)[number];
+const PANELS = ["versions", "simulate", "runs"] as const;
+
+/** Where the screen is: the view of the definition, and the sub-view open over it, if any. */
+const Address = z.object({
+  view: z.enum(MODES).optional(),
+  panel: z.enum(PANELS).optional(),
+  step: z.string().min(1).optional(),
+  version: z.string().regex(/^\d+$/).optional(),
+});
+type Address = z.infer<typeof Address>;
+const HOME: Address = {};
 
 /** What the server holds for the editor: the draft, else the version runs use; `at` is the process's update. */
 type Source = { spec: unknown; at: string };
@@ -83,28 +119,36 @@ function ProcessLoader({ workspaceId, processId }: { workspaceId: string; proces
   useDocumentTitle(process?.name ?? shell("route.process"));
   if (source === null && query.isError)
     return (
-      <div className="page">
-        <h1 className="page__title">{shell("route.process")}</h1>
+      <Screen width="narrow" className="processes">
+        {/* The process is not known, so there is no identity row to carry the page's heading. */}
+        <h1 className="vr-visually-hidden">{shell("route.process")}</h1>
         <ScreenError
           title={t("process.failed")}
           error={query.error}
           onRetry={() => void query.refetch()}
           namespace="processes"
         />
-      </div>
+      </Screen>
     );
   // A version that could not be read is said so, never shown as an empty process.
   if (process !== undefined && source === null && current === null && version.isError)
     return (
-      <div className="page">
-        <h1 className="page__title">{process.name}</h1>
+      <Screen width="narrow" className="processes">
+        <Group>
+          <IdentityRow
+            nameAs="h1"
+            tile={<Tile tone={sectorTone(process.sectorId)} icon={Workflow} />}
+            name={process.name}
+            value={t(`state.${process.status}`)}
+          />
+        </Group>
         <ScreenError
           title={t("process.versionFailed", { n: published ?? 0 })}
           error={version.error}
           onRetry={() => void version.refetch()}
           namespace="processes"
         />
-      </div>
+      </Screen>
     );
   if (process === undefined || source === null) return <ScreenLoading />;
   return <ProcessEditor workspaceId={workspaceId} process={process} source={source} />;
@@ -120,9 +164,9 @@ function ProcessEditor({
   source: Source;
 }) {
   const t = useMessages("processes");
-  const shell = useMessages("shell");
   const common = useMessages("common");
   const go = useGo();
+  const address = useSearch(Address, HOME);
   const outcome = useOutcome(workspaceId, process.id);
   const sectors = useSectors(workspaceId);
   const access = useManagedSectors(workspaceId, [process.sectorId]);
@@ -131,14 +175,11 @@ function ProcessEditor({
   const [spec, setSpec] = useState<ProcessSpec>(() => readable ?? blankSpec(process.name));
   const [saved, setSaved] = useState<ProcessSpec | null>(readable);
   const [synced, setSynced] = useState(source);
-  const [mode, setMode] = useState<Mode>(readable === null ? "code" : "document");
-  const [panel, setPanel] = useState<Panel>("edit");
   const [broken, setBroken] = useState<BrokenCode | null>(null);
   const [codeKey, setCodeKey] = useState(0);
-  const [focus, setFocus] = useState<string | null>(null);
   const [opened, setOpened] = useState<number | null>(null);
   const [leaving, setLeaving] = useState<Leaving | null>(null);
-  const [dialog, setDialog] = useState<"publish" | "simulate" | "start" | "archive" | "delete" | null>(null);
+  const [dialog, setDialog] = useState<"publish" | "start" | "archive" | "delete" | null>(null);
   const issues = useMemo(() => issuesOf(spec), [spec]);
   const dirty = saved === null || !sameSpec(spec, saved);
   // A newer read of the server replaces a working copy with nothing unsaved in it.
@@ -166,6 +207,21 @@ function ProcessEditor({
   const changeable = manage && !archived;
   const sector = sectors.sector(process.sectorId);
   const sectorHalted = sector !== undefined && (sector.status === "paused" || sector.archivedAt !== null);
+
+  // The view of the definition: the address's, else the document (the code when the draft is not a spec). Code
+  // that is not a spec yet keeps the person in the code view whatever the address says.
+  const mode: Mode = broken !== null ? "code" : (address.view ?? (readable === null ? "code" : "document"));
+  const params = { workspaceId, processId: process.id };
+  const visit = (search: Address, replace = false) => void go("process", params, { search, replace });
+  /** The address of a sub-view, keeping the view of the definition to come back to. */
+  const at = (search: Address): Address => ({
+    ...(address.view === undefined ? {} : { view: address.view }),
+    ...search,
+  });
+  const link = (search: Address): ReactElement => (
+    <AppLink route="process" params={params} search={at(search)} />
+  );
+  const back = at({});
 
   // Changes not saved: edits, or code that is not a spec yet. Only a person who may change the process has any.
   const unsaved = changeable && (dirty || broken !== null);
@@ -211,242 +267,21 @@ function ProcessEditor({
   const openVersion = (next: ProcessSpec, n: number) => {
     take(next);
     setOpened(n);
-    setPanel("edit");
+    visit(back);
   };
 
-  const switchMode = (next: Mode) => {
-    if (broken !== null) return;
-    setMode(next);
-  };
-  const openStep = (id: string) => {
-    if (broken !== null) return;
-    setFocus(id);
-    setMode("document");
-  };
-
-  const canPublish =
-    changeable && broken === null && issues.length === 0 && (dirty || process.draftSpec !== null);
+  // Something to publish: a saved draft or changes not saved yet. Without it the screen has no primary action.
+  const publishable = changeable && (dirty || broken !== null || process.draftSpec !== null);
+  const canPublish = publishable && broken === null && issues.length === 0;
   const runnable = manage && process.version !== null && process.status === "active" && !sectorHalted;
   const name = spec.name.trim() === "" ? process.name : spec.name;
 
-  return (
-    <div className="page page--wide processes processes--editor">
-      <nav className="processes__crumbs" aria-label={t("process.crumbs")}>
-        <AppLink route="processes" params={{ workspaceId }}>
-          {shell("route.processes")}
-        </AppLink>
-        <span aria-hidden="true"> / </span>
-        <span>{sectors.name(process.sectorId)}</span>
-      </nav>
-      <header className="processes__head">
-        <div className="processes__lead">
-          <h1 className="page__title">{name}</h1>
-          <p className="processes__meta">
-            <ProcessState process={process} /> ·{" "}
-            {process.version === null ? t("row.unpublished") : t("row.version", { n: process.version })}
-            {unsaved
-              ? ` · ${t("process.unsaved")}`
-              : process.draftSpec !== null
-                ? ` · ${t("row.draft")}`
-                : ""}
-          </p>
-          {process.status === "paused" && process.pausedReason !== null && (
-            <p className="page__muted">{t("row.paused", { reason: process.pausedReason })}</p>
-          )}
-        </div>
-        <div className="processes__actions" role="toolbar" aria-label={t("process.actions")}>
-          {changeable && (
-            <>
-              <Button
-                variant={dirty ? "primary" : "secondary"}
-                icon={<Save size={16} aria-hidden="true" />}
-                loading={update.isPending}
-                disabled={!dirty || broken !== null}
-                onClick={() => void save()}
-              >
-                {t("process.save")}
-              </Button>
-              <Button
-                icon={<Upload size={16} aria-hidden="true" />}
-                disabled={!canPublish}
-                onClick={() => setDialog("publish")}
-              >
-                {t("process.publish")}
-              </Button>
-            </>
-          )}
-          <Button
-            icon={<FlaskConical size={16} aria-hidden="true" />}
-            disabled={process.draftSpec === null && process.version === null}
-            onClick={() => setDialog("simulate")}
-          >
-            {t("process.simulate")}
-          </Button>
-          {manage && (
-            <>
-              <Button
-                icon={<Play size={16} aria-hidden="true" />}
-                disabled={!runnable}
-                onClick={() => guard({ action: "start", proceed: () => setDialog("start") })}
-              >
-                {t("process.start")}
-              </Button>
-              {process.status === "paused" ? (
-                <Button
-                  loading={resume.isPending}
-                  onClick={() =>
-                    resume.mutate(
-                      { workspaceId, processId: process.id },
-                      { onSuccess: () => outcome.done(t("process.resumed")), onError: outcome.failed },
-                    )
-                  }
-                >
-                  {t("process.resume")}
-                </Button>
-              ) : (
-                <Button
-                  loading={pause.isPending}
-                  disabled={process.status !== "active"}
-                  onClick={() =>
-                    pause.mutate(
-                      { workspaceId, processId: process.id, body: {} },
-                      { onSuccess: () => outcome.done(t("process.paused")), onError: outcome.failed },
-                    )
-                  }
-                >
-                  {t("process.pause")}
-                </Button>
-              )}
-              <Button disabled={archived} onClick={() => setDialog("archive")}>
-                {t("process.archive")}
-              </Button>
-              <Button variant="danger" onClick={() => setDialog("delete")}>
-                {t("process.delete")}
-              </Button>
-            </>
-          )}
-        </div>
-      </header>
+  // A step of the document, open as its own sub-view. Not while the code is not a spec: the document is locked.
+  const openStep = broken === null ? spec.steps.find((each) => each.id === address.step) : undefined;
+  const panel = address.panel;
 
-      {archived ? (
-        <Callout tone="info">{t("process.archivedNote")}</Callout>
-      ) : (
-        !manage && access.settled && <Callout tone="info">{t("process.readOnly")}</Callout>
-      )}
-      {!archived && sector !== undefined && sectorHalted && (
-        <Callout tone="warning">
-          {sector.archivedAt !== null
-            ? t("process.sectorArchived", { sector: sector.name })
-            : t("process.sectorPaused", { sector: sector.name })}
-        </Callout>
-      )}
-      {readable === null && <Callout tone="warning">{t("process.unreadable")}</Callout>}
-      {opened !== null && <Callout tone="info">{t("process.opened", { n: opened })}</Callout>}
-      {changeable && (
-        <section className="processes__summary" aria-label={t("process.issues")}>
-          {issues.length === 0 ? (
-            <p className="processes__ok">{t("process.ready")}</p>
-          ) : (
-            <details>
-              <summary>{t("process.issueCount", { count: issues.length })}</summary>
-              <IssueList issues={issues} label={t("process.issues")} />
-            </details>
-          )}
-        </section>
-      )}
-
-      <Tabs
-        value={panel}
-        onValueChange={(value) => setPanel(PANELS.find((each) => each === value) ?? "edit")}
-      >
-        <TabsList aria-label={t("process.panels")}>
-          {PANELS.map((each) => (
-            <TabsTrigger key={each} value={each}>
-              {t(`panel.${each}`)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        <TabsContent value="edit">
-          <div className="processes__modes">
-            <fieldset className="processes__mode-switch">
-              <legend className="vr-visually-hidden">{t("mode.label")}</legend>
-              {MODES.map((each) => (
-                <button
-                  key={each}
-                  type="button"
-                  aria-pressed={mode === each}
-                  className="processes__mode"
-                  disabled={broken !== null && each !== mode}
-                  onClick={() => switchMode(each)}
-                >
-                  {t(`mode.${each}`)}
-                </button>
-              ))}
-            </fieldset>
-            {broken !== null && (
-              <Callout
-                tone="danger"
-                title={t("code.stuck")}
-                actions={
-                  <Button
-                    onClick={() => {
-                      setBroken(null);
-                      setCodeKey((key) => key + 1);
-                    }}
-                  >
-                    {t("code.discard")}
-                  </Button>
-                }
-              >
-                {t("code.stuck.body")}
-              </Callout>
-            )}
-          </div>
-          {mode === "document" && (
-            <DocumentMode
-              workspaceId={workspaceId}
-              sectorId={process.sectorId}
-              spec={spec}
-              issues={changeable ? issues : []}
-              focus={focus}
-              readOnly={!changeable}
-              onChange={edit}
-            />
-          )}
-          {mode === "flow" && (
-            <FlowMode spec={spec} readOnly={!changeable} onChange={edit} onOpenStep={openStep} />
-          )}
-          {mode === "code" && (
-            <CodeMode
-              key={codeKey}
-              spec={spec}
-              broken={broken}
-              readOnly={!changeable}
-              onChange={edit}
-              onBlocked={setBroken}
-            />
-          )}
-        </TabsContent>
-        <TabsContent value="runs">
-          <RunsPanel workspaceId={workspaceId} processId={process.id} />
-        </TabsContent>
-        <TabsContent value="versions">
-          <VersionsPanel
-            workspaceId={workspaceId}
-            process={process}
-            versions={versions.data ?? []}
-            changeable={changeable}
-            onOpen={(next, n) => guard({ action: "open", n, proceed: () => openVersion(next, n) })}
-            beforeRestore={(n, proceed) => guard({ action: "restore", n, proceed })}
-            onRestored={(next) => {
-              take(next);
-              setSaved(next);
-              setOpened(null);
-            }}
-          />
-        </TabsContent>
-      </Tabs>
-
+  const dialogs = (
+    <>
       {dialog === "publish" && (
         <PublishDialog
           workspaceId={workspaceId}
@@ -456,15 +291,6 @@ function ProcessEditor({
             setDialog(null);
             if (published) setSaved(spec);
           }}
-        />
-      )}
-      {dialog === "simulate" && (
-        <SimulateDialog
-          workspaceId={workspaceId}
-          process={process}
-          versions={versions.data ?? []}
-          dirty={unsaved}
-          onClose={() => setDialog(null)}
         />
       )}
       {dialog === "start" && (
@@ -546,6 +372,429 @@ function ProcessEditor({
           )
         }
       />
-    </div>
+    </>
+  );
+
+  const backLink = (
+    <AppLink
+      route="process"
+      params={params}
+      search={back}
+      className="processes__back"
+      aria-label={t("process.back", { name })}
+    >
+      <ChevronLeft size={16} aria-hidden="true" />
+      {name}
+    </AppLink>
+  );
+
+  if (openStep !== undefined)
+    return (
+      <Screen width="narrow" className="processes processes--sub">
+        {backLink}
+        <StepView
+          spec={spec}
+          step={openStep}
+          issues={changeable ? (issuesByStep(issues, spec).get(openStep.id) ?? []) : []}
+          tone={sectorTone(process.sectorId)}
+          readOnly={!changeable}
+          onChange={edit}
+          onRemove={(next) => {
+            edit(next);
+            visit(back, true);
+          }}
+        />
+        {dialogs}
+      </Screen>
+    );
+
+  if (panel === "versions")
+    return (
+      <Screen className="processes processes--sub">
+        {backLink}
+        <VersionsPanel
+          workspaceId={workspaceId}
+          process={process}
+          versions={versions.data ?? []}
+          picked={address.version === undefined ? null : Number(address.version)}
+          link={(n) => link({ panel: "versions", version: String(n) })}
+          changeable={changeable}
+          onOpen={(next, n) => guard({ action: "open", n, proceed: () => openVersion(next, n) })}
+          beforeRestore={(n, proceed) => guard({ action: "restore", n, proceed })}
+          onRestored={(next) => {
+            take(next);
+            setSaved(next);
+            setOpened(null);
+          }}
+        />
+        {dialogs}
+      </Screen>
+    );
+
+  if (panel === "simulate")
+    return (
+      <Screen width="narrow" className="processes processes--sub">
+        {backLink}
+        <SimulatePanel
+          workspaceId={workspaceId}
+          process={process}
+          versions={versions.data ?? []}
+          dirty={unsaved}
+        />
+        {dialogs}
+      </Screen>
+    );
+
+  if (panel === "runs")
+    return (
+      <Screen className="processes processes--sub">
+        {backLink}
+        <RunsPanel workspaceId={workspaceId} processId={process.id} />
+        {dialogs}
+      </Screen>
+    );
+
+  const menu: { key: string; label: string; onSelect: () => void; disabled?: boolean; danger?: boolean }[] = [
+    ...(changeable
+      ? [
+          {
+            key: "save",
+            label: t("process.save"),
+            disabled: !dirty || broken !== null,
+            onSelect: () => void save(),
+          },
+        ]
+      : []),
+    ...(manage
+      ? [
+          {
+            key: "start",
+            label: t("process.start"),
+            disabled: !runnable,
+            onSelect: () => guard({ action: "start", proceed: () => setDialog("start") }),
+          },
+          process.status === "paused"
+            ? {
+                key: "resume",
+                label: t("process.resume"),
+                disabled: resume.isPending,
+                onSelect: () =>
+                  resume.mutate(
+                    { workspaceId, processId: process.id },
+                    { onSuccess: () => outcome.done(t("process.resumed")), onError: outcome.failed },
+                  ),
+              }
+            : {
+                key: "pause",
+                label: t("process.pause"),
+                disabled: process.status !== "active" || pause.isPending,
+                onSelect: () =>
+                  pause.mutate(
+                    { workspaceId, processId: process.id, body: {} },
+                    { onSuccess: () => outcome.done(t("process.paused")), onError: outcome.failed },
+                  ),
+              },
+          {
+            key: "archive",
+            label: t("process.archive"),
+            disabled: archived,
+            onSelect: () => setDialog("archive"),
+          },
+          { key: "delete", label: t("process.delete"), danger: true, onSelect: () => setDialog("delete") },
+        ]
+      : []),
+  ];
+
+  const pending = unsaved
+    ? t("process.unsaved")
+    : changeable && process.draftSpec !== null && process.version !== null
+      ? t("process.unpublished")
+      : null;
+
+  return (
+    <Screen width="wide" className="processes processes--editor">
+      {(publishable || menu.length > 0) && (
+        <div className="processes__bar" role="toolbar" aria-label={t("process.actions")}>
+          {pending !== null && <span className="processes__pending">{pending}</span>}
+          {publishable && (
+            <Button variant="primary" disabled={!canPublish} onClick={() => setDialog("publish")}>
+              {t("process.publish")}
+            </Button>
+          )}
+          {menu.length > 0 && (
+            <Menu>
+              <MenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  icon={<Ellipsis size={18} aria-hidden="true" />}
+                  aria-label={t("process.more")}
+                />
+              </MenuTrigger>
+              <MenuContent align="end">
+                {menu.map((item) => (
+                  <MenuItemOf key={item.key} item={item} />
+                ))}
+              </MenuContent>
+            </Menu>
+          )}
+        </div>
+      )}
+
+      <Identity
+        workspaceId={workspaceId}
+        process={process}
+        spec={spec}
+        name={name}
+        sectorName={sectors.name(process.sectorId)}
+        issues={publishable ? issues : null}
+      />
+
+      {archived ? (
+        <p className="processes__notice">{t("process.archivedNote")}</p>
+      ) : (
+        !manage && access.settled && <p className="processes__notice">{t("process.readOnly")}</p>
+      )}
+      {!archived && sector !== undefined && sectorHalted && (
+        <p className="processes__notice" data-tone="warning">
+          {sector.archivedAt !== null
+            ? t("process.sectorArchived", { sector: sector.name })
+            : t("process.sectorPaused", { sector: sector.name })}
+        </p>
+      )}
+      {readable === null && (
+        <p className="processes__notice" data-tone="warning">
+          {t("process.unreadable")}
+        </p>
+      )}
+      {opened !== null && <p className="processes__notice">{t("process.opened", { n: opened })}</p>}
+
+      <div className="processes__definition-head">
+        <GroupLabel>{t("process.definition")}</GroupLabel>
+        <fieldset className="processes__mode-switch">
+          <legend className="vr-visually-hidden">{t("mode.label")}</legend>
+          {MODES.map((each) => (
+            <button
+              key={each}
+              type="button"
+              aria-pressed={mode === each}
+              className="processes__mode"
+              disabled={broken !== null && each !== mode}
+              onClick={() =>
+                broken === null && visit({ ...(each === "document" ? {} : { view: each }) }, true)
+              }
+            >
+              {t(`mode.${each}`)}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+      {broken !== null && (
+        <Callout
+          tone="danger"
+          title={t("code.stuck")}
+          className="processes__stuck"
+          actions={
+            <Button
+              variant="quiet"
+              onClick={() => {
+                setBroken(null);
+                setCodeKey((key) => key + 1);
+              }}
+            >
+              {t("code.discard")}
+            </Button>
+          }
+        >
+          {t("code.stuck.body")}
+        </Callout>
+      )}
+      {mode === "document" && (
+        <DocumentMode
+          workspaceId={workspaceId}
+          sectorId={process.sectorId}
+          spec={spec}
+          issues={changeable ? issues : []}
+          readOnly={!changeable}
+          stepLink={(id) => link({ step: id })}
+          onChange={edit}
+        />
+      )}
+      {mode === "flow" && (
+        <FlowMode
+          spec={spec}
+          readOnly={!changeable}
+          onChange={edit}
+          onOpenStep={(id) => visit(at({ step: id }))}
+        />
+      )}
+      {mode === "code" && (
+        <CodeMode
+          key={codeKey}
+          spec={spec}
+          broken={broken}
+          readOnly={!changeable}
+          onChange={edit}
+          onBlocked={setBroken}
+        />
+      )}
+
+      <Life workspaceId={workspaceId} process={process} link={link} />
+      {dialogs}
+    </Screen>
+  );
+}
+
+function MenuItemOf({
+  item,
+}: {
+  item: { label: string; onSelect: () => void; disabled?: boolean; danger?: boolean };
+}) {
+  return (
+    <>
+      {item.danger === true && <MenuSeparator />}
+      <MenuItem
+        disabled={item.disabled}
+        tone={item.danger === true ? "danger" : "default"}
+        onSelect={item.onSelect}
+      >
+        {item.label}
+      </MenuItem>
+    </>
+  );
+}
+
+/** What starts the process, in a few words: the first way, and how many more there are. */
+function useTriggerText() {
+  const t = useMessages("processes");
+  const one = (trigger: ProcessTrigger) =>
+    trigger.kind === "event" && trigger.event.trim() !== ""
+      ? t("trigger.eventNamed", { event: trigger.event })
+      : t(`trigger.${trigger.kind}`);
+  return {
+    one,
+    /** "When it runs", for the identity's sentence. */
+    when: (triggers: readonly ProcessTrigger[]) => {
+      const [first] = triggers;
+      if (first === undefined) return t("when.none");
+      const head =
+        first.kind === "event" && first.event.trim() !== ""
+          ? t("when.eventNamed", { event: first.event })
+          : t(`when.${first.kind}`);
+      return triggers.length > 1 ? t("when.more", { when: head, count: triggers.length - 1 }) : head;
+    },
+  };
+}
+
+/** The first group: the process itself, what starts it, the sector it belongs to and what keeps it unpublished. */
+function Identity({
+  workspaceId,
+  process,
+  spec,
+  name,
+  sectorName,
+  issues,
+}: {
+  workspaceId: string;
+  process: Process;
+  spec: ProcessSpec;
+  name: string;
+  sectorName: string;
+  /** What keeps it from being published, while there is something to publish; null otherwise. */
+  issues: ReturnType<typeof issuesOf> | null;
+}) {
+  const t = useMessages("processes");
+  const triggers = useTriggerText();
+  const [showIssues, setShowIssues] = useState(false);
+  const what = (spec.description ?? "").trim() || process.description.trim();
+  const when = triggers.when(spec.triggers);
+  return (
+    <Group className="processes__identity">
+      <IdentityRow
+        nameAs="h1"
+        tile={<Tile tone={sectorTone(process.sectorId)} icon={Workflow} />}
+        name={name}
+        description={what === "" ? t("identity.when", { when }) : t("identity.sentence", { when, what })}
+        value={t(`state.${process.status}`)}
+        valueTone={process.status === "active" ? "strong" : "muted"}
+      />
+      <Row
+        kind="property"
+        title={t("identity.trigger")}
+        value={spec.triggers.map(triggers.one).join(", ") || t("when.none")}
+      />
+      <Row
+        kind="property"
+        title={t("identity.sector")}
+        value={sectorName}
+        link={<AppLink route="sector" params={{ workspaceId, sectorId: process.sectorId }} />}
+      />
+      {process.status === "paused" && process.pausedReason !== null && (
+        <Row kind="property" title={t("identity.pausedWhy")} value={process.pausedReason} />
+      )}
+      {issues !== null &&
+        (issues.length === 0 ? (
+          <Row kind="property" title={t("ready.title")} value={t("ready.yes")} />
+        ) : (
+          <Row
+            kind="property"
+            title={t("ready.title")}
+            value={t("ready.count", { count: issues.length })}
+            trailing={null}
+            onClick={() => setShowIssues((open) => !open)}
+          />
+        ))}
+      {issues !== null && issues.length > 0 && showIssues && (
+        <div className="processes__issues-row">
+          <IssueList issues={issues} label={t("process.issues")} />
+        </div>
+      )}
+    </Group>
+  );
+}
+
+/** The process's life, each a sub-view: its versions, a dry run, and its runs with how the last one went. */
+function Life({
+  workspaceId,
+  process,
+  link,
+}: {
+  workspaceId: string;
+  process: Process;
+  link: (search: Address) => ReactElement;
+}) {
+  const t = useMessages("processes");
+  const date = useDateTime();
+  const last = useApiQuery("listProcessRuns", {
+    workspaceId,
+    processId: process.id,
+    query: { limit: 1 },
+  });
+  const run = last.data?.runs[0];
+  const simulable = process.draftSpec !== null || process.version !== null;
+  return (
+    <Group label={t("life.title")}>
+      <Row
+        title={t("versions.title")}
+        value={process.version === null ? t("row.unpublished") : t("life.versions", { n: process.version })}
+        link={link({ panel: "versions" })}
+      />
+      {simulable ? (
+        <Row title={t("sim.title")} value={t("life.simulate")} link={link({ panel: "simulate" })} />
+      ) : (
+        <Row title={t("sim.title")} value={t("life.simulate.none")} />
+      )}
+      <Row
+        title={t("runs.title")}
+        value={
+          run === undefined
+            ? last.isPending
+              ? ""
+              : t("runs.none")
+            : t("life.lastRun", { status: t(`run.status.${run.status}`), when: date(run.createdAt) })
+        }
+        valueTone={run?.status === "waiting" ? "decision" : "muted"}
+        link={link({ panel: "runs" })}
+      />
+    </Group>
   );
 }

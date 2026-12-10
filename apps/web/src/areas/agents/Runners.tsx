@@ -1,91 +1,91 @@
-// Runners: the computers paired with the workspace, where agents run commands, Claude Code, Codex and a
-// browser. The settings section lists them and says how to pair one; a runner's page shows what it
-// allows, which agents work on it, and lets whoever may manage it rename it, turn a tool off, move its
-// agents elsewhere, revoke it or remove it. Presence and changes arrive as runner events.
+// Runners: the machines paired with the workspace, where the agent's work runs (commands, Claude Code,
+// Codex and a browser). The settings section lists them, one row each with its state in plain words,
+// and connecting another machine is its one action. A runner's page says what the machine is and
+// whether it is in use, what it may run and who works on it; whoever may manage it renames it, turns a
+// tool off, moves the work elsewhere, takes it out of use (revokes it) or removes it. Presence and
+// changes arrive as runner events.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Runner } from "@vanr/contract";
 import {
   Button,
-  Chip,
   ConfirmDialog,
+  Dialog,
+  DialogContent,
   EmptyState,
   Field,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
+  Row,
+  Screen,
   Select,
   SelectItem,
-  StatusBadge,
-  Surface,
+  SwitchRow,
+  Tile,
 } from "@vanr/ui";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Monitor, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
-import { PartError, PartLoading, Section, useAgentRights, useOutcome } from "./shared.tsx";
+import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
 export const RUNNER_NAME_MAX = 80;
 const TOOLS = ["commands", "claude", "codex", "browser"] as const;
 
-/** The settings section: every runner of the workspace, and how to pair another one. */
-export function RunnersSection() {
+/** A runner's state in plain words: "Online", "Last seen 2 days ago". */
+function useRunnerState(): (runner: Runner) => string {
   const t = useMessages("agents");
-  const { workspaceId } = useRouteParams("settings");
-  const runners = useApiQuery("listRunners", { workspaceId });
-  let body: ReactNode;
-  if (runners.isPending) body = <PartLoading />;
-  else if (runners.isError)
-    body = (
-      <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
-    );
-  else if (runners.data.length === 0)
-    body = <EmptyState title={t("runners.empty")} description={t("runners.emptyBody")} />;
-  else
-    body = (
-      <ul className="runner-list" aria-label={t("runners.title")}>
-        {runners.data.map((runner) => (
-          <li key={runner.id} className="runner-row">
-            <AppLink
-              className="app-link listing__name"
-              route="runner"
-              params={{ workspaceId, runnerId: runner.id }}
-            >
-              {runner.name}
-            </AppLink>
-            <span className="listing__handle">
-              {t("runners.pairedBy", { name: runner.pairedByName, os: runner.os, arch: runner.arch })}
-            </span>
-            <RunnerState runner={runner} />
-          </li>
-        ))}
-      </ul>
-    );
-  return (
-    <>
-      <Surface variant="card" className="section-card">
-        <h3 className="page__heading">{t("runners.pairTitle")}</h3>
-        <p className="page__muted">{t("runners.pairHelp")}</p>
-        <pre className="runner-command">
-          <code>{`vanr-runner pair --server ${window.location.origin}`}</code>
-        </pre>
-      </Surface>
-      {body}
-    </>
-  );
+  const ago = useRelativeTime();
+  return (runner) => {
+    if (runner.revokedAt !== null) return t("runners.revoked");
+    if (runner.paused) return t("runners.paused");
+    if (runner.online) return t("runners.online");
+    return runner.lastOnlineAt === null
+      ? t("runners.offline")
+      : t("runners.lastSeen", { when: ago(runner.lastOnlineAt) });
+  };
 }
 
-const stateOf = (runner: Runner) =>
-  runner.revokedAt !== null
-    ? "runners.revoked"
-    : runner.paused
-      ? "runners.paused"
-      : runner.online
-        ? "runners.online"
-        : "runners.offline";
+const machine = (size?: "sm") => <Tile tone="ink" icon={Monitor} {...(size !== undefined && { size })} />;
 
-function RunnerState({ runner }: { runner: Runner }) {
+/** The settings section: every runner of the workspace, and connecting another machine. */
+export function RunnersSection() {
   const t = useMessages("agents");
-  const state = stateOf(runner);
-  return <StatusBadge status={state === "runners.online" ? "done" : "paused"} label={t(state)} />;
+  const go = useGo();
+  const stateOf = useRunnerState();
+  const { workspaceId } = useRouteParams("settings");
+  const runners = useApiQuery("listRunners", { workspaceId });
+  const connect = (
+    <Button variant="primary" icon={<Plus size={16} />} onClick={() => void go("runnerPairing", {})}>
+      {t("runners.connect")}
+    </Button>
+  );
+  if (runners.isPending) return <PartLoading />;
+  if (runners.isError)
+    return (
+      <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
+    );
+  if (runners.data.length === 0)
+    return <EmptyState title={t("runners.empty")} description={t("runners.emptyBody")} action={connect} />;
+  return (
+    <>
+      <div className="agents-head runners-bar">{connect}</div>
+      <Group aria-label={t("runners.title")}>
+        {runners.data.map((runner) => (
+          <Row
+            key={runner.id}
+            leading={machine("sm")}
+            title={runner.name}
+            detail={stateOf(runner)}
+            link={<AppLink route="runner" params={{ workspaceId, runnerId: runner.id }} />}
+          />
+        ))}
+      </Group>
+    </>
+  );
 }
 
 /** One runner's page. */
@@ -96,31 +96,25 @@ export function RunnerScreen() {
   const runner = runners.data?.find((each) => each.id === runnerId);
   useDocumentTitle(runner?.name ?? t("runner.title"));
   if (runners.isPending) return <ScreenLoading />;
-  const back = (
-    <AppLink className="app-link agent-back" route="settings" params={{ workspaceId, section: "runners" }}>
-      <ArrowLeft size={16} aria-hidden="true" /> {t("runner.back")}
-    </AppLink>
-  );
-  if (runners.isError || runner === undefined) {
-    return (
-      <div className="page">
-        {back}
-        <h1 className="page__title">{t("runner.title")}</h1>
-        {runners.isError ? (
-          <PartError
-            title={t("runners.failed")}
-            error={runners.error}
-            onRetry={() => void runners.refetch()}
-          />
-        ) : (
-          <EmptyState title={t("runner.missing")} description={t("runner.missingBody")} />
-        )}
-      </div>
+  let body: ReactNode;
+  // Without the runner there is no identity row to name the page: the heading is for screen readers.
+  const title = <h1 className="vr-visually-hidden">{t("runner.title")}</h1>;
+  if (runners.isError)
+    body = (
+      <>
+        {title}
+        <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
+      </>
     );
-  }
-  return (
-    <div className="page page--wide agent-page">
-      {back}
+  else if (runner === undefined)
+    body = (
+      <>
+        {title}
+        <EmptyState title={t("runner.missing")} description={t("runner.missingBody")} />
+      </>
+    );
+  else
+    body = (
       <RunnerDetails
         // Another runner, or the same name in another workspace, is another page: no dialog carries over.
         key={`${workspaceId}/${runner.id}`}
@@ -128,7 +122,20 @@ export function RunnerScreen() {
         others={runners.data}
         workspaceId={workspaceId}
       />
-    </div>
+    );
+  return (
+    <Screen width="narrow">
+      <div className="agents-head">
+        <AppLink
+          className="app-link runner-back"
+          route="settings"
+          params={{ workspaceId, section: "runners" }}
+        >
+          <ArrowLeft size={16} aria-hidden="true" /> {t("runner.back")}
+        </AppLink>
+      </div>
+      {body}
+    </Screen>
   );
 }
 
@@ -142,11 +149,14 @@ function RunnerDetails({
   workspaceId: string;
 }) {
   const t = useMessages("agents");
+  const common = useMessages("common");
   const { locale } = useLocale();
   const go = useGo();
   const outcome = useOutcome();
+  const stateOf = useRunnerState();
   const agents = useApiQuery("listAgents", { workspaceId });
   const [name, setName] = useState(runner.name);
+  const [renaming, setRenaming] = useState(false);
   const [target, setTarget] = useState("");
   const [asking, setAsking] = useState<"revoke" | "delete" | null>(null);
   const invalidates = () => [{ method: "listRunners" as const, args: { workspaceId } }];
@@ -159,122 +169,88 @@ function RunnerDetails({
   const revoke = useApiMutation("revokeRunner", { invalidates });
   const remove = useApiMutation("deleteRunner", { invalidates });
   const manage = runner.manageable;
-  // Moving agents changes where agents work: the server keeps it to whoever manages agents.
+  const inUse = runner.revokedAt === null;
+  // Moving the work changes where agents work: the server keeps it to whoever manages agents.
   const moveAllowed = useAgentRights(workspaceId).manage;
   const names = new Map((agents.data ?? []).map((agent) => [agent.id, agent.name]));
+  const workers = runner.agents.map((agentId) => names.get(agentId) ?? t("team.someAgent"));
   const destinations = others.filter((each) => each.id !== runner.id && each.revokedAt === null);
-  const when = (iso: string | null) =>
-    iso === null
-      ? t("runner.never")
-      : new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(iso));
+  const sentence = t("runner.sentence", {
+    hostname: runner.hostname,
+    name: runner.pairedByName,
+    state: stateOf(runner),
+  });
 
   return (
     <>
-      <header className="agent-cover">
-        <div className="agent-cover__text">
-          <h1 className="page__title">{runner.name}</h1>
-          <p className="agent-cover__meta">
-            <RunnerState runner={runner} />
-            <span>
-              {t("runners.pairedBy", { name: runner.pairedByName, os: runner.os, arch: runner.arch })}
-            </span>
-          </p>
-        </div>
-      </header>
-      <Section title={t("runner.about")}>
-        <dl className="agent-facts">
-          <dt>{t("runner.hostname")}</dt>
-          <dd>{runner.hostname}</dd>
-          <dt>{t("runner.release")}</dt>
-          <dd>{runner.runnerRelease}</dd>
-          <dt>{t("runner.lastOnline")}</dt>
-          <dd>{runner.online ? t("runners.online") : when(runner.lastOnlineAt)}</dd>
-          <dt>{t("runner.sandbox")}</dt>
-          <dd>
-            {runner.sandbox === null
+      <Group>
+        <IdentityRow tile={machine()} name={runner.name} nameAs="h1" description={sentence} />
+        <Row
+          kind="property"
+          title={t("pair.system")}
+          value={t("pair.systemValue", { os: runner.os, arch: runner.arch })}
+        />
+        <Row kind="property" title={t("runner.release")} value={runner.runnerRelease} />
+        <Row
+          kind="property"
+          title={t("runner.sandbox")}
+          value={
+            runner.sandbox === null
               ? t("runner.sandbox.unknown")
-              : t(`runner.sandbox.${runner.sandbox.state}`)}
-          </dd>
-          <dt>{t("runner.workDir")}</dt>
-          <dd>{runner.workDir ?? t("runner.notSet")}</dd>
-        </dl>
+              : t(`runner.sandbox.${runner.sandbox.state}`)
+          }
+        />
+        <Row
+          kind="property"
+          className="runner-folder"
+          title={t("runner.workDir")}
+          value={<span>{runner.workDir ?? t("runner.notSet")}</span>}
+        />
         {manage && (
-          <form
-            className="access-add"
-            aria-label={t("runner.rename")}
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (name.trim() === "" || name.trim() === runner.name) return;
-              rename.mutate(
-                { ...args, body: { name: name.trim() } },
-                { onSuccess: () => outcome.done(t("runner.renamed")), onError: outcome.failed },
-              );
-            }}
-          >
-            <Field label={t("runner.name")}>
-              <Input
-                value={name}
-                maxLength={RUNNER_NAME_MAX}
-                disabled={rename.isPending}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </Field>
-            <Button
-              type="submit"
-              disabled={name.trim() === "" || name.trim() === runner.name}
-              loading={rename.isPending}
-            >
+          <GroupActions>
+            <Button variant="quiet" onClick={() => setRenaming(true)}>
               {t("runner.rename")}
             </Button>
-          </form>
+          </GroupActions>
         )}
-      </Section>
-      <Section title={t("runner.tools")} help={t("runner.toolsHelp")}>
-        <ul className="agent-plain" aria-label={t("runner.tools")}>
-          {TOOLS.map((tool) => (
-            <li key={tool} className="access-rule">
-              <span>{t(`runner.tool.${tool}`)}</span>
-              <Chip>{t(runner.access.tools[tool] ? "runner.on" : "runner.off")}</Chip>
-              {manage && runner.access.tools[tool] && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={reduce.isPending}
-                  onClick={() =>
-                    reduce.mutate(
-                      { ...args, body: { disableTool: tool } },
-                      {
-                        onSuccess: () =>
-                          outcome.done(t("runner.toolOff", { tool: t(`runner.tool.${tool}`) })),
-                        onError: outcome.failed,
-                      },
-                    )
-                  }
-                >
-                  {t("runner.turnOff", { tool: t(`runner.tool.${tool}`) })}
-                </Button>
-              )}
-            </li>
-          ))}
-        </ul>
-      </Section>
-      <Section title={t("runner.agents")}>
-        {runner.agents.length === 0 ? (
-          <p className="page__muted">{t("runner.noAgents")}</p>
-        ) : (
-          <ul className="agent-plain" aria-label={t("runner.agents")}>
-            {runner.agents.map((agentId) => (
-              <li key={agentId}>
-                <AppLink className="app-link" route="agent" params={{ workspaceId, agentId }}>
-                  {names.get(agentId) ?? t("team.someAgent")}
-                </AppLink>
-              </li>
-            ))}
-          </ul>
-        )}
-        {moveAllowed && runner.agents.length > 0 && destinations.length > 0 && (
+      </Group>
+
+      <Group label={t("runner.tools")}>
+        {TOOLS.map((tool) => (
+          <SwitchRow
+            key={tool}
+            title={t(`runner.tool.${tool}`)}
+            checked={runner.access.tools[tool]}
+            // Turned off here, a tool comes back only from the machine itself.
+            disabled={!manage || !inUse || !runner.access.tools[tool] || reduce.isPending}
+            onCheckedChange={(on) => {
+              if (on) return;
+              reduce.mutate(
+                { ...args, body: { disableTool: tool } },
+                {
+                  onSuccess: () => outcome.done(t("runner.toolOff", { tool: t(`runner.tool.${tool}`) })),
+                  onError: outcome.failed,
+                },
+              );
+            }}
+          />
+        ))}
+      </Group>
+      <p className="runner-note">{t("runner.toolsHelp")}</p>
+
+      <Group label={t("runner.work")} list={false}>
+        <Row
+          kind="property"
+          title={t("runner.agents")}
+          value={
+            workers.length === 0
+              ? t("runner.noAgents")
+              : new Intl.ListFormat(locale, { type: "conjunction" }).format(workers)
+          }
+        />
+        {moveAllowed && workers.length > 0 && destinations.length > 0 && (
           <form
-            className="access-add"
+            className="runner-move"
             aria-label={t("runner.move")}
             onSubmit={(event) => {
               event.preventDefault();
@@ -297,26 +273,76 @@ function RunnerDetails({
                 ))}
               </Select>
             </Field>
-            <Button type="submit" disabled={target === ""} loading={moveAgents.isPending}>
+            <Button type="submit" variant="quiet" disabled={target === ""} loading={moveAgents.isPending}>
               {t("runner.move")}
             </Button>
           </form>
         )}
-      </Section>
+      </Group>
+
       {manage && (
-        <Section title={t("runner.danger")} help={t("runner.dangerHelp")}>
-          <div className="memory-note__actions">
-            {runner.revokedAt === null && (
-              <Button variant="secondary" onClick={() => setAsking("revoke")}>
-                {t("runner.revoke")}
-              </Button>
-            )}
-            <Button variant="danger" onClick={() => setAsking("delete")}>
-              {t("runner.delete")}
-            </Button>
-          </div>
-        </Section>
+        // One way out, and only the one that can work: a machine in use stops being used (revoked, it
+        // comes back only when paired again); one no longer in use leaves the workspace.
+        <Group>
+          <Row
+            className="runner-remove"
+            title={t(inUse ? "runner.revokeRow" : "runner.deleteRow")}
+            disabled={revoke.isPending || remove.isPending}
+            onClick={() => setAsking(inUse ? "revoke" : "delete")}
+          />
+        </Group>
       )}
+
+      {manage && (
+        <Dialog
+          open={renaming}
+          onOpenChange={(open) => {
+            setRenaming(open);
+            if (!open) setName(runner.name);
+          }}
+        >
+          <DialogContent closeLabel={common("action.close")} title={t("runner.rename")}>
+            <form
+              className="section-form"
+              aria-label={t("runner.rename")}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (name.trim() === "" || name.trim() === runner.name) return;
+                rename.mutate(
+                  { ...args, body: { name: name.trim() } },
+                  {
+                    onSuccess: () => {
+                      setRenaming(false);
+                      outcome.done(t("runner.renamed"));
+                    },
+                    onError: outcome.failed,
+                  },
+                );
+              }}
+            >
+              <Field label={t("runner.name")}>
+                <Input
+                  value={name}
+                  maxLength={RUNNER_NAME_MAX}
+                  disabled={rename.isPending}
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </Field>
+              <div className="section-form__actions">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={name.trim() === "" || name.trim() === runner.name}
+                  loading={rename.isPending}
+                >
+                  {t("runner.save")}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+
       {manage && asking !== null && (
         <ConfirmDialog
           open={asking !== null}
@@ -327,7 +353,7 @@ function RunnerDetails({
           title={t(asking === "delete" ? "runner.deleteTitle" : "runner.revokeTitle", { name: runner.name })}
           description={t(asking === "delete" ? "runner.deleteBody" : "runner.revokeBody")}
           confirmLabel={t(asking === "delete" ? "runner.delete" : "runner.revoke")}
-          cancelLabel={t("instructions.discard")}
+          cancelLabel={t("runner.keep")}
           confirming={revoke.isPending || remove.isPending}
           onConfirm={() => {
             if (asking === "revoke") {
@@ -341,7 +367,7 @@ function RunnerDetails({
                   outcome.failed(error);
                 },
               });
-            } else if (asking === "delete") {
+            } else {
               remove.mutate(args, {
                 onSuccess: () => {
                   outcome.done(t("runner.deleted", { name: runner.name }));

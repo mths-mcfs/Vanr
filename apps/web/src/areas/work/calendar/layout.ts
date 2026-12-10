@@ -1,23 +1,13 @@
-// What each day of the calendar holds, split in two: what people have (events, busy time from their other
-// calendars, due issues nobody delegated) and what the agents will do (routine runs, open sessions, the due
-// issues an agent carries, the events an agent made). The views, the month's cells, where a dragged event lands
-// and the next dates of a repeating event are worked out here, without a screen.
-import type {
-  ActorRef,
-  CalendarEvent,
-  CalendarRange,
-  CalendarRoutineRun,
-  RecurrenceRule,
-} from "@vanr/contract";
+// What each day of the calendar holds: events, busy time from the person's other calendars, issues due, routine
+// runs and the agent's open sessions, in one list per day. Who does an entry (the Principal Agent, a sector's
+// process) is told by its marker, not by a lane of its own. The views, the month's cells, where a dragged event
+// lands and the next dates of a repeating event are worked out here, without a screen.
+import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
 import { occurrences } from "@vanr/engine/recurrence";
 import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
 
 export const VIEWS = ["day", "week", "month", "agenda"] as const;
 export type View = (typeof VIEWS)[number];
-
-/** Whose things show: everything, only people's, or only what the agents will do. */
-export const WHO = ["all", "people", "agents"] as const;
-export type Who = (typeof WHO)[number];
 
 /** How many days the agenda lists from the day it starts. */
 export const AGENDA_DAYS = 14;
@@ -32,61 +22,23 @@ export type Entry =
   | { kind: "run"; key: string; at: number; run: CalendarRoutineRun }
   | { kind: "session"; key: string; at: number; session: Session };
 
-export interface Day {
-  people: Entry[];
-  agents: Entry[];
-}
+/** What a day holds: all-day events first, then the issues due, then the rest by the hour. */
+export type Day = Entry[];
 
-const agentMade = (event: CalendarEvent) => event.createdBy.type === "agent";
-
-/** An entry belongs to the agents when an agent does it or made it. */
-export function isAgents(entry: Entry): boolean {
+/** The agent that does an entry: runs it, carries it or made it. None for people's things and sectors' runs. */
+export function agentOf(entry: Entry): string | null {
   switch (entry.kind) {
     case "run":
+      return entry.run.agentId;
     case "session":
-      return true;
+      return entry.session.agentId;
     case "due":
-      return entry.due.delegate !== null;
+      return entry.due.delegate?.type === "agent" ? entry.due.delegate.id : null;
     case "event":
-      return agentMade(entry.event);
-    case "busy":
-      return false;
-  }
-}
-
-/** Who does an agents' entry: the agent that runs it, carries it or made it. */
-export function doerOf(entry: Entry): ActorRef | null {
-  switch (entry.kind) {
-    case "run":
-      return entry.run.agentId === null ? null : { type: "agent", id: entry.run.agentId };
-    case "session":
-      return { type: "agent", id: entry.session.agentId };
-    case "due":
-      return entry.due.delegate;
-    case "event":
-      return agentMade(entry.event) ? entry.event.createdBy : null;
+      return entry.event.createdBy.type === "agent" ? entry.event.createdBy.id : null;
     case "busy":
       return null;
   }
-}
-
-export interface Lane {
-  key: string;
-  doer: ActorRef | null;
-  entries: Entry[];
-}
-
-/** The agents' part, one lane per agent in the order each first comes in the day; each lane keeps the day's order. */
-export function lanesOf(entries: Entry[]): Lane[] {
-  const lanes = new Map<string, Lane>();
-  for (const entry of entries) {
-    const doer = doerOf(entry);
-    const key = doer === null ? "" : `${doer.type}:${doer.id}`;
-    const lane = lanes.get(key) ?? { key, doer, entries: [] };
-    lane.entries.push(entry);
-    lanes.set(key, lane);
-  }
-  return [...lanes.values()];
 }
 
 /** The first and the last instant (exclusive) a view shows around `anchor`. */
@@ -110,12 +62,12 @@ export function stepOf(view: View, anchor: Date, by: -1 | 1): Date {
 
 /**
  * A day by the hour: whole-day events and due issues apart, the rest under the local hour its part of the day
- * starts (one that began the day before sits at midnight). People's things come before the agents' in each hour.
+ * starts (one that began the day before sits at midnight), each hour in the day's order.
  */
 export function hoursOf(day: Day): { whole: Entry[]; hours: Map<number, Entry[]> } {
   const whole: Entry[] = [];
   const hours = new Map<number, Entry[]>();
-  for (const entry of [...day.people, ...day.agents]) {
+  for (const entry of day) {
     if (entry.kind === "due" || (entry.kind === "event" && entry.allDay)) {
       whole.push(entry);
       continue;
@@ -132,15 +84,10 @@ export function monthCells(anchor: Date): Date[] {
   return Array.from({ length: 42 }, (_, i) => addDays(first, i));
 }
 
-/** What each local day holds, people's part and the agents' part, each all-day first and then by the hour. */
-export function dayParts(range: CalendarRange, days: Date[], who: Who = "all"): Map<string, Day> {
-  const out = new Map(days.map((day) => [dayKey(day), { people: [] as Entry[], agents: [] as Entry[] }]));
-  const put = (day: string, entry: Entry) => {
-    const agents = isAgents(entry);
-    if ((who === "people" && agents) || (who === "agents" && !agents)) return;
-    const slot = out.get(day);
-    if (slot) (agents ? slot.agents : slot.people).push(entry);
-  };
+/** What each local day holds, all-day first and then by the hour. */
+export function dayParts(range: CalendarRange, days: Date[]): Map<string, Day> {
+  const out = new Map(days.map((day) => [dayKey(day), [] as Entry[]]));
+  const put = (day: string, entry: Entry) => out.get(day)?.push(entry);
   const keys = days.map(dayKey);
   /** Every shown day [start, end) touches; an end on midnight doesn't reach the next day. */
   const touched = (start: number, end: number) =>
@@ -180,10 +127,7 @@ export function dayParts(range: CalendarRange, days: Date[], who: Who = "all"): 
     put(dayKey(at), { kind: "session", key: `session:${session.sessionId}`, at: at.getTime(), session });
   }
   for (const due of range.dueItems) put(due.date, { kind: "due", key: `due:${due.issueId}`, due });
-  for (const day of out.values()) {
-    day.people.sort(order);
-    day.agents.sort(order);
-  }
+  for (const day of out.values()) day.sort(order);
   return out;
 }
 

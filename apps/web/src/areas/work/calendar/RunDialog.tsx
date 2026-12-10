@@ -1,11 +1,15 @@
-// One future run of a routine: when, which agent, where it answers, what a run costs, and "skip this run".
-// Whoever may change the routine skips a time (or takes the skip back); the routine keeps its other times.
+// One future run of a routine, as a group: its name and when (the agent's face, or its sector's tone), where it
+// answers, what a run costs, the routines, and "skip this run". Whoever may change the routine skips a time (or
+// takes the skip back); the routine keeps its other times.
 import { useApiMutation } from "@vanr/client/react";
 import type { CalendarRoutineRun } from "@vanr/contract";
-import { Button, Dialog, DialogContent } from "@vanr/ui";
+import { AgentSigil, Button, Group, GroupActions, IdentityRow, Row, Tile } from "@vanr/ui";
+import { Repeat } from "lucide-react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { type Actors, useOutcome } from "../issues/shared.tsx";
+import type { SectorOf } from "./Entry.tsx";
+import { CloseButton, FreeRow, GroupDialog } from "./GroupDialog.tsx";
 
 /** A run's cost in a line: the ceiling and what the latest runs measured, when there are any. */
 export function useCostLine(): (estimate: CalendarRoutineRun["estimate"]) => string {
@@ -32,16 +36,17 @@ export function useCostLine(): (estimate: CalendarRoutineRun["estimate"]) => str
 export function RunDialog({
   workspaceId,
   run,
+  sectorOf,
   actors,
   onClose,
 }: {
   workspaceId: string;
   run: CalendarRoutineRun;
+  sectorOf: SectorOf;
   actors: Actors;
   onClose: () => void;
 }) {
   const t = useMessages("work");
-  const common = useMessages("common");
   const { locale } = useLocale();
   const outcome = useOutcome();
   const cost = useCostLine();
@@ -58,15 +63,41 @@ export function RunDialog({
     new Date(run.at),
   );
 
+  const tone = sectorOf(run);
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        title={run.name}
-        closeLabel={common("action.close")}
-        footer={
-          run.canSkip ? (
+    <GroupDialog title={run.name} onClose={onClose}>
+      <Group>
+        <IdentityRow
+          tile={
+            run.agentId !== null && tone === undefined ? (
+              <Tile>
+                <AgentSigil agentId={run.agentId} name={actors.name({ type: "agent", id: run.agentId })} />
+              </Tile>
+            ) : (
+              <Tile tone={tone ?? "ink"} icon={Repeat} />
+            )
+          }
+          name={run.name}
+          description={<span className={skipped ? "work-cal-struck" : undefined}>{when}</span>}
+          trailing={<CloseButton />}
+        />
+        <Row kind="property" title={t("run.where")} value={t(`run.target.${run.target.kind}`)} />
+        <FreeRow>
+          <span className="work-cal-free__key">{t("recur.cost")}</span>
+          <span>{cost(run.estimate)}</span>
+        </FreeRow>
+        {skipped && <FreeRow tone="muted">{t("run.skippedNote")}</FreeRow>}
+        {run.queued === true && <FreeRow tone="muted">{t("run.queuedNote")}</FreeRow>}
+        {!run.canSkip && run.queued !== true && <FreeRow tone="muted">{t("run.cantSkip")}</FreeRow>}
+        <Row
+          kind="property"
+          title={t("run.open")}
+          link={<AppLink route="routines" params={{ workspaceId }} />}
+        />
+        {run.canSkip && (
+          <GroupActions>
             <Button
-              variant={skipped ? "primary" : "secondary"}
+              variant={skipped ? "primary" : "quiet"}
               loading={skip.isPending}
               onClick={() =>
                 skip.mutate({ workspaceId, routineId: run.routineId, body: { at: run.at, skip: !skipped } })
@@ -74,30 +105,9 @@ export function RunDialog({
             >
               {skipped ? t("run.unskip") : t("run.skip")}
             </Button>
-          ) : undefined
-        }
-      >
-        <dl className="work-facts">
-          <dt>{t("run.when")}</dt>
-          <dd className={skipped ? "work-run--skipped" : undefined}>{when}</dd>
-          {run.agentId !== null && (
-            <>
-              <dt>{t("run.agent")}</dt>
-              <dd>{actors.name({ type: "agent", id: run.agentId })}</dd>
-            </>
-          )}
-          <dt>{t("run.where")}</dt>
-          <dd>{t(`run.target.${run.target.kind}`)}</dd>
-          <dt>{t("recur.cost")}</dt>
-          <dd>{cost(run.estimate)}</dd>
-        </dl>
-        {skipped && <p className="work-note">{t("run.skippedNote")}</p>}
-        {run.queued === true && <p className="work-note">{t("run.queuedNote")}</p>}
-        {!run.canSkip && run.queued !== true && <p className="page__muted">{t("run.cantSkip")}</p>}
-        <AppLink route="routines" params={{ workspaceId }}>
-          {t("run.open")}
-        </AppLink>
-      </DialogContent>
-    </Dialog>
+          </GroupActions>
+        )}
+      </Group>
+    </GroupDialog>
   );
 }

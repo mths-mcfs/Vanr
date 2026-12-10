@@ -1,15 +1,31 @@
-// The pieces a debate wears wherever it shows: its state, the round it is in drawn as a rail, and the
-// table, one seat per participant in speaking order with the ones it waits on marked.
-import type { Debate } from "@vanr/contract";
-import { AgentSigil, Avatar, StatusBadge } from "@vanr/ui";
-import { Building2 } from "lucide-react";
+// The pieces a debate wears wherever it shows: its tile (the tone of the first sector at the table), the
+// state and the round in words, a seat's face, a row of text that wraps, the way back from a sub-view and
+// the "more" menu.
+import type { Debate, DebateSpeaker } from "@vanr/contract";
+import { AgentSigil, Avatar, Button, Icon, Menu, MenuContent, MenuTrigger, Tile } from "@vanr/ui";
+import { ArrowLeft, Building2, MessagesSquare, MoreHorizontal } from "lucide-react";
+import type { ReactNode } from "react";
+import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { type Directory, STATE_BADGE, seatsOf, stateOf } from "./shared.tsx";
+import type { ParamsOf, RouteId } from "../../routes.ts";
+import { type DebateState, type Directory, sectorsOf, sectorTone, stateOf, waitsOnMe } from "./shared.tsx";
 
-export function DebateState({ debate, me }: { debate: Debate; me: string }) {
+/** The debate's tile: the tone of the first sector at its table, ink when no sector sits at it. */
+export function DebateTile({ debate, size = "md" }: { debate: Debate; size?: "md" | "sm" }) {
+  const first = sectorsOf(debate)[0];
+  return <Tile tone={first === undefined ? "ink" : sectorTone(first)} icon={MessagesSquare} size={size} />;
+}
+
+/** The state in words, and whether it waits on the person (amber). */
+export function useStateOf(): (
+  debate: Debate,
+  me: string,
+) => { state: DebateState; text: string; mine: boolean } {
   const t = useMessages("debates");
-  const state = stateOf(debate, me);
-  return <StatusBadge status={STATE_BADGE[state]} label={t(`state.${state}`)} />;
+  return (debate, me) => {
+    const state = stateOf(debate, me);
+    return { state, text: t(`state.${state}`), mine: waitsOnMe(state, debate, me) };
+  };
 }
 
 /** Where the debate is, in words: the sealed opening, a vote, or round N of the limit. */
@@ -22,86 +38,78 @@ export function useRoundLabel(): (debate: Pick<Debate, "round" | "roundLimit">) 
   };
 }
 
-/**
- * The rounds as a rail: a ring for the sealed opening, then one notch per round of challenge, filled up
- * to where the debate is. Only drawn; the words beside it say the same.
- */
-export function RoundRail({ debate }: { debate: Pick<Debate, "round" | "roundLimit" | "status"> }) {
-  const finished = debate.status === "done" || debate.status === "canceled";
-  const notches = Array.from({ length: debate.roundLimit }, (_, index) => index + 1);
-  const reached = (round: number) => finished || round <= debate.round;
-  return (
-    <span className="debate-rail" aria-hidden="true" data-finished={finished || undefined}>
-      <span className="debate-rail__opening" data-reached="" />
-      {notches.map((round) => (
-        <span
-          key={round}
-          className="debate-rail__notch"
-          data-reached={reached(round) ? "" : undefined}
-          data-current={!finished && round === debate.round ? "" : undefined}
-        />
-      ))}
-    </span>
-  );
-}
-
-/**
- * The table in speaking order, with whoever the round still waits on marked. In a list it is a run of small
- * faces; `named`, on the debate's own page, it is a card per participant.
- */
-export function Table({
-  debate,
-  directory,
-  named = false,
-}: {
-  debate: Debate;
-  directory: Directory;
-  named?: boolean;
-}) {
+/** How a concluded debate ended, as the list's value: its verdict, or that it was canceled. */
+export function useOutcomeOf(): (debate: Debate) => string {
   const t = useMessages("debates");
-  const seats = seatsOf(debate);
-  const live = debate.status === "open";
-  const size = named ? "lg" : "sm";
-  return (
-    <ul className={named ? "debate-seats" : "debate-table"} aria-label={t("row.seats")}>
-      {seats.map((seat) => {
-        const name = directory.name(seat);
-        const waited = live && seat.type === "person" && debate.waitingUserIds.includes(seat.id);
-        const thinking = live && seat.type !== "person" && debate.engagedAgentIds.includes(seat.id);
-        const label = waited ? t("row.waitsOn", { name }) : thinking ? t("row.thinking", { name }) : name;
-        return (
-          <li
-            key={`${seat.type}:${seat.id}`}
-            className={named ? "debate-seats__seat" : "debate-table__seat"}
-            data-waited={waited || undefined}
-            title={named ? undefined : label}
-          >
-            {seat.type === "agent" ? (
-              <AgentSigil agentId={seat.id} name={name} size={size} working={thinking} aria-hidden="true" />
-            ) : seat.type === "sector" ? (
-              <SectorMark size={size} working={thinking} />
-            ) : (
-              <Avatar name={name} size={size} aria-hidden="true" />
-            )}
-            <span className={named ? undefined : "vr-visually-hidden"}>{label}</span>
-          </li>
-        );
-      })}
-    </ul>
+  return (debate) => {
+    if (debate.status === "canceled") return t("state.canceled");
+    if (debate.veto !== null) return t("graph.verdictVetoed");
+    if (debate.verdictState?.state === "accepted") return t("graph.verdictAccepted");
+    if (debate.verdictState?.state === "reverted") return t("graph.verdictReverted");
+    return t("graph.verdictPending");
+  };
+}
+
+/** A seat's face: the sector's tile, the agent's sigil or the person's initials. Decorative. */
+export function SeatFace({ seat, directory }: { seat: DebateSpeaker; directory: Directory }) {
+  if (seat.type === "sector") return <Tile tone={sectorTone(seat.id)} icon={Building2} size="sm" />;
+  const name = directory.name(seat);
+  return seat.type === "agent" ? (
+    <AgentSigil agentId={seat.id} name={name} size="sm" aria-hidden="true" />
+  ) : (
+    <Avatar name={name} size="sm" aria-hidden="true" />
   );
 }
 
-/** A sector's mark at a table or on its post: a building where an agent has its sigil and a person a face. */
-export function SectorMark({
-  size = "md",
-  working = false,
+/** A line of a group whose text wraps: a goal, a summary, a list of points. `label` is quiet, above it. */
+export function TextRow({
+  label,
+  tone,
+  children,
+  role,
 }: {
-  size?: "sm" | "md" | "lg";
-  working?: boolean;
+  label?: ReactNode;
+  tone?: "strong" | "muted" | "danger" | "decision";
+  children: ReactNode;
+  role?: "status" | "alert";
 }) {
   return (
-    <span className="debate-sector" data-size={size} data-working={working || undefined} aria-hidden="true">
-      <Building2 size={size === "sm" ? 12 : size === "lg" ? 20 : 16} />
-    </span>
+    <div className="debate-text" data-tone={tone} role={role}>
+      {label !== undefined && <span className="debate-text__label">{label}</span>}
+      <div className="debate-text__body">{children}</div>
+    </div>
+  );
+}
+
+/** The way back from a sub-view to the screen it opened from. */
+export function BackLink<Id extends RouteId>({
+  route,
+  params,
+  search = {},
+  children,
+}: {
+  route: Id;
+  params: ParamsOf<Id>;
+  /** The query string of the screen to go back to; none by default. */
+  search?: Record<string, string>;
+  children: ReactNode;
+}) {
+  return (
+    <AppLink className="debate-back" route={route} params={params} search={search} exact>
+      <Icon icon={ArrowLeft} size="sm" />
+      {children}
+    </AppLink>
+  );
+}
+
+/** The "more" menu of a group or a screen: what is not its one primary action. */
+export function MoreMenu({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="quiet" aria-label={label} icon={<Icon icon={MoreHorizontal} size="sm" />} />
+      </MenuTrigger>
+      <MenuContent align="end">{children}</MenuContent>
+    </Menu>
   );
 }
