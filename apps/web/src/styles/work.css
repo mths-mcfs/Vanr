@@ -662,7 +662,7 @@
     gap: var(--vr-space-2);
   }
 
-  /* The agent's reason can be long: it wraps instead of running out of the group. */
+  /* When, and the agent's reason, can be long: they wrap instead of running out of the group. */
   .work-cal-proposal .vr-row__value {
     flex: 0 1 auto;
     white-space: normal;
@@ -1812,6 +1812,26 @@
 
     .work-cal-form__pair {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* A proposal's row: the face, the title and the action on the first line, who suggests it and
+       when on their own lines under them, wrapped rather than cut. */
+    .work-cal-proposal > .vr-row:first-child {
+      flex-wrap: wrap;
+      row-gap: var(--vr-space-1);
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__trailing {
+      order: 1;
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__detail,
+    .work-cal-proposal > .vr-row:first-child > .vr-row__value {
+      order: 2;
+      flex: 1 1 100%;
+      justify-content: flex-start;
+      white-space: normal;
+      text-align: start;
     }
 
     .work-board {
