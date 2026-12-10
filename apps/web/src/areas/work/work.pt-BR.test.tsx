@@ -27,10 +27,11 @@ test("the board and an issue, in Portuguese", async () => {
   expect(await screen.findByRole("menuitem", { name: "Mostrar canceladas" })).toBeDefined();
   await app.user.keyboard("{Escape}");
   await app.user.click(within(todo).getByRole("link", { name: "Reprint the spring catalogue" }));
-  await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" });
+  await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+  expect(screen.getByText(/^#1, aberta por Ana Beatriz Souza /)).toBeDefined();
   expect(screen.getByRole("region", { name: "Critérios de aceite" })).toBeDefined();
   expect(await screen.findByText(/Ana Beatriz Souza abriu a tarefa/)).toBeDefined();
-  expect(screen.getByRole("region", { name: "Entregar a um agente" })).toBeDefined();
+  expect(screen.getByRole("button", { name: "Entregar a Scout" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Publicar comentário" })).toBeDefined();
 });
 

@@ -397,69 +397,12 @@
     overflow-wrap: anywhere;
   }
 
-  .work-issue__state {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-issue__layout {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(15rem, 20rem);
-    gap: var(--vr-space-8);
-    align-items: start;
-  }
-
-  .work-issue__main {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-6);
-    min-width: 0;
-    max-width: 44rem;
-  }
-
-  .work-issue__side {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    min-width: 0;
-    padding: var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-issue__work {
-    margin: 0;
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-issue__work.is-working {
-    background-color: var(--vr-accent-wash);
-    color: var(--vr-fg);
-  }
-
-  .work-issue__work.is-blocked {
-    background-color: var(--vr-warning-wash);
-    color: var(--vr-fg);
-  }
-
-  .work-issue__ask,
-  .work-issue__links,
   .work-section {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-3);
   }
 
-  .work-issue__links ul,
   .work-checklist {
     display: flex;
     flex-direction: column;
@@ -467,13 +410,6 @@
     margin: 0;
     padding: 0;
     list-style: none;
-  }
-
-  .work-issue__links li {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    overflow-wrap: anywhere;
   }
 
   .work-timeline {
@@ -492,28 +428,211 @@
     color: var(--vr-fg-muted);
   }
 
-  .work-timeline__comment {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
+  /* The identity: the title wraps instead of being cut, the column's control sits quiet beside "more". */
+  .work-issue__identity .vr-identity__name {
+    overflow-wrap: anywhere;
   }
 
-  .work-timeline__who {
-    margin: 0 0 var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .work-issue__identity .vr-identity__trailing {
+    gap: var(--vr-space-1);
   }
 
-  .work-comment {
+  .work-issue__state {
+    width: auto;
+    max-width: 12rem;
+    font-size: var(--vr-text-md);
+  }
+
+  /* The issue that isn't here: one sentence on the sheet, then the way back as a row. */
+  .work-issue__missing {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-2);
+    gap: var(--vr-space-1);
+    margin: 0 4px var(--vr-space-5);
   }
 
-  .work-comment__send {
-    display: flex;
+  .work-issue__lead {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  /* The description is text on the sheet, at reading width, between the identity and the groups. */
+  .work-issue__description {
+    margin: var(--vr-space-6) 4px 0;
+    max-width: 38rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+  }
+
+  .work-issue__quiet,
+  .work-issue__quiet .vr-row__title {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-issue__description .work-issue__quiet {
+    color: var(--vr-fg-subtle);
+  }
+
+  /* A value edited in place reads as the value until it is pointed at or focused. */
+  .work-issue__edit .vr-row__value .vr-control {
+    width: auto;
+    max-width: 14rem;
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-md);
+    text-align: end;
     justify-content: flex-end;
+  }
+
+  .work-issue__edit .vr-row__value .vr-control:hover,
+  .work-issue__edit .vr-row__value .vr-control:focus-visible,
+  .work-issue__edit .vr-row__value .vr-control[data-state="open"] {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-issue__edit .vr-row__value input.vr-control {
+    min-width: 7rem;
+  }
+
+  /* A row whose words are a sentence: it wraps instead of being cut. */
+  .work-issue__note .vr-row__title {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-issue__note code {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  .work-issue__key {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-issue__spark {
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-issue__sessions {
+    margin-top: 1.125rem;
+  }
+
+  .work-issue__link {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .work-issue__link:hover {
+    text-decoration: underline;
+  }
+
+  /* The activity: events as quiet lines, comments as conversation, the person's own on the right. */
+  .work-log {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-log__event {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-log__event:first-child {
+    margin-top: 0;
+  }
+
+  .work-log__event svg {
+    flex: none;
+    align-self: center;
+  }
+
+  .work-log__event time,
+  .work-log__who time {
+    flex: none;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+  }
+
+  .work-log__comment {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: var(--vr-space-5) 4px 0;
+    max-width: 38rem;
+  }
+
+  .work-log__comment:first-child {
+    margin-top: 0;
+  }
+
+  .work-log__who {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-log__text {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .work-log__comment.is-mine {
+    align-self: flex-end;
+    align-items: flex-end;
+    max-width: 30rem;
+  }
+
+  .work-log__comment.is-mine .work-log__text {
+    padding: 10px 15px;
+    border-radius: 18px 18px 6px 18px;
+    background-color: var(--vr-bg-sunken);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  /* The comment box: one raised field with the send button inside it, as in a conversation. */
+  .work-composer {
+    position: relative;
+    margin-top: var(--vr-space-6);
+    border-radius: 20px;
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .work-composer__field {
+    min-height: 4.5rem;
+    padding: var(--vr-space-4) 3.5rem var(--vr-space-4) 1.25rem;
+    border-radius: 20px;
+    background-color: transparent;
+    box-shadow: none;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-lg-lh);
+    resize: none;
+  }
+
+  .work-composer__send {
+    position: absolute;
+    right: var(--vr-space-3);
+    bottom: var(--vr-space-3);
+    border-radius: var(--vr-radius-pill);
   }
 
   /* ---------- written text ---------- */
@@ -1817,10 +1936,6 @@
       grid-auto-columns: auto;
       overflow-x: visible;
     }
-
-    .work-issue__layout {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 }
 
@@ -1840,19 +1955,6 @@
 
   .work-actions--start {
     justify-content: flex-start;
-  }
-
-  .work-stack {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .work-section__head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
   }
 
   .work-error {
@@ -1886,87 +1988,8 @@
     margin: 0;
   }
 
-  /* ---------- the agent's session ---------- */
-
-  .work-session {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-session + .work-session {
-    margin-block-start: var(--vr-space-2);
-  }
-
-  .work-session__head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-session p {
-    margin: 0;
-  }
-
-  .work-session__brief dl {
-    display: grid;
-    gap: var(--vr-space-2);
-    margin: var(--vr-space-2) 0 0;
-  }
-
-  .work-session__brief dt {
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-  }
-
-  .work-session__brief dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .work-session__acts {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .work-session__acts code {
-    font-family: var(--vr-font-mono);
-    font-size: 0.92em;
-  }
-
-  .work-session__text {
-    overflow-wrap: anywhere;
-  }
-
-  .work-session__failed {
-    margin-inline-start: var(--vr-space-2);
-    color: var(--vr-danger);
-  }
-
-  .work-session__older summary {
-    color: var(--vr-fg-muted);
-    cursor: pointer;
-  }
-
   /* ---------- relations, criteria, evidence ---------- */
 
-  .work-relations__list,
-  .work-criteria-edit,
   .work-evidence,
   .work-fields-admin,
   .work-filter__rules {
@@ -1978,59 +2001,67 @@
     list-style: none;
   }
 
-  .work-relations__list li,
-  .work-relations__add,
-  .work-criteria-edit li {
+  /* Adding a blocker: the picker takes the room the buttons leave. */
+  .work-relations__actions {
+    flex-wrap: wrap;
+  }
+
+  .work-relations__add {
     display: flex;
     align-items: center;
     gap: var(--vr-space-2);
+    flex: 1 1 14rem;
+    min-width: 0;
   }
 
-  .work-relations__add > :first-child,
-  .work-criteria-edit li > :first-child {
+  .work-relations__add > :first-child {
     flex: 1 1 auto;
     min-width: 0;
   }
 
-  .work-relation {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .work-relations p {
-    margin: 0;
-  }
-
-  .work-criterion__extra {
+  /* A criterion: its box and words wrap; what the agent said of it sits under them, quiet. */
+  .work-criterion .vr-row__title {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-    padding-inline-start: var(--vr-space-6);
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-criterion--edit .vr-row__title {
+    padding-block: 0;
   }
 
   .work-check {
-    display: inline-flex;
+    display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-1) var(--vr-space-2);
     margin: 0;
-    color: var(--vr-warning-fg);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    padding-inline-start: var(--vr-space-6);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-regular);
   }
 
-  .work-check.is-ok {
+  .work-check svg {
+    flex: none;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-check.is-ok svg {
     color: var(--vr-success-fg);
   }
 
-  .work-check__reason {
+  .work-check__verdict {
     color: var(--vr-fg);
-    overflow-wrap: anywhere;
+  }
+
+  .work-check__by {
+    color: var(--vr-fg-subtle);
   }
 
   .work-evidence__row {
@@ -2049,37 +2080,7 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* ---------- AI boxes: the check and the triage ---------- */
-
-  .work-ai {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-3);
-    background-color: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
-  }
-
-  .work-ai summary,
-  .work-ai h2 {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-2);
-    margin: 0;
-    cursor: pointer;
-  }
-
-  .work-ai p {
-    margin: 0;
-  }
-
   /* ---------- typed fields ---------- */
-
-  .work-fields {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
 
   .work-fields-admin li {
     display: grid;
@@ -2232,28 +2233,23 @@
     box-shadow: var(--vr-shadow-float);
   }
 
-  .work-detail--peek .work-issue__layout {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--vr-space-5);
-  }
-
-  .work-detail--peek .work-issue__side {
-    padding: 0;
-    background: none;
-    box-shadow: none;
-  }
-
-  /* The peek is a card already: what is a card on the page is a well in it. */
-  .work-detail--peek :is(.work-session, .work-timeline__comment) {
+  /* The peek is raised already: its groups sit in it as wells, not as boxes on a box. */
+  .work-detail--peek .vr-group {
     background-color: var(--vr-bg-sunken);
     box-shadow: none;
   }
 
+  .work-detail--peek .work-composer {
+    box-shadow: var(--vr-shadow-well);
+    background-color: var(--vr-bg-sunken);
+  }
+
   .work-detail__actions {
-    display: inline-flex;
+    display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: var(--vr-space-2);
-    margin-inline-start: auto;
+    margin-block-end: var(--vr-space-3);
   }
 
   .work-commands {
