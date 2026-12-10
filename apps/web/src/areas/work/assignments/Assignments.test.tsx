@@ -77,6 +77,15 @@ describe("the assignments", () => {
     await app.user.type(await screen.findByRole("searchbox", { name: "Search assignments" }), "zebra");
     expect(await screen.findByText("No assignment matches.")).toBeDefined();
     expect(screen.queryByRole("list", { name: "Waiting for you" }) === null).toBe(true);
+    expect(screen.queryByText("Done") === null).toBe(true);
+  });
+
+  test("a search finds a closed assignment while the closed ones are folded away", async () => {
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
+    await app.user.type(await screen.findByRole("searchbox", { name: "Search assignments" }), "archive");
+    const closed = await group("Done");
+    expect(closed.getByRole("link", { name: /Archive last year's jobs/ })).toBeDefined();
+    expect(screen.queryByText("No assignment matches.") === null).toBe(true);
   });
 
   test("a list that did not load says so and loads on retry", async () => {

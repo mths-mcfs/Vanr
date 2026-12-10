@@ -53,7 +53,8 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   const closed = useApiQuery(
     "listAssignments",
     { workspaceId, query: { status: "closed", ...(q !== "" && { q }) } },
-    { placeholderData: (previous) => previous, enabled: showClosed },
+    // A search looks in the closed ones too, folded or not.
+    { placeholderData: (previous) => previous, enabled: showClosed || q !== "" },
   );
 
   // The page keeps its one level-1 heading in every state, out of sight: the rows say the rest.
@@ -86,8 +87,14 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   const nothingYet = counts.active + counts.closed === 0 && q === "";
   const waitingIds = new Set(waiting.data.assignments.map((assignment) => assignment.id));
   const running = open.data.assignments.filter((assignment) => !waitingIds.has(assignment.id));
+  const closedOpen = showClosed || q !== "";
+  const closedMatches = closed.data?.assignments ?? [];
+  // The count of closed ones is of all of them, whatever the search: it says whether there is any to wait for.
+  const closedSearched = closed.data !== undefined || counts.closed === 0;
   const nothingMatches =
-    q !== "" && running.length === 0 && waitingIds.size === 0 && (closed.data?.assignments.length ?? 0) === 0;
+    q !== "" && running.length === 0 && waitingIds.size === 0 && closedSearched && closedMatches.length === 0;
+  const closedShown =
+    counts.closed > 0 && !(q !== "" && closed.data !== undefined && closedMatches.length === 0);
   const add = (
     <Button variant="primary" icon={<Plus size={16} />} onClick={() => setCreating(true)}>
       {t("asg.new")}
@@ -136,9 +143,9 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
               {rows(waiting.data.assignments, true)}
             </Group>
           )}
-          {counts.closed > 0 && (
-            <Group label={t("asg.group.closed")} list={showClosed && closed.data !== undefined}>
-              {!showClosed ? (
+          {closedShown && (
+            <Group label={t("asg.group.closed")} list={closedOpen && closed.data !== undefined}>
+              {!closedOpen ? (
                 <Row
                   title={t("asg.closed.show", { count: counts.closed })}
                   trailing="chevron"
@@ -155,7 +162,7 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
                   <PartLoading />
                 )
               ) : (
-                rows(closed.data.assignments, false)
+                rows(closedMatches, false)
               )}
             </Group>
           )}
