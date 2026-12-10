@@ -352,16 +352,19 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       // Still one send after the whole burst settled.
       expect(await sent()).toHaveLength(1);
 
-      // The Desk shows the reply and the run it started.
+      // The Desk shows the reply and the run it started, and its details name the sector it belongs to.
       await page.goto(`/workspace/${workspace.id}/desk/${conversationId}`);
-      const chips = page.getByRole("list", { name: t("desk", "chips.label") });
+      const chips = page.getByRole("list", { name: t("desk", "state.label") });
       await expect(
         chips.getByText(
-          t("desk", "chips.process", { name: PROCESS, status: t("desk", "chips.run.waiting") }),
+          t("desk", "state.process", { name: PROCESS, status: t("desk", "state.run.waiting") }),
         ),
       ).toBeVisible();
-      await expect(chips.getByText(t("desk", "chips.sector", { name: "Commercial" }))).toBeVisible();
       await expect(page.getByText(server.reply).first()).toBeVisible();
+      await page.getByRole("button", { name: t("desk", "stream.details") }).click();
+      const details = page.getByRole("dialog", { name: t("desk", "details.title") });
+      await expect(details.getByRole("heading", { name: "Commercial" })).toBeVisible();
+      await page.keyboard.press("Escape");
 
       // Decisions: the process's question waits for the owner, who approves it and writes the rule into the FAQ.
       await page.goto(`/workspace/${workspace.id}/decisions`);
@@ -427,7 +430,7 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       await page.goto(`/workspace/${workspace.id}/desk/${conversationId}`);
       await expect(
         chips.getByText(
-          t("desk", "chips.process", { name: PROCESS, status: t("desk", "chips.run.succeeded") }),
+          t("desk", "state.process", { name: PROCESS, status: t("desk", "state.run.succeeded") }),
         ),
       ).toBeVisible();
     } finally {
