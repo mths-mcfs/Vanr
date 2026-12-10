@@ -256,13 +256,12 @@ test("a Base row that breaks a watched premise challenges the official page and 
   await expect(page.getByText(t("decisions", "premise.title"))).toBeVisible();
   await expect(page.getByText(/= 30 \(expected <= 10\)/)).toBeVisible();
 
-  const answer = page.getByRole("region", { name: t("decisions", "answer.title") });
-  await answer.getByRole("radio", { name: t("decisions", "preset.update_page"), exact: true }).click();
+  const answer = page.getByRole("group", { name: t("decisions", "answer.title") });
   await answer
     .getByRole("textbox", { name: t("decisions", "answer.note") })
     .fill("Spring promo exceeded the 10% cap; bring it back within policy.");
-  await answer.getByRole("button", { name: t("decisions", "answer.submit") }).click();
-  const outcome = page.getByRole("region", { name: t("decisions", "outcome.title") });
+  await answer.getByRole("button", { name: t("decisions", "act.update_page"), exact: true }).click();
+  const outcome = page.getByRole("group", { name: t("decisions", "outcome.title") });
   await expect(outcome.getByText(t("decisions", "preset.update_page"))).toBeVisible();
   await expect(
     page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),

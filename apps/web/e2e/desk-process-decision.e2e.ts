@@ -368,12 +368,11 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       await page.getByRole("link", { name: QUESTION }).click();
       await expect(page.getByRole("heading", { level: 1, name: QUESTION })).toBeVisible();
       await expect(page.getByText(t("decisions", "kind.process_ask"))).toBeVisible();
-      const answer = page.getByRole("region", { name: t("decisions", "answer.title") });
-      await answer.getByRole("radio", { name: "approve", exact: true }).click();
+      const answer = page.getByRole("group", { name: t("decisions", "answer.title") });
       await answer.getByRole("textbox", { name: t("decisions", "answer.note") }).fill("Annual contract.");
-      const capture = answer.getByRole("group", { name: t("decisions", "capture.title") });
+      const capture = page.getByRole("group", { name: t("decisions", "capture.title") });
       await capture
-        .getByRole("checkbox", { name: new RegExp(literal(t("decisions", "capture.wiki"))) })
+        .getByRole("switch", { name: new RegExp(literal(t("decisions", "capture.wiki"))) })
         .click();
       await capture.getByRole("radio", { name: t("decisions", "wiki.target.existing") }).click();
       await capture.getByRole("combobox", { name: t("decisions", "wiki.page") }).click();
@@ -381,8 +380,9 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const text = capture.getByRole("textbox", { name: t("decisions", "wiki.body") });
       await expect(text).toHaveValue(FAQ_BODY);
       await text.fill(`${RULE}\n\n${FAQ_BODY}`);
-      await answer.getByRole("button", { name: t("decisions", "answer.submit") }).click();
-      const outcome = page.getByRole("region", { name: t("decisions", "outcome.title") });
+      // The process's options are the answers: pressing one decides, with the note and the page.
+      await answer.getByRole("button", { name: "approve", exact: true }).click();
+      const outcome = page.getByRole("group", { name: t("decisions", "outcome.title") });
       await expect(outcome.getByText(t("decisions", "outcome.wiki"))).toBeVisible();
 
       // After a reload the decision is still closed, with the page it wrote: it came from the server.
