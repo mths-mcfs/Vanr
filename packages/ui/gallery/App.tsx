@@ -72,6 +72,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
+import { BlocksSection } from "./BlocksSection.tsx";
 import { type Copy, copy, type Locale } from "./copy/index.ts";
 import { Section } from "./Section.tsx";
 import { SectorsSection } from "./SectorsSection.tsx";
@@ -224,6 +225,7 @@ function ComponentsPage({ t }: { t: Copy }) {
         <h1>{t.chrome.pageNames.components}</h1>
         <p>{t.chrome.pageIntro}</p>
       </div>
+      <BlocksSection t={t} />
       <TypeSection t={t} />
       <ButtonsSection t={t} />
       <FieldsSection t={t} />
@@ -263,6 +265,7 @@ function ButtonsSection({ t }: { t: Copy }) {
         <Button variant="primary" icon={<Icon icon={Send} />}>
           {t.buttonLabels.sendMessage}
         </Button>
+        <Button variant="quiet">{t.buttonLabels.cancel}</Button>
         <Button>{t.buttonLabels.cancel}</Button>
         <Button variant="ghost" icon={<Icon icon={Archive} />}>
           {t.buttonLabels.archiveThread}
@@ -884,7 +887,7 @@ function pointer(state: Column): { "data-gallery-state"?: string } {
 }
 
 function StatesPage({ t }: { t: Copy }) {
-  const buttonRow = (variant: "primary" | "secondary" | "ghost" | "danger"): Row => ({
+  const buttonRow = (variant: "primary" | "quiet" | "secondary" | "ghost" | "danger"): Row => ({
     name: `Button ${variant}`,
     render: (state) =>
       state === "error" ? null : (
@@ -901,6 +904,7 @@ function StatesPage({ t }: { t: Copy }) {
 
   const rows: Row[] = [
     buttonRow("primary"),
+    buttonRow("quiet"),
     buttonRow("secondary"),
     buttonRow("ghost"),
     buttonRow("danger"),
