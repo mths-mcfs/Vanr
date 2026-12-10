@@ -1,8 +1,8 @@
 // What the agents area shares: what the signed-in person may do with an agent, the limits the server
-// checks, the roles, and the small blocks every agent screen draws (a titled section, its loading and
-// failed states, the toast a change leaves).
-import { type Agent, type AgentRole, can, type Role, type RunStatus } from "@vanr/contract";
-import { Button, ErrorState, Skeleton, useToast, type WorkStatus } from "@vanr/ui";
+// checks, the roles, and the small blocks every part of the agent's place draws (a titled group, its loading
+// and failed states, the toast a change leaves).
+import { type Agent, type AgentRole, can, type Role } from "@vanr/contract";
+import { Button, ErrorState, Group, GroupLabel, Skeleton, useToast } from "@vanr/ui";
 import type { ReactNode } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -33,17 +33,6 @@ export const ROLES = [
   "people",
   "custom",
 ] as const satisfies readonly AgentRole[];
-
-/** How a run's status reads in a badge. */
-export const RUN_BADGE: Record<RunStatus, WorkStatus> = {
-  queued: "paused",
-  running: "running",
-  paused_for_approval: "awaiting-approval",
-  paused_for_input: "awaiting-reply",
-  done: "done",
-  failed: "failed",
-  canceled: "paused",
-};
 
 export type AgentRights = {
   role: Role;
@@ -81,7 +70,10 @@ export function useAgentRights(
   };
 }
 
-/** A block of a screen with its own heading, and an optional line under it. */
+/**
+ * A titled part of the agent's place: the quiet label above a raised group that holds a form or a list,
+ * and an optional line that explains it at the top of the group.
+ */
 export function Section({
   title,
   help,
@@ -95,14 +87,16 @@ export function Section({
 }) {
   return (
     <section className="agent-section" aria-label={title}>
-      <header className="agent-section__head">
-        <div>
-          <h2 className="page__heading">{title}</h2>
-          {help !== undefined && <p className="page__muted">{help}</p>}
-        </div>
-        {action}
-      </header>
-      {children}
+      <GroupLabel>{title}</GroupLabel>
+      <Group list={false} className="agent-section__box">
+        {(help !== undefined || action !== undefined) && (
+          <div className="agent-section__head">
+            {help !== undefined && <p className="agent-section__help">{help}</p>}
+            {action}
+          </div>
+        )}
+        <div className="agent-section__body">{children}</div>
+      </Group>
     </section>
   );
 }

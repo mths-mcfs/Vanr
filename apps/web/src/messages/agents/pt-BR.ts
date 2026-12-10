@@ -7,12 +7,23 @@ export default {
 
   "team.working": "Em atividade",
   "team.someAgent": "Um agente",
-  "principal.badge": "Agente Principal",
   "principal.none": "Este espaço de trabalho ainda não tem Agente Principal.",
-  "sectors.open": "Abrir setores",
+  "principal.sentence": "Agente principal. Conversa com você, monta os setores e despacha o trabalho.",
+  "place.back": "Voltar para {name}",
+  "place.more": "Memória e trabalho",
+  "place.monthRuns": { one: "{count} execução este mês", other: "{count} execuções este mês" },
+  "may.label": "{name} pode, sem pedir sua decisão",
+  "may.commands": "Rodar comandos e gravar arquivos na máquina dele",
+  "limits.label": "Limites",
+  "limits.budget": "Orçamento de {month}",
+  "limits.of": "de {budget}",
+  "limits.spoken": "{spent} de {budget}",
+  "limits.where": "Onde o trabalho roda",
+  "limits.where.none": "Em lugar nenhum ainda",
+  "limits.where.cloud": "Na nuvem",
+  "limits.where.runner": "Num runner",
 
   "card.role": "Função",
-  "card.message": "Conversar com {name}",
 
   "role.assistant": "Assistente",
   "role.support": "Suporte",
@@ -94,9 +105,7 @@ export default {
 
   "profile.title": "Agente",
   "profile.failed": "Não foi possível carregar o agente",
-  "profile.tabs": "Seções do agente",
   "profile.archived": "Este agente está arquivado: ele não responde mais e nada aqui pode mudar.",
-  "profile.testModel": "Modelo de teste",
   "profile.privateDrafts": {
     one: "Um rascunho privado está sendo escrito para alguém. Só quem pediu o vê até publicá-lo.",
     other:
@@ -104,22 +113,8 @@ export default {
   },
   "profile.stopPrivateDrafts": "Parar",
   "profile.privateDraftsStopped": "Parado",
-  "tab.overview": "Visão geral",
-  "tab.instructions": "Instruções",
-  "tab.lab": "Laboratório",
-  "tab.model": "Modelo",
-  "tab.skills": "Skills",
-  "tab.activity": "Atividade",
-  "tab.settings": "Configurações",
-  "overview.month": "Este mês",
-  "overview.runs": "Execuções",
-  "overview.spent": "Gasto",
-  "overview.budget": "Orçamento",
-  "overview.budgetBySectors": "Os orçamentos operacionais ficam nos setores.",
-  "overview.forYou": "Recentemente",
-  "overview.forYouEmpty": "Nada aguardando e nada feito recentemente.",
+  "overview.forYou": "Esperando você",
   "overview.forYouFailed": "Não foi possível carregar o que o agente fez recentemente",
-  "overview.approvals": { one: "{count} aprovação aguardando", other: "{count} aprovações aguardando" },
   "waiting.approval": "Aprovação",
   "waiting.memory_review": "Revisão de memória",
   "waiting.proposal": "Proposta",
@@ -141,6 +136,8 @@ export default {
   "instructions.discard": "Cancelar",
   "instructions.save": "Salvar instruções",
   "instructions.saved": "Instruções salvas",
+  "instructions.edited": "Editadas {when}",
+  "instructions.blank": "Ainda não escritas",
   "history.title": "Histórico",
   "history.help": "Cada versão, quem escreveu e por quê. Voltar a uma versão cria uma nova.",
   "history.failed": "Não foi possível carregar o histórico",
@@ -173,6 +170,7 @@ export default {
   "lab.archivedBody": "Os casos de teste e as rodadas ficam como estavam. Nada roda de novo aqui.",
   "lab.needCase": "Adicione um caso de teste para rodar.",
   "lab.cases": "Casos de teste",
+  "lab.title": "Laboratório",
   "lab.casesHelp": "Pedidos e o que cada resposta deve ou não deve dizer.",
   "lab.casesFailed": "Não foi possível carregar os casos de teste",
   "lab.casesEmpty": "Nenhum caso de teste ainda. Adicione um abaixo.",
@@ -209,11 +207,12 @@ export default {
   "lab.errored": "Sem resposta ({code})",
 
   "model.title": "Modelo",
+  "model.testValue": "Modelo de teste",
   "model.help": "O modelo que o Vanr chama para responder pelo agente.",
   "model.failed": "Não foi possível carregar o modelo",
-  "model.field": "Modelo",
   "model.testModel":
     "Nenhuma chave de modelo foi configurada, então o modelo de teste responde por enquanto.",
+  "model.field": "Modelo",
   "model.adminOnly": "Só admins mudam o modelo.",
   "model.pick": "Escolha um modelo",
   "model.onRunner": "Ele responde pelo {harness} num runner. Escolha um modelo para o Vanr chamá-lo direto.",
@@ -223,10 +222,8 @@ export default {
   "harness.kind.codex": "Codex",
 
   "agentSkills.title": "Skills",
-  "agentSkills.help": "O que o agente pode usar do catálogo do espaço de trabalho.",
   "agentSkills.failed": "Não foi possível carregar as skills",
   "agentSkills.empty": "O espaço de trabalho ainda não tem skills",
-  "agentSkills.emptyBody": "Escreva uma, importe uma do GitHub ou salve uma execução como skill.",
   "agentSkills.on": "{name} está ligada para este agente",
   "agentSkills.off": "{name} está desligada para este agente",
 
@@ -234,7 +231,6 @@ export default {
   "activity.help": "As execuções mais recentes do agente, da mais nova para a mais antiga.",
   "activity.failed": "Não foi possível carregar a atividade",
   "activity.empty": "Nenhuma execução ainda",
-  "activity.emptyBody": "Mencione o agente em um canal e o trabalho dele aparece aqui.",
   "activity.noTitle": "Uma execução",
   "saveSkill.action": "Salvar como skill",
   "saveSkill.title": "Salvar esta execução como skill",
@@ -309,8 +305,9 @@ export default {
   "skill.save": "Salvar",
   "skill.saved": "{name} foi salva",
 
-  "settings.title": "Configurações",
+  "settings.title": "Nome e rosto",
   "settings.ownerOnly": "Como responsável, você muda a aparência e quem pode conversar com ele.",
+  "settings.handle": "Mencionado como @{handle}",
   "settings.save": "Salvar configurações",
   "settings.unsaved": "Alterações não salvas",
   "settings.saved": "Configurações salvas",
@@ -332,14 +329,9 @@ export default {
   "error.memory_review.decided": "Esta revisão já foi decidida.",
   "error.memory_review.same_path":
     "Duas memórias não podem ficar ativas no mesmo caminho de arquivo. Substitua a antiga ou recuse esta mudança.",
-  "tab.memory": "Memória",
-  "tab.environment": "Ambiente",
 
   "memory.title": "Memória",
-  "memory.pageTitle": "Memória de {name}",
   "memory.help": "O que o agente guarda entre as conversas.",
-  "memory.open": "Abrir a página de memória",
-  "memory.back": "Voltar para {name}",
   "memory.failed": "Não foi possível carregar a memória",
   "memory.search": "Buscar na memória",
   "memory.tab.known": "Registradas ({count})",
@@ -349,6 +341,7 @@ export default {
   "memory.empty.learned": "Nada aprendido ainda.",
   "memory.empty.archived": "Nada guardado.",
   "memory.noMatch": "Nada aqui corresponde a “{query}”.",
+  "memory.showArchived": { one: "Mostrar {count} nota guardada", other: "Mostrar {count} notas guardadas" },
   "memory.kind.fact": "Fato",
   "memory.kind.decision": "Decisão",
   "memory.kind.lesson": "Lição",
@@ -439,23 +432,15 @@ export default {
   "approval.help":
     "Quando os comandos e as escritas de arquivo do agente esperam uma pessoa. As mudanças esperam você salvar.",
   "approval.failed": "A aprovação de comandos não carregou",
-  "approval.mode": "Quando uma pessoa aprova",
-  "approval.mode.manual": "Manual",
-  "approval.mode.auto": "Auto",
-  "approval.modeHint.manual":
-    "Todo comando e escrita de arquivo de {name} espera uma pessoa, menos o que uma regra permite.",
-  "approval.modeHint.auto":
-    "{name} roda sozinho dentro do sandbox. Uma pessoa aprova uma exclusão que o leitor de comandos reconhece, o que não dá para ler sem rodar e o que uma regra mandar perguntar.",
   "approval.workspaceRequires":
-    "O espaço de trabalho exige aprovação de todo comando: vale o Manual, o que quer que esteja escolhido aqui.",
-  "approval.noSandbox":
-    "O sandbox deste runner está desligado. Sem ele, o Auto pede uma pessoa para todo comando.",
+    "O espaço de trabalho exige aprovação de todo comando: todos esperam uma pessoa.",
+  "approval.noSandbox": "O sandbox deste runner está desligado. Sem ele, todo comando espera uma pessoa.",
   "approval.sandboxUnavailable":
-    "Este runner não consegue rodar um sandbox na máquina dele. Sem ele, o Auto pede uma pessoa para todo comando.",
+    "Este runner não consegue rodar um sandbox na máquina dele. Sem ele, todo comando espera uma pessoa.",
   "approval.deleteAlways":
-    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, em qualquer modo e mesmo com uma regra que permita. Num runner sem sandbox, use o Manual para ter controle total.",
+    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, mesmo com uma regra que permita. Num runner sem sandbox, desligue os comandos sem pedir para ter controle total.",
   "approval.deleteAlwaysScreen":
-    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, em qualquer modo e mesmo com uma regra que permita. Num runner sem sandbox, use o Manual para ter controle total. O controle de tela está ligado: cliques e digitação na tela do computador na nuvem seguem só o modo, então no Auto rodam sem uma pessoa, e as regras não valem para eles.",
+    "Uma exclusão que o leitor de comandos reconhece pede uma pessoa, mesmo com uma regra que permita. Num runner sem sandbox, desligue os comandos sem pedir para ter controle total. O controle de tela está ligado: cliques e digitação na tela do computador na nuvem seguem só essa chave, então enquanto ela está ligada rodam sem uma pessoa, e as regras não valem para eles.",
   "approval.rules": "Regras",
   "approval.noRules":
     "Nenhuma regra. Uma regra de comando vale para o começo de um comando (git push). Uma regra de pasta vale só para os arquivos que o agente grava (dist/release), não para os comandos nem para as leituras dele.",

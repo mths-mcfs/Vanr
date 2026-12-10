@@ -3,7 +3,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { type App, newServer, renderApp } from "../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/agents";
-const lab = (agentId: string) => `${PATH}/${agentId}?tab=lab`;
+const lab = (agentId: string) => `${PATH}/${agentId}?view=lab`;
 
 async function addCase(app: App, input: string, must: string, mustNot = "") {
   await app.user.type(screen.getByLabelText("Prompt"), input);
