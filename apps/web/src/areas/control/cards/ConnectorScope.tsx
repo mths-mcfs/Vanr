@@ -5,9 +5,10 @@
 // permissions are listed for whoever wants to check them.
 import { useApiMutation } from "@vanr/client/react";
 import { can, type MessageMeta } from "@vanr/contract";
-import { AgentSigil, Button, StatusBadge } from "@vanr/ui";
+import { Button, Group, GroupActions, IdentityRow, Row } from "@vanr/ui";
+import { KeyRound } from "lucide-react";
 import { useMessages } from "../../../i18n/react.tsx";
-import { type Directory, type Me, mayManageAgents, useOutcome } from "../shared.tsx";
+import { type Directory, Line, type Me, mayManageAgents, SourceTile, useOutcome } from "../shared.tsx";
 
 export type ScopeCard = NonNullable<MessageMeta["connectorScope"]>;
 
@@ -49,33 +50,33 @@ export function ConnectorScopeCard({
     );
 
   return (
-    <section className="control-card" data-open={pending || undefined} aria-label={title}>
-      <header className="approval__head">
-        <AgentSigil agentId={agentId} name="" aria-hidden="true" size="sm" />
-        <span className="approval__asks">{title}</span>
-        <StatusBadge
-          status={pending ? "awaiting-approval" : "done"}
-          label={pending ? t("scope.pending") : t("scope.granted")}
-        />
-      </header>
-      <p className="control-card__text">{t("scope.body", { tool: card.tool })}</p>
+    <Group role="region" aria-label={title} className="control-compact" data-open={pending || undefined}>
+      <IdentityRow
+        tile={<SourceTile agentId={agentId} icon={KeyRound} size="sm" />}
+        name={title}
+        nameAs="p"
+        description={t("scope.body", { tool: card.tool })}
+        value={pending ? t("scope.pending") : t("scope.granted")}
+        valueTone={pending ? "decision" : "muted"}
+      />
       {card.scopes.length > 0 && (
-        <p className="control-note">
-          {t("scope.scopes")}: <code>{card.scopes.join(" ")}</code>
-        </p>
+        <Row
+          kind="property"
+          className="control-fact"
+          title={t("scope.scopes")}
+          value={<code>{card.scopes.join(" ")}</code>}
+        />
       )}
       {pending &&
         (mayGrant ? (
-          <div className="approval__actions">
+          <GroupActions>
             <Button variant="primary" loading={grant.isPending} onClick={onGrant}>
               {t("scope.grant")}
             </Button>
-          </div>
+          </GroupActions>
         ) : (
-          <p className="control-note">
-            {t(card.owner === "workspace" ? "scope.askAdmin" : "scope.askOwner")}
-          </p>
+          <Line>{t(card.owner === "workspace" ? "scope.askAdmin" : "scope.askOwner")}</Line>
         ))}
-    </section>
+    </Group>
   );
 }

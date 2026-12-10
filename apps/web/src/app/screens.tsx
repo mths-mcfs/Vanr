@@ -10,28 +10,18 @@ import { ROUTES, type RouteId } from "../routes.ts";
 
 const PRODUCT = "Vanr";
 
-type TitleScope = { scope?: string; onTitle?: (title: string) => void };
+type TitleScope = { scope?: string };
 const TitleScopeContext = createContext<TitleScope>({});
 
-/**
- * Everything under it is titled "<screen> | <scope> | Vanr": the frame scopes its screens to the workspace.
- * `onTitle` hears what the open screen calls itself, for its tab.
- */
-export function TitleScopeProvider({
-  scope,
-  onTitle,
-  children,
-}: Required<TitleScope> & { children: ReactNode }) {
-  const value = useMemo(() => ({ scope, onTitle }), [scope, onTitle]);
+/** Everything under it is titled "<screen> | <scope> | Vanr": the frame scopes its screens to the workspace. */
+export function TitleScopeProvider({ scope, children }: Required<TitleScope> & { children: ReactNode }) {
+  const value = useMemo(() => ({ scope }), [scope]);
   return <TitleScopeContext.Provider value={value}>{children}</TitleScopeContext.Provider>;
 }
 
 /** Names the browser tab after the screen. The screen is the only one that sets it. */
 export function useDocumentTitle(title: string | undefined): void {
-  const { scope, onTitle } = useContext(TitleScopeContext);
-  useEffect(() => {
-    if (title !== undefined && title !== "") onTitle?.(title);
-  }, [title, onTitle]);
+  const { scope } = useContext(TitleScopeContext);
   useEffect(() => {
     const parts = [title, scope, PRODUCT].filter((part) => part !== undefined && part !== "");
     document.title = parts.join(" | ");

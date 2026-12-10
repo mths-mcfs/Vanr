@@ -29,11 +29,13 @@ test("o perfil e o laboratório, em português", async () => {
 });
 
 test("as skills, em português", async () => {
-  await renderApp({ path: `${BASE}/skills`, signedInAs: "usr_jonas", languages });
-  await screen.findByRole("heading", { level: 1, name: "Skills" });
-  expect(screen.getByText("Do GitHub")).toBeDefined();
+  const app = await renderApp({ path: `${BASE}/skills`, signedInAs: "usr_jonas", languages });
+  const list = await screen.findByRole("list", { name: "Skills" });
+  expect(within(list).getByRole("switch", { name: "Release notes" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Adicionar uma skill" })).toBeDefined();
-  expect(screen.getByRole("button", { name: "Baixar Release notes como SKILL.md" })).toBeDefined();
+  await app.user.click(within(list).getByRole("link", { name: "Invoice check" }));
+  expect(await screen.findByText("De onde veio")).toBeDefined();
+  expect(screen.getByRole("button", { name: "Mais ações" })).toBeDefined();
 });
 
 test("memória e ambiente, em português", async () => {
@@ -52,8 +54,8 @@ test("memória e ambiente, em português", async () => {
 test("runners e pareamento, em português", async () => {
   await renderApp({ path: `${BASE}/settings/runners`, signedInAs: "usr_iris", languages });
   const list = await screen.findByRole("list", { name: "Runners" });
-  expect(list.textContent).toContain("Pareado por Ana Beatriz Souza");
   expect(list.textContent).toContain("Conectado");
+  expect(screen.getByRole("button", { name: "Conectar uma máquina" })).toBeDefined();
 });
 
 test("o pareamento por código, em português", async () => {

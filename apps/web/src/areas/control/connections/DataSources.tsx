@@ -1,24 +1,21 @@
-// The Data sources section of the settings: the mailboxes and the customer databases agents may reach.
-// A hosted mail sign-in comes back with its outcome in the address (through the Connectors section,
-// where the server sends it), which is said once and cleared. Only someone who may configure the
-// workspace opens this section.
+// The Data sources section of the settings: the mailboxes and the customer databases the agent may
+// reach, each a group of its own, then what can be connected as one group of rows. A hosted mail sign-in
+// comes back with its outcome in the address (through the Connectors section, where the server sends
+// it), which is said once and cleared. Only someone who may configure the workspace opens this section.
 import { useToast } from "@vanr/ui";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { Databases } from "./Databases.tsx";
-import { MailAccounts } from "./Mail.tsx";
+import { useDatabases } from "./Databases.tsx";
+import { useMailAccounts } from "./Mail.tsx";
+import { Layout } from "./shared.tsx";
 
 export function DataSourcesSection() {
   const { workspaceId } = useRouteParams("settings");
-  return (
-    <>
-      <MailBack workspaceId={workspaceId} />
-      <MailAccounts workspaceId={workspaceId} />
-      <Databases workspaceId={workspaceId} />
-    </>
-  );
+  const offersId = useId();
+  const parts = [useMailAccounts(workspaceId, offersId), useDatabases(workspaceId, offersId)];
+  return <Layout parts={parts} offersId={offersId} before={<MailBack workspaceId={workspaceId} />} />;
 }
 
 export const MailReturn = z.object({

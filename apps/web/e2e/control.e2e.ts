@@ -63,9 +63,7 @@ test.describe("the control center", () => {
     });
     await expect(card).toBeVisible({ timeout: 30_000 });
     await expect(card.getByText("The press is back online.")).toBeVisible();
-    await expect(
-      card.getByRole("img", { name: t("control", "effect.scale", { label: t("control", "effect.K2") }) }),
-    ).toBeVisible();
+    await expect(card.getByText(t("control", "effect.K2"))).toBeVisible();
 
     // Approve: the card says who approved, and the run carries it out.
     await card.getByRole("button", { name: t("control", "allow.send") }).click();
@@ -90,7 +88,11 @@ test.describe("the control center", () => {
 
     // After a reload the decision and the cancel are still there: they came from the server.
     await page.reload();
-    await page.getByRole("tab", { name: t("control", "filter.decided") }).click();
+    // The page's own link: the shell's column has one to the decisions already made, with a name like it.
+    await page
+      .getByRole("main")
+      .getByRole("link", { name: t("control", "approvals.decided") })
+      .click();
     const decided = page.getByRole("article", {
       name: t("control", "title.post_message", { channel: "#announce" }),
     });
@@ -121,6 +123,6 @@ test.describe("the control center", () => {
     await expect(card).toBeVisible({ timeout: 30_000 });
     await expect(card.getByText(t("control", "card.waitingFor", { name: owner.name }))).toBeVisible();
     await expect(card.getByRole("button", { name: t("control", "allow.send") })).toHaveCount(0);
-    await expect(card.getByRole("checkbox")).toHaveCount(0);
+    await expect(card.getByRole("switch")).toHaveCount(0);
   });
 });

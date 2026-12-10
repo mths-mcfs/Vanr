@@ -1,5 +1,5 @@
-// The Drive as a person uses it: the list and its filters, uploads in parts, the preview with its
-// history and versions, the trash, and changes made elsewhere showing up without a reload.
+// The Drive as a person uses it: the list and its filters, the thumbnails, uploads in parts, the preview
+// with its history and versions, the trash, and changes made elsewhere showing up without a reload.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -7,39 +7,63 @@ import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/files";
 const list = () => screen.findByRole("list", { name: "Files" });
+/** The name of each file, in the list's order: the first words of each row. */
 const names = async () =>
   within(await list())
     .getAllByRole("listitem")
-    .map((item) => within(item).getAllByRole("button")[0]?.textContent);
+    .map((item) => within(item).getAllByText(/./)[0]?.textContent);
+/** A row opens with the file's name; its date and kind follow in the same button. */
+const opener = (name: string) => new RegExp(`^${name.replaceAll(".", "\\.")}`);
 const card = async (name: string) => {
   const items = within(await list()).getAllByRole("listitem");
-  const found = items.find((item) => within(item).queryByRole("button", { name }) !== null);
+  const found = items.find((item) => within(item).queryByRole("button", { name: opener(name) }) !== null);
   if (found === undefined) throw new Error(`no file named ${name}`);
   return found;
+};
+const filterBy = async (
+  app: { user: { click: (element: Element) => Promise<void> } },
+  current: RegExp,
+  choice: string,
+) => {
+  await app.user.click(screen.getByRole("button", { name: current }));
+  await app.user.click(await screen.findByRole("menuitemradio", { name: choice }));
 };
 const picked = (name: string, size: number, type = "text/plain") =>
   new File([new Uint8Array(size)], name, { type, lastModified: 1 });
 
 describe("the Drive", () => {
-  test("lists every file with its kind, version, maker, origin and last change", async () => {
+  test("lists every file as a row: its name, who changed it and when, its kind and version", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Files" });
     expect(await names()).toEqual(["field-notes.txt", "Release plan", "Budget"]);
     const notes = await card("field-notes.txt");
     expect(notes.textContent).toContain("File, version 1");
-    expect(notes.textContent).toContain("Scout");
-    expect(notes.textContent).toContain("#design");
-    expect(notes.textContent).toContain("yesterday");
-    expect((await card("Release plan")).textContent).toContain("Only in Files");
+    expect(notes.textContent).toContain("Scout, yesterday");
+    expect((await card("Release plan")).textContent).toContain("Document, version 2");
+    expect(screen.getByRole("button", { name: "Upload files" })).toBeDefined();
     expect(document.title).toBe("Files | Birchwood Labs | Vanr");
+  });
+
+  test("a new document and the trash are in the more menu", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await list();
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "New document" }));
+    expect(await screen.findByRole("dialog", { name: "New document" })).toBeDefined();
+    await app.user.keyboard("{Escape}");
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Trash" }));
+    expect(await screen.findByRole("list", { name: "Deleted files" })).toBeDefined();
+    expect(app.address()).toBe(`${PATH}?trash=1`);
   });
 
   test("filters by who made a file and by kind, and says when nothing is left", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await list();
-    await app.user.click(screen.getByRole("button", { name: "Agents" }));
+    await filterBy(app, /^Filter$/, "The agent");
     expect(await names()).toEqual(["field-notes.txt"]);
-    await app.user.click(screen.getByRole("button", { name: "Table" }));
+    await filterBy(app, /^The agent$/, "Table");
+    expect(screen.getByRole("button", { name: "The agent, Table" })).toBeDefined();
     expect(await screen.findByText("No file matches these filters")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(await names()).toEqual(["field-notes.txt", "Release plan", "Budget"]);
@@ -50,21 +74,24 @@ describe("the Drive", () => {
     await list();
     await app.user.type(screen.getByRole("searchbox", { name: "Search files by name" }), "ink");
     expect(await screen.findByText("No file matches these filters")).toBeDefined();
-    const inside = await screen.findByRole("region", { name: "Found inside files" });
-    await app.user.click(within(inside).getByRole("button", { name: "field-notes.txt" }));
+    const inside = await screen.findByRole("list", { name: "Found inside files" });
+    await app.user.click(within(inside).getByRole("button", { name: opener("field-notes.txt") }));
     await screen.findByRole("dialog", { name: "field-notes.txt" });
     expect(app.address()).toBe(`${PATH}?file=fil_notes`);
   });
 
-  test("the list or the grid: the choice is kept for the next visit", async () => {
+  test("rows by default, thumbnails on request: the choice is kept for the next visit", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await list();
-    await app.user.click(screen.getByRole("button", { name: "List" }));
-    expect(screen.getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
+    const thumbnails = () => screen.getByRole("button", { name: "Show thumbnails" });
+    expect(thumbnails().getAttribute("aria-pressed")).toBe("false");
+    await app.user.click(thumbnails());
+    expect(thumbnails().getAttribute("aria-pressed")).toBe("true");
+    expect(await names()).toEqual(["field-notes.txt", "Release plan", "Budget"]);
     app.unmount();
     await renderApp({ path: PATH, signedInAs: "usr_ana", store: app.runtime.store });
     await list();
-    expect(screen.getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
+    expect(thumbnails().getAttribute("aria-pressed")).toBe("true");
   });
 
   test("loading, failed with a retry that works, and empty", async () => {
@@ -104,7 +131,7 @@ describe("the Drive", () => {
     await waitFor(async () => expect(await names()).toContain("press.txt"));
     expect(await names()).toContain("ink.txt");
     await app.user.click(screen.getByRole("button", { name: "Clear finished" }));
-    expect(screen.queryByRole("list", { name: "Uploads" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Uploads" }) === null).toBe(true);
   });
 
   test("a file over 1 GB is refused before anything is sent", async () => {
@@ -267,7 +294,9 @@ describe("the Drive's uploads when the network or the session fails", () => {
     await screen.findByRole("dialog", { name: "field-notes.txt" });
     await app.user.keyboard("{Escape}");
     await app.user.type(screen.getByRole("searchbox", { name: "Search files by name" }), "field");
-    await app.user.click(await within(await list()).findByRole("button", { name: "field-notes.txt" }));
+    await app.user.click(
+      await within(await list()).findByRole("button", { name: opener("field-notes.txt") }),
+    );
     await screen.findByRole("dialog", { name: "field-notes.txt" });
     // Access goes away in another session; only the next refresh of the list can tell.
     const notes = app.server.files.files.find((file) => file.id === "fil_notes");
@@ -290,6 +319,6 @@ describe("the Drive's uploads when the network or the session fails", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The search inside files did not go through");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("region", { name: "Found inside files" })).toBeDefined();
+    expect(await screen.findByRole("list", { name: "Found inside files" })).toBeDefined();
   });
 });

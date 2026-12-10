@@ -1,0 +1,383 @@
+// The context column: only what belongs to the open place. Its name as the head, sometimes a "+" that
+// makes the place's main thing, and the place's own list in quiet groups. Nothing here repeats the rail
+// or another place: a count lives on the rail alone, and an unread conversation is a dot, not a number.
+// The Principal Agent's conversations and the channels come from the chat area (its sidebar slots).
+import { useApiQuery } from "@vanr/client/react";
+import type { Agent, WorkingRun, WorkspaceSummary } from "@vanr/contract";
+import { AgentSigil, Button, Icon, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
+import { Plus } from "lucide-react";
+import { type ComponentType, type ReactNode, Suspense, use, useId } from "react";
+import { loadSidebarSlot, type SidebarSlot } from "../app/areas.ts";
+import { AppLink, useGo } from "../app/navigation.tsx";
+import { isArchived, isPaused, toneOf } from "../areas/sectors/shared.ts";
+import { useMessages } from "../i18n/react.tsx";
+import type { RouteId } from "../routes.ts";
+import { useCurrentParam, useCurrentRouteId } from "./hooks.ts";
+import { Personalize } from "./Personalize.tsx";
+import { runBadge } from "./RunControls.tsx";
+import { type AreaRoute, type PlaceId, placeOf, settingsFor } from "./sections.ts";
+
+export type ColumnProps = {
+  workspace: WorkspaceSummary;
+  principal: Agent | undefined;
+  /** The runs going on now that the person may see. */
+  runs: readonly WorkingRun[];
+  openRunPanel: (runId: string) => void;
+  /** The run the floating panel shows, and the panel's id. */
+  openRun: string | undefined;
+  panelId: string;
+};
+
+export function Column(props: ColumnProps) {
+  const routeId = useCurrentRouteId();
+  // The inbox is in no place: the column stays on the Principal Agent's.
+  const place: PlaceId = placeOf(routeId)?.id ?? "scout";
+  const workspaceId = props.workspace.id;
+  return (
+    <div className="col">
+      {place === "scout" && <ScoutColumn {...props} />}
+      {place === "decisions" && <DecisionsColumn workspaceId={workspaceId} routeId={routeId} />}
+      {place === "sectors" && <SectorsColumn workspaceId={workspaceId} />}
+      {place === "conversations" && <ConversationsColumn workspaceId={workspaceId} />}
+      {place === "work" && (
+        <PlainColumn place="work" workspaceId={workspaceId} routes={["issues", "assignments", "calendar"]} />
+      )}
+      {place === "knowledge" && (
+        <PlainColumn
+          place="knowledge"
+          workspaceId={workspaceId}
+          routes={["wiki", "files", "bases", "search"]}
+        />
+      )}
+      {place === "settings" && (
+        <SettingsColumn workspace={props.workspace} principal={props.principal} routeId={routeId} />
+      )}
+    </div>
+  );
+}
+
+function Head({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="col__head">
+      <h2 className="col__title">{children}</h2>
+      {action}
+    </div>
+  );
+}
+
+/** A group of the column: a quiet label over its items, read as a region of that name. */
+function Group({ label, children }: { label?: string; children: ReactNode }) {
+  const id = useId();
+  return (
+    <section className="col__group" {...(label !== undefined && { "aria-labelledby": id })}>
+      {label !== undefined && (
+        <h3 className="col__label" id={id}>
+          {label}
+        </h3>
+      )}
+      {children}
+    </section>
+  );
+}
+
+function Items({ children }: { children: ReactNode }) {
+  return <ul className="col__items">{children}</ul>;
+}
+
+/** An item that leads to a route of the workspace that takes no other parameter. */
+function Item({
+  route,
+  workspaceId,
+  current,
+  search,
+  children,
+}: {
+  route: AreaRoute;
+  workspaceId: string;
+  current?: boolean;
+  search?: Record<string, string>;
+  children: ReactNode;
+}) {
+  return (
+    <li>
+      <AppLink
+        className="col__item"
+        route={route}
+        params={{ workspaceId }}
+        {...(search !== undefined && { search })}
+        {...(current !== undefined && { current })}
+      >
+        {children}
+      </AppLink>
+    </li>
+  );
+}
+
+// One promise per slot for the life of the page, so `use` sees a stable value.
+const slots = new Map<SidebarSlot, Promise<ComponentType | undefined>>();
+
+/** A list the chat area fills; until it has built one, a plain statement. */
+function ChatSlot({ slot, reserved }: { slot: SidebarSlot; reserved: string }) {
+  let pending = slots.get(slot);
+  if (pending === undefined) {
+    pending = loadSidebarSlot(slot);
+    slots.set(slot, pending);
+  }
+  const List = use(pending);
+  return List === undefined ? <p className="col__quiet">{reserved}</p> : <List />;
+}
+
+function ScoutColumn({ workspace, principal, runs, openRunPanel, openRun, panelId }: ColumnProps) {
+  const t = useMessages("shell");
+  const chat = useMessages("chat");
+  const go = useGo();
+  const workspaceId = workspace.id;
+  const name = principal?.name ?? t("rail.scout");
+  return (
+    <>
+      <Head
+        action={
+          <Button
+            variant="secondary"
+            size="sm"
+            className="col__add"
+            icon={<Icon icon={Plus} />}
+            aria-label={t("scout.new")}
+            onClick={() => void go("principal", { workspaceId })}
+          />
+        }
+      >
+        {principal !== undefined && (
+          <AgentSigil agentId={principal.id} name="" size="sm" aria-hidden="true" />
+        )}
+        <span>{name}</span>
+      </Head>
+      {runs.length > 0 && (
+        <Group label={t("scout.running")}>
+          <Items>
+            {runs.map((run) => (
+              <li key={run.runId}>
+                <button
+                  type="button"
+                  className="col__item col__item--two"
+                  aria-expanded={openRun === run.runId}
+                  aria-controls={openRun === run.runId ? panelId : undefined}
+                  onClick={() => openRunPanel(run.runId)}
+                >
+                  <span className="col__item-head">
+                    <span className="col__name">{run.what || t("run.panel")}</span>
+                    <span className="col__live" aria-hidden="true" />
+                  </span>
+                  <span className="col__item-sub">{chat(runBadge(run.status).label)}</span>
+                </button>
+              </li>
+            ))}
+          </Items>
+        </Group>
+      )}
+      <Group label={t("scout.conversations")}>
+        <Suspense fallback={null}>
+          <ChatSlot slot="sidebarThreads" reserved={t("threads.reserved")} />
+        </Suspense>
+      </Group>
+    </>
+  );
+}
+
+function DecisionsColumn({ workspaceId, routeId }: { workspaceId: string; routeId: RouteId | undefined }) {
+  const t = useMessages("shell");
+  const status = useCurrentParam("status");
+  const queue = routeId === "decisions" || routeId === "decision";
+  return (
+    <>
+      <Head>{t("rail.decisions")}</Head>
+      <Group>
+        <Items>
+          <Item route="decisions" workspaceId={workspaceId} current={queue && status !== "closed"}>
+            {t("decisions.waiting")}
+          </Item>
+          <Item
+            route="decisions"
+            workspaceId={workspaceId}
+            search={{ status: "closed" }}
+            current={routeId === "decisions" && status === "closed"}
+          >
+            {t("decisions.decided")}
+          </Item>
+          <Item route="approvals" workspaceId={workspaceId}>
+            {t("route.approvals")}
+          </Item>
+          <Item route="proposals" workspaceId={workspaceId}>
+            {t("route.proposals")}
+          </Item>
+        </Items>
+      </Group>
+    </>
+  );
+}
+
+function SectorsColumn({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("shell");
+  // The same list the processes, routines and debates ask for, so one request serves them and this.
+  // Failing, it leaves the column quiet: the screen beside it says so and offers the retry.
+  const sectors = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
+  const live = (sectors.data ?? [])
+    .filter((sector) => !isArchived(sector))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <>
+      <Head>{t("rail.sectors")}</Head>
+      {live.length > 0 && (
+        <Group>
+          <Items>
+            {live.map((sector) => (
+              <li key={sector.id}>
+                <AppLink className="col__item" route="sector" params={{ workspaceId, sectorId: sector.id }}>
+                  <span className="col__tone" data-tone={toneOf(sector.id)} aria-hidden="true" />
+                  <span className="col__name">{sector.name}</span>
+                  {isPaused(sector) && <span className="col__meta">{t("sectors.paused")}</span>}
+                </AppLink>
+              </li>
+            ))}
+          </Items>
+        </Group>
+      )}
+      <Group label={t("sectors.across")}>
+        <Items>
+          <Item route="processes" workspaceId={workspaceId}>
+            {t("route.processes")}
+          </Item>
+          <Item route="routines" workspaceId={workspaceId}>
+            {t("route.routines")}
+          </Item>
+          <Item route="debates" workspaceId={workspaceId}>
+            {t("route.debates")}
+          </Item>
+        </Items>
+      </Group>
+    </>
+  );
+}
+
+function ConversationsColumn({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("shell");
+  return (
+    <>
+      <Head>{t("rail.conversations")}</Head>
+      <section className="col__group" aria-label={t("channels.title")}>
+        <Suspense fallback={null}>
+          <ChatSlot slot="sidebarChannels" reserved={t("channels.reserved")} />
+        </Suspense>
+      </section>
+      <Group>
+        <Items>
+          <Item route="threads" workspaceId={workspaceId}>
+            {t("conversations.threads")}
+          </Item>
+          <Item route="desk" workspaceId={workspaceId}>
+            {t("route.desk")}
+          </Item>
+        </Items>
+      </Group>
+    </>
+  );
+}
+
+function PlainColumn({
+  place,
+  workspaceId,
+  routes,
+}: {
+  place: "work" | "knowledge";
+  workspaceId: string;
+  routes: readonly AreaRoute[];
+}) {
+  const t = useMessages("shell");
+  return (
+    <>
+      <Head>{t(`rail.${place}`)}</Head>
+      <Group>
+        <Items>
+          {routes.map((route) => (
+            <Item key={route} route={route} workspaceId={workspaceId}>
+              {t(`route.${route}`)}
+            </Item>
+          ))}
+        </Items>
+      </Group>
+    </>
+  );
+}
+
+function SettingsColumn({
+  workspace,
+  principal,
+  routeId,
+}: {
+  workspace: WorkspaceSummary;
+  principal: Agent | undefined;
+  routeId: RouteId | undefined;
+}) {
+  const t = useMessages("shell");
+  const open = useCurrentParam("section");
+  const workspaceId = workspace.id;
+  const section = (name: string) => routeId === "settings" && open === name;
+  // The agent's own pages and the runners' are inside their sections.
+  const inside: Partial<Record<string, readonly RouteId[]>> = {
+    agent: ["agent", "agentMemory"],
+    runners: ["runner"],
+  };
+  return (
+    <>
+      <Head>{t("rail.settings")}</Head>
+      <Group>
+        <Items>
+          {settingsFor(workspace.role).map((name) => (
+            <li key={name}>
+              <AppLink
+                className="col__item"
+                route="settings"
+                params={{ workspaceId, section: name }}
+                current={section(name) || (routeId !== undefined && (inside[name] ?? []).includes(routeId))}
+              >
+                {name === "agent" && principal !== undefined ? principal.name : t(`settings.${name}`)}
+              </AppLink>
+            </li>
+          ))}
+          <Item route="skills" workspaceId={workspaceId}>
+            {t("route.skills")}
+          </Item>
+        </Items>
+      </Group>
+      <Group label={t("settings.you")}>
+        <Items>
+          <li>
+            <AppLink
+              className="col__item"
+              route="settings"
+              params={{ workspaceId, section: "profile" }}
+              current={section("profile")}
+            >
+              {t("settings.profile")}
+            </AppLink>
+          </li>
+          <Item route="notificationSettings" workspaceId={workspaceId}>
+            {t("route.notificationSettings")}
+          </Item>
+          <li>
+            <Popover>
+              <PopoverTrigger asChild>
+                <button type="button" className="col__item">
+                  {t("settings.appearance")}
+                </button>
+              </PopoverTrigger>
+              <PopoverContent aria-label={t("look.title")} side="right" align="start">
+                <Personalize />
+              </PopoverContent>
+            </Popover>
+          </li>
+        </Items>
+      </Group>
+    </>
+  );
+}

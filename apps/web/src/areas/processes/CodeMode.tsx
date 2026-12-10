@@ -1,9 +1,9 @@
-// The code view of a spec: the spec as JSON in CodeMirror. Each change is read at once: a text that is a spec
-// replaces the working copy, and its problems are underlined where they are and listed under the editor. A text
-// that is not one (broken JSON, a field of the wrong shape) leaves the working copy as it was and hands the
+// The code view of a spec, in one group: the spec as JSON in CodeMirror. Each change is read at once: a text that
+// is a spec replaces the working copy, and its problems are underlined where they are and listed under the editor.
+// A text that is not one (broken JSON, a field of the wrong shape) leaves the working copy as it was and hands the
 // screen that text with its problems, which then keeps the person here until they fix it or put the code back.
-// The screen keeps the text, so the view opens on it again after the person looks at another panel. For a person
-// who may not change the process the text is locked and nothing is handed back.
+// The screen keeps the text, so the view opens on it again after the person looks at a sub-view. For a person who
+// may not change the process the text is locked and nothing is handed back.
 import {
   autocompletion,
   type Completion,
@@ -14,6 +14,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { type Diagnostic, setDiagnostics } from "@codemirror/lint";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
+import { Group } from "@vanr/ui";
 import { useEffect, useId, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { FORMULA_THEME } from "../files/bases/FormulaEditor.tsx";
@@ -196,16 +197,18 @@ export function CodeMode({
 
   const problems = reading.result.problems;
   return (
-    <div className="processes__code">
-      <p id={`${id}-label`} className="processes__code-label">
-        {t("code.label")}
-      </p>
-      <p className="page__muted">{t("code.hint")}</p>
+    <Group className="processes__code">
+      <div className="processes__field-row">
+        <p id={`${id}-label`} className="processes__code-label">
+          {t("code.label")}
+        </p>
+        <p className="processes__hint">{t("code.hint")}</p>
+      </div>
       <div ref={box} className="processes__code-editor" />
       <div
         id={`${id}-problems`}
         role={reading.result.ok ? "status" : "alert"}
-        className="processes__code-problems"
+        className="processes__field-row processes__code-problems"
       >
         {problems.length === 0 ? (
           <p className="processes__ok">{t("code.clean")}</p>
@@ -225,6 +228,6 @@ export function CodeMode({
           </>
         )}
       </div>
-    </div>
+    </Group>
   );
 }
