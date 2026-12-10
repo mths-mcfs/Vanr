@@ -13,8 +13,8 @@ test.describe("channels", () => {
     const owner = await seedUser({ workspace: "Channels Journey" });
     const member = await seedUser({ joins: { by: owner } });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}`);
-    const sidebar = page.getByRole("complementary");
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
+    const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
     await sidebar.getByRole("button", { name: t("chat", "make.open") }).click();
     const make = page.getByRole("dialog", { name: t("chat", "make.title") });
     await make.getByRole("textbox", { name: t("chat", "make.name") }).fill("Glaze Lab");
@@ -23,7 +23,7 @@ test.describe("channels", () => {
     await expect(page.getByRole("heading", { name: /glaze-lab/ })).toBeVisible();
 
     await signIn(member);
-    await page.goto(`/workspace/${owner.workspace.id}`);
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
     await sidebar.getByRole("button", { name: t("chat", "find.openList") }).click();
     const browse = page.getByRole("dialog", { name: t("chat", "find.title") });
     await browse.getByRole("button", { name: t("chat", "find.joinNamed", { channel: "glaze-lab" }) }).click();
@@ -38,8 +38,8 @@ test.describe("channels", () => {
     const owner = await seedUser({ workspace: "Private Channels Journey" });
     const member = await seedUser({ joins: { by: owner } });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}`);
-    const sidebar = page.getByRole("complementary");
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
+    const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
     await sidebar.getByRole("button", { name: t("chat", "make.open") }).click();
     const make = page.getByRole("dialog", { name: t("chat", "make.title") });
     await make.getByRole("textbox", { name: t("chat", "make.name") }).fill("payroll");
@@ -57,7 +57,7 @@ test.describe("channels", () => {
     ).toBeVisible();
 
     await signIn(member);
-    await page.goto(`/workspace/${owner.workspace.id}`);
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
     await expect(sidebar.getByRole("link", { name: /payroll/ })).toBeVisible();
     await sidebar.getByRole("link", { name: /payroll/ }).click();
     await expect(page.getByRole("heading", { name: /payroll/ })).toBeVisible();
@@ -112,8 +112,8 @@ test.describe("channels", () => {
     const owner = await seedUser({ workspace: "Leave Journey" });
     const member = await seedUser({ joins: { by: owner } });
     await signIn(owner);
-    await page.goto(`/workspace/${owner.workspace.id}`);
-    const sidebar = page.getByRole("complementary");
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
+    const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
     await sidebar.getByRole("button", { name: t("chat", "make.open") }).click();
     const make = page.getByRole("dialog", { name: t("chat", "make.title") });
     await make.getByRole("textbox", { name: t("chat", "make.name") }).fill("ledger-room");
@@ -138,6 +138,9 @@ test.describe("channels", () => {
     const mine = page.getByRole("dialog", { name: t("chat", "people.title", { channel: "ledger-room" }) });
     await mine.getByRole("button", { name: t("chat", "people.leave") }).click();
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}$`));
+    // The channels list in the Conversations place's column.
+    await page.goto(`/workspace/${owner.workspace.id}/threads`);
+    await expect(sidebar.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
     await expect(sidebar.getByRole("link", { name: /ledger-room/ })).toHaveCount(0);
     await page.goto(address);
     await expect(page.getByRole("heading", { name: /ledger-room/ })).toHaveCount(0);

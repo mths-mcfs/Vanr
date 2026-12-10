@@ -13,8 +13,6 @@ export const STORAGE_KEYS = {
   sidebar: "vanr.sidebar",
   lastWorkspace: "vanr.lastWorkspace",
   drafts: "vanr.drafts",
-  /** The open tabs of each workspace, of the person signed in. */
-  tabs: "vanr.tabs",
   /** Files: grid or list. */
   filesView: "vanr.files.view",
   /** Files: the upload session of each file being sent, so a reload can go on from where it stopped. */
