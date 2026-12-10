@@ -13,8 +13,10 @@ describe("em português", () => {
       languages,
     });
     expect(await screen.findByText("Esta seção é para admins")).toBeDefined();
-    const nav = screen.getByRole("navigation", { name: "Seções" });
-    expect(within(nav).queryByRole("link", { name: "Armazenamento" }) === null).toBe(true);
+    const column = await screen.findByRole("complementary", { name: "Barra do espaço de trabalho" });
+    expect(within(column).getByRole("link", { name: "Geral" })).toBeDefined();
+    expect(within(column).queryByRole("link", { name: "Armazenamento" }) === null).toBe(true);
+    expect(within(screen.getByRole("main")).queryByRole("navigation") === null).toBe(true);
   });
 
   test("um admin muda o papel de alguém", async () => {

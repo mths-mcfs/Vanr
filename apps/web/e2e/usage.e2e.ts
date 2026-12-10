@@ -16,8 +16,9 @@ test("a member is kept out of usage, and the server refuses the report", async (
   await signIn(member);
   await page.goto(`/workspace/${owner.workspace.id}/settings/usage`);
   await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
-  const sections = page.getByRole("navigation", { name: t("shell", "settings.sections") });
-  await expect(sections.getByRole("link", { name: t("shell", "settings.usage") })).toHaveCount(0);
+  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.usage") })).toHaveCount(0);
   const refused = await page.request.get(`/api/v1/workspaces/${owner.workspace.id}/usage/report`);
   expect(refused.status()).toBe(403);
 });

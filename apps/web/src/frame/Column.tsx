@@ -15,7 +15,7 @@ import type { RouteId } from "../routes.ts";
 import { useCurrentParam, useCurrentRouteId } from "./hooks.ts";
 import { Personalize } from "./Personalize.tsx";
 import { runBadge } from "./RunControls.tsx";
-import { type AreaRoute, type PlaceId, placeOf, settingsFor } from "./sections.ts";
+import { type AreaRoute, canOpenSettingsSection, type PlaceId, placeOf, settingsFor } from "./sections.ts";
 
 export type ColumnProps = {
   workspace: WorkspaceSummary;
@@ -351,16 +351,18 @@ function SettingsColumn({
       </Group>
       <Group label={t("settings.you")}>
         <Items>
-          <li>
-            <AppLink
-              className="col__item"
-              route="settings"
-              params={{ workspaceId, section: "profile" }}
-              current={section("profile")}
-            >
-              {t("settings.profile")}
-            </AppLink>
-          </li>
+          {canOpenSettingsSection(workspace.role, "profile") && (
+            <li>
+              <AppLink
+                className="col__item"
+                route="settings"
+                params={{ workspaceId, section: "profile" }}
+                current={section("profile")}
+              >
+                {t("settings.profile")}
+              </AppLink>
+            </li>
+          )}
           <Item route="notificationSettings" workspaceId={workspaceId}>
             {t("route.notificationSettings")}
           </Item>

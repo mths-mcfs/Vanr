@@ -28,9 +28,9 @@ test("a member is not offered the connectors and the server refuses their change
   await signIn(member);
   await page.goto(`/workspace/${owner.workspace.id}/settings/connectors`);
   await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
-  const sections = page.getByRole("navigation", { name: t("shell", "settings.sections") });
-  await expect(sections.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
-  await expect(sections.getByRole("link", { name: t("shell", "settings.connectors") })).toHaveCount(0);
+  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.connectors") })).toHaveCount(0);
   await expect(page.getByRole("list", { name: t("control", "conn.offers") })).toHaveCount(0);
   const refused = await page.request.post(`/api/v1/workspaces/${owner.workspace.id}/connectors/custom`, {
     data: { serverUrl: double.url, nextPath: "/" },
