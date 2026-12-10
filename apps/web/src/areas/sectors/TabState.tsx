@@ -10,7 +10,7 @@ import { isForbidden } from "./access.ts";
 import { toneOf } from "./shared.ts";
 
 /** The sub-views of a sector's page, each opened from a row of the main view. */
-export const SECTOR_VIEWS = ["budget", "people", "access", "settings", "chat"] as const;
+export const SECTOR_VIEWS = ["budget", "people", "access", "settings"] as const;
 export type SectorSubView = (typeof SECTOR_VIEWS)[number];
 
 /** The sector's tile: its tone under the sector glyph. The contract gives a sector no icon of its own. */

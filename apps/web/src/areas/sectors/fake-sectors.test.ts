@@ -204,8 +204,6 @@ export class FakeSectors {
       wait: { kind: "decision", decisionItemId: "dec_card", stepId: "ask", until: null },
     }),
   ];
-  /** The channels that belong to a sector; any other is the whole workspace's. */
-  channelSectors = new Map([["ch_print", "sec_print"]]);
   pages: T.WikiPageSummary[] = [
     page({
       slug: "paper-suppliers",
@@ -257,24 +255,6 @@ export class FakeSectors {
       if (answer.status !== 200) return answer;
       const body = answer.body as { bases: T.BaseSummary[] };
       return reply(200, { bases: [...body.bases, ...this.bases] });
-    };
-    // The fake chat's channels have no sector either: the list says which sector owns each.
-    own.listChannels = (_params, session) => {
-      const scope = this.scope(session);
-      if ("status" in scope) return scope;
-      const channels = this.server.state.channels
-        .filter(
-          (each) =>
-            each.workspaceId === WORKSPACE &&
-            (each.visibility === "public" || each.memberIds.includes(scope.userId)),
-        )
-        .map(({ workspaceId: _workspace, memberIds, ...channel }) => ({
-          ...channel,
-          isMember: memberIds.includes(scope.userId),
-          unreadCount: 0,
-          sectorId: this.channelSectors.get(channel.id) ?? null,
-        }));
-      return reply(200, { channels });
     };
   }
 

@@ -150,10 +150,4 @@
   .sector-faces small {
     margin-inline-start: var(--vr-space-1);
   }
-
-  .sector-channel {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-  }
 }

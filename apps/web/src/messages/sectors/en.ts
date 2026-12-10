@@ -145,12 +145,6 @@ export default {
   "knowledge.base": { one: "Base with {count} row", other: "Base with {count} rows" },
   "knowledge.base.updated": "updated {when}",
 
-  "chat.failed": "The channels could not be loaded",
-  "chat.title": "Exception chat",
-  "chat.channels": { one: "{count} channel", other: "{count} channels" },
-  "chat.empty": "No channel belongs to this sector.",
-  "chat.unread": { one: "{count} unread", other: "{count} unread" },
-
   "access.forbidden.body":
     "Who is in the sector and what it may use is shown to its members and the workspace's admins.",
   "members.failed": "The sector's people could not be loaded",
