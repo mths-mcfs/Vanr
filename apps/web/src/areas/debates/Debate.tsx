@@ -209,10 +209,14 @@ function DebatePage({
           graph={<AppLink route="debate" params={params} search={{ view: "graph" }} />}
         />
         <Notes debate={debate} />
-        {open && myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
-        <PeopleVote workspaceId={workspaceId} debate={debate} />
-        <Talk directory={directory} posts={talk} />
-        {open && !myTurn && <Composer workspaceId={workspaceId} debate={debate} />}
+        {/* One keyed list, so the composer moves when the turn comes or goes instead of starting
+            over: what the person was typing stays. */}
+        {[
+          open && myTurn && <Composer key="composer" workspaceId={workspaceId} debate={debate} />,
+          <PeopleVote key="vote" workspaceId={workspaceId} debate={debate} />,
+          <Talk key="talk" directory={directory} posts={talk} />,
+          open && !myTurn && <Composer key="composer" workspaceId={workspaceId} debate={debate} />,
+        ]}
         <TableGroup workspaceId={workspaceId} debate={debate} directory={directory} steers={steers} />
       </Screen>
     </>
