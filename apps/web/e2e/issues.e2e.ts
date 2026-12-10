@@ -93,7 +93,7 @@ test.describe("the issues board", () => {
 
     // The issue: meet a criterion and comment; the activity tells both.
     await card(reviewing, title).getByRole("link", { name: title }).click();
-    await expect(page.getByRole("heading", { level: 1, name: `#1 ${title}` })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
     await page.getByRole("checkbox", { name: "Fold within 0.5 mm" }).click();
     const activity = page.getByRole("region", { name: t("work", "issue.activity") });
     await expect(
@@ -145,7 +145,7 @@ test.describe("the issues board", () => {
     const owner = await seedUser({ workspace: "Delegate Journey" });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    const { handle } = await principalAgent(api, owner, { name: "Quill" });
+    await principalAgent(api, owner, { name: "Quill" });
     // The `[[slow:…]]` marker keeps the fake model's run going long enough to see the session working.
     const hot = "[[slow:300]] Restock the paper";
     for (const data of [
@@ -167,7 +167,7 @@ test.describe("the issues board", () => {
     await page.keyboard.press("j");
     await page.keyboard.press("Space");
     const peek = page.getByRole("complementary", { name: t("work", "peek.label") });
-    await expect(peek.getByRole("heading", { level: 2, name: /^#\d+ / })).toBeVisible();
+    await expect(peek.getByRole("heading", { level: 2 })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(peek).toHaveCount(0);
     await page.keyboard.press("?");
@@ -209,12 +209,11 @@ test.describe("the issues board", () => {
         expect.objectContaining({ name: "Hot or toner", filter: expect.objectContaining({ match: "any" }) }),
       ]);
 
-    // Delegate on the issue's page: the agent's session shows working, then done.
+    // Hand it to the workspace's agent on the issue's page: its session shows working, then done.
     await card(todo, hot).getByRole("link", { name: hot }).click();
-    await page.getByRole("combobox", { name: t("work", "issue.delegate") }).click();
-    await page.getByRole("option", { name: `Quill (@${handle})` }).click();
+    await page.getByRole("button", { name: t("work", "issue.handTo", { name: "Quill" }) }).click();
     const session = page.getByRole("region", { name: t("work", "session.title") });
-    await expect(session.getByText(t("work", "session.trigger.assign"), { exact: false })).toBeVisible();
+    await expect(session.getByText(t("work", "session.trigger.ask"), { exact: false })).toBeVisible();
     await expect(session.getByText(t("work", "session.state.complete"))).toBeVisible({ timeout: 30_000 });
     await expect(
       page
