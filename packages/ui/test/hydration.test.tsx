@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act } from "react";
 import { renderToString } from "react-dom/server";
+import { blockCases } from "./blockCases.tsx";
 import { facts, fieldCases } from "./fieldCases.tsx";
 import { sectorCases } from "./sectorCases.tsx";
 
@@ -46,8 +47,8 @@ describe("hydration keeps the Field ids", () => {
   }
 });
 
-describe("hydration keeps the sector and decision primitives", () => {
-  for (const c of sectorCases) {
+describe("hydration keeps the sector and decision primitives, and the blocks", () => {
+  for (const c of [...sectorCases, ...blockCases]) {
     test(c.name, async () => {
       const { hydrateRoot } = await import("react-dom/client");
       const html = renderToString(c.element);

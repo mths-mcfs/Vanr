@@ -10,6 +10,24 @@ export {
   randomLook,
   sameLook,
 } from "./components/agentLook.ts";
+export {
+  Group,
+  GroupActions,
+  type GroupActionsProps,
+  GroupLabel,
+  type GroupLabelProps,
+  type GroupProps,
+  IdentityRow,
+  type IdentityRowProps,
+  Row,
+  type RowProps,
+  type RowValueTone,
+  Screen,
+  type ScreenProps,
+  type ScreenWidth,
+  SwitchRow,
+  type SwitchRowProps,
+} from "./components/Blocks.tsx";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./components/Button.tsx";
 export { Callout, type CalloutProps, type CalloutTone } from "./components/Callout.tsx";
 export { Chip, type ChipProps } from "./components/Chip.tsx";
@@ -75,6 +93,7 @@ export {
   MenuSeparator,
   MenuTrigger,
 } from "./components/Menu.tsx";
+export { Meter, type MeterProps } from "./components/Meter.tsx";
 export {
   Banner,
   type BannerProps,
@@ -108,6 +127,7 @@ export {
 } from "./components/StatusBadge.tsx";
 export { Surface, type SurfaceProps, type SurfaceVariant } from "./components/Surface.tsx";
 export { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/Tabs.tsx";
+export { Tile, type TileProps, type TileSize } from "./components/Tile.tsx";
 export { type ToastInput, ToastProvider, type ToastProviderProps, useToast } from "./components/Toast.tsx";
 export { Tooltip, type TooltipProps } from "./components/Tooltip.tsx";
 export type { Tone } from "./components/tone.ts";

@@ -18,13 +18,11 @@ function color(name: string, theme: Theme, accent: string): string {
   return token[theme];
 }
 
-/** The grain tile each surface can carry. */
+/** The grain tile each surface can carry. Only the frame is grained: the sheet (bg-canvas) and the
+ *  planes that float over it (bg-raised, bg-overlay) are smooth and are measured flat. */
 const GRAIN = new Map([
   ["bg-desk", "desk"],
   ["bg-sunken", "chrome"],
-  ["bg-canvas", "sheet"],
-  ["bg-raised", "float"],
-  ["bg-overlay", "float"],
 ]);
 
 /** Every color the pixels of a surface take once its tile is painted over it. */
@@ -159,15 +157,50 @@ describe("control edges", () => {
   // Their fill is too close to the surface to show where they end, and a shadow is not an edge.
   test.each([
     ["secondary button", ["vr-button", "vr-button--secondary"]],
-    ["text field", ["vr-control", "vr-input"]],
-    ["pill field", ["vr-control", "vr-input", "vr-control--pill"]],
     ["checkbox", ["vr-checkbox"]],
     ["radio", ["vr-radio"]],
-    ["switch", ["vr-switch"]],
     ["filter chip", ["vr-chip", "vr-chip--selectable"]],
     ["toast action", ["vr-toast__action"]],
   ])("a %s is drawn with the control line", (_, classes) => {
     expect(computedColors(classes, []).border).toBe("line-control");
+  });
+
+  // A text field is a raised fill with a soft shadow, never an outlined box: its label or
+  // placeholder says what it is, and the focus ring and an error draw a line when one is needed.
+  test.each([
+    ["text field", ["vr-control", "vr-input"]],
+    ["pill field", ["vr-control", "vr-input", "vr-control--pill"]],
+  ])("a %s is a raised fill with no outline", (_, classes) => {
+    expect(computedColors(classes, [])).toEqual({ color: "fg", background: "bg-raised", border: undefined });
+    expect(computedColors(classes, ['[aria-invalid="true"]']).border).toBe("danger-fg");
+    expect(computedColors(classes, [":disabled"]).border).toBe("line-control");
+  });
+
+  test("a text field gets the control line back under flat depth, where it has no shadow", () => {
+    expect(computedColors(["vr-control", "vr-input"], ['[data-depth="flat"]']).border).toBe("line-control");
+  });
+
+  // The switch's fill is its edge: off is the control line itself, on is the success green, both
+  // 3:1 on every surface (see the derived pairs), and the thumb stands out from either.
+  test.each([
+    ["off", ['[data-state="unchecked"]'], "line-control"],
+    ["on", ['[data-state="checked"]'], "success-fg"],
+    ["disabled", [":disabled", '[data-state="checked"]'], "bg-sunken"],
+  ])("a switch %s is filled with %s", (_, state, background) => {
+    expect(computedColors(["vr-switch"], state).background).toBe(background);
+  });
+
+  test("a switch's thumb reads on both fills", () => {
+    expect(has("bg-raised", "line-control")).toBe(true);
+    expect(has("bg-raised", "success-fg")).toBe(true);
+  });
+
+  test("a quiet button is a soft fill with no edge, its label is what identifies it", () => {
+    expect(computedColors(["vr-button", "vr-button--quiet"], [])).toEqual({
+      color: "fg",
+      background: "bg-sunken",
+      border: undefined,
+    });
   });
 
   test("elevation shadows make no pair", () => {
@@ -198,6 +231,31 @@ describe("state colors", () => {
     ["paused", "danger-fg"],
   ])("a %s kill switch says so in %s", (state, color) => {
     expect(computedColors(["vr-killswitch-field__state"], [`[data-state="${state}"]`]).color).toBe(color);
+  });
+
+  test.each(SECTOR_TONES.map((tone) => [tone]))("a %s tile carries white on its tone", (tone) => {
+    expect(computedColors(["vr-tile"], [`[data-tone="${tone}"]`])).toMatchObject({
+      color: "on-tile",
+      background: `agent-${tone}-tile`,
+    });
+    // White reads as text on the tile, and the tile stands off every surface.
+    expect(pairs.some((p) => p.fg === "on-tile" && p.bg === `agent-${tone}-tile` && p.min === 4.5)).toBe(
+      true,
+    );
+    expect(pairs.some((p) => p.fg === `agent-${tone}-tile` && p.min === 3)).toBe(true);
+  });
+
+  test("a tile with no tone paints nothing: the face inside it brings its own colors", () => {
+    expect(computedColors(["vr-tile"], [])).toEqual({
+      color: undefined,
+      background: undefined,
+      border: undefined,
+    });
+  });
+
+  test("a row's figure is strong, and what waits for the person is amber", () => {
+    expect(computedColors(["vr-row__value"], ['[data-tone="strong"]']).color).toBe("fg");
+    expect(computedColors(["vr-row__value"], ['[data-tone="decision"]']).color).toBe("decision");
   });
 
   test.each(SECTOR_TONES.map((tone) => [tone]))("a %s sector badge wears its agent tone", (tone) => {

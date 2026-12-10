@@ -1,0 +1,373 @@
+/* Blocks: the one block language every screen is built with (components/Blocks.tsx). A screen column
+   holds groups; a group is a raised box of rows split by a faint hairline. */
+@layer vanr.components {
+  /* Screen: the content column inside the sheet. The first block starts 40px from the top. */
+
+  .vr-screen {
+    --_width: 47.5rem;
+    box-sizing: content-box;
+    max-width: var(--_width);
+    margin-inline: auto;
+    padding: 2.5rem var(--vr-space-6) var(--vr-space-12);
+  }
+
+  .vr-screen--narrow {
+    --_width: 42.5rem;
+  }
+
+  .vr-screen--wide {
+    --_width: 72rem;
+  }
+
+  .vr-screen--full {
+    --_width: none;
+  }
+
+  /* Group label: quiet, 34px above its group and 10px below, 4px in from the box's edge. */
+
+  .vr-group-label {
+    margin: 2.125rem 4px 0.625rem;
+    font-size: 0.8125rem;
+    line-height: 1rem;
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
+  }
+
+  .vr-screen > .vr-group-label:first-child {
+    margin-top: 0;
+  }
+
+  /* Group: a raised box with a soft elevation and no border line. */
+
+  .vr-group {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-radius: 14px;
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-card);
+    color: var(--vr-fg);
+    overflow: clip;
+  }
+
+  .vr-group + .vr-group {
+    margin-top: 1.125rem;
+  }
+
+  .vr-group > * {
+    position: relative;
+  }
+
+  /* The hairline between rows starts where the text does, 18px in, and runs to the right edge. */
+  .vr-group > * + *::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+    pointer-events: none;
+  }
+
+  /* Row: leading, title, detail, value, trailing, 16px apart. */
+
+  .vr-row {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-4);
+    width: 100%;
+    min-height: 3.5rem;
+    margin: 0;
+    padding: var(--vr-space-2) 0.875rem var(--vr-space-2) 1.125rem;
+    border: 0;
+    background-color: transparent;
+    color: var(--vr-fg);
+    text-align: start;
+    text-decoration: none;
+  }
+
+  .vr-row:not([data-trailing]) {
+    padding-inline-end: 1.125rem;
+  }
+
+  .vr-row--property {
+    min-height: 3.125rem;
+  }
+
+  .vr-row__leading {
+    display: inline-flex;
+    flex: none;
+  }
+
+  .vr-row__title {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .vr-row--property .vr-row__title {
+    font-weight: var(--vr-weight-regular);
+  }
+
+  .vr-row--switch .vr-row__title {
+    cursor: pointer;
+  }
+
+  .vr-row--switch[data-disabled] .vr-row__title {
+    color: var(--vr-fg-disabled);
+    cursor: not-allowed;
+  }
+
+  .vr-row__detail {
+    flex: 0 1 15.5rem;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.8125rem;
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-row__value,
+  .vr-identity__value {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-3);
+    flex: none;
+    font-size: 0.8125rem;
+    color: var(--vr-fg-muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* With a detail column the value takes a fixed width, so the details line up across rows. */
+  .vr-row__detail ~ .vr-row__value {
+    flex-basis: 8rem;
+  }
+
+  .vr-row--property .vr-row__value {
+    font-size: 0.84375rem;
+  }
+
+  .vr-row__value[data-tone="strong"],
+  .vr-identity__value[data-tone="strong"] {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .vr-row__value[data-tone="decision"],
+  .vr-identity__value[data-tone="decision"] {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  /* A quiet note after the figure: "US$ 38 of US$ 120". */
+  .vr-row__value small {
+    margin-inline-start: -0.4375rem;
+    font-size: inherit;
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
+  }
+
+  /* People in a value overlap a little, each ringed in the group's fill. */
+  .vr-row__value .vr-avatar {
+    outline: 2px solid var(--vr-bg-raised);
+  }
+
+  .vr-row__value .vr-avatar + .vr-avatar {
+    margin-inline-start: -0.625rem;
+  }
+
+  .vr-row__trailing,
+  .vr-identity__trailing {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    font-size: 0.8125rem;
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-row__chevron,
+  .vr-identity__chevron {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    color: var(--vr-fg-subtle);
+  }
+
+  /* Identity row: tile, name and one sentence. */
+
+  .vr-identity {
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    width: 100%;
+    margin: 0;
+    padding: 1.125rem;
+    border: 0;
+    background-color: transparent;
+    color: var(--vr-fg);
+    text-align: start;
+    text-decoration: none;
+  }
+
+  .vr-identity__text {
+    display: grid;
+    gap: 1px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .vr-identity__name {
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: 1.375rem;
+    font-weight: var(--vr-weight-strong);
+    letter-spacing: -0.006em;
+  }
+
+  .vr-identity__description {
+    font-size: 0.84375rem;
+    line-height: 1.25rem;
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-identity__value {
+    padding-inline-start: var(--vr-space-3);
+  }
+
+  /* A row that is a link or a button. The ring sits inside: the group clips what overflows it. */
+
+  .vr-row[data-interactive],
+  .vr-identity[data-interactive] {
+    cursor: pointer;
+  }
+
+  .vr-row[data-interactive]:hover:not(:disabled),
+  .vr-identity[data-interactive]:hover:not(:disabled) {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .vr-row[data-interactive]:focus-visible,
+  .vr-identity[data-interactive]:focus-visible {
+    outline-offset: -2px;
+  }
+
+  .vr-row:disabled,
+  .vr-identity:disabled {
+    color: var(--vr-fg-disabled);
+    cursor: not-allowed;
+  }
+
+  /* Group actions: the buttons of a group, on the right. */
+
+  .vr-group-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3) 0.875rem 0.875rem;
+  }
+
+  /* Tile: a sector's tone under a white glyph, or a face that paints itself. */
+
+  .vr-tile {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 2.75rem;
+    height: 2.75rem;
+    border-radius: var(--vr-radius-3);
+    overflow: hidden;
+  }
+
+  .vr-tile--sm {
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 10px;
+  }
+
+  .vr-tile[data-tone] {
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .vr-tile[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-tile);
+    color: var(--vr-on-tile);
+  }
+
+  .vr-tile__icon {
+    width: 1.375rem;
+    height: 1.375rem;
+  }
+
+  .vr-tile--sm .vr-tile__icon {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+
+  .vr-tile > .vr-sigil {
+    --_size: 100%;
+    border-radius: inherit;
+  }
+
+  /* Meter: a thin bar of the foreground color on a faint track. */
+
+  .vr-meter {
+    display: inline-block;
+    flex: none;
+    width: 4.5rem;
+    height: 5px;
+    border-radius: 3px;
+    background-color: var(--vr-line);
+    overflow: hidden;
+  }
+
+  .vr-meter__segment {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background-color: var(--vr-fg);
+  }
+}
