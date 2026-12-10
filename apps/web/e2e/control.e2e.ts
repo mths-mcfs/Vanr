@@ -88,7 +88,11 @@ test.describe("the control center", () => {
 
     // After a reload the decision and the cancel are still there: they came from the server.
     await page.reload();
-    await page.getByRole("link", { name: t("control", "approvals.decided") }).click();
+    // The page's own link: the shell's column has one to the decisions already made, with a name like it.
+    await page
+      .getByRole("main")
+      .getByRole("link", { name: t("control", "approvals.decided") })
+      .click();
     const decided = page.getByRole("article", {
       name: t("control", "title.post_message", { channel: "#announce" }),
     });
