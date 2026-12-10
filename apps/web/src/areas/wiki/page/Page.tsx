@@ -157,7 +157,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [pickedAt, setPickedAt] = useState<{ top: number; left: number } | null>(null);
   const onPick = useCallback((next: Picked | null) => {
     setPicked(next);
-    const range = next === null ? null : window.getSelection()?.getRangeAt(0);
+    // The editor can still hold a selection the window gave up, as after a click outside it.
+    const selection = next === null ? null : window.getSelection();
+    const range = selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
     const box = sheet.current?.getBoundingClientRect();
     const rect = range?.getBoundingClientRect();
     setPickedAt(
