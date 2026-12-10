@@ -45,6 +45,7 @@ import {
   ISSUES_REFRESH_MS,
   NOBODY,
   Part,
+  PartLevel,
   PRIORITIES,
   STAGES,
   useActors,
@@ -169,179 +170,191 @@ export function IssueDetail({
   const busy = update.isPending;
 
   return (
-    <div className={peek ? "work-detail work-detail--peek" : "work-detail"}>
-      {peek && (
-        <div className="work-detail__actions">
-          <AppLink
-            className="app-link"
-            route="issue"
-            params={{ workspaceId, issueSeq: String(issue.number) }}
-          >
-            {t("peek.open")}
-          </AppLink>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<X size={14} />}
-            aria-label={common("action.close")}
-            onClick={onClose}
+    <PartLevel.Provider value={peek ? "h3" : "h2"}>
+      <div className={peek ? "work-detail work-detail--peek" : "work-detail"}>
+        {peek && (
+          <div className="work-detail__actions">
+            <AppLink
+              className="app-link"
+              route="issue"
+              params={{ workspaceId, issueSeq: String(issue.number) }}
+            >
+              {t("peek.open")}
+            </AppLink>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<X size={14} />}
+              aria-label={common("action.close")}
+              onClick={onClose}
+            />
+          </div>
+        )}
+        <Group>
+          <IdentityRow
+            className="work-issue__identity"
+            tile={<Tile tone={sector === null ? "ink" : sectorTone(sector.id)} icon={CircleDot} />}
+            name={issue.title}
+            nameAs={peek ? "h2" : "h1"}
+            // The stage is the column control's; the sentence says what the page says nowhere else.
+            description={t("issue.sentence", {
+              number: issue.number,
+              name: actors.name(issue.createdBy),
+              when: ago(issue.createdAt),
+            })}
+            trailing={
+              <>
+                {columns.data !== undefined && (
+                  <Select
+                    size="sm"
+                    className="work-issue__state"
+                    aria-label={t("issue.column")}
+                    value={issue.columnId}
+                    disabled={busy}
+                    onValueChange={(columnId) => patch({ columnId })}
+                  >
+                    {columns.data.map((each: IssueColumn) => (
+                      <SelectItem key={each.id} value={each.id}>
+                        {columnName(each)}
+                      </SelectItem>
+                    ))}
+                  </Select>
+                )}
+                <Menu>
+                  <MenuTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<MoreHorizontal size={16} />}
+                      aria-label={t("issue.more")}
+                    />
+                  </MenuTrigger>
+                  <MenuContent align="end">
+                    {triage !== null && (
+                      <MenuItem icon={<Sparkles size={14} />} disabled={triage.pending} onSelect={triage.run}>
+                        {t("triage.suggest")}
+                      </MenuItem>
+                    )}
+                    <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
+                      {t("fields.manage")}
+                    </MenuItem>
+                  </MenuContent>
+                </Menu>
+              </>
+            }
           />
+        </Group>
+        {columns.isError && columns.data === undefined && (
+          <PartError
+            title={t("issue.columnsFailed")}
+            error={columns.error}
+            onRetry={() => void columns.refetch()}
+          />
+        )}
+        <div className="work-issue__description">
+          {issue.description.trim() === "" ? (
+            <p className="work-issue__quiet">{t("issue.noDescription")}</p>
+          ) : (
+            <RichText text={issue.description} />
+          )}
         </div>
-      )}
-      <Group>
-        <IdentityRow
-          className="work-issue__identity"
-          tile={<Tile tone={sector === null ? "ink" : sectorTone(sector.id)} icon={CircleDot} />}
-          name={issue.title}
-          nameAs={peek ? "h2" : "h1"}
-          // The stage is the column control's; the sentence says what the page says nowhere else.
-          description={t("issue.sentence", {
-            number: issue.number,
-            name: actors.name(issue.createdBy),
-            when: ago(issue.createdAt),
-          })}
-          trailing={
-            <>
-              {columns.data !== undefined && (
+        <Triage
+          key={issue.triage?.at ?? "none"}
+          issue={issue}
+          actors={actors}
+          columns={columns.data ?? []}
+          busy={busy}
+          onPatch={patch}
+        />
+        <Part label={t("issue.details")}>
+          <Group>
+            <Row
+              kind="property"
+              className="work-issue__edit"
+              title={t("issue.assignee")}
+              value={
                 <Select
                   size="sm"
-                  className="work-issue__state"
-                  aria-label={t("issue.column")}
-                  value={issue.columnId}
+                  aria-label={t("issue.assignee")}
+                  value={issue.assignee === null ? NOBODY : issue.assignee.id}
                   disabled={busy}
-                  onValueChange={(columnId) => patch({ columnId })}
+                  onValueChange={(value) =>
+                    patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
+                  }
                 >
-                  {columns.data.map((each: IssueColumn) => (
-                    <SelectItem key={each.id} value={each.id}>
-                      {columnName(each)}
+                  <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
+                  {issue.assignee !== null &&
+                    !actors.people.some((person) => person.id === issue.assignee?.id) && (
+                      <SelectItem value={issue.assignee.id}>{actors.name(issue.assignee)}</SelectItem>
+                    )}
+                  {actors.people.map((person) => (
+                    <SelectItem key={person.id} value={person.id}>
+                      {person.name}
                     </SelectItem>
                   ))}
                 </Select>
-              )}
-              <Menu>
-                <MenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    icon={<MoreHorizontal size={16} />}
-                    aria-label={t("issue.more")}
-                  />
-                </MenuTrigger>
-                <MenuContent align="end">
-                  {triage !== null && (
-                    <MenuItem icon={<Sparkles size={14} />} disabled={triage.pending} onSelect={triage.run}>
-                      {t("triage.suggest")}
-                    </MenuItem>
-                  )}
-                  <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
-                    {t("fields.manage")}
-                  </MenuItem>
-                </MenuContent>
-              </Menu>
-            </>
-          }
-        />
-      </Group>
-      {columns.isError && columns.data === undefined && (
-        <PartError
-          title={t("issue.columnsFailed")}
-          error={columns.error}
-          onRetry={() => void columns.refetch()}
-        />
-      )}
-      <div className="work-issue__description">
-        {issue.description.trim() === "" ? (
-          <p className="work-issue__quiet">{t("issue.noDescription")}</p>
-        ) : (
-          <RichText text={issue.description} />
-        )}
-      </div>
-      <Triage
-        key={issue.triage?.at ?? "none"}
-        issue={issue}
-        actors={actors}
-        columns={columns.data ?? []}
-        busy={busy}
-        onPatch={patch}
-      />
-      <Part label={t("issue.details")}>
-        <Group>
-          <Row
-            kind="property"
-            className="work-issue__edit"
-            title={t("issue.assignee")}
-            value={
-              <Select
-                size="sm"
-                aria-label={t("issue.assignee")}
-                value={issue.assignee === null ? NOBODY : issue.assignee.id}
-                disabled={busy}
-                onValueChange={(value) =>
-                  patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
-                }
-              >
-                <SelectItem value={NOBODY}>{t("nobody")}</SelectItem>
-                {issue.assignee !== null &&
-                  !actors.people.some((person) => person.id === issue.assignee?.id) && (
-                    <SelectItem value={issue.assignee.id}>{actors.name(issue.assignee)}</SelectItem>
-                  )}
-                {actors.people.map((person) => (
-                  <SelectItem key={person.id} value={person.id}>
-                    {person.name}
-                  </SelectItem>
-                ))}
-              </Select>
-            }
-          />
-          <Row
-            kind="property"
-            className="work-issue__edit"
-            title={t("issue.priority")}
-            value={
-              <Select
-                size="sm"
-                aria-label={t("issue.priority")}
-                value={issue.priority}
-                disabled={busy}
-                onValueChange={(value) => {
-                  const priority: IssuePriority | undefined = PRIORITIES.find((level) => level === value);
-                  if (priority !== undefined) patch({ priority });
-                }}
-              >
-                {PRIORITIES.map((level) => (
-                  <SelectItem key={level} value={level}>
-                    {t(`priority.${level}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            }
-          />
-          <DueDate key={issue.dueDate ?? ""} saved={issue.dueDate} onSave={(dueDate) => patch({ dueDate })} />
-          {sector === null ? (
-            <Row kind="property" title={t("issue.sector")} value={t("issue.noSector")} />
-          ) : (
+              }
+            />
             <Row
               kind="property"
-              title={t("issue.sector")}
-              value={sector.name}
-              link={<AppLink route="sector" params={{ workspaceId, sectorId: sector.id }} />}
+              className="work-issue__edit"
+              title={t("issue.priority")}
+              value={
+                <Select
+                  size="sm"
+                  aria-label={t("issue.priority")}
+                  value={issue.priority}
+                  disabled={busy}
+                  onValueChange={(value) => {
+                    const priority: IssuePriority | undefined = PRIORITIES.find((level) => level === value);
+                    if (priority !== undefined) patch({ priority });
+                  }}
+                >
+                  {PRIORITIES.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {t(`priority.${level}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
             />
-          )}
-          <IssueFields issue={issue} fields={fields.data ?? []} actors={actors} busy={busy} onPatch={patch} />
-        </Group>
-      </Part>
-      <AgentPart workspaceId={workspaceId} issue={issue} actors={actors} busy={busy} onPatch={patch} />
-      <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
-      <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
-      <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
-      {managing && (
-        <FieldsDialog
-          workspaceId={workspaceId}
-          fields={fields.data ?? []}
-          onClose={() => setManaging(false)}
-        />
-      )}
-    </div>
+            <DueDate
+              key={issue.dueDate ?? ""}
+              saved={issue.dueDate}
+              onSave={(dueDate) => patch({ dueDate })}
+            />
+            {sector === null ? (
+              <Row kind="property" title={t("issue.sector")} value={t("issue.noSector")} />
+            ) : (
+              <Row
+                kind="property"
+                title={t("issue.sector")}
+                value={sector.name}
+                link={<AppLink route="sector" params={{ workspaceId, sectorId: sector.id }} />}
+              />
+            )}
+            <IssueFields
+              issue={issue}
+              fields={fields.data ?? []}
+              actors={actors}
+              busy={busy}
+              onPatch={patch}
+            />
+          </Group>
+        </Part>
+        <AgentPart workspaceId={workspaceId} issue={issue} actors={actors} busy={busy} onPatch={patch} />
+        <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
+        <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
+        <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
+        {managing && (
+          <FieldsDialog
+            workspaceId={workspaceId}
+            fields={fields.data ?? []}
+            onClose={() => setManaging(false)}
+          />
+        )}
+      </div>
+    </PartLevel.Provider>
   );
 }
 

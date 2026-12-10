@@ -11,6 +11,9 @@ describe("an issue's page", () => {
     expect(screen.getByText(/^#1, opened by Ana Beatriz Souza /)).toBeDefined();
     // The stage lives in the column control only, not again under the title.
     expect(screen.queryAllByText(/· To do/)).toHaveLength(0);
+    // On its own page the title is the h1 and each part's label an h2.
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+    expect(screen.getByRole("heading", { level: 2, name: "Details" })).toBeDefined();
     const details = screen.getByRole("region", { name: "Details" });
     expect(within(details).getByRole("combobox", { name: "With" }).textContent).toContain("Jonas");
     expect(within(details).getByText("Whole workspace")).toBeDefined();

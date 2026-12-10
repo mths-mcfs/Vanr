@@ -4,7 +4,7 @@
 import { useApiQuery } from "@vanr/client/react";
 import { type ActorRef, can, type IssueColumn, type IssuePriority, type IssueStage } from "@vanr/contract";
 import { GroupLabel, useToast } from "@vanr/ui";
-import { type ReactNode, useId, useMemo } from "react";
+import { createContext, type ReactNode, useContext, useId, useMemo } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useSession } from "../../../session/react.tsx";
@@ -108,12 +108,21 @@ export function usePrincipal(workspaceId: string): { id: string; name: string } 
   return { id: agent.id, name: agent.name };
 }
 
+/**
+ * The heading level of the parts' labels: h2 under the page's h1 title, h3 in the board's peek, where the
+ * issue's title is the panel's h2.
+ */
+export const PartLevel = createContext<"h2" | "h3">("h2");
+
 /** A part of the issue's page: its quiet label over its groups, named by that label for assistive tech. */
 export function Part({ label, children }: { label: ReactNode; children: ReactNode }) {
   const id = useId();
+  const level = useContext(PartLevel);
   return (
     <section className="work-part" aria-labelledby={id}>
-      <GroupLabel id={id}>{label}</GroupLabel>
+      <GroupLabel as={level} id={id}>
+        {label}
+      </GroupLabel>
       {children}
     </section>
   );

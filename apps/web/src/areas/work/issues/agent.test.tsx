@@ -260,6 +260,10 @@ describe("organising many issues", () => {
     expect(
       await within(peek).findByRole("heading", { level: 2, name: "Reprint the spring catalogue" }),
     ).toBeDefined();
+    // Beside the board the title is the panel's one h2, and the issue's parts are its h3 sections.
+    expect(within(peek).getAllByRole("heading", { level: 2 })).toHaveLength(1);
+    expect(within(peek).getByRole("heading", { level: 3, name: "Details" })).toBeDefined();
+    expect(within(peek).getByRole("heading", { level: 3, name: "Activity" })).toBeDefined();
     act(() => {
       fireEvent.keyDown(window, { key: "Escape" });
     });
