@@ -225,7 +225,7 @@ export function LiveBrowser({
             spellCheck={false}
             onChange={(e) => setAddress(e.target.value)}
           />
-          <Button type="submit" size="sm" disabled={!(address ?? view.url)}>
+          <Button variant="quiet" type="submit" size="sm" disabled={!(address ?? view.url)}>
             {t("live.go")}
           </Button>
         </form>
@@ -257,7 +257,7 @@ export function LiveBrowser({
             <div className="live__empty">
               <p>{status}</p>
               {(view.ended || view.unavailable !== null) && (
-                <Button size="sm" variant="secondary" onClick={() => setWatch((n) => n + 1)}>
+                <Button size="sm" variant="quiet" onClick={() => setWatch((n) => n + 1)}>
                   {t("live.again")}
                 </Button>
               )}
@@ -294,12 +294,12 @@ export function LiveBrowser({
             maxLength={2000}
             onChange={(e) => setText(e.target.value)}
           />
-          <Button type="submit" size="sm" disabled={!text}>
+          <Button variant="quiet" type="submit" size="sm" disabled={!text}>
             {t("live.send")}
           </Button>
           <Button
             size="sm"
-            variant="ghost"
+            variant="quiet"
             onClick={() =>
               send([
                 { type: "key", action: "down", key: "Enter", code: "Enter" },
@@ -367,7 +367,7 @@ function DialogPanel({
         )}
         <div className="live__dialog-actions">
           {dialog.type !== "alert" && (
-            <Button variant="ghost" onClick={() => onAnswer(dialog.id, false)}>
+            <Button variant="quiet" onClick={() => onAnswer(dialog.id, false)}>
               {t(leaving ? "live.dialog.stay" : "live.dialog.cancel")}
             </Button>
           )}

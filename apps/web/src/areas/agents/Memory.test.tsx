@@ -11,11 +11,13 @@ const notes = (name: RegExp) =>
     .map((row) => row.querySelector(".memory-note__text")?.textContent);
 
 describe("the agent's memory", () => {
-  test("notes by tab with their counts, and a search over subject and text", async () => {
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_iris" });
-    expect(await screen.findByRole("tab", { name: "On record (2)" })).toBeDefined();
-    expect(screen.getByRole("tab", { name: "Picked up (1)" })).toBeDefined();
-    expect(screen.getByRole("tab", { name: "Set aside (1)" })).toBeDefined();
+  test("notes by group with their counts, the set-aside ones folded, and a search over subject and text", async () => {
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_iris" });
+    expect(await screen.findByRole("list", { name: "On record (2)" })).toBeDefined();
+    expect(screen.getByRole("list", { name: "Picked up (1)" })).toBeDefined();
+    expect(screen.queryByRole("list", { name: /^Set aside/ }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Show 1 note set aside" }));
+    expect(screen.getByRole("list", { name: "Set aside (1)" })).toBeDefined();
     expect(notes(/^On record/)).toEqual(["The shop orders paper on Mondays.", "Late orders go to Jonas."]);
     const paper = within(screen.getByRole("list", { name: /^On record/ })).getAllByRole("listitem")[0];
     expect(paper?.textContent).toContain("About paper");
@@ -31,7 +33,7 @@ describe("the agent's memory", () => {
     const server = newServer();
     const late = server.agentAccess.memories.find((memory) => memory.text === "Late orders go to Jonas.");
     if (late?.origin) late.origin = { ...late.origin, channel: null };
-    await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_iris", server });
+    await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_iris", server });
     const rows = within(await screen.findByRole("list", { name: /^On record/ })).getAllByRole("listitem");
     const paper = rows.find((row) => row.textContent?.includes("paper on Mondays"));
     const other = rows.find((row) => row.textContent?.includes("Late orders go to Jonas."));
@@ -41,7 +43,7 @@ describe("the agent's memory", () => {
   });
 
   test("a member reads the notes and their history, without the controls", async () => {
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_iris" });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_iris" });
     await screen.findByRole("list", { name: /^On record/ });
     expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true);
     await app.user.click(screen.getAllByRole("button", { name: "History" })[0] as HTMLElement);
@@ -50,7 +52,7 @@ describe("the agent's memory", () => {
   });
 
   test("the owner rewrites, pins, archives a note and undoes a person's edit", async () => {
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana" });
     const list = await screen.findByRole("list", { name: /^On record/ });
     const [paper, late] = within(list).getAllByRole("listitem");
     await app.user.click(within(paper as HTMLElement).getByRole("button", { name: "Edit" }));
@@ -75,11 +77,11 @@ describe("the agent's memory", () => {
     const pinned = within(screen.getByRole("list", { name: /^On record/ })).getAllByRole("listitem")[0];
     await app.user.click(within(pinned as HTMLElement).getByRole("button", { name: "Archive" }));
     expect(await screen.findByText("Note archived")).toBeDefined();
-    expect(await screen.findByRole("tab", { name: "Set aside (2)" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Show 2 notes set aside" })).toBeDefined();
   });
 
   test("editing starts from the note as it is now, not from a discarded draft", async () => {
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana" });
     const list = await screen.findByRole("list", { name: /^On record/ });
     const paper = within(list).getAllByRole("listitem")[0] as HTMLElement;
     await app.user.click(within(paper).getByRole("button", { name: "Edit" }));
@@ -92,7 +94,7 @@ describe("the agent's memory", () => {
   });
 
   test("a save on top of a change made meanwhile is refused, not written over it", async () => {
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana" });
     const list = await screen.findByRole("list", { name: /^On record/ });
     const paper = within(list).getAllByRole("listitem")[0] as HTMLElement;
     await app.user.click(within(paper).getByRole("button", { name: "Edit" }));
@@ -107,7 +109,7 @@ describe("the agent's memory", () => {
   });
 
   test("the channel a note came from shows as the server names it", async () => {
-    await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_iris" });
+    await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_iris" });
     const list = await screen.findByRole("list", { name: /^On record/ });
     const paper = within(list).getAllByRole("listitem")[0];
     expect(paper?.textContent).toContain("#general");
@@ -118,20 +120,20 @@ describe("the agent's memory", () => {
     // Tally's page is already in the cache, so the switch shows no loading screen in between.
     const tally = "/workspace/workspace_birchwood/agents/agt_tally/memory";
     const app = await renderApp({ path: tally, signedInAs: "usr_iris" });
-    await screen.findByRole("heading", { level: 1, name: "Tally's memory" });
+    await screen.findByRole("link", { name: "Back to Tally" });
     await screen.findByText("No memory files yet");
     await act(() => app.runtime.router.navigate({ to: `${BASE}/memory` }));
-    await screen.findByRole("heading", { level: 1, name: "Scout's memory" });
+    await screen.findByRole("link", { name: "Back to Scout" });
     await app.user.type(screen.getByLabelText("Search the memory"), "paper");
     await act(() => app.runtime.router.navigate({ to: tally }));
-    await screen.findByRole("heading", { level: 1, name: "Tally's memory" });
+    await screen.findByRole("link", { name: "Back to Tally" });
     expect((screen.getByLabelText("Search the memory") as HTMLInputElement).value).toBe("");
   });
 
   test("a memory that fails to load can be tried again", async () => {
     const server = newServer();
     server.force("listAgentMemories", { kind: "error", status: 503, code: "unavailable" }, 4);
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_iris", server });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_iris", server });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The memory could not be loaded");
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
@@ -140,8 +142,8 @@ describe("the agent's memory", () => {
 
   test("the memory page: the notes, the memory files and the way back", async () => {
     const app = await renderApp({ path: `${BASE}/memory`, signedInAs: "usr_iris" });
-    await screen.findByRole("heading", { level: 1, name: "Scout's memory" });
-    expect(document.title).toBe("Scout's memory | Birchwood Labs | Vanr");
+    await screen.findByRole("region", { name: "Memory" });
+    expect(document.title).toBe("Scout | Birchwood Labs | Vanr");
     const files = await screen.findByRole("list", { name: "Memory files" });
     expect(files.textContent).toContain("clients/acme.md");
     await app.user.click(screen.getByRole("link", { name: /Back to Scout/ }));
@@ -280,12 +282,12 @@ describe("the agent's memory", () => {
       };
     };
 
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana", server });
     const queue = await screen.findByRole("list", { name: "Pending reviews (3)" });
     const cards = within(queue).getAllByRole("listitem");
     expect(cards).toHaveLength(3);
     // Uses #193 decision Callout with Existing vs Proposed comparison.
-    expect(cards[0]?.querySelector('[data-tone="decision"]')).not.toBeNull();
+    expect(cards[0]?.querySelector('[data-tone="decision"]') != null).toBe(true);
     expect(cards[0]?.textContent).toContain("Existing");
     expect(cards[0]?.textContent).toContain("The shop orders paper on Mondays.");
     expect(cards[0]?.textContent).toContain("Proposed");
@@ -310,7 +312,7 @@ describe("the agent's memory", () => {
     );
     await app.user.click(within(afterTwo[0] as HTMLElement).getByRole("button", { name: "Keep both" }));
     expect(await screen.findByText("Kept both memories")).toBeDefined();
-    await waitFor(() => expect(screen.queryByRole("list", { name: /^Pending reviews/ })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("list", { name: /^Pending reviews/ }) === null).toBe(true));
 
     expect(decisions).toEqual([
       { id: "mrv_1", action: "approve", body: { resolution: "supersede" } },
@@ -482,7 +484,7 @@ describe("the agent's memory", () => {
       };
     };
 
-    const app = await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana", server });
     const queue = await screen.findByRole("list", { name: "Pending reviews (2)" });
     const cards = within(queue).getAllByRole("listitem");
     expect(cards[0]?.textContent).toContain("Archive memory from outside content");
@@ -495,8 +497,8 @@ describe("the agent's memory", () => {
     expect(cards[1]?.textContent).toContain("Current note");
     expect(cards[1]?.textContent).not.toContain("Proposed");
 
-    // In the Set aside tab, superseded notes disable Restore so the user never gets a misleading restore.
-    await app.user.click(screen.getByRole("tab", { name: /^Set aside/ }));
+    // Among the notes set aside, superseded notes disable Restore so the user never gets a misleading restore.
+    await app.user.click(screen.getByRole("button", { name: /^Show .* set aside$/ }));
     const archivedList = await screen.findByRole("list", { name: /^Set aside/ });
     const supersededItem = within(archivedList)
       .getAllByRole("listitem")
@@ -584,14 +586,14 @@ describe("the agent's memory", () => {
       };
     };
 
-    await renderApp({ path: `${BASE}?tab=memory`, signedInAs: "usr_ana", server });
+    await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana", server });
     // Future-scheduled note is NOT counted in On record (still 2), Picked up (1), or Set aside (1).
-    expect(await screen.findByRole("tab", { name: "On record (2)" })).toBeDefined();
-    expect(screen.getByRole("tab", { name: "Set aside (1)" })).toBeDefined();
+    expect(await screen.findByRole("list", { name: "On record (2)" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Show 1 note set aside" })).toBeDefined();
     const scheduledList = screen.getByRole("list", { name: "Scheduled (1)" });
     expect(scheduledList.textContent).toContain("Summer hours start next quarter.");
     expect(scheduledList.textContent).toContain("Scheduled");
-    expect(within(scheduledList).queryByRole("button", { name: "Restore" })).toBeNull();
+    expect(within(scheduledList).queryByRole("button", { name: "Restore" }) === null).toBe(true);
     expect(within(scheduledList).getByRole("button", { name: "Archive" })).toBeDefined();
 
     // Same-path contradiction disables Keep both while leaving Supersede old and Keep existing enabled.

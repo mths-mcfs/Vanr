@@ -7,13 +7,24 @@ export default {
   // The cover.
   "team.working": "At work",
   "team.someAgent": "An agent",
-  "principal.badge": "Principal Agent",
   "principal.none": "This workspace has no Principal Agent yet.",
-  "sectors.open": "Open sectors",
+  "principal.sentence": "Principal agent. Talks to you, builds the sectors and dispatches the work.",
+  "place.back": "Back to {name}",
+  "place.more": "Memory and work",
+  "place.monthRuns": { one: "{count} run this month", other: "{count} runs this month" },
+  "may.label": "{name} may, without asking for your decision",
+  "may.commands": "Run commands and write files on its machine",
+  "limits.label": "Limits",
+  "limits.budget": "{month} budget",
+  "limits.of": "of {budget}",
+  "limits.spoken": "{spent} of {budget}",
+  "limits.where": "Where the work runs",
+  "limits.where.none": "Nowhere yet",
+  "limits.where.cloud": "In the cloud",
+  "limits.where.runner": "On a runner",
 
   // The card of a picked agent.
   "card.role": "Role",
-  "card.message": "Message {name}",
 
   // Roles.
   "role.assistant": "Assistant",
@@ -99,9 +110,7 @@ export default {
   // The profile.
   "profile.title": "Agent",
   "profile.failed": "The agent could not be loaded",
-  "profile.tabs": "Agent sections",
   "profile.archived": "This agent is archived: it no longer answers, and nothing here can change.",
-  "profile.testModel": "Test model",
   "profile.privateDrafts": {
     one: "A private draft is being written for someone. Only the person who asked sees it until they post it.",
     other:
@@ -109,22 +118,8 @@ export default {
   },
   "profile.stopPrivateDrafts": "Stop",
   "profile.privateDraftsStopped": "Stopped",
-  "tab.overview": "Overview",
-  "tab.instructions": "Instructions",
-  "tab.lab": "Lab",
-  "tab.model": "Model",
-  "tab.skills": "Skills",
-  "tab.activity": "Activity",
-  "tab.settings": "Settings",
-  "overview.month": "This month",
-  "overview.runs": "Runs",
-  "overview.spent": "Spent",
-  "overview.budget": "Budget",
-  "overview.budgetBySectors": "Operational budgets live in Sectors.",
-  "overview.forYou": "Lately",
-  "overview.forYouEmpty": "Nothing waiting and nothing done lately.",
+  "overview.forYou": "Waiting for you",
   "overview.forYouFailed": "What the agent did lately could not be loaded",
-  "overview.approvals": { one: "{count} approval waiting", other: "{count} approvals waiting" },
   "waiting.approval": "Approval",
   "waiting.memory_review": "Memory review",
   "waiting.proposal": "Proposal",
@@ -147,6 +142,8 @@ export default {
   "instructions.discard": "Cancel",
   "instructions.save": "Save instructions",
   "instructions.saved": "Instructions saved",
+  "instructions.edited": "Edited {when}",
+  "instructions.blank": "Not written yet",
   "history.title": "History",
   "history.help": "Every version, who wrote it and why. Going back writes a new version.",
   "history.failed": "The history could not be loaded",
@@ -180,6 +177,7 @@ export default {
   "lab.archivedBody": "Its test cases and runs stay as they were. Nothing here runs again.",
   "lab.needCase": "Add a test case to run.",
   "lab.cases": "Test cases",
+  "lab.title": "Lab",
   "lab.casesHelp": "Prompts and what each answer must or must not say.",
   "lab.casesFailed": "The test cases could not be loaded",
   "lab.casesEmpty": "No test cases yet. Add one below.",
@@ -217,10 +215,11 @@ export default {
 
   // The model.
   "model.title": "Model",
+  "model.testValue": "Test model",
   "model.help": "The model Vanr calls to answer for the agent.",
   "model.failed": "The model could not be loaded",
-  "model.field": "Model",
   "model.testModel": "No model key is set up, so the test model answers for now.",
+  "model.field": "Model",
   "model.adminOnly": "Only admins change the model.",
   "model.pick": "Pick a model",
   "model.onRunner": "It answers through {harness} on a runner. Pick a model to have Vanr call it directly.",
@@ -231,10 +230,8 @@ export default {
 
   // The agent's skills.
   "agentSkills.title": "Skills",
-  "agentSkills.help": "What the agent can draw on from the workspace's catalog.",
   "agentSkills.failed": "The skills could not be loaded",
   "agentSkills.empty": "The workspace has no skills yet",
-  "agentSkills.emptyBody": "Write one, import one from GitHub, or save a run as a skill.",
   "agentSkills.on": "{name} is on for this agent",
   "agentSkills.off": "{name} is off for this agent",
 
@@ -243,7 +240,6 @@ export default {
   "activity.help": "The agent's latest runs, newest first.",
   "activity.failed": "The activity could not be loaded",
   "activity.empty": "No runs yet",
-  "activity.emptyBody": "Mention the agent in a channel and its work shows up here.",
   "activity.noTitle": "A run",
   "saveSkill.action": "Save as a skill",
   "saveSkill.title": "Save this run as a skill",
@@ -320,8 +316,9 @@ export default {
   "skill.saved": "{name} was saved",
 
   // The profile's settings.
-  "settings.title": "Settings",
+  "settings.title": "Name and face",
   "settings.ownerOnly": "As its owner you change its appearance and who may talk to it.",
+  "settings.handle": "Mentioned as @{handle}",
   "settings.save": "Save settings",
   "settings.unsaved": "Unsaved changes",
   "settings.saved": "Settings saved",
@@ -343,15 +340,10 @@ export default {
   "error.memory_review.decided": "This review was already decided.",
   "error.memory_review.same_path":
     "Two memories cannot stay active at the same file path. Supersede the old one or reject this change.",
-  "tab.memory": "Memory",
-  "tab.environment": "Environment",
 
   // Memory.
   "memory.title": "Memory",
-  "memory.pageTitle": "{name}'s memory",
   "memory.help": "What the agent keeps between conversations.",
-  "memory.open": "Open the memory page",
-  "memory.back": "Back to {name}",
   "memory.failed": "The memory could not be loaded",
   "memory.search": "Search the memory",
   "memory.tab.known": "On record ({count})",
@@ -361,6 +353,7 @@ export default {
   "memory.empty.learned": "Nothing picked up yet.",
   "memory.empty.archived": "Nothing set aside.",
   "memory.noMatch": "Nothing here matches “{query}”.",
+  "memory.showArchived": { one: "Show {count} note set aside", other: "Show {count} notes set aside" },
   "memory.kind.fact": "Fact",
   "memory.kind.decision": "Decision",
   "memory.kind.lesson": "Lesson",
@@ -452,22 +445,15 @@ export default {
   "approval.help":
     "When the agent's commands and file writes wait for a person. Changes wait until you save.",
   "approval.failed": "The command approval could not be loaded",
-  "approval.mode": "When a person approves",
-  "approval.mode.manual": "Manual",
-  "approval.mode.auto": "Auto",
-  "approval.modeHint.manual":
-    "Every command and file write of {name} waits for a person, except what a rule allows.",
-  "approval.modeHint.auto":
-    "{name} runs on its own inside the sandbox. A person approves a delete the command reader recognizes, anything that can't be read without running it, and what a rule says to ask.",
   "approval.workspaceRequires":
-    "The workspace requires approval for every command: Manual applies, whatever is chosen here.",
-  "approval.noSandbox": "This runner's sandbox is off. Without it, Auto asks a person for every command.",
+    "The workspace requires approval for every command, so every command waits for a person.",
+  "approval.noSandbox": "This runner's sandbox is off. Without it, every command waits for a person.",
   "approval.sandboxUnavailable":
-    "This runner can't run a sandbox on its machine. Without it, Auto asks a person for every command.",
+    "This runner can't run a sandbox on its machine. Without it, every command waits for a person.",
   "approval.deleteAlways":
-    "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
+    "A delete the command reader recognizes asks a person, even with a rule that allows it. On a runner without a sandbox, turn off commands without asking for full control.",
   "approval.deleteAlwaysScreen":
-    "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control. Screen control is on: clicks and typing on the cloud computer's screen follow only the mode, so in Auto they run without a person, and the rules don't apply to them.",
+    "A delete the command reader recognizes asks a person, even with a rule that allows it. On a runner without a sandbox, turn off commands without asking for full control. Screen control is on: clicks and typing on the cloud computer's screen follow only that switch, so while it is on they run without a person, and the rules don't apply to them.",
   "approval.rules": "Rules",
   "approval.noRules":
     "No rules. A command rule matches the start of a command (git push). A folder rule applies only to the files the agent writes (dist/release), not to its commands or reads.",

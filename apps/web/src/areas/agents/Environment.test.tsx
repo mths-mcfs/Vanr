@@ -3,11 +3,14 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import type { BrowserIntervention } from "@vanr/contract";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
-const tab = (agentId: string) => `/workspace/workspace_birchwood/agents/${agentId}?tab=environment`;
+const view = (agentId: string, which: "environment" | "browser" = "environment") =>
+  `/workspace/workspace_birchwood/agents/${agentId}?view=${which}`;
+const DELETE_ALWAYS =
+  "A delete the command reader recognizes asks a person, even with a rule that allows it. On a runner without a sandbox, turn off commands without asking for full control.";
 
 describe("the agent's environment", () => {
   test("where it works, and moving it to another runner", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
     expect(await screen.findByText("Works on Studio Mac, which is online.")).toBeDefined();
     await chooseOption(app, screen.getByRole("combobox", { name: "Runner" }), "Shed box (offline)");
     expect(await screen.findByText("Its tools now run on Shed box")).toBeDefined();
@@ -16,7 +19,7 @@ describe("the agent's environment", () => {
   });
 
   test("a member sees the runner without changing it", async () => {
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    await renderApp({ path: view("agt_scout"), signedInAs: "usr_iris" });
     await screen.findByText("Works on Studio Mac, which is online.");
     expect(screen.getByRole("combobox", { name: "Runner" }).hasAttribute("disabled")).toBe(true);
   });
@@ -25,22 +28,18 @@ describe("the agent's environment", () => {
     const server = newServer();
     server.runnerWork.runners = [];
     server.runnerWork.targets.clear();
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    await renderApp({ path: view("agt_scout"), signedInAs: "usr_iris", server });
     expect(await screen.findByText("The agent works on no runner.")).toBeDefined();
     expect(screen.getByRole("link", { name: "Pair a runner" }).getAttribute("href")).toBe(
       "/workspace/workspace_birchwood/settings/runners",
     );
   });
 
-  test("command approval: a mode and a rule wait until saved, and a recognized delete always asks", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
-    await screen.findByRole("radiogroup", { name: "When a person approves" });
-    expect(
-      screen.getByText(
-        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
-      ),
-    ).toBeDefined();
-    await app.user.click(screen.getByRole("radio", { name: /Manual/ }));
+  test("command approval: a rule waits until saved, and a recognized delete always asks", async () => {
+    const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
+    expect(await screen.findByText(DELETE_ALWAYS)).toBeDefined();
+    // Whether commands wait at all is the switch on the agent's place, not a choice here.
+    expect(screen.queryByRole("radio") === null).toBe(true);
     await app.user.type(screen.getByRole("textbox", { name: "Starts with" }), "  npm test ");
     await chooseOption(app, screen.getByRole("combobox", { name: "Then" }), "Allow");
     await app.user.click(screen.getByRole("button", { name: "Add rule" }));
@@ -49,12 +48,11 @@ describe("the agent's environment", () => {
     await app.user.click(screen.getByRole("button", { name: "Save approval" }));
     expect(await screen.findByText("Command approval saved")).toBeDefined();
     expect(app.server.runnerWork.commandPolicies.get("agt_scout")).toMatchObject({
-      mode: "manual",
       rules: [{ kind: "command", prefix: "npm test", action: "allow" }],
     });
   });
 
-  test("on the cloud with screen control on, the approval says screen actions follow only the mode", async () => {
+  test("on the cloud with screen control on, the approval says screen actions follow only the switch", async () => {
     const server = newServer();
     server.runnerWork.cloud.add("agt_scout");
     server.runnerWork.sandboxSettings = {
@@ -71,13 +69,9 @@ describe("the agent's environment", () => {
       screenAvailable: true,
       timeoutCeilingSec: 600,
     };
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana", server });
     expect(await screen.findByText(/Screen control is on: clicks and typing/)).toBeDefined();
-    expect(
-      screen.queryAllByText(
-        "A delete the command reader recognizes asks a person, in any mode and even with a rule that allows it. On a runner without a sandbox, use Manual for full control.",
-      ),
-    ).toHaveLength(0);
+    expect(screen.queryAllByText(DELETE_ALWAYS)).toHaveLength(0);
     // A folder rule says it is about the files the agent writes, not its commands.
     expect(screen.getByText(/A folder rule applies only to the files the agent writes/)).toBeDefined();
   });
@@ -98,13 +92,13 @@ describe("the agent's environment", () => {
   });
 
   test("a member sees the command approval without changing it", async () => {
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
-    await screen.findByRole("radiogroup", { name: "When a person approves" });
+    await renderApp({ path: view("agt_scout"), signedInAs: "usr_iris" });
+    await screen.findByText(DELETE_ALWAYS);
     expect(screen.queryAllByRole("button", { name: "Add rule" })).toHaveLength(0);
   });
 
   test("secrets show by name; deleting one asks first", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
     const secrets = await screen.findByRole("list", { name: "Secrets" });
     expect(secrets.textContent).toContain("PRINT_API_KEY");
     expect(secrets.textContent).toContain("as an environment variable");
@@ -116,7 +110,7 @@ describe("the agent's environment", () => {
   });
 
   test("a domain the commands asked for is allowed", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
     const domains = await screen.findByRole("list", { name: "Network for commands" });
     expect(domains.textContent).toContain("paper.example.com");
     expect(domains.textContent).toContain("Waiting");
@@ -128,7 +122,7 @@ describe("the agent's environment", () => {
   });
 
   test("the browser policy: a site is checked and lowercased, and nothing changes until saved", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_ana" });
     await screen.findByText("No sites on the list.");
     await app.user.type(screen.getByLabelText("Site"), "not a site");
     expect(screen.getByText("That is not a domain, with or without *. in front.")).toBeDefined();
@@ -159,7 +153,7 @@ describe("the agent's environment", () => {
       privateRanges: ["10.0.0.0/8"],
       privateRangesRunnerId: "rnr_shed",
     });
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_ana", server });
     await screen.findByText(/These ranges belong to Shed box/);
     await app.user.click(screen.getByRole("radio", { name: /^Free/ }));
     await app.user.click(screen.getByRole("button", { name: "Save browser policy" }));
@@ -172,14 +166,14 @@ describe("the agent's environment", () => {
   });
 
   test("a sensitive site is called out", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_ana" });
     await screen.findByText("No sites on the list.");
     await app.user.type(screen.getByLabelText("Site"), "nubank.com.br");
     expect(screen.getByText(/This site holds sensitive data/)).toBeDefined();
   });
 
   test("taking over the browser and handing it back", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris" });
     expect(await screen.findByText("Nobody is driving the agent's browser.")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Take over the browser" }));
     expect(await screen.findByText("You are driving the agent's browser.")).toBeDefined();
@@ -194,7 +188,7 @@ describe("the agent's environment", () => {
   });
 
   test("each mouse button let go outside the live screen is released on the page once", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris" });
     await screen.findByText("Nobody is driving the agent's browser.");
     await act(async () => {
       app.server.emit("workspace_birchwood", {
@@ -224,7 +218,7 @@ describe("the agent's environment", () => {
   });
 
   test("a dialog waiting on the page: the screen asks for its text, and the driver answers it", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris" });
     await screen.findByText("Nobody is driving the agent's browser.");
     const emit = (event: { type: string } & Record<string, unknown>) =>
       act(async () => app.server.emit("workspace_birchwood", { ...event, agentId: "agt_scout" }));
@@ -253,7 +247,7 @@ describe("the agent's environment", () => {
   });
 
   test("handing the browser back unfinished says why, for the agent to read", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris" });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris" });
     await app.user.click(await screen.findByRole("button", { name: "Take over the browser" }));
     await app.user.click(await screen.findByRole("button", { name: "I couldn't do it" }));
     await app.user.click(screen.getByRole("radio", { name: "The site didn't let me" }));
@@ -289,7 +283,7 @@ describe("the agent's environment", () => {
       url: null,
     };
     server.runnerWork.interventions.push(request);
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    const app = await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris", server });
     expect(await screen.findByText("Sign in to the supplier portal")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Take over the browser" }));
     expect(await screen.findByText("You are driving the agent's browser.")).toBeDefined();
@@ -316,7 +310,7 @@ describe("the agent's environment", () => {
       targetUserId: "usr_ana",
       url: null,
     });
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris", server });
     expect(await screen.findByText("The agent asked another person to drive its browser.")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Take over the browser" }) === null).toBe(true);
   });
@@ -355,7 +349,7 @@ describe("the agent's environment", () => {
           tool: `browser_step_${i}`,
           url: "https://shop.test/",
         });
-      await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+      await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris", server });
       const steps = await screen.findByRole("region", { name: "Browser steps" });
       expect(await within(steps).findByText("browser_step_44")).toBeDefined();
       expect(within(steps).getAllByText(/^browser_step_/)).toHaveLength(45);
@@ -383,7 +377,7 @@ describe("the agent's environment", () => {
       tool: "browser_read",
       url: "https://shop.test/",
     });
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_ana", server });
     expect(
       await screen.findByText("Only people who may talk to the agent take over its browser."),
     ).toBeDefined();
@@ -414,7 +408,7 @@ describe("the agent's environment", () => {
       },
       { ...step, id: "ble_1", at: "2026-11-10T09:00:00.000Z", signals: [] },
     );
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris", server });
     const steps = await screen.findByRole("region", { name: "Browser steps" });
     expect(await within(steps).findByText("The page tried to give orders")).toBeDefined();
     expect(within(steps).getAllByText("shop.test")).toHaveLength(2);
@@ -424,13 +418,13 @@ describe("the agent's environment", () => {
     const server = newServer();
     const scout = server.agents.find((agent) => agent.id === "agt_scout");
     if (scout !== undefined) scout.archivedAt = "2026-11-10T09:00:00.000Z";
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana", server });
+    await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_ana", server });
     expect(await screen.findByText("An archived agent has no browser to take over.")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Take over the browser" }) === null).toBe(true);
   });
 
   test("the runner going offline is said at once, as in the picker", async () => {
-    const app = await renderApp({ path: tab("agt_scout"), signedInAs: "usr_ana" });
+    const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
     await screen.findByText("Works on Studio Mac, which is online.");
     await act(async () => {
       const studio = app.server.runnerWork.runners.find((runner) => runner.id === "rnr_studio");
@@ -448,7 +442,7 @@ describe("the agent's environment", () => {
     const server = newServer();
     const studio = server.runnerWork.runners.find((runner) => runner.id === "rnr_studio");
     if (studio !== undefined) studio.online = false;
-    await renderApp({ path: tab("agt_scout"), signedInAs: "usr_iris", server });
+    await renderApp({ path: view("agt_scout", "browser"), signedInAs: "usr_iris", server });
     expect(
       await screen.findByText("The agent's runner is offline, so its browser is not running."),
     ).toBeDefined();

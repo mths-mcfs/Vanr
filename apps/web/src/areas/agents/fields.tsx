@@ -36,7 +36,7 @@ export function AppearanceFields({
   const look = normalizeLook(value);
   return (
     <fieldset className="agent-fieldset">
-      <legend className="page__heading">{t("appearance.title")}</legend>
+      <legend className="agent-fieldset__legend">{t("appearance.title")}</legend>
       <div className="agent-look">
         <div className="agent-look__preview">
           <AgentSigil
@@ -48,7 +48,7 @@ export function AppearanceFields({
             followPointer
           />
           <Button
-            variant="secondary"
+            variant="quiet"
             icon={<Shuffle size={16} />}
             disabled={disabled}
             onClick={() => onChange({ ...value, ...randomLook() })}
@@ -109,7 +109,8 @@ export function AudienceFields({
   const missing = value.mode === "people" && value.userIds.length === 0;
   return (
     <fieldset className="agent-fieldset">
-      <legend className="page__heading">{t("audience.title")}</legend>
+      {/* The group around it carries the same words as its label. */}
+      <legend className="vr-visually-hidden">{t("audience.title")}</legend>
       <RadioGroup
         value={value.mode}
         disabled={disabled}

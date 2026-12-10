@@ -3,7 +3,7 @@
 // into view; each thumbnail downloads only once it is on screen.
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { BrowserLogEntry } from "@vanr/contract";
-import { Chip, Icon, Spinner } from "@vanr/ui";
+import { Icon, Spinner } from "@vanr/ui";
 import { CircleAlert, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
@@ -147,13 +147,10 @@ function Page({
           {step.message !== null && <span className="page__muted">{step.message}</span>}
         </span>
         {mark !== null && (
-          <Chip
-            className="browser-history__mark"
-            data-tone={mark.tone}
-            icon={<Icon icon={mark.tone === "danger" ? CircleAlert : TriangleAlert} size="sm" />}
-          >
+          <span className="browser-history__mark" data-tone={mark.tone}>
+            <Icon icon={mark.tone === "danger" ? CircleAlert : TriangleAlert} size="sm" />
             {t(`browserLog.${mark.key}`)}
-          </Chip>
+          </span>
         )}
         <time className="page__muted" dateTime={step.at}>
           {time.format(new Date(step.at))}

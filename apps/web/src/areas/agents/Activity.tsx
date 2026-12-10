@@ -1,4 +1,4 @@
-// What the agent did lately, newest first. A finished run can become a workspace skill: the server drafts
+// What waits for a person from the agent, and what it did lately, newest first. A finished run can become a workspace skill: the server drafts
 // the skill from the run, the person reviews it and saves it, and can then turn it on for this agent.
 // A run from a private channel or a DM asks first, because the skill becomes readable by everyone.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
@@ -9,11 +9,12 @@ import {
   Checkbox,
   Dialog,
   DialogContent,
-  EmptyState,
   Field,
+  Group,
+  GroupLabel,
   Input,
+  Row,
   Spinner,
-  StatusBadge,
   Textarea,
 } from "@vanr/ui";
 import { BookPlus } from "lucide-react";
@@ -24,8 +25,6 @@ import {
   type AgentRights,
   PartError,
   PartLoading,
-  RUN_BADGE,
-  Section,
   SKILL_DESCRIPTION_MAX,
   SKILL_NAME_MAX,
   SKILL_NAME_RE,
@@ -36,6 +35,9 @@ export const RUNS_SHOWN = 20;
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
+/** A run that stopped for a person reads in the color of what waits for them. */
+const WAITS: ReadonlySet<Run["status"]> = new Set(["paused_for_approval", "paused_for_input"]);
+
 export function Activity({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
   const { locale } = useLocale();
@@ -45,27 +47,60 @@ export function Activity({ agent, workspaceId, rights }: Props) {
   if (runs.isPending) body = <PartLoading />;
   else if (runs.isError)
     body = <PartError title={t("activity.failed")} error={runs.error} onRetry={() => void runs.refetch()} />;
-  else if (runs.data.length === 0)
-    body = <EmptyState title={t("activity.empty")} description={t("activity.emptyBody")} />;
+  else if (runs.data.length === 0) body = <p className="agent-empty">{t("activity.empty")}</p>;
   else
     body = (
-      <ul className="agent-runs" aria-label={t("activity.title")}>
+      <Group aria-label={t("activity.title")} className="agent-runs">
         {runs.data.map((run) => (
-          <li key={run.id} className="agent-runs__row">
-            <StatusBadge status={RUN_BADGE[run.status]} label={t(`run.${run.status}`)} />
-            <span className="agent-runs__what">{run.what === "" ? t("activity.noTitle") : run.what}</span>
-            <span className="page__muted">{when.format(new Date(run.createdAt))}</span>
-            {rights.manage && run.status === "done" && (
-              <SaveAsSkill run={run} agent={agent} workspaceId={workspaceId} canEnable={rights.editLook} />
-            )}
-          </li>
+          <Row
+            key={run.id}
+            title={run.what === "" ? t("activity.noTitle") : run.what}
+            detail={when.format(new Date(run.createdAt))}
+            value={t(`run.${run.status}`)}
+            valueTone={WAITS.has(run.status) ? "decision" : "muted"}
+            {...(rights.manage &&
+              run.status === "done" && {
+                trailing: (
+                  <SaveAsSkill
+                    run={run}
+                    agent={agent}
+                    workspaceId={workspaceId}
+                    canEnable={rights.editLook}
+                  />
+                ),
+              })}
+          />
         ))}
-      </ul>
+      </Group>
     );
   return (
-    <Section title={t("activity.title")} help={t("activity.help")}>
+    <>
+      <Waiting agent={agent} workspaceId={workspaceId} />
+      <GroupLabel>{t("activity.title")}</GroupLabel>
       {body}
-    </Section>
+    </>
+  );
+}
+
+/** What waits for a person from the agent: a question, a secret, a memory to review. */
+function Waiting({ agent, workspaceId }: { agent: AgentDetail; workspaceId: string }) {
+  const t = useMessages("agents");
+  const inbox = useApiQuery("getAgentInbox", { workspaceId, agentId: agent.id, query: { limit: 10 } });
+  if (inbox.isError)
+    return (
+      <PartError
+        title={t("overview.forYouFailed")}
+        error={inbox.error}
+        onRetry={() => void inbox.refetch()}
+      />
+    );
+  if (!inbox.isSuccess || inbox.data.waiting.length === 0) return null;
+  return (
+    <Group label={t("overview.forYou")}>
+      {inbox.data.waiting.map((item) => (
+        <Row key={item.id} title={item.title} value={t(`waiting.${item.kind}`)} valueTone="decision" />
+      ))}
+    </Group>
   );
 }
 
@@ -210,7 +245,7 @@ function SaveAsSkill({
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <Button variant="secondary" size="sm" icon={<BookPlus size={16} />} onClick={start}>
+      <Button variant="quiet" size="sm" icon={<BookPlus size={16} />} onClick={start}>
         {t("saveSkill.action")}
       </Button>
       <DialogContent

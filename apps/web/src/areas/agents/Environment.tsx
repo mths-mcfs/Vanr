@@ -1,5 +1,5 @@
 // Where the agent runs its tools: the runner it works on, the secrets it holds there (names only, never
-// values), the domains its commands asked to reach, and the policy of its browser. Whoever edits the agent
+// values) and the domains its commands asked to reach; and, a view of its own, the policy of its browser. Whoever edits the agent
 // changes the runner, decides the domains and edits the policy; the private network ranges also need the
 // person who paired that runner or someone who configures the workspace. Secrets and the browser's
 // takeover are asked again every minute. The browser is watched live and handed back with a result.
@@ -28,7 +28,6 @@ import {
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
   Field,
   Input,
@@ -36,9 +35,7 @@ import {
   RadioGroup,
   Select,
   SelectItem,
-  StatusBadge,
   Textarea,
-  type WorkStatus,
 } from "@vanr/ui";
 import { Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
@@ -50,13 +47,6 @@ import { LiveBrowser } from "./LiveBrowser.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const ENVIRONMENT_REFRESH_MS = 60_000;
-/** How the answer to a site the agent asked for reads in a badge. */
-const NETWORK_BADGE: Record<NetworkRequest["status"], WorkStatus> = {
-  pending: "awaiting-approval",
-  allowed: "done",
-  denied: "failed",
-  removed: "paused",
-};
 /** The choice that takes the agent off any runner. */
 const NO_RUNNER = "none";
 /** The choice that puts the agent on its cloud environment. */
@@ -83,6 +73,7 @@ export function normalizeSite(typed: string): string | undefined {
   return SITE_PATTERN.test(site) ? site : undefined;
 }
 
+/** Where the agent works: the machine, what its commands may do there, its secrets and the sites it asked for. */
 export function Environment(props: Props) {
   const runners = useApiQuery("listRunners", { workspaceId: props.workspaceId });
   const environment = useApiQuery("getAgentEnvironment", {
@@ -91,7 +82,6 @@ export function Environment(props: Props) {
   });
   const sandbox = useApiQuery("listSandboxSettings", { workspaceId: props.workspaceId });
   const target = environment.data?.target;
-  const runnerId = target?.kind === "runner" ? target.runnerId : null;
   const screen =
     target?.kind === "cloud" && sandbox.data?.cloudScreen === true && sandbox.data.screenAvailable;
   return (
@@ -100,9 +90,20 @@ export function Environment(props: Props) {
       {target != null && <CommandApproval {...props} screen={screen} />}
       <Secrets {...props} />
       <Network {...props} />
-      <Browser {...props} runners={runners.data ?? []} runnerId={runnerId} />
     </>
   );
+}
+
+/** The agent's browser: its policy, the live screen to take over, and the steps it took. */
+export function BrowserView(props: Props) {
+  const runners = useApiQuery("listRunners", { workspaceId: props.workspaceId });
+  const environment = useApiQuery("getAgentEnvironment", {
+    workspaceId: props.workspaceId,
+    agentId: props.agent.id,
+  });
+  const target = environment.data?.target;
+  const runnerId = target?.kind === "runner" ? target.runnerId : null;
+  return <Browser {...props} runners={runners.data ?? []} runnerId={runnerId} />;
 }
 
 function Target({
@@ -337,19 +338,13 @@ function Network({ agent, workspaceId, rights }: Props) {
           {shown.map((request) => (
             <li key={request.id} className="access-rule">
               <code>{request.domain}</code>
-              <StatusBadge
-                status={NETWORK_BADGE[request.status]}
-                label={t(`network.status.${request.status}`)}
-              />
+              <span className="agent-meta" data-tone={request.status === "pending" ? "decision" : undefined}>
+                {t(`network.status.${request.status}`)}
+              </span>
               {rights.editLook && (
                 <span className="memory-note__actions">
                   {request.status !== "allowed" && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={busy}
-                      onClick={() => act(request, "allow")}
-                    >
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => act(request, "allow")}>
                       {t("network.allow")}
                     </Button>
                   )}
@@ -481,7 +476,7 @@ function PolicyForm({
           {sites.map((rule) => (
             <li key={rule.pattern} className="access-rule">
               <code>{rule.pattern}</code>
-              <Chip>{t(`browser.access.${rule.access}`)}</Chip>
+              <span className="agent-meta">{t(`browser.access.${rule.access}`)}</span>
               {editable && (
                 <Button
                   variant="ghost"
@@ -516,6 +511,7 @@ function PolicyForm({
             </Select>
           </Field>
           <Button
+            variant="quiet"
             disabled={site === undefined}
             onClick={() => {
               if (site === undefined) return;
@@ -553,7 +549,7 @@ function PolicyForm({
       {rights.editLook && dirty && (
         <div className="section-form__actions">
           <Button
-            variant="ghost"
+            variant="quiet"
             onClick={() => {
               setLevel(saved.level);
               setSites(saved.sites);
@@ -665,7 +661,7 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
             </Button>
           )}
           <Button
-            variant="ghost"
+            variant="quiet"
             loading={stop.isPending}
             onClick={() =>
               stop.mutate(args, {
@@ -754,7 +750,7 @@ function HandBack({
       <div className="section-form__actions">
         {failing ? (
           <>
-            <Button variant="ghost" onClick={() => setFailing(false)}>
+            <Button variant="quiet" onClick={() => setFailing(false)}>
               {t("takeover.back")}
             </Button>
             <Button type="submit" variant="danger" loading={fail.isPending}>
@@ -763,7 +759,7 @@ function HandBack({
           </>
         ) : (
           <>
-            <Button variant="secondary" onClick={() => setFailing(true)}>
+            <Button variant="quiet" onClick={() => setFailing(true)}>
               {t("takeover.cantDo")}
             </Button>
             <Button type="submit" variant="primary" loading={complete.isPending}>

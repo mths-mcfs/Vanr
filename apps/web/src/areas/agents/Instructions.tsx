@@ -4,7 +4,7 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, InstructionVersion } from "@vanr/contract";
 import { diffText } from "@vanr/engine/wiki/diff";
-import { Button, Chip, ConfirmDialog, EmptyState, Field, Input, Textarea } from "@vanr/ui";
+import { Button, ConfirmDialog, EmptyState, Field, Input, Textarea } from "@vanr/ui";
 import { type ReactNode, useState } from "react";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import {
@@ -80,7 +80,7 @@ function Editor({ agent, workspaceId, rights, save }: Props & { save: Save }) {
           </Field>
           <div className="section-form__actions">
             <span className="page__muted">{t("instructions.unsaved")}</span>
-            <Button variant="ghost" disabled={save.isPending} onClick={() => setText(agent.instructions)}>
+            <Button variant="quiet" disabled={save.isPending} onClick={() => setText(agent.instructions)}>
               {t("instructions.discard")}
             </Button>
             <Button
@@ -147,7 +147,7 @@ function History({ agent, workspaceId, rights }: Props) {
                 <span className="page__muted">
                   {authorOf(version)} · {when.format(new Date(version.createdAt))}
                 </span>
-                {version.id === current && <Chip>{t("history.current")}</Chip>}
+                {version.id === current && <span className="agent-meta">{t("history.current")}</span>}
               </div>
               {version.reason !== "" && <p className="page__muted">{version.reason}</p>}
               <div className="section-form__actions">
@@ -162,7 +162,7 @@ function History({ agent, workspaceId, rights }: Props) {
                   </Button>
                 )}
                 {rights.editAll && version.id !== current && (
-                  <Button variant="secondary" size="sm" onClick={() => setRestoring(version)}>
+                  <Button variant="ghost" size="sm" onClick={() => setRestoring(version)}>
                     {t("history.restore")}
                   </Button>
                 )}
