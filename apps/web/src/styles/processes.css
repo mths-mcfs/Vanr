@@ -2,7 +2,9 @@
  * The processes area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file
  * too).
  *
- * The list reads as cards, one per process. The page of one process is groups of rows: who it is, its definition
+ * The list is one group of rows per sector, under one compact control; making a process is its sub-view, the
+ * drafter's composer first and a group of fields after it.
+ * The page of one process is groups of rows: who it is, its definition
  * in the view picked (a document of rows, the flow canvas or the code), and its history; each step, the versions,
  * the dry run and the runs open as sub-views. The run waiting on a person carries the amber rail of every decision.
  */
@@ -32,17 +34,49 @@
     font-size: var(--vr-text-sm);
   }
 
-  .processes__tools {
+  /* The list: the shelf, the search once the list is long and the screen's one action, above the groups. */
+  .processes-list__bar {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-end;
-    gap: var(--vr-space-4);
-    margin-block: var(--vr-space-4);
+    align-items: center;
+    gap: var(--vr-space-3);
   }
 
-  .processes__search {
-    flex: 1 1 16rem;
-    min-width: 0;
+  .processes-list__shelf {
+    width: auto;
+  }
+
+  .processes-list__search {
+    flex: 1 1 14rem;
+    max-width: 20rem;
+  }
+
+  .processes-list__new {
+    margin-inline-start: auto;
+  }
+
+  .processes-list__bar + .vr-group-label {
+    margin-top: var(--vr-space-6);
+  }
+
+  .processes-list__note {
+    margin: var(--vr-space-6) 4px 0;
+  }
+
+  /* Making a process blank: the name, the note beside the buttons, and what failed. */
+  .processes-new__field {
+    padding: var(--vr-space-4) 1.125rem;
+  }
+
+  .processes-new__note {
+    align-self: center;
+    margin-inline-end: auto;
+    padding-inline-start: var(--vr-space-1);
+    color: var(--vr-fg-muted);
+  }
+
+  .processes-new__error {
+    margin-top: var(--vr-space-4);
   }
 
   .processes__select {
@@ -60,7 +94,6 @@
     outline: var(--vr-border) solid var(--vr-focus);
   }
 
-  .processes__list,
   .processes__timeline {
     display: grid;
     gap: var(--vr-space-3);
@@ -69,7 +102,6 @@
     list-style: none;
   }
 
-  .processes__row-card,
   .processes__card {
     display: grid;
     gap: var(--vr-space-2);
@@ -80,13 +112,6 @@
     box-shadow: var(--vr-shadow-card);
   }
 
-  .processes__row-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
-  }
-
   .processes__row-title {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-strong);
@@ -95,11 +120,6 @@
 
   .processes__row-title:hover {
     text-decoration: underline;
-  }
-
-  .processes__row-text {
-    margin: 0;
-    color: var(--vr-fg-muted);
   }
 
   .processes__meta {
@@ -144,16 +164,109 @@
 
   .processes__form,
   .processes__document,
-  .processes__drafter,
-  .processes__draft {
+  .processes__drafter {
     display: grid;
     gap: var(--vr-space-3);
   }
 
-  .processes__draft {
-    padding: var(--vr-space-3);
-    background-color: var(--vr-bg-sunken);
-    border-radius: var(--vr-radius-2);
+  /* The drafter: a composer in the raised look (the words, then its controls and the send button), and the draft
+     it brings back as a group: the name and summary, a row per step, what it lacks, and keeping it. */
+  .processes__composer {
+    display: grid;
+    gap: var(--vr-space-2);
+    padding: 1.125rem 0.75rem 0.75rem 1.25rem;
+    border-radius: 20px;
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .processes__composer-text.vr-textarea {
+    min-height: 4.5rem;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    box-shadow: none;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    resize: none;
+  }
+
+  .processes__composer-text.vr-textarea:focus-visible {
+    outline: none;
+  }
+
+  .processes__composer-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin-inline-start: calc(-1 * var(--vr-space-2));
+  }
+
+  .processes__composer-tools .vr-select {
+    width: auto;
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__composer-tools .vr-select:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .processes__send {
+    width: 2.125rem;
+    min-height: 2.125rem;
+    margin-inline-start: auto;
+    padding: 0;
+    border-radius: var(--vr-radius-pill);
+  }
+
+  .processes__drafter > .processes__draft {
+    margin-top: var(--vr-space-3);
+  }
+
+  .processes__draft-head {
+    display: grid;
+    gap: 2px;
+    padding: var(--vr-space-4) 1.125rem;
+  }
+
+  .processes__draft-summary {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .processes__draft-rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .processes__draft-rows > li {
+    position: relative;
+  }
+
+  .processes__draft-rows > li + li::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+  }
+
+  .processes__draft-check {
+    padding: var(--vr-space-3) 1.125rem;
+  }
+
+  .processes__draft-meta {
+    align-self: center;
+    margin-inline-end: auto;
+    padding-inline-start: var(--vr-space-1);
+    color: var(--vr-fg-muted);
   }
 
   .processes__draft-name,

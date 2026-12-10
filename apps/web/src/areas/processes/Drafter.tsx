@@ -1,11 +1,12 @@
-// The drafter: a person says in plain words what the process does and the server drafts a spec from it. Nothing
-// is saved here; the draft, what it still lacks and the server's summary are shown, and the caller decides
-// whether to keep it. A draft belongs to the sector it was drafted for: its Bases and policy pages are that
-// sector's, so picking another sector puts it away.
+// The drafter: a person says in plain words what the process does and the server drafts a spec from it. It is a
+// composer: the words, the language of the draft and the send button, with room for the caller's own controls.
+// Nothing is saved here; the draft, what it still lacks and the server's summary are shown, and the caller
+// decides whether to keep it. A draft belongs to the sector it was drafted for: its Bases and policy pages are
+// that sector's, so picking another sector puts it away.
 import { useApiMutation } from "@vanr/client/react";
-import { Button, Callout, Field, Textarea } from "@vanr/ui";
-import { Sparkles } from "lucide-react";
-import { useId, useState } from "react";
+import { Button, Callout, Group, GroupActions, Row, Select, SelectItem, Textarea } from "@vanr/ui";
+import { ArrowUp } from "lucide-react";
+import { type ReactNode, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { IssueList, useSpecSummary } from "./shared.tsx";
@@ -25,19 +26,22 @@ const LANGUAGES = ["en", "pt"] as const;
 type Language = (typeof LANGUAGES)[number];
 
 /**
- * The description box, the language the draft is written in and the result. `sectorId` is the sector the draft
- * may draw from; `keep` receives a draft the person chose, with the words that made it.
+ * The composer and the draft it brings back. `sectorId` is the sector the draft may draw from; `controls` sit in
+ * the composer's footer before the language (a sector picker); `onKeep` receives a draft the person chose, with
+ * the words that made it.
  */
 export function Drafter({
   workspaceId,
   sectorId,
   name,
+  controls,
   keepLabel,
   onKeep,
 }: {
   workspaceId: string;
   sectorId: string | undefined;
   name?: string;
+  controls?: ReactNode;
   keepLabel: string;
   onKeep: (draft: Draft, description: string) => void;
 }) {
@@ -45,7 +49,6 @@ export function Drafter({
   const { locale } = useLocale();
   const describe = useErrorMessage("processes");
   const summarize = useSpecSummary();
-  const id = useId();
   const [description, setDescription] = useState("");
   const [language, setLanguage] = useState<Language>(locale === "pt-BR" ? "pt" : "en");
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -54,9 +57,10 @@ export function Drafter({
 
   // A draft made for another sector than the one picked now is not offered.
   const shown = draft !== null && draft.sectorId === sectorId ? draft : null;
+  const ready = sectorId !== undefined && description.trim() !== "";
 
   const ask = () => {
-    if (sectorId === undefined || description.trim() === "") return;
+    if (sectorId === undefined || description.trim() === "" || run.isPending) return;
     setDraft(null);
     setMalformed(false);
     run.mutate(
@@ -84,37 +88,46 @@ export function Drafter({
 
   return (
     <section className="processes__drafter" aria-label={t("drafter.title")}>
-      <Field label={t("drafter.description")} hint={t("drafter.hint")}>
+      <div className="processes__composer">
         <Textarea
-          rows={4}
+          className="processes__composer-text"
+          rows={3}
           maxLength={DESCRIPTION_MAX}
+          aria-label={t("drafter.description")}
+          placeholder={t("drafter.hint")}
           value={description}
           onChange={(event) => setDescription(event.target.value)}
+          onKeyDown={(event) => {
+            // The words may run over several lines; Ctrl or Cmd with Enter sends them.
+            if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+              event.preventDefault();
+              ask();
+            }
+          }}
         />
-      </Field>
-      <div className="processes__row">
-        <Field label={t("drafter.language")} controlId={`${id}-language`}>
-          <select
-            id={`${id}-language`}
-            className="processes__select"
+        <div className="processes__composer-tools">
+          {controls}
+          <Select
+            aria-label={t("drafter.language")}
             value={language}
-            onChange={(event) => setLanguage(LANGUAGES.find((each) => each === event.target.value) ?? "en")}
+            onValueChange={(value) => setLanguage(LANGUAGES.find((each) => each === value) ?? "en")}
           >
             {LANGUAGES.map((each) => (
-              <option key={each} value={each}>
+              <SelectItem key={each} value={each}>
                 {t(`drafter.language.${each}`)}
-              </option>
+              </SelectItem>
             ))}
-          </select>
-        </Field>
-        <Button
-          icon={<Sparkles size={16} aria-hidden="true" />}
-          loading={run.isPending}
-          disabled={sectorId === undefined || description.trim() === ""}
-          onClick={ask}
-        >
-          {t("drafter.run")}
-        </Button>
+          </Select>
+          <Button
+            variant="primary"
+            className="processes__send"
+            icon={<ArrowUp size={17} aria-hidden="true" />}
+            aria-label={t("drafter.run")}
+            loading={run.isPending}
+            disabled={!ready}
+            onClick={ask}
+          />
+        </div>
       </div>
       {run.isError && (
         <Callout tone="danger" role="alert">
@@ -127,30 +140,34 @@ export function Drafter({
         </Callout>
       )}
       {shown !== null && (
-        <section className="processes__draft" aria-label={t("drafter.result")}>
-          <p className="processes__draft-name">{shown.spec.name}</p>
-          <p className="page__muted">{shown.summary}</p>
-          <p className="processes__meta">
-            {summarize(shown.spec)} · {t(`drafter.source.${shown.source}`)}
-          </p>
-          <ol className="processes__draft-steps" aria-label={t("drafter.steps")}>
+        <Group role="region" aria-label={t("drafter.result")} className="processes__draft">
+          <div className="processes__draft-head">
+            <p className="processes__draft-name">{shown.spec.name}</p>
+            <p className="processes__draft-summary">{shown.summary}</p>
+          </div>
+          <ol className="processes__draft-rows" aria-label={t("drafter.steps")}>
             {shown.spec.steps.map((step) => (
               <li key={step.id}>
-                <span>{step.title}</span> <span className="processes__kind">{t(`kind.${step.kind}`)}</span>
+                <Row kind="property" title={step.title} value={t(`kind.${step.kind}`)} />
               </li>
             ))}
           </ol>
-          {shown.issues.length > 0 ? (
-            <IssueList issues={shown.issues} label={t("drafter.issues")} />
-          ) : (
-            <p className="processes__ok">{t("drafter.ready")}</p>
-          )}
-          <div className="processes__row">
+          <div className="processes__draft-check">
+            {shown.issues.length > 0 ? (
+              <IssueList issues={shown.issues} label={t("drafter.issues")} />
+            ) : (
+              <p className="processes__ok">{t("drafter.ready")}</p>
+            )}
+          </div>
+          <GroupActions>
+            <span className="processes__draft-meta">
+              {summarize(shown.spec)} · {t(`drafter.source.${shown.source}`)}
+            </span>
             <Button variant="primary" onClick={() => onKeep(shown, description.trim())}>
               {keepLabel}
             </Button>
-          </div>
-        </section>
+          </GroupActions>
+        </Group>
       )}
     </section>
   );

@@ -1,27 +1,43 @@
-// Making a process: in a sector the person manages, with a name, either blank or from a draft the person asked
-// for in plain words. A draft is created in the sector it was drafted for. Saving opens it in the editor.
-import { useApiMutation } from "@vanr/client/react";
-import { Button, Callout, Dialog, DialogContent, Field, Input, Tabs, TabsList, TabsTrigger } from "@vanr/ui";
-import { useId, useState } from "react";
+// Making a process, at `?new=1` of the list: in a sector the person manages, either drafted by the Principal
+// Agent from plain words, the way offered first, or blank with a name. A draft is created in the sector it was
+// drafted for. Saving opens the process in the editor.
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import {
+  Button,
+  Callout,
+  Field,
+  Group,
+  GroupActions,
+  GroupLabel,
+  Input,
+  Screen,
+  Select,
+  SelectItem,
+} from "@vanr/ui";
+import { useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
-import { useErrorMessage } from "../../app/screens.tsx";
+import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type Draft, Drafter } from "./Drafter.tsx";
 import { useManagedSectors, useSectors } from "./shared.tsx";
 import { blankSpec } from "./spec.ts";
 
 export const NAME_MAX = 200;
-const WAYS = ["blank", "words"] as const;
-type Way = (typeof WAYS)[number];
 
-export function NewProcessDialog({
+/** The page's one level-1 heading, for screen readers and the shell: no screen shows a title. */
+export function PageTitle({ children }: { children: string }) {
+  return <h1 className="vr-visually-hidden">{children}</h1>;
+}
+
+export function NewProcess({
   workspaceId,
-  sectorId: preset,
-  onClose,
+  preset,
+  onCancel,
 }: {
   workspaceId: string;
-  sectorId: string | undefined;
-  onClose: () => void;
+  /** The sector picked first, when the person may make processes in it. */
+  preset: string | undefined;
+  onCancel: () => void;
 }) {
   const t = useMessages("processes");
   const common = useMessages("common");
@@ -32,19 +48,18 @@ export function NewProcessDialog({
     workspaceId,
     sectors.live.map((sector) => sector.id),
   );
+  const principal = useApiQuery("getPrincipalAgent", { workspaceId });
   const offered = sectors.live.filter((sector) => access.manages(sector.id));
-  const id = useId();
-  const [way, setWay] = useState<Way>("blank");
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<string | undefined>(preset);
   const sectorId = offered.some((sector) => sector.id === picked) ? picked : offered[0]?.id;
   const create = useApiMutation("createProcess", {
     invalidates: (args) => [{ method: "listProcesses", args: { workspaceId: args.workspaceId } }],
   });
+  useDocumentTitle(t("new.title"));
 
-  const save = (spec: unknown, description: string, fallbackName: string, into = sectorId) => {
+  const save = (spec: unknown, description: string, title: string, into = sectorId) => {
     if (into === undefined) return;
-    const title = name.trim() === "" ? fallbackName : name.trim();
     create.mutate(
       { workspaceId, body: { sectorId: into, name: title, description, spec } },
       { onSuccess: (result) => void go("process", { workspaceId, processId: result.process.id }) },
@@ -55,75 +70,65 @@ export function NewProcessDialog({
     save({ ...draft.spec, name: title }, description, title, draft.sectorId);
   };
 
+  if (sectorId === undefined)
+    return (
+      <Screen width="narrow" className="processes-new">
+        <PageTitle>{t("new.title")}</PageTitle>
+        <p className="processes__note">{t("new.noSectors")}</p>
+      </Screen>
+    );
+
+  const sectorName = sectors.name(sectorId);
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        title={t("new.title")}
-        description={t("new.intro")}
-        closeLabel={common("action.close")}
-        size="lg"
-        footer={
-          way === "blank" && (
-            <>
-              <Button onClick={onClose}>{common("action.cancel")}</Button>
-              <Button
-                variant="primary"
-                loading={create.isPending}
-                disabled={sectorId === undefined || name.trim() === ""}
-                onClick={() => save(blankSpec(name.trim()), "", name.trim())}
-              >
-                {t("new.create")}
-              </Button>
-            </>
-          )
+    <Screen width="narrow" className="processes-new">
+      <GroupLabel>
+        {principal.data === undefined ? t("new.ask.fallback") : t("new.ask", { agent: principal.data.name })}
+      </GroupLabel>
+      <Drafter
+        workspaceId={workspaceId}
+        sectorId={sectorId}
+        name={name}
+        keepLabel={t("new.keepDraft")}
+        onKeep={keepDraft}
+        controls={
+          <Select aria-label={t("new.sector")} value={sectorId} onValueChange={setPicked}>
+            {offered.map((sector) => (
+              <SelectItem key={sector.id} value={sector.id}>
+                {sector.name}
+              </SelectItem>
+            ))}
+          </Select>
         }
-      >
-        <div className="processes__form">
-          <Field label={t("new.sector")} controlId={`${id}-sector`}>
-            <select
-              id={`${id}-sector`}
-              className="processes__select"
-              value={sectorId ?? ""}
-              onChange={(event) => setPicked(event.target.value)}
-            >
-              {offered.map((sector) => (
-                <option key={sector.id} value={sector.id}>
-                  {sector.name}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {sectors.query.data !== undefined && access.settled && offered.length === 0 && (
-            <Callout tone="warning">{t("new.noSectors")}</Callout>
-          )}
-          <Field label={t("new.name")} hint={way === "words" ? t("new.name.optional") : undefined}>
+      />
+
+      <Group label={t("new.blank")}>
+        <div className="processes-new__field">
+          <Field label={t("new.name")}>
             <Input value={name} maxLength={NAME_MAX} onChange={(event) => setName(event.target.value)} />
           </Field>
-          <Tabs value={way} onValueChange={(value) => setWay(WAYS.find((each) => each === value) ?? "blank")}>
-            <TabsList aria-label={t("new.way")}>
-              {WAYS.map((each) => (
-                <TabsTrigger key={each} value={each}>
-                  {t(`new.way.${each}`)}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-          {way === "words" && (
-            <Drafter
-              workspaceId={workspaceId}
-              sectorId={sectorId}
-              name={name}
-              keepLabel={t("new.keepDraft")}
-              onKeep={keepDraft}
-            />
-          )}
-          {create.isError && (
-            <Callout tone="danger" role="alert">
-              {describe(create.error)}
-            </Callout>
-          )}
         </div>
-      </DialogContent>
-    </Dialog>
+        <GroupActions>
+          <span className="processes-new__note">{t("new.blank.hint", { sector: sectorName })}</span>
+          <Button variant="quiet" onClick={onCancel}>
+            {common("action.cancel")}
+          </Button>
+          <Button
+            variant="primary"
+            loading={create.isPending}
+            disabled={name.trim() === ""}
+            onClick={() => save(blankSpec(name.trim()), "", name.trim())}
+          >
+            {t("new.create")}
+          </Button>
+        </GroupActions>
+      </Group>
+      {create.isError && (
+        <Callout tone="danger" role="alert" className="processes-new__error">
+          {describe(create.error)}
+        </Callout>
+      )}
+      {/* Last, so the label above the composer stays the first block of the column. */}
+      <PageTitle>{t("new.title")}</PageTitle>
+    </Screen>
   );
 }
