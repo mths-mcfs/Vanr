@@ -698,14 +698,16 @@ function Produced({
           link: <AppLink route="issue" params={{ workspaceId, issueSeq: String(out.number) }} />,
         },
       ];
-    if (config?.target === "wiki_page" && id !== null)
+    // A page written to the wiki comes back as `pageId`, not `id`.
+    const pageId = text(out.pageId);
+    if (config?.target === "wiki_page" && pageId !== null)
       return [
         {
           key: step.id,
           title: text(out.title) ?? name,
           detail: t("run.made.wiki_page"),
           value,
-          link: <AppLink route="wikiPage" params={{ workspaceId, pageId: id }} />,
+          link: <AppLink route="wikiPage" params={{ workspaceId, pageId }} />,
         },
       ];
     return [
