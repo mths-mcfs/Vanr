@@ -141,9 +141,9 @@ test.describe("the calendar", () => {
     // Its next run is on the calendar: skipped from there, it shows struck through.
     await page.goto(`/workspace/${owner.workspace.id}/calendar`);
     await page
-      .getByRole("group", { name: t("work", "cal.view") })
-      .getByRole("button", { name: t("work", "cal.view.agenda") })
+      .getByRole("button", { name: t("work", "cal.viewIs", { view: t("work", "cal.view.week") }) })
       .click();
+    await page.getByRole("menuitemradio", { name: t("work", "cal.view.agenda") }).click();
     const run = page
       .getByRole("button", { name: t("work", "week.routineAt", { name: "Evening note" }) })
       .first();
@@ -166,9 +166,9 @@ test.describe("the calendar", () => {
     });
     expect(event.ok()).toBe(true);
     await page
-      .getByRole("group", { name: t("work", "cal.view") })
-      .getByRole("button", { name: t("work", "cal.view.week") })
+      .getByRole("button", { name: t("work", "cal.viewIs", { view: t("work", "cal.view.agenda") }) })
       .click();
+    await page.getByRole("menuitemradio", { name: t("work", "cal.view.week") }).click();
     const proof = (day: Date) => dayRegion(page, locale, day).getByRole("button", { name: /Proof review/ });
     await proof(monday).dragTo(dayRegion(page, locale, tuesday));
     await expect(proof(tuesday)).toBeVisible();

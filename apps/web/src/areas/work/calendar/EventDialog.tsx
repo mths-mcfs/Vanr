@@ -1,16 +1,18 @@
-// One occurrence of an event: when, how it repeats, where, the notes, who it is for and who added it, and its
-// history (who changed what). Whoever added it, its participants and whoever sets the workspace up may change or
-// delete it; in a series they pick this occurrence, it and the ones after it, or every one. An agent's change is
-// undone from the history.
+// One occurrence of an event, as a group: its title and when, then how it repeats, where, who it is for, who added
+// it and the notes, then the actions; its history (who changed what) is a second group. Whoever added it, its
+// participants and whoever sets the workspace up may change or delete it; in a series they pick this occurrence,
+// it and the ones after it, or every one. An agent's change is undone from the history.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarEventChange } from "@vanr/contract";
-import { Button, Dialog, DialogContent, Radio, RadioGroup } from "@vanr/ui";
+import { AgentSigil, Button, Group, GroupActions, IdentityRow, Radio, RadioGroup, Row, Tile } from "@vanr/ui";
+import { CalendarDays } from "lucide-react";
 import { useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { type Actors, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
 import { describeRule, type RuleWords } from "../time.ts";
+import { CloseButton, FreeRow, GroupDialog } from "./GroupDialog.tsx";
 import { EventFormDialog } from "./NewEvent.tsx";
 
 const SCOPES = ["this", "following", "all"] as const;
@@ -44,7 +46,6 @@ export function EventDialog({
   onClose: () => void;
 }) {
   const t = useMessages("work");
-  const common = useMessages("common");
   const { locale } = useLocale();
   const me = useMyId();
   const configures = useConfigures(workspaceId);
@@ -90,63 +91,76 @@ export function EventDialog({
 
   if (editing) return <EventFormDialog workspaceId={workspaceId} event={event} onClose={onClose} />;
 
+  const madeBy = event.createdBy;
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        title={event.title}
-        closeLabel={common("action.close")}
-        footer={
-          mayDelete ? (
-            <>
-              <Button variant="secondary" onClick={() => setEditing(true)}>
-                {t("cal.edit")}
-              </Button>
-              <Button variant="danger" loading={remove.isPending} onClick={confirm}>
-                {t("cal.delete")}
-              </Button>
-            </>
-          ) : undefined
-        }
-      >
-        <dl className="work-facts">
-          <dt>{t("cal.when")}</dt>
-          <dd>{when}</dd>
-          {event.rule !== null && (
-            <>
-              <dt>{t("cal.field.repeat")}</dt>
-              <dd>{describeRule(event.rule, words, locale)}</dd>
-            </>
-          )}
-          {event.location !== null && event.location !== "" && (
-            <>
-              <dt>{t("cal.field.location")}</dt>
-              <dd>{event.location}</dd>
-            </>
-          )}
-          <dt>{t("cal.participants")}</dt>
-          <dd>
-            {event.participants.length === 0
-              ? t("cal.everyone")
-              : new Intl.ListFormat(locale).format(event.participants.map((each) => actors.name(each)))}
-          </dd>
-        </dl>
-        {event.description !== null && event.description !== "" && <RichText text={event.description} />}
-        <p className="page__muted">{t("cal.createdBy", { name: actors.name(event.createdBy) })}</p>
-        <History workspaceId={workspaceId} eventId={event.id} actors={actors} onUndone={onClose} />
-        {mayDelete && series && (
-          <RadioGroup
-            className="work-scope"
-            aria-label={t("cal.deleteWhich")}
-            value={scope}
-            onValueChange={(value) => setScope(SCOPES.find((each) => each === value) ?? "this")}
-          >
-            {SCOPES.map((each) => (
-              <Radio key={each} value={each} label={t(`cal.scope.${each}`)} />
-            ))}
-          </RadioGroup>
+    <GroupDialog title={event.title} onClose={onClose}>
+      <Group>
+        <IdentityRow
+          tile={
+            madeBy.type === "agent" ? (
+              <Tile>
+                <AgentSigil agentId={madeBy.id} name={actors.name(madeBy)} />
+              </Tile>
+            ) : (
+              <Tile tone="ink" icon={CalendarDays} />
+            )
+          }
+          name={event.title}
+          description={when}
+          trailing={<CloseButton />}
+        />
+        {event.rule !== null && (
+          <Row
+            kind="property"
+            title={t("cal.field.repeat")}
+            value={describeRule(event.rule, words, locale)}
+          />
         )}
-      </DialogContent>
-    </Dialog>
+        {event.location !== null && event.location !== "" && (
+          <Row kind="property" title={t("cal.field.location")} value={event.location} />
+        )}
+        <Row
+          kind="property"
+          title={t("cal.participants")}
+          value={
+            event.participants.length === 0
+              ? t("cal.everyone")
+              : new Intl.ListFormat(locale).format(event.participants.map((each) => actors.name(each)))
+          }
+        />
+        <Row kind="property" title={t("cal.addedBy")} value={actors.name(madeBy)} />
+        {event.description !== null && event.description !== "" && (
+          <FreeRow>
+            <RichText text={event.description} />
+          </FreeRow>
+        )}
+        {mayDelete && series && (
+          <FreeRow>
+            <RadioGroup
+              className="work-cal-scope"
+              aria-label={t("cal.deleteWhich")}
+              value={scope}
+              onValueChange={(value) => setScope(SCOPES.find((each) => each === value) ?? "this")}
+            >
+              {SCOPES.map((each) => (
+                <Radio key={each} value={each} label={t(`cal.scope.${each}`)} />
+              ))}
+            </RadioGroup>
+          </FreeRow>
+        )}
+        {mayDelete && (
+          <GroupActions>
+            <Button variant="quiet" loading={remove.isPending} onClick={confirm}>
+              {t("cal.delete")}
+            </Button>
+            <Button variant="primary" onClick={() => setEditing(true)}>
+              {t("cal.edit")}
+            </Button>
+          </GroupActions>
+        )}
+      </Group>
+      <History workspaceId={workspaceId} eventId={event.id} actors={actors} onUndone={onClose} />
+    </GroupDialog>
   );
 }
 
@@ -210,37 +224,33 @@ function History({
     return lines.length === 0 ? null : lines.join(" ");
   };
   return (
-    <section className="work-section" aria-label={t("cal.history")}>
-      <h3 className="work-subhead">{t("cal.history")}</h3>
-      <ol className="work-history">
-        {changes.data.map((change) => {
-          const detail = what(change);
-          return (
-            <li key={change.id} className="work-history__item" data-actor={change.actor.type}>
-              <p>
-                {t(`cal.change.${change.kind}`, { name: actors.name(change.actor) })}{" "}
-                <time className="page__muted" dateTime={change.at}>
-                  {at.format(new Date(change.at))}
-                </time>
-              </p>
-              {detail !== null && <p className="page__muted">{detail}</p>}
-              {change.actionId !== null &&
-                (change.undone ? (
-                  <span className="work-history__undone">{t("cal.change.wasUndone")}</span>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={undo.isPending}
-                    onClick={() => undo.mutate({ workspaceId, actionId: change.actionId ?? "" })}
-                  >
-                    {t("cal.change.undo")}
-                  </Button>
-                ))}
-            </li>
-          );
-        })}
-      </ol>
-    </section>
+    <Group label={t("cal.history")}>
+      {changes.data.map((change) => {
+        const detail = what(change);
+        return (
+          <Row
+            key={change.id}
+            kind="property"
+            title={t(`cal.change.${change.kind}`, { name: actors.name(change.actor) })}
+            {...(detail !== null && { detail })}
+            value={<time dateTime={change.at}>{at.format(new Date(change.at))}</time>}
+            trailing={
+              change.actionId === null ? null : change.undone ? (
+                t("cal.change.wasUndone")
+              ) : (
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  loading={undo.isPending}
+                  onClick={() => undo.mutate({ workspaceId, actionId: change.actionId ?? "" })}
+                >
+                  {t("cal.change.undo")}
+                </Button>
+              )
+            }
+          />
+        );
+      })}
+    </Group>
   );
 }
