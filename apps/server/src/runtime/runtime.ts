@@ -65,6 +65,7 @@ import { googleSweep } from "../calendar-google";
 import { refreshDueOutsideCalendars } from "../calendar-ics";
 import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
 import type {
+  AgentModelTurnInput,
   AppDeps,
   CompleteInput,
   CompleteResult,
@@ -72,6 +73,7 @@ import type {
   ModelTurnResult,
   RuntimePort,
   SectorCompleteInput,
+  SectorModelTurnInput,
 } from "../context";
 import {
   DECISION_TTL_MS,
@@ -274,11 +276,12 @@ async function ask(provider: ModelProvider, req: ModelRequest) {
 }
 
 function toCompleteResult(res: ModelTurnResult): CompleteResult {
-  if (res.ok) return { ok: true, text: res.text, runId: res.runId };
+  if (res.ok) return { ok: true, text: res.text, runId: res.runId, costUsd: res.costUsd };
   return {
     ok: false,
     code: res.code === "canceled" ? "failed" : res.code,
     error: res.error,
+    costUsd: res.costUsd,
     ...(res.scope ? { scope: res.scope } : {}),
   };
 }
@@ -895,15 +898,18 @@ export class AgentRuntime implements RuntimePort {
   }
 
   /**
-   * Runs one bounded, budget-reserved model turn for an agent with explicit messages, tools, cancellation signal,
-   * and budget scopes (including workspace caps when passed). Settles usage and returns `costUsd` on both success
+   * Runs one bounded, budget-reserved model turn for an agent or a sector with explicit messages, tools, cancellation
+   * signal, and budget scopes (including workspace + sector caps). Settles usage and returns `costUsd` on both success
    * and billed failures.
    */
   async modelTurn(input: ModelTurnInput): Promise<ModelTurnResult> {
-    return this.runAgentTurn(input);
+    return input.agent ? this.runAgentTurn(input) : this.runSectorTurn(input);
   }
 
-  private async runAgentTurn(input: ModelTurnInput, promptBytesOverride?: number): Promise<ModelTurnResult> {
+  private async runAgentTurn(
+    input: AgentModelTurnInput,
+    promptBytesOverride?: number,
+  ): Promise<ModelTurnResult> {
     if (input.signal?.aborted) {
       return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
     }
@@ -968,37 +974,69 @@ export class AgentRuntime implements RuntimePort {
    * (a paused sector or one past its cap refuses it), and the run and its ledger lines carry the sector and no agent.
    */
   async completeForSector(input: SectorCompleteInput): Promise<CompleteResult> {
+    const promptBytes =
+      utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
+    const res = await this.runSectorTurn(
+      {
+        agent: null,
+        workspaceId: input.workspaceId,
+        sectorId: input.sectorId,
+        initiatedBy: input.initiatedBy,
+        system: input.system,
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
+              { type: "text", text: input.prompt },
+            ],
+          },
+        ],
+        tools: [],
+        what: input.what,
+        model: input.model,
+        maxTokens: input.maxTokens,
+        source: input.source,
+        scopes: input.scopes,
+        sourceChannelId: input.sourceChannelId,
+        debateId: input.debateId,
+        processRunId: input.processRunId,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+      },
+      promptBytes,
+    );
+    return toCompleteResult(res);
+  }
+
+  private async runSectorTurn(
+    input: SectorModelTurnInput,
+    promptBytesOverride?: number,
+  ): Promise<ModelTurnResult> {
+    if (input.signal?.aborted) {
+      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
+    }
     const { db } = this.deps;
     const sector = await sectorIn(db, input.workspaceId, input.sectorId);
     if (!sector || sector.archivedAt)
-      return { ok: false, code: "failed", error: "This sector is gone or archived" };
+      return { ok: false, code: "failed", error: "This sector is gone or archived", costUsd: 0 };
     const profile = sector.executionProfile;
     // A named model goes out as is (the provider must run it); with none named, the provider's own fast model.
     const requested = input.model ?? profile.model ?? null;
     const provider = await this.sectorProvider(sector, requested);
-    if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
     const model = requested ?? utilityModel(provider.kind, DEFAULT_MODEL);
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
-    const promptBytes =
-      utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
-    const res = await this.executeBoundedTurn({
+    return this.executeBoundedTurn({
       payer: { agent: null, workspaceId: sector.workspaceId, model },
       label: sector.name,
       provider,
       model,
       system: input.system,
-      messages: [
-        {
-          role: "user",
-          content: [
-            ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
-            { type: "text", text: input.prompt },
-          ],
-        },
-      ],
-      tools: [],
+      messages: input.messages,
+      tools: input.tools ?? [],
       maxTokens,
-      promptBytes,
+      promptBytes: promptBytesOverride,
       scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
       channelId: null,
       sectorId: sector.id,
@@ -1010,8 +1048,8 @@ export class AgentRuntime implements RuntimePort {
       source: input.source,
       what: input.what,
       timeoutMs: input.timeoutMs,
+      signal: input.signal,
     });
-    return toCompleteResult(res);
   }
 
   /**

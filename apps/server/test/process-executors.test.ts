@@ -5,10 +5,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import {
+  ModelError,
+  type ModelEvent,
+  type ModelProvider,
+  type ModelRequest,
+  type Usage,
+} from "@vanr/engine/models/types";
+import { and, eq, inArray } from "drizzle-orm";
 import type { SectorCompleteInput } from "../src/context";
 import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
+import { outputTooLarge } from "../src/processes/simulate";
 import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { wikiTxWriter } from "../src/wiki-official";
@@ -1094,4 +1102,1022 @@ describe("a whole process on a sector with no agent (PR-4 live scenario)", () =>
       restore();
     }
   });
+});
+
+describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", () => {
+  type StreamHandler = (req: ModelRequest) => AsyncGenerator<ModelEvent>;
+  let handler: StreamHandler | null = null;
+  let wServer: RunningServer;
+  let wMotor: ProcessMotor;
+  let wAna: Person;
+  let wWs: string;
+  let wn = 0;
+
+  const USAGE_UNIT: Usage = {
+    inputTokens: 1000,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 200,
+  };
+
+  async function* textTurn(text: string, usage: Usage = USAGE_UNIT): AsyncGenerator<ModelEvent> {
+    yield { type: "turn", content: [{ type: "text", text }], raw: undefined, stop: "end_turn", usage };
+  }
+
+  const storedTool = (name: string, access: "read" | "write" | "approval" | "off") => ({
+    name,
+    label: name,
+    description: name,
+    access,
+    proposedAccess: access,
+    readOnlyHint: access === "read",
+    confirmed: true,
+    inputSchema: {},
+  });
+
+  const scriptedProvider: ModelProvider = {
+    kind: "anthropic",
+    keySource: "platform",
+    stream(req) {
+      if (!handler) return textTurn("ok");
+      return handler(req);
+    },
+  };
+
+  const wBy = () => ({ type: "person" as const, id: wAna.user.id });
+
+  async function publishLive(secId: string, spec: Record<string, unknown>): Promise<string> {
+    const processId = newId("proc");
+    await wServer.deps.db.insert(processes).values({
+      id: processId,
+      workspaceId: wWs,
+      sectorId: secId,
+      name: `WorkerProc-${++wn}`,
+      status: "active",
+      version: 1,
+    });
+    await wServer.deps.db.insert(processVersions).values({
+      id: newId("pver"),
+      workspaceId: wWs,
+      processId,
+      n: 1,
+      spec: spec as never,
+      specHash: `h${wn}`,
+      author: wBy(),
+    });
+    return processId;
+  }
+
+  beforeAll(async () => {
+    wServer = await startTestServer({ modelProvider: scriptedProvider });
+    const m = wServer.deps.processes;
+    if (!m) throw new Error("no process motor");
+    wMotor = m as ProcessMotor;
+    wAna = await signedIn(wServer, "Wanda", "wanda@sector-workers.test");
+    ({ workspaceId: wWs } = await seedWorkspace(wServer, wAna, "WorkerOps"));
+  }, SERVER_TEST_MS);
+
+  afterAll(() => wServer?.stop(), SERVER_TEST_MS);
+
+  test(
+    "Live 1: agent_task multi-turn read-only tools deny forbidden Bases & restricted Wiki pages, and S10 fails closed on interrupted paid step",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      const otherSec = newId("sec");
+      await db.insert(sectors).values([
+        { id: sec, workspaceId: wWs, name: "Support", slug: `support-${++wn}` },
+        { id: otherSec, workspaceId: wWs, name: "HR", slug: `hr-${++wn}` },
+      ]);
+
+      // Public sector wiki page vs restricted wiki page (access != null).
+      await db.insert(knowledgePages).values([
+        {
+          id: newId("pg"),
+          workspaceId: wWs,
+          sectorId: sec,
+          slug: "pricing-guide",
+          title: "Pricing Guide",
+          body: "Standard discount cap is 15%.",
+          updatedBy: wBy(),
+          access: null,
+        },
+        {
+          id: newId("pg"),
+          workspaceId: wWs,
+          sectorId: sec,
+          slug: "secret-exec",
+          title: "Executive Secret",
+          body: "TOP_SECRET_BOARD_NOTE",
+          updatedBy: wBy(),
+          access: { kind: "private", principals: [wAna.user.id] },
+        },
+      ]);
+
+      // Granted Base vs non-granted Base owned by another sector.
+      const grantedBase = newId("db");
+      const grantedTable = newId("tbl");
+      const forbiddenBase = newId("db");
+      const forbiddenTable = newId("tbl");
+      await db.insert(dbDatabases).values([
+        {
+          id: grantedBase,
+          workspaceId: wWs,
+          sectorId: sec,
+          title: "Orders",
+          kind: "database",
+          createdBy: wBy(),
+        },
+        {
+          id: forbiddenBase,
+          workspaceId: wWs,
+          sectorId: otherSec,
+          title: "HR Salaries",
+          kind: "database",
+          createdBy: wBy(),
+        },
+      ]);
+      await db.insert(dbTables).values([
+        {
+          id: grantedTable,
+          workspaceId: wWs,
+          databaseId: grantedBase,
+          name: "Orders",
+          titlePropId: "p_name",
+          defs: [{ id: "p_name", name: "Name", type: "text" }],
+        },
+        {
+          id: forbiddenTable,
+          workspaceId: wWs,
+          databaseId: forbiddenBase,
+          name: "Salaries",
+          titlePropId: "p_name",
+          defs: [{ id: "p_name", name: "Name", type: "text" }],
+        },
+      ]);
+      await db.insert(dbRows).values([
+        {
+          id: newId("row"),
+          workspaceId: wWs,
+          tableId: grantedTable,
+          position: "a0",
+          props: { p_name: "Order-42" },
+          createdBy: wBy(),
+          editedBy: wBy(),
+        },
+        {
+          id: newId("row"),
+          workspaceId: wWs,
+          tableId: forbiddenTable,
+          position: "a0",
+          props: { p_name: "CEO_999999" },
+          createdBy: wBy(),
+          editedBy: wBy(),
+        },
+      ]);
+
+      // Sector precedent & workspace skill.
+      await db.insert(schema.memories).values({
+        id: newId("mem"),
+        workspaceId: wWs,
+        scope: "sector",
+        sectorId: sec,
+        kind: "lesson",
+        text: "Always verify VIP orders twice",
+      });
+      await db.insert(schema.skills).values({
+        id: newId("skl"),
+        workspaceId: wWs,
+        name: "triage-checklist",
+        body: "Check pricing guide before quoting.",
+      });
+
+      const seenToolResults: Record<string, { content: string; isError: boolean }> = {};
+      let turnNo = 0;
+      handler = async function* (req) {
+        turnNo++;
+        if (turnNo === 1) {
+          yield {
+            type: "turn",
+            content: [
+              { type: "tool_use", id: "t_wiki_ok", name: "search_wiki", input: { query: "discount" } },
+              { type: "tool_use", id: "t_wiki_deny", name: "read_wiki_page", input: { slug: "secret-exec" } },
+              { type: "tool_use", id: "t_base_ok", name: "query_base", input: { base: "Orders" } },
+              { type: "tool_use", id: "t_base_deny", name: "query_base", input: { base: "HR Salaries" } },
+              { type: "tool_use", id: "t_prec", name: "search_precedents", input: { query: "VIP" } },
+              { type: "tool_use", id: "t_skill", name: "use_skill", input: { name: "triage-checklist" } },
+            ],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        const lastMsg = req.messages.at(-1);
+        for (const block of lastMsg?.content ?? []) {
+          if (block.type === "tool_result") {
+            seenToolResults[block.toolUseId] = { content: block.content, isError: block.isError };
+          }
+        }
+        yield {
+          type: "turn",
+          content: [{ type: "text", text: "Grounded: Order-42, cap 15%, VIP rule verified." }],
+          raw: undefined,
+          stop: "end_turn",
+          usage: USAGE_UNIT,
+        };
+      };
+
+      const processId = await publishLive(sec, {
+        version: 1,
+        name: "Worker Agent Task",
+        triggers: [{ kind: "manual" }],
+        entry: "work",
+        steps: [
+          {
+            id: "work",
+            title: "Investigate order",
+            kind: "agent_task",
+            config: {
+              instructions: "Check Order-42 against pricing guide and precedents.",
+              tools: ["search_wiki", "read_wiki_page", "query_base", "search_precedents", "use_skill"],
+              skills: ["triage-checklist"],
+              maxTurns: 4,
+            },
+          },
+        ],
+        edges: [],
+      });
+
+      const launched = await wMotor.launch({
+        workspaceId: wWs,
+        processId,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launched.ok) throw new Error(launched.reason);
+      await wMotor.idle();
+
+      const [run] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      const [step] = await db
+        .select()
+        .from(processRunSteps)
+        .where(eq(processRunSteps.runId, launched.run.id));
+      expect(run?.status).toBe("succeeded");
+      expect(step?.output).toMatchObject({
+        text: "Grounded: Order-42, cap 15%, VIP rule verified.",
+        turns: 2,
+      });
+      expect(seenToolResults.t_wiki_ok?.isError).toBe(false);
+      expect(seenToolResults.t_wiki_ok?.content).toContain("pricing-guide");
+      expect(seenToolResults.t_wiki_ok?.content).not.toContain("TOP_SECRET_BOARD_NOTE");
+      expect(seenToolResults.t_wiki_deny?.isError).toBe(true);
+      expect(seenToolResults.t_wiki_deny?.content).not.toContain("TOP_SECRET_BOARD_NOTE");
+      expect(seenToolResults.t_base_ok?.isError).toBe(false);
+      expect(seenToolResults.t_base_ok?.content).toContain("Order-42");
+      expect(seenToolResults.t_base_deny?.isError).toBe(true);
+      expect(seenToolResults.t_base_deny?.content).not.toContain("CEO_999999");
+      expect(seenToolResults.t_prec?.content).toContain("Always verify VIP orders twice");
+      expect(seenToolResults.t_skill?.content).toContain("Check pricing guide before quoting.");
+
+      // Sector-scoped billing: zero agentId on runs & usage_lines, exact cost parity.
+      const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
+      expect(runRows).toHaveLength(2);
+      expect(runRows.every((r) => r.agentId === null && r.sectorId === sec)).toBe(true);
+      const lines = await db
+        .select()
+        .from(usageLines)
+        .where(
+          inArray(
+            usageLines.runId,
+            runRows.map((r) => r.id),
+          ),
+        );
+      const lineSum = lines.reduce((sum, l) => sum + (l.costMicros ?? 0) / 1_000_000, 0);
+      expect(run?.costUsd).toBeGreaterThan(0);
+      expect(run?.costUsd).toBeCloseTo(lineSum, 9);
+
+      // S10: Interrupted running step with `_progress.inFlight: true` fails closed without re-billing.
+      let replayProviderCalls = 0;
+      handler = async function* () {
+        replayProviderCalls++;
+        yield* textTurn("should never run");
+      };
+      const crashRunId = newId("prun");
+      await db.insert(processRuns).values({
+        id: crashRunId,
+        workspaceId: wWs,
+        sectorId: sec,
+        processId,
+        version: 1,
+        status: "running",
+        mode: "live",
+        trigger: "manual",
+        input: {},
+        startedBy: wBy(),
+      });
+      await db.insert(processRunSteps).values({
+        id: newId("pstep"),
+        workspaceId: wWs,
+        runId: crashRunId,
+        stepId: "work",
+        attempt: 1,
+        kind: "agent_task",
+        status: "running",
+        startedAt: new Date(),
+        output: { _progress: { inFlight: true, recordedCostUsd: 0.005 } },
+      });
+      await wMotor.sweep();
+      await wMotor.idle();
+      const [crashed] = await db.select().from(processRuns).where(eq(processRuns.id, crashRunId));
+      expect(crashed?.status).toBe("failed");
+      expect(crashed?.errorCode).toBe("process.interrupted_paid_step");
+      expect(replayProviderCalls).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Live 2: fan_out map (6 items, maxConcurrency 3, 1 billed failure, reduce) matches usage_lines cost (S12) and 50x1400 stays under 64 KiB (S11)",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      await db.insert(sectors).values({
+        id: sec,
+        workspaceId: wWs,
+        name: "Billing",
+        slug: `billing-${++wn}`,
+        executionProfile: { maxConcurrency: 8 },
+      });
+
+      let active = 0;
+      let peakActive = 0;
+      let hit3!: () => void;
+      const wave3 = new Promise<void>((r) => {
+        hit3 = r;
+      });
+      let reached3 = false;
+
+      handler = async function* (req) {
+        const prompt = req.messages[0]?.content[0];
+        const text = prompt?.type === "text" ? prompt.text : "";
+        if (text.includes("<results>")) {
+          yield* textTurn("Batch summary: 5 ok, 1 failed");
+          return;
+        }
+        active++;
+        peakActive = Math.max(peakActive, active);
+        if (active === 3 && !reached3) {
+          reached3 = true;
+          hit3();
+        }
+        try {
+          if (!reached3) await wave3;
+          await Bun.sleep(15);
+          if (text.includes('<item id="i4">')) {
+            throw new ModelError("network", "Upstream reset after billing", {
+              inputTokens: 2000,
+              cachedTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 500,
+            });
+          }
+          const match = /<item id="([^"]+)">/.exec(text);
+          yield* textTurn(`Done ${match?.[1] ?? "?"}`);
+        } finally {
+          active--;
+        }
+      };
+
+      const processId = await publishLive(sec, {
+        version: 1,
+        name: "Map 6 with billed failure",
+        triggers: [{ kind: "manual" }],
+        entry: "fan",
+        steps: [
+          {
+            id: "fan",
+            title: "Process 6 items",
+            kind: "fan_out",
+            config: {
+              mode: "map",
+              itemsPath: "$.input.items",
+              instructions: "Evaluate item",
+              maxConcurrency: 3,
+              onItemError: "continue",
+              reduceInstructions: "Summarize all item outcomes",
+            },
+          },
+        ],
+        edges: [],
+      });
+
+      const items = ["i1", "i2", "i3", "i4", "i5", "i6"].map((id) => ({ id }));
+      const launched = await wMotor.launch({
+        workspaceId: wWs,
+        processId,
+        input: { items },
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launched.ok) throw new Error(launched.reason);
+      await wMotor.idle();
+
+      const [run] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      const [step] = await db
+        .select()
+        .from(processRunSteps)
+        .where(eq(processRunSteps.runId, launched.run.id));
+      expect(run?.status).toBe("succeeded");
+      expect(peakActive).toBe(3);
+      expect(step?.output).toMatchObject({
+        mode: "map",
+        total: 6,
+        succeeded: 5,
+        failed: 1,
+        summary: "Batch summary: 5 ok, 1 failed",
+      });
+
+      // S12: process_runs.cost_usd MUST equal the sum of ALL usage_lines (including the billed failure on i4).
+      const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
+      expect(runRows).toHaveLength(7); // 6 workers + 1 reducer
+      const lines = await db
+        .select()
+        .from(usageLines)
+        .where(
+          inArray(
+            usageLines.runId,
+            runRows.map((r) => r.id),
+          ),
+        );
+      expect(lines).toHaveLength(7);
+      const totalUsageCost = lines.reduce((sum, l) => sum + (l.costMicros ?? 0) / 1_000_000, 0);
+      expect(totalUsageCost).toBeGreaterThan(0);
+      expect(run?.costUsd).toBeCloseTo(totalUsageCost, 9);
+
+      // S11: 50 items of 1,400 chars + summary succeed without hitting 64 KiB output_too_large.
+      const bigSummary = `Summary: ${"S".repeat(1500)}`;
+      handler = async function* (req) {
+        const prompt = req.messages[0]?.content[0];
+        const text = prompt?.type === "text" ? prompt.text : "";
+        if (text.includes("<results>")) {
+          yield* textTurn(bigSummary);
+          return;
+        }
+        yield* textTurn("X".repeat(1400));
+      };
+      const bigItems = Array.from({ length: 50 }, (_, i) => ({ id: `big-${i}` }));
+      const launched50 = await wMotor.launch({
+        workspaceId: wWs,
+        processId,
+        input: { items: bigItems },
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launched50.ok) throw new Error(launched50.reason);
+      await wMotor.idle();
+      const [run50] = await db.select().from(processRuns).where(eq(processRuns.id, launched50.run.id));
+      const [step50] = await db
+        .select()
+        .from(processRunSteps)
+        .where(eq(processRunSteps.runId, launched50.run.id));
+      expect(run50?.status).toBe("succeeded");
+      expect(step50?.output).toMatchObject({ total: 50, succeeded: 50, failed: 0, summary: bigSummary });
+      expect(outputTooLarge(step50?.output)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Live 3: two concurrent fan_out runs in a sector with maxConcurrency 4 never exceed 4 combined workers (S6)",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      await db.insert(sectors).values({
+        id: sec,
+        workspaceId: wWs,
+        name: "SharedCap",
+        slug: `sharedcap-${++wn}`,
+        executionProfile: { maxConcurrency: 4 },
+      });
+
+      let active = 0;
+      let peak = 0;
+      let hit4!: () => void;
+      const wave4 = new Promise<void>((r) => {
+        hit4 = r;
+      });
+      let reached4 = false;
+
+      handler = async function* () {
+        active++;
+        peak = Math.max(peak, active);
+        if (active === 4 && !reached4) {
+          reached4 = true;
+          hit4();
+        }
+        try {
+          if (!reached4) await wave4;
+          await Bun.sleep(20);
+          yield* textTurn("done");
+        } finally {
+          active--;
+        }
+      };
+
+      const processId = await publishLive(sec, {
+        version: 1,
+        name: "Shared Sector Cap Fan-Out",
+        triggers: [{ kind: "manual" }],
+        entry: "fan",
+        steps: [
+          {
+            id: "fan",
+            title: "Run workers",
+            kind: "fan_out",
+            config: {
+              mode: "map",
+              itemsPath: "$.input.items",
+              instructions: "Process",
+              maxConcurrency: 8,
+            },
+          },
+        ],
+        edges: [],
+      });
+
+      const items = Array.from({ length: 6 }, (_, i) => ({ id: `k${i}` }));
+      const [l1, l2] = await Promise.all([
+        wMotor.launch({ workspaceId: wWs, processId, input: { items }, startedBy: wBy(), trigger: "manual" }),
+        wMotor.launch({ workspaceId: wWs, processId, input: { items }, startedBy: wBy(), trigger: "manual" }),
+      ]);
+      if (!l1.ok || !l2.ok) throw new Error("launch failed");
+      await wMotor.idle();
+
+      const [r1] = await db.select().from(processRuns).where(eq(processRuns.id, l1.run.id));
+      const [r2] = await db.select().from(processRuns).where(eq(processRuns.id, l2.run.id));
+      expect(r1?.status).toBe("succeeded");
+      expect(r2?.status).toBe("succeeded");
+      expect(peak).toBe(4);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "Live 4: orchestrate mid-run pause drains cleanly to paused (S9) and connector_read enforces K0/allow (S7) + Flag A propagation (S8)",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      await db.insert(sectors).values({
+        id: sec,
+        workspaceId: wWs,
+        name: "Orchestrator",
+        slug: `orch-${++wn}`,
+      });
+
+      // Part A: orchestrate 3 subtasks, pause mid-run while sub-1 is in flight, verify clean drain & resume.
+      let plannerCalls = 0;
+      const subCalls: Record<string, number> = {};
+      let releaseSub1!: () => void;
+      const holdSub1 = new Promise<void>((r) => {
+        releaseSub1 = r;
+      });
+      let sub1Entered!: () => void;
+      const waitSub1Entered = new Promise<void>((r) => {
+        sub1Entered = r;
+      });
+
+      handler = async function* (req) {
+        const prompt = req.messages[0]?.content[0];
+        const text = prompt?.type === "text" ? prompt.text : "";
+        if (text.includes("Decompose this goal")) {
+          plannerCalls++;
+          yield* textTurn(
+            JSON.stringify([
+              { id: "sub-1", role: "Legal", instructions: "Review terms" },
+              { id: "sub-2", role: "Finance", instructions: "Review budget" },
+              { id: "sub-3", role: "Ops", instructions: "Review rollout" },
+            ]),
+          );
+          return;
+        }
+        const id = /<item id="([^"]+)">/.exec(text)?.[1] ?? "unknown";
+        subCalls[id] = (subCalls[id] ?? 0) + 1;
+        if (id === "sub-1") {
+          sub1Entered();
+          await holdSub1;
+        }
+        yield* textTurn(`Completed ${id}`);
+      };
+
+      const orchProcId = await publishLive(sec, {
+        version: 1,
+        name: "Orchestrate Pause Test",
+        triggers: [{ kind: "manual" }],
+        entry: "plan",
+        steps: [
+          {
+            id: "plan",
+            title: "Decompose and run",
+            kind: "fan_out",
+            config: {
+              mode: "orchestrate",
+              instructions: "Prepare launch readiness report",
+              maxConcurrency: 1,
+            },
+          },
+        ],
+        edges: [],
+      });
+
+      const launchedOrch = await wMotor.launch({
+        workspaceId: wWs,
+        processId: orchProcId,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launchedOrch.ok) throw new Error(launchedOrch.reason);
+
+      await waitSub1Entered;
+      // Pause the sector while sub-1 is in flight, then let sub-1 settle.
+      await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, sec));
+      releaseSub1();
+      await wMotor.idle();
+
+      const [pausedRun] = await db.select().from(processRuns).where(eq(processRuns.id, launchedOrch.run.id));
+      expect(pausedRun?.status).toBe("paused");
+      expect(subCalls["sub-1"]).toBe(1);
+      expect(subCalls["sub-2"]).toBeUndefined();
+      expect(subCalls["sub-3"]).toBeUndefined();
+
+      // Resume sector: planner & sub-1 are NOT re-billed; sub-2 & sub-3 finish cleanly!
+      await db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, sec));
+      await wMotor.resumeSectorPaused(wWs, sec);
+      await wMotor.idle();
+
+      const [doneOrch] = await db.select().from(processRuns).where(eq(processRuns.id, launchedOrch.run.id));
+      expect(doneOrch?.status).toBe("succeeded");
+      expect(plannerCalls).toBe(1);
+      expect(subCalls).toEqual({ "sub-1": 1, "sub-2": 1, "sub-3": 1 });
+
+      // Part B: connector_read refuses K2/K3/ask/unknown/runner (S7) and propagates Flag A to downstream Effect Gate (S8).
+      const crmConn = newId("con");
+      const slackConn = newId("con");
+      const dsId = newId("ds");
+      const mailId = newId("mc");
+      await db.insert(connections).values([
+        {
+          id: crmConn,
+          workspaceId: wWs,
+          connector: "crm",
+          label: "CRM",
+          authKind: "api_key",
+          status: "active",
+          tools: [
+            storedTool("update_account", "write"),
+            storedTool("approve_refund", "approval"),
+            storedTool("delete_account", "read"),
+          ],
+        },
+        {
+          id: slackConn,
+          workspaceId: wWs,
+          connector: "slack",
+          label: "Slack",
+          authKind: "api_key",
+          status: "active",
+          tools: [storedTool("post", "write")],
+        },
+      ]);
+      await db.insert(schema.dataSources).values({
+        id: dsId,
+        workspaceId: wWs,
+        label: "AnalyticsDB",
+        provider: "postgres",
+        host: "db.internal",
+        database: "analytics",
+        username: "ro",
+        secret: "sealed",
+        status: "active",
+      });
+      await db.insert(schema.mailConnections).values({
+        id: mailId,
+        workspaceId: wWs,
+        provider: "gmail",
+        via: "imap",
+        address: "ops@example.com",
+        label: "Ops Mail",
+        status: "active",
+        confirmActions: ["search"],
+      });
+      await db.insert(sectorGrants).values([
+        {
+          id: newId("sgr"),
+          workspaceId: wWs,
+          sectorId: sec,
+          resourceKind: "connection",
+          resourceId: crmConn,
+          mode: "use",
+        },
+        {
+          id: newId("sgr"),
+          workspaceId: wWs,
+          sectorId: sec,
+          resourceKind: "connection",
+          resourceId: slackConn,
+          mode: "use",
+        },
+        {
+          id: newId("sgr"),
+          workspaceId: wWs,
+          sectorId: sec,
+          resourceKind: "data_source",
+          resourceId: dsId,
+          mode: "read",
+          policy: {
+            tables: ["public.orders"],
+            maskedColumns: [],
+            queriesPerDay: 200,
+            timeoutSeconds: 30,
+          },
+        },
+        {
+          id: newId("sgr"),
+          workspaceId: wWs,
+          sectorId: sec,
+          resourceKind: "mail_connection",
+          resourceId: mailId,
+          mode: "use",
+        },
+      ]);
+
+      const readResults: Record<string, { content: string; isError: boolean }> = {};
+      let cTurn = 0;
+      handler = async function* (req) {
+        cTurn++;
+        if (cTurn === 1) {
+          yield {
+            type: "turn",
+            content: [
+              // Refused: K2 write, approval/ask, K3 sensitive name, unknown, runner, mail send, confirm-gated mail search.
+              {
+                type: "tool_use",
+                id: "r_write",
+                name: "connector_read",
+                input: { service: "crm", action: "update_account", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_ask",
+                name: "connector_read",
+                input: { service: "crm", action: "approve_refund", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_k3",
+                name: "connector_read",
+                input: { service: "crm", action: "delete_account", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_unk",
+                name: "connector_read",
+                input: { service: "crm", action: "ghost", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_run",
+                name: "connector_read",
+                input: { service: "runner:rnr_1", action: "write_files", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_mail_send",
+                name: "connector_read",
+                input: { service: `mail:${mailId}`, action: "send", input: {} },
+              },
+              {
+                type: "tool_use",
+                id: "r_mail_ask",
+                name: "connector_read",
+                input: { service: `mail:${mailId}`, action: "search", input: {} },
+              },
+              // Allowed: K0 data_source.tables with raw gate decision === "allow".
+              {
+                type: "tool_use",
+                id: "r_ok",
+                name: "connector_read",
+                input: { service: `data_source:${dsId}`, action: "tables", input: {} },
+              },
+            ],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        const lastMsg = req.messages.at(-1);
+        for (const block of lastMsg?.content ?? []) {
+          if (block.type === "tool_result") {
+            readResults[block.toolUseId] = { content: block.content, isError: block.isError };
+          }
+        }
+        yield* textTurn("Inspected analytics tables");
+      };
+
+      const flagProcId = await publishLive(sec, {
+        version: 1,
+        name: "Connector Read Flag A Propagation",
+        triggers: [{ kind: "manual" }],
+        entry: "fan",
+        steps: [
+          {
+            id: "fan",
+            title: "Read external data source",
+            kind: "fan_out",
+            config: {
+              mode: "map",
+              itemsPath: "$.input.items",
+              instructions: "List tables",
+              tools: ["connector_read"],
+              maxTurns: 3,
+            },
+          },
+          {
+            id: "notify",
+            title: "Post summary to Slack",
+            kind: "connector_action",
+            config: { service: "slack", action: "post", effect: "K2", input: { text: "Summary" } },
+          },
+        ],
+        edges: [{ from: "fan", to: "notify" }],
+      });
+
+      const launchedFlag = await wMotor.launch({
+        workspaceId: wWs,
+        processId: flagProcId,
+        input: { items: [{ id: "one" }] },
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launchedFlag.ok) throw new Error(launchedFlag.reason);
+      await wMotor.idle();
+
+      // Every non-K0 / ask / unknown / runner call was refused!
+      for (const id of ["r_write", "r_ask", "r_k3", "r_unk", "r_run", "r_mail_send", "r_mail_ask"]) {
+        expect(readResults[id]?.isError).toBe(true);
+      }
+      // The K0 allow data_source.tables call succeeded!
+      expect(readResults.r_ok?.isError).toBe(false);
+      expect(readResults.r_ok?.content).toContain("public.orders");
+
+      // Persistent Flag A + Flag B from fan_out forced the downstream K2 slack.post (Flag C) to ask a person!
+      const [flagRun] = await db.select().from(processRuns).where(eq(processRuns.id, launchedFlag.run.id));
+      expect(flagRun?.status).toBe("waiting");
+      const [decision] = await db
+        .select()
+        .from(decisionItems)
+        .where(eq(decisionItems.processRunId, launchedFlag.run.id));
+      expect(decision?.status).toBe("pending");
+      const stepRows = await db
+        .select()
+        .from(processRunSteps)
+        .where(eq(processRunSteps.runId, launchedFlag.run.id));
+      const fanRow = stepRows.find((s) => s.stepId === "fan");
+      expect(fanRow?.output?._risk).toMatchObject({ readExternal: true, readPrivate: true });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "O1/D1 regressions: agent_task mid-step pause resumes with summed cost, and use_skill fails closed without skills allowlist",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      await db.insert(sectors).values({ id: sec, workspaceId: wWs, name: "PauseSkill", slug: `ps-${++wn}` });
+      await db.insert(schema.skills).values({
+        id: newId("skl"),
+        workspaceId: wWs,
+        name: "hidden-skill",
+        body: "SECRET_SKILL_BODY",
+      });
+
+      // O1: pause sector during turn 1 (tool_use) of agent_task, resumeSectorPaused -> succeeds with full cost sum.
+      let turnCalls = 0;
+      handler = async function* () {
+        turnCalls++;
+        if (turnCalls === 1) {
+          await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, sec));
+          yield {
+            type: "turn",
+            content: [{ type: "tool_use", id: "t1", name: "search_wiki", input: { query: "any" } }],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        yield* textTurn("Resumed cleanly after pause");
+      };
+      const pauseProc = await publishLive(sec, {
+        version: 1,
+        name: "O1 Agent Pause",
+        triggers: [{ kind: "manual" }],
+        entry: "task",
+        steps: [
+          {
+            id: "task",
+            title: "Lookup",
+            kind: "agent_task",
+            config: { instructions: "Look up wiki", tools: ["search_wiki"], maxTurns: 3 },
+          },
+        ],
+        edges: [],
+      });
+      const launched = await wMotor.launch({
+        workspaceId: wWs,
+        processId: pauseProc,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launched.ok) throw new Error(launched.reason);
+      await wMotor.idle();
+
+      const [paused] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      expect(paused?.status).toBe("paused");
+      expect(turnCalls).toBe(1);
+
+      await db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, sec));
+      await wMotor.resumeSectorPaused(wWs, sec);
+      await wMotor.idle();
+
+      const [done] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      expect(done?.status).toBe("succeeded");
+      expect(turnCalls).toBe(2);
+      const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
+      const lines = await db
+        .select()
+        .from(usageLines)
+        .where(
+          inArray(
+            usageLines.runId,
+            runRows.map((r) => r.id),
+          ),
+        );
+      expect(lines).toHaveLength(2);
+      const lineSum = lines.reduce((sum, l) => sum + (l.costMicros ?? 0) / 1_000_000, 0);
+      expect(done?.costUsd).toBeGreaterThan(0);
+      expect(done?.costUsd).toBeCloseTo(lineSum, 9);
+
+      // D1: use_skill without step.config.skills configured refuses reading workspace skill (fail-closed).
+      let skillErr: { content: string; isError: boolean } | undefined;
+      let skillTurn = 0;
+      handler = async function* (req) {
+        skillTurn++;
+        if (skillTurn === 1) {
+          yield {
+            type: "turn",
+            content: [{ type: "tool_use", id: "sk1", name: "use_skill", input: { name: "hidden-skill" } }],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        const blk = req.messages.at(-1)?.content.find((b) => b.type === "tool_result");
+        if (blk?.type === "tool_result") skillErr = { content: blk.content, isError: blk.isError };
+        yield* textTurn("Skill denied");
+      };
+      const denyProc = await publishLive(sec, {
+        version: 1,
+        name: "D1 Skill Fail Closed",
+        triggers: [{ kind: "manual" }],
+        entry: "task",
+        steps: [
+          {
+            id: "task",
+            title: "Try skill",
+            kind: "agent_task",
+            config: { instructions: "Try reading skill", tools: ["use_skill"], maxTurns: 3 },
+          },
+        ],
+        edges: [],
+      });
+      const denied = await wMotor.launch({
+        workspaceId: wWs,
+        processId: denyProc,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!denied.ok) throw new Error(denied.reason);
+      await wMotor.idle();
+      expect(skillErr?.isError).toBe(true);
+      expect(skillErr?.content).not.toContain("SECRET_SKILL_BODY");
+    },
+    SERVER_TEST_MS,
+  );
 });

@@ -10,6 +10,7 @@ import {
   type ProcessSpecIssueCode,
   RUNNER_WRITE_ACTION,
   runnerOfService,
+  SECTOR_WORKER_TOOLS,
   specToCodeStub,
   specToDocOutline,
   specToFlowGraph,
@@ -640,5 +641,158 @@ describe("runner checks and staged writes", () => {
       expect([...new Set(codes(write(bad)))]).toEqual(["schema"]);
     // Another service keeps its free-form input.
     expect(codes(write({ service: "shop", action: "exec", input: { anything: 1 } }))).toEqual([]);
+  });
+});
+
+describe("sector worker agent_task and fan_out", () => {
+  const orchestrationSpec: ProcessSpec = {
+    version: 1,
+    name: "Parallel invoice review",
+    triggers: [{ kind: "manual" }],
+    entry: "fetch",
+    steps: [
+      { id: "fetch", kind: "query_base", title: "Load invoices", config: { baseId: "inv_base" } },
+      {
+        id: "triage",
+        kind: "agent_task",
+        title: "Triage batch",
+        config: {
+          instructions: "Inspect invoices and policies",
+          tools: ["search_wiki", "query_base", "search_precedents"],
+          skills: ["invoice-policy"],
+          maxTurns: 4,
+        },
+        context: { steps: ["fetch"] },
+      },
+      {
+        id: "review_each",
+        kind: "fan_out",
+        title: "Review each invoice",
+        config: {
+          mode: "map",
+          itemsPath: "$.steps.fetch.rows",
+          instructions: "Check compliance for this invoice",
+          tools: ["read_wiki_page", "connector_read"],
+          skills: ["invoice-policy"],
+          maxTurns: 3,
+          maxConcurrency: 6,
+          maxItems: 50,
+          onItemError: "continue",
+          reduceInstructions: "Summarize findings across all invoices",
+        },
+        context: { steps: ["fetch", "triage"] },
+        ui: { x: 240, y: 120 },
+      },
+      {
+        id: "plan_followups",
+        kind: "fan_out",
+        title: "Plan follow-up tasks",
+        config: {
+          mode: "orchestrate",
+          instructions: "Decompose follow-up investigations",
+          tools: ["search_wiki", "use_skill"],
+          maxTurns: 2,
+          maxConcurrency: 4,
+          maxItems: 10,
+          onItemError: "fail_fast",
+        },
+        context: { steps: ["review_each"] },
+      },
+    ],
+    edges: [
+      { from: "fetch", to: "triage" },
+      { from: "triage", to: "review_each" },
+      { from: "review_each", to: "plan_followups" },
+    ],
+  };
+
+  test("exports the 6 read-only sector worker tools", () => {
+    expect(SECTOR_WORKER_TOOLS).toEqual([
+      "search_wiki",
+      "read_wiki_page",
+      "query_base",
+      "search_precedents",
+      "use_skill",
+      "connector_read",
+    ]);
+  });
+
+  test("round-trips agent_task worker fields and fan_out (map & orchestrate) through all three views", () => {
+    const validated = validateProcessSpec(orchestrationSpec);
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(applyFlowEditToSpec(validated.spec, specToFlowGraph(validated.spec))).toEqual({
+      spec: validated.spec,
+      issues: [],
+    });
+    expect(applyDocEditToSpec(validated.spec, specToDocOutline(validated.spec))).toEqual({
+      spec: validated.spec,
+      issues: [],
+    });
+    expect(applyCodeEditToSpec(validated.spec, specToCodeStub(validated.spec))).toEqual({
+      spec: validated.spec,
+      issues: [],
+    });
+  });
+
+  test("validates fan_out mode/itemsPath and bounds, and defaults omitted mode to map", () => {
+    const baseSpec = (config: Record<string, unknown>) => ({
+      version: 1,
+      name: "Fan-out check",
+      triggers: [{ kind: "manual" }],
+      entry: "f1",
+      steps: [{ id: "f1", kind: "fan_out", title: "Fan out", config }],
+      edges: [],
+    });
+    // Default mode is "map", so omitting mode with itemsPath succeeds and parses mode: "map".
+    const defaulted = validateProcessSpec(baseSpec({ itemsPath: "$.input.items", instructions: "Do it" }));
+    expect(defaulted.ok).toBe(true);
+    if (defaulted.ok && defaulted.spec.steps[0]?.kind === "fan_out") {
+      expect(defaulted.spec.steps[0].config.mode).toBe("map");
+    }
+    // Map mode without itemsPath fails validation.
+    expect(codes(baseSpec({ mode: "map", instructions: "Do it" }))).toEqual(["schema"]);
+    // Orchestrate mode without itemsPath is valid.
+    expect(codes(baseSpec({ mode: "orchestrate", instructions: "Split work" }))).toEqual([]);
+    // Out-of-bounds configs fail validation.
+    for (const bad of [
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxTurns: 0 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxTurns: 9 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxConcurrency: 0 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxConcurrency: 51 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxItems: 0 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", maxItems: 101 },
+      { mode: "map", itemsPath: "$.input.items", instructions: "x", tools: ["mutate_workspace"] },
+      {
+        mode: "map",
+        itemsPath: "$.input.items",
+        instructions: "x",
+        skills: Array.from({ length: 11 }, (_, i) => `s${i}`),
+      },
+    ]) {
+      expect(codes(baseSpec(bad))).toEqual(["schema"]);
+    }
+  });
+
+  test("validates agent_task worker fields while keeping legacy specs valid", () => {
+    const taskSpec = (config: Record<string, unknown>) => ({
+      version: 1,
+      name: "Agent task check",
+      triggers: [{ kind: "manual" }],
+      entry: "a1",
+      steps: [{ id: "a1", kind: "agent_task", title: "Task", config }],
+      edges: [],
+    });
+    expect(codes(taskSpec({ instructions: "Legacy single-shot" }))).toEqual([]);
+    expect(
+      codes(taskSpec({ instructions: "With tools", tools: ["search_wiki", "query_base"], maxTurns: 8 })),
+    ).toEqual([]);
+    expect(codes(taskSpec({ instructions: "Too many turns", maxTurns: 9 }))).toEqual(["schema"]);
+    expect(codes(taskSpec({ instructions: "Bad tool", tools: ["connector_action"] }))).toEqual(["schema"]);
+    expect(
+      codes(
+        taskSpec({ instructions: "Too many skills", skills: Array.from({ length: 11 }, (_, i) => `k${i}`) }),
+      ),
+    ).toEqual(["schema"]);
   });
 });

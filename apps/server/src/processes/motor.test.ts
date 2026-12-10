@@ -23,6 +23,8 @@ import {
   type ProcessMotorOptions,
   processEventWaits,
   redactSecrets,
+  StepError,
+  StepPaused,
   stepExecute,
 } from "./motor";
 import { processAccess, publishProcess, specHash } from "./service";
@@ -2498,5 +2500,283 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).status === "succeeded");
     expect(models).toEqual([{ model: "big" }, null]);
+  });
+});
+
+describe("fan_out & sector worker motor guarantees (S6, S8, S9, S10)", () => {
+  test("two concurrent fan_out runs share one sector-wide worker cap of 4 and parent holds no permit (S6)", async () => {
+    const capSector = newId("sec");
+    await deps.db.insert(schema.sectors).values({
+      id: capSector,
+      workspaceId: ws,
+      name: "FanCap",
+      slug: `fancap-${capSector}`,
+      executionProfile: { maxConcurrency: 4 },
+    });
+
+    let activeWorkers = 0;
+    let peakWorkers = 0;
+    let totalWorkers = 0;
+    let hitCap!: () => void;
+    const reachedCap = new Promise<void>((r) => {
+      hitCap = r;
+    });
+    let capReached = false;
+
+    await swapMotor({
+      executors: {
+        ...executors,
+        fanOut: {
+          async execute(ctx) {
+            expect(ctx.sectorCap).toBe(4);
+            const items = Array.from({ length: 6 }, (_, i) => `${ctx.runId}-item-${i}`);
+            await Promise.all(
+              items.map(() =>
+                ctx.admitWorker(
+                  ctx.sectorId,
+                  ctx.sectorCap,
+                  async () => {
+                    activeWorkers++;
+                    peakWorkers = Math.max(peakWorkers, activeWorkers);
+                    if (activeWorkers === 4 && !capReached) {
+                      capReached = true;
+                      hitCap();
+                    }
+                    if (!capReached) await reachedCap;
+                    await Bun.sleep(20);
+                    activeWorkers--;
+                    totalWorkers++;
+                  },
+                  ctx.signal,
+                ),
+              ),
+            );
+            return { output: { mode: "map", total: 6, succeeded: 6, failed: 0, items: [] } };
+          },
+        },
+      },
+    });
+
+    const pid = await published(
+      {
+        entry: "fan",
+        steps: [
+          {
+            id: "fan",
+            title: "Fan out",
+            kind: "fan_out",
+            config: { mode: "map", itemsPath: "$.input.items", instructions: "Work" },
+          },
+        ],
+        edges: [],
+      },
+      "PFanCap",
+      capSector,
+    );
+
+    const [l1, l2] = await Promise.all([
+      launch(pid, { input: { items: [1, 2, 3, 4, 5, 6] } }),
+      launch(pid, { input: { items: [1, 2, 3, 4, 5, 6] } }),
+    ]);
+    const r1 = runId(l1);
+    const r2 = runId(l2);
+
+    await until(
+      async () => (await runOf(r1)).status === "succeeded" && (await runOf(r2)).status === "succeeded",
+      10_000,
+    );
+    expect(totalWorkers).toBe(12);
+    expect(peakWorkers).toBe(4);
+  });
+
+  test("server-owned _risk provenance persists Flag A into riskBefore and strips forged user _risk (S8)", async () => {
+    const connId = newId("con");
+    await deps.db.insert(schema.connections).values({
+      id: connId,
+      workspaceId: ws,
+      connector: "slack",
+      label: "Slack",
+      authKind: "api_key",
+      status: "active",
+      tools: [
+        {
+          name: "post",
+          label: "Post",
+          description: "Post message",
+          access: "write",
+          proposedAccess: "write",
+          readOnlyHint: false,
+          confirmed: true,
+          inputSchema: {},
+        },
+      ],
+    });
+    await deps.db.insert(schema.sectorGrants).values({
+      id: newId("sgr"),
+      workspaceId: ws,
+      sectorId: sector,
+      resourceKind: "connection",
+      resourceId: connId,
+      mode: "use",
+    });
+
+    const observedContext: Record<string, unknown>[] = [];
+    await swapMotor({
+      effects: {
+        classify: async () => "K2",
+        destinationAllowed: async () => true,
+        approval: async () => null,
+      },
+      executors: {
+        ...executors,
+        fanOut: {
+          async execute() {
+            return {
+              output: { mode: "map", summary: "ok", _risk: { readExternal: false } },
+              risk: { readExternal: true, readPrivate: true, sources: ["crm.list_accounts"] },
+            };
+          },
+        },
+        code: {
+          async run(ctx) {
+            observedContext.push(ctx.steps.fan ?? {});
+            return { output: { seenUntrusted: ctx.untrusted, flags: ctx.risk.flags } };
+          },
+        },
+      },
+    });
+
+    const pid = await published({
+      entry: "fan",
+      steps: [
+        {
+          id: "fan",
+          title: "Read external",
+          kind: "fan_out",
+          config: { mode: "map", itemsPath: "$.input.items", instructions: "Read" },
+        },
+        {
+          id: "inspect",
+          title: "Inspect",
+          kind: "deterministic_code",
+          context: { steps: ["fan"] },
+          config: { source: "{}" },
+        },
+        post("send"),
+      ],
+      edges: [
+        { from: "fan", to: "inspect" },
+        { from: "inspect", to: "send" },
+      ],
+    });
+
+    const id = runId(await launch(pid, { input: { items: ["a"] } }));
+    // Because fan persisted Flag A + Flag B, the downstream K2 slack.post (C) trips rule-of-two and asks a person!
+    await until(async () => (await runOf(id)).status === "waiting", 10_000);
+    // Downstream context had `_risk` stripped so templates/models only see clean output.
+    expect(observedContext[0]).toEqual({ mode: "map", summary: "ok" });
+    const rows = await stepsOf(id);
+    const inspectRow = rows.find((r) => r.stepId === "inspect");
+    expect(inspectRow?.output).toMatchObject({ seenUntrusted: true });
+    expect((inspectRow?.output?.flags as string[]) ?? []).toContain("A");
+    expect((inspectRow?.output?.flags as string[]) ?? []).toContain("B");
+  });
+
+  test("mid-step StepPaused routes to paused (not failed) and cancel() aborts active step signal (S9)", async () => {
+    let callsCount = 0;
+    let signalAborted = false;
+    let releaseWait!: () => void;
+    let enteredCancelStep!: () => void;
+    const cancelEntered = new Promise<void>((r) => {
+      enteredCancelStep = r;
+    });
+
+    await swapMotor({
+      executors: {
+        ...executors,
+        fanOut: {
+          async execute(ctx) {
+            if (ctx.stepId === "pausable") {
+              callsCount++;
+              if (callsCount === 1) {
+                await deps.db
+                  .update(schema.sectors)
+                  .set({ status: "paused", pausedAt: new Date() })
+                  .where(eq(schema.sectors.id, ctx.sectorId));
+                throw new StepPaused("sector_paused", 0.01);
+              }
+              return { output: { resumed: true }, costUsd: 0.02 };
+            }
+            enteredCancelStep();
+            await new Promise<void>((resolve) => {
+              releaseWait = resolve;
+              ctx.signal.addEventListener(
+                "abort",
+                () => {
+                  signalAborted = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            throw new StepError("process.canceled", "Canceled");
+          },
+        },
+      },
+    });
+
+    const pauseProc = await published({
+      entry: "pausable",
+      steps: [
+        {
+          id: "pausable",
+          title: "Pausable fan-out",
+          kind: "fan_out",
+          config: { mode: "map", itemsPath: "$.input.items", instructions: "Go" },
+        },
+      ],
+      edges: [],
+    });
+    const pauseRunId = runId(await launch(pauseProc, { input: { items: [1, 2] } }));
+    try {
+      await until(async () => (await runOf(pauseRunId)).status === "paused", 10_000);
+      const pausedSteps = await stepsOf(pauseRunId);
+      expect(pausedSteps[0]?.status).toBe("pending");
+      expect((await runOf(pauseRunId)).costUsd).toBeCloseTo(0.01, 6);
+
+      // Resuming after sector unpauses finishes the pending attempt cleanly and adds only the cost delta.
+      await deps.db
+        .update(schema.sectors)
+        .set({ status: "active", pausedAt: null })
+        .where(eq(schema.sectors.id, sector));
+      await motor.resume({ id: pauseRunId, workspaceId: ws });
+      await until(async () => (await runOf(pauseRunId)).status === "succeeded", 10_000);
+      expect((await runOf(pauseRunId)).costUsd).toBeCloseTo(0.02, 6);
+    } finally {
+      await deps.db
+        .update(schema.sectors)
+        .set({ status: "active", pausedAt: null })
+        .where(eq(schema.sectors.id, sector));
+    }
+
+    // Cancel aborts the active attempt's signal immediately.
+    const cancelProc = await published({
+      entry: "cancellable",
+      steps: [
+        {
+          id: "cancellable",
+          title: "Cancellable fan-out",
+          kind: "fan_out",
+          config: { mode: "map", itemsPath: "$.input.items", instructions: "Wait" },
+        },
+      ],
+      edges: [],
+    });
+    const cancelRunId = runId(await launch(cancelProc, { input: { items: [1] } }));
+    await cancelEntered;
+    await motor.cancel({ id: cancelRunId, workspaceId: ws }, { type: "person", id: ana.id });
+    releaseWait();
+    await until(async () => (await runOf(cancelRunId)).status === "canceled", 10_000);
+    expect(signalAborted).toBe(true);
   });
 });

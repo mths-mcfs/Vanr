@@ -62,7 +62,7 @@ export function detectLanguage(text: string): BuilderLanguage {
   return PT_HINTS.test(text) ? "pt" : "en";
 }
 
-const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
+const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions, tools?: ["search_wiki"|"read_wiki_page"|"query_base"|"search_precedents"|"use_skill"|"connector_read"], skills?, maxTurns?: 1..8}, fan_out {mode: "map"|"orchestrate", itemsPath? (required for "map"), instructions, tools?, skills?, maxTurns?: 1..8, maxConcurrency?: 1..50, maxItems?: 1..100, onItemError?: "fail_fast"|"continue", reduceInstructions?}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. When a fan_out step in "map" mode reads an upstream step's array via itemsPath (e.g. "$.steps.<stepId>.rows"), you MUST include that upstream <stepId> in the step's context.steps array. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
 
 /** Drafts a spec. A completer that fails or answers off format falls back to the deterministic reader. */
 export async function draftProcess(input: {
@@ -435,6 +435,7 @@ const KIND_PT: Record<ProcessStep["kind"], string> = {
   deterministic_code: "código",
   query_base: "consulta à Base",
   agent_task: "tarefa de agente",
+  fan_out: "execução paralela",
   business_ci: "checagem de política",
   debate_check: "debate",
   wait_duration: "espera",
@@ -447,6 +448,7 @@ const KIND_EN: Record<ProcessStep["kind"], string> = {
   deterministic_code: "code",
   query_base: "Base query",
   agent_task: "agent task",
+  fan_out: "parallel fan-out",
   business_ci: "policy check",
   debate_check: "debate",
   wait_duration: "wait",

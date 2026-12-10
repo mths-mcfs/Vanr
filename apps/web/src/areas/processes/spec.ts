@@ -79,6 +79,8 @@ export function newStep(
       return { ...base, kind, config: { baseId: "" } };
     case "agent_task":
       return { ...base, kind, config: { instructions: prompt } };
+    case "fan_out":
+      return { ...base, kind, config: { mode: "map", itemsPath: "$.input.items", instructions: prompt } };
     case "business_ci":
       return { ...base, kind, config: { action: prompt, policyPageIds: [] } };
     case "debate_check":

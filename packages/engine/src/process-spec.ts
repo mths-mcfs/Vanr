@@ -15,6 +15,7 @@ export const STEP_KINDS = [
   "deterministic_code",
   "query_base",
   "agent_task",
+  "fan_out",
   "business_ci",
   "debate_check",
   "wait_duration",
@@ -24,6 +25,17 @@ export const STEP_KINDS = [
   "mutate_workspace",
 ] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
+
+/** Read-only sector lookup tools an ephemeral worker (`agent_task` or `fan_out`) may opt into. */
+export const SECTOR_WORKER_TOOLS = [
+  "search_wiki",
+  "read_wiki_page",
+  "query_base",
+  "search_precedents",
+  "use_skill",
+  "connector_read",
+] as const;
+export type SectorWorkerTool = (typeof SECTOR_WORKER_TOOLS)[number];
 
 const MAX_STEPS = 200;
 const MAX_EDGES = 1000;
@@ -294,8 +306,40 @@ export const processStepSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...stepBase,
     kind: z.literal("agent_task"),
-    config: z.strictObject({ instructions: z.string().min(1).max(8000), agentId: refId.optional() }),
+    config: z.strictObject({
+      instructions: z.string().min(1).max(8000),
+      agentId: refId.optional(),
+      tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
+      skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
+      maxTurns: z.number().int().min(1).max(8).optional(),
+    }),
   }),
+  z
+    .strictObject({
+      ...stepBase,
+      kind: z.literal("fan_out"),
+      config: z.strictObject({
+        mode: z.enum(["map", "orchestrate"]).default("map"),
+        itemsPath: z.string().trim().min(1).max(200).optional(),
+        instructions: z.string().min(1).max(8000),
+        tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
+        skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
+        maxTurns: z.number().int().min(1).max(8).optional(),
+        maxConcurrency: z.number().int().min(1).max(50).optional(),
+        maxItems: z.number().int().min(1).max(100).optional(),
+        onItemError: z.enum(["fail_fast", "continue"]).optional(),
+        reduceInstructions: z.string().trim().min(1).max(4000).optional(),
+      }),
+    })
+    .superRefine((step, ctx) => {
+      if (step.config.mode === "map" && !step.config.itemsPath) {
+        ctx.addIssue({
+          code: "custom",
+          message: 'A "map" fan_out step requires itemsPath',
+          path: ["config", "itemsPath"],
+        });
+      }
+    }),
   z.strictObject({
     ...stepBase,
     kind: z.literal("business_ci"),
