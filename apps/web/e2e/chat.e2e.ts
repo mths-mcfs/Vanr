@@ -42,7 +42,8 @@ test.describe("chat", () => {
     // Its old direct-message address leads to its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
-    await expect(page.getByRole("heading", { name: "Kiln" })).toBeVisible();
+    // The shell's column names the agent in a heading too, so this asks for the page's own.
+    await expect(page.getByRole("heading", { name: "Kiln", level: 1 })).toBeVisible();
     const field = page.getByRole("textbox", { name: t("chat", "principal.hint") });
     // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
     await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
