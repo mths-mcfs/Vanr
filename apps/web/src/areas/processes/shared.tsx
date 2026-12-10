@@ -1,5 +1,6 @@
-// What the process screens share: the reads a change makes stale, the state badges of a process and a run, the
-// text of a spec issue, a JSON object typed in a box, the sectors by name and which of them the person manages.
+// What the process screens share: the reads a change makes stale, the state badges of a process and a run, a
+// sector's tone, the text of a spec issue, a JSON object typed in a box, the sectors by name and which of them
+// the person manages.
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   type KeyPrefix,
@@ -10,7 +11,7 @@ import {
   useVanrClient,
 } from "@vanr/client/react";
 import { can, type Process, type ProcessRunStatus, type ProcessStatus } from "@vanr/contract";
-import { Chip, StatusBadge, useToast, type WorkStatus } from "@vanr/ui";
+import { Chip, SECTOR_TONES, type SectorTone, StatusBadge, useToast, type WorkStatus } from "@vanr/ui";
 import { useCallback, useMemo } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
@@ -102,6 +103,13 @@ export function useManagedSectors(workspaceId: string, sectorIds: readonly strin
     settled,
     manages: (sectorId: string) => admin || led.has(sectorId),
   };
+}
+
+/** A sector always wears the same tone, picked from its id, so every screen agrees. */
+export function sectorTone(sectorId: string): SectorTone {
+  let hash = 0;
+  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
+  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
 export function ProcessState({ process }: { process: Pick<Process, "status"> }) {
