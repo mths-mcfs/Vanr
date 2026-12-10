@@ -1,11 +1,12 @@
-// What the account screens share: the open column, the language and theme controls, the form
-// pieces and the rules of each field.
+// What the account screens share: the page (the frame with one group on it), the language and
+// theme controls, the form pieces and the rules of each field.
 import { isApiError } from "@vanr/client";
-import { Button, Callout, ErrorState } from "@vanr/ui";
+import { Button, Group, Select, SelectItem, Wordmark } from "@vanr/ui";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { StandalonePage } from "../../app/Standalone.tsx";
-import { useErrorMessage } from "../../app/screens.tsx";
-import { useMessages } from "../../i18n/react.tsx";
+import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
+import { APPEARANCE, choiceOf, useAppearance } from "../../app/theme.tsx";
+import { LOCALES } from "../../i18n/locales.ts";
+import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock, useSecondsUntil } from "../../platform/clock.tsx";
 
 /** The password rule of the sign-in service. */
@@ -32,14 +33,120 @@ export function newPasswordProblem(
   return value.length > PASSWORD_MAX ? "validation.passwordLong" : undefined;
 }
 
-/** The page of an account screen: the standalone column every screen outside the frame uses. */
-export const AccountPage = StandalonePage;
+/** The language and theme, which a person may want before they have an account. */
+function Controls() {
+  const t = useMessages("common");
+  const { locale, setLocale } = useLocale();
+  const { appearance, change } = useAppearance();
+  return (
+    <div className="account__controls">
+      <Select
+        size="sm"
+        aria-label={t("language.label")}
+        value={locale}
+        onValueChange={(value) => {
+          const next = LOCALES.find((candidate) => candidate === value);
+          if (next !== undefined) setLocale(next);
+        }}
+      >
+        {LOCALES.map((candidate) => (
+          <SelectItem key={candidate} value={candidate}>
+            {t(`language.${candidate}`)}
+          </SelectItem>
+        ))}
+      </Select>
+      <Select
+        size="sm"
+        aria-label={t("theme.label")}
+        value={appearance.theme}
+        onValueChange={(value) => {
+          const next = choiceOf("theme", value);
+          if (next !== undefined) change("theme", next);
+        }}
+      >
+        {APPEARANCE.theme.map((candidate) => (
+          <SelectItem key={candidate} value={candidate}>
+            {t(`theme.${candidate}`)}
+          </SelectItem>
+        ))}
+      </Select>
+    </div>
+  );
+}
+
+/**
+ * The page of an account screen. These screens live outside the frame's card: the page is the
+ * frame, and its one raised thing is a group under the product's mark. The group opens with one
+ * sentence that says what this step is; under the group sits at most one quiet line, the way to
+ * the other path. The sentence takes focus when the screen changes, so a keyboard or a screen
+ * reader starts at the top of the new one.
+ */
+export function AccountPage({
+  title,
+  step,
+  why,
+  rows,
+  children,
+  after,
+}: {
+  /** What this step is, in one short sentence. It is also the document's title. */
+  title: string;
+  /** Where a screen of several steps is: "step 1 of 2". */
+  step?: { current: number; total: number };
+  /** A muted line under the sentence, only when it tells the person something they need. */
+  why?: ReactNode;
+  /** Rows of facts between the sentence and the rest, split by the group's hairlines. */
+  rows?: ReactNode;
+  children?: ReactNode;
+  /** The quiet line under the group: the way to the neighbouring screen. */
+  after?: ReactNode;
+}) {
+  const t = useMessages("account");
+  useDocumentTitle(title);
+  const heading = useRef<HTMLHeadingElement>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the title changing is the screen changing.
+  useEffect(() => {
+    heading.current?.focus();
+  }, [title]);
+  const head = (
+    <div className="account__head">
+      {step !== undefined && <p className="account__step">{t("step", step)}</p>}
+      <h1 className="account__title" tabIndex={-1} ref={heading}>
+        {title}
+      </h1>
+      {why !== undefined && <p className="account__why">{why}</p>}
+    </div>
+  );
+  return (
+    <div className="account">
+      <Controls />
+      <main className="account__column">
+        <Wordmark variant="mark" size="lg" className="account__mark" />
+        <Group className="account__group">
+          {rows === undefined ? (
+            <div className="account__body">
+              {head}
+              {children}
+            </div>
+          ) : (
+            <>
+              <div className="account__body">{head}</div>
+              {rows}
+              {children !== undefined && <div className="account__body">{children}</div>}
+            </>
+          )}
+        </Group>
+        {after !== undefined && <p className="account__after">{after}</p>}
+      </main>
+    </div>
+  );
+}
 
 /** A form whose fields are validated by the screen, not by the browser's bubbles. */
 export function AccountForm({ onSubmit, children }: { onSubmit: () => void; children: ReactNode }) {
   return (
     <form
-      className="acct__form"
+      className="account__form"
       noValidate
       onSubmit={(event: FormEvent) => {
         event.preventDefault();
@@ -48,6 +155,22 @@ export function AccountForm({ onSubmit, children }: { onSubmit: () => void; chil
     >
       {children}
     </form>
+  );
+}
+
+/** The one primary action of the group, as wide as the group. */
+export function PrimaryAction(props: {
+  children: ReactNode;
+  type?: "submit" | "button";
+  loading?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+}) {
+  const { type = "button", children, ...rest } = props;
+  return (
+    <Button {...rest} type={type} variant="primary" size="lg" className="account__primary">
+      {children}
+    </Button>
   );
 }
 
@@ -69,8 +192,8 @@ export function serverWaitSeconds(error: unknown): number | undefined {
 }
 
 /**
- * What the server said about a failed submit. A busy server (503) shows the wait counting down
- * and offers the retry when it is over; anything else shows the error's text.
+ * What the server said about a failed submit, as one calm sentence under the fields. A busy server
+ * (503) adds the wait counting down and offers the retry when it is over.
  */
 export function ServerProblem({
   error,
@@ -90,24 +213,20 @@ export function ServerProblem({
   if (error === null) return null;
   if (waitUntil !== undefined) {
     return (
-      <Callout
-        tone="warning"
-        role="alert"
-        title={t("busy.title")}
-        actions={
-          <Button size="sm" disabled={seconds > 0} onClick={onRetry}>
-            {common("action.retry")}
-          </Button>
-        }
-      >
-        {describe(error)} {seconds > 0 ? t("busy.wait", { count: seconds }) : t("busy.ready")}
-      </Callout>
+      <div className="account__problem account__problem--busy">
+        <p role="alert">
+          {describe(error)} {seconds > 0 ? t("busy.wait", { count: seconds }) : t("busy.ready")}
+        </p>
+        <Button size="sm" variant="quiet" disabled={seconds > 0} onClick={onRetry}>
+          {common("action.retry")}
+        </Button>
+      </div>
     );
   }
   return (
-    <Callout tone="danger" role="alert">
+    <p className="account__problem" role="alert">
       {describe(error)}
-    </Callout>
+    </p>
   );
 }
 
@@ -157,24 +276,17 @@ export function useSubmit(action: (call: { signal: AbortSignal }) => Promise<voi
   return { ...state, run };
 }
 
-/** Something an account screen needed did not load: what failed and a retry. */
-export function LoadFailed({
-  title,
-  error,
-  onRetry,
-}: {
-  title?: string;
-  error: unknown;
-  onRetry: () => void;
-}) {
+/** Something an account screen needed did not load: what failed, as a sentence, and a retry. */
+export function LoadFailed({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const common = useMessages("common");
   const describe = useErrorMessage();
   return (
-    <ErrorState
-      title={title ?? common("screen.failed")}
-      description={describe(error)}
-      action={<Button onClick={onRetry}>{common("action.retry")}</Button>}
-    />
+    <>
+      <p className="account__problem" role="alert">
+        {describe(error)}
+      </p>
+      <PrimaryAction onClick={onRetry}>{common("action.retry")}</PrimaryAction>
+    </>
   );
 }
 

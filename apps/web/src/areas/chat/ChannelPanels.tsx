@@ -1,6 +1,7 @@
-// What a channel's header opens: its people and agents (add, remove, leave), its settings (name,
-// topic, the monthly budget), and its pinned messages. The server decides each action; a control is
-// offered only to who it allows. Members and pins send no event, so both are read again each minute.
+// What a channel's "more" menu opens, in one drawer at the side of the conversation: its people (add,
+// remove, leave), its pinned messages, or its settings (name, topic, the monthly budget), each as groups
+// of rows. The server decides each action; a control is offered only to who it allows. Members and pins
+// send no event, so both are read again each minute while shown.
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -9,15 +10,20 @@ import {
   AgentSigil,
   Avatar,
   Button,
-  Dialog,
-  DialogClose,
-  DialogContent,
+  Drawer,
+  DrawerClose,
+  DrawerContent,
   Field,
+  Group,
+  GroupActions,
+  Icon,
   Input,
+  Row,
   Skeleton,
   Textarea,
 } from "@vanr/ui";
-import { useRef, useState } from "react";
+import { X } from "lucide-react";
+import { type ReactNode, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { forgetChannelQueries } from "../../realtime/react.tsx";
@@ -56,20 +62,72 @@ function Waiting() {
   );
 }
 
-/** How many people and agents are in the channel, for the header's button. */
-export function useMemberCount(): number | undefined {
-  const { workspaceId, channelId } = useConversation();
-  const members = useApiQuery(
-    "listChannelMembers",
-    { workspaceId, channelId },
-    { refetchInterval: PANEL_REFRESH_MS },
+/** What the drawer shows: the channel's people, its pinned messages, or its settings. */
+export type ChannelPanel = "members" | "pins" | "settings";
+
+/** The drawer at the side of the conversation, holding one of the channel's panels. */
+export function ChannelDrawer({
+  channel,
+  panel,
+  onClose,
+}: {
+  channel: Channel;
+  panel: ChannelPanel;
+  onClose: () => void;
+}) {
+  const t = useMessages("chat");
+  const title =
+    panel === "members"
+      ? t("people.title", { channel: channel.name })
+      : panel === "pins"
+        ? t("pins.title")
+        : t("setup.title", { channel: channel.name });
+  return (
+    <Drawer open onOpenChange={(open) => !open && onClose()}>
+      <DrawerContent
+        title={title}
+        side="right"
+        variant="floating"
+        className="chat-drawer"
+        // The panel itself takes the focus: a ring on its close button would be the first thing seen.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus();
+        }}
+      >
+        {panel === "members" ? (
+          <MembersPanel channel={channel} onClose={onClose} />
+        ) : panel === "pins" ? (
+          <PinsPanel />
+        ) : (
+          <SettingsPanel channel={channel} onClose={onClose} />
+        )}
+      </DrawerContent>
+    </Drawer>
   );
-  return members.data?.length;
 }
 
-export function MembersDialog({ channel, onClose }: { channel: Channel; onClose: () => void }) {
-  const t = useMessages("chat");
+/** The drawer's body: a way to close it for who points, then the panel's groups. */
+function PanelBody({ children }: { children: ReactNode }) {
   const common = useMessages("common");
+  return (
+    <div className="chat-drawer__body">
+      <DrawerClose asChild>
+        <button
+          type="button"
+          className="chat-icon-button chat-drawer__close"
+          aria-label={common("action.close")}
+        >
+          <Icon icon={X} size="sm" />
+        </button>
+      </DrawerClose>
+      {children}
+    </div>
+  );
+}
+
+function MembersPanel({ channel, onClose }: { channel: Channel; onClose: () => void }) {
+  const t = useMessages("chat");
   const describe = useErrorMessage("chat");
   const outcome = useOutcome();
   const queryClient = useQueryClient();
@@ -125,15 +183,19 @@ export function MembersDialog({ channel, onClose }: { channel: Channel; onClose:
   const q = query.trim().toLowerCase();
   const fits = (entry: { name: string; handle: string }) =>
     entry.name.toLowerCase().includes(q) || entry.handle.toLowerCase().includes(q);
-  // Who could be added: people and the agents this person can talk to, not already in. Without the
-  // channel's own list there is no telling who is in, so nobody is offered.
+  // Who could be added: people, and the workspace's Principal Agent when this person can talk to it,
+  // not already in. Without the channel's own list there is no telling who is in, so nobody is offered.
   const pool =
     members.data === undefined
       ? []
       : [
           ...(agents.data ?? [])
             .filter(
-              (agent) => agent.archivedAt === null && agent.reachable && !inside.has(`agent:${agent.id}`),
+              (agent) =>
+                agent.isPrimary === true &&
+                agent.archivedAt === null &&
+                agent.reachable &&
+                !inside.has(`agent:${agent.id}`),
             )
             .map((agent) => ({
               type: "agent" as const,
@@ -157,74 +219,75 @@ export function MembersDialog({ channel, onClose }: { channel: Channel; onClose:
     entry.type === "agent" ? directory.agentName(entry.id) : directory.personName(entry.id);
 
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        closeLabel={common("action.close")}
-        title={t("people.title", { channel: channel.name })}
-        description={t("people.count", { count: members.data?.length ?? 0 })}
-      >
-        {members.isPending ? (
-          <Waiting />
-        ) : members.isError ? (
-          <Failed error={members.error} onRetry={() => void members.refetch()} />
+    <PanelBody>
+      {members.isPending ? (
+        <Waiting />
+      ) : members.isError ? (
+        <Failed error={members.error} onRetry={() => void members.refetch()} />
+      ) : (
+        <Group label={t("people.list")} list>
+          {members.data.map((entry) => {
+            const self = entry.type === "person" && entry.id === me.userId;
+            // Everyone stays in #general; anyone else is removed by whoever manages members.
+            const mayRemove = managesMembers && !(channel.isGeneral && entry.type === "person");
+            const action =
+              mayRemove && !self ? (
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  // One removal at a time per row: a second click would only find them gone.
+                  loading={busy.has(`remove:${entry.type}:${entry.id}`)}
+                  aria-label={t("people.removeNamed", { name: name(entry) })}
+                  onClick={() =>
+                    track(
+                      `remove:${entry.type}:${entry.id}`,
+                      entry.type === "agent"
+                        ? removeAgent.mutateAsync({ ...args, agentId: entry.id })
+                        : removePerson.mutateAsync({ ...args, personId: entry.id }),
+                    )
+                  }
+                >
+                  {t("people.remove")}
+                </Button>
+              ) : self && !channel.isGeneral ? (
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  loading={leave.isPending}
+                  onClick={() => {
+                    leftFrom.current = router.state.location.pathname;
+                    leave.mutate(
+                      { ...args, personId: me.userId },
+                      { onSuccess: onClose, onError: (error) => outcome.failed(error) },
+                    );
+                  }}
+                >
+                  {t("people.leave")}
+                </Button>
+              ) : null;
+            return (
+              <Row
+                key={`${entry.type}-${entry.id}`}
+                leading={
+                  entry.type === "agent" ? (
+                    <AgentSigil agentId={entry.id} name="" size="sm" aria-hidden="true" />
+                  ) : (
+                    <Avatar name={name(entry)} size="sm" aria-hidden="true" />
+                  )
+                }
+                title={self ? t("side.you", { name: name(entry) }) : name(entry)}
+                trailing={action}
+              />
+            );
+          })}
+        </Group>
+      )}
+      {mayAdd &&
+        (people.isSuccess && agents.isSuccess && members.isSuccess && pool.length === 0 ? (
+          // Nobody is left to add: the sentence alone, no search that could find nobody.
+          <p className="chat-note chat-drawer__empty">{t("people.none")}</p>
         ) : (
-          <ul className="chat-pick" aria-label={t("people.list")}>
-            {members.data.map((entry) => {
-              const self = entry.type === "person" && entry.id === me.userId;
-              // Everyone stays in #general; anyone else is removed by whoever manages members.
-              const mayRemove = managesMembers && !(channel.isGeneral && entry.type === "person");
-              return (
-                <li key={`${entry.type}-${entry.id}`} className="chat-pick__row">
-                  <span className="chat-pick__name">
-                    {entry.type === "agent" ? (
-                      <AgentSigil agentId={entry.id} name="" size="sm" aria-hidden="true" />
-                    ) : (
-                      <Avatar name={name(entry)} size="sm" aria-hidden="true" />
-                    )}
-                    {self ? t("side.you", { name: name(entry) }) : name(entry)}
-                  </span>
-                  {mayRemove && !self && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      // One removal at a time per row: a second click would only find them gone.
-                      loading={busy.has(`remove:${entry.type}:${entry.id}`)}
-                      aria-label={t("people.removeNamed", { name: name(entry) })}
-                      onClick={() =>
-                        track(
-                          `remove:${entry.type}:${entry.id}`,
-                          entry.type === "agent"
-                            ? removeAgent.mutateAsync({ ...args, agentId: entry.id })
-                            : removePerson.mutateAsync({ ...args, personId: entry.id }),
-                        )
-                      }
-                    >
-                      {t("people.remove")}
-                    </Button>
-                  )}
-                  {self && !channel.isGeneral && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      loading={leave.isPending}
-                      onClick={() => {
-                        leftFrom.current = router.state.location.pathname;
-                        leave.mutate(
-                          { ...args, personId: me.userId },
-                          { onSuccess: onClose, onError: (error) => outcome.failed(error) },
-                        );
-                      }}
-                    >
-                      {t("people.leave")}
-                    </Button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {mayAdd && (
-          <div className="chat-form">
+          <div className="chat-drawer__add">
             <Field label={t("people.add")} hint={t("people.addHint")}>
               <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
             </Field>
@@ -238,45 +301,45 @@ export function MembersDialog({ channel, onClose }: { channel: Channel; onClose:
                   void agents.refetch();
                 }}
               />
-            ) : pool.length === 0 ? (
-              <p className="chat-note">{t("people.none")}</p>
-            ) : q === "" ? null : candidates.length === 0 ? (
+            ) : pool.length === 0 || q === "" ? null : candidates.length === 0 ? (
               <p className="chat-note">{t("people.noMatch", { query: query.trim() })}</p>
             ) : (
-              <ul className="chat-pick" aria-label={t("people.candidates")}>
+              <Group aria-label={t("people.candidates")} list>
                 {candidates.map((entry) => (
-                  <li key={`${entry.type}-${entry.id}`} className="chat-pick__row">
-                    <span className="chat-pick__name">
-                      {entry.name}
-                      <span className="chat-mentions__handle">@{entry.handle}</span>
-                    </span>
-                    <Button
-                      size="sm"
-                      loading={busy.has(`add:${entry.type}:${entry.id}`)}
-                      aria-label={t("people.addNamed", { name: entry.name })}
-                      onClick={() => {
-                        setAddFailed(null);
-                        track(
-                          `add:${entry.type}:${entry.id}`,
-                          add
-                            .mutateAsync({
-                              ...args,
-                              body: entry.type === "agent" ? { agentId: entry.id } : { userId: entry.id },
-                            })
-                            .then(() => {
-                              outcome.done(t("people.added", { name: entry.name }));
-                              setQuery("");
-                            }),
-                          // Said under the search, where it was asked: each add's own failure.
-                          (error) => setAddFailed(error),
-                        );
-                      }}
-                    >
-                      {t("people.addOne")}
-                    </Button>
-                  </li>
+                  <Row
+                    key={`${entry.type}-${entry.id}`}
+                    title={entry.name}
+                    detail={`@${entry.handle}`}
+                    trailing={
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        loading={busy.has(`add:${entry.type}:${entry.id}`)}
+                        aria-label={t("people.addNamed", { name: entry.name })}
+                        onClick={() => {
+                          setAddFailed(null);
+                          track(
+                            `add:${entry.type}:${entry.id}`,
+                            add
+                              .mutateAsync({
+                                ...args,
+                                body: entry.type === "agent" ? { agentId: entry.id } : { userId: entry.id },
+                              })
+                              .then(() => {
+                                outcome.done(t("people.added", { name: entry.name }));
+                                setQuery("");
+                              }),
+                            // Said under the search, where it was asked: each add's own failure.
+                            (error) => setAddFailed(error),
+                          );
+                        }}
+                      >
+                        {t("people.addOne")}
+                      </Button>
+                    }
+                  />
                 ))}
-              </ul>
+              </Group>
             )}
             {addFailed !== null && (
               <p className="chat-note chat-note--danger" role="alert">
@@ -284,16 +347,15 @@ export function MembersDialog({ channel, onClose }: { channel: Channel; onClose:
               </p>
             )}
           </div>
-        )}
-      </DialogContent>
-    </Dialog>
+        ))}
+    </PanelBody>
   );
 }
 
-/** A channel's monthly budget for agents, in USD. */
+/** A channel's monthly budget for its agent, in USD. */
 const BUDGET = { min: 0, max: 100_000, step: "any" } as const;
 
-export function SettingsDialog({ channel, onClose }: { channel: Channel; onClose: () => void }) {
+function SettingsPanel({ channel, onClose }: { channel: Channel; onClose: () => void }) {
   const t = useMessages("chat");
   const common = useMessages("common");
   const describe = useErrorMessage("chat");
@@ -352,72 +414,71 @@ export function SettingsDialog({ channel, onClose }: { channel: Channel; onClose
     );
   };
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        closeLabel={common("action.close")}
-        title={t("setup.title", { channel: channel.name })}
-        footer={
-          <>
-            <DialogClose asChild>
-              <Button variant="ghost">{common("action.cancel")}</Button>
-            </DialogClose>
-            <Button variant="primary" loading={save.isPending} disabled={!ready} onClick={submit}>
+    <PanelBody>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <Group className="chat-drawer__form">
+          <div className="chat-drawer__fields">
+            <Field
+              label={t("setup.name")}
+              hint={channel.isGeneral ? t("setup.generalName") : undefined}
+              error={name.length > NAME_MAX ? t("make.nameTooLong", { max: NAME_MAX }) : undefined}
+            >
+              <Input
+                value={name}
+                readOnly={channel.isGeneral}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
+            <Field
+              label={t("setup.topic")}
+              error={topicBad ? t("make.topicTooLong", { max: TOPIC_MAX }) : undefined}
+            >
+              <Textarea value={topic} rows={2} onChange={(event) => setTopic(event.target.value)} />
+            </Field>
+            {configures ? (
+              <Field
+                label={t("setup.budget")}
+                hint={t("setup.budgetHint")}
+                error={budgetBad ? t("setup.budgetBad") : undefined}
+              >
+                <Input
+                  inputMode="decimal"
+                  value={budget}
+                  onChange={(event) => setBudget(event.target.value)}
+                />
+              </Field>
+            ) : (
+              channel.budgetPerMonthUsd !== null && (
+                <p className="chat-note">{t("setup.budgetRead", { amount: channel.budgetPerMonthUsd })}</p>
+              )
+            )}
+            {save.isError && (
+              <p className="chat-note chat-note--danger" role="alert">
+                {describe(save.error)}
+              </p>
+            )}
+          </div>
+          <GroupActions>
+            <Button type="button" variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
+            <Button type="submit" variant="primary" loading={save.isPending} disabled={!ready}>
               {t("setup.save")}
             </Button>
-          </>
-        }
-      >
-        <form
-          className="chat-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            submit();
-          }}
-        >
-          <Field
-            label={t("setup.name")}
-            hint={channel.isGeneral ? t("setup.generalName") : undefined}
-            error={name.length > NAME_MAX ? t("make.nameTooLong", { max: NAME_MAX }) : undefined}
-          >
-            <Input
-              value={name}
-              readOnly={channel.isGeneral}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </Field>
-          <Field
-            label={t("setup.topic")}
-            error={topicBad ? t("make.topicTooLong", { max: TOPIC_MAX }) : undefined}
-          >
-            <Textarea value={topic} rows={2} onChange={(event) => setTopic(event.target.value)} />
-          </Field>
-          {configures ? (
-            <Field
-              label={t("setup.budget")}
-              hint={t("setup.budgetHint")}
-              error={budgetBad ? t("setup.budgetBad") : undefined}
-            >
-              <Input inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} />
-            </Field>
-          ) : (
-            channel.budgetPerMonthUsd !== null && (
-              <p className="chat-note">{t("setup.budgetRead", { amount: channel.budgetPerMonthUsd })}</p>
-            )
-          )}
-          {save.isError && (
-            <p className="chat-note chat-note--danger" role="alert">
-              {describe(save.error)}
-            </p>
-          )}
-        </form>
-      </DialogContent>
-    </Dialog>
+          </GroupActions>
+        </Group>
+      </form>
+    </PanelBody>
   );
 }
 
-export function PinsDialog({ onClose }: { onClose: () => void }) {
+function PinsPanel() {
   const t = useMessages("chat");
-  const common = useMessages("common");
   const { workspaceId, channelId } = useConversation();
   const authorName = useAuthorName();
   const pins = useApiQuery(
@@ -426,30 +487,28 @@ export function PinsDialog({ onClose }: { onClose: () => void }) {
     { refetchInterval: PANEL_REFRESH_MS },
   );
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent closeLabel={common("action.close")} title={t("pins.title")}>
-        {pins.isPending ? (
-          <Waiting />
-        ) : pins.isError ? (
-          <Failed error={pins.error} onRetry={() => void pins.refetch()} />
-        ) : pins.data.length === 0 ? (
-          <p className="chat-note">{t("pins.empty")}</p>
-        ) : (
-          <ul className="chat-pick" aria-label={t("pins.list")}>
-            {pins.data.map((pin) => (
-              <li key={pin.messageId} className="chat-pick__row chat-pick__row--stack">
-                <span className="chat-pick__name">{authorName(pin.message.author)}</span>
-                <span className="chat-pick__topic">
-                  {pin.message.meta.retracted !== undefined
-                    ? t("pins.withdrawn")
-                    : pin.message.body.slice(0, 200)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </DialogContent>
-    </Dialog>
+    <PanelBody>
+      {pins.isPending ? (
+        <Waiting />
+      ) : pins.isError ? (
+        <Failed error={pins.error} onRetry={() => void pins.refetch()} />
+      ) : pins.data.length === 0 ? (
+        <p className="chat-note chat-drawer__empty">{t("pins.empty")}</p>
+      ) : (
+        <Group label={t("pins.list")} list>
+          {pins.data.map((pin) => (
+            <li key={pin.messageId} className="chat-pin">
+              <span className="chat-pin__author">{authorName(pin.message.author)}</span>
+              <span className="chat-pin__text">
+                {pin.message.meta.retracted !== undefined
+                  ? t("pins.withdrawn")
+                  : pin.message.body.slice(0, 200)}
+              </span>
+            </li>
+          ))}
+        </Group>
+      )}
+    </PanelBody>
   );
 }
 

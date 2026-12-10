@@ -1,30 +1,74 @@
-// Connecting calendars, for the person who opens it: the address that shows this calendar in another app
-// (shown once, when made), the other calendars whose busy times come in (never their titles), and Google
-// Calendar both ways. Google only shows when the server has it set up.
+// Connecting calendars, for the person who opens it: a sub-view of the calendar with its own address. Google
+// Calendar both ways (only when the server has it set up), the other calendars whose busy times come in (never
+// their titles), and the address that shows this calendar in another app (shown once, when made). Each is a
+// group that opens with what it is, its state and, where it turns on and off, a switch.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
-import { Button, Dialog, DialogContent, Field, Input, Radio, RadioGroup } from "@vanr/ui";
-import { RefreshCw, Trash2 } from "lucide-react";
+import {
+  Button,
+  Field,
+  Group,
+  GroupActions,
+  IdentityRow,
+  Input,
+  Radio,
+  RadioGroup,
+  Row,
+  Screen,
+  Switch,
+  Tile,
+} from "@vanr/ui";
+import { CalendarClock, CalendarSync, ChevronLeft, Link2, RefreshCw, Trash2 } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { AppLink } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { FreeRow } from "./GroupDialog.tsx";
 
-export function ConnectDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+export function ConnectView({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
-  const common = useMessages("common");
+  const shell = useMessages("shell");
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent title={t("connect.title")} closeLabel={common("action.close")}>
-        <div className="work-connect">
-          <Feed workspaceId={workspaceId} />
-          <Outside workspaceId={workspaceId} />
-          <Google workspaceId={workspaceId} />
-        </div>
-      </DialogContent>
-    </Dialog>
+    <Screen width="narrow" className="work-cal-connect">
+      <h1 className="vr-visually-hidden">{shell("route.calendar")}</h1>
+      <section aria-label={t("connect.title")}>
+        <AppLink route="calendar" params={{ workspaceId }} className="work-cal-back">
+          <ChevronLeft size={16} aria-hidden="true" />
+          {shell("route.calendar")}
+        </AppLink>
+        <Google workspaceId={workspaceId} />
+        <Outside workspaceId={workspaceId} />
+        <Feed workspaceId={workspaceId} />
+      </section>
+    </Screen>
+  );
+}
+
+/** The on/off at the end of a group's first row: a short state, named by what it turns on. */
+function OnOff({
+  name,
+  on,
+  busy,
+  onChange,
+}: {
+  name: string;
+  on: boolean;
+  busy: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  const t = useMessages("work");
+  return (
+    <Switch
+      label={on ? t("connect.on") : t("connect.off")}
+      labelPosition="start"
+      aria-label={name}
+      checked={on}
+      disabled={busy}
+      onCheckedChange={onChange}
+    />
   );
 }
 
@@ -57,63 +101,66 @@ function Feed({ workspaceId }: { workspaceId: string }) {
       outcome.failed(error);
     }
   };
-  const on = feed.data?.active === true;
+  const data = feed.data;
+  const on = data?.active === true;
+  // Since when it is on, once the answer says so; nothing is claimed while it loads or failed.
+  const since = data?.active === true ? data.createdAt : null;
+  const name = t("feed.title");
   return (
-    <section className="work-connect__part" aria-labelledby="cal-feed">
-      <h3 id="cal-feed" className="work-subhead">
-        {t("feed.title")}
-      </h3>
-      <p className="page__muted">{t("feed.body")}</p>
-      {feed.isPending ? (
-        <PartLoading />
-      ) : feed.isError && feed.data === undefined ? (
-        <PartError title={t("week.failed")} error={feed.error} onRetry={() => void feed.refetch()} />
-      ) : (
-        <>
-          {made !== null ? (
-            <div className="work-connect__made">
-              <Field label={t("feed.address")} hint={t("feed.new")}>
-                <Input value={made} readOnly onFocus={(event) => event.currentTarget.select()} />
-              </Field>
-              <Button size="sm" onClick={() => void copy(made)}>
-                {t("feed.copy")}
-              </Button>
-            </div>
-          ) : (
-            on &&
-            feed.data.createdAt !== null && (
-              <p>
-                {t("feed.on", {
-                  date: new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
-                    new Date(feed.data.createdAt),
-                  ),
-                })}
-              </p>
-            )
-          )}
-          <div className="work-connect__actions">
-            <Button
-              size="sm"
-              variant={on ? "secondary" : "primary"}
-              loading={create.isPending}
-              onClick={() => create.mutate({ workspaceId })}
-            >
-              {on ? t("feed.replace") : t("feed.create")}
+    <>
+      <Group className="work-cal-connect__group">
+        <IdentityRow
+          tile={<Tile tone="ink" icon={Link2} />}
+          name={name}
+          {...(data !== undefined && {
+            description:
+              since !== null
+                ? t("feed.on", {
+                    date: new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(since)),
+                  })
+                : t("feed.off"),
+            trailing: (
+              <OnOff
+                name={name}
+                on={on}
+                busy={create.isPending || revoke.isPending}
+                onChange={(next) => (next ? create.mutate({ workspaceId }) : revoke.mutate({ workspaceId }))}
+              />
+            ),
+          })}
+        />
+        {feed.isPending ? (
+          <FreeRow>
+            <PartLoading />
+          </FreeRow>
+        ) : feed.isError && feed.data === undefined ? (
+          <FreeRow>
+            <PartError title={t("week.failed")} error={feed.error} onRetry={() => void feed.refetch()} />
+          </FreeRow>
+        ) : (
+          made !== null && (
+            <FreeRow>
+              <div className="work-cal-connect__made">
+                <Field label={t("feed.address")} hint={t("feed.new")}>
+                  <Input value={made} readOnly onFocus={(event) => event.currentTarget.select()} />
+                </Field>
+                <Button variant="quiet" onClick={() => void copy(made)}>
+                  {t("feed.copy")}
+                </Button>
+              </div>
+            </FreeRow>
+          )
+        )}
+        {on && (
+          <GroupActions>
+            <Button variant="quiet" loading={create.isPending} onClick={() => create.mutate({ workspaceId })}>
+              {t("feed.replace")}
             </Button>
-            {on && (
-              <Button
-                size="sm"
-                variant="ghost"
-                loading={revoke.isPending}
-                onClick={() => revoke.mutate({ workspaceId })}
-              >
-                {t("feed.revoke")}
-              </Button>
-            )}
-          </div>
-        </>
-      )}
-    </section>
+          </GroupActions>
+        )}
+      </Group>
+      <p className="work-cal-connect__about">{t("feed.body")}</p>
+    </>
   );
 }
 
@@ -230,83 +277,98 @@ function Outside({ workspaceId }: { workspaceId: string }) {
         : { name: name.trim(), url: url.trim() };
     add.mutate({ requestId, workspaceId, body });
   };
+  const count = list.data?.length ?? 0;
   return (
-    <section className="work-connect__part" aria-labelledby="cal-outside">
-      <h3 id="cal-outside" className="work-subhead">
-        {t("outside.title")}
-      </h3>
-      <p className="page__muted">{t("outside.body")}</p>
-      {list.isPending ? (
-        <PartLoading />
-      ) : list.isError && list.data === undefined ? (
-        <PartError title={t("outside.failed")} error={list.error} onRetry={() => void list.refetch()} />
-      ) : (
-        list.data.length > 0 && (
-          <ul className="work-connect__list">
-            {list.data.map((each) => (
-              <OutsideRow key={each.id} workspaceId={workspaceId} calendar={each} />
-            ))}
-          </ul>
-        )
-      )}
-      <form className="work-connect__form" onSubmit={submit} onReset={reset}>
-        <RadioGroup
-          className="work-connect__kind"
-          aria-label={t("outside.kind")}
-          value={kind}
-          disabled={add.isPending}
-          onValueChange={changeKind}
-        >
-          <Radio value="ics" label={t("outside.kind.ics")} />
-          <Radio value="caldav" label={t("outside.kind.caldav")} />
-        </RadioGroup>
-        <Field label={t("outside.name")}>
-          <Input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} />
-        </Field>
-        <Field label={kind === "caldav" ? t("outside.caldavUrl") : t("outside.url")}>
-          <Input
-            value={url}
-            maxLength={2000}
-            inputMode="url"
-            onChange={(event) => setUrl(event.target.value)}
-          />
-        </Field>
-        <Button
-          type="submit"
-          size="sm"
-          loading={add.isPending}
-          disabled={name.trim() === "" || url.trim() === "" || missingUsername}
-        >
-          {t("outside.add")}
-        </Button>
-        {kind === "caldav" && (
-          <div className="work-connect__creds">
-            <Field
-              label={t("outside.username")}
-              {...(missingUsername
-                ? { error: t("outside.passwordNeedsUsername") }
-                : { hint: t("outside.credentialsHint") })}
-            >
-              <Input
-                value={username}
-                maxLength={320}
-                autoComplete="off"
-                onChange={(event) => setUsername(event.target.value)}
-              />
-            </Field>
-            <Field label={t("outside.password")}>
-              <Input
-                type="password"
-                value={password}
-                maxLength={500}
-                autoComplete="off"
-                onChange={(event) => setPassword(event.target.value)}
-              />
-            </Field>
-          </div>
+    <>
+      <Group className="work-cal-connect__group">
+        <IdentityRow
+          tile={<Tile tone="ink" icon={CalendarClock} />}
+          name={t("outside.title")}
+          description={count === 0 ? t("outside.none") : t("outside.count", { count })}
+        />
+        {list.isPending ? (
+          <FreeRow>
+            <PartLoading />
+          </FreeRow>
+        ) : list.isError && list.data === undefined ? (
+          <FreeRow>
+            <PartError title={t("outside.failed")} error={list.error} onRetry={() => void list.refetch()} />
+          </FreeRow>
+        ) : (
+          list.data.map((each) => <OutsideRow key={each.id} workspaceId={workspaceId} calendar={each} />)
         )}
+      </Group>
+      <form className="work-cal-connect__form" onSubmit={submit} onReset={reset}>
+        <Group label={t("outside.addTitle")}>
+          <FreeRow>
+            <RadioGroup
+              className="work-cal-connect__kind"
+              aria-label={t("outside.kind")}
+              value={kind}
+              disabled={add.isPending}
+              onValueChange={changeKind}
+            >
+              <Radio value="ics" label={t("outside.kind.ics")} />
+              <Radio value="caldav" label={t("outside.kind.caldav")} />
+            </RadioGroup>
+          </FreeRow>
+          <FreeRow>
+            <Field label={t("outside.name")}>
+              <Input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} />
+            </Field>
+          </FreeRow>
+          <FreeRow>
+            <Field label={kind === "caldav" ? t("outside.caldavUrl") : t("outside.url")}>
+              <Input
+                value={url}
+                maxLength={2000}
+                inputMode="url"
+                onChange={(event) => setUrl(event.target.value)}
+              />
+            </Field>
+          </FreeRow>
+          {kind === "caldav" && (
+            <FreeRow>
+              <div className="work-cal-form__pair">
+                <Field
+                  label={t("outside.username")}
+                  {...(missingUsername
+                    ? { error: t("outside.passwordNeedsUsername") }
+                    : { hint: t("outside.credentialsHint") })}
+                >
+                  <Input
+                    value={username}
+                    maxLength={320}
+                    autoComplete="off"
+                    onChange={(event) => setUsername(event.target.value)}
+                  />
+                </Field>
+                <Field label={t("outside.password")}>
+                  <Input
+                    type="password"
+                    value={password}
+                    maxLength={500}
+                    autoComplete="off"
+                    onChange={(event) => setPassword(event.target.value)}
+                  />
+                </Field>
+              </div>
+            </FreeRow>
+          )}
+          <GroupActions>
+            <Button
+              type="submit"
+              variant="primary"
+              loading={add.isPending}
+              disabled={name.trim() === "" || url.trim() === "" || missingUsername}
+            >
+              {t("outside.add")}
+            </Button>
+          </GroupActions>
+        </Group>
       </form>
-    </section>
+      <p className="work-cal-connect__about">{t("outside.body")}</p>
+    </>
   );
 }
 
@@ -343,34 +405,33 @@ function OutsideRow({ workspaceId, calendar }: { workspaceId: string; calendar: 
       ? null
       : (lookup(`error.${calendar.error}`) ?? describe(new Error(calendar.error)));
   return (
-    <li className="work-connect__row">
-      <div>
-        <p className="work-connect__name">
-          {calendar.name}{" "}
-          <span className="page__muted">
-            {calendar.host}
-            {calendar.kind === "caldav" ? ` · ${t("outside.kind.caldav")}` : ""}
-          </span>
-        </p>
-        <p className={problem === null ? "page__muted" : "work-connect__error"}>{problem ?? read}</p>
-      </div>
-      <Button
-        size="sm"
-        variant="ghost"
-        icon={<RefreshCw size={14} />}
-        aria-label={t("outside.refresh", { name: calendar.name })}
-        loading={refresh.isPending}
-        onClick={() => refresh.mutate({ workspaceId, calendarId: calendar.id })}
-      />
-      <Button
-        size="sm"
-        variant="ghost"
-        icon={<Trash2 size={14} />}
-        aria-label={t("outside.remove", { name: calendar.name })}
-        loading={remove.isPending}
-        onClick={() => remove.mutate({ workspaceId, calendarId: calendar.id })}
-      />
-    </li>
+    <Row
+      kind="property"
+      title={calendar.name}
+      detail={`${calendar.host}${calendar.kind === "caldav" ? ` · ${t("outside.kind.caldav")}` : ""}`}
+      value={problem ?? read}
+      valueTone={problem === null ? "muted" : "decision"}
+      trailing={
+        <span className="work-cal-connect__tools">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw size={14} />}
+            aria-label={t("outside.refresh", { name: calendar.name })}
+            loading={refresh.isPending}
+            onClick={() => refresh.mutate({ workspaceId, calendarId: calendar.id })}
+          />
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Trash2 size={14} />}
+            aria-label={t("outside.remove", { name: calendar.name })}
+            loading={remove.isPending}
+            onClick={() => remove.mutate({ workspaceId, calendarId: calendar.id })}
+          />
+        </span>
+      }
+    />
   );
 }
 
@@ -399,66 +460,55 @@ function Google({ workspaceId }: { workspaceId: string }) {
   });
   if (status.data === undefined || !status.data.configured) return null;
   const g = status.data;
+  const name = t("google.title");
+  const when = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
+  const synced = [
+    ...(g.syncedAt === null ? [] : [t("google.syncedAt", { when: when.format(new Date(g.syncedAt)) })]),
+    ...(g.push ? [] : [t("google.pushOff")]),
+  ].join(" ");
   return (
-    <section className="work-connect__part" aria-labelledby="cal-google">
-      <h3 id="cal-google" className="work-subhead">
-        {t("google.title")}
-      </h3>
+    <>
+      <Group className="work-cal-connect__group">
+        <IdentityRow
+          tile={<Tile tone="cobalt" icon={CalendarSync} />}
+          name={name}
+          description={g.email === null ? t("google.off") : t("google.connectedAs", { email: g.email })}
+          trailing={
+            <OnOff
+              name={name}
+              on={g.email !== null}
+              busy={connect.isPending || disconnect.isPending}
+              onChange={(next) =>
+                next ? connect.mutate({ workspaceId }) : disconnect.mutate({ workspaceId })
+              }
+            />
+          }
+        />
+        {g.email !== null && (
+          <>
+            <Row kind="property" title={t("google.counts", { imported: g.imported, sent: g.sent })} />
+            {synced !== "" && <FreeRow tone="muted">{synced}</FreeRow>}
+            {g.error === "reconnect" && <FreeRow tone="decision">{t("google.reconnect")}</FreeRow>}
+            <GroupActions>
+              {g.error === "reconnect" ? (
+                <Button
+                  variant="primary"
+                  loading={connect.isPending}
+                  onClick={() => connect.mutate({ workspaceId })}
+                >
+                  {t("google.connect")}
+                </Button>
+              ) : (
+                <Button variant="quiet" loading={sync.isPending} onClick={() => sync.mutate({ workspaceId })}>
+                  {t("google.sync")}
+                </Button>
+              )}
+            </GroupActions>
+          </>
+        )}
+      </Group>
       {/* Before connecting and while connected: what goes to Google, and that disconnecting takes it off. */}
-      <p className="page__muted">{t("google.body")}</p>
-      {g.email === null ? (
-        <>
-          <div className="work-connect__actions">
-            <Button
-              size="sm"
-              variant="primary"
-              loading={connect.isPending}
-              onClick={() => connect.mutate({ workspaceId })}
-            >
-              {t("google.connect")}
-            </Button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p>{t("google.connectedAs", { email: g.email })}</p>
-          <p className="page__muted">
-            {t("google.counts", { imported: g.imported, sent: g.sent })}
-            {g.syncedAt !== null &&
-              ` ${t("google.syncedAt", {
-                when: new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(
-                  new Date(g.syncedAt),
-                ),
-              })}`}
-            {!g.push && ` ${t("google.pushOff")}`}
-          </p>
-          {g.error === "reconnect" && <p className="work-connect__error">{t("google.reconnect")}</p>}
-          <div className="work-connect__actions">
-            {g.error === "reconnect" ? (
-              <Button
-                size="sm"
-                variant="primary"
-                loading={connect.isPending}
-                onClick={() => connect.mutate({ workspaceId })}
-              >
-                {t("google.connect")}
-              </Button>
-            ) : (
-              <Button size="sm" loading={sync.isPending} onClick={() => sync.mutate({ workspaceId })}>
-                {t("google.sync")}
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="ghost"
-              loading={disconnect.isPending}
-              onClick={() => disconnect.mutate({ workspaceId })}
-            >
-              {t("google.disconnect")}
-            </Button>
-          </div>
-        </>
-      )}
-    </section>
+      <p className="work-cal-connect__about">{t("google.body")}</p>
+    </>
   );
 }

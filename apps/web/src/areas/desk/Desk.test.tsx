@@ -41,31 +41,77 @@ function boundServer(options: { failMembers?: number } = {}) {
   return server;
 }
 
-describe("Desk 3-pane workspace", () => {
-  test("filters queue by platform, status and search", async () => {
+describe("Desk queue and conversation", () => {
+  test("groups the queue, waiting for a person first, and opens the resolved ones as a view of their own", async () => {
     const app = await renderApp({ path: DESK, signedInAs: "usr_ana" });
     const queue = await screen.findByRole("region", { name: "Conversation queue" });
 
-    expect(await within(queue).findByText("Camila Ferreira")).toBeDefined();
-    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+    // Rafael's conversation was handed to a person: it waits first, apart from the rest.
+    const waiting = await within(queue).findByRole("list", { name: "Waiting for a person" });
+    expect(within(waiting).getByText("Rafael Nogueira")).toBeDefined();
+    const open = within(queue).getByRole("list", { name: "Open" });
+    expect(within(open).getByText("Camila Ferreira")).toBeDefined();
+    expect(within(open).getByText("Studio Maré")).toBeDefined();
+    expect(within(open).getByText(/Podem mandar o boleto atualizado/)).toBeDefined();
+    expect(within(queue).queryByText("Lucas Andrade") === null).toBe(true);
 
-    await app.user.click(within(queue).getByRole("tab", { name: "Instagram" }));
-    await waitFor(() => expect(within(queue).queryByText("Camila Ferreira")).toBeNull());
-    expect(within(queue).getByText("Studio Maré")).toBeDefined();
-
-    await app.user.click(within(queue).getByRole("tab", { name: "All" }));
-    await app.user.click(within(queue).getByRole("tab", { name: "Pending" }));
-    expect(await within(queue).findByText("Rafael Nogueira")).toBeDefined();
-    expect(within(queue).getByText(/Orçamento papel couché 170g/)).toBeDefined();
-
-    await app.user.click(within(queue).getByRole("tab", { name: "Resolved" }));
+    await app.user.click(within(queue).getByRole("link", { name: "Resolved" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?view=resolved`));
     expect(await within(queue).findByText("Lucas Andrade")).toBeDefined();
+    expect(within(queue).queryByText("Camila Ferreira") === null).toBe(true);
+    await app.user.click(within(queue).getByRole("link", { name: "Open conversations" }));
+    expect(await within(queue).findByText("Camila Ferreira")).toBeDefined();
+  });
 
-    await app.user.click(within(queue).getByRole("tab", { name: "Open" }));
-    const search = within(queue).getByRole("searchbox", { name: "Search contact or subject" });
-    await app.user.type(search, "Camila");
-    await waitFor(() => expect(within(queue).queryByText("Studio Maré")).toBeNull());
+  test("filters the queue by channel from one menu, and by search", async () => {
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana" });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    await within(queue).findByText("Camila Ferreira");
+
+    await app.user.click(within(queue).getByRole("button", { name: "Filter" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Instagram" }));
+    await waitFor(() => expect(within(queue).queryByText("Camila Ferreira") === null).toBe(true));
+    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+    await app.user.click(within(queue).getByRole("button", { name: "Filter: Instagram" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "All channels" }));
+    expect(await within(queue).findByText("Camila Ferreira")).toBeDefined();
+
+    await app.user.type(
+      within(queue).getByRole("searchbox", { name: "Search contact or subject" }),
+      "Camila",
+    );
+    await waitFor(() => expect(within(queue).queryByText("Studio Maré") === null).toBe(true));
     expect(within(queue).getByText("Camila Ferreira")).toBeDefined();
+  });
+
+  test("taking over quiets the sector and makes the conversation the person's; handing back undoes it", async () => {
+    const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server: boundServer() });
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+    const updates = () => app.server.calls.filter((c) => c.method === "updateDeskConversation");
+
+    await app.user.click(await screen.findByRole("button", { name: "Take over" }));
+    await waitFor(() =>
+      expect(updates().find((c) => c.params.autoReplyOverride === "off")?.params.assignedUserId).toBe(
+        "usr_ana",
+      ),
+    );
+    await app.user.click(await screen.findByRole("button", { name: "Hand back" }));
+    await waitFor(() => expect(updates().some((c) => c.params.autoReplyOverride === "inherit")).toBe(true));
+    expect(await screen.findByRole("button", { name: "Take over" })).toBeDefined();
+
+    // The sector the conversation belongs to opens its details, linked to its page.
+    await app.user.click(screen.getByRole("button", { name: "Details" }));
+    const details = await screen.findByRole("dialog", { name: "Conversation details" });
+    const sector = within(details).getByRole("link", {
+      name: /Answers here when the bridge's auto-reply is on/,
+    });
+    expect(sector.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
+    await app.user.keyboard("{Escape}");
+
+    // A bridge bound to no sector has no one to take over from.
+    await app.user.click(screen.getByRole("link", { name: /Marina Costa/ }));
+    await screen.findByText("Marina Costa", { selector: "h2" });
+    expect(screen.queryByRole("button", { name: "Take over" }) === null).toBe(true);
   });
 
   test("opens conversation, marks read, loads earlier pages and keeps live updates", async () => {
@@ -81,15 +127,17 @@ describe("Desk 3-pane workspace", () => {
     await waitFor(() =>
       expect(server.desk.conversations.find((c) => c.id === "conv_wa_1")?.unreadCount).toBe(0),
     );
-    expect(within(timeline).queryByText(/pedido #4812 de 500 catálogos/)).toBeNull();
+    expect(within(timeline).queryByText(/pedido #4812 de 500 catálogos/) === null).toBe(true);
 
     await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
     expect(await within(timeline).findByText(/Conferi o cronograma da gráfica/)).toBeDefined();
-    expect(within(timeline).getByText("Internal note · visible only to team and agents")).toBeDefined();
+    expect(
+      within(timeline).getByText("Internal note · visible only to the team and the agent"),
+    ).toBeDefined();
 
     await app.user.click(await within(timeline).findByRole("button", { name: "Load earlier messages" }));
     expect(await within(timeline).findByText(/pedido #4812 de 500 catálogos/)).toBeDefined();
-    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" }) === null).toBe(true);
 
     // Live inbound message arrives via realtime without wiping already-loaded earlier messages.
     await act(async () => {
@@ -123,7 +171,7 @@ describe("Desk 3-pane workspace", () => {
     await waitFor(() => expect((box as HTMLTextAreaElement).value).toContain("Camila Ferreira"));
     expect(app.server.calls.filter((c) => c.method === "createDeskMessage")).toHaveLength(0);
 
-    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     expect(screen.getByRole("button", { name: "Save internal note" })).toBeDefined();
     const noteBox = screen.getByRole("textbox", { name: "Internal note" });
     await app.user.clear(noteBox);
@@ -139,12 +187,12 @@ describe("Desk 3-pane workspace", () => {
     const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
     await screen.findByText("Gateway timeout", { exact: false });
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" }) === null).toBe(true));
     expect(app.server.calls.some((c) => c.method === "retryDeskMessage")).toBe(true);
 
     await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
     expect(await screen.findByText("Delivery uncertain")).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" }) === null).toBe(true);
   });
 
   test("shows paused bridge notice and disables customer replies while allowing internal notes", async () => {
@@ -154,7 +202,7 @@ describe("Desk 3-pane workspace", () => {
     await app.user.type(box, "Oi Marina");
     expect(screen.getByRole("button", { name: "Send to customer" }).hasAttribute("disabled")).toBe(true);
 
-    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     const noteBox = screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement;
     expect(noteBox.value).toBe("");
     expect(screen.getByRole("button", { name: "Save internal note" }).hasAttribute("disabled")).toBe(true);
@@ -168,26 +216,26 @@ describe("Desk 3-pane workspace", () => {
     await within(timeline).findByText(/Perfeito, muito obrigada/);
 
     // Private note text never leaks into customer reply when switching tabs.
-    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     const noteBox = screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement;
     await app.user.type(noteBox, "Cliente pediu desconto interno de 10%.");
-    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     const replyBox = screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement;
     expect(replyBox.value).toBe("");
     expect(screen.getByRole("button", { name: "Send to customer" }).hasAttribute("disabled")).toBe(true);
-    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     expect((screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement).value).toBe(
       "Cliente pediu desconto interno de 10%.",
     );
 
     // Delayed Suggest draft while switching to Internal note never overwrites noteBody.
-    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     const held1 = app.server.hold("createDeskDraft");
     await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
     await waitFor(() =>
       expect(app.server.calls.filter((c) => c.method === "createDeskDraft")).toHaveLength(1),
     );
-    await app.user.click(screen.getByRole("tab", { name: "Internal note" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     await app.user.type(screen.getByRole("textbox", { name: "Internal note" }), " Conferir margem.");
     await act(async () => {
       held1.release();
@@ -196,7 +244,7 @@ describe("Desk 3-pane workspace", () => {
     expect((screen.getByRole("textbox", { name: "Internal note" }) as HTMLTextAreaElement).value).toBe(
       "Cliente pediu desconto interno de 10%. Conferir margem.",
     );
-    await app.user.click(screen.getByRole("tab", { name: "Reply to customer" }));
+    await app.user.click(screen.getByRole("switch", { name: "Internal note" }));
     expect(
       (screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement).value,
     ).toContain("Camila Ferreira");
@@ -259,7 +307,7 @@ describe("Desk 3-pane workspace", () => {
     await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
     await within(timeline).findByText("Mensagem histórica 01");
     expect(within(timeline).getAllByRole("article")).toHaveLength(33);
-    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" }) === null).toBe(true);
 
     // Send a new reply: count grows cleanly 33 -> 34 with zero dropped rows (including boundary msg 04).
     const box = screen.getByRole("textbox", { name: "Reply to customer" });
@@ -306,13 +354,15 @@ describe("Desk 3-pane workspace", () => {
     expect(within(timeline).getByText("Mensagem histórica 04")).toBeDefined();
     expect(within(timeline).getByText("Mensagem histórica 05")).toBeDefined();
 
-    // Retry failed message on older page (msg_hist_02) immediately removes Retry and marks Sent.
+    // Retry failed message on older page (msg_hist_02) immediately removes Retry and leaves it delivered.
     await within(timeline).findByText("Older gateway timeout", { exact: false });
     await app.user.click(within(timeline).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(within(timeline).queryByRole("button", { name: "Retry" })).toBeNull());
-    expect(within(timeline).queryByText("Older gateway timeout", { exact: false })).toBeNull();
+    await waitFor(() =>
+      expect(within(timeline).queryByRole("button", { name: "Retry" }) === null).toBe(true),
+    );
+    expect(within(timeline).queryByText("Older gateway timeout", { exact: false }) === null).toBe(true);
 
-    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to Sent.
+    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to delivered.
     const msg3Article = within(timeline).getByText("Mensagem histórica 03").closest("article") as HTMLElement;
     expect(within(msg3Article).getByText("Sending")).toBeDefined();
     await act(async () => {
@@ -326,7 +376,8 @@ describe("Desk 3-pane workspace", () => {
         bridgeId: "brg_wa_uazapi",
       });
     });
-    await waitFor(() => expect(within(msg3Article).getByText("Sent")).toBeDefined());
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg3Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
     // Round 2 P2: failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
     // while a separate retry emits desk.conversation_updated during the in-flight latest-page refresh.
@@ -390,8 +441,11 @@ describe("Desk 3-pane workspace", () => {
       heldRefresh.release();
     });
     await within(timeline).findByText("Mensagem inbound 36");
-    await waitFor(() => expect(within(msg6Article).queryByRole("button", { name: "Retry" })).toBeNull());
-    await waitFor(() => expect(within(msg6Article).getByText("Sent")).toBeDefined());
+    await waitFor(() =>
+      expect(within(msg6Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
+    );
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg6Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
   });
 
   test("reconciling an evicted row does not inject unseen older history ahead of the pagination cursor", async () => {
@@ -429,7 +483,7 @@ describe("Desk 3-pane workspace", () => {
     const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
     await within(timeline).findByText("Mensagem cursor 33");
     expect(within(timeline).getAllByRole("article")).toHaveLength(30);
-    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
+    expect(within(timeline).queryByText("Mensagem cursor 01") === null).toBe(true);
     const msg4Article = within(timeline).getByText("Mensagem cursor 04").closest("article") as HTMLElement;
     expect(within(msg4Article).getByRole("button", { name: "Retry" })).toBeDefined();
 
@@ -478,19 +532,22 @@ describe("Desk 3-pane workspace", () => {
       heldRefresh.release();
     });
     await within(timeline).findByText("Mensagem cursor 34");
-    await waitFor(() => expect(within(msg4Article).queryByRole("button", { name: "Retry" })).toBeNull());
-    await waitFor(() => expect(within(msg4Article).getByText("Sent")).toBeDefined());
+    await waitFor(() =>
+      expect(within(msg4Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
+    );
+    // A delivered message says no more than who and when.
+    await waitFor(() => expect(within(msg4Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
     // Unseen history (01..03) must NOT have been injected ahead of the cursor (31 visible, not 34).
     expect(within(timeline).getAllByRole("article")).toHaveLength(31);
-    expect(within(timeline).queryByText("Mensagem cursor 01")).toBeNull();
-    expect(within(timeline).queryByText("Mensagem cursor 03")).toBeNull();
+    expect(within(timeline).queryByText("Mensagem cursor 01") === null).toBe(true);
+    expect(within(timeline).queryByText("Mensagem cursor 03") === null).toBe(true);
 
     // Clicking Load earlier now fetches 01..03 cleanly (31 -> 34) and exhausts the cursor.
     await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
     await within(timeline).findByText("Mensagem cursor 01");
     expect(within(timeline).getAllByRole("article")).toHaveLength(34);
-    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    expect(within(timeline).queryByRole("button", { name: "Load earlier messages" }) === null).toBe(true);
   });
 
   test("opens timeline scrolled to latest message and preserves scroll anchor on Load earlier", async () => {
@@ -530,17 +587,19 @@ describe("Desk 3-pane workspace", () => {
     expect(scrollTop).toBe(770);
   });
 
-  test("opens mobile contact drawer with visible contact fields at 390px viewport", async () => {
+  test("opens the details drawer with the contact and its handling at 390px viewport", async () => {
     await setViewportWidth(390);
     try {
       const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana" });
       await screen.findByText("Camila Ferreira", { selector: "h2" });
 
-      await app.user.click(screen.getByRole("button", { name: "Toggle contact details" }));
-      const drawer = await screen.findByRole("dialog", { name: "Contact details" });
+      await app.user.click(screen.getByRole("button", { name: "Details" }));
+      const drawer = await screen.findByRole("dialog", { name: "Conversation details" });
       expect(within(drawer).getByText("+55 11 98412-3310")).toBeDefined();
-      expect(within(drawer).getByText("WhatsApp")).toBeDefined();
-      expect(drawer.querySelector(".desk-context--drawer")).not.toBeNull();
+      expect(within(drawer).getByText("WhatsApp Comercial · Active")).toBeDefined();
+      // The name is the page's, and the bridge already says the platform.
+      expect(within(drawer).queryByText("Platform") === null).toBe(true);
+      expect(within(drawer).getByRole("combobox", { name: "Status" })).toBeDefined();
     } finally {
       await setViewportWidth(1280);
     }
@@ -637,7 +696,7 @@ describe("Desk 3-pane workspace", () => {
     const app = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris" });
     expect(await screen.findByText("Camila Ferreira", { selector: "h2" })).toBeDefined();
     expect(app.server.calls.some((c) => c.method === "listDeskBridges")).toBe(false);
-    expect(screen.queryByRole("link", { name: "Manage bridges in Settings" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Manage bridges in Settings" }) === null).toBe(true);
   });
 });
 

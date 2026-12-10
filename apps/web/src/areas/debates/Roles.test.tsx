@@ -11,10 +11,18 @@ const debateOf = (server: ReturnType<typeof newServer>, id: string) => {
   return row;
 };
 
+/** A seat at the table: its row, found by who sits there. */
+function seat(name: string): HTMLElement {
+  const table = within(screen.getByRole("list", { name: "At the table" }));
+  const found = table.getAllByRole("listitem").find((item) => item.textContent?.includes(name));
+  if (found === undefined) throw new Error(`no seat for ${name}`);
+  return found;
+}
+
 describe("the people's vote", () => {
   test("a person votes apart from the agents, changes nothing else, and takes the vote back", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana" });
-    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    const vote = within(await screen.findByRole("group", { name: "The people's vote" }));
     expect(vote.getByText(/decides nothing on its own/)).toBeDefined();
     await chooseOption(app, vote.getByRole("combobox", { name: "Your vote" }), "Northpaper");
     await app.user.click(vote.getByRole("button", { name: "Vote" }));
@@ -36,7 +44,7 @@ describe("the people's vote", () => {
     const server = newServer();
     debateOf(server, "deb_logo").speakers.push({ type: "person", id: "usr_ana" });
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
-    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
+    const vote = within(await screen.findByRole("group", { name: "The people's vote" }));
     const field = vote.getByRole("textbox", { name: "Your vote" });
     await app.user.type(field, "Round mark");
     const held = server.hold("voteDebate");
@@ -55,8 +63,8 @@ describe("the people's vote", () => {
       { userId: "usr_iris", key: "round mark", answer: "round mark", at: "2026-11-14T10:01:00.000Z" },
     ];
     await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
-    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
-    expect(vote.getByText(/^People: Round mark: 2 of 2/)).toBeDefined();
+    const vote = within(await screen.findByRole("group", { name: "The people's vote" }));
+    expect(vote.getByText("Round mark: 2 of 2")).toBeDefined();
   });
 
   test("a canceled debate takes no vote", async () => {
@@ -64,21 +72,21 @@ describe("the people's vote", () => {
     Object.assign(debateOf(server, "deb_paper"), { status: "canceled", phase: null });
     await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Which paper supplier do we keep?" });
-    expect(screen.queryByRole("region", { name: "The people's vote" }) === null).toBe(true);
+    expect(screen.queryByRole("group", { name: "The people's vote" }) === null).toBe(true);
   });
 });
 
 describe("a place at the table", () => {
-  test("a person who isn't seated sits as the devil's advocate, and the roles line names them", async () => {
+  test("a person who isn't seated sits as the devil's advocate, and the table names their role", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas" });
-    const seat = within(await screen.findByRole("region", { name: "Your place at the table" }));
-    await chooseOption(app, seat.getByRole("combobox", { name: "Your place" }), "Sit as devil's advocate");
+    const table = within(await screen.findByRole("list", { name: "At the table" }));
+    await chooseOption(app, table.getByRole("combobox", { name: "Your place" }), "Sit as devil's advocate");
     expect(app.server.calls.filter((c) => c.method === "takeDebateRole").at(-1)?.params).toMatchObject({
       debateId: "deb_paper",
       role: "devil",
     });
-    const roles = within(await screen.findByRole("list", { name: "Roles at the table" }));
-    expect(await roles.findByText(/^Devil's advocate: Jonas/)).toBeDefined();
+    const jonas = await waitFor(() => seat("Jonas Lind"));
+    expect(jonas.textContent).toContain("Devil's advocate");
   });
 
   test("a reader who neither sits at the table nor runs it only reads: no place to take, no vote", async () => {
@@ -87,32 +95,34 @@ describe("a place at the table", () => {
       { userId: "usr_ana", key: "northpaper", answer: "Northpaper", at: "2026-11-14T10:00:00.000Z" },
     ];
     await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_iris", server });
-    const vote = within(await screen.findByRole("region", { name: "The people's vote" }));
-    expect(vote.getByText(/^People: Northpaper/)).toBeDefined();
+    const vote = within(await screen.findByRole("group", { name: "The people's vote" }));
+    expect(vote.getByText(/^Northpaper/)).toBeDefined();
     expect(vote.queryByRole("combobox", { name: "Your vote" }) === null).toBe(true);
-    expect(screen.queryByRole("region", { name: "Your place at the table" }) === null).toBe(true);
+    expect(screen.queryByRole("combobox", { name: "Your place" }) === null).toBe(true);
   });
 
   test("choosing the place one already has sends nothing", async () => {
     const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana" });
-    const seat = within(await screen.findByRole("region", { name: "Your place at the table" }));
-    await chooseOption(app, seat.getByRole("combobox", { name: "Your place" }), "Sit as a debater");
+    await chooseOption(app, await screen.findByRole("combobox", { name: "Your place" }), "Sit as a debater");
     expect(app.server.calls.some((c) => c.method === "takeDebateRole")).toBe(false);
   });
 
   test("a done debate offers no place", async () => {
     await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Which logo goes on the new sign?" });
-    expect(screen.queryByRole("region", { name: "Your place at the table" }) === null).toBe(true);
+    expect(screen.queryByRole("combobox", { name: "Your place" }) === null).toBe(true);
   });
 
   test("while the debate is blind an agent's role shows by its letter only", async () => {
     const server = newServer();
     debateOf(server, "deb_paper").roles = [{ pseudonym: "B", role: "devil", speaker: null }];
     await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
-    const roles = within(await screen.findByRole("list", { name: "Roles at the table" }));
-    expect(roles.getByText("Devil's advocate: Participant B")).toBeDefined();
-    expect(roles.queryByText(/Scout|Ledger/) === null).toBe(true);
+    await screen.findByRole("list", { name: "At the table" });
+    const letter = seat("Participant B");
+    expect(letter.textContent).toContain("Devil's advocate");
+    // The seats named at the table carry no role: which one is B stays unknown.
+    expect(seat("Scout").textContent).not.toContain("advocate");
+    expect(seat("Ledger").textContent).not.toContain("advocate");
   });
 });
 

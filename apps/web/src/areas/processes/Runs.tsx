@@ -1,12 +1,13 @@
-// The runs of a process, newest first, a page at a time, narrowed to one state. Each opens its own page.
+// The runs of a process, a sub-view: one group of rows, newest first, a page at a time, narrowed to one state.
+// Each row opens the run's own page.
 import { useApiQuery } from "@vanr/client/react";
 import type { ProcessRun, ProcessRunStatus } from "@vanr/contract";
-import { Button, Callout } from "@vanr/ui";
+import { Button, Group, GroupActions, GroupLabel, Row } from "@vanr/ui";
 import { useId, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { RUN_STATUSES, RunState, useDateTime } from "./shared.tsx";
+import { RUN_STATUSES, useDateTime } from "./shared.tsx";
 
 export const RUNS_PAGE = 20;
 
@@ -18,13 +19,14 @@ export function RunsPanel({ workspaceId, processId }: { workspaceId: string; pro
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   return (
     <section className="processes__runs" aria-label={t("runs.title")}>
-      <div className="processes__row">
-        <label className="processes__label" htmlFor={`${id}-status`}>
+      <div className="processes__runs-head">
+        <GroupLabel>{t("runs.title")}</GroupLabel>
+        <label className="vr-visually-hidden" htmlFor={`${id}-status`}>
           {t("runs.filter")}
         </label>
         <select
           id={`${id}-status`}
-          className="processes__select"
+          className="processes__select processes__select--quiet"
           value={status}
           onChange={(event) => {
             setStatus(RUN_STATUSES.find((each) => each === event.target.value) ?? "");
@@ -39,7 +41,7 @@ export function RunsPanel({ workspaceId, processId }: { workspaceId: string; pro
           ))}
         </select>
       </div>
-      <ul className="processes__run-list" aria-label={t("runs.list")}>
+      <Group list aria-label={t("runs.list")}>
         {cursors.map((cursor, index) => (
           <RunsPage
             key={cursor ?? "first"}
@@ -51,7 +53,7 @@ export function RunsPanel({ workspaceId, processId }: { workspaceId: string; pro
             onMore={(next) => setCursors((all) => [...all, next])}
           />
         ))}
-      </ul>
+      </Group>
     </section>
   );
 }
@@ -82,32 +84,35 @@ function RunsPage({
       ...(cursor === undefined ? {} : { cursor }),
     },
   });
-  if (page.isPending) return <li className="page__muted">{t("runs.loading")}</li>;
+  if (page.isPending) return <li className="processes__field-row processes__hint">{t("runs.loading")}</li>;
   if (page.data === undefined)
     return (
-      <li>
-        <Callout
-          tone="danger"
-          role="alert"
-          actions={<Button onClick={() => void page.refetch()}>{t("runs.retry")}</Button>}
-        >
+      <>
+        <li className="processes__field-row processes__error" role="alert">
           {describe(page.error)}
-        </Callout>
-      </li>
+        </li>
+        <GroupActions>
+          <Button variant="quiet" onClick={() => void page.refetch()}>
+            {t("runs.retry")}
+          </Button>
+        </GroupActions>
+      </>
     );
   const { runs, nextCursor } = page.data;
   return (
     <>
-      {cursor === undefined && runs.length === 0 && <li className="page__muted">{t("runs.none")}</li>}
+      {cursor === undefined && runs.length === 0 && (
+        <li className="processes__field-row processes__hint">{t("runs.none")}</li>
+      )}
       {runs.map((run) => (
-        <li key={run.id}>
-          <RunRow workspaceId={workspaceId} run={run} />
-        </li>
+        <RunRow key={run.id} workspaceId={workspaceId} run={run} />
       ))}
       {last && nextCursor !== null && (
-        <li>
-          <Button onClick={() => onMore(nextCursor)}>{t("runs.more")}</Button>
-        </li>
+        <GroupActions>
+          <Button variant="quiet" onClick={() => onMore(nextCursor)}>
+            {t("runs.more")}
+          </Button>
+        </GroupActions>
       )}
     </>
   );
@@ -117,19 +122,12 @@ function RunRow({ workspaceId, run }: { workspaceId: string; run: ProcessRun }) 
   const t = useMessages("processes");
   const date = useDateTime();
   return (
-    <article className="processes__run" aria-label={t("run.name", { id: run.id })}>
-      <AppLink
-        className="processes__row-title"
-        route="processRun"
-        params={{ workspaceId, processId: run.processId, runId: run.id }}
-      >
-        {t("run.name", { id: run.id })}
-      </AppLink>
-      <RunState status={run.status} />
-      <span className="processes__meta">
-        {t(`mode.${run.mode}`)} · {t("row.version", { n: run.version })} · {t(`trigger.${run.trigger}`)} ·{" "}
-        {date(run.createdAt)}
-      </span>
-    </article>
+    <Row
+      title={date(run.createdAt)}
+      detail={`${t(`mode.${run.mode}`)} · ${t("row.version", { n: run.version })} · ${t(`trigger.${run.trigger}`)}`}
+      value={t(`run.status.${run.status}`)}
+      valueTone={run.status === "waiting" ? "decision" : run.status === "failed" ? "strong" : "muted"}
+      link={<AppLink route="processRun" params={{ workspaceId, processId: run.processId, runId: run.id }} />}
+    />
   );
 }
