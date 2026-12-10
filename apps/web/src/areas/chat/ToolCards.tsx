@@ -1,7 +1,8 @@
-// Generative UI cards for structured tool outputs (`query_base`, `code_run`, `search`) inside live runs
-// and saved answer steps. Built strictly on Vanr #193 tokens and `@vanr/ui` primitives, with an explicit
-// raw-output toggle so truncated or plain-text results never hide underlying data or break the UI.
-import { Button, Chip, Icon, StatusBadge } from "@vanr/ui";
+// What a tool returned, for `query_base`, `code_run` and `search`, shown only once someone opens what the
+// agent did (a live run's line, an answer's steps, a decision's evidence). Each one is a quiet block: a line
+// that names the tool and what it found, then the table, the log or the hits, with an explicit raw-output
+// toggle so truncated or plain-text results never hide underlying data or break the UI.
+import { Button, Icon } from "@vanr/ui";
 import { ChevronRight, Code2, Database, Search, Terminal, TriangleAlert } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -51,6 +52,12 @@ function RawToggle({ raw }: { raw: string }) {
       )}
     </div>
   );
+}
+
+/** What a tool found, as quiet text after its name: "12 rows · cut short". */
+function Facts({ facts }: { facts: readonly (string | false)[] }) {
+  const shown = facts.filter((fact): fact is string => fact !== false);
+  return <span className="chat-tool-card__facts">{shown.join(" · ")}</span>;
 }
 
 function DataTable({ table, label }: { table: PreviewTable; label: string }) {
@@ -103,8 +110,7 @@ function QueryBaseCard({ card }: { card: QueryBaseCardData }) {
         {card.detail !== null && card.detail !== "" && (
           <span className="chat-tool-card__detail">{card.detail}</span>
         )}
-        <Chip>{t("toolCard.rowsCount", { count })}</Chip>
-        {card.truncated && <Chip>{t("toolCard.truncated")}</Chip>}
+        <Facts facts={[t("toolCard.rowsCount", { count }), card.truncated && t("toolCard.truncated")]} />
       </header>
       {card.freshness !== null && <p className="chat-tool-card__notice">{card.freshness}</p>}
       {shown === 0 ? (
@@ -139,11 +145,12 @@ function CodeRunCard({ card }: { card: CodeRunCardData }) {
         {card.detail !== null && card.detail !== "" && (
           <span className="chat-tool-card__detail">{card.detail}</span>
         )}
-        <StatusBadge
-          status={card.isError ? "failed" : "done"}
-          label={card.isError ? t("step.failed") : t("step.done")}
+        <Facts
+          facts={[
+            card.isError ? t("step.failed") : t("step.done"),
+            card.truncated && t("toolCard.truncated"),
+          ]}
         />
-        {card.truncated && <Chip>{t("toolCard.truncated")}</Chip>}
       </header>
       {card.untrustedSource !== null && (
         <p className="chat-tool-card__notice">
@@ -203,8 +210,12 @@ function SearchResultsCard({ card }: { card: SearchCardData }) {
         {card.detail !== null && card.detail !== "" && (
           <span className="chat-tool-card__detail">{card.detail}</span>
         )}
-        <Chip>{t("toolCard.hitsCount", { count: card.totalHits })}</Chip>
-        {card.truncated && <Chip>{t("toolCard.truncated")}</Chip>}
+        <Facts
+          facts={[
+            t("toolCard.hitsCount", { count: card.totalHits }),
+            card.truncated && t("toolCard.truncated"),
+          ]}
+        />
       </header>
       {card.empty || card.hits.length === 0 ? (
         <p className="chat-tool-card__empty">{t("toolCard.noHits")}</p>
@@ -266,11 +277,12 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
         {card.detail !== null && card.detail !== "" && (
           <span className="chat-tool-card__detail">{card.detail}</span>
         )}
-        <StatusBadge
-          status={card.isError ? "failed" : "done"}
-          label={card.isError ? t("step.failed") : t("step.done")}
+        <Facts
+          facts={[
+            card.isError ? t("step.failed") : t("step.done"),
+            card.truncated && t("toolCard.truncated"),
+          ]}
         />
-        {card.truncated && <Chip>{t("toolCard.truncated")}</Chip>}
       </header>
       <pre className="chat-tool-card__pre">{display === "" ? t("step.noOutput") : display}</pre>
       {isLong && (

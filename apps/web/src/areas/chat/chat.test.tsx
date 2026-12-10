@@ -611,7 +611,7 @@ describe("an agent at work", () => {
       }),
     );
     const app = await open("/channel/ch_general", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: "Show the step behind this answer" }));
+    await app.user.click(await screen.findByRole("button", { name: "Took one step" }));
     const steps = await screen.findByRole("list", { name: "Steps behind this answer" });
     await app.user.click(within(steps).getByRole("button", { name: /search/ }));
     expect(within(steps).getByRole("region", { name: "What the tool was asked" }).textContent).toContain(
@@ -667,7 +667,7 @@ describe("an agent at work", () => {
       }),
     );
     const app = await open("/channel/ch_general", "usr_ana", server);
-    await app.user.click(await screen.findByRole("button", { name: "Show the step behind this answer" }));
+    await app.user.click(await screen.findByRole("button", { name: "Took one step" }));
     const history = await screen.findByRole("region", { name: "Browser steps" });
     expect(await within(history).findByText("Blocked")).toBeDefined();
     expect(within(history).getByText("bank.test")).toBeDefined();

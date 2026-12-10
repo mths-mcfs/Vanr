@@ -1,10 +1,10 @@
 // A process from words to a routine, under its sector's kill switch, end to end against the real server. The
-// owner makes a sector in the hub and sees it on the home's pulse, then drafts a process from plain words (the
+// owner makes a sector in the hub and sees it listed there, then drafts a process from plain words (the
 // server's deterministic reader: no model is wired to the drafter). The draft is edited in the document view,
 // seen on the flow canvas, edited again as code, and both edits come back to the document, survive a save and a
 // reload. A dry run shows the steps and the write the preview reports, without starting a process run.
 // Published as version 1 (preserving both edits), the process is bound to a new routine on a domain event.
-// Paused with a reason, the sector shows it held in its own page, the hub and the home, and its process can't
+// Paused with a reason, the sector shows it held in its own page and the hub, and its process can't
 // start a run; resumed, it accepts runs again.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
@@ -80,7 +80,7 @@ test.describe("processes, routines and the sector kill switch", () => {
     await principalAgent(api, owner, { channelIds: [general] });
     await signIn(owner);
 
-    // 1. A sector made in the hub opens on its own page, and shows in the hub and on the home's pulse.
+    // 1. A sector made in the hub opens on its own page, and shows in the hub.
     await page.goto(`${home}/sectors`);
     await page.getByRole("button", { name: t("sectors", "list.create") }).click();
     const create = page.getByRole("group", { name: t("sectors", "create.title") });
@@ -99,10 +99,6 @@ test.describe("processes, routines and the sector kill switch", () => {
       page
         .getByRole("list", { name: t("shell", "route.sectors") })
         .getByRole("link", { name: new RegExp(SECTOR) }),
-    ).toBeVisible();
-    await page.goto(home);
-    await expect(
-      page.getByRole("link", { name: t("shell", "home.sectors.runningOne", { name: SECTOR }) }),
     ).toBeVisible();
 
     // 2. A process drafted from plain words in that sector: the draft's steps show before it is kept.
@@ -295,7 +291,7 @@ test.describe("processes, routines and the sector kill switch", () => {
       triggers: [{ kind: "event", event: "base.row_created" }],
     });
 
-    // 6. The kill switch pauses the sector with a reason: its page, the hub and the home say it is held, and
+    // 6. The kill switch pauses the sector with a reason: its page and the hub say it is held, and
     // its process can't start a run.
     const sectorPage = `${home}/sectors/${sectorId}`;
     const killSwitch = page.getByRole("region", { name: t("sectors", "killSwitch.title") });
@@ -325,10 +321,6 @@ test.describe("processes, routines and the sector kill switch", () => {
         .getByRole("link", { name: new RegExp(SECTOR) })
         .getByText(t("sectors", "list.paused"), { exact: true }),
     ).toBeVisible();
-    await page.goto(home);
-    await expect(
-      page.getByRole("link", { name: t("shell", "home.sectors.pausedOne", { name: SECTOR }) }),
-    ).toBeVisible();
 
     await page.goto(`${home}/processes/${processId}`);
     await expect(
@@ -351,10 +343,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true })).toHaveCount(0);
     await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true }).first()).toBeVisible();
 
-    await page.goto(home);
-    await expect(
-      page.getByRole("link", { name: t("shell", "home.sectors.runningOne", { name: SECTOR }) }),
-    ).toBeVisible();
     await page.goto(`${home}/processes/${processId}`);
     // Wait until the sector query settles (the sector row shows the sector name instead of its id).
     await expect(

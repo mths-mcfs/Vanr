@@ -1,12 +1,12 @@
-// The agents at work in this conversation, in one card with a row each. A row says who it is, where the
-// run stands, what it does now and how far its plan is; pressed, it shows the latest steps, and from there
-// the run panel shows everything. The answer streams under its row. Whoever may stop a run gets a stop
-// button (and two quick Escapes stop the latest one they may stop); a run that went quiet offers to check
-// on it.
+// The agent at work in this conversation: one quiet line a run, never a card per tool call. The line says
+// where the run stands, what it does now and how far its plan is; pressed, it shows the latest steps and
+// what the tools returned, and from there the run panel shows everything. The answer streams under its
+// line as plain text. Whoever may stop a run gets a stop button (and two quick Escapes stop the latest one
+// they may stop); a run that went quiet offers to check on it.
 import { useApiQuery } from "@vanr/client/react";
 import { plainTerminal } from "@vanr/engine/terminal";
-import { AgentSigil, Icon, StatusBadge } from "@vanr/ui";
-import { ChevronRight } from "lucide-react";
+import { Icon, Spinner } from "@vanr/ui";
+import { Check, ChevronRight } from "lucide-react";
 import { type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { elapsed, runBadge, StopRun, useStopRun } from "../../frame/RunControls.tsx";
 import { RunPlan, RunStepsView } from "../../frame/RunStepsView.tsx";
@@ -59,6 +59,7 @@ function Preview({ run, id, name }: { run: LiveRun; id: string; name: string }) 
       {earlier > 0 && <p className="chat-note">{t("run.earlier", { count: earlier })}</p>}
       <RunStepsView steps={run.steps.slice(-PREVIEW_STEPS)} label={t("run.steps", { agent: name })} />
       {run.steps.length === 0 && <p className="chat-note">{t("run.noSteps")}</p>}
+      <ToolOutputCards steps={run.steps} />
       {tail !== "" && (
         <section className="chat-run-preview__tail" aria-label={t("step.terminal")}>
           <pre>{tail}</pre>
@@ -165,12 +166,9 @@ function LiveRunView({
           aria-controls={preview}
           onClick={() => setOpen((value) => !value)}
         >
-          <AgentSigil agentId={run.agentId} name="" size="sm" working={!ended} aria-hidden="true" />
-          <span className="chat-message__author">{name}</span>
-          <StatusBadge
-            status={ended ? "done" : runBadge(run.status).status}
-            label={ended ? t("run.done") : t(runBadge(run.status).label)}
-          />
+          {ended ? <Icon icon={Check} size="sm" /> : <Spinner size="sm" />}
+          <span className="vr-visually-hidden">{name}</span>
+          <span className="chat-live__state">{ended ? t("run.done") : t(runBadge(run.status).label)}</span>
           <span className="chat-live__now">
             {step?.kind === "tool" ? (
               <>
@@ -183,7 +181,7 @@ function LiveRunView({
           <Progress plan={run.plan} />
           <Icon icon={ChevronRight} size="sm" className="chat-step__chevron" />
         </button>
-        <span className="chat-message__time">
+        <span className="chat-live__time">
           {time.minutes > 0 ? t("run.elapsedLong", time) : t("run.elapsed", { seconds: time.seconds })}
         </span>
         {!ended && mayStop(run.agentId, run.initiatedBy) && (
@@ -192,7 +190,6 @@ function LiveRunView({
       </header>
       {open && <Preview run={run} id={preview} name={name} />}
       {waitingApproval && <LiveRunApprovals runId={run.runId} shownApprovalIds={shownApprovalIds} />}
-      <ToolOutputCards steps={run.steps} />
       {run.consulting !== null && !ended && (
         <p className="chat-note" role="status">
           {t("run.asking", { agent: directory.agentName(run.consulting) })}
@@ -280,7 +277,7 @@ export function LiveRuns({
   return (
     <div className="chat-live-list">
       {here.length > 0 && (
-        <div className="chat-live-card">
+        <div className="chat-live-runs">
           {here.map((run) => (
             <LiveRunView
               key={run.runId}

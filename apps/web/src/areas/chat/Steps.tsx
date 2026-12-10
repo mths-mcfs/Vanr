@@ -1,9 +1,9 @@
-// The steps of an ended run under the answer it posted: one quiet line, the steps read from the run when
-// someone opens it (with structured Generative UI summaries for `query_base`, `code_run`, and `search`),
-// and the run panel for the whole of it.
+// What the agent did before an answer: one quiet line with a check mark, never a card per tool call. Opened,
+// it shows the steps read from the run, the structured summaries of `query_base`, `code_run` and `search`
+// under them, and the way to the run panel for the whole of it.
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Icon } from "@vanr/ui";
-import { ChevronRight } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useFrameLayout } from "../../frame/hooks.ts";
 import { SavedRunSteps, stepsOf } from "../../frame/RunStepsView.tsx";
@@ -39,20 +39,21 @@ export function SavedSteps({ runId, count }: { runId: string; count: number }) {
     <div className="chat-saved-steps" data-open={open || undefined}>
       <button
         type="button"
-        className="chat-step__toggle"
+        className="chat-step__toggle chat-saved-steps__toggle"
         aria-expanded={open}
         aria-controls={panel}
         onClick={() => setOpen((value) => !value)}
       >
-        <Icon icon={ChevronRight} size="sm" className="chat-step__chevron" />
+        <Icon icon={Check} size="sm" />
         {t("steps.show", { count })}
+        <Icon icon={ChevronRight} size="sm" className="chat-step__chevron" />
       </button>
       {open && (
         <div id={panel} className="chat-run-preview">
-          <SavedToolCards workspaceId={workspaceId} runId={runId} />
           <div className="chat-run-preview__steps">
             <SavedRunSteps workspaceId={workspaceId} runId={runId} />
           </div>
+          <SavedToolCards workspaceId={workspaceId} runId={runId} />
           <RunDetails runId={runId} />
         </div>
       )}

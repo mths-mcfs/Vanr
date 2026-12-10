@@ -1,5 +1,6 @@
-// A process draft the Principal Agent posted, in place in its thread: name, sector, steps, dry run and the
-// way into the process editor, in English and in Portuguese.
+// A process draft the Principal Agent posted, in place in its thread: one group with the process's identity
+// (name, sector, state, steps) leading into the process editor, then its first steps and the dry run as
+// rows, in English and in Portuguese.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import type { Message, Sector } from "@vanr/contract";
@@ -109,37 +110,27 @@ const open = (server: FakeServer, languages: readonly string[] = ["en-US"]) =>
   renderApp({ path: `/workspace/${WS}/agent/msg_ask`, server, signedInAs: "usr_ana", languages });
 
 describe("a process draft in a thread with the Principal Agent", () => {
-  test("names the process and its sector, lists its first steps, and opens it in the process editor", async () => {
+  test("one group about the process: its sector and state, its first steps, and the way into the editor", async () => {
     await open(serverWithDraft(DRAFT));
     const card = await screen.findByRole("region", { name: "Refund request" });
-    expect(within(card).getByText("Process draft")).toBeDefined();
-    expect(await within(card).findByText("Support")).toBeDefined();
-    expect(within(card).getByText("New process, never published")).toBeDefined();
+    expect(within(card).getByRole("heading", { level: 3, name: "Refund request" })).toBeDefined();
+    expect(await within(card).findByText("Support · New process, never published")).toBeDefined();
     expect(within(card).getByText("7 steps")).toBeDefined();
-    const steps = within(card).getByRole("list", { name: "Steps of Refund request" });
-    expect(
-      within(steps)
-        .getAllByRole("listitem")
-        .map((item) => item.textContent),
-    ).toEqual([
-      "Read the request",
-      "Check the refund policy",
-      "Draft the answer",
-      "A lead approves",
-      "Refund in the shop",
-    ]);
+    for (const step of DRAFT.steps.slice(0, 5)) expect(within(card).getByText(step.title)).toBeDefined();
+    // The sixth is counted, not named.
+    expect(within(card).queryByText("Tell the customer") === null).toBe(true);
     expect(within(card).getByText("and 2 more steps")).toBeDefined();
     expect(within(card).getByText("Dry run: would refund 1 order and send 1 email")).toBeDefined();
-    const editor = within(card).getByRole("link", { name: "Open in the process editor" });
+    const editor = within(card).getByRole("link", { name: "Open Refund request in the process editor" });
     expect(editor.getAttribute("href")).toBe(`/workspace/${WS}/processes/prc_refund`);
   });
 
   test("a draft over a published version says which, and one with no dry run says nothing of it", async () => {
     await open(serverWithDraft({ ...DRAFT, version: 3, stepCount: 1, steps: [], dryRunSummary: null }));
     const card = await screen.findByRole("region", { name: "Refund request" });
-    expect(within(card).getByText("Draft over version 3")).toBeDefined();
+    expect(await within(card).findByText("Support · Draft over version 3")).toBeDefined();
     expect(within(card).getByText("1 step")).toBeDefined();
-    expect(within(card).queryByRole("list") === null).toBe(true);
+    expect(within(card).getByText("and 1 more step")).toBeDefined();
     expect(within(card).queryByText(/^Dry run/) === null).toBe(true);
   });
 
@@ -147,7 +138,7 @@ describe("a process draft in a thread with the Principal Agent", () => {
     for (const processId of ["", "..", "."]) {
       const app = await open(serverWithDraft({ ...DRAFT, processId }));
       const card = await screen.findByRole("region", { name: "Refund request" });
-      expect(within(card).queryByRole("link", { name: "Open in the process editor" }) === null).toBe(true);
+      expect(within(card).queryByRole("link") === null).toBe(true);
       app.unmount();
     }
   });
@@ -155,14 +146,14 @@ describe("a process draft in a thread with the Principal Agent", () => {
   test("em português", async () => {
     await open(serverWithDraft({ ...DRAFT, version: 2 }), ["pt-BR"]);
     const card = await screen.findByRole("region", { name: "Refund request" });
-    expect(within(card).getByText("Rascunho de processo")).toBeDefined();
-    expect(within(card).getByText("Rascunho sobre a versão 2")).toBeDefined();
+    expect(await within(card).findByText("Support · Rascunho sobre a versão 2")).toBeDefined();
     expect(within(card).getByText("7 passos")).toBeDefined();
-    expect(within(card).getByRole("list", { name: "Passos de Refund request" })).toBeDefined();
     expect(within(card).getByText("e mais 2 passos")).toBeDefined();
     expect(within(card).getByText("Simulação: would refund 1 order and send 1 email")).toBeDefined();
     expect(
-      within(card).getByRole("link", { name: "Abrir no editor de processos" }).getAttribute("href"),
+      within(card)
+        .getByRole("link", { name: "Abrir Refund request no editor de processos" })
+        .getAttribute("href"),
     ).toBe(`/workspace/${WS}/processes/prc_refund`);
   });
 });
