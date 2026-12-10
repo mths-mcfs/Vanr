@@ -1,10 +1,11 @@
-// The commands of the issue selected on the board (the `.` shortcut): move it to a column, set its
-// priority, its assignee or its delegate, open it, peek at it or copy its link. Typing narrows the list,
-// the arrows walk it and Enter runs the one lit.
+// The commands of the issue selected on the board or the list (the `.` shortcut): move it to a column,
+// set its priority or its assignee, hand it to the Principal Agent or take it back, open it, peek at it or
+// copy its link. Typing narrows the list, the arrows walk it and Enter runs the one lit.
 import type { Issue, IssueColumn, IssuePatch } from "@vanr/contract";
 import { Dialog, DialogContent, Input } from "@vanr/ui";
 import { type KeyboardEvent, useId, useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
+import type { Principal } from "./NewIssue.tsx";
 import { type Actors, PRIORITIES, useColumnName } from "./shared.tsx";
 
 type Command = { id: string; group: string; label: string; run: () => void };
@@ -14,6 +15,7 @@ export function IssueCommands({
   link,
   columns,
   actors,
+  principal,
   onPatch,
   onOpen,
   onPeek,
@@ -24,6 +26,8 @@ export function IssueCommands({
   link: string;
   columns: readonly IssueColumn[];
   actors: Actors;
+  /** The one agent an issue is handed to, when the person may set it to work. */
+  principal: Principal | null;
   onPatch: (body: IssuePatch) => void;
   onOpen: () => void;
   onPeek: () => void;
@@ -71,14 +75,16 @@ export function IssueCommands({
         label: person.name,
         run: () => onPatch({ assignee: { type: "person", id: person.id } }),
       })),
-    ...actors.reachable
-      .filter((agent) => agent.id !== issue.delegate?.id)
-      .map((agent) => ({
-        id: `dlg:${agent.id}`,
-        group: delegate,
-        label: agent.name,
-        run: () => onPatch({ delegate: { type: "agent", id: agent.id } }),
-      })),
+    ...(principal === null || principal.id === issue.delegate?.id
+      ? []
+      : [
+          {
+            id: "delegate",
+            group: delegate,
+            label: principal.name,
+            run: () => onPatch({ delegate: { type: "agent", id: principal.id } }),
+          },
+        ]),
     ...(issue.delegate === null
       ? []
       : [

@@ -9,25 +9,29 @@ import { newServer, renderApp } from "../../../test/app.tsx";
 
 test("the board and an issue, in Portuguese", async () => {
   const app = await renderApp({
-    path: "/workspace/workspace_birchwood/issues",
+    path: "/workspace/workspace_birchwood/issues?view=board",
     signedInAs: "usr_ana",
     languages: ["pt-BR"],
   });
   await screen.findByRole("heading", { level: 1, name: "Tarefas" });
-  expect(screen.getByText("3 tarefas")).toBeDefined();
   const todo = screen.getByRole("region", { name: /^A fazer/ });
   expect(within(todo).getByRole("img", { name: "1 de 2 critérios cumpridos" })).toBeDefined();
   expect(within(todo).getByRole("img", { name: "Prioridade: Alta" })).toBeDefined();
   fireEvent.keyDown(within(todo).getByRole("button", { name: "Mover #1" }), { key: " " });
   expect(screen.getByRole("status").textContent).toBe("#1 pega em A fazer, posição 1 de 1.");
   fireEvent.keyDown(screen.getByRole("button", { name: "Mover #1" }), { key: "Escape" });
-  expect(screen.getByRole("tab", { name: "Lista" })).toBeDefined();
-  expect(screen.getByRole("switch", { name: "Mostrar canceladas" })).toBeDefined();
+  await app.user.click(screen.getByRole("button", { name: "Mais" }));
+  expect(await screen.findByRole("menuitem", { name: "Ver como lista" })).toBeDefined();
+  await app.user.keyboard("{Escape}");
+  await app.user.click(screen.getByRole("button", { name: "Todas as tarefas" }));
+  expect(await screen.findByRole("menuitem", { name: "Mostrar canceladas" })).toBeDefined();
+  await app.user.keyboard("{Escape}");
   await app.user.click(within(todo).getByRole("link", { name: "Reprint the spring catalogue" }));
-  await screen.findByRole("heading", { level: 1, name: "#1 Reprint the spring catalogue" });
+  await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+  expect(screen.getByText(/^#1, aberta por Ana Beatriz Souza /)).toBeDefined();
   expect(screen.getByRole("region", { name: "Critérios de aceite" })).toBeDefined();
   expect(await screen.findByText(/Ana Beatriz Souza abriu a tarefa/)).toBeDefined();
-  expect(screen.getByRole("region", { name: "Entregar a um agente" })).toBeDefined();
+  expect(screen.getByRole("button", { name: "Entregar a Scout" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Publicar comentário" })).toBeDefined();
 });
 
@@ -39,7 +43,7 @@ test("the calendar and the routines, in Portuguese", async () => {
   });
   await screen.findByRole("heading", { level: 1, name: "Agenda" });
   expect(screen.getByText("9 de nov. – 15 de nov. de 2026")).toBeDefined();
-  expect(screen.getByRole("region", { name: "Sugeridos por agentes" })).toBeDefined();
+  expect(screen.getByRole("group", { name: "Horários sugeridos" })).toBeDefined();
   expect(screen.getByText("Scout sugere um horário")).toBeDefined();
   const wednesday = screen.getByRole("region", { name: /^quarta-feira/ });
   expect(
@@ -50,7 +54,18 @@ test("the calendar and the routines, in Portuguese", async () => {
   expect(dialog.getByRole("combobox", { name: "Repete" }).textContent).toBe("Não repete");
   await app.user.click(dialog.getByRole("button", { name: "Cancelar" }));
 
-  await app.user.click(screen.getByRole("link", { name: "Rotinas" }));
+  // The routines sit in the Sectors place: its rail button, then the routines in its column.
+  await app.user.click(
+    within(screen.getByRole("navigation", { name: "Áreas" })).getByRole("link", { name: "Setores" }),
+  );
+  await app.user.click(
+    await within(screen.getByRole("complementary", { name: "Barra do espaço de trabalho" })).findByRole(
+      "link",
+      {
+        name: "Rotinas",
+      },
+    ),
+  );
   const routines = within(await screen.findByRole("list", { name: "Fora de um setor" }));
   expect(routines.getByText("Todo dia às 09:00")).toBeDefined();
   expect(routines.getByText("Ainda não rodou")).toBeDefined();

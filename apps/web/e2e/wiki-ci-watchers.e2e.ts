@@ -135,6 +135,8 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   // The draft takes a change that contradicts the official page and publishes it: nothing checks a draft.
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}`);
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: DRAFT_TITLE }) });
+  // The page shows a read-only copy until its live document is ready: keys typed before then are lost.
+  await expect(editor).toHaveAttribute("contenteditable", "true");
   await editor.click();
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" Loyal customers get a discount of up to 25%.");
@@ -254,13 +256,12 @@ test("a Base row that breaks a watched premise challenges the official page and 
   await expect(page.getByText(t("decisions", "premise.title"))).toBeVisible();
   await expect(page.getByText(/= 30 \(expected <= 10\)/)).toBeVisible();
 
-  const answer = page.getByRole("region", { name: t("decisions", "answer.title") });
-  await answer.getByRole("radio", { name: t("decisions", "preset.update_page"), exact: true }).click();
+  const answer = page.getByRole("group", { name: t("decisions", "answer.title") });
   await answer
     .getByRole("textbox", { name: t("decisions", "answer.note") })
     .fill("Spring promo exceeded the 10% cap; bring it back within policy.");
-  await answer.getByRole("button", { name: t("decisions", "answer.submit") }).click();
-  const outcome = page.getByRole("region", { name: t("decisions", "outcome.title") });
+  await answer.getByRole("button", { name: t("decisions", "act.update_page"), exact: true }).click();
+  const outcome = page.getByRole("group", { name: t("decisions", "outcome.title") });
   await expect(outcome.getByText(t("decisions", "preset.update_page"))).toBeVisible();
   await expect(
     page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),

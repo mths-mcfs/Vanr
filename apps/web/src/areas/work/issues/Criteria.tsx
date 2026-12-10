@@ -1,7 +1,7 @@
-// An issue's acceptance criteria: checked one by one, or the whole list edited (the ones kept keep their
-// mark). Each criterion carries its evidence (a link, a test's output, a screenshot from the Drive), and an
-// agent the person picks checks every criterion against that evidence alone; what it said stays under
-// the criterion until the text or the evidence changes.
+// An issue's acceptance criteria as rows with a check: checked one by one, or the whole list edited (the
+// ones kept keep their mark). Each criterion carries its evidence (a link, a test's output, a screenshot from
+// the Drive), and the workspace's agent checks every criterion against that evidence alone; what it said
+// stays under the criterion until the text or the evidence changes.
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
 import type { CriterionEvidence, Issue, IssueCriterion } from "@vanr/contract";
 import {
@@ -9,17 +9,19 @@ import {
   Checkbox,
   Dialog,
   DialogContent,
-  Field,
+  Group,
+  GroupActions,
   Input,
+  Row,
   Select,
   SelectItem,
   Textarea,
 } from "@vanr/ui";
-import { Check, Paperclip, Pencil, Plus, Sparkles, X } from "lucide-react";
+import { Check, Paperclip, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { type Actors, CRITERIA_MAX, CRITERION_MAX, useOutcome } from "./shared.tsx";
+import { type Actors, CRITERIA_MAX, CRITERION_MAX, Part, useOutcome, usePrincipal } from "./shared.tsx";
 
 const EVIDENCE_MAX = 5;
 const EVIDENCE_TEXT_MAX = { link: 2000, test: 8000, image: 500 } as const;
@@ -32,36 +34,6 @@ const invalidEvidence = (item: Draft) =>
   (item.kind === "link" && !/^https?:\/\/\S+$/i.test(item.text.trim())) ||
   (item.kind === "test" && item.text.trim() === "") ||
   (item.kind === "image" && !item.fileId);
-
-/** The agent that does the work (and pays for it): only ones the person may talk to. */
-export function AgentPick({
-  actors,
-  value,
-  onChange,
-}: {
-  actors: Actors;
-  value: string;
-  onChange: (agentId: string) => void;
-}) {
-  const t = useMessages("work");
-  return (
-    <Field label={t("ai.agent")} hint={actors.reachable.length > 0 ? t("ai.agentHint") : t("ai.noAgent")}>
-      <Select value={value} onValueChange={onChange} placeholder={t("ai.agent")}>
-        {actors.reachable.map((agent) => (
-          <SelectItem key={agent.id} value={agent.id}>
-            {`${agent.name} (@${agent.handle})`}
-          </SelectItem>
-        ))}
-      </Select>
-    </Field>
-  );
-}
-
-/** The agent picked; it starts on the first one the person may talk to. */
-export function useAgentChoice(actors: Actors) {
-  const [picked, setPicked] = useState("");
-  return [picked || (actors.reachable[0]?.id ?? ""), setPicked] as const;
-}
 
 function EvidenceDialog({
   workspaceId,
@@ -99,7 +71,7 @@ function EvidenceDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button
@@ -206,7 +178,7 @@ function EvidenceDialog({
           ))}
         </ul>
         <Button
-          variant="ghost"
+          variant="quiet"
           icon={<Plus size={14} />}
           disabled={items.length >= EVIDENCE_MAX || saving}
           onClick={() => setItems([...items, { kind: "link", text: "" }])}
@@ -218,18 +190,22 @@ function EvidenceDialog({
   );
 }
 
-/** Under a criterion: its evidence, what the checker said, and the button that edits the evidence. */
-function CriterionExtra({
+/** One criterion: its check box, what the agent said of it, and its evidence. */
+function CriterionRow({
   workspaceId,
   issue,
   criterion,
   actors,
+  marking,
+  onMark,
   invalidates,
 }: {
   workspaceId: string;
   issue: Issue;
   criterion: IssueCriterion;
   actors: Actors;
+  marking: boolean;
+  onMark: (done: boolean) => void;
   invalidates: () => KeyPrefix[];
 }) {
   const t = useMessages("work");
@@ -238,76 +214,57 @@ function CriterionExtra({
   const check = criterion.check ?? null;
   const count = criterion.evidence?.length ?? 0;
   return (
-    <div className="work-criterion__extra">
-      <Button size="sm" variant="ghost" icon={<Paperclip size={14} />} onClick={() => setOpen(true)}>
-        {count > 0 ? t("evidence.count", { count }) : t("evidence.title")}
-      </Button>
-      {check !== null && (
-        <p className={check.passes ? "work-check is-ok" : "work-check"}>
-          {check.passes ? <Check size={14} aria-hidden="true" /> : <X size={14} aria-hidden="true" />}
-          <strong>{check.passes ? t("check.passed") : t("check.failed")}</strong>{" "}
-          <span className="work-check__reason">{check.reason}</span>{" "}
-          <span className="page__muted">
-            {t("check.by", { name: actors.name({ type: "agent", id: check.agentId }), when: ago(check.at) })}
-          </span>
-        </p>
-      )}
-      {open && (
-        <EvidenceDialog
-          workspaceId={workspaceId}
-          issue={issue}
-          criterion={criterion}
-          invalidates={invalidates}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </div>
-  );
-}
-
-/** "Check the criteria": the agent picked judges each criterion by its evidence. */
-function CheckCriteria({
-  workspaceId,
-  issue,
-  actors,
-  invalidates,
-}: {
-  workspaceId: string;
-  issue: Issue;
-  actors: Actors;
-  invalidates: () => KeyPrefix[];
-}) {
-  const t = useMessages("work");
-  const outcome = useOutcome();
-  const [agentId, setAgentId] = useAgentChoice(actors);
-  const check = useApiMutation("checkIssueCriteria", {
-    invalidates,
-    onError: (error) => outcome.failed(error),
-  });
-  if (issue.criteria.length === 0) return null;
-  return (
-    <details className="work-ai">
-      <summary>
-        <Sparkles size={14} aria-hidden="true" /> {t("check.title")}
-      </summary>
-      <p className="page__muted">{t("check.help")}</p>
-      <AgentPick actors={actors} value={agentId} onChange={setAgentId} />
-      <div className="work-actions">
-        <Button
-          variant="primary"
-          disabled={agentId === ""}
-          loading={check.isPending}
-          onClick={() =>
-            check.mutate(
-              { workspaceId, issueId: issue.id, body: { agentId } },
-              { onSuccess: () => outcome.done(t("check.done")) },
-            )
-          }
-        >
-          {t("check.title")}
-        </Button>
-      </div>
-    </details>
+    <Row
+      kind="property"
+      className="work-criterion"
+      title={
+        <>
+          <Checkbox
+            label={criterion.text}
+            checked={criterion.done}
+            disabled={marking}
+            onCheckedChange={(done) => onMark(done === true)}
+          />
+          {check !== null && (
+            <span className={check.passes ? "work-check is-ok" : "work-check"}>
+              {check.passes ? <Check size={14} aria-hidden="true" /> : <X size={14} aria-hidden="true" />}
+              <span className="work-check__verdict">
+                {check.passes ? t("check.passed") : t("check.failed")}
+              </span>
+              <span className="work-check__reason">{check.reason}</span>
+              <span className="work-check__by">
+                {t("check.by", {
+                  name: actors.name({ type: "agent", id: check.agentId }),
+                  when: ago(check.at),
+                })}
+              </span>
+            </span>
+          )}
+        </>
+      }
+      trailing={
+        <>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Paperclip size={14} />}
+            aria-label={count > 0 ? t("evidence.count", { count }) : t("evidence.title")}
+            onClick={() => setOpen(true)}
+          >
+            {count > 0 ? String(count) : undefined}
+          </Button>
+          {open && (
+            <EvidenceDialog
+              workspaceId={workspaceId}
+              issue={issue}
+              criterion={criterion}
+              invalidates={invalidates}
+              onClose={() => setOpen(false)}
+            />
+          )}
+        </>
+      }
+    />
   );
 }
 
@@ -323,6 +280,7 @@ export function Criteria({
   const t = useMessages("work");
   const common = useMessages("common");
   const outcome = useOutcome();
+  const principal = usePrincipal(workspaceId);
   const [draft, setDraft] = useState<{ id?: string; text: string }[] | null>(null);
   const invalidates = (): KeyPrefix[] => [
     { method: "getIssueBySeq", args: { workspaceId, issueSeq: String(issue.number) } },
@@ -337,121 +295,134 @@ export function Criteria({
     invalidates,
     onError: (error) => outcome.failed(error),
   });
+  const check = useApiMutation("checkIssueCriteria", {
+    invalidates,
+    onError: (error) => outcome.failed(error),
+  });
 
   if (draft !== null) {
     const tooLong = draft.some((each) => each.text.trim().length > CRITERION_MAX);
     // While the save is on its way the draft holds still: what it sends is what the editor closes on.
     const saving = replace.isPending;
     return (
-      <section className="work-section" aria-label={t("issue.criteria")}>
-        <h2 className="page__heading">{t("issue.criteria")}</h2>
-        <ul className="work-criteria-edit">
+      <Part label={t("issue.criteria")}>
+        <Group>
           {draft.map((each, at) => (
-            <li key={each.id ?? `new-${at}`}>
-              <Input
-                aria-label={t("criteria.n", { n: at + 1 })}
-                value={each.text}
-                disabled={saving}
-                maxLength={CRITERION_MAX}
-                onChange={(event) =>
-                  setDraft(
-                    draft.map((item, index) => (index === at ? { ...item, text: event.target.value } : item)),
-                  )
-                }
-              />
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<X size={14} />}
-                aria-label={t("criteria.remove", { n: at + 1 })}
-                disabled={saving}
-                onClick={() => setDraft(draft.filter((_, index) => index !== at))}
-              />
-            </li>
+            <Row
+              key={each.id ?? `new-${at}`}
+              kind="property"
+              className="work-criterion work-criterion--edit"
+              title={
+                <Input
+                  size="sm"
+                  aria-label={t("criteria.n", { n: at + 1 })}
+                  value={each.text}
+                  disabled={saving}
+                  maxLength={CRITERION_MAX}
+                  onChange={(event) =>
+                    setDraft(
+                      draft.map((item, index) =>
+                        index === at ? { ...item, text: event.target.value } : item,
+                      ),
+                    )
+                  }
+                />
+              }
+              trailing={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<X size={14} />}
+                  aria-label={t("criteria.remove", { n: at + 1 })}
+                  disabled={saving}
+                  onClick={() => setDraft(draft.filter((_, index) => index !== at))}
+                />
+              }
+            />
           ))}
-        </ul>
-        <div className="work-actions">
-          <Button
-            variant="ghost"
-            icon={<Plus size={14} />}
-            disabled={draft.length >= CRITERIA_MAX || saving}
-            onClick={() => setDraft([...draft, { text: "" }])}
-          >
-            {t("criteria.add")}
-          </Button>
-          <Button variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
-            {common("action.cancel")}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={tooLong}
-            loading={replace.isPending}
-            onClick={() =>
-              replace.mutate(
-                {
-                  workspaceId,
-                  issueId: issue.id,
-                  body: {
-                    criteria: draft
-                      .map((each) => ({ ...each, text: each.text.trim() }))
-                      .filter((each) => each.text !== ""),
+          <GroupActions>
+            <Button
+              variant="quiet"
+              icon={<Plus size={14} />}
+              disabled={draft.length >= CRITERIA_MAX || saving}
+              onClick={() => setDraft([...draft, { text: "" }])}
+            >
+              {t("criteria.add")}
+            </Button>
+            <Button variant="quiet" disabled={saving} onClick={() => setDraft(null)}>
+              {common("action.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={tooLong}
+              loading={replace.isPending}
+              onClick={() =>
+                replace.mutate(
+                  {
+                    workspaceId,
+                    issueId: issue.id,
+                    body: {
+                      criteria: draft
+                        .map((each) => ({ ...each, text: each.text.trim() }))
+                        .filter((each) => each.text !== ""),
+                    },
                   },
-                },
-                { onSuccess: () => setDraft(null) },
-              )
-            }
-          >
-            {t("form.save")}
-          </Button>
-        </div>
-      </section>
+                  { onSuccess: () => setDraft(null) },
+                )
+              }
+            >
+              {t("form.save")}
+            </Button>
+          </GroupActions>
+        </Group>
+      </Part>
     );
   }
 
   return (
-    <section className="work-section" aria-label={t("issue.criteria")}>
-      <header className="work-section__head">
-        <h2 className="page__heading">{t("issue.criteria")}</h2>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Pencil size={14} />}
-          onClick={() => setDraft(issue.criteria.map((each) => ({ id: each.id, text: each.text })))}
-        >
-          {t("criteria.edit")}
-        </Button>
-      </header>
-      {issue.criteria.length === 0 ? (
-        <p className="page__muted">{t("issue.noCriteria")}</p>
-      ) : (
-        <ul className="work-checklist">
-          {issue.criteria.map((criterion) => (
-            <li key={criterion.id}>
-              <Checkbox
-                label={criterion.text}
-                checked={criterion.done}
-                disabled={mark.isPending && mark.variables?.criterionId === criterion.id}
-                onCheckedChange={(done) =>
-                  mark.mutate({
-                    workspaceId,
-                    issueId: issue.id,
-                    criterionId: criterion.id,
-                    body: { done: done === true },
-                  })
-                }
-              />
-              <CriterionExtra
-                workspaceId={workspaceId}
-                issue={issue}
-                criterion={criterion}
-                actors={actors}
-                invalidates={invalidates}
-              />
-            </li>
-          ))}
-        </ul>
-      )}
-      <CheckCriteria workspaceId={workspaceId} issue={issue} actors={actors} invalidates={invalidates} />
-    </section>
+    <Part label={t("issue.criteria")}>
+      <Group>
+        {issue.criteria.length === 0 ? (
+          <Row kind="property" className="work-issue__quiet" title={t("issue.noCriteria")} />
+        ) : (
+          issue.criteria.map((criterion) => (
+            <CriterionRow
+              key={criterion.id}
+              workspaceId={workspaceId}
+              issue={issue}
+              criterion={criterion}
+              actors={actors}
+              marking={mark.isPending && mark.variables?.criterionId === criterion.id}
+              onMark={(done) =>
+                mark.mutate({ workspaceId, issueId: issue.id, criterionId: criterion.id, body: { done } })
+              }
+              invalidates={invalidates}
+            />
+          ))
+        )}
+        <GroupActions>
+          {principal !== null && issue.criteria.length > 0 && (
+            <Button
+              variant="quiet"
+              loading={check.isPending}
+              onClick={() =>
+                check.mutate(
+                  { workspaceId, issueId: issue.id, body: { agentId: principal.id } },
+                  { onSuccess: () => outcome.done(t("check.done")) },
+                )
+              }
+            >
+              {t("check.title")}
+            </Button>
+          )}
+          <Button
+            variant="quiet"
+            onClick={() => setDraft(issue.criteria.map((each) => ({ id: each.id, text: each.text })))}
+          >
+            {t("criteria.edit")}
+          </Button>
+        </GroupActions>
+      </Group>
+    </Part>
   );
 }

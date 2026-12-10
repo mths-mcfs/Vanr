@@ -14,7 +14,7 @@ describe("em português", () => {
     });
     expect(await screen.findByText("Esta seção é para admins")).toBeDefined();
     const nav = screen.getByRole("navigation", { name: "Seções" });
-    expect(within(nav).queryByRole("link", { name: "Armazenamento" })).toBeNull();
+    expect(within(nav).queryByRole("link", { name: "Armazenamento" }) === null).toBe(true);
   });
 
   test("um admin muda o papel de alguém", async () => {
@@ -23,10 +23,12 @@ describe("em português", () => {
       signedInAs: "usr_jonas",
       languages,
     });
-    expect(await screen.findByRole("heading", { level: 3, name: "4 membros" })).toBeDefined();
+    expect(await screen.findByRole("list", { name: "Pessoas" })).toBeDefined();
+    await app.user.click(await screen.findByRole("button", { name: /^Tomás Eriksen tomas@/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Tomás Eriksen" });
     await chooseOption(
       app,
-      screen.getByRole("combobox", { name: "Mudar o papel de Tomás Eriksen" }),
+      within(dialog).getByRole("combobox", { name: "Mudar o papel de Tomás Eriksen" }),
       "Admin",
     );
     expect(await screen.findByText("Tomás Eriksen agora é Admin.")).toBeDefined();

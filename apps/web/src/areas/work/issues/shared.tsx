@@ -3,8 +3,8 @@
 // how a description turns into criteria, and where a card lands between two others.
 import { useApiQuery } from "@vanr/client/react";
 import { type ActorRef, can, type IssueColumn, type IssuePriority, type IssueStage } from "@vanr/contract";
-import { useToast } from "@vanr/ui";
-import { useMemo } from "react";
+import { GroupLabel, useToast } from "@vanr/ui";
+import { createContext, type ReactNode, useContext, useId, useMemo } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useSession } from "../../../session/react.tsx";
@@ -94,6 +94,38 @@ export function useActors(workspaceId: string): Actors {
       reachable: live.filter((agent) => agent.reachable),
     };
   }, [members.data, agents.data, t]);
+}
+
+/**
+ * The workspace's Principal Agent, the one agent an issue is handed to and the one that checks, triages and
+ * drafts. `null` while unknown, when the workspace has none, or when the person may not set it to work (the
+ * server refuses an agent they can't talk to).
+ */
+export function usePrincipal(workspaceId: string): { id: string; name: string } | null {
+  const principal = useApiQuery("getPrincipalAgent", { workspaceId });
+  const agent = principal.data;
+  if (agent === undefined || agent.archivedAt !== null || !agent.reachable) return null;
+  return { id: agent.id, name: agent.name };
+}
+
+/**
+ * The heading level of the parts' labels: h2 under the page's h1 title, h3 in the board's peek, where the
+ * issue's title is the panel's h2.
+ */
+export const PartLevel = createContext<"h2" | "h3">("h2");
+
+/** A part of the issue's page: its quiet label over its groups, named by that label for assistive tech. */
+export function Part({ label, children }: { label: ReactNode; children: ReactNode }) {
+  const id = useId();
+  const level = useContext(PartLevel);
+  return (
+    <section className="work-part" aria-labelledby={id}>
+      <GroupLabel as={level} id={id}>
+        {label}
+      </GroupLabel>
+      {children}
+    </section>
+  );
 }
 
 /** The signed-in person's id. */

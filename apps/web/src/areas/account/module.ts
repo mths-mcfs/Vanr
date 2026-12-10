@@ -1,4 +1,5 @@
 // The account area: getting in, getting back in, and the first workspace.
+import "../../styles/account.css";
 import type { AreaModule } from "../../app/areas.ts";
 import { InvitationScreen } from "./Invitation.tsx";
 import { NewWorkspaceScreen } from "./NewWorkspace.tsx";

@@ -1,5 +1,5 @@
 import { useApiQuery } from "@vanr/client/react";
-import { Button, Field, Input, Spinner } from "@vanr/ui";
+import { Field, Input, Spinner } from "@vanr/ui";
 import { useState } from "react";
 import { z } from "zod";
 import { useAuth } from "../../api/index.ts";
@@ -17,6 +17,7 @@ import {
   LoadFailed,
   newPasswordProblem,
   PASSWORD_MAX,
+  PrimaryAction,
   ServerProblem,
   useSubmit,
 } from "./shared.tsx";
@@ -53,11 +54,15 @@ export function SignUpScreen() {
   if (invitation.isError) {
     if (invitation.error.rawCode === "invitation.used") {
       return (
-        <AccountPage title={t("invite.used.title")} why={t("invite.used.body")}>
-          <AppLink className="app-link" route="login" params={{}}>
-            {t("invite.used.action")}
-          </AppLink>
-        </AccountPage>
+        <AccountPage
+          title={t("invite.used.title")}
+          why={t("invite.used.body")}
+          after={
+            <AppLink className="account__link" route="login" params={{}}>
+              {t("invite.used.action")}
+            </AppLink>
+          }
+        />
       );
     }
     return (
@@ -71,12 +76,13 @@ export function SignUpScreen() {
   if (invited === undefined && !config.data.signupOpen && !config.data.firstRun) {
     return <WaitlistForm email={search.email} redirect={search.redirect} />;
   }
+  // Only what the person needs to know: who invited them, or that this account owns the installation.
   const why =
     invited !== undefined
       ? t("signUp.why.invited", { workspace: invited.workspaceName })
       : config.data.firstRun
         ? t("signUp.why.first")
-        : t("signUp.why.open");
+        : undefined;
   return <SignUpForm why={why} email={invited?.email ?? search.email} redirect={search.redirect} />;
 }
 
@@ -85,7 +91,7 @@ function SignUpForm({
   email: startEmail,
   redirect,
 }: {
-  why: string;
+  why: string | undefined;
   email: string | undefined;
   redirect: string | undefined;
 }) {
@@ -123,11 +129,11 @@ function SignUpForm({
     <AccountPage
       title={t("signUp.title")}
       why={why}
-      footer={
+      after={
         <>
           {t("signUp.toSignIn.lead")}{" "}
           <AppLink
-            className="app-link"
+            className="account__link"
             route="login"
             params={{}}
             search={{
@@ -186,11 +192,9 @@ function SignUpForm({
           />
         </Field>
         <ServerProblem error={submit.error} waitUntil={submit.waitUntil} onRetry={() => void submit.run()} />
-        <div className="acct__actions">
-          <Button type="submit" variant="primary" size="lg" loading={submit.busy}>
-            {t("signUp.submit")}
-          </Button>
-        </div>
+        <PrimaryAction type="submit" loading={submit.busy}>
+          {t("signUp.submit")}
+        </PrimaryAction>
       </AccountForm>
     </AccountPage>
   );
