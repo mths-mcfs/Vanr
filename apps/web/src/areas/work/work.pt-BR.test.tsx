@@ -51,7 +51,18 @@ test("the calendar and the routines, in Portuguese", async () => {
   expect(dialog.getByRole("combobox", { name: "Repete" }).textContent).toBe("Não repete");
   await app.user.click(dialog.getByRole("button", { name: "Cancelar" }));
 
-  await app.user.click(screen.getByRole("link", { name: "Rotinas" }));
+  // The routines sit in the Sectors place: its rail button, then the routines in its column.
+  await app.user.click(
+    within(screen.getByRole("navigation", { name: "Áreas" })).getByRole("link", { name: "Setores" }),
+  );
+  await app.user.click(
+    await within(screen.getByRole("complementary", { name: "Barra do espaço de trabalho" })).findByRole(
+      "link",
+      {
+        name: "Rotinas",
+      },
+    ),
+  );
   await screen.findByRole("heading", { level: 1, name: "Rotinas" });
   const digest = within(screen.getByRole("article", { name: "Morning digest" }));
   expect(digest.getByText("Todo dia às 09:00")).toBeDefined();

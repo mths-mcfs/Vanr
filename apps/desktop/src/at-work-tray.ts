@@ -1413,7 +1413,7 @@ function safeLabel(raw: string, maxChars = 60): string {
 }
 
 /**
- * The decisions badge, as the web rail and sidebar draw it (`apps/web/src/frame/Sidebar.tsx`): "99+" past
+ * The decisions badge, as the web rail draws it on its Decisions place (`apps/web/src/frame/Rail.tsx`): "99+" past
  * 99, "N+" for a lower bound, "…" for an unchecked queue, and null when nothing waits.
  */
 export function formatDecisionBadge(decisions: AtWorkDecisionCount | null | undefined): string | null {
