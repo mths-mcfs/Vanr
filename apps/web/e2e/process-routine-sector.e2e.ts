@@ -68,11 +68,8 @@ test.describe("processes, routines and the sector kill switch", () => {
 
     // 1. A sector made in the hub opens on its own page, and shows in the hub and on the home's pulse.
     await page.goto(`${home}/sectors`);
-    await page
-      .getByRole("button", { name: t("sectors", "list.create") })
-      .first()
-      .click();
-    const create = page.getByRole("dialog", { name: t("sectors", "create.title") });
+    await page.getByRole("button", { name: t("sectors", "list.create") }).click();
+    const create = page.getByRole("group", { name: t("sectors", "create.title") });
     await create.getByRole("textbox", { name: t("sectors", "field.name"), exact: true }).fill(SECTOR);
     await create
       .getByRole("textbox", { name: t("sectors", "field.description") })
@@ -86,8 +83,8 @@ test.describe("processes, routines and the sector kill switch", () => {
     await page.goto(`${home}/sectors`);
     await expect(
       page
-        .getByRole("list", { name: t("sectors", "list.view.active") })
-        .getByRole("article", { name: SECTOR }),
+        .getByRole("list", { name: t("shell", "route.sectors") })
+        .getByRole("link", { name: new RegExp(SECTOR) }),
     ).toBeVisible();
     await page.goto(home);
     await expect(
@@ -298,9 +295,13 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(sectorHead.getByText(t("sectors", "state.paused"), { exact: true }).first()).toBeVisible();
     await expect(sectorHead.getByText(t("sectors", "state.running"), { exact: true })).toHaveCount(0);
 
+    // The hub says it is held in a word on its row; the reason stays on the sector's own page, seen above.
     await page.goto(`${home}/sectors`);
     await expect(
-      page.getByRole("article", { name: SECTOR }).getByText(REASON, { exact: true }),
+      page
+        .getByRole("list", { name: t("shell", "route.sectors") })
+        .getByRole("link", { name: new RegExp(SECTOR) })
+        .getByText(t("sectors", "list.paused"), { exact: true }),
     ).toBeVisible();
     await page.goto(home);
     await expect(
