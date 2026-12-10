@@ -1,34 +1,35 @@
-// One approval: what the agent wants to do, how far the effect reaches (K0 reads, K3 cannot be
-// undone), the exact effect (recipients, the whole text, links with their real destination, the
-// diff), why it asks, and, for whoever the server lets decide, the decision. "Always allow for 30
-// days" shows only when the server says what it would remember. Approving and editing send the hash
-// of the version on screen, so a request that changed meanwhile is never approved blind. Once the
-// approved action ran, the card shows the receipt of what it changed, with undo.
+// One approval as one group: who asks and from where, the action written as what it does and how
+// long is left; then what the person needs to decide (how far it reaches, to whom, the exact text,
+// links with their real destination, the diff) and why it stopped; then the decision, made in place.
+// "Always allow for 30 days" shows only when the server says what it would remember. Approving and
+// editing send the hash of the version on screen, so a request that changed meanwhile is never
+// approved blind. Once the approved action ran, the group shows the receipt of what it changed, with
+// undo. The same group renders on the approvals page and, compact, inside a conversation.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { Approval, EffectClass } from "@vanr/contract";
-import { AgentSigil, Button, Callout, Checkbox, StatusBadge } from "@vanr/ui";
+import type { Approval } from "@vanr/contract";
+import { Button, Group, GroupActions, IdentityRow, Row, SwitchRow } from "@vanr/ui";
+import { GitMerge, type LucideIcon, Rocket, Send, ShieldCheck, Trash2, Undo2, Upload } from "lucide-react";
 import { useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useLookup, useMessages } from "../../../i18n/react.tsx";
+import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useSecondsUntil } from "../../../platform/clock.tsx";
 import { useChannelSubscription } from "../../../realtime/react.tsx";
-import { ActionReceipt } from "../actions/Receipt.tsx";
+import { ReceiptRows } from "../actions/Receipt.tsx";
 import {
-  APPROVAL_BADGE,
+  type Allowance,
   allowanceFor,
   approvalTitle,
   isMisleading,
   ruleText,
-  shortDateTime,
   timeLeft,
   trailText,
 } from "../format.ts";
-import { Block, type Directory, type Me, useOutcome } from "../shared.tsx";
+import { type Directory, Line, type Me, Passage, SourceTile, Trail, useOutcome } from "../shared.tsx";
 import { EditDialog, RejectDialog } from "./Decide.tsx";
 
-const EFFECTS: readonly EffectClass[] = ["K0", "K1", "K2", "K3"];
 /** Refusals that mean the version on screen is no longer the one to decide. */
 const STALE: ReadonlySet<string> = new Set([
   "approval.changed",
@@ -36,62 +37,42 @@ const STALE: ReadonlySet<string> = new Set([
   "approval.gone",
 ]);
 
-/** Four steps, from only reading (K0) to what cannot be undone (K3). */
-function EffectScale({ effect }: { effect: EffectClass }) {
-  const t = useMessages("control");
-  const level = EFFECTS.indexOf(effect);
-  const label = t(`effect.${effect}`);
-  return (
-    <div className="effect-scale" data-effect={effect}>
-      <span className="effect-scale__steps" role="img" aria-label={t("effect.scale", { label })}>
-        {EFFECTS.map((step, index) => (
-          <span key={step} className="effect-scale__step" data-on={index <= level || undefined} />
-        ))}
-      </span>
-      <span className="effect-scale__code" aria-hidden="true">
-        {effect}
-      </span>
-      <span className="effect-scale__label" aria-hidden="true">
-        {label}
-      </span>
-    </div>
-  );
-}
+/** The glyph on the request's tile: what it lets the agent do. */
+const GLYPH: Record<Allowance, LucideIcon> = {
+  send: Send,
+  ship: Rocket,
+  revert: Undo2,
+  merge: GitMerge,
+  release: Upload,
+  removal: Trash2,
+  anything: ShieldCheck,
+};
 
-function EffectPreview({ approval }: { approval: Approval }) {
+/** The exact text that runs, with its links, and the diff of what changes. */
+function EffectPassages({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   const preview = approval.preview;
   const body = preview?.body ?? approval.detail;
+  const links = preview?.links ?? [];
   return (
     <>
-      {preview?.recipients !== undefined && preview.recipients.length > 0 && (
-        <Block label={t("card.to")}>
-          <ul className="control-tags">
-            {preview.recipients.map((recipient) => (
-              <li key={recipient}>{recipient}</li>
-            ))}
-          </ul>
-        </Block>
-      )}
-      {body !== "" && (
-        <Block label={t("card.exact")}>
-          <pre className="control-exact">{body}</pre>
-        </Block>
-      )}
-      {preview?.links !== undefined && preview.links.length > 0 && (
-        <Block label={t("card.links")}>
-          <ul className="control-links">
-            {preview.links.map((link) => (
-              <li key={link} data-misleading={isMisleading(link) || undefined}>
-                <code>{link}</code>
-                {isMisleading(link) && <span className="control-links__warn">{t("card.misleading")}</span>}
-              </li>
-            ))}
-          </ul>
-        </Block>
+      {(body !== "" || links.length > 0) && (
+        <Passage label={t("card.exact")}>
+          {body !== "" && <pre className="control-exact">{body}</pre>}
+          {links.length > 0 && (
+            <ul className="control-links" aria-label={t("card.links")}>
+              {links.map((link) => (
+                <li key={link} data-misleading={isMisleading(link) || undefined}>
+                  <code>{link}</code>
+                  {isMisleading(link) && <span className="control-links__warn">{t("card.misleading")}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </Passage>
       )}
       {preview?.diff !== undefined && preview.diff !== "" && (
-        <Block label={t("card.diff")}>
+        <Passage label={t("card.diff")}>
           <pre className="control-exact control-diff">
             {preview.diff.split("\n").map((line, index) => (
               <span
@@ -105,7 +86,7 @@ function EffectPreview({ approval }: { approval: Approval }) {
               </span>
             ))}
           </pre>
-        </Block>
+        </Passage>
       )}
     </>
   );
@@ -120,7 +101,8 @@ const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | nu
     : null;
 };
 
-function WhyGate({ approval }: { approval: Approval }) {
+/** Why it stopped for a person: the gate's reason, or the command reader's, and the run's risk flags. */
+function WhyStopped({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   const lookup = useLookup("control");
   const policy = commandPolicyOf(approval.params);
@@ -134,22 +116,21 @@ function WhyGate({ approval }: { approval: Approval }) {
     : [approval.gateReason === null ? undefined : lookup(`gate.${approval.gateReason}`)].filter(
         (text) => text !== undefined,
       );
-  if (reasons.length === 0 && approval.flags.length === 0) return null;
   return (
-    <Block label={t("card.whyGate")}>
-      {reasons.map((reason) => (
-        <p key={reason}>{reason}</p>
-      ))}
-      {approval.flags.length > 0 && (
-        <ul className="control-flags">
-          {approval.flags.map((flag) => (
-            <li key={`${flag.flag}:${flag.source}`} data-flag={flag.flag}>
-              {t("card.flag", { flag: t(`flag.${flag.flag}`), source: flag.source })}
-            </li>
-          ))}
-        </ul>
+    <>
+      {reasons.length > 0 && (
+        <Row kind="property" className="control-fact" title={t("card.stopped")} value={reasons.join(" ")} />
       )}
-    </Block>
+      {approval.flags.map((flag) => (
+        <Row
+          key={`${flag.flag}:${flag.source}`}
+          kind="property"
+          className="control-fact"
+          title={t(`flag.${flag.flag}`)}
+          value={flag.source}
+        />
+      ))}
+    </>
   );
 }
 
@@ -170,6 +151,7 @@ export function ApprovalCard({
   const t = useMessages("control");
   const lookup = useLookup("control");
   const { locale } = useLocale();
+  const ago = useRelativeTime();
   const outcome = useOutcome();
   const client = useVanrClient();
   const queryClient = useQueryClient();
@@ -177,8 +159,11 @@ export function ApprovalCard({
   // The version the edit started from: its fields and its hash go together, so a request that changed while
   // the dialog was open is refused by the server instead of approved with fields the person never saw.
   const [editing, setEditing] = useState<Approval | null>(null);
-  // The rule the person ticked "always allow" for: a request whose rule changed since asks for a new tick.
+  // The rule the person switched "always allow" on for: a request whose rule changed since asks again.
   const [remember, setRemember] = useState<string | null>(null);
+  const sectorId = approval.sectorId ?? null;
+  const sectors = useApiQuery("listSectors", { workspaceId }, { enabled: sectorId !== null });
+  const sector = sectorId === null ? undefined : sectors.data?.find((each) => each.id === sectorId);
   const title = approvalTitle(approval, lookup);
   const expiresAt = Date.parse(approval.expiresAt);
   const secondsLeft = useSecondsUntil(approval.status === "pending" ? expiresAt : undefined);
@@ -204,7 +189,7 @@ export function ApprovalCard({
   });
   const reject = useApiMutation("rejectApproval", { invalidates: () => changed(false) });
   const busy = approve.isPending || edit.isPending || reject.isPending;
-  // "Remember" goes with the decision only while its box is on screen and ticked for the rule it shows.
+  // "Remember" goes with the decision only while its switch is on screen and on for the rule it shows.
   const remembering = remember !== null && remember === approval.rememberLabel;
   /** A refused decision shows the request as it is now, to look at again; nothing is sent again. */
   const failed = (error: unknown) => {
@@ -228,7 +213,7 @@ export function ApprovalCard({
         onSuccess: () => outcome.done(t(remembering ? "toast.remembered" : "toast.approved")),
       },
     );
-  // An edited request is approved once and never remembered: the rule the box showed was the unedited
+  // An edited request is approved once and never remembered: the rule the switch showed was the unedited
   // request's, and the edit can change what it would cover (another recipient, another address).
   const onEdit = (from: Approval, input: Record<string, unknown>) =>
     edit.mutate(
@@ -258,88 +243,126 @@ export function ApprovalCard({
       },
     );
 
-  const status = t(`status.${approval.status}`);
+  const status = t(`status.${lapsed ? "expired" : approval.status}`);
   const decider = directory.personName(approval.deciderUserId);
+  const when = ago(approval.createdAt);
+  const recipients = approval.preview?.recipients ?? [];
+  // The way back to the conversation and the trail; while it waits they come before the decision, so
+  // the decision ends the group. A trail that only says who asked repeats the identity row.
+  const tail = (
+    <>
+      {readable && approval.channelId !== null && (
+        <ConversationRow workspaceId={workspaceId} approval={approval} />
+      )}
+      {approval.trail.length > (pending ? 1 : 0) && (
+        <Trail
+          label={t("card.trail")}
+          entries={approval.trail.map((entry) => ({
+            at: entry.at,
+            text: trailText(entry, "approval", lookup),
+          }))}
+        />
+      )}
+    </>
+  );
   return (
-    <article
-      className="approval"
-      data-status={approval.status}
-      data-effect={approval.effect ?? undefined}
-      aria-label={title}
-    >
-      <header className="approval__head">
-        <AgentSigil agentId={approval.agentId} name="" aria-hidden="true" size="sm" />
-        <span className="approval__asks">
-          {t("card.asks", { agent: directory.agentName(approval.agentId) })}
-        </span>
-        <time className="approval__when" dateTime={approval.createdAt}>
-          {shortDateTime(approval.createdAt, locale)}
-        </time>
-        <StatusBadge status={APPROVAL_BADGE[approval.status]} label={status} />
-      </header>
-      <h3 className="approval__title">{title}</h3>
-      {approval.effect !== null && <EffectScale effect={approval.effect} />}
-      <EffectPreview approval={approval} />
-      {approval.edited && <p className="control-note">{t("card.edited")}</p>}
-      {approval.why !== "" && (
-        <Block label={t("card.why")}>
-          <p>{approval.why}</p>
-        </Block>
-      )}
-      {pending && <WhyGate approval={approval} />}
-      {deciding && approval.rememberLabel !== null && (
-        <div className="approval__remember">
-          <Checkbox
-            checked={remembering}
-            disabled={busy}
-            onCheckedChange={(next) => setRemember(next === true ? approval.rememberLabel : null)}
-            label={t("remember.label")}
-            hint={`${ruleText(approval.tool, approval.rememberLabel, lookup)}. ${t("remember.help")}`}
+    <Group role="article" aria-label={title} className="control-item" data-status={approval.status}>
+      <IdentityRow
+        tile={
+          <SourceTile
+            agentId={approval.agentId}
+            sectorId={sector?.id}
+            icon={GLYPH[allowanceFor(approval.tool)]}
           />
-        </div>
+        }
+        name={title}
+        nameAs="h3"
+        description={
+          sector === undefined
+            ? t("card.fromAgent", { agent: directory.agentName(approval.agentId), when })
+            : t("card.fromSector", { sector: sector.name, when })
+        }
+        value={
+          pending
+            ? t("card.timeLeft", {
+                time: timeLeft(approval.expiresAt, expiresAt - secondsLeft * 1000, locale),
+              })
+            : status
+        }
+        valueTone={deciding ? "decision" : "muted"}
+      />
+      {approval.effect !== null && (
+        <Row
+          kind="property"
+          className="control-fact"
+          title={t("card.reach")}
+          value={t(`effect.${approval.effect}`)}
+          valueTone={approval.effect === "K3" ? "strong" : "muted"}
+        />
       )}
+      {recipients.length > 0 && (
+        <Row kind="property" className="control-fact" title={t("card.to")} value={recipients.join(", ")} />
+      )}
+      <EffectPassages approval={approval} />
+      {approval.why !== "" && (
+        <Row kind="property" className="control-fact" title={t("card.why")} value={approval.why} />
+      )}
+      {pending && <WhyStopped approval={approval} />}
+      {approval.edited && <Line>{t("card.edited")}</Line>}
+      {deciding && approval.rememberLabel !== null && (
+        <SwitchRow
+          title={t("remember.label")}
+          // The rule's scope, unless it is just what the title already names.
+          detail={
+            title.includes(approval.rememberLabel)
+              ? undefined
+              : ruleText(approval.tool, approval.rememberLabel, lookup)
+          }
+          checked={remembering}
+          disabled={busy}
+          onCheckedChange={(next) => setRemember(next ? approval.rememberLabel : null)}
+        />
+      )}
+      {pending && tail}
       {pending &&
         (approval.decidable ? (
-          <div className="approval__actions">
-            <span className="approval__left">
-              {t("card.timeLeft", {
-                time: timeLeft(approval.expiresAt, expiresAt - secondsLeft * 1000, locale),
-              })}
-            </span>
-            <Button variant="ghost" disabled={busy} onClick={() => setRejecting(true)}>
+          <GroupActions>
+            <Button variant="quiet" disabled={busy} onClick={() => setRejecting(true)}>
               {t("action.reject")}
             </Button>
             {approval.editable.length > 0 && approval.input !== null && (
-              <Button variant="secondary" disabled={busy} onClick={() => setEditing(approval)}>
+              <Button variant="quiet" disabled={busy} onClick={() => setEditing(approval)}>
                 {t("action.edit")}
               </Button>
             )}
-            <Button
-              variant={approval.effect === "K3" ? "danger" : "primary"}
-              loading={approve.isPending}
-              disabled={busy}
-              onClick={onApprove}
-            >
+            <Button variant="primary" loading={approve.isPending} disabled={busy} onClick={onApprove}>
               {t(`allow.${allowanceFor(approval.tool)}`)}
             </Button>
-          </div>
+          </GroupActions>
         ) : (
-          <p className="control-note">
+          <Line>
             {directory.isMember(approval.ownerUserId)
               ? t("card.waitingFor", { name: directory.personName(approval.ownerUserId) })
               : t("card.waitingAdmin")}
-          </p>
+          </Line>
         ))}
       {(approval.status === "approved" || approval.status === "rejected") && (
-        <p className="control-note">
-          {approval.reason !== null && approval.reason !== ""
-            ? t("card.decidedByReason", { status, name: decider, reason: approval.reason })
-            : t("card.decidedBy", { status, name: decider })}
-        </p>
+        <Line tone={approval.result?.ok === false ? "danger" : undefined}>
+          <span>
+            {approval.reason !== null && approval.reason !== ""
+              ? t("card.decidedByReason", { status, name: decider, reason: approval.reason })
+              : t("card.decidedBy", { status, name: decider })}
+          </span>
+          {approval.status === "approved" && (
+            <>
+              {" "}
+              <Result approval={approval} />
+            </>
+          )}
+        </Line>
       )}
-      {approval.status === "approved" && <Result approval={approval} />}
-      {(approval.status === "expired" || lapsed) && <p className="control-note">{t("card.expired")}</p>}
-      {approval.status === "canceled" && <p className="control-note">{t("card.canceled")}</p>}
+      {(approval.status === "expired" || lapsed) && <Line>{t("card.expired")}</Line>}
+      {approval.status === "canceled" && <Line>{t("card.canceled")}</Line>}
       {approval.status === "approved" &&
         approval.appliedAt !== null &&
         readable &&
@@ -353,23 +376,7 @@ export function ApprovalCard({
             directory={directory}
           />
         )}
-      <footer className="approval__foot">
-        <details className="control-trail">
-          <summary>{t("card.trail")}</summary>
-          <ol>
-            {approval.trail.map((entry, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a trail only grows at its end
-              <li key={index}>
-                <time dateTime={entry.at}>{shortDateTime(entry.at, locale)}</time>{" "}
-                {trailText(entry, "approval", lookup)}
-              </li>
-            ))}
-          </ol>
-        </details>
-        {readable && approval.channelId !== null && (
-          <ConversationLink workspaceId={workspaceId} approval={approval} />
-        )}
-      </footer>
+      {!pending && tail}
       {/* A request someone else decided, or that ran out of time, takes its open dialog with it. */}
       {deciding && rejecting && (
         <RejectDialog busy={reject.isPending} onReject={onReject} onClose={() => setRejecting(false)} />
@@ -383,46 +390,34 @@ export function ApprovalCard({
           onClose={() => setEditing(null)}
         />
       )}
-    </article>
+    </Group>
   );
 }
 
+/** What came of an approved request, after who approved it on the same line. */
 function Result({ approval }: { approval: Approval }) {
   const t = useMessages("control");
-  if (approval.result === null) return <p className="approval__result">{t("result.running")}</p>;
+  if (approval.result === null) return <span>{t("result.running")}</span>;
   // A success's text is the tool's answer to the model (English, with ids); a failure's is its reason.
-  if (approval.result.ok)
-    return (
-      <p className="approval__result" data-ok="true">
-        {t("result.done")}
-      </p>
-    );
+  if (approval.result.ok) return <span>{t("result.done")}</span>;
   return (
-    <Callout tone="danger" className="approval__result">
+    <span>
       {approval.result.text === ""
         ? t("result.failed")
         : t("result.failedWith", { text: approval.result.text })}
-    </Callout>
+    </span>
   );
 }
 
-function ConversationLink({ workspaceId, approval }: { workspaceId: string; approval: Approval }) {
+function ConversationRow({ workspaceId, approval }: { workspaceId: string; approval: Approval }) {
   const t = useMessages("control");
-  if (approval.threadId !== null)
-    return (
-      <AppLink className="app-link" route="thread" params={{ workspaceId, threadId: approval.threadId }}>
-        {t("card.conversation")}
-      </AppLink>
+  const link =
+    approval.threadId !== null ? (
+      <AppLink route="thread" params={{ workspaceId, threadId: approval.threadId }} />
+    ) : (
+      <AppLink route="channel" params={{ workspaceId, channelId: approval.channelId ?? "" }} />
     );
-  return (
-    <AppLink
-      className="app-link"
-      route="channel"
-      params={{ workspaceId, channelId: approval.channelId ?? "" }}
-    >
-      {t("card.conversation")}
-    </AppLink>
-  );
+  return <Row kind="property" title={t("card.conversation")} link={link} />;
 }
 
 /** What the approved run changed: its answer carries the receipt, found by the run. */
@@ -448,5 +443,5 @@ function RunReceipt({
   );
   const answer = messages.data?.find((message) => message.runId === runId && message.actions.length > 0);
   if (answer === undefined) return null;
-  return <ActionReceipt workspaceId={workspaceId} message={answer} me={me} directory={directory} />;
+  return <ReceiptRows workspaceId={workspaceId} message={answer} me={me} directory={directory} />;
 }
