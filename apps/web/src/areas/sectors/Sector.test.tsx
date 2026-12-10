@@ -411,22 +411,31 @@ describe("how a sector runs", () => {
     revokedAt: null,
   });
 
-  test("the lead sets the model and the effort, and sees the credential and runner without changing them", async () => {
+  test("the lead sets the model and the effort, and sees credential, runner and concurrency without changing them", async () => {
     const { server, sectors } = setup();
     const print = sectors.sectors[0];
     if (print === undefined) throw new Error("no Print");
-    print.executionProfile = { credentialId: "cred_print", runnerId: "rnr_studio", maxTokens: 4000 };
+    print.executionProfile = {
+      credentialId: "cred_print",
+      runnerId: "rnr_studio",
+      maxTokens: 4000,
+      maxConcurrency: 12,
+    };
     const app = await renderApp({ path: SETTINGS, signedInAs: "usr_iris", server });
     const profile = within(await screen.findByRole("form", { name: "How it runs" }));
     // The lead never gets a control the server would refuse.
     expect(profile.queryByRole("combobox", { name: /Credential/ }) === null).toBe(true);
     expect(profile.queryByRole("combobox", { name: /Runner/ }) === null).toBe(true);
-    const summary = within(profile.getByLabelText("Credential and runner"));
+    expect(profile.queryByRole("textbox", { name: /Max parallel subagents/ }) === null).toBe(true);
+    const summary = within(profile.getByLabelText("Credential, runner and concurrency"));
     expect(await summary.findByText("Studio Mac")).toBeDefined();
     // Only an admin may list the workspace's credentials: the lead is told one is set, never asks for the list.
     expect(summary.getByText("One granted to the sector")).toBeDefined();
+    expect(summary.getByText("12")).toBeDefined();
     expect(server.calls.filter((call) => call.method === "listCredentials")).toEqual([]);
-    expect(profile.getByText("Only a workspace admin sets the credential and the runner.")).toBeDefined();
+    expect(
+      profile.getByText("Only a workspace admin sets the credential, runner and concurrency limit."),
+    ).toBeDefined();
 
     await chooseOption(app, profile.getByRole("combobox", { name: /^Model/ }), "Claude Opus 5.5");
     await chooseOption(app, profile.getByRole("combobox", { name: /^Effort/ }), "High");
@@ -438,10 +447,19 @@ describe("how a sector runs", () => {
         maxTokens: 4000,
         credentialId: "cred_print",
         runnerId: "rnr_studio",
+        maxConcurrency: 12,
       }),
     );
     const sent = server.calls.find((call) => call.method === "updateSector")?.params.executionProfile;
     expect(sent).toEqual({ model: "claude-opus-5-5", effort: "high", maxTokens: 4000 });
+  });
+
+  test("the lead sees the default concurrency when unset", async () => {
+    const { server } = setup();
+    await renderApp({ path: SETTINGS, signedInAs: "usr_iris", server });
+    const profile = within(await screen.findByRole("form", { name: "How it runs" }));
+    const summary = within(profile.getByLabelText("Credential, runner and concurrency"));
+    expect(summary.getByText("Default (8)")).toBeDefined();
   });
 
   test("an admin picks the credential and the runner among the ones granted to the sector to use", async () => {
@@ -453,9 +471,10 @@ describe("how a sector runs", () => {
     );
     const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
     const profile = within(await screen.findByRole("form", { name: "How it runs" }));
-    expect(profile.queryByText("Only a workspace admin sets the credential and the runner.") === null).toBe(
-      true,
-    );
+    expect(
+      profile.queryByText("Only a workspace admin sets the credential, runner and concurrency limit.") ===
+        null,
+    ).toBe(true);
     const runner = profile.getByRole("combobox", { name: /^Runner/ });
     await app.user.click(runner);
     // Granted only to read: the server would refuse it.
@@ -501,5 +520,46 @@ describe("how a sector runs", () => {
     await chooseOption(again, profile.getByRole("combobox", { name: /^Runner/ }), "None");
     await again.user.click(profile.getByRole("button", { name: "Save how it runs" }));
     await waitFor(() => expect(print.executionProfile).toEqual({}));
+  });
+
+  test("an admin sets, preserves, validates, and clears max parallel subagents", async () => {
+    const { server, sectors } = setup();
+    const print = sectors.sectors[0];
+    if (print === undefined) throw new Error("no Print");
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const profile = within(await screen.findByRole("form", { name: "How it runs" }));
+    const field = profile.getByRole("textbox", { name: "Max parallel subagents" });
+    const save = () => profile.getByRole("button", { name: "Save how it runs" });
+    expect((field as HTMLInputElement).value).toBe("");
+    expect(save().hasAttribute("disabled")).toBe(true);
+
+    // Out of range values show an error and block saving.
+    await app.user.type(field, "51");
+    expect(profile.getByText("Write a whole number from 1 to 50, or leave it blank.")).toBeDefined();
+    expect(save().hasAttribute("disabled")).toBe(true);
+
+    await app.user.clear(field);
+    await app.user.type(field, "16");
+    await app.user.click(save());
+    await waitFor(() => expect(print.executionProfile).toEqual({ maxConcurrency: 16 }));
+    expect(
+      server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
+    ).toEqual({ maxConcurrency: 16 });
+
+    // Editing another profile field without touching maxConcurrency leaves it out of the patch and preserves it.
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Effort/ }), "High");
+    await app.user.click(save());
+    await waitFor(() => expect(print.executionProfile).toEqual({ effort: "high", maxConcurrency: 16 }));
+    expect(
+      server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
+    ).toEqual({ effort: "high" });
+
+    // Clearing the field sends null so the sector returns to the default (8).
+    await app.user.clear(field);
+    await app.user.click(save());
+    await waitFor(() => expect(print.executionProfile).toEqual({ effort: "high" }));
+    expect(
+      server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
+    ).toEqual({ effort: "high", maxConcurrency: null });
   });
 });

@@ -193,6 +193,8 @@ function RunView({ workspaceId, processId, runId }: Ids) {
         onOpen={(id) => setOpened({ kind: "step", id })}
       />
 
+      <FanOutBreakdowns steps={list} stepOf={stepOf} />
+
       {run.wouldDo !== null ? (
         <WouldWrite writes={run.wouldDo} />
       ) : (
@@ -224,10 +226,16 @@ function RunView({ workspaceId, processId, runId }: Ids) {
               </DrawerClose>
             </div>
             {opened.kind === "input" && <JsonView value={run.input} label={t("run.input")} />}
-            {opened.kind === "output" && <JsonView value={run.output} label={t("run.output")} />}
+            {opened.kind === "output" && (
+              <JsonView value={stripInternal(run.output)} label={t("run.output")} />
+            )}
             {opened.kind === "log" && (
               <JsonView
-                value={{ error: run.error, errorCode: run.errorCode, steps: list }}
+                value={{
+                  error: run.error,
+                  errorCode: run.errorCode,
+                  steps: list.map((step) => ({ ...step, output: stripInternal(step.output) })),
+                }}
                 label={t("run.log")}
               />
             )}
@@ -458,6 +466,17 @@ function StepRow({
         const answer = step.output?.outcome;
         if (step.kind === "wait_decision" && typeof answer === "string" && answer !== "")
           return t("run.step.answered", { answer: answerLabel(answer) });
+        if (step.kind === "fan_out") {
+          const fanOut = parseFanOutOutput(step.output);
+          if (fanOut !== null)
+            return fanOut.failed > 0
+              ? t("run.fanOut.countsFailed", {
+                  succeeded: fanOut.succeeded,
+                  failed: fanOut.failed,
+                  total: fanOut.total,
+                })
+              : t("run.fanOut.counts", { succeeded: fanOut.succeeded, total: fanOut.total });
+        }
         const kind = STEP_KINDS.find((each) => each === step.kind);
         return kind === undefined ? t("step.status.succeeded") : t(`run.step.did.${kind}`);
       }
@@ -479,6 +498,142 @@ function StepRow({
   );
 }
 
+const INTERNAL_KEYS = new Set(["_risk", "_progress"]);
+
+/** Strips server-internal provenance and checkpoint fields so the UI never displays them. */
+function stripInternal(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripInternal);
+  if (typeof value !== "object" || value === null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (INTERNAL_KEYS.has(key)) continue;
+    out[key] = stripInternal(entry);
+  }
+  return out;
+}
+
+type ParsedFanOutItem = {
+  id: string;
+  role?: string;
+  status: "succeeded" | "failed";
+  output?: string;
+  error?: string;
+};
+
+type ParsedFanOut = {
+  mode: "map" | "orchestrate";
+  total: number;
+  succeeded: number;
+  failed: number;
+  items: ParsedFanOutItem[];
+  summary?: string;
+};
+
+/** Reads the public fields of a `fan_out` step output (`worker-loop.ts`), ignoring `_risk` and `_progress`. */
+function parseFanOutOutput(output: Record<string, unknown> | null): ParsedFanOut | null {
+  if (output === null || !Array.isArray(output.items)) return null;
+  if (
+    typeof output.total !== "number" ||
+    typeof output.succeeded !== "number" ||
+    typeof output.failed !== "number"
+  )
+    return null;
+  const items: ParsedFanOutItem[] = [];
+  for (const entry of output.items) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.id !== "string" || (record.status !== "succeeded" && record.status !== "failed"))
+      continue;
+    items.push({
+      id: record.id,
+      ...(typeof record.role === "string" && record.role !== "" ? { role: record.role } : {}),
+      status: record.status,
+      ...(typeof record.output === "string" ? { output: record.output } : {}),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+    });
+  }
+  return {
+    mode: output.mode === "orchestrate" ? "orchestrate" : "map",
+    total: output.total,
+    succeeded: output.succeeded,
+    failed: output.failed,
+    items,
+    ...(typeof output.summary === "string" && output.summary.trim() !== ""
+      ? { summary: output.summary }
+      : {}),
+  };
+}
+
+/** Parallel subagent counts, optional summary, and per-item results for a `fan_out` step. */
+function FanOutDetails({ fanOut }: { fanOut: ParsedFanOut }) {
+  const t = useMessages("processes");
+  return (
+    <>
+      <Row
+        kind="property"
+        title={t(`run.fanOut.mode.${fanOut.mode}`)}
+        value={t("run.fanOut.summaryCounts", {
+          succeeded: fanOut.succeeded,
+          failed: fanOut.failed,
+          total: fanOut.total,
+        })}
+      />
+      {fanOut.summary !== undefined && (
+        <div className="processes__field-row">
+          <p className="processes__timeline-name">{t("run.fanOut.summary")}</p>
+          <p className="processes__meta">{fanOut.summary}</p>
+        </div>
+      )}
+      <ul className="processes__step-rows" aria-label={t("run.fanOut.items")}>
+        {fanOut.items.map((item) => (
+          <li key={item.id} className="processes__field-row">
+            <div className="processes__timeline-item" data-status={item.status}>
+              <p>
+                <span className="processes__timeline-name">
+                  {item.role ? `${item.id} · ${item.role}` : item.id}
+                </span>{" "}
+                <span className="processes__timeline-status">{t(`run.fanOut.item.${item.status}`)}</span>
+              </p>
+              {item.status === "succeeded" && item.output !== undefined && item.output !== "" && (
+                <p className="processes__meta">{item.output}</p>
+              )}
+              {item.status === "failed" && item.error !== undefined && item.error !== "" && (
+                <p className="processes__error">{item.error}</p>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/** One breakdown group per completed `fan_out` step on the run page. */
+function FanOutBreakdowns({
+  steps,
+  stepOf,
+}: {
+  steps: readonly ProcessRunStep[];
+  stepOf: (id: string) => ProcessStep | undefined;
+}) {
+  const t = useMessages("processes");
+  const groups = steps.flatMap((step) => {
+    if (step.kind !== "fan_out") return [];
+    const fanOut = parseFanOutOutput(step.output);
+    return fanOut === null ? [] : [{ step, fanOut }];
+  });
+  if (groups.length === 0) return null;
+  return (
+    <>
+      {groups.map(({ step, fanOut }) => (
+        <Group key={step.id} label={t("run.fanOut.title", { step: stepName(step, stepOf) })} list={false}>
+          <FanOutDetails fanOut={fanOut} />
+        </Group>
+      ))}
+    </>
+  );
+}
+
 /** A step's full record in the drawer: its error, its decision and everything it gave back. */
 function StepRecord({
   workspaceId,
@@ -490,6 +645,7 @@ function StepRecord({
   name: string;
 }) {
   const t = useMessages("processes");
+  const fanOut = step.kind === "fan_out" ? parseFanOutOutput(step.output) : null;
   return (
     <>
       {step.error !== null && <p className="process-run__drawer-error">{step.error}</p>}
@@ -502,7 +658,10 @@ function StepRecord({
           {t("run.decision.open")}
         </AppLink>
       )}
-      {step.output !== null && <JsonView value={step.output} label={t("run.step.drawer", { step: name })} />}
+      {fanOut !== null && <FanOutDetails fanOut={fanOut} />}
+      {step.output !== null && (
+        <JsonView value={stripInternal(step.output)} label={t("run.step.drawer", { step: name })} />
+      )}
     </>
   );
 }

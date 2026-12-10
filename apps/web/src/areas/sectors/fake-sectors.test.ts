@@ -288,17 +288,24 @@ export class FakeSectors {
 
   /**
    * The profile a write leaves, as `nextProfile` on the server: model, fast model, effort and tokens are replaced as
-   * sent; the credential and runner are an admin's (403 otherwise), kept when left out, cleared by null, and refused
-   * unless a live grant of the sector lets it use them (400 `sector.not_granted`).
+   * sent; the credential, runner and concurrency limit are an admin's (403 otherwise), kept when left out, cleared
+   * by null, and credential/runner are refused unless a live grant of the sector lets it use them (400
+   * `sector.not_granted`).
    */
   private profile(
     row: T.Sector,
     asked: T.SectorExecutionProfile,
     admin: boolean,
   ): T.SectorExecutionProfile | FilesReply {
-    const { credentialId, runnerId, ...rest } = asked;
-    if ((credentialId !== undefined || runnerId !== undefined) && !admin)
-      return fail(403, "forbidden", "Only an admin sets a sector's credential and runner");
+    const { credentialId, runnerId, maxConcurrency, ...rest } = asked;
+    if ((credentialId !== undefined || runnerId !== undefined || maxConcurrency !== undefined) && !admin)
+      return fail(403, "forbidden", "Only an admin sets a sector's credential, runner and concurrency limit");
+    if (
+      maxConcurrency !== undefined &&
+      maxConcurrency !== null &&
+      (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 50)
+    )
+      return fail(400, "invalid_request", "maxConcurrency must be an integer between 1 and 50");
     const uses = (kind: "credential" | "runner", id: string) =>
       this.grants.some(
         (each) =>
@@ -317,7 +324,13 @@ export class FakeSectors {
     }
     const credential = credentialId === undefined ? row.executionProfile.credentialId : credentialId;
     const runner = runnerId === undefined ? row.executionProfile.runnerId : runnerId;
-    return { ...rest, ...(credential && { credentialId: credential }), ...(runner && { runnerId: runner }) };
+    const concurrency = maxConcurrency === undefined ? row.executionProfile.maxConcurrency : maxConcurrency;
+    return {
+      ...rest,
+      ...(credential && { credentialId: credential }),
+      ...(runner && { runnerId: runner }),
+      ...(concurrency != null && { maxConcurrency: concurrency }),
+    };
   }
 
   private shown(scope: Scope, row: T.Sector): T.Sector {

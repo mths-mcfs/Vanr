@@ -316,4 +316,97 @@ describe("a process run", () => {
     expect(await screen.findByRole("menuitem", { name: "Log" })).toBeDefined();
     expect(screen.queryByRole("menuitem", { name: "Cancel run" }) === null).toBe(true);
   });
+
+  test("a fan_out step renders parallel subagent counts, items, summary, and hides internal metadata", async () => {
+    const { app } = await openRun((fake) => {
+      const spec = {
+        version: 1 as const,
+        name: "Pay supplier invoices",
+        triggers: [{ kind: "manual" as const }],
+        entry: "fan",
+        steps: [
+          {
+            id: "fan",
+            kind: "fan_out" as const,
+            title: "Audit accounts",
+            config: { mode: "map" as const, itemsPath: "input.items", instructions: "Audit each account." },
+          },
+        ],
+        edges: [],
+      };
+      const published = fake.versions.at(-1);
+      if (published !== undefined) published.spec = spec;
+      const fanOutOutput = {
+        mode: "map",
+        total: 3,
+        succeeded: 2,
+        failed: 1,
+        costUsd: 0.0042,
+        summary: "Two accounts passed; Gamma timed out.",
+        items: [
+          { id: "Alpha", status: "succeeded", output: "Alpha clean", turns: 1, costUsd: 0.0014 },
+          {
+            id: "Beta",
+            role: "Compliance",
+            status: "succeeded",
+            output: "Beta approved",
+            turns: 2,
+            costUsd: 0.0018,
+          },
+          { id: "Gamma", status: "failed", error: "Upstream timeout", turns: 1, costUsd: 0.001 },
+        ],
+        _risk: { readExternal: true, readPrivate: true },
+        _progress: { inFlight: false, completed: {}, recordedCostUsd: 0.0042 },
+      };
+      fake.runs = [
+        run("run_1", {
+          status: "succeeded",
+          finishedAt: "2026-11-10T09:00:20.000Z",
+          output: fanOutOutput,
+        }),
+      ];
+      fake.steps = [
+        runStep("st_fan", "fan", {
+          kind: "fan_out",
+          status: "succeeded",
+          startedAt: "2026-11-10T09:00:00.000Z",
+          finishedAt: "2026-11-10T09:00:20.000Z",
+          output: fanOutOutput,
+        }),
+      ];
+    });
+
+    const stepButton = await screen.findByRole("button", { name: /Audit accounts/ });
+    expect(within(stepButton).getByText("2/3 succeeded · 1 failed")).toBeDefined();
+
+    const breakdown = within(await screen.findByRole("group", { name: "Subagents: Audit accounts" }));
+    expect(breakdown.getByText("Parallel map")).toBeDefined();
+    expect(breakdown.getByText("2/3 succeeded · 1 failed")).toBeDefined();
+    expect(breakdown.getByText("Two accounts passed; Gamma timed out.")).toBeDefined();
+
+    const items = within(breakdown.getByRole("list", { name: "Subagent results" }));
+    expect(items.getByText("Alpha")).toBeDefined();
+    expect(items.getByText("Alpha clean")).toBeDefined();
+    expect(items.getByText("Beta · Compliance")).toBeDefined();
+    expect(items.getByText("Beta approved")).toBeDefined();
+    expect(items.getByText("Gamma")).toBeDefined();
+    expect(items.getByText("Upstream timeout")).toBeDefined();
+
+    // Opening the step drawer and raw output drawer must never leak internal `_risk` or `_progress`.
+    await app.user.click(stepButton);
+    const stepDrawer = within(await screen.findByRole("dialog", { name: "What Audit accounts did" }));
+    expect(stepDrawer.getByText("Alpha clean")).toBeDefined();
+    const stepJson = stepDrawer.getByRole("figure").textContent ?? "";
+    expect(stepJson).toContain('"Alpha"');
+    expect(stepJson).not.toContain("_risk");
+    expect(stepJson).not.toContain("_progress");
+    await app.user.click(stepDrawer.getByRole("button", { name: "Close" }));
+
+    await app.user.click(screen.getByRole("button", { name: "More" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Output" }));
+    const outDrawer = within(await screen.findByRole("dialog", { name: "Output" }));
+    const outJson = outDrawer.getByRole("figure", { name: "Output" }).textContent ?? "";
+    expect(outJson).not.toContain("_risk");
+    expect(outJson).not.toContain("_progress");
+  });
 });
