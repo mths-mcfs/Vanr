@@ -1019,6 +1019,71 @@ describe("slots", () => {
     expect(await stepExecute(deps, cfg, r2, "work", 1)).toBe("done");
     expect(ranSecond).toBe(true);
   });
+
+  test("running step re-entry drains after maxConcurrency is lowered while pending steps still back off (O1)", async () => {
+    const drainSector = newId("sec");
+    await deps.db.insert(schema.sectors).values({
+      id: drainSector,
+      workspaceId: ws,
+      name: "Drain",
+      slug: `drain-${drainSector}`,
+      executionProfile: { maxConcurrency: 1 },
+    });
+    const pid = await published(
+      { entry: "work", steps: [code("work", { ok: true })], edges: [] },
+      "PD",
+      drainSector,
+    );
+    await motor.stop();
+
+    const [r1, r2, r3] = [newId("prun"), newId("prun"), newId("prun")];
+    const runRow = (id: string) => ({
+      id,
+      workspaceId: ws,
+      sectorId: drainSector,
+      processId: pid,
+      version: 1,
+      status: "running" as const,
+      mode: "live" as const,
+      trigger: "manual" as const,
+      input: {},
+    });
+    await deps.db.insert(processRuns).values([runRow(r1), runRow(r2), runRow(r3)]);
+    // Two steps were already running before an admin lowered maxConcurrency to 1.
+    await deps.db.insert(processRunSteps).values([
+      {
+        id: newId("pstep"),
+        workspaceId: ws,
+        runId: r1,
+        stepId: "work",
+        attempt: 1,
+        kind: "deterministic_code",
+        status: "running",
+        startedAt: new Date(),
+      },
+      {
+        id: newId("pstep"),
+        workspaceId: ws,
+        runId: r2,
+        stepId: "work",
+        attempt: 1,
+        kind: "deterministic_code",
+        status: "running",
+        startedAt: new Date(),
+      },
+    ]);
+
+    const cfg = { budget, executors, stepsPerSector: MAX_SECTOR_CONCURRENCY } as never;
+    // A third pending run still gets busy while running >= 1.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
+    // Both already-running steps re-enter and complete instead of returning busy forever.
+    expect(await stepExecute(deps, cfg, r1, "work", 1)).toBe("done");
+    // Still 1 running step (r2), so pending r3 keeps backing off.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
+    expect(await stepExecute(deps, cfg, r2, "work", 1)).toBe("done");
+    // Once drained to 0 running, pending r3 is admitted and completes.
+    expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("done");
+  });
 });
 
 // ---- Round 2 regressions ----

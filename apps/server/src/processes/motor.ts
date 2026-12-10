@@ -1385,7 +1385,16 @@ async function claimStep(
       .onConflictDoNothing();
     const row = await stepRow(tx, run.id, step.id, attempt);
     if (!row) return { kind: "gone" };
-    if (row.status !== "pending" && row.status !== "running")
+    if (row.status === "running") {
+      if (row.startedAt) return { kind: "admitted", row };
+      const [claimed] = await tx
+        .update(processRunSteps)
+        .set({ startedAt: at })
+        .where(eq(processRunSteps.id, row.id))
+        .returning();
+      return claimed ? { kind: "admitted", row: claimed } : { kind: "gone" };
+    }
+    if (row.status !== "pending")
       return { kind: "settled", outcome: row.status === "waiting" ? "waiting" : "done" };
 
     const cap = sectorConcurrencyCap(sectorRow.executionProfile, hardCap);
