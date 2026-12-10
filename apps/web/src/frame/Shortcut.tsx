@@ -1,4 +1,4 @@
-// Keyboard shortcut badges: compact inline form for the sidebar (`letter`) and structured `<kbd>`
+// Keyboard shortcut badges: compact inline form for the top bar (`letter`) and structured `<kbd>`
 // chords/sequences (`hotkey`) for the shortcuts dialog.
 import { formatForDisplay, type Hotkey, isHotkeySequence } from "@tanstack/react-hotkeys";
 import { Fragment } from "react";
@@ -19,7 +19,7 @@ function formatStep(step: readonly string[], lowerSingleLetter: boolean): readon
 export function Shortcut(props: ShortcutProps) {
   if ("letter" in props && props.letter !== undefined) {
     return (
-      <span className="side__shortcut" aria-hidden="true">
+      <span className="bar__kbd" aria-hidden="true">
         {MAC ? `⌘${props.letter}` : `Ctrl ${props.letter}`}
       </span>
     );
