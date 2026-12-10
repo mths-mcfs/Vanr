@@ -1,40 +1,55 @@
-// The Connectors section of the settings: the services the workspace can plug in (each with a sign-in
-// on the service, a key, or both), the workspace's own MCP servers, and the GitHub App. A sign-in or an
-// install on another site comes back to this section with its outcome in the address, which is read
-// once, said in a toast and cleared. Only someone who may configure the workspace opens this section.
+// The Connectors section of the settings: each service, own MCP server and GitHub account connected to
+// the workspace is a group of its own (what it is, what it gives, its state, then its facts and what can
+// be done with it), and everything that can be connected but is not yet is one group of rows ending in
+// Connect. A sign-in on the service may need a key, or both. A sign-in or an install on another site
+// comes back to this section with its outcome in the address, which is read once, said in a toast and
+// cleared. Only someone who may configure the workspace opens this section.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Connection, ConnectorDef } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
   Dialog,
   DialogContent,
-  EmptyState,
   Field,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
+  Row,
   useToast,
 } from "@vanr/ui";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  Bug,
+  Code,
+  CreditCard,
+  FileText,
+  GitBranch,
+  type LucideIcon,
+  Plug,
+  SquareKanban,
+} from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
 import { MailReturn } from "./DataSources.tsx";
-import { GitHubApp } from "./GitHub.tsx";
-import { OwnServers } from "./OwnServers.tsx";
+import { useGitHubApp } from "./GitHub.tsx";
+import { useOwnServers } from "./OwnServers.tsx";
 import {
   ADDRESS_MAX,
-  Block,
   comeBackTo,
   isLost,
   KEY_MAX,
   KEY_MIN,
+  Layout,
   leaveFor,
+  MarkTile,
+  type Part,
   PartError,
-  PartLoading,
   SECRET,
   useForgetOnLoss,
   useLatch,
@@ -46,13 +61,18 @@ const CONNECTOR_READS = ["listConnectors", "getConnectorCatalog"] as const;
 export function ConnectorsSection() {
   const { workspaceId } = useRouteParams("settings");
   const [reviewing, setReviewing] = useState<string | null>(null);
+  const offersId = useId();
+  const parts = [
+    useServices(workspaceId, offersId),
+    useOwnServers({ workspaceId, reviewing, onReview: setReviewing, offersId }),
+    useGitHubApp(workspaceId, offersId),
+  ];
   return (
-    <>
-      <ComeBack workspaceId={workspaceId} onServerBack={setReviewing} />
-      <Services workspaceId={workspaceId} />
-      <OwnServers workspaceId={workspaceId} reviewing={reviewing} onReview={setReviewing} />
-      <GitHubApp workspaceId={workspaceId} />
-    </>
+    <Layout
+      parts={parts}
+      offersId={offersId}
+      before={<ComeBack workspaceId={workspaceId} onServerBack={setReviewing} />}
+    />
   );
 }
 
@@ -151,17 +171,30 @@ function ComeBack({
   return null;
 }
 
-/* ---------- the catalog ---------- */
+/* ---------- the services ---------- */
+
+/** A service's mark: GitHub's branch, or what its kind of work looks like. */
+function markOf(def: ConnectorDef): LucideIcon {
+  if (def.id === "github") return GitBranch;
+  if (def.id === "sentry") return Bug;
+  const byCategory: Record<string, LucideIcon> = {
+    dev: Code,
+    work: SquareKanban,
+    docs: FileText,
+    finance: CreditCard,
+  };
+  return byCategory[def.category] ?? Plug;
+}
 
 type Asking = { def: ConnectorDef; again: boolean };
 
-function Services({ workspaceId }: { workspaceId: string }) {
+function useServices(workspaceId: string, offersId: string): Part {
   const t = useMessages("control");
   const { locale } = useLocale();
   const when = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
   const outcome = useOutcome();
   const latch = useLatch();
-  const focus = useReturnFocus();
+  const focus = useReturnFocus(offersId);
   const forget = useForgetOnLoss(workspaceId, CONNECTOR_READS);
   const catalog = useApiQuery("getConnectorCatalog", {});
   const connections = useApiQuery("listConnectors", { workspaceId });
@@ -170,163 +203,13 @@ function Services({ workspaceId }: { workspaceId: string }) {
   const invalidates = () => [{ method: "listConnectors" as const, args: { workspaceId } }];
   const remove = useApiMutation("deleteConnector", { invalidates });
   const widen = useApiMutation("createConnectorScope");
+  const ask = (def: ConnectorDef, again: boolean) => {
+    focus.remember();
+    setAsking({ def, again });
+  };
 
-  let body: ReactNode;
-  if (catalog.isPending || connections.isPending) body = <PartLoading />;
-  else if (catalog.isError || connections.isError)
-    body = (
-      <PartError
-        title={t("svc.failed")}
-        error={catalog.error ?? connections.error}
-        onRetry={() => void Promise.all([catalog.refetch(), connections.refetch()])}
-      />
-    );
-  else if (catalog.data.connectors.length === 0)
-    body = <EmptyState title={t("svc.none")} description={t("svc.noneBody")} />;
-  else {
-    // The server lets a workspace connect a service more than once (a sign-in that stopped working is
-    // not renewed in place, a new one is made): every connection gets its own row and its own controls.
-    const byService = new Map<string, Connection[]>();
-    for (const each of connections.data)
-      byService.set(each.connector, [...(byService.get(each.connector) ?? []), each]);
-    body = (
-      <ul className="wire-list" aria-label={t("svc.title")}>
-        {catalog.data.connectors.flatMap((def) => {
-          const own = byService.get(def.id) ?? [];
-          const connectable = def.available && def.authMethods.length > 0;
-          if (own.length === 0)
-            return [
-              <li key={def.id} className="wire-row" data-state={def.available ? "open" : "later"}>
-                <div className="wire-row__who">
-                  <span className="wire-row__name">{def.label}</span>
-                  <span className="wire-row__what">{def.description}</span>
-                </div>
-                <ServiceState def={def} connection={undefined} />
-                <div className="wire-row__actions">
-                  {connectable && (
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        focus.remember();
-                        setAsking({ def, again: false });
-                      }}
-                    >
-                      {t("svc.connect")}
-                    </Button>
-                  )}
-                </div>
-              </li>,
-            ];
-          const working = own.some((each) => each.status === "active");
-          return own.map((connection) => {
-            // Two connections of one service with the same name are told apart by when they were made.
-            const since = t("svc.since", { date: when.format(new Date(connection.createdAt)) });
-            const base =
-              connection.accountDisplayName ??
-              (own.length > 1 && connection.label === def.label ? since : connection.label);
-            // With more than one connection of the service, each name ends with its place in the list:
-            // two names can't end with the same place, so no two buttons share a name.
-            const who = own.length > 1 ? t("svc.nth", { name: base, n: own.indexOf(connection) + 1 }) : base;
-            return (
-              <li key={connection.id} className="wire-row" data-state={connection.status}>
-                <div className="wire-row__who">
-                  <span className="wire-row__name">{def.label}</span>
-                  <span className="wire-row__what">
-                    {connection.accountDisplayName != null
-                      ? t("svc.account", { account: connection.accountDisplayName })
-                      : own.length > 1
-                        ? since
-                        : def.description}
-                  </span>
-                  {connection.status === "reauth_required" && (
-                    <span className="wire-row__note">
-                      {t("svc.reauthBody")}{" "}
-                      <AppLink
-                        className="app-link"
-                        route="settings"
-                        params={{ workspaceId, section: "access" }}
-                      >
-                        {t("svc.toAccess")}
-                      </AppLink>
-                    </span>
-                  )}
-                  {connection.scopeRequest != null && (
-                    <span className="wire-row__note">
-                      {t("svc.moreAsked", {
-                        scope: connection.scopeRequest.scope,
-                        tool: connection.scopeRequest.tool,
-                      })}
-                    </span>
-                  )}
-                </div>
-                <ServiceState def={def} connection={connection} />
-                <div className="wire-row__actions">
-                  {connection.scopeRequest != null && (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      loading={widen.isPending && widen.variables?.connectorId === connection.id}
-                      disabled={widen.isPending}
-                      onClick={() =>
-                        latch(() =>
-                          widen
-                            .mutateAsync({
-                              workspaceId,
-                              connectorId: connection.id,
-                              body: { nextPath: comeBackTo(workspaceId, "connectors") },
-                            })
-                            .then(
-                              (answer) => leaveFor(answer.consentUrl),
-                              (error: unknown) => {
-                                forget(error);
-                                outcome.failed(error);
-                              },
-                            ),
-                        )
-                      }
-                    >
-                      {t("svc.grantMore")}
-                    </Button>
-                  )}
-                  {connection.status === "reauth_required" && !working && connectable && (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      onClick={() => {
-                        focus.remember();
-                        setAsking({ def, again: true });
-                      }}
-                    >
-                      {t("svc.reconnect")}
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={
-                      own.length > 1
-                        ? t("svc.disconnectOne", { service: def.label, account: who })
-                        : t("svc.disconnectNamed", { service: def.label })
-                    }
-                    onClick={() => {
-                      focus.remember();
-                      setRemoving({ connection, service: def.label });
-                    }}
-                  >
-                    {t("svc.disconnect")}
-                  </Button>
-                </div>
-              </li>
-            );
-          });
-        })}
-      </ul>
-    );
-  }
-
-  return (
-    <Block title={t("svc.title")} lead={t("svc.lead")}>
-      {body}
+  const overlays = (
+    <>
       {asking !== null && (
         <ConnectDialog
           // Another service, or the same one in another workspace, starts a fresh dialog.
@@ -368,20 +251,166 @@ function Services({ workspaceId }: { workspaceId: string }) {
           );
         }}
       />
-    </Block>
+    </>
   );
-}
 
-function ServiceState({ def, connection }: { def: ConnectorDef; connection: Connection | undefined }) {
-  const t = useMessages("control");
-  if (connection === undefined) {
-    if (!def.available) return <Chip>{t("svc.later")}</Chip>;
-    if (def.authMethods.length === 0) return <Chip>{t("svc.builtIn")}</Chip>;
-    return null;
-  }
-  if (connection.status === "reauth_required")
-    return <Chip className="wire-chip--attention">{t("svc.reauth")}</Chip>;
-  return <Chip className="wire-chip--live">{t("svc.connected")}</Chip>;
+  if (catalog.isPending || connections.isPending)
+    return { kind: "services", pending: true, groups: null, offers: [], overlays };
+  if (catalog.isError || connections.isError)
+    return {
+      kind: "services",
+      pending: false,
+      groups: (
+        <PartError
+          title={t("svc.failed")}
+          error={catalog.error ?? connections.error}
+          onRetry={() => void Promise.all([catalog.refetch(), connections.refetch()])}
+        />
+      ),
+      offers: [],
+      overlays,
+    };
+
+  // The server lets a workspace connect a service more than once (a sign-in that stopped working is
+  // not renewed in place, a new one is made): every connection gets its own group and its own controls.
+  const byService = new Map<string, Connection[]>();
+  for (const each of connections.data)
+    byService.set(each.connector, [...(byService.get(each.connector) ?? []), each]);
+
+  const groups = catalog.data.connectors.flatMap((def) => {
+    const own = byService.get(def.id) ?? [];
+    const connectable = def.available && def.authMethods.length > 0;
+    const working = own.some((each) => each.status === "active");
+    return own.map((connection) => {
+      // Two connections of one service with the same name are told apart by when they were made.
+      const since = t("svc.since", { date: when.format(new Date(connection.createdAt)) });
+      const base =
+        connection.accountDisplayName ??
+        (own.length > 1 && connection.label === def.label ? since : connection.label);
+      // With more than one connection of the service, each name ends with its place in the list:
+      // two names can't end with the same place, so no two groups or buttons share a name.
+      const who = own.length > 1 ? t("svc.nth", { name: base, n: own.indexOf(connection) + 1 }) : base;
+      const refused = connection.status === "reauth_required";
+      return (
+        <Group
+          key={connection.id}
+          role="group"
+          aria-label={own.length > 1 ? t("svc.groupNamed", { service: def.label, account: who }) : def.label}
+        >
+          <IdentityRow
+            tile={<MarkTile icon={markOf(def)} />}
+            name={def.label}
+            nameAs="h3"
+            description={refused ? t("svc.reauthBody") : def.description}
+            value={t(refused ? "svc.reauth" : "svc.connected")}
+            valueTone={refused ? "decision" : "muted"}
+          />
+          {connection.accountDisplayName != null && (
+            <Row kind="property" title={t("svc.accountTitle")} value={connection.accountDisplayName} />
+          )}
+          <Row
+            kind="property"
+            title={t("svc.sinceTitle")}
+            value={when.format(new Date(connection.createdAt))}
+          />
+          {connection.scopeRequest != null && (
+            <Row
+              kind="property"
+              title={t("svc.moreAskedTitle")}
+              value={t("svc.moreAskedValue", {
+                scope: connection.scopeRequest.scope,
+                tool: connection.scopeRequest.tool,
+              })}
+              valueTone="decision"
+            />
+          )}
+          {refused && (
+            <Row
+              kind="property"
+              title={t("svc.toAccess")}
+              link={<AppLink route="settings" params={{ workspaceId, section: "access" }} />}
+            />
+          )}
+          <GroupActions>
+            <Button
+              variant="quiet"
+              aria-label={
+                own.length > 1
+                  ? t("svc.disconnectOne", { service: def.label, account: who })
+                  : t("svc.disconnectNamed", { service: def.label })
+              }
+              onClick={() => {
+                focus.remember();
+                setRemoving({ connection, service: def.label });
+              }}
+            >
+              {t("svc.disconnect")}
+            </Button>
+            {connection.scopeRequest != null && (
+              <Button
+                variant="primary"
+                loading={widen.isPending && widen.variables?.connectorId === connection.id}
+                disabled={widen.isPending}
+                onClick={() =>
+                  latch(() =>
+                    widen
+                      .mutateAsync({
+                        workspaceId,
+                        connectorId: connection.id,
+                        body: { nextPath: comeBackTo(workspaceId, "connectors") },
+                      })
+                      .then(
+                        (answer) => leaveFor(answer.consentUrl),
+                        (error: unknown) => {
+                          forget(error);
+                          outcome.failed(error);
+                        },
+                      ),
+                  )
+                }
+              >
+                {t("svc.grantMore")}
+              </Button>
+            )}
+            {refused && !working && connectable && (
+              <Button variant="primary" onClick={() => ask(def, true)}>
+                {t("svc.reconnect")}
+              </Button>
+            )}
+          </GroupActions>
+        </Group>
+      );
+    });
+  });
+
+  const offers = catalog.data.connectors
+    .filter((def) => !byService.has(def.id))
+    .map((def) => {
+      const connectable = def.available && def.authMethods.length > 0;
+      return (
+        <Row
+          key={def.id}
+          leading={<MarkTile icon={markOf(def)} size="sm" />}
+          title={def.label}
+          detail={def.description}
+          value={!def.available ? t("svc.later") : connectable ? undefined : t("svc.builtIn")}
+          trailing={
+            connectable ? (
+              <Button
+                size="sm"
+                variant="quiet"
+                aria-label={t("conn.connectNamed", { name: def.label })}
+                onClick={() => ask(def, false)}
+              >
+                {t("svc.connect")}
+              </Button>
+            ) : undefined
+          }
+        />
+      );
+    });
+
+  return { kind: "services", pending: false, groups, offers, overlays };
 }
 
 /**

@@ -1,10 +1,25 @@
+// The veto of a verdict, and where a verdict goes: proposals of a wiki page or an issue, each created only
+// when whoever runs the debate approves it, as a group of the debate's page.
 import { useApiQuery } from "@vanr/client/react";
 import type { DebateDestination, DebateDetail } from "@vanr/contract";
-import { Button, Callout, Dialog, DialogContent, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  Field,
+  Group,
+  GroupActions,
+  Input,
+  Row,
+  Select,
+  SelectItem,
+  Textarea,
+} from "@vanr/ui";
 import { useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { TextRow } from "./parts.tsx";
 import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useMe } from "./shared.tsx";
 
 const TITLE_MAX = 200;
@@ -18,13 +33,13 @@ export function VetoNotice({ debate, directory }: Pick<Props, "debate" | "direct
   const when = useRelativeTime();
   if (debate.veto === null) return null;
   return (
-    <Callout tone="danger" role="status" className="debate-verdict__veto">
+    <TextRow tone="danger" role="status">
       {t("veto.by", {
         name: directory.name({ type: "person", id: debate.veto.by }),
         when: when(debate.veto.at),
         reason: debate.veto.reason,
       })}
-    </Callout>
+    </TextRow>
   );
 }
 
@@ -58,7 +73,7 @@ export function Veto({ workspaceId, debate, steers }: Props) {
   };
   return (
     <>
-      <Button variant="ghost" onClick={() => setOpen(true)}>
+      <Button variant="quiet" onClick={() => setOpen(true)}>
         {t("veto.open")}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -68,7 +83,7 @@ export function Veto({ workspaceId, debate, steers }: Props) {
           closeLabel={common("action.close")}
           footer={
             <>
-              <Button variant="ghost" onClick={() => setOpen(false)}>
+              <Button variant="quiet" onClick={() => setOpen(false)}>
                 {t("veto.keep")}
               </Button>
               <Button
@@ -123,27 +138,20 @@ export function Destinations({ workspaceId, debate, steers }: Omit<Props, "direc
   const live = debate.veto === null && !privateDebate;
   if (debate.destinations.length === 0 && !(steers && live)) return null;
   return (
-    <section className="debate-section debate-destinations" aria-labelledby="debate-destinations">
-      <h2 className="debate-section__title" id="debate-destinations">
-        {t("dest.title")}
-      </h2>
-      <p className="debate-section__note">{privateDebate ? t("dest.private") : t("dest.body")}</p>
-      {steers && live && !accepted && <p className="debate-section__note">{t("dest.needsAccept")}</p>}
-      {debate.destinations.length > 0 && (
-        <ul className="debate-destinations__list">
-          {debate.destinations.map((d) => (
-            <Destination
-              key={d.id}
-              workspaceId={workspaceId}
-              debateId={debate.id}
-              destination={d}
-              actionable={steers && live && accepted && d.status === "proposed"}
-            />
-          ))}
-        </ul>
-      )}
+    <Group label={t("dest.title")}>
+      <TextRow tone="muted">{privateDebate ? t("dest.private") : t("dest.body")}</TextRow>
+      {steers && live && !accepted && <TextRow tone="muted">{t("dest.needsAccept")}</TextRow>}
+      {debate.destinations.map((d) => (
+        <Destination
+          key={d.id}
+          workspaceId={workspaceId}
+          debateId={debate.id}
+          destination={d}
+          actionable={steers && live && accepted && d.status === "proposed"}
+        />
+      ))}
       {steers && live && <Propose workspaceId={workspaceId} debateId={debate.id} />}
-    </section>
+    </Group>
   );
 }
 
@@ -184,21 +192,30 @@ function Destination({
   };
   const heading = `${t(`dest.kind.${d.kind}`)}: ${d.title}`;
   return (
-    <li className="debate-destination" data-status={d.status}>
-      <article aria-label={heading}>
-        <header className="debate-post__head">
-          <strong>{d.title}</strong>
-          <span className="debate-post__kind">{t(`dest.kind.${d.kind}`)}</span>
-          <span className="debate-post__kind">{t(`dest.status.${d.status}`)}</span>
-          {d.status === "applied" && d.targetId !== undefined && (
-            <Target workspaceId={workspaceId} destination={d} />
-          )}
-        </header>
-        {editing ? (
-          <div className="debate-form">
+    <article className="debate-destination" data-status={d.status} aria-label={heading}>
+      <Row
+        title={d.title}
+        detail={t(`dest.kind.${d.kind}`)}
+        value={t(`dest.status.${d.status}`)}
+        valueTone={actionable ? "decision" : "muted"}
+        link={
+          d.status === "applied" && d.kind === "wiki" && d.targetId !== undefined ? (
+            <AppLink
+              route="wikiPage"
+              params={{ workspaceId, pageId: d.targetId }}
+              aria-label={t("dest.open")}
+            />
+          ) : undefined
+        }
+      />
+      {editing ? (
+        <>
+          <div className="debate-field">
             <Field label={t("dest.new.title")}>
               <Input value={title} maxLength={TITLE_MAX} onChange={(event) => setTitle(event.target.value)} />
             </Field>
+          </div>
+          <div className="debate-field">
             <Field label={t("dest.new.body")}>
               <Textarea
                 rows={5}
@@ -208,52 +225,41 @@ function Destination({
               />
             </Field>
           </div>
-        ) : (
-          <p className="debate-post__body">{d.body}</p>
-        )}
-        {actionable && (
-          <div className="debate-composer__actions">
-            <Button
-              variant="ghost"
-              disabled={busy}
-              onClick={() =>
-                refuse.fire(args, {
-                  onSuccess: () => outcome.done(t("dest.refused")),
-                  onError: outcome.failed,
-                })
-              }
-            >
-              {t("dest.refuse")}
+        </>
+      ) : (
+        <TextRow>{d.body}</TextRow>
+      )}
+      {actionable && (
+        <GroupActions>
+          <Button
+            variant="quiet"
+            disabled={busy}
+            onClick={() =>
+              refuse.fire(args, {
+                onSuccess: () => outcome.done(t("dest.refused")),
+                onError: outcome.failed,
+              })
+            }
+          >
+            {t("dest.refuse")}
+          </Button>
+          {!editing && (
+            <Button variant="quiet" disabled={busy} onClick={() => setEditing(true)}>
+              {t("dest.edit")}
             </Button>
-            {!editing && (
-              <Button variant="ghost" disabled={busy} onClick={() => setEditing(true)}>
-                {t("dest.edit")}
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              disabled={busy || editedEmpty}
-              loading={approve.isPending}
-              onClick={create}
-            >
-              {t(`dest.create.${d.kind}`)}
-            </Button>
-          </div>
-        )}
-      </article>
-    </li>
+          )}
+          <Button
+            variant="primary"
+            disabled={busy || editedEmpty}
+            loading={approve.isPending}
+            onClick={create}
+          >
+            {t(`dest.create.${d.kind}`)}
+          </Button>
+        </GroupActions>
+      )}
+    </article>
   );
-}
-
-function Target({ workspaceId, destination }: { workspaceId: string; destination: DebateDestination }) {
-  const t = useMessages("debates");
-  if (destination.kind === "wiki" && destination.targetId !== undefined)
-    return (
-      <AppLink className="app-link" route="wikiPage" params={{ workspaceId, pageId: destination.targetId }}>
-        {t("dest.open")}
-      </AppLink>
-    );
-  return null;
 }
 
 function Propose({ workspaceId, debateId }: { workspaceId: string; debateId: string }) {
@@ -266,38 +272,49 @@ function Propose({ workspaceId, debateId }: { workspaceId: string; debateId: str
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const ready = title.trim() !== "" && body.trim() !== "" && !propose.isPending;
+  const [opened, setOpened] = useState(false);
+  if (!opened) return <Row title={t("dest.new")} trailing="chevron" onClick={() => setOpened(true)} />;
   return (
-    <details className="debate-destinations__new">
-      <summary>{t("dest.new")}</summary>
-      <form
-        className="debate-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!ready) return;
-          propose.fire(
-            { workspaceId, debateId, body: { kind, title: title.trim(), body: body.trim() } },
-            {
-              onSuccess: () => {
-                setTitle("");
-                setBody("");
-                outcome.done(t("dest.new.sent"));
-              },
-              onError: outcome.failed,
+    <form
+      className="debate-destination"
+      aria-label={t("dest.new")}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        propose.fire(
+          { workspaceId, debateId, body: { kind, title: title.trim(), body: body.trim() } },
+          {
+            onSuccess: () => {
+              setTitle("");
+              setBody("");
+              setOpened(false);
+              outcome.done(t("dest.new.sent"));
             },
-          );
-        }}
-      >
-        <div className="debate-form__row">
-          <Field label={t("dest.new.kind")}>
-            <Select value={kind} onValueChange={(value) => setKind(value === "issue" ? "issue" : "wiki")}>
-              <SelectItem value="wiki">{t("dest.kind.wiki")}</SelectItem>
-              <SelectItem value="issue">{t("dest.kind.issue")}</SelectItem>
-            </Select>
-          </Field>
-          <Field label={t("dest.new.title")}>
-            <Input value={title} maxLength={TITLE_MAX} onChange={(event) => setTitle(event.target.value)} />
-          </Field>
-        </div>
+            onError: outcome.failed,
+          },
+        );
+      }}
+    >
+      <Row
+        kind="property"
+        title={t("dest.new.kind")}
+        value={
+          <Select
+            aria-label={t("dest.new.kind")}
+            value={kind}
+            onValueChange={(value) => setKind(value === "issue" ? "issue" : "wiki")}
+          >
+            <SelectItem value="wiki">{t("dest.kind.wiki")}</SelectItem>
+            <SelectItem value="issue">{t("dest.kind.issue")}</SelectItem>
+          </Select>
+        }
+      />
+      <div className="debate-field">
+        <Field label={t("dest.new.title")}>
+          <Input value={title} maxLength={TITLE_MAX} onChange={(event) => setTitle(event.target.value)} />
+        </Field>
+      </div>
+      <div className="debate-field">
         <Field label={t("dest.new.body")}>
           <Textarea
             rows={4}
@@ -306,12 +323,15 @@ function Propose({ workspaceId, debateId }: { workspaceId: string; debateId: str
             onChange={(event) => setBody(event.target.value)}
           />
         </Field>
-        <div className="debate-composer__actions">
-          <Button type="submit" disabled={!ready} loading={propose.isPending}>
-            {t("dest.new.send")}
-          </Button>
-        </div>
-      </form>
-    </details>
+      </div>
+      <GroupActions>
+        <Button variant="quiet" onClick={() => setOpened(false)}>
+          {t("dest.new.close")}
+        </Button>
+        <Button type="submit" variant="primary" disabled={!ready} loading={propose.isPending}>
+          {t("dest.new.send")}
+        </Button>
+      </GroupActions>
+    </form>
   );
 }

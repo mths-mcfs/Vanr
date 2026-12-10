@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { screen } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
-describe("pairing a runner by code", () => {
+describe("connecting a machine by code", () => {
   test("the person checks the computer, picks the workspace and accepts", async () => {
     const app = await renderApp({ path: "/connect?code=birch7", signedInAs: "usr_ana" });
     await screen.findByRole("heading", { name: "Pair Garage laptop?" });
@@ -69,7 +69,10 @@ describe("pairing a runner by code", () => {
 
   test("without a code the person types it, trimmed and uppercased", async () => {
     const app = await renderApp({ path: "/connect", signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { name: "Pair a runner" });
+    await screen.findByRole("heading", { name: "Connect a machine" });
+    expect(screen.getByLabelText("The command to run on the other machine").textContent).toContain(
+      "vanr-runner pair --server",
+    );
     await app.user.type(screen.getByLabelText("Code"), "  birch7 ");
     await app.user.click(screen.getByRole("button", { name: "Check the code" }));
     await screen.findByRole("heading", { name: "Pair Garage laptop?" });

@@ -1,5 +1,5 @@
 import { useApiQuery } from "@vanr/client/react";
-import { Button, Callout, Field, Input } from "@vanr/ui";
+import { Field, Input } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { useAuth } from "../../api/index.ts";
@@ -9,7 +9,14 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useCompleteSignIn } from "../../session/react.tsx";
 import { safeRedirect } from "../../session/redirect.ts";
 import { startAddress } from "../../session/session.ts";
-import { AccountForm, AccountPage, emailProblem, ServerProblem, useSubmit } from "./shared.tsx";
+import {
+  AccountForm,
+  AccountPage,
+  emailProblem,
+  PrimaryAction,
+  ServerProblem,
+  useSubmit,
+} from "./shared.tsx";
 
 const Search = z.object({
   redirect: z.string().optional(),
@@ -60,21 +67,17 @@ export function SignInScreen() {
   return (
     <AccountPage
       title={t("signIn.title")}
-      why={t("signIn.why")}
-      footer={
+      // Why the person is here again, when the app sent them.
+      why={search.reason === undefined ? undefined : <span role="status">{t(NOTICE[search.reason])}</span>}
+      after={
         <>
           {t("signIn.toSignUp.lead")}{" "}
-          <AppLink className="app-link" route="signup" params={{}} search={carried}>
+          <AppLink className="account__link" route="signup" params={{}} search={carried}>
             {t("signIn.toSignUp.link")}
           </AppLink>
         </>
       }
     >
-      {search.reason !== undefined && (
-        <Callout tone="info" role="status">
-          {t(NOTICE[search.reason])}
-        </Callout>
-      )}
       <AccountForm
         onSubmit={() => {
           setChecked(true);
@@ -109,19 +112,17 @@ export function SignInScreen() {
           />
         </Field>
         <ServerProblem error={submit.error} waitUntil={submit.waitUntil} onRetry={() => void submit.run()} />
-        <div className="acct__actions">
-          <Button type="submit" variant="primary" size="lg" loading={submit.busy}>
-            {t("signIn.submit")}
-          </Button>
-          <AppLink
-            className="app-link"
-            route="forgotPassword"
-            params={{}}
-            {...(email.trim() !== "" && { search: { email: email.trim() } })}
-          >
-            {t("signIn.forgot")}
-          </AppLink>
-        </div>
+        <PrimaryAction type="submit" loading={submit.busy}>
+          {t("signIn.submit")}
+        </PrimaryAction>
+        <AppLink
+          className="account__aside"
+          route="forgotPassword"
+          params={{}}
+          {...(email.trim() !== "" && { search: { email: email.trim() } })}
+        >
+          {t("signIn.forgot")}
+        </AppLink>
       </AccountForm>
     </AccountPage>
   );

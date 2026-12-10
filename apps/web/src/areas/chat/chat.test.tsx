@@ -312,18 +312,20 @@ describe("a channel", () => {
     expect(field.value).toBe("__");
   });
 
-  test("the screen's heading names the channel, and its people, pins and settings are above the history", async () => {
+  test("the screen's heading names the channel, and its people, pins and settings open from its menu", async () => {
     const app = await open("/channel/ch_general");
     const main = await screen.findByRole("main");
     expect(await within(main).findByRole("heading", { level: 1, name: /general/ })).toBeDefined();
-    for (const [button, dialog] of [
-      [/in the channel$/, "People in #general"],
+    for (const [item, drawer] of [
+      ["People", "People in #general"],
       ["Pinned", "Pinned messages"],
       ["Settings", "Settings for #general"],
     ] as const) {
-      await app.user.click(await within(main).findByRole("button", { name: button }));
-      await screen.findByRole("dialog", { name: dialog });
+      await app.user.click(await within(main).findByRole("button", { name: "More for this channel" }));
+      await app.user.click(await screen.findByRole("menuitem", { name: item }));
+      await screen.findByRole("dialog", { name: drawer });
       await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: drawer }) === null).toBe(true));
     }
   });
 
@@ -690,7 +692,9 @@ describe("direct messages", () => {
     const server = newServer();
     server.force("createDm", { kind: "error", status: 403, code: "forbidden" }, 8);
     await open("/dm/person/usr_jonas", "usr_tomas", server);
-    expect(await screen.findByText("The conversation couldn't be opened")).toBeDefined();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "The conversation couldn't be opened" }),
+    ).toBeDefined();
     expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
   });
 });

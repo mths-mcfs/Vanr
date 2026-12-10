@@ -74,7 +74,9 @@ export function PublishDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button onClick={() => close(false)}>{common("action.cancel")}</Button>
+            <Button variant="quiet" onClick={() => close(false)}>
+              {common("action.cancel")}
+            </Button>
             <Button variant="primary" loading={saving || publish.isPending} onClick={() => void confirm()}>
               {saveFirst === null ? t("publish.confirm") : t("publish.saveAndConfirm")}
             </Button>
@@ -146,7 +148,9 @@ export function StartRunDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button onClick={onClose}>{common("action.cancel")}</Button>
+            <Button variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
             <Button variant="primary" loading={start.isPending} disabled={!parsed.ok} onClick={confirm}>
               {t("start.confirm")}
             </Button>

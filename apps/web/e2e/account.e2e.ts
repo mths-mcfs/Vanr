@@ -29,16 +29,18 @@ test("new workspace: a signed-in person names a workspace and lands in it", asyn
 
   const name = "Birchwood Studio";
   await page.getByLabel(t("account", "workspace.name")).fill(name);
+  // One question per step: the name, then what the team does.
+  await page.getByRole("button", { name: t("account", "workspace.next") }).click();
   await page.getByLabel(t("account", "workspace.context")).fill("A small design studio.");
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
 
   await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
-  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  // The rail holds the workspace's menu at its top and the person's at its foot.
   await expect(
-    sidebar.getByRole("button", { name: t("shell", "workspace.menu", { workspace: name }) }),
+    page.getByRole("button", { name: t("shell", "workspace.menu", { workspace: name }) }),
   ).toBeVisible();
   await expect(
-    sidebar.getByRole("button", { name: t("shell", "person.menu", { name: user.name }) }),
+    page.getByRole("button", { name: t("shell", "person.menu", { name: user.name }) }),
   ).toBeVisible();
   await expect(page).toHaveURL(/\/workspace\/[^/]+$/);
 });
@@ -52,15 +54,16 @@ test("sign in: a member signs out, then signs back in to the workspace", async (
   const user = await seedUser({ workspace: "Juniper Labs" });
   await signIn(user);
   await page.goto("/");
-  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  const rail = page.getByRole("navigation", { name: t("shell", "nav.label") });
+  const personMenu = page.getByRole("button", { name: t("shell", "person.menu", { name: user.name }) });
   await expect(page.getByRole("heading", { level: 1, name: user.workspace.name })).toBeVisible();
 
-  await sidebar.getByRole("button", { name: t("shell", "person.menu", { name: user.name }) }).click();
+  await personMenu.click();
   await page.getByRole("menuitem", { name: t("shell", "person.signOut") }).click();
 
   await expect(page.getByRole("heading", { level: 1, name: t("account", "signIn.title") })).toBeVisible();
   await expect(page.getByText(t("account", "signIn.notice.signedOut"))).toBeVisible();
-  await expect(sidebar).toBeHidden();
+  await expect(rail).toBeHidden();
 
   // The workspace is closed to a signed-out browser: it goes back to sign in.
   await page.goto(`/workspace/${user.workspace.id}`);
@@ -71,9 +74,7 @@ test("sign in: a member signs out, then signs back in to the workspace", async (
   await page.getByRole("button", { name: t("account", "signIn.submit"), exact: true }).click();
 
   await expect(page.getByRole("heading", { level: 1, name: user.workspace.name })).toBeVisible();
-  await expect(
-    sidebar.getByRole("button", { name: t("shell", "person.menu", { name: user.name }) }),
-  ).toBeVisible();
+  await expect(personMenu).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/workspace/${user.workspace.id}$`));
 });
 

@@ -1,5 +1,5 @@
 // Threads against the fake server: beside a channel and on their own page, following and managing
-// them, the list with its tabs, filters and search, correcting an agent's answer, and the Principal
+// them, the list with its groups by day, its choice of which threads and its search, correcting an agent's answer, and the Principal
 // Agent's threads (started from its place, listed in the sidebar, lit while at work).
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -97,15 +97,20 @@ describe("a thread beside its channel", () => {
     seedThread(server);
     const app = await open("/channel/ch_general?thread=msg_root", "usr_jonas", server);
     const panel = await screen.findByRole("region", { name: "Thread" });
-    await app.user.click(await within(panel).findByRole("button", { name: "Close the thread" }));
+    await app.user.click(await within(panel).findByRole("button", { name: "More about this thread" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Close the thread" }));
     expect(await within(panel).findByText("Closed")).toBeDefined();
-    expect(within(panel).getByRole("button", { name: "Reopen" })).toBeDefined();
+    await app.user.click(within(panel).getByRole("button", { name: "More about this thread" }));
+    expect(await screen.findByRole("menuitem", { name: "Reopen" })).toBeDefined();
     app.unmount();
 
-    await open("/channel/ch_general?thread=msg_root", "usr_tomas", server);
+    const other = await open("/channel/ch_general?thread=msg_root", "usr_tomas", server);
     const seen = await screen.findByRole("region", { name: "Thread" });
     await within(seen).findByText("Matte, like last time.");
-    expect(within(seen).queryByRole("button", { name: "Reopen" }) === null).toBe(true);
+    // Tomas may mute the agent that spoke here, but not close or reopen the thread.
+    await other.user.click(within(seen).getByRole("button", { name: "More about this thread" }));
+    expect(await screen.findByRole("menuitem", { name: "Mute Scout in this thread" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Reopen" }) === null).toBe(true);
   });
 });
 
@@ -138,30 +143,45 @@ describe("the list of threads", () => {
       actionNeeded: true,
     });
     const app = await open("/threads", "usr_ana", server);
-    const list = await screen.findByRole("list", { name: "Threads" });
-    expect(within(list).getByRole("link", { name: "Hartley paper" })).toBeDefined();
-    expect(within(list).getByText("Agent at work")).toBeDefined();
-    expect(within(list).getByText("Needs you")).toBeDefined();
+    const list = await screen.findByRole("list", { name: "Today" });
+    expect(within(list).getByRole("link", { name: /^Hartley paper/ })).toBeDefined();
+    const kiln = within(list).getByRole("link", { name: /^Kiln schedule/ });
+    expect(within(kiln).getByText("Agent at work")).toBeDefined();
+    expect(within(kiln).getByText("Needs you")).toBeDefined();
     await app.user.type(screen.getByRole("searchbox", { name: "Search threads" }), "kiln");
-    expect(within(list).getByRole("link", { name: "Hartley paper" })).toBeDefined();
+    expect(within(list).getByRole("link", { name: /^Hartley paper/ })).toBeDefined();
     await app.advance(SEARCH_WAIT_MS);
-    await waitFor(() => expect(screen.queryByRole("link", { name: "Hartley paper" }) === null).toBe(true));
-    expect(screen.getByRole("link", { name: "Kiln schedule" })).toBeDefined();
+    await waitFor(() => expect(screen.queryByRole("link", { name: /^Hartley paper/ }) === null).toBe(true));
+    expect(screen.getByRole("link", { name: /^Kiln schedule/ })).toBeDefined();
     expect(server.calls.some((call) => call.method === "listThreads" && call.params.q === "kiln")).toBe(true);
   });
 
-  test("the filters go with the tab, and an empty result says so", async () => {
+  test("the narrowings go with the view and live in the address, and an empty result says so", async () => {
     const server = newServer();
     seedThread(server);
     const app = await open("/threads", "usr_ana", server);
-    await screen.findByRole("list", { name: "Threads" });
-    await app.user.click(screen.getByRole("checkbox", { name: "Mine" }));
+    await screen.findByRole("region", { name: "Threads" });
+    await app.user.click(screen.getByRole("button", { name: "Which threads: All threads" }));
+    await app.user.click(await screen.findByRole("menuitemcheckbox", { name: "Mine" }));
     expect(await screen.findByText("No threads here")).toBeDefined();
-    await app.user.click(screen.getByRole("tab", { name: "Assignments" }));
-    expect(screen.queryByRole("checkbox", { name: "Mine" }) === null).toBe(true);
+    expect(app.address()).toContain("mine=1");
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Assignments" }));
     const last = () => server.calls.filter((call) => call.method === "listThreads").at(-1)?.params;
     await waitFor(() => expect(last()?.tab).toBe("assignments"));
     expect(last()?.mine).toBeUndefined();
+    await app.user.click(screen.getByRole("button", { name: "Which threads: Assignments" }));
+    await screen.findByRole("menuitemradio", { name: "Closed" });
+    expect(screen.queryByRole("menuitemcheckbox", { name: "Mine" }) === null).toBe(true);
+  });
+
+  test("an empty result leads back to every thread", async () => {
+    const server = newServer();
+    seedThread(server);
+    const app = await open("/threads?view=archived", "usr_ana", server);
+    expect(await screen.findByText("No threads here")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Show all threads" }));
+    expect(await screen.findByRole("link", { name: /^Hartley paper/ })).toBeDefined();
+    expect(app.address()).not.toContain("view=");
   });
 
   test("more pages come on demand", async () => {
@@ -173,7 +193,7 @@ describe("the list of threads", () => {
         channelName: "general",
       });
     const app = await open("/threads", "usr_ana", server);
-    const list = await screen.findByRole("list", { name: "Threads" });
+    const list = await screen.findByRole("region", { name: "Threads" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(30);
     await app.user.click(screen.getByRole("button", { name: "Show more threads" }));
     await waitFor(() => expect(within(list).getAllByRole("listitem")).toHaveLength(31));
@@ -307,7 +327,7 @@ describe("the thread list holds what it showed", () => {
   test("a failed next page keeps the list and says so under it", async () => {
     const server = seed31();
     const app = await open("/threads", "usr_ana", server);
-    const list = await screen.findByRole("list", { name: "Threads" });
+    const list = await screen.findByRole("region", { name: "Threads" });
     server.force("listThreads", { kind: "error", status: 500, code: "internal" }, 8);
     await app.user.click(screen.getByRole("button", { name: "Show more threads" }));
     expect(await screen.findByText(/^Part of the list didn't load:/)).toBeDefined();
@@ -318,7 +338,7 @@ describe("the thread list holds what it showed", () => {
   test("a failed refresh keeps the list too", async () => {
     const server = seed31();
     const app = await open("/threads", "usr_ana", server);
-    await screen.findByRole("list", { name: "Threads" });
+    await screen.findByRole("region", { name: "Threads" });
     server.force("listThreads", { kind: "error", status: 500, code: "internal" }, 8);
     await act(async () => {
       await app.runtime.queryClient.refetchQueries({
@@ -326,7 +346,7 @@ describe("the thread list holds what it showed", () => {
       });
     });
     expect(await screen.findByText(/^Part of the list didn't load:/)).toBeDefined();
-    expect(screen.getByRole("list", { name: "Threads" })).toBeDefined();
+    expect(screen.getByRole("region", { name: "Threads" })).toBeDefined();
   });
 
   test("Closed shows the closed threads and not the open ones", async () => {
@@ -343,16 +363,22 @@ describe("the thread list holds what it showed", () => {
       state: "closed",
     });
     const app = await open("/threads", "usr_ana", server);
-    // All holds both (only the archive leaves it); Closed holds only the closed one.
-    const list = await screen.findByRole("list", { name: "Threads" });
-    expect(within(list).getByRole("link", { name: "Still going" })).toBeDefined();
-    await app.user.click(screen.getByRole("tab", { name: "Closed" }));
+    // All holds both (only the archive leaves it), the closed one saying so; Closed holds only it.
+    const list = await screen.findByRole("region", { name: "Threads" });
+    expect(within(list).getByRole("link", { name: /^Still going/ })).toBeDefined();
+    const done = within(list).getByRole("link", { name: /^All wrapped up/ });
+    expect(within(done).getByText("Closed")).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Which threads: All threads" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Closed" }));
     await waitFor(() =>
       expect(
-        within(screen.getByRole("list", { name: "Threads" })).getByRole("link", { name: "All wrapped up" }),
+        within(screen.getByRole("region", { name: "Threads" })).getByRole("link", {
+          name: /^All wrapped up/,
+        }),
       ).toBeDefined(),
     );
-    expect(screen.queryByRole("link", { name: "Still going" }) === null).toBe(true);
+    expect(screen.queryByRole("link", { name: /^Still going/ }) === null).toBe(true);
+    expect(app.address()).toContain("view=closed");
   });
 });
 
@@ -422,7 +448,7 @@ describe("a lost thread, and the next one", () => {
     const server = newServer();
     const remove = seedBoard(server);
     const app = await open("/threads", "usr_iris", server);
-    expect(await screen.findByRole("link", { name: "Secret pricing" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: /^Secret pricing/ })).toBeDefined();
     await act(() =>
       app.runtime.router.navigate({ to: `/workspace/${WS}/channel/ch_board?thread=msg_broot` }),
     );
@@ -548,7 +574,8 @@ describe("what CodeRabbit found on the thread round", () => {
     expect(within(panel).queryByText("reply 1") === null).toBe(true);
     const log = within(panel).getByRole("log", { name: "Messages in this thread" });
     expect(within(log).getByText("102 replies")).toBeDefined();
-    expect(within(panel).getAllByText("102 replies").length).toBe(2);
+    // Said once, between the root and its replies: the head does not repeat it.
+    expect(within(panel).getAllByText("102 replies").length).toBe(1);
     expect(within(panel).queryByText("100 replies") === null).toBe(true);
   });
 
@@ -879,7 +906,7 @@ describe("the thread list after a lost channel", () => {
       channelName: "general",
     });
     const app = await open("/threads", "usr_iris", server);
-    const list = await screen.findByRole("list", { name: "Threads" });
+    const list = await screen.findByRole("region", { name: "Threads" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(30);
     // The board's thread page finds the channel gone and clears it from what the list holds.
     await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/threads/msg_broot` }));
@@ -913,7 +940,7 @@ describe("the thread list after a lost channel", () => {
 describe("the Principal Agent's threads", () => {
   const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
   const listed = () =>
-    within(within(sidebar()).getByRole("region", { name: "Threads" }))
+    within(within(sidebar()).getByRole("region", { name: "Conversations" }))
       .queryAllByRole("link")
       .map((link) => link.textContent);
 
@@ -945,7 +972,7 @@ describe("the Principal Agent's threads", () => {
     );
     await waitFor(() => expect(listed()).toEqual(["Set up support"]));
 
-    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New conversation" }));
     await app.user.type(
       await screen.findByRole("textbox", { name: "Start a new thread" }),
       "Summarize the week{Enter}",
@@ -964,7 +991,7 @@ describe("the Principal Agent's threads", () => {
     const app = await open("/agent", "usr_ana", server);
     await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Busy{Enter}");
     await screen.findByRole("region", { name: "Thread" });
-    await app.user.click(within(sidebar()).getByRole("button", { name: "New thread" }));
+    await app.user.click(within(sidebar()).getByRole("button", { name: "New conversation" }));
     await app.user.type(await screen.findByRole("textbox", { name: "Start a new thread" }), "Idle{Enter}");
     await waitFor(() => expect(listed().sort()).toEqual(["Busy", "Idle"]));
     const busy = server.chat.threads.find((each) => each.openingText === "Busy");
@@ -1030,7 +1057,7 @@ describe("the Principal Agent's threads", () => {
     await waitFor(() =>
       expect(server.calls.some((call) => call.method === "listPrincipalThreads")).toBe(true),
     );
-    const band = within(sidebar()).getByRole("region", { name: "Threads" });
+    const band = within(sidebar()).getByRole("region", { name: "Conversations" });
     await waitFor(() => expect(within(band).queryByText("Threads didn't load.") === null).toBe(true));
     expect(within(band).queryByRole("button", { name: "Retry" }) === null).toBe(true);
   });
