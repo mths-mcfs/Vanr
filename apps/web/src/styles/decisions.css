@@ -2,343 +2,201 @@
  * The decisions area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
  * file too).
  *
- * The queue is one column of decision cards under the knowledge coverage: each card wears the amber rail of
- * everything that waits on a person. An item's page reads top to bottom: the card, where it came from, what
- * it is about, the evidence, then the answer. The wiki diff is a quiet code block, added lines on the
- * success wash and removed ones on the danger wash, each also marked + or − for who can't tell the colors.
+ * Built from the shared blocks (Screen, Group, IdentityRow, Row, GroupActions): this file only adds what a
+ * decision needs inside a group. A fact's value is cut to one line in the queue and wraps on the item's
+ * page; a sentence, a form or a preview sits in a group with the rows' inset; the wiki diff is a quiet code
+ * block, added lines on the success wash and removed ones on the danger wash, each also marked + or − for
+ * who can't tell the colors.
  */
 @layer vanr.app {
-  .decisions,
-  .decision {
+  /* The queue: one group per waiting item, 18px apart, as the blocks space groups. */
+  .decisions-list {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-5);
-  }
-
-  .decisions__head {
-    max-width: 44rem;
-  }
-
-  .decisions__tools {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: var(--vr-space-4);
-  }
-
-  .decisions__sector {
-    min-width: 14rem;
-  }
-
-  .decisions__kinds {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .decisions__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
+    gap: 1.125rem;
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .decisions__more {
+  .decisions-more {
     display: flex;
     justify-content: center;
-    padding-block: var(--vr-space-2);
   }
 
-  /* The coverage panel. */
-  .decision-coverage {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
+  .decisions-skeleton {
+    height: 12rem;
+    border-radius: 14px;
   }
 
-  .decision-coverage__head {
+  .decisions-empty {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
+    align-items: baseline;
     gap: var(--vr-space-3);
-  }
-
-  .decision-coverage__title {
-    margin: 0;
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-coverage__summary,
-  .decision-coverage__note {
-    margin: 0;
+    padding: var(--vr-space-4) 4px;
     color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
   }
 
-  /* A card in the queue and at the top of an item's page. */
-  .decision-card__link {
-    color: inherit;
-    text-decoration: none;
-  }
-
-  .decision-card__link:hover,
-  .decision-card__link:focus-visible {
-    text-decoration: underline;
-  }
-
-  .decision-card__summary {
+  .decisions-empty p {
     margin: 0;
-    color: var(--vr-fg-muted);
-    white-space: pre-wrap;
   }
 
-  .decision-timing {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-3);
-    color: var(--vr-fg-subtle);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  /* Urgent is said in words and weight, not only in color. */
-  .decision-timing__due {
-    color: var(--vr-warning-fg);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-timing__due[data-urgency="overdue"] {
-    color: var(--vr-danger-fg);
-  }
-
-  /* An item's page. */
-  .decision__back {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-    align-self: flex-start;
-    color: var(--vr-accent-fg);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .decision__title {
-    margin: 0;
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-xl);
-    line-height: var(--vr-text-xl-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-links ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-4);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .decision-links a {
-    color: var(--vr-accent-fg);
-  }
-
-  .decision-section,
-  .decision-answer,
-  .decision-outcome {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .decision-section__title {
-    margin: 0;
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-section__label {
-    margin: 0;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .decisions-empty a {
+    color: var(--vr-fg);
     font-weight: var(--vr-weight-medium);
   }
 
-  .decision-section__text {
-    margin: 0;
-    white-space: pre-wrap;
+  /* A fact: the key keeps its words, the value takes the rest of the line and is cut there. */
+  .decision-fact .vr-row__title {
+    flex: none;
   }
 
-  .decision-sectors {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
+  .decision-fact .vr-row__value {
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
-  .decision-conflicts {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding-inline-start: var(--vr-space-5);
+  /* A row that only leads somewhere keeps its chevron at the end. */
+  .decision-fact .vr-row__chevron {
+    margin-inline-start: auto;
   }
 
-  .decision-conflicts li {
-    display: flex;
-    flex-direction: column;
+  .decision-fact__value {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .decision-conflicts span {
-    color: var(--vr-fg-muted);
+  /* On the item's page the value is read whole. */
+  .decision-page .decision-fact .vr-row__value {
+    white-space: normal;
+    text-align: end;
   }
 
-  .decision-facts {
-    display: grid;
-    grid-template-columns: max-content 1fr;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: 0;
-  }
-
-  .decision-facts dt {
-    color: var(--vr-fg-muted);
-  }
-
-  .decision-facts dd {
-    margin: 0;
+  .decision-page .decision-fact__value {
+    overflow: visible;
     overflow-wrap: anywhere;
   }
 
-  .decision-preview {
-    margin: 0;
-    padding: var(--vr-space-3);
-    border: 1px solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-bg-sunken);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+  .decision-page .decision-fact {
+    padding-block: var(--vr-space-3);
   }
 
-  .decision-readonly {
+  /* A sentence in a group, at the rows' inset: a reason, a note, why the person can't decide. */
+  .decision-note {
     margin: 0;
+    padding: var(--vr-space-4) 1.125rem;
     color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
-  /* Why an approval needs a person: the gate's reason and the run's risk flags, on the warning wash. */
-  .decision-gate {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-2) var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-warning-wash);
-    color: var(--vr-warning-fg);
+  .decision-note[data-tone="decision"] {
+    color: var(--vr-decision);
   }
 
-  .decision-gate__title {
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-gate .decision-section__text {
-    color: inherit;
-  }
-
-  .decision-gate__flags,
-  .decision-links {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    overflow-wrap: anywhere;
-  }
-
-  /* A link whose text shows one address and goes to another. */
-  .decision-links li[data-misleading] {
-    padding: var(--vr-space-1) var(--vr-space-2);
-    border-radius: var(--vr-radius-1);
-    background: var(--vr-warning-wash);
-    color: var(--vr-warning-fg);
-  }
-
-  .decision-links__warn {
-    display: block;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .decision-answer__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .decision-answer__problem {
-    margin: 0;
+  .decision-note[data-tone="danger"] {
     color: var(--vr-danger-fg);
   }
 
-  /* What is written with the decision. */
-  .decision-capture {
+  .decision-note strong {
+    font-weight: var(--vr-weight-medium);
+  }
+
+  /* A sentence with its one button on the right. */
+  .decision-note--action {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  /* A short answer given in the queue: the raised field and Decide, on the group's last line. */
+  .decision-inline {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3) 0.875rem 0.875rem 1.125rem;
+  }
+
+  .decision-inline > :first-child {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* Dismiss stands apart from the answers, at the start of the actions. */
+  .decision-dismiss {
+    margin-inline-end: auto;
+  }
+
+  /* Fields in a group: the raised inputs at the rows' inset. */
+  .decision-form {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-3);
-    margin: 0;
-    padding: var(--vr-space-4);
-    border: 1px solid var(--vr-line);
-    border-radius: var(--vr-radius-3);
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-4) 1.125rem;
   }
 
-  .decision-capture__title {
-    padding: 0 var(--vr-space-1);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .decision-capture__mode {
-    margin: 0;
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .decision-capture__group {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    padding-inline-start: var(--vr-space-6);
-  }
-
-  .decision-capture__row {
+  .decision-form__row {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
     gap: var(--vr-space-3);
   }
 
+  .decision-form__note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .decision-form__note[data-tone="danger"] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+    color: var(--vr-danger-fg);
+  }
+
+  /* What an approval would send: a link, and the warning when its text shows another address. */
+  .decision-link {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-3) 1.125rem;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .decision-link code,
+  .decision-fact code {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  .decision-link__warn {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .decision-preview {
+    margin: 0;
+    padding: var(--vr-space-4) 1.125rem;
+    color: var(--vr-fg);
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+    line-height: var(--vr-text-md-lh);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   /* The wiki diff. */
   .decision-diff {
     margin: 0;
-    border: 1px solid var(--vr-line);
     border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-sunken);
     overflow: hidden;
   }
 
@@ -347,10 +205,9 @@
     justify-content: space-between;
     gap: var(--vr-space-3);
     padding: var(--vr-space-2) var(--vr-space-3);
-    background: var(--vr-bg-sunken);
     color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .decision-diff__stats {
@@ -371,8 +228,8 @@
     overflow: auto;
     list-style: none;
     font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: 0.92em;
+    line-height: var(--vr-text-md-lh);
   }
 
   .decision-diff__line {
