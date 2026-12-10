@@ -1442,47 +1442,144 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Settings: the sections on the left, the open one beside them. */
+  /* Settings: a quiet list of the sections on the left (until the shell's context column lists
+     them), and the open section's column beside it. */
   .settings {
     display: grid;
-    grid-template-columns: 12rem minmax(0, 1fr);
-    gap: var(--vr-space-8);
+    grid-template-columns: 11rem minmax(0, 1fr);
     align-items: start;
   }
 
   /* The sections stay beside the open one while it scrolls. */
-  .settings > nav {
+  .settings__nav {
     position: sticky;
-    top: var(--vr-space-8);
+    top: 0;
     min-width: 0;
+    padding: 2.5rem 0 var(--vr-space-6) var(--vr-space-6);
   }
 
-  .settings__nav {
+  .settings__nav ul {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
     margin: 0;
     padding: 0;
     list-style: none;
   }
 
-  .settings__body {
+  .settings__link {
+    display: block;
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-subtle);
+    text-decoration: none;
+  }
+
+  .settings__link:hover {
+    color: var(--vr-fg);
+  }
+
+  .settings__link[aria-current="page"] {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  /* As a grid item with automatic side margins the column would shrink to its content: it takes
+     the row's width, up to its measure. */
+  .settings__screen {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: calc(var(--_width) + 2 * var(--vr-space-6));
+  }
+
+  /* A group label sharing its line with the screen's one primary action, on the right. */
+  .settings-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+    min-height: 2.25rem;
+    margin-bottom: 0.625rem;
+  }
+
+  .settings-head .vr-group-label {
+    margin: 0 4px;
+  }
+
+  /* The section's own titles are for assistive tech: a first group label sits at the top. */
+  .settings__screen > .vr-visually-hidden + .vr-group-label {
+    margin-top: 0;
+  }
+
+  /* The frame already gives the section its column: a Screen a section draws adds no second one. */
+  .settings__screen .vr-screen {
+    max-width: none;
+    padding: 0;
+  }
+
+  /* A sentence that explains the group above it, under the box. */
+  .settings-note {
+    margin: var(--vr-space-2) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  /* The workspace's mark in an identity row: its logo, or its initial on the inverse fill. */
+  .settings-mark {
+    background-color: var(--vr-bg-inverse);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg-inverse);
+  }
+
+  .settings-mark__logo {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .settings-mark__initial {
+    font-size: var(--vr-text-lg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  /* A person's face in an identity row, the size of a tile. */
+  .settings-face {
+    --_size: 2.75rem;
+    flex: none;
+  }
+
+  /* People: short roles, so the name gets the room the value column would hold. */
+  .settings-people .vr-row__detail {
+    flex-basis: 13rem;
+  }
+
+  .settings-people .vr-row__detail ~ .vr-row__value {
+    flex-basis: 4.5rem;
+  }
+
+  /* A person nobody may change has no chevron: the row keeps its room, so the columns line up. */
+  .settings-people .vr-row:not([data-trailing]) {
+    padding-inline-end: calc(0.875rem + 15px + var(--vr-space-4));
+  }
+
+  .settings-you {
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-muted);
+  }
+
+  /* The fields of an editor a settings row opens. */
+  .settings-editor {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
-    min-width: 0;
   }
 
   /* A page that holds a form or a list beside its own navigation. */
   .page--wide {
     max-width: 72rem;
-  }
-
-  .settings__heading {
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-xl);
-    line-height: var(--vr-text-xl-lh);
-    font-weight: var(--vr-weight-regular);
   }
 
   /* ---------- Settings sections ---------- */
@@ -1522,24 +1619,6 @@
     gap: var(--vr-space-2);
   }
 
-  .profile-head {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-3);
-  }
-
-  .invite-form {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 10rem max-content;
-    gap: var(--vr-space-3);
-    align-items: start;
-  }
-
-  /* Beside the fields, under the line of their labels. */
-  .invite-form > .vr-button {
-    margin-top: calc(var(--vr-text-md-lh) + var(--vr-space-1));
-  }
-
   .invite-link {
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-sm);
@@ -1560,29 +1639,6 @@
     align-items: center;
     gap: var(--vr-space-1);
     min-width: 0;
-  }
-
-  .listing--wide {
-    max-width: 44rem;
-  }
-
-  .member__who {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-    padding-block: var(--vr-space-2);
-  }
-
-  .member__actions {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-1);
-  }
-
-  .member__icon {
-    width: 1.25rem;
-    color: var(--vr-fg-subtle);
   }
 
   .storage-grid {
@@ -1616,18 +1672,6 @@
     font-size: var(--vr-text-sm);
     color: var(--vr-fg-muted);
     overflow-wrap: anywhere;
-  }
-
-  .storage-copy {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .storage-copy progress {
-    width: 100%;
-    max-width: 24rem;
-    accent-color: var(--vr-accent);
   }
 
   /* ---------- The inbox ---------- */
@@ -1937,34 +1981,32 @@
   @media (max-width: 640px) {
     .settings {
       grid-template-columns: minmax(0, 1fr);
-      gap: var(--vr-space-4);
-    }
-
-    .settings > nav {
-      position: static;
     }
 
     .settings__nav {
-      flex-direction: row;
-      overflow-x: auto;
-      padding-bottom: var(--vr-space-1);
+      position: static;
+      padding: var(--vr-space-4) var(--vr-space-4) 0;
     }
 
-    .settings__nav .side__link {
+    .settings__nav ul {
+      flex-direction: row;
+      overflow-x: auto;
+    }
+
+    .settings__link {
       white-space: nowrap;
+    }
+
+    .settings__screen {
+      padding-inline: var(--vr-space-4);
     }
 
     .page {
       padding: var(--vr-space-6) var(--vr-space-4);
     }
 
-    .invite-form,
     .storage-grid {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    .invite-form > .vr-button {
-      margin-top: 0;
     }
 
     .notice {

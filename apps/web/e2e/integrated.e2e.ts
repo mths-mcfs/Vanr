@@ -107,9 +107,10 @@ test("from sign-up to a paired runner: an owner and a member work across the are
 
   // The owner invites the member by email; the member opens the link on a tablet and accepts.
   await page.goto(`${home}/settings/members`);
+  await page.getByRole("button", { name: t("settings", "members.inviteOpen") }).click();
   const form = page.getByRole("form", { name: t("settings", "members.inviteHeading") });
   await form.getByLabel(t("settings", "members.emails")).fill(member.email);
-  await form.getByRole("button", { name: t("settings", "members.invite", { count: 1 }) }).click();
+  await page.getByRole("button", { name: t("settings", "members.invite", { count: 1 }) }).click();
   const results = page.getByRole("list", { name: t("settings", "members.results"), exact: true });
   const link = (await results.getByText(/\/invite\//).textContent()) ?? "";
   const tablet = await browserOf(browser, server, await apiAs(member), locale, TABLET);
