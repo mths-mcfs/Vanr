@@ -1,25 +1,28 @@
-// One sector's workspace: its badge and state on top, then six tabs. The overview holds the kill switch,
-// the month's budget, how much its knowledge settled alone and its settings; the others list what lives
-// in the sector (processes, local knowledge, decisions, exception channels) and who may use what.
+// One sector's page. The main view is a column of groups: the sector itself (its kill switch, this month's
+// budget, its people, its exception chat), its processes, its knowledge, then the rows that open what it may
+// use and its settings. Budget, people, access, settings and chat open as sub-views, each at its own address
+// (`?view=`), so the browser's back returns to the sector. Decisions live in the Decisions place: a process
+// that waits on a person links there.
 import { useApiQuery } from "@vanr/client/react";
-import { Banner, SectorBadge, Tabs, TabsContent, TabsList, TabsTrigger } from "@vanr/ui";
-import { ArrowLeft } from "lucide-react";
-import { useState } from "react";
-import { AppLink, useRouteParams } from "../../app/navigation.tsx";
-import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
+import type { Sector } from "@vanr/contract";
+import { Group, IdentityRow, Screen } from "@vanr/ui";
+import { z } from "zod";
+import { useRouteParams, useSearch } from "../../app/navigation.tsx";
+import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { AccessTab } from "./AccessTab.tsx";
-import { useSectorAccess } from "./access.ts";
-import { ChatTab } from "./ChatTab.tsx";
-import { DecisionsTab } from "./DecisionsTab.tsx";
-import { KnowledgeTab } from "./KnowledgeTab.tsx";
-import { Overview } from "./Overview.tsx";
-import { ProcessesTab } from "./ProcessesTab.tsx";
-import { PageError, SectorState } from "./Sectors.tsx";
-import { isArchived, isPaused, toneOf } from "./shared.ts";
+import { type SectorAccess, type SectorTabProps, useSectorAccess } from "./access.ts";
+import { ChatView } from "./ChatTab.tsx";
+import { AccessView } from "./Grants.tsx";
+import { KnowledgeGroup } from "./KnowledgeTab.tsx";
+import { PeopleView } from "./Members.tsx";
+import { BudgetView, SectorIdentity } from "./Overview.tsx";
+import { ProcessesGroup } from "./ProcessesTab.tsx";
+import { SettingsView, SetupGroup } from "./Settings.tsx";
+import { isArchived } from "./shared.ts";
+import { SECTOR_VIEWS, SectorLink, type SectorSubView, SectorTile } from "./TabState.tsx";
 
-const TABS = ["overview", "processes", "knowledge", "decisions", "chat", "access"] as const;
-type Tab = (typeof TABS)[number];
+const Address = z.object({ view: z.enum(SECTOR_VIEWS).optional() });
+const MAIN: z.infer<typeof Address> = {};
 
 export function SectorScreen() {
   const { workspaceId, sectorId } = useRouteParams("sector");
@@ -29,71 +32,76 @@ export function SectorScreen() {
 function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: string }) {
   const t = useMessages("sectors");
   const shell = useMessages("shell");
-  const [tab, setTab] = useState<Tab>("overview");
+  const { view } = useSearch(Address, MAIN);
   const query = useApiQuery("getSector", { workspaceId, sectorId });
   const access = useSectorAccess(workspaceId, sectorId);
   useDocumentTitle(query.data?.name ?? shell("route.sector"));
 
   if (query.isPending) return <ScreenLoading />;
   if (query.isError && query.data === undefined) {
+    // Without the sector there is no identity row to carry the page's heading.
     return (
-      <PageError
-        heading={shell("route.sector")}
-        title={t("sector.failed")}
-        error={query.error}
-        onRetry={() => void query.refetch()}
-      />
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.sector")}</h1>
+        <ScreenError
+          title={t("sector.failed")}
+          error={query.error}
+          namespace="sectors"
+          onRetry={() => void query.refetch()}
+        />
+      </>
     );
   }
-  const sector = query.data;
-  const props = { workspaceId, sector, access };
+  const props: SectorTabProps = { workspaceId, sector: query.data, access };
+  const shown = view !== undefined && opens(view, query.data, access) ? view : undefined;
 
   return (
-    <div className="page page--wide sector">
-      <AppLink className="sector__back" route="sectors" params={{ workspaceId }}>
-        <ArrowLeft size={16} aria-hidden="true" />
-        {t("sector.back")}
-      </AppLink>
-      <header className="sector__head">
-        <div className="sector__lead">
-          <SectorBadge
-            name={sector.slug}
-            tone={toneOf(sector.id)}
-            {...(isPaused(sector) && { pausedLabel: t("state.paused") })}
-          />
-          <h1 className="page__title">{sector.name}</h1>
-          {sector.description !== "" && <p className="page__muted">{sector.description}</p>}
-        </div>
-        <SectorState sector={sector} />
-      </header>
-      {isArchived(sector) && <Banner tone="info">{t("sector.archived")}</Banner>}
-      <Tabs value={tab} onValueChange={(value) => setTab(TABS.find((each) => each === value) ?? "overview")}>
-        <TabsList aria-label={t("sector.tabs")} className="sector__tabs">
-          {TABS.map((each) => (
-            <TabsTrigger key={each} value={each}>
-              {t(`tab.${each}`)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        <TabsContent value="overview" className="sector__panel">
-          <Overview {...props} />
-        </TabsContent>
-        <TabsContent value="processes" className="sector__panel">
-          <ProcessesTab {...props} />
-        </TabsContent>
-        <TabsContent value="knowledge" className="sector__panel">
-          <KnowledgeTab {...props} />
-        </TabsContent>
-        <TabsContent value="decisions" className="sector__panel">
-          <DecisionsTab {...props} />
-        </TabsContent>
-        <TabsContent value="chat" className="sector__panel">
-          <ChatTab {...props} />
-        </TabsContent>
-        <TabsContent value="access" className="sector__panel">
-          <AccessTab {...props} />
-        </TabsContent>
-      </Tabs>
-    </div>
+    <Screen className="sector">
+      {shown === undefined ? (
+        <>
+          <SectorIdentity {...props} />
+          <ProcessesGroup {...props} />
+          <KnowledgeGroup {...props} />
+          <SetupGroup {...props} />
+        </>
+      ) : (
+        <>
+          <Group>
+            <SectorHeader {...props} />
+          </Group>
+          {shown === "budget" && <BudgetView {...props} />}
+          {shown === "people" && <PeopleView {...props} />}
+          {shown === "access" && <AccessView {...props} />}
+          {shown === "settings" && <SettingsView {...props} />}
+          {shown === "chat" && <ChatView {...props} />}
+        </>
+      )}
+    </Screen>
+  );
+}
+
+/** Whether the person may open a sub-view; an address they may not open shows the sector instead. */
+function opens(view: SectorSubView, sector: Sector, access: SectorAccess): boolean {
+  switch (view) {
+    case "budget":
+      return access.seesSpend;
+    case "settings":
+      return access.manage && !isArchived(sector);
+    default:
+      return true;
+  }
+}
+
+/** A sub-view's first row: the sector, a link back to its page. */
+function SectorHeader({ workspaceId, sector }: SectorTabProps) {
+  return (
+    <IdentityRow
+      tile={<SectorTile id={sector.id} />}
+      name={sector.name}
+      nameAs="h1"
+      {...(sector.description !== "" && { description: sector.description })}
+      link={<SectorLink workspaceId={workspaceId} sectorId={sector.id} />}
+      trailing={null}
+    />
   );
 }

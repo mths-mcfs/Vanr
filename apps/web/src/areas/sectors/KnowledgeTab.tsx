@@ -1,72 +1,61 @@
-// The sector's local knowledge: the wiki pages that belong to it, its policies first. Each says whether
-// it is official (agents act on it) or still a draft. Writing and promoting pages happens in the wiki.
+// The sector's knowledge: the wiki pages that belong to it, its policies first, each saying what it is and
+// whether agents act on it (official) or it still waits for review (draft); then the bases those pages hold,
+// with how many rows each has. Writing and promoting pages happens in the wiki.
 import { useApiQuery } from "@vanr/client/react";
-import type { WikiPageSummary } from "@vanr/contract";
-import { Chip, EmptyState } from "@vanr/ui";
+import { Group, Row } from "@vanr/ui";
 import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import type { SectorTabProps } from "./access.ts";
 import { sectorPages } from "./shared.ts";
-import { TabState } from "./TabState.tsx";
+import { SheetNote, TabState } from "./TabState.tsx";
 
-export function KnowledgeTab({ workspaceId, sector }: SectorTabProps) {
-  const t = useMessages("sectors");
-  const list = useApiQuery("listWikiPages", { workspaceId });
-  const wiki = (
-    <AppLink route="wiki" params={{ workspaceId }}>
-      {t("knowledge.wiki")}
-    </AppLink>
-  );
-  return (
-    <section className="sector-tab" aria-label={t("tab.knowledge")}>
-      <div className="sector-tab__head">
-        <p className="sector-tab__intro">{t("knowledge.intro")}</p>
-        {wiki}
-      </div>
-      <TabState query={list} failed={t("knowledge.failed")}>
-        {(all) => {
-          const pages = sectorPages(all, sector.id);
-          return pages.length === 0 ? (
-            <EmptyState
-              title={t("knowledge.empty.title")}
-              description={t("knowledge.empty.body")}
-              action={wiki}
-            />
-          ) : (
-            <ul className="sector-rows" aria-label={t("tab.knowledge")}>
-              {pages.map((page) => (
-                <li key={page.slug}>
-                  <PageRow workspaceId={workspaceId} page={page} />
-                </li>
-              ))}
-            </ul>
-          );
-        }}
-      </TabState>
-    </section>
-  );
-}
-
-function PageRow({ workspaceId, page }: { workspaceId: string; page: WikiPageSummary }) {
+export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
   const t = useMessages("sectors");
   const when = useRelativeTime();
-  const status = page.docStatus ?? "draft";
+  const list = useApiQuery("listWikiPages", { workspaceId });
+  // A base belongs to the sector through the page that holds it. Bases that could not be read leave the
+  // pages on their own.
+  const bases = useApiQuery("listBases", { workspaceId });
+  const label = t("knowledge.title");
   return (
-    <article className="sector-row" aria-label={page.title}>
-      <div className="sector-row__main">
-        <AppLink className="sector-row__title" route="wikiPage" params={{ workspaceId, pageId: page.slug }}>
-          {page.title}
-        </AppLink>
-        {page.excerpt !== "" && <p className="sector-row__detail">{page.excerpt}</p>}
-        <p className="sector-row__detail">{t("knowledge.updated", { when: when(page.updatedAt) })}</p>
-      </div>
-      <div className="sector-row__side">
-        <Chip>{t(`knowledge.kind.${page.docKind ?? "doc"}`)}</Chip>
-        <span className="sector-doc-status" data-status={status}>
-          {t(`knowledge.status.${status}`)}
-        </span>
-      </div>
-    </article>
+    <TabState query={list} label={label} failed={t("knowledge.failed")}>
+      {(all) => {
+        const pages = sectorPages(all, sector.id);
+        const slugs = new Set(pages.map((page) => page.slug));
+        const held = (bases.data ?? [])
+          .filter((base) => base.page !== null && slugs.has(base.page.slug))
+          .sort((a, b) => a.title.localeCompare(b.title));
+        return pages.length === 0 ? (
+          <SheetNote label={label}>
+            {t("knowledge.empty")}{" "}
+            <AppLink route="wiki" params={{ workspaceId }}>
+              {t("knowledge.wiki")}
+            </AppLink>
+          </SheetNote>
+        ) : (
+          <Group label={label}>
+            {pages.map((page) => (
+              <Row
+                key={page.slug}
+                title={page.title}
+                detail={t(`knowledge.detail.${page.docKind ?? "doc"}.${page.docStatus ?? "draft"}`)}
+                value={t("knowledge.updated", { when: when(page.updatedAt) })}
+                link={<AppLink route="wikiPage" params={{ workspaceId, pageId: page.slug }} />}
+              />
+            ))}
+            {held.map((base) => (
+              <Row
+                key={base.id}
+                title={base.title}
+                detail={t("knowledge.base", { count: base.rowCount })}
+                value={t("knowledge.base.updated", { when: when(base.updatedAt) })}
+                link={<AppLink route="base" params={{ workspaceId, baseId: base.id }} />}
+              />
+            ))}
+          </Group>
+        );
+      }}
+    </TabState>
   );
 }
