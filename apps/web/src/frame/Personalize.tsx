@@ -1,7 +1,7 @@
 // "Personalize": how the interface looks, changed while it is on screen. Every choice applies at once
-// and is kept in the browser (see src/app/theme.tsx).
-import { Button, Icon, Popover, PopoverClose, PopoverContent, PopoverTrigger, Switch } from "@vanr/ui";
-import { SlidersHorizontal, X } from "lucide-react";
+// and is kept in the browser (see src/app/theme.tsx). It opens from the settings column, in a popover.
+import { Button, Icon, PopoverClose, Switch } from "@vanr/ui";
+import { X } from "lucide-react";
 import { useId } from "react";
 import { APPEARANCE, choiceOf, useAppearance } from "../app/theme.tsx";
 import { useMessages } from "../i18n/react.tsx";
@@ -41,50 +41,37 @@ function Choice({ name }: { name: "theme" | "accent" | "depth" | "grain" | "face
   );
 }
 
-export function PersonalizarPopover() {
+/** The body of the popover: the choices, and a button that closes it. */
+export function Personalize() {
   const t = useMessages("shell");
   const common = useMessages("common");
   const { appearance, change } = useAppearance();
   return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <button type="button" className="rail__place" title={t("look.title")} aria-label={t("look.title")}>
-          <Icon icon={SlidersHorizontal} />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent aria-label={t("look.title")} side="right" align="end">
-        <div className="look">
-          <header className="look__head">
-            <h2>{t("look.title")}</h2>
-            <PopoverClose asChild>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={X} />}
-                aria-label={common("action.close")}
-              />
-            </PopoverClose>
-          </header>
-          <Choice name="theme" />
-          <Choice name="accent" />
-          <Choice name="depth" />
-          <Choice name="grain" />
-          <Choice name="faces" />
-          <Choice name="shape" />
-          <Switch
-            className="look__switch"
-            label={t("look.followCursor")}
-            checked={appearance.followCursor === "on"}
-            onCheckedChange={(on) => change("followCursor", on ? "on" : "off")}
-          />
-          <Switch
-            className="look__switch"
-            label={t("look.motion")}
-            checked={appearance.motion === "on"}
-            onCheckedChange={(on) => change("motion", on ? "on" : "off")}
-          />
-        </div>
-      </PopoverContent>
-    </Popover>
+    <div className="look">
+      <header className="look__head">
+        <h2>{t("look.title")}</h2>
+        <PopoverClose asChild>
+          <Button variant="ghost" size="sm" icon={<Icon icon={X} />} aria-label={common("action.close")} />
+        </PopoverClose>
+      </header>
+      <Choice name="theme" />
+      <Choice name="accent" />
+      <Choice name="depth" />
+      <Choice name="grain" />
+      <Choice name="faces" />
+      <Choice name="shape" />
+      <Switch
+        className="look__switch"
+        label={t("look.followCursor")}
+        checked={appearance.followCursor === "on"}
+        onCheckedChange={(on) => change("followCursor", on ? "on" : "off")}
+      />
+      <Switch
+        className="look__switch"
+        label={t("look.motion")}
+        checked={appearance.motion === "on"}
+        onCheckedChange={(on) => change("motion", on ? "on" : "off")}
+      />
+    </div>
   );
 }
