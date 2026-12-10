@@ -106,16 +106,44 @@ export function Checkbox({
   );
 }
 
-export type SwitchProps = Omit<ComponentPropsWithRef<typeof SwitchPrimitive.Root>, "children"> & Labelled;
+type SwitchControlProps = Omit<ComponentPropsWithRef<typeof SwitchPrimitive.Root>, "children">;
 
-export function Switch({ label, hint, className, ...props }: SwitchProps) {
+/** The bare track and thumb. Package-internal: SwitchRow names it with its row title. */
+export function SwitchControl({ className, ...props }: SwitchControlProps) {
+  return (
+    <SwitchPrimitive.Root {...props} className={cx("vr-switch", className)}>
+      <SwitchPrimitive.Thumb className="vr-switch__thumb" />
+    </SwitchPrimitive.Root>
+  );
+}
+
+export type SwitchProps = SwitchControlProps &
+  Labelled & {
+    /**
+     * Where the visible label sits. "end" (default): the setting's name after the switch, as in a
+     * form. "start": a short state caption before it, as in an identity row ("Running").
+     */
+    labelPosition?: "start" | "end";
+  };
+
+/**
+ * On or off, applied at once. The switch is green while on. In a group of settings use SwitchRow,
+ * which makes the row title the label; use Checkbox when the choice is only saved by a submit.
+ */
+export function Switch({ label, hint, labelPosition = "end", className, ...props }: SwitchProps) {
   const { ids, aria } = useChoiceWiring(props, hint, { inField: true });
   const disabled = aria.disabled ?? props.disabled;
   return (
-    <span className={cx("vr-choice", "vr-choice--switch", className)} data-disabled={disabled || undefined}>
-      <SwitchPrimitive.Root {...props} {...aria} className="vr-switch">
-        <SwitchPrimitive.Thumb className="vr-switch__thumb" />
-      </SwitchPrimitive.Root>
+    <span
+      className={cx(
+        "vr-choice",
+        "vr-choice--switch",
+        labelPosition === "start" && "vr-choice--label-start",
+        className,
+      )}
+      data-disabled={disabled || undefined}
+    >
+      <SwitchControl {...props} {...aria} />
       <ChoiceLabel ids={ids} label={label} hint={hint} />
     </span>
   );

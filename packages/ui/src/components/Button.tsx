@@ -2,7 +2,12 @@ import type { ComponentPropsWithRef, MouseEvent, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
 import { Spinner } from "./Spinner.tsx";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+/**
+ * primary: the one dark action of a group or a screen. quiet: the other actions beside it, a soft
+ * fill with no edge. secondary: an outlined action standing alone, away from a group. ghost: a
+ * toolbar or icon action. danger: a destructive confirmation.
+ */
+export type ButtonVariant = "primary" | "quiet" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md" | "lg";
 
 type BaseProps = Omit<ComponentPropsWithRef<"button">, "children"> & {

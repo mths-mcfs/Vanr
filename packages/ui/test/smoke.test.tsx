@@ -85,7 +85,7 @@ function render(element: ReactElement): string {
 const cases: Array<[name: string, element: ReactElement]> = [];
 const add = (name: string, element: ReactElement) => cases.push([name, element]);
 
-for (const variant of ["primary", "secondary", "ghost", "danger"] as const) {
+for (const variant of ["primary", "quiet", "secondary", "ghost", "danger"] as const) {
   for (const size of ["sm", "md", "lg"] as const) {
     add(
       `Button ${variant} ${size}`,

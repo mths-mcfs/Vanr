@@ -91,6 +91,19 @@
     --vr-agent-ink-wash: light-dark(#e2e0d9, #2a2722);
     --vr-agent-ink-ink: light-dark(#3d3a34, #d6d0c4);
 
+    /* Tiles: the solid tone a sector wears on its tile (components/blocks.css), under a white glyph.
+       Light is the tone's ink; dark is lifted until the tile stands off every dark surface (3:1)
+       and still carries white (4.5:1). */
+    --vr-agent-teal-tile: light-dark(#12665f, #1f847b);
+    --vr-agent-cobalt-tile: light-dark(#2944c8, #586ed8);
+    --vr-agent-amber-tile: light-dark(#7f4d00, #9c6d24);
+    --vr-agent-rose-tile: light-dark(#a3285a, #d03e79);
+    --vr-agent-violet-tile: light-dark(#5e36b0, #8562cf);
+    --vr-agent-moss-tile: light-dark(#3f6420, #52832a);
+    --vr-agent-clay-tile: light-dark(#9a3c1c, #c3542e);
+    --vr-agent-ink-tile: light-dark(#3d3a34, #7a766c);
+    --vr-on-tile: light-dark(#ffffff, #ffffff);
+
     /* Type */
     --vr-font-ui: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
     --vr-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
@@ -177,31 +190,30 @@
   }
 
   /*
-   * Surface grain: a tile for the `background-image` of each plane, painted on the plane itself.
-   * The tiles come from scripts/generate-grain.ts. light-dark() takes only colors, so the theme
-   * picks the tile here; :where() keeps these rules weaker than data-grain="off".
+   * Surface grain: a tile for the `background-image` of a plane, painted on the plane itself. Only
+   * the frame is grained: the desk (page background and icon rail) and the chrome. The sheet and
+   * whatever floats over it are smooth, so their tokens are `none`; they stay defined so a rule that
+   * still paints them stays valid. The tiles come from scripts/generate-grain.ts. light-dark() takes
+   * only colors, so the theme picks the tile here; :where() keeps these rules weaker than
+   * data-grain="off".
    */
   :where(:root) {
     --vr-grain-desk: url("./grain/desk-light.png");
     --vr-grain-chrome: url("./grain/chrome-light.png");
-    --vr-grain-sheet: url("./grain/sheet-light.png");
-    --vr-grain-float: url("./grain/float-light.png");
+    --vr-grain-sheet: none;
+    --vr-grain-float: none;
   }
 
   @media (prefers-color-scheme: dark) {
     :where(:root:not([data-theme="light"])) {
       --vr-grain-desk: url("./grain/desk-dark.png");
       --vr-grain-chrome: url("./grain/chrome-dark.png");
-      --vr-grain-sheet: url("./grain/sheet-dark.png");
-      --vr-grain-float: url("./grain/float-dark.png");
     }
   }
 
   :where(:root[data-theme="dark"]) {
     --vr-grain-desk: url("./grain/desk-dark.png");
     --vr-grain-chrome: url("./grain/chrome-dark.png");
-    --vr-grain-sheet: url("./grain/sheet-dark.png");
-    --vr-grain-float: url("./grain/float-dark.png");
   }
 
   [data-grain="off"] {

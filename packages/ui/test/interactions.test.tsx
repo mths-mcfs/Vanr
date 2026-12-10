@@ -21,7 +21,7 @@ if (process.env.VANR_DOM_TEST !== "1") {
   Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
   const { createRoot } = await import("react-dom/client");
   const { App } = await import("../gallery/App.tsx");
-  const { AgentSigil, Button, ConfirmDialog, KillSwitchToggle } = await import("../src/index.ts");
+  const { AgentSigil, Button, ConfirmDialog, KillSwitchToggle, SwitchRow } = await import("../src/index.ts");
   const { useState } = await import("react");
   const tokens = parseColorTokens(readStyles("tokens.css"));
   const style = document.createElement("style");
@@ -259,6 +259,28 @@ if (process.env.VANR_DOM_TEST !== "1") {
     await act(() => container.querySelector("label")?.click());
     expect(changes).toEqual([]);
     expect(control?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("a switch row toggles from its title, and a disabled one does not", async () => {
+    const changes: boolean[] = [];
+    await act(() =>
+      root.render(
+        <>
+          <SwitchRow title="Publish new processes" onCheckedChange={(next) => changes.push(next)} />
+          <SwitchRow title="Go over the budget" disabled onCheckedChange={(next) => changes.push(next)} />
+        </>,
+      ),
+    );
+    const [open, locked] = container.querySelectorAll<HTMLButtonElement>('[role="switch"]');
+    const [openTitle, lockedTitle] = container.querySelectorAll<HTMLLabelElement>("label.vr-row__title");
+    await act(() => openTitle?.click());
+    expect(open?.getAttribute("aria-checked")).toBe("true");
+    await act(() => open?.click());
+    expect(open?.getAttribute("aria-checked")).toBe("false");
+    await act(() => lockedTitle?.click());
+    await act(() => locked?.click());
+    expect(locked?.getAttribute("aria-checked")).toBe("false");
+    expect(changes).toEqual([true, false]);
   });
 
   test("a face's eyes turn to the pointer, go back when it leaves, and stay still for reduced motion", async () => {

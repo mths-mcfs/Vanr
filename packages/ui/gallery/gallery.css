@@ -235,6 +235,25 @@
     list-style: none;
   }
 
+  /* Blocks: the same screen blocks on a light and a dark sheet, whatever the page's theme. */
+  .g-sheet {
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-canvas);
+    color: var(--vr-fg);
+  }
+
+  .g-sheet[data-scheme="light"] {
+    color-scheme: light;
+  }
+
+  .g-sheet[data-scheme="dark"] {
+    color-scheme: dark;
+  }
+
+  .g-sheet__composer {
+    margin-top: var(--vr-space-8);
+  }
+
   .g-planes {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(10rem, 100%), 1fr));
