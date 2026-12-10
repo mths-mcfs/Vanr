@@ -1,8 +1,8 @@
-// The customer's own Postgres databases, for agents to read under the rules set on each agent: connected
+// The customer's own Postgres databases, for the agent to read under the rules set on it: connected
 // by a connection string or by its fields. The connection is encrypted by default (`require`); checking
 // the server's certificate (`verify-full`) is a choice per connection, and no encryption at all only works
 // where this server allows it. Vanr checks the connection when it is saved, says whether the login could
-// change data (agents still only read) and suggests columns to hide. The password is never shown back.
+// change data (the agent still only reads) and suggests columns to hide. The password is never shown back.
 import { isApiError, isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DatabaseConnectInput, DatabaseConnection, DatabaseProvider } from "@vanr/contract";
@@ -10,29 +10,30 @@ import {
   Button,
   Callout,
   Checkbox,
-  Chip,
   ConfirmDialog,
   Dialog,
   DialogContent,
-  EmptyState,
   Field,
-  Icon,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
   Radio,
   RadioGroup,
+  Row,
   Select,
   SelectItem,
 } from "@vanr/ui";
-import { Plus } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { Database } from "lucide-react";
+import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
 import {
-  Block,
   isLost,
+  MarkTile,
+  type Part,
   PartError,
-  PartLoading,
   portOf,
   SECRET,
   useDraftBase,
@@ -57,14 +58,14 @@ type Tls = (typeof TLS)[number];
 export const DB_ACTIONS = ["tables", "describe", "query"] as const;
 type DbAction = (typeof DB_ACTIONS)[number];
 /** How many suggested columns a row names before it only counts the rest. */
-const SUGGESTED_SHOWN = 4;
+const SUGGESTED_SHOWN = 3;
 const READS = ["listDatabases"] as const;
 
-export function Databases({ workspaceId }: { workspaceId: string }) {
+export function useDatabases(workspaceId: string, offersId: string): Part {
   const t = useMessages("control");
   const outcome = useOutcome();
   const latch = useLatch();
-  const focus = useReturnFocus();
+  const focus = useReturnFocus(offersId);
   const forget = useForgetOnLoss(workspaceId, READS);
   const list = useApiQuery("listDatabases", { workspaceId });
   const [adding, setAdding] = useState(false);
@@ -82,94 +83,13 @@ export function Databases({ workspaceId }: { workspaceId: string }) {
     if (lost) setEditing(null);
   }, [lost]);
   const open = lost ? undefined : list.data?.find((each) => each.id === editing);
+  const edit = (connection: DatabaseConnection) => {
+    focus.remember();
+    setEditing(connection.id);
+  };
 
-  let body: ReactNode;
-  if (list.isPending) body = <PartLoading />;
-  else if (list.isError)
-    body = <PartError title={t("db.failed")} error={list.error} onRetry={() => void list.refetch()} />;
-  else if (list.data.length === 0) body = <EmptyState title={t("db.none")} description={t("db.noneBody")} />;
-  else
-    body = (
-      <ul className="wire-list" aria-label={t("db.title")}>
-        {list.data.map((each) => {
-          const reaching = each.agents.filter((agent) => agent.level !== "none").length;
-          const named = each.hiddenSuggestion.slice(0, SUGGESTED_SHOWN);
-          const more = each.hiddenSuggestion.length - named.length;
-          return (
-            <li key={each.id} className="wire-row" data-state={each.status}>
-              <div className="wire-row__who">
-                <span className="wire-row__name">{each.label}</span>
-                <span className="wire-row__address">
-                  {t("db.where", {
-                    provider: t(`db.provider.${each.provider}`),
-                    user: each.username,
-                    host: each.host,
-                    database: each.database,
-                  })}
-                </span>
-                {each.status === "reauth_required" && (
-                  <span className="wire-row__note">{t("db.reauthBody")}</span>
-                )}
-                {each.canWrite && <span className="wire-row__what">{t("db.canWrite")}</span>}
-                {named.length > 0 && (
-                  <span className="wire-row__what">
-                    {t(more > 0 ? "db.suggestedMore" : "db.suggested", { columns: named.join(", "), more })}
-                  </span>
-                )}
-              </div>
-              <div className="wire-row__chips">
-                <Chip className={each.status === "active" ? "wire-chip--live" : "wire-chip--attention"}>
-                  {t(`db.status.${each.status}`)}
-                </Chip>
-                <Chip>{reaching === 0 ? t("wire.noAgents") : t("wire.agentCount", { count: reaching })}</Chip>
-              </div>
-              <div className="wire-row__actions">
-                <Button
-                  size="sm"
-                  variant={each.status === "reauth_required" ? "primary" : "secondary"}
-                  aria-label={t("db.editNamed", { name: each.label })}
-                  onClick={() => {
-                    focus.remember();
-                    setEditing(each.id);
-                  }}
-                >
-                  {t(each.status === "reauth_required" ? "db.renew" : "wire.edit")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("db.disconnectNamed", { name: each.label })}
-                  onClick={() => {
-                    focus.remember();
-                    setRemoving(each);
-                  }}
-                >
-                  {t("svc.disconnect")}
-                </Button>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    );
-
-  return (
-    <Block
-      title={t("db.title")}
-      lead={t("db.lead")}
-      action={
-        <Button
-          icon={<Icon icon={Plus} />}
-          onClick={() => {
-            focus.remember();
-            setAdding(true);
-          }}
-        >
-          {t("db.add")}
-        </Button>
-      }
-    >
-      {body}
+  const overlays = (
+    <>
       {adding && (
         <AddDatabase
           key={workspaceId}
@@ -217,8 +137,111 @@ export function Databases({ workspaceId }: { workspaceId: string }) {
           );
         }}
       />
-    </Block>
+    </>
   );
+
+  if (list.isPending) return { kind: "databases", pending: true, groups: null, offers: [], overlays };
+  if (list.isError)
+    return {
+      kind: "databases",
+      pending: false,
+      groups: <PartError title={t("db.failed")} error={list.error} onRetry={() => void list.refetch()} />,
+      offers: [],
+      overlays,
+    };
+
+  const groups = list.data.map((each) => {
+    const refused = each.status === "reauth_required";
+    const allowed = DB_ACTIONS.filter((action) => !each.disabledActions.includes(action));
+    const named = each.hiddenSuggestion.slice(0, SUGGESTED_SHOWN);
+    const more = each.hiddenSuggestion.length - named.length;
+    return (
+      <Group key={each.id} role="group" aria-label={each.label}>
+        <IdentityRow
+          tile={<MarkTile icon={Database} />}
+          name={each.label}
+          nameAs="h3"
+          description={t("db.where", {
+            provider: t(`db.provider.${each.provider}`),
+            user: each.username,
+            host: each.host,
+            database: each.database,
+          })}
+          value={t(`db.status.${each.status}`)}
+          valueTone={refused ? "decision" : "muted"}
+        />
+        <Row
+          kind="property"
+          title={t("db.allowed")}
+          value={
+            allowed.length === DB_ACTIONS.length
+              ? t("db.allAllowed")
+              : allowed.length === 0
+                ? t("db.noneAllowed")
+                : allowed.map((action) => t(`db.action.${action}`)).join(", ")
+          }
+          trailing="chevron"
+          onClick={() => edit(each)}
+        />
+        <Row
+          kind="property"
+          title={t("conn.password")}
+          value={t(refused ? "conn.passwordRefused" : "conn.passwordSaved")}
+          valueTone={refused ? "decision" : "muted"}
+          trailing="chevron"
+          onClick={() => edit(each)}
+        />
+        {each.canWrite && <Row kind="property" title={t("db.canWrite")} />}
+        {named.length > 0 && (
+          <Row
+            kind="property"
+            title={t("db.privateTitle")}
+            value={
+              <span className="conn-clip">
+                {more > 0 ? t("db.privateMore", { columns: named.join(", "), more }) : named.join(", ")}
+              </span>
+            }
+          />
+        )}
+        <GroupActions>
+          <Button
+            variant="quiet"
+            aria-label={t("db.disconnectNamed", { name: each.label })}
+            onClick={() => {
+              focus.remember();
+              setRemoving(each);
+            }}
+          >
+            {t("svc.disconnect")}
+          </Button>
+        </GroupActions>
+      </Group>
+    );
+  });
+
+  const offers = [
+    <Row
+      key="database"
+      leading={<MarkTile icon={Database} size="sm" />}
+      title={t("db.offerTitle")}
+      detail={t("db.offerDetail")}
+      trailing={
+        <Button
+          size="sm"
+          variant="quiet"
+          aria-label={t("conn.connectNamed", { name: t("db.offerTitle") })}
+          onClick={() => {
+            focus.remember();
+            setAdding(true);
+          }}
+        >
+          {t("svc.connect")}
+        </Button>
+      }
+    />,
+  ];
+
+  return { kind: "databases", pending: false, groups, offers, overlays };
 }
 
 /**
