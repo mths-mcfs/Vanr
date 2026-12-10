@@ -88,11 +88,9 @@ export function SearchScreen() {
   const write = (next: string) => {
     setText(next);
     pushed.current = next;
-    void go(
-      "search",
-      { workspaceId },
-      { search: { q: next === "" ? undefined : next, kind: address.kind }, replace: true },
-    );
+    // A changed query searches every kind again: one kind kept from the query before could hide
+    // everything the new one finds.
+    void go("search", { workspaceId }, { search: { q: next === "" ? undefined : next }, replace: true });
   };
   const [helping, setHelping] = useState(false);
   const q = useDeferredValue(text.trim());
