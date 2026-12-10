@@ -1,7 +1,9 @@
-// Pairing a runner by code: the runner prints a code and this address (`/connect?code=…`). The person
-// signed in checks which computer asks, picks the workspace it joins (one where they may post) and its
-// name, then accepts or declines; the runner learns the answer on its own. A runner paired before keeps
-// its workspace. Without a code, or with one that expired, the person types it again.
+// Connecting a machine (`/connect`): a short flow, one step per card. Without a code, the person reads
+// the command to run on the other machine and types the code it shows. With one (`/connect?code=…`,
+// the address the runner prints), they see the code large, check the other machine shows the same,
+// pick the workspace it joins (one where they may post) and its name, then pair it or decline; the
+// runner learns the answer on its own. A runner paired before keeps its workspace. A code that expired
+// is typed again.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type Runner } from "@vanr/contract";
@@ -32,6 +34,9 @@ export function PairingScreen() {
   if (code === "") {
     return (
       <StandalonePage title={t("pair.title")} why={t("pair.typeWhy")}>
+        <figure className="pair-command" aria-label={t("pair.command")}>
+          <code>{`vanr-runner pair --server ${window.location.origin}`}</code>
+        </figure>
         <CodeForm onCode={ask} />
       </StandalonePage>
     );
@@ -48,7 +53,7 @@ function CodeForm({ onCode, initial = "" }: { onCode: (code: string) => void; in
     if (code !== "") onCode(code);
   };
   return (
-    <form className="section-form" aria-label={t("pair.typeCode")} onSubmit={submit}>
+    <form className="pair-form" aria-label={t("pair.typeCode")} onSubmit={submit}>
       <Field label={t("pair.code")} hint={t("pair.codeHint")}>
         <Input
           mono
@@ -59,9 +64,11 @@ function CodeForm({ onCode, initial = "" }: { onCode: (code: string) => void; in
           onChange={(event) => setTyped(event.target.value.toUpperCase())}
         />
       </Field>
-      <Button type="submit" variant="primary" disabled={normalizeCode(typed) === ""}>
-        {t("pair.check")}
-      </Button>
+      <div className="pair-actions">
+        <Button type="submit" variant="primary" disabled={normalizeCode(typed) === ""}>
+          {t("pair.check")}
+        </Button>
+      </div>
     </form>
   );
 }
@@ -86,12 +93,16 @@ function Request({ code, onCode }: { code: string; onCode: (code: string) => voi
   if (outcome?.kind === "accepted") {
     return (
       <StandalonePage title={t("pair.accepted", { name: outcome.runner.name })} why={t("pair.acceptedWhy")}>
-        <Button
-          variant="primary"
-          onClick={() => void go("runner", { workspaceId: outcome.workspaceId, runnerId: outcome.runner.id })}
-        >
-          {t("pair.openRunner")}
-        </Button>
+        <div className="pair-actions">
+          <Button
+            variant="primary"
+            onClick={() =>
+              void go("runner", { workspaceId: outcome.workspaceId, runnerId: outcome.runner.id })
+            }
+          >
+            {t("pair.openRunner")}
+          </Button>
+        </div>
       </StandalonePage>
     );
   }
@@ -138,52 +149,58 @@ function Request({ code, onCode }: { code: string; onCode: (code: string) => voi
       title={t(request.reconnect === null ? "pair.askTitle" : "pair.reconnectTitle", { name: request.name })}
       why={t("pair.askWhy", { count: Math.max(1, Math.ceil(seconds / 60)) })}
     >
-      <dl className="agent-facts" aria-label={t("pair.computer")}>
-        <dt>{t("pair.code")}</dt>
-        <dd>
-          <code>{request.userCode}</code>
-        </dd>
-        <dt>{t("runner.hostname")}</dt>
-        <dd>{request.hostname}</dd>
-        <dt>{t("pair.system")}</dt>
-        <dd>{t("pair.systemValue", { os: request.os, arch: request.arch })}</dd>
-      </dl>
-      {fixed !== null ? (
-        <p>{t("pair.fixedWorkspace", { name: fixedName ?? "" })}</p>
-      ) : eligible.length === 0 ? (
-        <Callout tone="warning">{t("pair.noWorkspace")}</Callout>
-      ) : (
-        <Field label={t("pair.workspace")}>
-          <Select
-            value={chosen ?? ""}
-            placeholder={t("pair.pickWorkspace")}
+      <section className="pair-computer" aria-label={t("pair.computer")}>
+        <p className="pair-code">{request.userCode}</p>
+        <p className="pair-match">{t("pair.matchWhy", { hostname: request.hostname })}</p>
+        <dl className="pair-facts">
+          <div>
+            <dt>{t("runner.hostname")}</dt>
+            <dd>{request.hostname}</dd>
+          </div>
+          <div>
+            <dt>{t("pair.system")}</dt>
+            <dd>{t("pair.systemValue", { os: request.os, arch: request.arch })}</dd>
+          </div>
+        </dl>
+      </section>
+      <div className="pair-form">
+        {fixed !== null ? (
+          <p>{t("pair.fixedWorkspace", { name: fixedName ?? "" })}</p>
+        ) : eligible.length === 0 ? (
+          <Callout tone="warning">{t("pair.noWorkspace")}</Callout>
+        ) : (
+          <Field label={t("pair.workspace")}>
+            <Select
+              value={chosen ?? ""}
+              placeholder={t("pair.pickWorkspace")}
+              disabled={busy}
+              onValueChange={setWorkspace}
+            >
+              {eligible.map((each) => (
+                <SelectItem key={each.id} value={each.id}>
+                  {each.name}
+                </SelectItem>
+              ))}
+            </Select>
+          </Field>
+        )}
+        <Field label={t("runner.name")}>
+          <Input
+            value={label}
+            maxLength={RUNNER_NAME_MAX}
             disabled={busy}
-            onValueChange={setWorkspace}
-          >
-            {eligible.map((each) => (
-              <SelectItem key={each.id} value={each.id}>
-                {each.name}
-              </SelectItem>
-            ))}
-          </Select>
+            onChange={(event) => setName(event.target.value)}
+          />
         </Field>
-      )}
-      <Field label={t("runner.name")}>
-        <Input
-          value={label}
-          maxLength={RUNNER_NAME_MAX}
-          disabled={busy}
-          onChange={(event) => setName(event.target.value)}
-        />
-      </Field>
-      {failure !== null && (
-        <Callout tone="danger" role="alert">
-          {describe(failure)}
-        </Callout>
-      )}
-      <div className="section-form__actions">
+        {failure !== null && (
+          <Callout tone="danger" role="alert">
+            {describe(failure)}
+          </Callout>
+        )}
+      </div>
+      <div className="pair-actions">
         <Button
-          variant="ghost"
+          variant="quiet"
           // Declining needs the same standing as pairing: a workspace where the person may post.
           disabled={eligible.length === 0 || (busy && !deny.isPending)}
           loading={deny.isPending}
