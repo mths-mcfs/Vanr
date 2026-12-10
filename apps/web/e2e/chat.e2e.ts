@@ -42,12 +42,11 @@ test.describe("chat", () => {
     // Its old direct-message address leads to its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
-    // The shell's column names the agent in a heading too, so this asks for the page's own.
-    await expect(page.getByRole("heading", { name: "Kiln", level: 1 })).toBeVisible();
+    // No header above it: the field itself says whom to ask, and what.
     const field = page.getByRole("textbox", { name: t("chat", "principal.hint") });
+    await expect(field).toHaveAttribute("placeholder", t("chat", "principal.ask", { name: "Kiln" }));
     // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
     await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
-    await expect(page.getByText(t("chat", "composer.answering", { count: 1, agents: "Kiln" }))).toBeVisible();
     await field.press("Enter");
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
     const thread = page.getByRole("region", { name: t("chat", "thread.label") });
@@ -80,15 +79,12 @@ test.describe("chat", () => {
     await saved.getByRole("button", { name: /remember/ }).click();
     await expect(saved.getByRole("region", { name: t("chat", "step.output") })).not.toBeEmpty();
 
-    // From there, and from the top of the thread, the panel has the whole run.
+    // From there the panel has the whole run.
     const panel = page.getByRole("dialog", { name: t("shell", "run.panel"), exact: true });
     await answer.getByRole("button", { name: t("chat", "run.details") }).click();
     await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(panel).toHaveCount(0);
-    await page.getByRole("button", { name: t("chat", "dm.viewRun") }).click();
-    await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
-    await page.keyboard.press("Escape");
 
     // After a reload it is all still there: it came from the server.
     await page.reload();
@@ -127,7 +123,7 @@ test.describe("chat", () => {
     expect(Math.abs(((await row.boundingBox())?.y ?? 0) - place)).toBeLessThan(40);
 
     await page.setViewportSize({ width: 390, height: 430 });
-    const clock = run.locator(".chat-message__time");
+    const clock = run.locator(".chat-live__time");
     const right = async (part: typeof row) =>
       ((box) => (box?.x ?? 0) + (box?.width ?? 0))(await part.boundingBox());
     expect(await right(row.locator("svg").last())).toBeLessThanOrEqual((await clock.boundingBox())?.x ?? 0);

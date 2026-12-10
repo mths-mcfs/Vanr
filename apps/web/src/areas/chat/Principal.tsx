@@ -1,16 +1,17 @@
-// The Principal Agent's place: a clean start page where the first message opens a thread of its own, the
-// thread on a full-width page (who the agent is above it, its runs, cards and composer inside it), and
-// the list of the person's threads with it in the sidebar, the ones at work marked. Every thread lives in
-// the person's direct message with the agent; a thread of anywhere else opens on the threads' own page.
+// The Principal Agent's place: a start that is only the composer and three things to ask (the workspace's
+// home shows the same), where the first message opens a thread of its own; the thread as a conversation
+// with no header (what the agent did is one quiet line, what it made a group that leads to it); and the
+// list of the person's threads with it in the sidebar, the ones at work marked. Every thread lives in the
+// person's direct message with the agent; a thread of anywhere else opens on the threads' own page.
+import "../../styles/chat.css";
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
-import { Skeleton, Spinner } from "@vanr/ui";
+import { Button, EmptyState, Skeleton, Spinner } from "@vanr/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useChannelSubscription } from "../../realtime/react.tsx";
-import { AgentDmHeader } from "./AgentDmHeader.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { newClientId, type Outgoing } from "./hooks.ts";
@@ -40,13 +41,12 @@ function Unavailable({ error, onRetry }: { error: { status?: number }; onRetry: 
   const t = useMessages("chat");
   if (error.status === 404)
     return (
-      <div className="page">
-        <h1 className="page__title">{t("principal.none")}</h1>
-        <p className="page__lead">{t("principal.noneText")}</p>
+      <div className="chat-start">
+        <EmptyState title={t("principal.none")} description={t("principal.noneText")} />
       </div>
     );
   return (
-    <div className="page">
+    <div className="chat-start">
       <ScreenError title={t("principal.failed")} error={error} onRetry={onRetry} namespace="chat" />
     </div>
   );
@@ -57,17 +57,23 @@ export function PrincipalScreen() {
   return <PrincipalStart key={workspaceId} workspaceId={workspaceId} />;
 }
 
-function PrincipalStart({ workspaceId }: { workspaceId: string }) {
+/**
+ * The start of a conversation with the Principal Agent: its page, and the workspace's home. `title` names
+ * the browser tab where the page is not the agent's own.
+ */
+export function PrincipalStart({ workspaceId, title }: { workspaceId: string; title?: string }) {
   const t = useMessages("chat");
   const { principal, dm } = usePrincipalDm(workspaceId);
   // Every thread with the agent lives in this conversation: its run events light the sidebar's list.
   useChannelSubscription(dm.data?.channelId);
-  useDocumentTitle(principal.data?.name ?? (principal.isError ? t("principal.failed") : undefined));
+  useDocumentTitle(title ?? principal.data?.name ?? (principal.isError ? t("principal.failed") : undefined));
+  // On the agent's own page its name is the page's heading; on the home, the workspace's name is.
+  const own = title === undefined;
   if (principal.isError)
     return <Unavailable error={principal.error} onRetry={() => void principal.refetch()} />;
   if (dm.isError)
     return (
-      <div className="page">
+      <div className="chat-start">
         <ScreenError
           title={t("dm.failed")}
           error={dm.error}
@@ -78,19 +84,20 @@ function PrincipalStart({ workspaceId }: { workspaceId: string }) {
     );
   if (principal.data === undefined || dm.data === undefined)
     return (
-      <div className="page" aria-busy="true">
+      <div className="chat-start" aria-busy="true">
         <Spinner label={t("dm.starting")} />
       </div>
     );
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={dm.data.channelId} member>
-      <StartThread agentId={principal.data.id} name={principal.data.name} />
+      {own && <h1 className="vr-visually-hidden">{principal.data.name}</h1>}
+      <StartThread name={principal.data.name} />
     </ConversationProvider>
   );
 }
 
-/** The start page: who the agent is, what it can be asked, and a composer whose message opens a thread. */
-function StartThread({ agentId, name }: { agentId: string; name: string }) {
+/** The start: a composer that says what to ask, three things to ask, and nothing else. Its message opens a thread. */
+function StartThread({ name }: { name: string }) {
   const t = useMessages("chat");
   const common = useMessages("common");
   const describe = useErrorMessage("chat");
@@ -120,43 +127,36 @@ function StartThread({ agentId, name }: { agentId: string; name: string }) {
   const starters = [t("principal.start.sector"), t("principal.start.process"), t("principal.start.summary")];
   return (
     <div className="chat chat--principal">
-      <div className="chat__main">
-        <AgentDmHeader agentId={agentId} />
-        <div className="chat__body">
-          <div className="chat__scroll">
-            <div className="chat__column chat-principal">
-              <p className="chat-principal__lead">{t("principal.lead", { name })}</p>
-              {start.isError && (
-                <p className="chat-note chat-note--danger" role="alert">
-                  {t("principal.startFailed", { error: describe(start.error) })}{" "}
-                  {last !== null && (
-                    <button type="button" className="app-link-button" onClick={() => send(last)}>
-                      {common("action.retry")}
-                    </button>
-                  )}
-                </p>
-              )}
-            </div>
+      <div className="chat-start">
+        {start.isError && (
+          <p className="chat-note chat-note--danger" role="alert">
+            {t("principal.startFailed", { error: describe(start.error) })}{" "}
+            {last !== null && (
+              <Button size="sm" variant="quiet" onClick={() => send(last)}>
+                {common("action.retry")}
+              </Button>
+            )}
+          </p>
+        )}
+        {/* One thread per message: while it starts there is nothing more to send. */}
+        {start.isPending || start.isSuccess ? (
+          <div className="chat-start__starting">
+            <Spinner label={t("principal.starting")} />
           </div>
-          {/* One thread per message: while it starts there is nothing more to send. */}
-          {start.isPending || start.isSuccess ? (
-            <div className="chat-principal__starting">
-              <Spinner label={t("principal.starting")} />
-            </div>
-          ) : (
-            <Composer
-              quoting={null}
-              onClearQuote={noop}
-              onSend={onSend}
-              onTyping={noop}
-              placeholder={t("principal.hint")}
-              draftId={`principal:${channelId}`}
-              audience={{ isDm: true }}
-              attach={{ workspaceId, channelId }}
-              starters={starters}
-            />
-          )}
-        </div>
+        ) : (
+          <Composer
+            quoting={null}
+            onClearQuote={noop}
+            onSend={onSend}
+            onTyping={noop}
+            placeholder={t("principal.ask", { name })}
+            label={t("principal.hint")}
+            draftId={`principal:${channelId}`}
+            audience={{ isDm: true }}
+            attach={{ workspaceId, channelId }}
+            starters={starters}
+          />
+        )}
       </div>
     </div>
   );
@@ -185,31 +185,29 @@ function PrincipalThread({ workspaceId, threadId }: { workspaceId: string; threa
     if (elsewhere) void go("thread", { workspaceId, threadId }, { replace: true });
   }, [elsewhere, go, workspaceId, threadId]);
   useChannelSubscription(mine && !gone ? info.data.channelId : undefined);
-  useDocumentTitle(
-    gone
-      ? t("thread.gone")
-      : mine
-        ? info.data.title || info.data.openingText || t("thread.untitled")
-        : undefined,
-  );
+  const title = mine ? info.data.title || info.data.openingText || t("thread.untitled") : undefined;
+  useDocumentTitle(gone ? t("thread.gone") : title);
   if (principal.isError)
     return <Unavailable error={principal.error} onRetry={() => void principal.refetch()} />;
   if (gone)
     return (
-      <div className="page">
-        <h1 className="page__title">{t("thread.gone")}</h1>
-        <p className="page__lead">{t("thread.goneText")}</p>
-        <p>
-          <AppLink route="principal" params={{ workspaceId }}>
-            {t("principal.hint")}
-          </AppLink>
-        </p>
+      <div className="chat-start">
+        <h1 className="vr-visually-hidden">{principal.data?.name}</h1>
+        <EmptyState
+          title={t("thread.gone")}
+          description={t("thread.goneText")}
+          action={
+            <AppLink className="app-link" route="principal" params={{ workspaceId }}>
+              {t("principal.hint")}
+            </AppLink>
+          }
+        />
       </div>
     );
   const failed = info.isError ? info : dm.isError ? dm : undefined;
   if (failed !== undefined)
     return (
-      <div className="page">
+      <div className="chat-start">
         <ScreenError
           title={t("thread.pageFailed")}
           error={failed.error}
@@ -221,9 +219,9 @@ function PrincipalThread({ workspaceId, threadId }: { workspaceId: string; threa
   if (principal.data === undefined || !mine) return <ScreenLoading />;
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={info.data.channelId} member>
+      <h1 className="vr-visually-hidden">{title}</h1>
       <div className="chat chat--principal">
         <div className="chat__main">
-          <AgentDmHeader agentId={principal.data.id} />
           <ThreadPanel rootId={threadId} member onLost={onLost} />
         </div>
       </div>
