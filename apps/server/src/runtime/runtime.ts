@@ -26,10 +26,13 @@ import {
   addUsage,
   billedUsage,
   emptyUsage,
+  type ModelContent,
   ModelError,
   type ModelMessage,
   type ModelProvider,
   type ModelRequest,
+  type StopReason,
+  type ToolSpec,
   type Usage,
 } from "@vanr/engine/models/types";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
@@ -61,7 +64,15 @@ import { assignmentPrompt, assignmentRouting } from "../assignments/tools";
 import { googleSweep } from "../calendar-google";
 import { refreshDueOutsideCalendars } from "../calendar-ics";
 import { type ChannelRow, canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
-import type { AppDeps, CompleteInput, CompleteResult, RuntimePort, SectorCompleteInput } from "../context";
+import type {
+  AppDeps,
+  CompleteInput,
+  CompleteResult,
+  ModelTurnInput,
+  ModelTurnResult,
+  RuntimePort,
+  SectorCompleteInput,
+} from "../context";
 import {
   DECISION_TTL_MS,
   mayAnswer,
@@ -244,7 +255,7 @@ export interface RuntimeOptions {
 
 /** The whole answer. A failure the provider billed comes back in `failed`, to be thrown once its usage is settled. */
 async function ask(provider: ModelProvider, req: ModelRequest) {
-  let turn: { content: ModelMessage["content"]; usage: Usage } | null = null;
+  let turn: { content: ModelMessage["content"]; raw: unknown; stop: StopReason; usage: Usage } | null = null;
   let failed: unknown = null;
   try {
     for await (const ev of provider.stream(req)) if (ev.type === "turn") turn = ev;
@@ -252,11 +263,24 @@ async function ask(provider: ModelProvider, req: ModelRequest) {
   } catch (err) {
     const usage = billedUsage(err);
     if (!usage) throw err;
-    turn = { content: [], usage };
+    turn = { content: [], raw: undefined, stop: "other", usage };
     failed = err;
   }
   const text = turn.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
-  return { text, usage: turn.usage, failed };
+  const toolUses = turn.content.filter(
+    (c): c is Extract<ModelContent, { type: "tool_use" }> => c.type === "tool_use",
+  );
+  return { content: turn.content, raw: turn.raw, stop: turn.stop, text, toolUses, usage: turn.usage, failed };
+}
+
+function toCompleteResult(res: ModelTurnResult): CompleteResult {
+  if (res.ok) return { ok: true, text: res.text, runId: res.runId };
+  return {
+    ok: false,
+    code: res.code === "canceled" ? "failed" : res.code,
+    error: res.error,
+    ...(res.scope ? { scope: res.scope } : {}),
+  };
 }
 
 /** A call's tokens and cost, as its run shows them. */
@@ -817,6 +841,7 @@ export class AgentRuntime implements RuntimePort {
       track: bind("track"),
       settle: bind("settle"),
       complete: bind("complete"),
+      modelTurn: bind("modelTurn"),
       completeForSector: bind("completeForSector"),
       runFor: bind("runFor"),
       activeRun: bind("activeRun"),
@@ -848,6 +873,40 @@ export class AgentRuntime implements RuntimePort {
    * calling; without room it doesn't even call the model.
    */
   async complete(input: CompleteInput): Promise<CompleteResult> {
+    const promptBytes =
+      utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
+    const res = await this.runAgentTurn(
+      {
+        ...input,
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
+              { type: "text", text: input.prompt },
+            ],
+          },
+        ],
+        tools: [],
+      },
+      promptBytes,
+    );
+    return toCompleteResult(res);
+  }
+
+  /**
+   * Runs one bounded, budget-reserved model turn for an agent with explicit messages, tools, cancellation signal,
+   * and budget scopes (including workspace caps when passed). Settles usage and returns `costUsd` on both success
+   * and billed failures.
+   */
+  async modelTurn(input: ModelTurnInput): Promise<ModelTurnResult> {
+    return this.runAgentTurn(input);
+  }
+
+  private async runAgentTurn(input: ModelTurnInput, promptBytesOverride?: number): Promise<ModelTurnResult> {
+    if (input.signal?.aborted) {
+      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
+    }
     const { db } = this.deps;
     const { agent } = input;
     // An archived agent writes nothing more: a debate turn, a synthesis or a routine's file that read it before.
@@ -856,15 +915,14 @@ export class AgentRuntime implements RuntimePort {
       .from(agents)
       .where(eq(agents.id, agent.id));
     if (!current || current.archivedAt)
-      return { ok: false, code: "failed", error: `${agent.name} was archived` };
+      return { ok: false, code: "failed", error: `${agent.name} was archived`, costUsd: 0 };
     const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
     if (planOwner !== null && planOwner !== input.initiatedBy)
-      return { ok: false, code: "personal_plan", error: `${agent.name} ${PERSONAL_PLAN_TEXT}` };
-    const at = this.deps.now();
+      return { ok: false, code: "personal_plan", error: `${agent.name} ${PERSONAL_PLAN_TEXT}`, costUsd: 0 };
     const maxTokens = input.maxTokens ?? 4000;
     // A product call runs on the workspace's key and its fast model, whatever the agent chats on.
     const provider = await this.opts.providerFor(input.model ? await utilityPayer(db, agent) : agent);
-    if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
+    if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
     const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
     const channelId = input.channelId ?? null;
     const sectorChannel = channelId ?? input.sourceChannelId ?? null;
@@ -878,107 +936,29 @@ export class AgentRuntime implements RuntimePort {
               .where(eq(channels.id, sectorChannel))
           )[0]?.sectorId ?? null)
         : null);
-    const held = await this.reserveCall({
-      agent,
+    return this.executeBoundedTurn({
+      payer: { agent },
+      label: agent.name,
+      provider,
       model,
+      system: input.system,
+      messages: input.messages,
+      tools: input.tools ?? [],
+      maxTokens,
+      promptBytes: promptBytesOverride,
+      scopes: input.scopes,
       channelId,
       sectorId,
-      scopes: input.scopes,
-      promptBytes:
-        utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
-      maxTokens,
+      sourceChannelId: input.sourceChannelId ?? null,
+      debateId: input.debateId ?? null,
+      processRunId: input.processRunId ?? null,
+      assignmentId: input.assignmentId ?? null,
+      initiatedBy: input.initiatedBy,
+      source: input.source,
+      what: input.what,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
     });
-    if (!held.ok) {
-      const scope = held.scope.kind;
-      if (scope === "channel" && channelId) {
-        await this.channelBudgetCheck(channelId, input.initiatedBy, true);
-        return { ok: false, code: "budget", scope, error: "This channel is out of budget this month" };
-      }
-      if (scope === "sector")
-        return {
-          ok: false,
-          code: "budget",
-          scope,
-          error: "This sector is paused or out of budget this month",
-        };
-      if (scope === "routine_run")
-        return {
-          ok: false,
-          code: "routine_budget",
-          scope,
-          error: "The routine run spending cap does not fit this call",
-        };
-      // Only the agent's monthly cap tells the owner; a debate's cap belongs to whoever opened it.
-      if (scope === "agent") {
-        await this.budgetCheck(agent, true);
-        return { ok: false, code: "budget", scope, error: `${agent.name} is out of budget this month` };
-      }
-      return { ok: false, code: "budget", scope, error: `${agent.name} hit the ${scope} budget cap` };
-    }
-    const reservation = held.reservation;
-    // From here every way out settles or releases the reservation.
-    const runId = newId("run");
-    await this.releasing(reservation, () =>
-      db.insert(runs).values({
-        id: runId,
-        workspaceId: agent.workspaceId,
-        agentId: agent.id,
-        sourceChannelId: input.sourceChannelId ?? null,
-        debateId: input.debateId ?? null,
-        processRunId: input.processRunId ?? null,
-        sectorId,
-        status: "running",
-        what: whatOf(input.what),
-        model,
-        createdAt: at,
-        startedAt: at,
-      }),
-    );
-    try {
-      const { text, usage, failed } = await ask(provider, {
-        model,
-        system: input.system,
-        messages: [
-          {
-            role: "user",
-            content: [
-              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
-              { type: "text", text: input.prompt },
-            ],
-          },
-        ],
-        tools: [],
-        maxTokens,
-        signal: AbortSignal.timeout(input.timeoutMs ?? CONSULT_TIMEOUT_MS),
-      });
-      const cost = await this.settleCall(reservation, {
-        agent,
-        model,
-        userId: input.initiatedBy,
-        runId,
-        channelId,
-        source: input.source,
-        usage,
-        keySource: provider.keySource,
-        assignmentId: input.assignmentId ?? null,
-      });
-      const end = failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
-      await db
-        .update(runs)
-        .set({ ...runCost(usage, cost), ...end })
-        .where(eq(runs.id, runId));
-      if (failed) throw failed;
-      await this.budgetNotices(agent, channelId, input.initiatedBy);
-      return { ok: true, text: text.trim(), runId };
-    } catch (err) {
-      await this.deps.ledger.release(reservation);
-      const error = err instanceof Error ? err.message : String(err);
-      await db
-        .update(runs)
-        .set({ status: "failed", finishedAt: this.deps.now(), errorCode: "failed", error })
-        .where(eq(runs.id, runId));
-      return { ok: false, code: "failed", error };
-    }
   }
 
   /**
@@ -999,96 +979,218 @@ export class AgentRuntime implements RuntimePort {
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error };
     const model = requested ?? utilityModel(provider.kind, DEFAULT_MODEL);
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
-    const held = await this.reserveCall({
-      agent: null,
-      workspaceId: sector.workspaceId,
+    const promptBytes =
+      utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
+    const res = await this.executeBoundedTurn({
+      payer: { agent: null, workspaceId: sector.workspaceId, model },
+      label: sector.name,
+      provider,
       model,
-      sectorId: sector.id,
-      scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
-      promptBytes:
-        utf8Bytes(input.system) + utf8Bytes(input.prompt) + (input.images?.length ?? 0) * IMAGE_PROMPT_TOKENS,
+      system: input.system,
+      messages: [
+        {
+          role: "user",
+          content: [
+            ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
+            { type: "text", text: input.prompt },
+          ],
+        },
+      ],
+      tools: [],
       maxTokens,
+      promptBytes,
+      scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
+      channelId: null,
+      sectorId: sector.id,
+      sourceChannelId: input.sourceChannelId ?? null,
+      debateId: input.debateId ?? null,
+      processRunId: input.processRunId ?? null,
+      assignmentId: null,
+      initiatedBy: input.initiatedBy,
+      source: input.source,
+      what: input.what,
+      timeoutMs: input.timeoutMs,
+    });
+    return toCompleteResult(res);
+  }
+
+  /**
+   * Shared reservation, streaming, cancellation and settlement path for bounded one-turn model calls (agent or sector).
+   * Always returns settled `costUsd` (including billed failures) and releases unbilled reservations on every exit.
+   */
+  private async executeBoundedTurn(req: {
+    payer: CallPayer;
+    label: string;
+    provider: ModelProvider;
+    model: string;
+    system: string;
+    messages: ModelMessage[];
+    tools: ToolSpec[];
+    maxTokens: number;
+    promptBytes?: number;
+    scopes?: readonly BudgetScope[];
+    channelId: string | null;
+    sectorId: string | null;
+    sourceChannelId: string | null;
+    debateId: string | null;
+    processRunId: string | null;
+    assignmentId: string | null;
+    initiatedBy: string | null;
+    source: UsageSource;
+    what: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<ModelTurnResult> {
+    if (req.signal?.aborted) {
+      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
+    }
+    const { db } = this.deps;
+    const promptBytes =
+      req.promptBytes ??
+      utf8Bytes(req.system) + utf8Bytes(JSON.stringify(req.messages)) + utf8Bytes(JSON.stringify(req.tools));
+    const held = await this.reserveCall({
+      ...req.payer,
+      model: req.model,
+      channelId: req.channelId,
+      sectorId: req.sectorId,
+      scopes: req.scopes,
+      promptBytes,
+      maxTokens: req.maxTokens,
     });
     if (!held.ok) {
       const scope = held.scope.kind;
-      if (scope === "routine_run")
+      if (scope === "channel" && req.channelId) {
+        await this.channelBudgetCheck(req.channelId, req.initiatedBy, true);
         return {
           ok: false,
-          code: "routine_budget",
+          code: "budget",
           scope,
-          error: "The routine run spending cap does not fit this call",
+          error: "This channel is out of budget this month",
+          costUsd: 0,
         };
+      }
       if (scope === "sector")
         return {
           ok: false,
           code: "budget",
           scope,
           error: "This sector is paused or out of budget this month",
+          costUsd: 0,
         };
-      return { ok: false, code: "budget", scope, error: `${sector.name} hit the ${scope} budget cap` };
+      if (scope === "routine_run")
+        return {
+          ok: false,
+          code: "routine_budget",
+          scope,
+          error: "The routine run spending cap does not fit this call",
+          costUsd: 0,
+        };
+      if (scope === "agent" && req.payer.agent) {
+        await this.budgetCheck(req.payer.agent, true);
+        return {
+          ok: false,
+          code: "budget",
+          scope,
+          error: `${req.payer.agent.name} is out of budget this month`,
+          costUsd: 0,
+        };
+      }
+      return {
+        ok: false,
+        code: "budget",
+        scope,
+        error: `${req.label} hit the ${scope} budget cap`,
+        costUsd: 0,
+      };
     }
     const reservation = held.reservation;
     const at = this.deps.now();
     const runId = newId("run");
+    // From here every way out settles or releases the reservation.
     await this.releasing(reservation, () =>
       db.insert(runs).values({
         id: runId,
-        workspaceId: sector.workspaceId,
-        agentId: null,
-        processRunId: input.processRunId ?? null,
-        sectorId: sector.id,
-        debateId: input.debateId ?? null,
-        sourceChannelId: input.sourceChannelId ?? null,
+        workspaceId: workspaceOf(req.payer),
+        agentId: req.payer.agent?.id ?? null,
+        sourceChannelId: req.sourceChannelId,
+        debateId: req.debateId,
+        processRunId: req.processRunId,
+        sectorId: req.sectorId,
         status: "running",
-        what: whatOf(input.what),
-        model,
+        what: whatOf(req.what),
+        model: req.model,
         createdAt: at,
         startedAt: at,
       }),
     );
+    let settledCost = 0;
+    let settledUsage: Usage | undefined;
     try {
-      const { text, usage, failed } = await ask(provider, {
-        model,
-        system: input.system,
-        messages: [
-          {
-            role: "user",
-            content: [
-              ...(input.images ?? []).map((i) => ({ type: "image" as const, ...i })),
-              { type: "text", text: input.prompt },
-            ],
-          },
-        ],
-        tools: [],
-        maxTokens,
-        signal: AbortSignal.timeout(input.timeoutMs ?? CONSULT_TIMEOUT_MS),
+      if (req.signal?.aborted) {
+        await this.deps.ledger.release(reservation);
+        await db
+          .update(runs)
+          .set({ status: "canceled", finishedAt: this.deps.now(), errorCode: "canceled", error: "Canceled" })
+          .where(eq(runs.id, runId));
+        return { ok: false, code: "canceled", error: "Canceled", costUsd: 0, runId };
+      }
+      const timeout = AbortSignal.timeout(req.timeoutMs ?? CONSULT_TIMEOUT_MS);
+      const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
+      const turn = await ask(req.provider, {
+        model: req.model,
+        system: req.system,
+        messages: req.messages,
+        tools: req.tools,
+        maxTokens: req.maxTokens,
+        signal,
       });
-      const cost = await this.settleCall(reservation, {
-        agent: null,
-        workspaceId: sector.workspaceId,
-        model,
-        userId: input.initiatedBy,
+      settledUsage = turn.usage;
+      settledCost = await this.settleCall(reservation, {
+        ...req.payer,
+        model: req.model,
+        userId: req.initiatedBy,
         runId,
-        channelId: null,
-        source: input.source,
-        usage,
-        keySource: provider.keySource,
+        channelId: req.channelId,
+        source: req.source,
+        usage: turn.usage,
+        keySource: req.provider.keySource,
+        assignmentId: req.assignmentId,
       });
-      const end = failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
+      const end = turn.failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
       await db
         .update(runs)
-        .set({ ...runCost(usage, cost), ...end })
+        .set({ ...runCost(turn.usage, settledCost), ...end })
         .where(eq(runs.id, runId));
-      if (failed) throw failed;
-      return { ok: true, text: text.trim(), runId };
+      if (turn.failed) throw turn.failed;
+      if (req.payer.agent) await this.budgetNotices(req.payer.agent, req.channelId, req.initiatedBy);
+      return {
+        ok: true,
+        runId,
+        content: turn.content,
+        raw: turn.raw,
+        text: turn.text.trim(),
+        toolUses: turn.toolUses,
+        stop: turn.stop,
+        usage: turn.usage,
+        costUsd: settledCost,
+      };
     } catch (err) {
       await this.deps.ledger.release(reservation);
+      const canceled = Boolean(req.signal?.aborted);
+      const code = canceled ? ("canceled" as const) : ("failed" as const);
       const error = err instanceof Error ? err.message : String(err);
       await db
         .update(runs)
-        .set({ status: "failed", finishedAt: this.deps.now(), errorCode: "failed", error })
+        .set({ status: code, finishedAt: this.deps.now(), errorCode: code, error })
         .where(eq(runs.id, runId));
-      return { ok: false, code: "failed", error };
+      return {
+        ok: false,
+        code,
+        error,
+        costUsd: settledCost,
+        ...(settledUsage ? { usage: settledUsage } : {}),
+        runId,
+      };
     }
   }
 
@@ -4587,20 +4689,30 @@ export class AgentRuntime implements RuntimePort {
       `# This conversation\nYou are in ${where}. Messages from people arrive as "Name (@handle): text". ` +
         "Answer in the language of the person, in plain chat style and briefly. " +
         "Use your tools when they help; when there is nothing useful to add, end without text.",
-      // The Principal Agent is the workspace's control plane; every other agent's prompt stays as it was.
+      // The Principal Agent has two roles: workspace control plane and ad-hoc assistant; other agents keep their prompt.
       agent.isPrimary
         ? "# Control plane\n" +
-          "You are this workspace's Principal Agent, its conversational control plane. You act only with the authority of " +
-          "the person who asked and show only what they may see: a sector, process or decision your tools answer as " +
-          "missing stays missing, and you never guess at or reveal what is hidden.\n" +
-          "Sectors own operational work. You have no connectors, mailboxes or runners: never say you sent, called or " +
-          "changed anything outside the workspace yourself; a sector's process does that, under the sector's grants.\n" +
+          "You are this workspace's Principal Agent. You have two roles:\n" +
+          "1. Workspace control plane: configure and adjust sectors, processes, knowledge Bases, wiki governance, " +
+          "decisions, and Desk bridges.\n" +
+          "2. Ad-hoc assistant: execute one-off user tasks that do not belong to a sector using workspace tools and " +
+          "`spawn_subagents` to run bounded parallel read-only research or analysis across the requester's Wiki pages, " +
+          "Drive files, Bases, and skills.\n" +
+          "You act only with the authority of the person who asked and show only what they may see: a sector, process, " +
+          "page, file, Base, or decision your tools answer as missing stays missing, and you never guess at or reveal " +
+          "what is hidden.\n" +
+          "Sectors own operational work. You hold no sector operational credentials, connectors, mailboxes, external SQL " +
+          "sources, or runners: never say you sent, called, or changed anything outside the workspace yourself; a " +
+          "sector's process does that, under the sector's grants.\n" +
           "- Configure and inspect sectors: list_sectors_status, create_sector, update_sector, pause_sector, " +
           "resume_sector, list_sector_grants, manage_sector_grant.\n" +
           "- Build processes: draft with create_process_draft or update_process_draft, dry-run with simulate_process, " +
           "and only after a dry run offer to publish with publish_process.\n" +
-          "- Report: summarize_sector_activity for what a sector did; list_decisions and get_decision to explain what " +
-          "waits for a person; list_desk_bridges for the Desk's channels.\n" +
+          "- Manage knowledge and Desk: create_base, add_base_column, create_base_view, promote_wiki_page, " +
+          "list_knowledge_watchers, create_knowledge_watcher, list_desk_bridges, configure_desk_bridge.\n" +
+          "- Report and run ad-hoc analysis: summarize_sector_activity for what a sector did; list_decisions and " +
+          "get_decision to explain what waits for a person; spawn_subagents to fan out parallel read-only work scoped " +
+          "to the requester's workspace access.\n" +
           "These tools answer only in the person's own direct message with you or a thread in it. In a shared channel " +
           "they refuse: ask the person to message you directly."
         : "",
