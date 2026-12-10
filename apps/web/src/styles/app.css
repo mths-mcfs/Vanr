@@ -1285,58 +1285,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Settings: a quiet list of the sections on the left (until the shell's context column lists
-     them), and the open section's column beside it. */
-  .settings {
-    display: grid;
-    grid-template-columns: 11rem minmax(0, 1fr);
-    align-items: start;
-  }
-
-  /* The sections stay beside the open one while it scrolls. */
-  .settings__nav {
-    position: sticky;
-    top: 0;
-    min-width: 0;
-    padding: 2.5rem 0 var(--vr-space-6) var(--vr-space-6);
-  }
-
-  .settings__nav ul {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .settings__link {
-    display: block;
-    padding: var(--vr-space-1) var(--vr-space-2);
-    border-radius: var(--vr-radius-2);
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    color: var(--vr-fg-subtle);
-    text-decoration: none;
-  }
-
-  .settings__link:hover {
-    color: var(--vr-fg);
-  }
-
-  .settings__link[aria-current="page"] {
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
-  }
-
-  /* As a grid item with automatic side margins the column would shrink to its content: it takes
-     the row's width, up to its measure. */
-  .settings__screen {
-    box-sizing: border-box;
-    width: 100%;
-    max-width: calc(var(--_width) + 2 * var(--vr-space-6));
-  }
-
   /* A group label sharing its line with the screen's one primary action, on the right. */
   .settings-head {
     display: flex;
@@ -1656,24 +1604,6 @@
   }
 
   @media (max-width: 640px) {
-    .settings {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .settings__nav {
-      position: static;
-      padding: var(--vr-space-4) var(--vr-space-4) 0;
-    }
-
-    .settings__nav ul {
-      flex-direction: row;
-      overflow-x: auto;
-    }
-
-    .settings__link {
-      white-space: nowrap;
-    }
-
     .settings__screen {
       padding-inline: var(--vr-space-4);
     }

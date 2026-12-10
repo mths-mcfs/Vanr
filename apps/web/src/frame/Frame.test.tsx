@@ -101,7 +101,11 @@ describe("navigation", () => {
       .getAllByRole("link")
       .map((link) => link.textContent);
     expect(names.slice(0, 3)).toEqual(["Scout", "General", "Members"]);
-    expect(names).toContain("Profile");
+    const hrefs = within(column())
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(new Set(hrefs).size).toBe(hrefs.length);
+    expect(hrefs.filter((href) => href === `${HOME}/settings/profile`)).toHaveLength(1);
     expect(within(column()).getByRole("link", { name: "General" }).getAttribute("aria-current")).toBe("page");
     expect(within(column()).getByRole("button", { name: "Appearance" })).toBeDefined();
     expect(screen.getByRole("link", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
@@ -124,7 +128,7 @@ describe("navigation", () => {
     };
     const sectionLoaded = async (name: string) => {
       const region = await within(await screen.findByRole("main")).findByRole("region", { name });
-      await waitFor(() => expect(region.children.length).toBeGreaterThan(1));
+      await waitFor(() => expect(region.querySelector(":scope > :not(.vr-visually-hidden)")).not.toBeNull());
     };
     const titled = async () => within(await screen.findByRole("main")).findByRole("heading", { level: 1 });
     const screens: [path: string, as: string, ready: () => Promise<unknown>][] = [
@@ -534,6 +538,17 @@ describe("the column on a small screen", () => {
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
   });
 
+  test("the settings' sections are in the drawer, and one picked there opens and closes it", async () => {
+    await setViewportWidth(390);
+    const app = await open(`${HOME}/settings/general`);
+    await screen.findByRole("region", { name: "General" });
+    await app.user.click(screen.getByRole("button", { name: "Open navigation" }));
+    const drawer = await screen.findByRole("dialog", { name: "Workspace sidebar" });
+    await app.user.click(await within(drawer).findByRole("link", { name: "Storage" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    expect(await screen.findByRole("region", { name: "Storage" })).toBeDefined();
+  });
+
   test("the area already open, picked in it, closes it too", async () => {
     await setViewportWidth(390);
     const app = await open();
@@ -564,6 +579,17 @@ describe("the column on a wide screen", () => {
     expect(screen.queryByRole("complementary") === null).toBe(true);
     await again.user.click(screen.getByRole("button", { name: "Show navigation" }));
     expect(column()).toBeDefined();
+  });
+
+  test("collapsed on the settings and shown again, it still leads to their sections", async () => {
+    const app = await open(`${HOME}/settings/general`);
+    await within(await findColumn()).findByRole("link", { name: "Storage" });
+    await app.user.click(screen.getByRole("button", { name: "Hide navigation" }));
+    expect(screen.queryByRole("complementary") === null).toBe(true);
+    expect(screen.getByRole("region", { name: "General" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Show navigation" }));
+    await app.user.click(within(column()).getByRole("link", { name: "Storage" }));
+    expect(await screen.findByRole("region", { name: "Storage" })).toBeDefined();
   });
 
   test("a stored choice that is not one leaves the column shown", async () => {

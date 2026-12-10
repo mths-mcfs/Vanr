@@ -128,24 +128,44 @@ export const AREA_ROUTES: readonly AreaRoute[] = [
 ];
 
 /**
- * The settings sections of the workspace in the order the column lists them, the agent first, and who
- * may open each one: the same rules as the settings screen (areas/shell/Settings.tsx) and the server.
+ * Who may open each settings section. A section the role may not open is left out of the column, and
+ * its address shows why instead of its content. The server enforces the same rules on every call.
  */
-export const SETTINGS_ORDER: readonly (readonly [SettingsSection, Parameters<typeof can>[1]])[] = [
-  ["agent", "manage_agents"],
-  ["general", "read"],
-  ["members", "read"],
-  ["connectors", "configure"],
-  ["usage", "view_usage"],
-  ["runners", "read"],
-  ["storage", "configure"],
-  ["data-sources", "configure"],
-  ["bridges", "configure"],
-  ["access", "manage_agents"],
-  ["mcp", "read"],
+export const SETTINGS_SECTION_PERMISSION: { readonly [S in SettingsSection]: Parameters<typeof can>[1] } = {
+  general: "read",
+  profile: "read",
+  members: "read",
+  storage: "configure",
+  agent: "manage_agents",
+  runners: "read",
+  connectors: "configure",
+  "data-sources": "configure",
+  bridges: "configure",
+  access: "manage_agents",
+  usage: "view_usage",
+  mcp: "read",
+};
+
+export function canOpenSettingsSection(role: Role, section: SettingsSection): boolean {
+  return can(role, SETTINGS_SECTION_PERMISSION[section]);
+}
+
+/** The workspace's settings sections in the order the column lists them, the agent first. */
+const SETTINGS_ORDER: readonly SettingsSection[] = [
+  "agent",
+  "general",
+  "members",
+  "connectors",
+  "usage",
+  "runners",
+  "storage",
+  "data-sources",
+  "bridges",
+  "access",
+  "mcp",
 ];
 
 /** The workspace's settings sections a role may open, in the column's order. */
 export function settingsFor(role: Role): SettingsSection[] {
-  return SETTINGS_ORDER.flatMap(([section, permission]) => (can(role, permission) ? [section] : []));
+  return SETTINGS_ORDER.filter((section) => canOpenSettingsSection(role, section));
 }

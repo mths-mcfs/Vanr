@@ -7,30 +7,44 @@ import { FAKE_BUCKET_HOST } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 
 const at = (section: string) => `/workspace/workspace_birchwood/settings/${section}`;
-const sections = () =>
-  within(screen.getByRole("navigation", { name: "Sections" }))
-    .getAllByRole("link")
-    .map((link) => link.textContent);
+/** The links of the shell's context column, which lists the sections the person may open. */
+const columnLinks = async () =>
+  within(await screen.findByRole("complementary", { name: "Workspace sidebar" })).getAllByRole("link");
+const sections = async () => (await columnLinks()).map((link) => link.textContent);
+const toAgent = async () =>
+  (await columnLinks()).filter((link) => link.getAttribute("href")?.endsWith("/settings/agent"));
+const noNavInMain = () =>
+  expect(within(screen.getByRole("main")).queryByRole("navigation") === null).toBe(true);
 const section = () => screen.getByRole("region", { name: "General" });
 
 describe("the settings frame", () => {
   test("an admin sees every section, a member only the ones they may open", async () => {
     await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(sections()).toContain("Storage");
-    expect(sections()).toContain("Principal Agent");
+    expect(await sections()).toContain("Storage");
+    expect(await toAgent()).toHaveLength(1);
+    noNavInMain();
   });
 
   test("the Principal Agent's section is for admins: a member who opens its address is told so", async () => {
     await renderApp({ path: at("agent"), signedInAs: "usr_iris" });
     expect(await screen.findByText("This section is for admins")).toBeDefined();
-    expect(sections()).not.toContain("Principal Agent");
+    expect(await toAgent()).toEqual([]);
   });
 
   test("a member does not get Storage in the list, and its address says why", async () => {
     await renderApp({ path: at("general"), signedInAs: "usr_iris" });
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(sections()).toEqual(["General", "Profile", "Members", "Runners", "MCP access"]);
+    expect(await sections()).toEqual([
+      "General",
+      "Members",
+      "Runners",
+      "MCP access",
+      "Skills",
+      "Profile",
+      "Notification preferences",
+    ]);
+    noNavInMain();
   });
 
   test("a member who opens Storage by its address sees it is for admins, and no form", async () => {

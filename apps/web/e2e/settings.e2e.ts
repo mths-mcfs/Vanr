@@ -69,6 +69,25 @@ test("an owner changes a member's role, and it holds after a reload", async ({
   await expect(row).toContainText(t("settings", "role.admin"));
 });
 
+test("the sections are listed once, in the shell's column, and the content has no list of its own", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+}) => {
+  const owner = await seedUser({ workspace: "Sections Journey" });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/settings/general`);
+  const main = page.getByRole("main");
+  await expect(main.getByRole("region", { name: t("shell", "settings.general"), exact: true })).toBeVisible();
+  await expect(page.locator("main nav")).toHaveCount(0);
+
+  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  await sidebar.locator('a[href$="/settings/agent"]').click();
+  await expect(main.getByRole("region", { name: t("shell", "settings.agent"), exact: true })).toBeVisible();
+  await expect(page.locator("main nav")).toHaveCount(0);
+});
+
 test("a member reads the settings but changes nothing, and Storage is closed to them", async ({
   page,
   t,
@@ -86,9 +105,9 @@ test("a member reads the settings but changes nothing, and Storage is closed to 
   await expect(
     page.getByRole("button", { name: new RegExp(`^${t("settings", "general.timezone")}`) }),
   ).toHaveCount(0);
-  const sections = page.getByRole("navigation", { name: t("shell", "settings.sections") });
-  await expect(sections.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
-  await expect(sections.getByRole("link", { name: t("shell", "settings.storage") })).toHaveCount(0);
+  const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
+  await expect(sidebar.getByRole("link", { name: t("shell", "settings.storage") })).toHaveCount(0);
 
   await page.goto(`${base}/storage`);
   await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
