@@ -65,7 +65,11 @@ function withIrisPage() {
 
 describe("a live wiki page", () => {
   test("someone else's publish keeps the open editor: the same document, still focused", async () => {
-    const app = await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_ana", wikiSocket: live });
+    const app = await renderApp({
+      path: `${WIKI}/press-checklist?mode=edit`,
+      signedInAs: "usr_ana",
+      wikiSocket: live,
+    });
     await waitFor(() => expect(status()).toBe("Version 2 published"));
     const editor = await liveEditor("Text of Press checklist");
     editor.focus();
@@ -86,7 +90,7 @@ describe("a live wiki page", () => {
   });
 
   test("a dropped connection keeps the editor and lets edits wait: offline, then live again", async () => {
-    await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_ana", wikiSocket: live });
+    await renderApp({ path: `${WIKI}/press-checklist?mode=edit`, signedInAs: "usr_ana", wikiSocket: live });
     await waitFor(() => expect(status()).toBe("Version 2 published"));
     const editor = await liveEditor("Text of Press checklist");
     FakeCollabSocket.autoOpen = false;
@@ -114,7 +118,7 @@ describe("a live wiki page", () => {
     window.addEventListener("error", onError);
     try {
       const app = await renderApp({
-        path: `${WIKI}/press-checklist`,
+        path: `${WIKI}/press-checklist?mode=edit`,
         signedInAs: "usr_ana",
         wikiSocket: live,
       });
@@ -138,7 +142,7 @@ describe("a live wiki page", () => {
 
   test("a conflict on a page someone may not write shows no publish or discard", async () => {
     FakeCollabSocket.nextScope = "readonly";
-    await renderApp({ path: `${WIKI}/holidays`, signedInAs: "usr_iris", wikiSocket: live });
+    await renderApp({ path: `${WIKI}/holidays?mode=edit`, signedInAs: "usr_iris", wikiSocket: live });
     await screen.findByRole("heading", { level: 1, name: "Holidays" });
     await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
     await act(async () =>
@@ -152,7 +156,12 @@ describe("a live wiki page", () => {
 
   test("a lock while the page is open (4409) takes every write control away", async () => {
     const server = withIrisPage();
-    await renderApp({ path: `${WIKI}/iris-note`, signedInAs: "usr_iris", wikiSocket: live, server });
+    await renderApp({
+      path: `${WIKI}/iris-note?mode=edit&about=properties`,
+      signedInAs: "usr_iris",
+      wikiSocket: live,
+      server,
+    });
     await waitFor(() => expect(status()).toBe("Version 1 published"));
     expect(screen.getByRole("textbox", { name: "Page title" })).toBeDefined();
     const page = server.wiki.pages.find((each) => each.slug === "iris-note");
@@ -170,7 +179,12 @@ describe("a live wiki page", () => {
 
   test("a revoked read (4403) stops reconnecting and takes every write control away", async () => {
     const server = withIrisPage();
-    await renderApp({ path: `${WIKI}/iris-note`, signedInAs: "usr_iris", wikiSocket: live, server });
+    await renderApp({
+      path: `${WIKI}/iris-note?mode=edit&about=properties`,
+      signedInAs: "usr_iris",
+      wikiSocket: live,
+      server,
+    });
     await waitFor(() => expect(status()).toBe("Version 1 published"));
     // The live editor goes away under a document that stays: nothing may throw from it afterwards.
     const thrown: unknown[] = [];
@@ -193,7 +207,7 @@ describe("a live wiki page", () => {
   test("after a revoked read the page's own actions go too: no trash, pin or lock, and an open confirmation closes", async () => {
     const server = withIrisPage();
     const app = await renderApp({
-      path: `${WIKI}/iris-note`,
+      path: `${WIKI}/iris-note?mode=edit`,
       signedInAs: "usr_iris",
       wikiSocket: live,
       server,
@@ -220,7 +234,7 @@ describe("a live wiki page", () => {
   test("a new property being named when the read is revoked is never saved", async () => {
     const server = withIrisPage();
     const app = await renderApp({
-      path: `${WIKI}/iris-note`,
+      path: `${WIKI}/iris-note?mode=edit&about=properties`,
       signedInAs: "usr_iris",
       wikiSocket: live,
       server,
@@ -238,7 +252,7 @@ describe("a live wiki page", () => {
   test("a value typed before the read is revoked is not sent when the field is left", async () => {
     const server = withIrisPage();
     const app = await renderApp({
-      path: `${WIKI}/iris-note`,
+      path: `${WIKI}/iris-note?mode=edit&about=properties`,
       signedInAs: "usr_iris",
       wikiSocket: live,
       server,
@@ -258,7 +272,7 @@ describe("a live wiki page", () => {
   test("a field change waiting its turn when the read is revoked is never sent", async () => {
     const server = withIrisPage();
     const app = await renderApp({
-      path: `${WIKI}/iris-note`,
+      path: `${WIKI}/iris-note?mode=edit&about=properties`,
       signedInAs: "usr_iris",
       wikiSocket: live,
       server,
@@ -298,7 +312,7 @@ describe("a live wiki page", () => {
     ]);
     try {
       const app = await renderApp({
-        path: `${WIKI}/press-checklist?at=After`,
+        path: `${WIKI}/press-checklist?at=After&mode=edit`,
         signedInAs: "usr_ana",
         server,
         wikiSocket: live,
@@ -307,7 +321,10 @@ describe("a live wiki page", () => {
       expect(status()).toBe("Version 2 published");
       // Only the address's heading changes (back, forward, a link): the open editor goes there too.
       await act(async () => {
-        await app.runtime.router.navigate({ to: `${WIKI}/press-checklist`, search: { at: "Before a run" } });
+        await app.runtime.router.navigate({
+          to: `${WIKI}/press-checklist`,
+          search: { at: "Before a run", mode: "edit" },
+        });
       });
       await waitFor(() => expect(scrolled).toContain("live:Before a run"));
     } finally {

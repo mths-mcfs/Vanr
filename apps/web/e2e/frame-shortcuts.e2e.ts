@@ -233,13 +233,16 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
   await expect(wikiEditor).toBeVisible();
+  // The page opens to read: its own Edit action puts the text in edit mode, as a person does.
+  await page.getByRole("button", { name: t("wiki", "page.edit") }).click();
+  await expect(wikiEditor).toHaveAttribute("contenteditable", "true");
   await wikiEditor.click();
   await expect(wikiEditor).toBeFocused();
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" gh? ");
   await page.keyboard.press("ControlOrMeta+b");
   await page.keyboard.type("strong");
-  await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki/${wikiSlug}$`));
+  await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki/${wikiSlug}\\?mode=edit$`));
   await expect(shortcutsDialog).toBeHidden();
   // Mod+B in the editor made the text bold; the column beside the sheet stayed where it was.
   await expect(page.getByRole("complementary", { name: t("shell", "sidebar.label") })).toBeVisible();

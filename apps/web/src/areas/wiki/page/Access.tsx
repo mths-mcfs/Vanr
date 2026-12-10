@@ -3,24 +3,14 @@
 // stays among the readers: the server always keeps them in.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiAccessInput, WikiPage } from "@vanr/contract";
-import {
-  Button,
-  Callout,
-  Checkbox,
-  Dialog,
-  DialogContent,
-  Radio,
-  RadioGroup,
-  Select,
-  SelectItem,
-} from "@vanr/ui";
+import { Button, Callout, Checkbox, Radio, RadioGroup, Select, SelectItem } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 
 type Kind = "workspace" | "private" | "channel";
 
-export function AccessDialog({
+export function AccessView({
   workspaceId,
   page,
   userId,
@@ -96,126 +86,119 @@ export function AccessDialog({
           : { kind: "channel", channelId };
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogContent
-        title={t("access.title", { title: page.title })}
-        description={t("access.lead")}
-        closeLabel={common("action.close")}
-        footer={
-          <>
-            <Button variant="ghost" disabled={busy} onClick={onClose}>
-              {common("action.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              disabled={access === undefined}
-              loading={busy}
-              onClick={() => {
-                if (access === undefined) return;
-                setWaiting(true);
-                fresh();
-                void beforeSave().then((ready) => {
-                  setWaiting(false);
-                  if (ready) save.mutate({ workspaceId, pageId: page.slug, body: { access } });
-                  else setUnsent(true);
-                });
-              }}
-            >
-              {t("access.save")}
-            </Button>
-          </>
-        }
-      >
-        <div className="wiki-form">
-          <RadioGroup
-            aria-label={t("access.who")}
-            value={kind}
-            disabled={busy}
+    <>
+      <p className="wiki-about__lead">{t("access.lead")}</p>
+      <div className="wiki-form">
+        <RadioGroup
+          aria-label={t("access.who")}
+          value={kind}
+          disabled={busy}
+          onValueChange={(value) => {
+            fresh();
+            setKind(value === "private" ? "private" : value === "channel" ? "channel" : "workspace");
+          }}
+        >
+          <Radio value="workspace" label={t("access.workspace")} />
+          <Radio value="private" label={t("access.private")} hint={t("access.privateHint")} />
+          <Radio value="channel" label={t("access.channel")} />
+        </RadioGroup>
+        {kind === "private" && (
+          <fieldset className="wiki-access__people">
+            <legend>{t("access.people")}</legend>
+            {(members.data ?? []).map((member) => (
+              <Checkbox
+                key={member.userId}
+                label={member.userId === userId ? t("access.you", { name: member.name }) : member.name}
+                checked={member.userId === userId || people.includes(member.userId)}
+                disabled={busy || member.userId === userId}
+                onCheckedChange={(on) => {
+                  fresh();
+                  setPeople((list) => toggle(list, member.userId, on === true));
+                }}
+              />
+            ))}
+            {(agents.data ?? []).length > 0 && <legend>{t("access.agents")}</legend>}
+            {(agents.data ?? []).map((agent) => (
+              <Checkbox
+                key={agent.id}
+                label={agent.name}
+                checked={bots.includes(agent.id)}
+                disabled={busy}
+                onCheckedChange={(on) => {
+                  fresh();
+                  setBots((list) => toggle(list, agent.id, on === true));
+                }}
+              />
+            ))}
+          </fieldset>
+        )}
+        {kind === "channel" && (
+          <Select
+            aria-label={t("access.pickChannel")}
+            placeholder={t("access.pickChannel")}
+            value={channelId}
+            disabled={busy || !dmsKnown}
             onValueChange={(value) => {
               fresh();
-              setKind(value === "private" ? "private" : value === "channel" ? "channel" : "workspace");
+              setChannelId(value);
             }}
           >
-            <Radio value="workspace" label={t("access.workspace")} />
-            <Radio value="private" label={t("access.private")} hint={t("access.privateHint")} />
-            <Radio value="channel" label={t("access.channel")} />
-          </RadioGroup>
-          {kind === "private" && (
-            <fieldset className="wiki-access__people">
-              <legend>{t("access.people")}</legend>
-              {(members.data ?? []).map((member) => (
-                <Checkbox
-                  key={member.userId}
-                  label={member.userId === userId ? t("access.you", { name: member.name }) : member.name}
-                  checked={member.userId === userId || people.includes(member.userId)}
-                  disabled={busy || member.userId === userId}
-                  onCheckedChange={(on) => {
-                    fresh();
-                    setPeople((list) => toggle(list, member.userId, on === true));
-                  }}
-                />
+            {(channels.data ?? [])
+              .filter((channel) => !direct.has(channel.id))
+              .map((channel) => (
+                <SelectItem key={channel.id} value={channel.id}>
+                  #{channel.name}
+                </SelectItem>
               ))}
-              {(agents.data ?? []).length > 0 && <legend>{t("access.agents")}</legend>}
-              {(agents.data ?? []).map((agent) => (
-                <Checkbox
-                  key={agent.id}
-                  label={agent.name}
-                  checked={bots.includes(agent.id)}
-                  disabled={busy}
-                  onCheckedChange={(on) => {
-                    fresh();
-                    setBots((list) => toggle(list, agent.id, on === true));
-                  }}
-                />
-              ))}
-            </fieldset>
-          )}
-          {kind === "channel" && (
-            <Select
-              aria-label={t("access.pickChannel")}
-              placeholder={t("access.pickChannel")}
-              value={channelId}
-              disabled={busy || !dmsKnown}
-              onValueChange={(value) => {
-                fresh();
-                setChannelId(value);
-              }}
-            >
-              {(channels.data ?? [])
-                .filter((channel) => !direct.has(channel.id))
-                .map((channel) => (
-                  <SelectItem key={channel.id} value={channel.id}>
-                    #{channel.name}
-                  </SelectItem>
-                ))}
-            </Select>
-          )}
-          {kind === "channel" && dms.isError && (
-            <Callout
-              tone="warning"
-              role="alert"
-              actions={
-                <Button size="sm" variant="ghost" onClick={() => void dms.refetch()}>
-                  {common("action.retry")}
-                </Button>
-              }
-            >
-              {t("access.channelsFailed")}
-            </Callout>
-          )}
-          {unsent && (
-            <Callout tone="warning" role="alert">
-              {t("access.stillSyncing")}
-            </Callout>
-          )}
-          {save.isError && (
-            <Callout tone="danger" role="alert" title={t("access.failed")}>
-              {describe(save.error)}
-            </Callout>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
+          </Select>
+        )}
+        {kind === "channel" && dms.isError && (
+          <Callout
+            tone="warning"
+            role="alert"
+            actions={
+              <Button size="sm" variant="quiet" onClick={() => void dms.refetch()}>
+                {common("action.retry")}
+              </Button>
+            }
+          >
+            {t("access.channelsFailed")}
+          </Callout>
+        )}
+        {unsent && (
+          <Callout tone="warning" role="alert">
+            {t("access.stillSyncing")}
+          </Callout>
+        )}
+        {save.isError && (
+          <Callout tone="danger" role="alert" title={t("access.failed")}>
+            {describe(save.error)}
+          </Callout>
+        )}
+      </div>
+      <footer className="wiki-about__foot">
+        <Button variant="quiet" disabled={busy} onClick={onClose}>
+          {common("action.cancel")}
+        </Button>
+        <Button
+          variant="primary"
+          disabled={access === undefined}
+          loading={busy}
+          onClick={() => {
+            if (access === undefined) return;
+            setWaiting(true);
+            fresh();
+            void beforeSave().then((ready) => {
+              setWaiting(false);
+              if (ready) save.mutate({ workspaceId, pageId: page.slug, body: { access } });
+              else setUnsent(true);
+            });
+          }}
+        >
+          {t("access.save")}
+        </Button>
+      </footer>
+    </>
   );
 }
 

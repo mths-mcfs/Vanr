@@ -19,7 +19,6 @@ import type {
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
   Dialog,
   DialogContent,
@@ -29,7 +28,7 @@ import {
   Select,
   SelectItem,
 } from "@vanr/ui";
-import { Eye, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
@@ -128,30 +127,25 @@ export function Watchers({
   const [editing, setEditing] = useState<KnowledgeWatcher | "new" | null>(null);
   const list = watchers.data ?? [];
   return (
-    <section className="wiki-side__section wiki-watchers" aria-labelledby="wiki-watchers">
-      <div className="wiki-watchers__head">
-        <h2 id="wiki-watchers" className="wiki-side__heading">
-          {t("watchers.title")}
-        </h2>
-        {editable && (
-          <Button size="sm" variant="ghost" icon={<Icon icon={Plus} />} onClick={() => setEditing("new")}>
-            {t("watchers.add")}
-          </Button>
-        )}
-      </div>
+    <section className="wiki-watchers" aria-label={t("watchers.title")}>
       {watchers.isError && watchers.data === undefined ? (
         // A side section that fails to load says so in place, without interrupting the page it sits beside.
         <Callout
           tone="danger"
           title={t("watchers.failed")}
           actions={
-            <Button size="sm" aria-label={t("watchers.retry")} onClick={() => void watchers.refetch()}>
+            <Button
+              size="sm"
+              variant="quiet"
+              aria-label={t("watchers.retry")}
+              onClick={() => void watchers.refetch()}
+            >
               {common("action.retry")}
             </Button>
           }
         />
       ) : watchers.isPending ? null : list.length === 0 ? (
-        <p className="wiki-side__empty">{t("watchers.none")}</p>
+        <p className="wiki-about__empty">{t("watchers.none")}</p>
       ) : (
         <ul className="wiki-watchers__list">
           {list.map((watcher) => (
@@ -165,6 +159,13 @@ export function Watchers({
             />
           ))}
         </ul>
+      )}
+      {editable && (
+        <div className="wiki-watchers__add">
+          <Button size="sm" variant="quiet" icon={<Icon icon={Plus} />} onClick={() => setEditing("new")}>
+            {t("watchers.add")}
+          </Button>
+        </div>
       )}
       {editing !== null && (
         <WatcherDialog
@@ -271,9 +272,10 @@ function WatcherItem({
   return (
     <li className="wiki-watcher" aria-label={watcher.name} data-status={watcher.status}>
       <div className="wiki-watcher__head">
-        <Icon icon={Eye} />
         <span className="wiki-watcher__name">{watcher.name}</span>
-        {watcher.status !== "active" && <Chip>{t(`watchers.status.${watcher.status}`)}</Chip>}
+        {watcher.status !== "active" && (
+          <span className="wiki-watcher__status">{t(`watchers.status.${watcher.status}`)}</span>
+        )}
       </div>
       <p className="wiki-watcher__rule">{text.rule}</p>
       {text.filter !== undefined && <p className="wiki-watcher__meta">{text.filter}</p>}
