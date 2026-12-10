@@ -129,7 +129,7 @@ describe("a sector's page", () => {
     expect(screen.getByRole("switch", { name: "Running" }).hasAttribute("disabled")).toBe(true);
     expect(screen.queryByRole("link", { name: /budget/ }) === null).toBe(true);
     expect(await screen.findByRole("link", { name: "What it may use" })).toBeDefined();
-    expect(screen.queryByRole("link", { name: "Settings" }) === null).toBe(true);
+    expect(within(screen.getByRole("main")).queryByRole("link", { name: "Settings" }) === null).toBe(true);
   });
 
   test("the people row shows who is in the sector and opens them", async () => {
@@ -151,7 +151,7 @@ describe("a sector's page", () => {
     ).toBeDefined();
     expect(screen.queryByRole("link", { name: /People/ }) === null).toBe(true);
     expect(screen.queryByRole("link", { name: "What it may use" }) === null).toBe(true);
-    expect(screen.queryByRole("link", { name: "Settings" }) === null).toBe(true);
+    expect(within(screen.getByRole("main")).queryByRole("link", { name: "Settings" }) === null).toBe(true);
   });
 
   test("a failed membership check says so, with a retry", async () => {
@@ -314,7 +314,7 @@ describe("a sector's exception chat", () => {
     const { server } = setup();
     await renderApp({ path: `${LIST}/sec_shipping`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Shipping" });
-    await screen.findByRole("link", { name: "Settings" });
+    await within(screen.getByRole("main")).findByRole("link", { name: "Settings" });
     expect(screen.queryByRole("link", { name: /Exception chat/ }) === null).toBe(true);
   });
 });
@@ -323,7 +323,7 @@ describe("a sector's settings", () => {
   test("open from their row, at their own address", async () => {
     const { server } = setup();
     const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
-    await app.user.click(await screen.findByRole("link", { name: "Settings" }));
+    await app.user.click(await within(screen.getByRole("main")).findByRole("link", { name: "Settings" }));
     expect(app.address()).toBe(SETTINGS);
     expect(await screen.findByRole("form", { name: "Settings" })).toBeDefined();
   });
@@ -407,7 +407,7 @@ describe("a sector's settings", () => {
     expect(toggle.hasAttribute("disabled")).toBe(true);
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByRole("form", { name: "Settings" }) === null).toBe(true);
-    expect(screen.queryByRole("link", { name: "Settings" }) === null).toBe(true);
+    expect(within(screen.getByRole("main")).queryByRole("link", { name: "Settings" }) === null).toBe(true);
   });
 
   test("the archive dialog says there is no way back", async () => {

@@ -1,14 +1,25 @@
 // What the connection sections of the settings share (connectors, data sources, access, usage): a
-// titled block, its loading and failed states, the latch that keeps an action from starting twice, the
-// rule for answers that say the thing is gone or no longer the person's to see, and the options every
-// call that carries a secret uses. The server decides every change; the role here only hides controls.
+// titled block, the neutral tile and the "can be connected" group the connection screens are built
+// with, loading and failed states, the latch that keeps an action from starting twice, the rule for
+// answers that say the thing is gone or no longer the person's to see, and the options every call that
+// carries a secret uses. The server decides every change; the role here only hides controls.
 
 import { useQueryClient } from "@tanstack/react-query";
 import type { MethodName } from "@vanr/client";
 import { isApiError, isStaleVersion } from "@vanr/client";
 import { prefixKey, useVanrClient } from "@vanr/client/react";
-import { Button, ErrorState, Skeleton } from "@vanr/ui";
-import { type FocusEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Button, ErrorState, Group, GroupLabel, Skeleton, Tile, type TileSize } from "@vanr/ui";
+import type { LucideIcon } from "lucide-react";
+import {
+  type FocusEvent,
+  Fragment,
+  type ReactElement,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { href, type SettingsSection } from "../../../routes.ts";
@@ -66,6 +77,65 @@ export function Block({
       </header>
       {children}
     </section>
+  );
+}
+
+/**
+ * The mark of a connected thing: its icon on a neutral tile. Connections carry no sector, so they take
+ * no sector tone.
+ */
+export function MarkTile({ icon, size = "md" }: { icon: LucideIcon; size?: TileSize }) {
+  return <Tile icon={icon} size={size} className="conn-tile" />;
+}
+
+/**
+ * One kind of connection in a section: the groups of what is connected (or its loading or failed
+ * state), the rows it adds to what can be connected, and its dialogs. A section lays the parts of
+ * every kind out together, so what can be connected stays one group.
+ */
+export type Part = {
+  /** Which kind it is, unique in its section. */
+  kind: string;
+  pending: boolean;
+  groups: ReactNode;
+  offers: ReactElement[];
+  overlays: ReactNode;
+};
+
+/**
+ * What can be connected but is not yet: one group of rows, each ending in a quiet Connect. Its label
+ * takes the focus when the group of something just disconnected is gone (see useReturnFocus).
+ */
+export function Offers({ id, children }: { id: string; children: ReactNode }) {
+  const t = useMessages("control");
+  return (
+    <>
+      <GroupLabel id={id} tabIndex={-1}>
+        {t("conn.offers")}
+      </GroupLabel>
+      <Group aria-labelledby={id}>{children}</Group>
+    </>
+  );
+}
+
+/** The parts of a section: what is connected, then what can be connected, then their dialogs. */
+export function Layout({ parts, offersId, before }: { parts: Part[]; offersId: string; before?: ReactNode }) {
+  const offers = parts.flatMap((part) => part.offers);
+  return (
+    <>
+      {before}
+      {parts.map((part) => (
+        <Fragment key={part.kind}>{part.groups}</Fragment>
+      ))}
+      {parts.some((part) => part.pending) ? (
+        <PartLoading />
+      ) : (
+        offers.length > 0 && <Offers id={offersId}>{offers}</Offers>
+      )}
+      {parts.map((part) => (
+        <Fragment key={part.kind}>{part.overlays}</Fragment>
+      ))}
+    </>
   );
 }
 
@@ -209,29 +279,20 @@ export function useForgetReadOnLoss(workspaceId: string, methods: readonly Metho
 
 /**
  * The control that opened a dialog gets the focus back when the dialog closes. When it is gone by then
- * (its row was removed) or can't take it (it is disabled), the heading of its block does, so the
- * focus never falls back to the page itself.
+ * (its group was removed) or can't take it (it is disabled), the element with `fallbackId` does (the
+ * label of what can be connected), so the focus never falls back to the page itself.
  */
-export function useReturnFocus(
-  /** The block's title, whose heading takes the focus when nothing opened the dialog (it opened by itself). */
-  block?: string,
-) {
+export function useReturnFocus(fallbackId?: string) {
   const opener = useRef<HTMLElement | null>(null);
-  const heading = useRef<HTMLElement | null>(null);
   const remember = useCallback(() => {
     const active = document.activeElement;
     opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
-    heading.current = opener.current?.closest(".wire-block")?.querySelector<HTMLElement>("h3") ?? null;
   }, []);
   const back = useCallback(() => {
     const target = opener.current;
     if (target?.isConnected === true && !target.hasAttribute("disabled")) target.focus();
-    else if (heading.current?.isConnected === true) heading.current.focus();
-    else if (block !== undefined)
-      document
-        .querySelector<HTMLElement>(`section.wire-block[aria-label="${CSS.escape(block)}"] h3`)
-        ?.focus();
-  }, [block]);
+    else if (fallbackId !== undefined) document.getElementById(fallbackId)?.focus();
+  }, [fallbackId]);
   /** For a dialog's `onCloseAutoFocus`. */
   const onCloseAutoFocus = useCallback(
     (event: Event) => {

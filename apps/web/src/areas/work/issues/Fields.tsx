@@ -1,10 +1,10 @@
-// The workspace's typed issue fields: their values on the issue's side (each editor by its kind; text,
-// number and link are saved when the field is left), and the dialog that adds, renames and changes the
-// options of a field. Removing a field (and its values) is an admin's.
+// The workspace's typed issue fields: their values as rows of the issue's details, each editor by its kind
+// (text, number and link are saved when the field is left; a checkbox is a switch), and the dialog that adds,
+// renames and changes the options of a field. Removing a field (and its values) is an admin's.
 import { useApiMutation } from "@vanr/client/react";
 import type { Issue, IssueField, IssueFieldKind, IssueFieldValue, IssuePatch } from "@vanr/contract";
-import { Button, Dialog, DialogContent, Field, Input, Select, SelectItem, Switch } from "@vanr/ui";
-import { Settings2, Trash2 } from "lucide-react";
+import { Button, Dialog, DialogContent, Field, Input, Row, Select, SelectItem, SwitchRow } from "@vanr/ui";
+import { Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { type Actors, useConfigures, useOutcome } from "./shared.tsx";
@@ -49,6 +49,7 @@ function FieldValue({
   };
   const choose = (options: { value: string; label: string }[]) => (
     <Select
+      size="sm"
       aria-label={field.name}
       value={typeof value === "string" ? value : NONE}
       disabled={disabled}
@@ -72,18 +73,10 @@ function FieldValue({
       );
     case "person":
       return choose(actors.people.map((person) => ({ value: person.id, label: person.name })));
-    case "checkbox":
-      return (
-        <Switch
-          label={field.name}
-          checked={value === true}
-          disabled={disabled}
-          onCheckedChange={(on) => onSave(on)}
-        />
-      );
     case "date":
       return (
         <Input
+          size="sm"
           aria-label={field.name}
           type="date"
           disabled={disabled}
@@ -94,7 +87,9 @@ function FieldValue({
     default:
       return (
         <Input
+          size="sm"
           aria-label={field.name}
+          placeholder={t("fields.empty")}
           inputMode={field.kind === "number" ? "decimal" : undefined}
           type={field.kind === "url" ? "url" : "text"}
           maxLength={FIELD_TEXT_MAX}
@@ -110,64 +105,47 @@ function FieldValue({
   }
 }
 
-/** The fields on the issue's side, with the button that manages them. */
+/** The workspace's typed fields as rows of the issue's details: a key and its value, edited in place. */
 export function IssueFields({
-  workspaceId,
   issue,
   fields,
   actors,
   busy,
   onPatch,
 }: {
-  workspaceId: string;
   issue: Issue;
   fields: readonly IssueField[];
   actors: Actors;
   busy: boolean;
   onPatch: (body: IssuePatch) => void;
 }) {
-  const t = useMessages("work");
-  const [managing, setManaging] = useState(false);
-  return (
-    <section className="work-fields" aria-label={t("fields.title")}>
-      <header className="work-section__head">
-        <h2 className="page__heading">{t("fields.title")}</h2>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Settings2 size={14} />}
-          aria-label={t("fields.manage")}
-          onClick={() => setManaging(true)}
-        />
-      </header>
-      {fields.length === 0 && <p className="page__muted">{t("fields.none")}</p>}
-      {fields.map((field) =>
-        field.kind === "checkbox" ? (
+  return fields.map((field) =>
+    field.kind === "checkbox" ? (
+      <SwitchRow
+        key={field.id}
+        title={field.name}
+        checked={issue.fields[field.id] === true}
+        disabled={busy}
+        onCheckedChange={(on) => onPatch({ fields: { [field.id]: on } })}
+      />
+    ) : (
+      <Row
+        key={field.id}
+        kind="property"
+        className="work-issue__edit"
+        title={field.name}
+        value={
           <FieldValue
-            key={field.id}
+            key={`${field.id}:${String(issue.fields[field.id] ?? "")}`}
             field={field}
             value={issue.fields[field.id]}
             actors={actors}
             disabled={busy}
             onSave={(value) => onPatch({ fields: { [field.id]: value } })}
           />
-        ) : (
-          <Field key={field.id} label={field.name}>
-            <FieldValue
-              key={`${field.id}:${String(issue.fields[field.id] ?? "")}`}
-              field={field}
-              value={issue.fields[field.id]}
-              actors={actors}
-              disabled={busy}
-              onSave={(value) => onPatch({ fields: { [field.id]: value } })}
-            />
-          </Field>
-        ),
-      )}
-      {managing && (
-        <FieldsDialog workspaceId={workspaceId} fields={fields} onClose={() => setManaging(false)} />
-      )}
-    </section>
+        }
+      />
+    ),
   );
 }
 

@@ -15,12 +15,12 @@ export default {
   "validation.nameRequired": "Digite seu nome.",
   "validation.workspaceNameRequired": "Dê um nome ao espaço de trabalho.",
 
-  "busy.title": "O servidor está ocupado",
+  step: "Passo {current} de {total}",
+
   "busy.wait": { one: "Tente de novo em {count} segundo.", other: "Tente de novo em {count} segundos." },
   "busy.ready": "Tente de novo agora.",
 
   "signIn.title": "Entrar",
-  "signIn.why": "Use o e-mail pelo qual seu espaço de trabalho conhece você.",
   "signIn.submit": "Entrar",
   "signIn.forgot": "Esqueceu a senha?",
   "signIn.toSignUp.lead": "Primeira vez no Vanr?",
@@ -30,7 +30,6 @@ export default {
   "signIn.notice.passwordChanged": "Senha alterada. Entre com a nova.",
 
   "signUp.title": "Crie sua conta",
-  "signUp.why.open": "Uma conta vale para todos os espaços de trabalho em que você entrar.",
   "signUp.why.first": "Você é a primeira pessoa aqui. Esta conta será a dona da instalação.",
   "signUp.why.invited": "Você recebeu um convite para {workspace}. Crie uma conta para entrar.",
   "signUp.submit": "Criar minha conta",
@@ -61,7 +60,6 @@ export default {
   "verify.signInFirst": "Entre para receber um link novo",
 
   "forgot.title": "Redefina sua senha",
-  "forgot.why": "Digite seu e-mail e mandamos um link para escolher uma senha nova.",
   "forgot.submit": "Enviar link de redefinição",
   "forgot.sent.title": "Olhe sua caixa de entrada",
   "forgot.sent.body": "Se alguma conta usa {email}, o link está a caminho.",
@@ -76,7 +74,6 @@ export default {
 
   "invite.title": "Você recebeu um convite para {workspace}",
   "invite.loading": "Carregando o convite",
-  "invite.detail.workspace": "Espaço de trabalho",
   "invite.detail.role": "Papel",
   "invite.detail.invitedBy": "Convite de",
   "invite.detail.email": "Para",
@@ -104,12 +101,12 @@ export default {
   "invite.failed.title": "Não foi possível carregar o convite",
 
   "workspace.title": "Dê um nome ao espaço de trabalho",
-  "workspace.why":
-    "Um espaço de trabalho é onde suas pessoas e seus agentes dividem os canais. Dá para renomear depois.",
   "workspace.name": "Nome do espaço de trabalho",
+  "workspace.next": "Continuar",
   "workspace.context": "O que este time faz?",
-  "workspace.contextHint": "Os agentes leem isto para entender onde trabalham. Opcional.",
+  "workspace.contextHint": "Seu agente lê isto para entender o trabalho. Pode deixar em branco.",
   "workspace.submit": "Criar espaço de trabalho",
+  "workspace.back": "Voltar",
   "workspace.signedInAs": "Você entrou como {email}.",
   "workspace.signOut": "Sair",
 } satisfies TranslationOf<typeof en>;

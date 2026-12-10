@@ -15,10 +15,10 @@ const signUps = (app: App) => app.server.calls.filter((call) => call.method === 
 const NEW = { name: "Mel Okafor", email: "mel@elsewhere.example", password: "tar-and-birch" };
 
 describe("create account", () => {
-  test("idle, open sign-up: the reason says what an account is", async () => {
+  test("idle, open sign-up: the fields and the way to the other path", async () => {
     await renderApp({ path: "/signup" });
     await screen.findByRole("heading", { level: 1, name: "Create your account" });
-    expect(screen.getByText("One account works in every workspace you join.")).toBeDefined();
+    expect(screen.getByRole("link", { name: "Sign in" }).getAttribute("href")).toBe("/login");
     expect(screen.getByText("8 characters or more.")).toBeDefined();
   });
 
@@ -37,10 +37,10 @@ describe("create account", () => {
     expect(screen.getByText("Enter your email.")).toBeDefined();
     expect(screen.getByText("Use at least 8 characters.")).toBeDefined();
     // The error says the rule, so the hint steps aside instead of saying it twice.
-    expect(screen.queryByText("8 characters or more.")).toBeNull();
+    expect(screen.queryByText("8 characters or more.") === null).toBe(true);
     expect(signUps(app)).toEqual([]);
     await app.user.type(screen.getByLabelText("Password"), "7");
-    expect(screen.queryByText("Use at least 8 characters.")).toBeNull();
+    expect(screen.queryByText("Use at least 8 characters.") === null).toBe(true);
     expect(screen.getByText("8 characters or more.")).toBeDefined();
   });
 
@@ -111,7 +111,7 @@ describe("create account", () => {
     server.force("getInvitation", { kind: "offline" });
     const app = await renderApp({ path: "/signup?redirect=%2Finvite%2Finv-mel-pending", server });
     await screen.findByRole("alert");
-    expect(screen.queryByRole("button", { name: "Join the waitlist" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Join the waitlist" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByLabelText("Your name");
     expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("mel@birchwood.example");

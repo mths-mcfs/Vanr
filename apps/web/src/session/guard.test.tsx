@@ -127,26 +127,28 @@ describe("a session that ends in the middle", () => {
   test("an open form keeps what was typed and gives it back to the same person", async () => {
     const app = await renderApp({ path: "/onboarding", signedInAs: "usr_noor" });
     await app.user.type(await screen.findByLabelText("Workspace name"), "Elsewhere Press");
-    await app.user.type(screen.getByLabelText("What does this team do?"), "We print zines.");
+    await app.user.click(screen.getByRole("button", { name: "Continue" }));
+    await app.user.type(await screen.findByLabelText("What does this team do?"), "We print zines.");
     app.server.expireSessions();
     await app.user.click(screen.getByRole("button", { name: "Create workspace" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(app.address()).toBe("/login?redirect=%2Fonboarding&reason=ended");
+    expect(app.address()).toBe("/login?redirect=%2Fonboarding%3Fstep%3Dcontext&reason=ended");
     await signIn(app, "noor@elsewhere.example");
-    await screen.findByRole("heading", { level: 1, name: "Name your workspace" });
-    expect(screen.getByLabelText<HTMLInputElement>("Workspace name").value).toBe("Elsewhere Press");
+    await screen.findByRole("heading", { level: 1, name: "What does this team do?" });
     expect(screen.getByLabelText<HTMLTextAreaElement>("What does this team do?").value).toBe(
       "We print zines.",
     );
     await app.user.click(screen.getByRole("button", { name: "Create workspace" }));
+    // The name typed before the session ended is the workspace's name.
     await screen.findByRole("heading", { level: 1, name: "Elsewhere Press" });
   });
 
   test("the text is gone when someone else signs in", async () => {
     const app = await renderApp({ path: "/onboarding", signedInAs: "usr_noor" });
     await app.user.type(await screen.findByLabelText("Workspace name"), "Elsewhere Press");
+    await app.user.click(screen.getByRole("button", { name: "Continue" }));
     app.server.expireSessions();
-    await app.user.click(screen.getByRole("button", { name: "Create workspace" }));
+    await app.user.click(await screen.findByRole("button", { name: "Create workspace" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     await signIn(app, "ana@birchwood.example");
     await screen.findByRole("heading", { level: 1, name: "Name your workspace" });
@@ -164,7 +166,8 @@ describe("a session that ends in the middle", () => {
       tabStore: app.tabStore,
     });
     expect((await screen.findByLabelText<HTMLInputElement>("Workspace name")).value).toBe("Elsewhere Press");
-    await reloaded.user.click(screen.getByRole("button", { name: "Create workspace" }));
+    await reloaded.user.click(screen.getByRole("button", { name: "Continue" }));
+    await reloaded.user.click(await screen.findByRole("button", { name: "Create workspace" }));
     await screen.findByRole("heading", { level: 1, name: "Elsewhere Press" });
     await act(() => reloaded.runtime.router.navigate({ to: "/onboarding" }));
     expect((await screen.findByLabelText<HTMLInputElement>("Workspace name")).value).toBe("");

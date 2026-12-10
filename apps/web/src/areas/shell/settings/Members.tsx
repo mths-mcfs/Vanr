@@ -7,30 +7,45 @@ import {
   Avatar,
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
+  Dialog,
+  DialogContent,
   Field,
+  Group,
+  GroupLabel,
   Icon,
   Input,
+  Row,
   Select,
   SelectItem,
-  Surface,
 } from "@vanr/ui";
-import { Copy, Mail, Trash2 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { Copy } from "lucide-react";
+import { useId, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useSession } from "../../../session/react.tsx";
-import { SectionError, SectionLoading, useOutcome, useWorkspaceAccess } from "./shared.tsx";
+import { EditDialog, SectionError, SectionLoading, useOutcome, useWorkspaceAccess } from "./shared.tsx";
 
 export function MembersSection() {
+  const t = useMessages("settings");
   const { may } = useWorkspaceAccess();
+  const label = useId();
+  const [inviting, setInviting] = useState(false);
   const manage = may("manage_members");
   return (
     <>
-      {manage && <InviteForm />}
-      <MemberList manage={manage} />
+      {/* The people's label and the screen's one primary action share the first line. */}
+      <div className="settings-head">
+        <GroupLabel id={label}>{t("members.list")}</GroupLabel>
+        {manage && (
+          <Button variant="primary" onClick={() => setInviting(true)}>
+            {t("members.inviteOpen")}
+          </Button>
+        )}
+      </div>
+      <MemberList manage={manage} labelledBy={label} />
       {manage && <PendingInvitations />}
+      {inviting && <InviteDialog onClose={() => setInviting(false)} />}
     </>
   );
 }
@@ -54,7 +69,8 @@ export function parseEmails(text: string): string[] {
   return [...seen];
 }
 
-function InviteForm() {
+/** Invites a round of addresses; the dialog stays open on what happened to each, with its link. */
+function InviteDialog({ onClose }: { onClose: () => void }) {
   const t = useMessages("settings");
   const { workspaceId } = useWorkspaceAccess();
   const roles = useGivableRoles();
@@ -69,9 +85,7 @@ function InviteForm() {
   const emails = parseEmails(text);
   const tooMany = emails.length > INVITE_MAX;
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (emails.length === 0 || tooMany) return;
+  const submit = () => {
     const typed = text;
     invite.mutate(
       { workspaceId, body: { emails, role } },
@@ -88,47 +102,44 @@ function InviteForm() {
   };
 
   return (
-    <Surface variant="card" className="section-card">
-      <h3 className="page__heading">{t("members.inviteHeading")}</h3>
-      <form className="invite-form" onSubmit={submit} aria-label={t("members.inviteHeading")}>
-        <Field
-          label={t("members.emails")}
-          hint={t("members.emailsHint", { max: INVITE_MAX })}
-          error={tooMany ? t("members.tooMany", { max: INVITE_MAX }) : undefined}
-        >
-          <Input
-            value={text}
-            autoComplete="off"
-            spellCheck={false}
-            inputMode="email"
-            onChange={(event) => setText(event.target.value)}
-          />
-        </Field>
-        <Field label={t("members.role")}>
-          <Select value={role} onValueChange={(next) => setRole(roleOf(next))}>
-            {roles.map((option) => (
-              <SelectItem key={option} value={option}>
-                {t(`role.${option}`)}
-              </SelectItem>
-            ))}
-          </Select>
-        </Field>
-        <Button
-          type="submit"
-          variant="primary"
-          loading={invite.isPending}
-          disabled={emails.length === 0 || tooMany}
-        >
-          {t("members.invite", { count: Math.max(emails.length, 1) })}
-        </Button>
-      </form>
-      {invite.isError && (
-        <Callout tone="danger" role="alert" title={t("members.inviteFailed")}>
-          {describe(invite.error)}
-        </Callout>
-      )}
-      {results !== null && !invite.isError && <InviteResults results={results} />}
-    </Surface>
+    <EditDialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      title={t("members.inviteHeading")}
+      formLabel={t("members.inviteHeading")}
+      size="md"
+      onSubmit={submit}
+      submitLabel={t("members.invite", { count: Math.max(emails.length, 1) })}
+      saving={invite.isPending}
+      invalid={emails.length === 0 || tooMany}
+      error={invite.isError ? { title: t("members.inviteFailed"), body: describe(invite.error) } : undefined}
+      after={results !== null && !invite.isError && <InviteResults results={results} />}
+    >
+      <Field
+        label={t("members.emails")}
+        hint={t("members.emailsHint", { max: INVITE_MAX })}
+        error={tooMany ? t("members.tooMany", { max: INVITE_MAX }) : undefined}
+      >
+        <Input
+          value={text}
+          autoComplete="off"
+          spellCheck={false}
+          inputMode="email"
+          onChange={(event) => setText(event.target.value)}
+        />
+      </Field>
+      <Field label={t("members.role")}>
+        <Select value={role} onValueChange={(next) => setRole(roleOf(next))}>
+          {roles.map((option) => (
+            <SelectItem key={option} value={option}>
+              {t(`role.${option}`)}
+            </SelectItem>
+          ))}
+        </Select>
+      </Field>
+    </EditDialog>
   );
 }
 
@@ -172,21 +183,21 @@ function InviteResults({ results }: { results: readonly BatchInviteResult[] }) {
 const ROLES: readonly Role[] = ["member", "admin", "owner"];
 const roleOf = (value: string): Role => ROLES.find((role) => role === value) ?? "member";
 
-function MemberList({ manage }: { manage: boolean }) {
+function MemberList({ manage, labelledBy }: { manage: boolean; labelledBy: string }) {
   const t = useMessages("settings");
   const { workspaceId, may } = useWorkspaceAccess();
   const { me } = useSession();
-  const roles = useGivableRoles();
   const outcome = useOutcome();
   const members = useApiQuery("listMembers", { workspaceId });
+  const [open, setOpen] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
-  const changed = [
-    { method: "listMembers", args: { workspaceId } },
-    { method: "getPeople", args: { workspaceId } },
-    { method: "getOverview", args: { workspaceId } },
-  ] as const;
-  const changeRole = useApiMutation("updateMember", { invalidates: () => [...changed] });
-  const remove = useApiMutation("deleteMember", { invalidates: () => [...changed] });
+  const remove = useApiMutation("deleteMember", {
+    invalidates: () => [
+      { method: "listMembers", args: { workspaceId } },
+      { method: "getPeople", args: { workspaceId } },
+      { method: "getOverview", args: { workspaceId } },
+    ],
+  });
 
   if (members.isPending) return <SectionLoading />;
   if (members.isError) {
@@ -200,71 +211,49 @@ function MemberList({ manage }: { manage: boolean }) {
   }
   const changeable = (member: Member) =>
     manage && member.userId !== me?.user.id && (member.role !== "owner" || may("manage_owners"));
+  const opened = members.data.find((member) => member.userId === open);
 
   return (
-    <Surface variant="card" as="section" className="section-card" aria-labelledby="members-list">
-      <h3 className="page__heading" id="members-list">
-        {t("members.count", { count: members.data.length })}
-      </h3>
-      <ul className="listing listing--wide" aria-label={t("members.list")}>
+    <>
+      <Group aria-labelledby={labelledBy} className="settings-people">
         {members.data.map((member) => (
-          <li key={member.userId} className="listing__row">
-            <Avatar name={member.name} src={member.avatarUrl ?? member.image ?? undefined} size="sm" />
-            <span className="member__who">
-              <span className="listing__name">
+          <Row
+            key={member.userId}
+            leading={
+              <Avatar
+                aria-hidden
+                name={member.name}
+                src={member.avatarUrl ?? member.image ?? undefined}
+                size="lg"
+              />
+            }
+            title={
+              <>
                 {member.name}
-                {member.userId === me?.user.id && <span className="page__muted"> {t("members.you")}</span>}
-              </span>
-              <span className="listing__handle">
-                @{member.handle} · {member.email}
-              </span>
-            </span>
-            {changeable(member) ? (
-              <span className="member__actions">
-                <Select
-                  size="sm"
-                  aria-label={t("members.changeRole", { name: member.name })}
-                  value={member.role}
-                  disabled={changeRole.isPending && changeRole.variables?.memberId === member.userId}
-                  onValueChange={(next) => {
-                    const role = roleOf(next);
-                    changeRole.mutate(
-                      { workspaceId, memberId: member.userId, body: { role } },
-                      {
-                        onSuccess: () =>
-                          outcome.done(
-                            t("members.roleChanged", { name: member.name, role: t(`role.${role}`) }),
-                          ),
-                        onError: outcome.failed,
-                      },
-                    );
-                  }}
-                >
-                  {roles.map((option) => (
-                    <SelectItem key={option} value={option}>
-                      {t(`role.${option}`)}
-                    </SelectItem>
-                  ))}
-                </Select>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<Icon icon={Trash2} size="sm" />}
-                  aria-label={t("members.remove", { name: member.name })}
-                  onClick={() => setRemoving(member)}
-                />
-              </span>
-            ) : (
-              <Chip>{t(`role.${member.role}`)}</Chip>
-            )}
-          </li>
+                {member.userId === me?.user.id && <span className="settings-you"> {t("members.you")}</span>}
+              </>
+            }
+            detail={member.email}
+            value={t(`role.${member.role}`)}
+            {...(changeable(member) && { onClick: () => setOpen(member.userId), trailing: "chevron" })}
+          />
         ))}
-      </ul>
+      </Group>
+      {opened !== undefined && (
+        <MemberDialog
+          member={opened}
+          onClose={() => setOpen(null)}
+          onRemove={() => {
+            setOpen(null);
+            setRemoving(opened);
+          }}
+        />
+      )}
       {removing !== null && (
         <ConfirmDialog
           open
-          onOpenChange={(open) => {
-            if (!open) setRemoving(null);
+          onOpenChange={(next) => {
+            if (!next) setRemoving(null);
           }}
           title={t("members.removeTitle", { name: removing.name })}
           description={t("members.removeBody")}
@@ -286,7 +275,76 @@ function MemberList({ manage }: { manage: boolean }) {
           }
         />
       )}
-    </Surface>
+    </>
+  );
+}
+
+/** One person: their role, applied as soon as it is chosen, and the way out of the workspace. */
+function MemberDialog({
+  member,
+  onClose,
+  onRemove,
+}: {
+  member: Member;
+  onClose: () => void;
+  onRemove: () => void;
+}) {
+  const t = useMessages("settings");
+  const common = useMessages("common");
+  const { workspaceId } = useWorkspaceAccess();
+  const roles = useGivableRoles();
+  const outcome = useOutcome();
+  const changeRole = useApiMutation("updateMember", {
+    invalidates: () => [
+      { method: "listMembers", args: { workspaceId } },
+      { method: "getPeople", args: { workspaceId } },
+      { method: "getOverview", args: { workspaceId } },
+    ],
+  });
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <DialogContent
+        size="sm"
+        title={member.name}
+        description={`@${member.handle} · ${member.email}`}
+        closeLabel={common("action.close")}
+        footer={
+          <Button variant="quiet" aria-label={t("members.remove", { name: member.name })} onClick={onRemove}>
+            {t("members.removeAction")}
+          </Button>
+        }
+      >
+        <Field label={t("members.role")}>
+          <Select
+            aria-label={t("members.changeRole", { name: member.name })}
+            value={member.role}
+            disabled={changeRole.isPending}
+            onValueChange={(next) => {
+              const role = roleOf(next);
+              changeRole.mutate(
+                { workspaceId, memberId: member.userId, body: { role } },
+                {
+                  onSuccess: () =>
+                    outcome.done(t("members.roleChanged", { name: member.name, role: t(`role.${role}`) })),
+                  onError: outcome.failed,
+                },
+              );
+            }}
+          >
+            {roles.map((option) => (
+              <SelectItem key={option} value={option}>
+                {t(`role.${option}`)}
+              </SelectItem>
+            ))}
+          </Select>
+        </Field>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -309,28 +367,23 @@ function PendingInvitations() {
       />
     );
   }
-  // The block appears only while some invitation is open.
+  // The group appears only while some invitation is open.
   if (invitations.data.length === 0) return null;
   return (
-    <Surface variant="card" as="section" className="section-card" aria-labelledby="members-pending">
-      <h3 className="page__heading" id="members-pending">
-        {t("members.pending")}
-      </h3>
-      <ul className="listing listing--wide" aria-label={t("members.pending")}>
-        {invitations.data.map((invitation) => {
-          const who = invitation.email ?? t("members.byLink");
-          return (
-            <li key={invitation.id} className="listing__row">
-              <Icon icon={Mail} className="member__icon" />
-              <span className="member__who">
-                <span className="listing__name">{who}</span>
-              </span>
-              <Chip>{t(`role.${invitation.role}`)}</Chip>
-              {/* The server's rule: only an owner withdraws an invitation to be an owner. */}
-              {(invitation.role !== "owner" || may("manage_owners")) && (
+    <Group label={t("members.pending")}>
+      {invitations.data.map((invitation) => {
+        const who = invitation.email ?? t("members.byLink");
+        return (
+          <Row
+            key={invitation.id}
+            title={who}
+            value={t(`role.${invitation.role}`)}
+            trailing={
+              // The server's rule: only an owner withdraws an invitation to be an owner.
+              invitation.role !== "owner" || may("manage_owners") ? (
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="quiet"
                   aria-label={t("members.withdrawOf", { who })}
                   loading={revoke.isPending && revoke.variables?.invitationId === invitation.id}
                   onClick={() =>
@@ -345,11 +398,11 @@ function PendingInvitations() {
                 >
                   {t("members.withdraw")}
                 </Button>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-    </Surface>
+              ) : undefined
+            }
+          />
+        );
+      })}
+    </Group>
   );
 }

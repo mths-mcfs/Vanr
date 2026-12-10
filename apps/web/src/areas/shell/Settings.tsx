@@ -1,5 +1,5 @@
 import { can } from "@vanr/contract";
-import { EmptyState } from "@vanr/ui";
+import { EmptyState, Screen } from "@vanr/ui";
 import { type ComponentType, Suspense, use, useEffect, useRef } from "react";
 import { loadSettingsSection } from "../../app/areas.ts";
 import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
@@ -48,7 +48,10 @@ function SectionBody({ section }: { section: SettingsSection }) {
 /**
  * The frame of the settings: the sections the person may open and the open one. Each section's
  * content comes from the area that owns it (SETTINGS_SECTIONS); an address with an unknown section
- * opens General.
+ * opens General. The frame gives the section its content column (a narrow Screen), so a section
+ * renders its groups directly. The titles are for assistive tech only: the list of sections already
+ * says which one is open, and each section opens with its identity row. The list is a stand-in
+ * until the shell's context column lists the sections.
  */
 export function SettingsScreen() {
   const t = useMessages("shell");
@@ -72,43 +75,37 @@ export function SettingsScreen() {
   if (section === undefined) return null;
   const allowed = open.includes(section);
   return (
-    <div className="page page--wide">
-      <h1 className="page__title">{t("route.settings")}</h1>
-      <div className="settings">
-        <nav aria-label={t("settings.sections")} ref={nav}>
-          <ul className="settings__nav">
-            {open.map((name) => (
-              <li key={name}>
-                <AppLink
-                  className="side__link"
-                  data-section={name}
-                  route="settings"
-                  params={{ workspaceId, section: name }}
-                >
-                  {t(`settings.${name}`)}
-                </AppLink>
-              </li>
-            ))}
-          </ul>
-        </nav>
-        <section className="settings__body" aria-labelledby="settings-section">
-          <h2 className="page__heading settings__heading" id="settings-section">
-            {t(`settings.${section}`)}
-          </h2>
-          {allowed ? (
-            // Keyed by workspace: a draft or a pending confirmation never carries over to another one.
-            <Suspense fallback={null}>
-              <SectionBody key={`${workspaceId}/${section}`} section={section} />
-            </Suspense>
-          ) : (
-            <EmptyState
-              className="page__narrow"
-              title={t("settings.locked.title")}
-              description={t("settings.locked.body")}
-            />
-          )}
-        </section>
-      </div>
+    <div className="settings">
+      <h1 className="vr-visually-hidden">{t("route.settings")}</h1>
+      <nav aria-label={t("settings.sections")} ref={nav} className="settings__nav">
+        <ul>
+          {open.map((name) => (
+            <li key={name}>
+              <AppLink
+                className="settings__link"
+                data-section={name}
+                route="settings"
+                params={{ workspaceId, section: name }}
+              >
+                {t(`settings.${name}`)}
+              </AppLink>
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <Screen width="narrow" className="settings__screen" role="region" aria-labelledby="settings-section">
+        <h2 className="vr-visually-hidden" id="settings-section">
+          {t(`settings.${section}`)}
+        </h2>
+        {allowed ? (
+          // Keyed by workspace: a draft or a pending confirmation never carries over to another one.
+          <Suspense fallback={null}>
+            <SectionBody key={`${workspaceId}/${section}`} section={section} />
+          </Suspense>
+        ) : (
+          <EmptyState title={t("settings.locked.title")} description={t("settings.locked.body")} />
+        )}
+      </Screen>
     </div>
   );
 }

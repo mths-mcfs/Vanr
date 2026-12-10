@@ -10,30 +10,19 @@ export default {
   "role.lead": "Líder",
   "role.member": "Membro",
 
-  "list.intro":
-    "Cada setor tem seus processos, seu conhecimento, seu orçamento e o que seus agentes podem usar. O botão de parada interrompe tudo de uma vez.",
   "list.create": "Novo setor",
   "list.failed": "Não foi possível carregar os setores",
   "list.search": "Buscar um setor",
-  "list.view": "Quais setores",
-  "list.view.active": "Ativos",
-  "list.view.archived": "Arquivados",
-  "list.noMatch": "Nenhum setor corresponde. Limpe a busca ou escolha outra visão.",
-  "list.empty.active.title": "Nenhum setor ainda",
-  "list.empty.active.body":
-    "Quem administra o espaço cria os setores: suporte, vendas, financeiro e assim por diante.",
-  "list.empty.active.admin":
-    "Crie um para cada parte do negócio: suporte, vendas, financeiro. Cada um ganha suas pessoas, seu orçamento e seu botão de parada.",
-  "list.empty.archived.title": "Nada arquivado",
-  "list.empty.archived.body": "Um setor arquivado guarda seu histórico aqui, fora do caminho.",
-  "list.empty.archived.admin": "Arquive um setor para guardar o histórico sem que ele rode nada.",
-  "card.killSwitch": "Botão de parada",
-  "card.noReason": "Pausado, sem motivo informado",
-  "card.budget": "Teto mensal",
+  "list.noMatch": "Nenhum setor corresponde à busca.",
+  "list.paused": "pausado",
+  "list.archived": "Arquivados",
+  "list.empty.admin": "Nenhum setor ainda. Crie um para cada parte do negócio: suporte, vendas, financeiro.",
+  "list.empty.member": "Nenhum setor ainda. Quem administra o espaço cria os setores.",
 
   "create.title": "Novo setor",
-  "create.intro":
-    "Um setor começa vazio: adicione as pessoas, libere o que ele pode usar e depois monte os processos.",
+  "create.ask": "Ou só peça: {agent} monta um setor a partir de uma frase sobre o que ele faz.",
+  "create.askLink": "Falar com {agent}",
+  "create.agent": "o Agente Principal",
   "create.submit": "Criar setor",
   "create.done": "{name} está pronto",
   "field.name": "Nome",

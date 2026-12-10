@@ -4,7 +4,7 @@ import { newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 
 describe("os setores em português", () => {
-  test("o hub e o botão de parada falam a língua da pessoa", async () => {
+  test("a lista e o formulário de um setor novo falam a língua da pessoa", async () => {
     const server = newServer();
     new FakeSectors(server);
     const app = await renderApp({
@@ -13,14 +13,14 @@ describe("os setores em português", () => {
       server,
       languages: ["pt-BR"],
     });
-    const support = within(await screen.findByRole("article", { name: "Support" }));
-    expect(support.getByText("Sem teto mensal")).toBeDefined();
-    expect(support.getAllByText("Pausado").length).toBeGreaterThan(0);
-    const print = within(screen.getByRole("article", { name: "Print" }));
-    expect(print.getByText("US$ 200,00 por mês")).toBeDefined();
+    const live = await screen.findByRole("list", { name: "Setores" });
+    expect(within(within(live).getByRole("link", { name: /Support/ })).getByText("pausado")).toBeDefined();
+    expect(screen.getByRole("list", { name: "Arquivados" })).toBeDefined();
 
-    await app.user.click(print.getByRole("link"));
-    expect(await screen.findByRole("switch", { name: "Em operação" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Novo setor" }));
+    const form = within(await screen.findByRole("group", { name: "Novo setor" }));
+    expect(form.getByRole("button", { name: "Criar setor" })).toBeDefined();
+    expect(await screen.findByRole("link", { name: /^Falar com / })).toBeDefined();
   });
 
   test("a página do setor fala a língua da pessoa", async () => {

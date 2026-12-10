@@ -4,7 +4,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, FileKind } from "@vanr/contract";
-import { AgentSigil, Avatar } from "@vanr/ui";
+import { AgentSigil, Avatar, Tile } from "@vanr/ui";
 import { Code, FileDiff, FileText, type LucideIcon, Paperclip, Table2, Workflow } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -21,6 +21,11 @@ export const KIND_ICON: Record<FileKind, LucideIcon> = {
   html: Code,
   file: Paperclip,
 };
+
+/** The small tile that leads a file's row: the glyph of its kind. Decorative: the row says the kind. */
+export function KindTile({ kind, size = "sm" }: { kind: FileKind; size?: "sm" | "md" }) {
+  return <Tile icon={KIND_ICON[kind]} size={size} className="files-kind" />;
+}
 
 /** Names and searches are cut at 200 characters, as the server does. */
 export const TITLE_MAX = 200;

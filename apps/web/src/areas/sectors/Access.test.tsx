@@ -107,7 +107,7 @@ describe("a sector's people", () => {
     await waitFor(() => expect(app.address()).toBe(PRINT));
     const toggle = await screen.findByRole("switch", { name: "Running" });
     expect(toggle.hasAttribute("disabled")).toBe(true);
-    expect(screen.queryByRole("link", { name: "Settings" }) === null).toBe(true);
+    expect(within(screen.getByRole("main")).queryByRole("link", { name: "Settings" }) === null).toBe(true);
   });
 
   test("a member reads the people and the grants but changes nothing", async () => {

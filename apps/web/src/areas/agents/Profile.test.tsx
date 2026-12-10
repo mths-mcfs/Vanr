@@ -540,7 +540,11 @@ describe("the Principal Agent's settings", () => {
     await app.user.type(within(form).getByLabelText("Name"), "Kiln Bot");
     await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
     // The agent comes back renamed first: the form starts over while the list of agents still loads.
-    await waitFor(() => expect(screen.getByRole("heading", { level: 3 }).textContent).toBe("Kiln Bot"));
+    await waitFor(() =>
+      expect(within(screen.getByRole("main")).getByRole("heading", { level: 3 }).textContent).toBe(
+        "Kiln Bot",
+      ),
+    );
     await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
     agents.release();
     expect(await screen.findByText("Settings saved")).toBeDefined();

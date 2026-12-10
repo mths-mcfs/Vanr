@@ -1,5 +1,6 @@
 // The Data sources section of the settings, against the fake server: Birchwood's mailboxes and
-// databases. Jonas is an admin there, Íris a member.
+// databases, each a group named after it, and what can be connected as one list of rows. Jonas is an
+// admin there, Íris a member.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { FakeDatabase, FakeMailAccount } from "../../../../dev/fake-connections.ts";
@@ -18,13 +19,16 @@ beforeEach(() => {
 });
 afterEach(() => assign.mockRestore());
 
-const row = (list: HTMLElement, text: string) => {
-  const found = within(list)
-    .getAllByRole("listitem")
-    .find((item) => item.textContent?.includes(text));
-  if (found === undefined) throw new Error(`no row for ${text}`);
-  return found;
-};
+const offers = () => screen.findByRole("list", { name: "Can be connected" });
+/** A connection's group; `hidden` finds it behind an open dialog, which hides the page from assistive tech. */
+const group = (name: string, hidden = false) => screen.findByRole("group", { name, hidden });
+const connectButton = async (name: string) =>
+  within(await offers()).findByRole("button", { name: `Connect ${name}` });
+/** The row of Orders' rules, which opens its editor. */
+const editMailbox = async () =>
+  within(await group("orders@birchwood.example")).getByRole("button", { name: /^What the agent may do/ });
+/** The row of what the agent may ask of Shop, which opens its editor. */
+const editDatabase = async () => within(await group("Shop")).getByRole("button", { name: /^The agent may/ });
 /** Nothing the app keeps (the address, the call cache, the browser's storage) holds this text. */
 const keptNowhere = (app: App, secret: string) => {
   const cached = JSON.stringify([
@@ -73,27 +77,26 @@ const database = (patch: Partial<FakeDatabase> = {}): FakeDatabase => ({
 });
 
 describe("mailboxes", () => {
-  const boxes = () => screen.findByRole("region", { name: "Mailboxes" });
-
   test("a member is kept out of the section", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_iris" });
     expect(await screen.findByText("This section is for admins")).toBeDefined();
-    expect(screen.queryByRole("region", { name: "Mailboxes" }) === null).toBe(true);
+    expect(screen.queryByRole("list", { name: "Can be connected" }) === null).toBe(true);
   });
 
   test("an admin connects a Gmail mailbox with an app password that is kept nowhere", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    expect(await within(await boxes()).findByText("No mailboxes yet")).toBeDefined();
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    expect(within(await offers()).getByText("With an app password or a sign-in")).toBeDefined();
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     expect(within(form).getByRole("link", { name: "Make an app password on Gmail" })).toBeDefined();
     await app.user.type(within(form).getByLabelText(/^Email address/), "orders@birchwood.example");
     await app.user.type(within(form).getByLabelText(/^App password/), "abcd efgh ijkl");
     await app.user.click(within(form).getByRole("button", { name: "Connect" }));
     expect(await screen.findByText("orders@birchwood.example is connected.")).toBeDefined();
-    const list = within(await boxes()).getByRole("list", { name: "Mailboxes" });
-    expect(within(row(list, "orders@birchwood.example")).getByText("Connected")).toBeDefined();
-    expect(within(row(list, "orders@birchwood.example")).getByText("No agents")).toBeDefined();
+    const orders = await group("orders@birchwood.example");
+    expect(within(orders).getByText("Connected")).toBeDefined();
+    expect(within(orders).getByText("Saved, never shown")).toBeDefined();
+    expect(orders.textContent?.includes("abcd efgh ijkl")).toBe(false);
     expect(app.server.calls.find((call) => call.method === "createMailAccountImap")?.params.password).toBe(
       "abcd efgh ijkl",
     );
@@ -102,7 +105,7 @@ describe("mailboxes", () => {
 
   test("another provider needs both servers and real ports", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await chooseOption(app, within(form).getByRole("combobox", { name: "Provider" }), "Another provider");
     await app.user.type(within(form).getByLabelText(/^Email address/), "desk@birchwood.example");
@@ -132,7 +135,7 @@ describe("mailboxes", () => {
 
   test("a refused password says why and connects nothing", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await app.user.type(within(form).getByLabelText(/^Email address/), "orders@birchwood.example");
     await app.user.type(within(form).getByLabelText(/^App password/), "wrong-password");
@@ -145,7 +148,7 @@ describe("mailboxes", () => {
 
   test("signing in with a hosted provider leaves for it", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     await app.user.click(await screen.findByRole("button", { name: "Sign in with Gmail" }));
     await act(async () => {});
     expect(left).toEqual(["https://gmail.example/consent"]);
@@ -166,11 +169,8 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    expect(within(row(list, "Orders")).getByText("1 agent")).toBeDefined();
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    expect(within(await group("orders@birchwood.example")).getByText("9 allowed")).toBeDefined();
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     await chooseOption(
       app,
@@ -180,6 +180,11 @@ describe("mailboxes", () => {
     await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Never");
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
     expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
+    expect(
+      await within(await group("orders@birchwood.example")).findByText(
+        "7 allowed · 1 approved first · 1 never",
+      ),
+    ).toBeDefined();
     const saved = server.connections.mail[0];
     expect([saved?.confirmActions, saved?.disabledActions]).toEqual([["send"], ["delete"]]);
     expect(
@@ -191,11 +196,9 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox({ status: "reauth_required" }));
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    expect(within(row(list, "Orders")).getByText("Password refused")).toBeDefined();
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    const orders = await group("orders@birchwood.example");
+    expect(within(orders).getByText("Password refused")).toBeDefined();
+    await app.user.click(within(orders).getByRole("button", { name: /^Password/ }));
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     const save = within(form).getByRole("button", { name: "Save mailbox" });
     expect(save.hasAttribute("disabled")).toBe(true);
@@ -210,10 +213,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Never");
     await app.user.type(within(form).getByLabelText(/^New password/), "wrong-password");
@@ -228,7 +228,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.force("createMailAccountImap", { kind: "error", status: 403, code: "forbidden" });
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await app.user.type(within(form).getByLabelText(/^Email address/), "orders@birchwood.example");
     await app.user.type(within(form).getByLabelText(/^App password/), "abcd efgh ijkl");
@@ -241,7 +241,7 @@ describe("mailboxes", () => {
     const server = newServer();
     const held = server.hold("createMailAccountImap");
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await app.user.type(within(form).getByLabelText(/^Email address/), "orders@birchwood.example");
     await app.user.type(within(form).getByLabelText(/^App password/), "abcd efgh ijkl");
@@ -256,10 +256,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox({ confirmActions: ["send"] }));
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     await app.user.type(within(form).getByLabelText(/^New password/), "fresh-pass");
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
@@ -272,22 +269,19 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     server.force("listMailAccounts", { kind: "error", status: 403, code: "forbidden" }, 4);
     await act(async () => {
       await app.runtime.queryClient.refetchQueries();
     });
-    expect(await within(await boxes()).findByText("The mailboxes could not be loaded")).toBeDefined();
+    expect(await screen.findByText("The mailboxes could not be loaded")).toBeDefined();
     expect(screen.queryByRole("form", { name: "Edit orders@birchwood.example" }) === null).toBe(true);
     server.unforce("listMailAccounts");
     await act(async () => {
       await app.runtime.queryClient.refetchQueries();
     });
-    expect(await within(await boxes()).findByRole("list", { name: "Mailboxes" })).toBeDefined();
+    expect(await group("orders@birchwood.example")).toBeDefined();
     expect(screen.queryByRole("form", { name: "Edit orders@birchwood.example" }) === null).toBe(true);
   });
 
@@ -299,7 +293,7 @@ describe("mailboxes", () => {
       code: "mail.composio_unavailable",
     });
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await app.user.type(within(form).getByLabelText(/^Email address/), "orders@birchwood.example");
     await app.user.type(within(form).getByLabelText(/^App password/), "wrong-password");
@@ -320,10 +314,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     // Meanwhile someone else stops agents from sending, and the list reloads with the dialog open.
     const account = server.connections.mail[0];
@@ -337,9 +328,7 @@ describe("mailboxes", () => {
     expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
     expect(server.connections.mail[0]?.disabledActions).toEqual(["send"]);
     // A rule this person changes goes, and the other admin's stays.
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const again = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     account.disabledActions = ["send", "forward"];
     await act(async () => {
@@ -359,10 +348,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     // Someone else turns sending off; this dialog hasn't seen it.
     const account = server.connections.mail[0];
@@ -392,10 +378,7 @@ describe("mailboxes", () => {
     const account = mailbox();
     server.connections.mail.push(account);
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     const send = () => within(form).getByRole("combobox", { name: "Rule for: Send a new message" });
     await chooseOption(app, send(), "A person approves first");
@@ -422,10 +405,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     const account = server.connections.mail[0];
     if (account === undefined) throw new Error("no mailbox");
@@ -449,10 +429,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     const account = server.connections.mail[0];
     if (account === undefined) throw new Error("no mailbox");
@@ -460,7 +437,8 @@ describe("mailboxes", () => {
     await act(async () => {
       await app.runtime.queryClient.refetchQueries();
     });
-    await waitFor(() => expect(within(list).getByText("Orders desk")).toBeDefined());
+    const orders = await group("orders@birchwood.example", true);
+    await waitFor(() => expect(within(orders).getByText("Orders desk")).toBeDefined());
     await app.user.type(within(form).getByLabelText(/^New password/), "fresh-pass");
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
     expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
@@ -471,10 +449,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
-    await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Edit orders@birchwood.example" }),
-    );
+    await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Never");
     await chooseOption(app, within(form).getByRole("combobox", { name: "Rule for: Delete" }), "Allowed");
@@ -506,7 +481,7 @@ describe("mailboxes", () => {
     server.connections.plainHosts.add("imap.birchwood.example");
     server.connections.blockedHosts.add("imap.internal");
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     const form = await screen.findByRole("form", { name: "Connect with a password" });
     await chooseOption(app, within(form).getByRole("combobox", { name: "Provider" }), "Another provider");
     await app.user.type(within(form).getByLabelText(/^Email address/), "desk@birchwood.example");
@@ -532,7 +507,7 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.hostedMailDown = true;
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await boxes()).getByRole("button", { name: "Connect a mailbox" }));
+    await app.user.click(await connectButton("Mailbox"));
     await app.user.click(await screen.findByRole("button", { name: "Sign in with Gmail" }));
     expect(
       await screen.findByText("The sign-in with the provider could not start. Try again in a moment."),
@@ -544,9 +519,10 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
     await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Disconnect orders@birchwood.example" }),
+      within(await group("orders@birchwood.example")).getByRole("button", {
+        name: "Disconnect orders@birchwood.example",
+      }),
     );
     const confirm = await screen.findByRole("alertdialog", { name: "Disconnect orders@birchwood.example?" });
     const yes = within(confirm).getByRole("button", { name: "Disconnect" });
@@ -562,9 +538,10 @@ describe("mailboxes", () => {
     const server = newServer();
     server.connections.mail.push(mailbox());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await boxes()).findByRole("list", { name: "Mailboxes" });
     await app.user.click(
-      within(row(list, "Orders")).getByRole("button", { name: "Disconnect orders@birchwood.example" }),
+      within(await group("orders@birchwood.example")).getByRole("button", {
+        name: "Disconnect orders@birchwood.example",
+      }),
     );
     const confirm = await screen.findByRole("alertdialog", { name: "Disconnect orders@birchwood.example?" });
     await app.user.click(within(confirm).getByRole("button", { name: "Disconnect" }));
@@ -574,12 +551,9 @@ describe("mailboxes", () => {
 });
 
 describe("databases", () => {
-  const block = () => screen.findByRole("region", { name: "Databases" });
-
   test("an admin connects one by its connection string; the string is kept nowhere", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    expect(await within(await block()).findByText("No databases yet")).toBeDefined();
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     const secret = "postgres://reader:s3cret@db.shop.example:5432/shop";
     await app.user.type(within(form).getByLabelText(/^Connection string/), secret);
@@ -588,20 +562,16 @@ describe("databases", () => {
     expect(await screen.findByText("shop @ db.shop.example is connected.")).toBeDefined();
     const sent = app.server.calls.find((call) => call.method === "createDatabase")?.params;
     expect([sent?.url, sent?.sslmode, sent?.provider]).toEqual([secret, "require", "supabase"]);
-    const list = within(await block()).getByRole("list", { name: "Databases" });
-    const shop = row(list, "shop @ db.shop.example");
+    const shop = await group("shop @ db.shop.example");
     expect(within(shop).getByText("Supabase: reader at db.shop.example, database shop")).toBeDefined();
-    expect(
-      within(shop).getByText(
-        "Columns that look private: public.customers.card_number. Hide them on each agent.",
-      ),
-    ).toBeDefined();
+    expect(within(shop).getByText("Columns that look private")).toBeDefined();
+    expect(within(shop).getByText("public.customers.card_number")).toBeDefined();
     expect(keptNowhere(app, "s3cret")).toBe(true);
   });
 
   test("by fields, the port is checked and the certificate can be checked too", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.click(within(form).getByRole("radio", { name: /Separate fields/ }));
     await app.user.type(within(form).getByRole("textbox", { name: /^Host(?! on)/ }), "pg.birchwood.example");
@@ -637,7 +607,7 @@ describe("databases", () => {
     const server = newServer();
     const held = server.hold("createDatabase");
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -652,7 +622,7 @@ describe("databases", () => {
 
   test("an sslmode written in the string is the one sent, whatever the choice below", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -670,7 +640,7 @@ describe("databases", () => {
 
   test("a string with an escape that does not decode is refused as not a URL", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -686,8 +656,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const name = within(form).getByLabelText(/^Name/);
     await app.user.clear(name);
@@ -703,8 +672,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const shop = server.connections.databases[0];
     if (shop === undefined) throw new Error("no database");
@@ -722,8 +690,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const shop = server.connections.databases[0];
     if (shop === undefined) throw new Error("no database");
@@ -750,8 +717,7 @@ describe("databases", () => {
     const shop = database({ disabledActions: ["query"] });
     server.connections.databases.push(shop);
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const query = () => within(form).getByRole("checkbox", { name: "Run read-only queries" });
     const tables = () => within(form).getByRole("checkbox", { name: "List the tables" });
@@ -778,8 +744,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const query = within(form).getByRole("checkbox", { name: "Run read-only queries" });
     expect(query.getAttribute("aria-checked")).toBe("true");
@@ -804,8 +769,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const shop = server.connections.databases[0];
     if (shop === undefined) throw new Error("no database");
@@ -813,7 +777,7 @@ describe("databases", () => {
     await act(async () => {
       await app.runtime.queryClient.refetchQueries();
     });
-    await waitFor(() => expect(within(list).getByText("Shop replica")).toBeDefined());
+    expect(await group("Shop replica", true)).toBeDefined();
     await app.user.click(within(form).getByRole("checkbox", { name: "List the tables" }));
     await app.user.click(within(form).getByRole("button", { name: "Save database" }));
     expect(await screen.findByText("Shop replica is saved.")).toBeDefined();
@@ -824,8 +788,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     const query = () => within(form).getByRole("checkbox", { name: "Run read-only queries" });
     await app.user.click(query());
@@ -847,7 +810,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.plaintextAllowed = false;
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -866,7 +829,7 @@ describe("databases", () => {
 
   test("two quick presses connect a database once", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -882,7 +845,7 @@ describe("databases", () => {
 
   test("a refused login says why in the dialog", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas" });
-    await app.user.click(within(await block()).getByRole("button", { name: "Connect a database" }));
+    await app.user.click(await connectButton("Postgres database"));
     const form = await screen.findByRole("form", { name: "Connect a database" });
     await app.user.type(
       within(form).getByLabelText(/^Connection string/),
@@ -902,16 +865,18 @@ describe("databases", () => {
       database({ canWrite: true, agents: [{ agentId: "agt_ledger", level: "read" }] }),
     );
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    const shop = row(list, "Shop");
-    expect(within(shop).getByText(/This user could change data/)).toBeDefined();
-    expect(within(shop).getByText("1 agent")).toBeDefined();
-    await app.user.click(within(shop).getByRole("button", { name: "Edit Shop" }));
+    const shop = await group("Shop");
+    expect(within(shop).getByText(/Its user could change data/)).toBeDefined();
+    expect(within(shop).getByText("Everything listed")).toBeDefined();
+    await app.user.click(within(shop).getByRole("button", { name: /^The agent may/ }));
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     await app.user.click(within(form).getByRole("checkbox", { name: "Run read-only queries" }));
     await app.user.click(within(form).getByRole("button", { name: "Save database" }));
     expect(await screen.findByText("Shop is saved.")).toBeDefined();
     expect(server.connections.databases[0]?.disabledActions).toEqual(["query"]);
+    expect(
+      await within(await group("Shop")).findByText("List the tables, See a table's columns"),
+    ).toBeDefined();
     expect(app.server.calls.find((call) => call.method === "updateDatabase")?.params.label).toBeUndefined();
   });
 
@@ -919,8 +884,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database({ status: "reauth_required" }));
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" }));
+    await app.user.click(await editDatabase());
     const form = await screen.findByRole("form", { name: "Edit Shop" });
     expect(within(form).getByText("Type the database's new password to use it again.")).toBeDefined();
     expect(within(form).getByRole("button", { name: "Save database" }).hasAttribute("disabled")).toBe(true);
@@ -935,8 +899,7 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    await app.user.click(within(row(list, "Shop")).getByRole("button", { name: "Disconnect Shop" }));
+    await app.user.click(within(await group("Shop")).getByRole("button", { name: "Disconnect Shop" }));
     const confirm = await screen.findByRole("alertdialog", { name: "Disconnect Shop?" });
     await app.user.click(within(confirm).getByRole("button", { name: "Disconnect" }));
     expect(await screen.findByText("Shop is disconnected.")).toBeDefined();
@@ -947,14 +910,13 @@ describe("databases", () => {
     const server = newServer();
     server.connections.databases.push(database());
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
-    const add = within(await block()).getByRole("button", { name: "Connect a database" });
+    const add = await connectButton("Postgres database");
     await app.user.click(add);
     await screen.findByRole("form", { name: "Connect a database" });
     await app.user.keyboard("{Escape}");
     await act(async () => {});
     expect(document.activeElement === add).toBe(true);
-    const list = await within(await block()).findByRole("list", { name: "Databases" });
-    const edit = within(row(list, "Shop")).getByRole("button", { name: "Edit Shop" });
+    const edit = await editDatabase();
     await app.user.click(edit);
     await screen.findByRole("form", { name: "Edit Shop" });
     await app.user.keyboard("{Escape}");
@@ -968,8 +930,9 @@ describe("databases", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
     const failed = await screen.findByText("The databases could not be loaded");
     server.unforce("listDatabases");
-    const retry = within(failed.closest(".wire-block") as HTMLElement).getByRole("button", { name: "Retry" });
-    await app.user.click(retry);
-    expect(await within(await block()).findByText("No databases yet")).toBeDefined();
+    expect(failed).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await connectButton("Postgres database")).toBeDefined();
+    expect(screen.queryByText("The databases could not be loaded") === null).toBe(true);
   });
 });

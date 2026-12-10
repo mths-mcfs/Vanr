@@ -11,6 +11,7 @@ test("an owner invites several people at once; a repeated address counts once", 
   const owner = await seedUser({ workspace: "Invite Journey" });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/settings/members`);
+  await page.getByRole("button", { name: t("settings", "members.inviteOpen") }).click();
   const form = page.getByRole("form", { name: t("settings", "members.inviteHeading") });
   const stamp = Date.now().toString(36);
   const pia = `pia-${stamp}@people.example`;
@@ -18,13 +19,14 @@ test("an owner invites several people at once; a repeated address counts once", 
   await form.getByLabel(t("settings", "members.emails")).fill(`${pia}, ${rui}; ${pia.toUpperCase()}`);
   await form.getByRole("combobox", { name: t("settings", "members.role") }).click();
   await page.getByRole("option", { name: t("settings", "role.admin") }).click();
-  await form.getByRole("button", { name: t("settings", "members.invite", { count: 2 }) }).click();
+  await page.getByRole("button", { name: t("settings", "members.invite", { count: 2 }) }).click();
 
   const results = page.getByRole("list", { name: t("settings", "members.results"), exact: true });
   await expect(results.getByRole("listitem")).toHaveCount(2);
   await expect(results.getByText(t("settings", "members.result.invited", { email: pia }))).toBeVisible();
   await expect(results.getByText(t("settings", "members.result.invited", { email: rui }))).toBeVisible();
   await expect(results.getByText(/\/invite\//)).toHaveCount(2);
+  await page.getByRole("button", { name: t("common", "action.cancel") }).click();
   const pending = page.getByRole("list", { name: t("settings", "members.pending") });
   await expect(pending.getByRole("listitem").filter({ hasText: pia })).toContainText(
     t("settings", "role.admin"),
@@ -45,6 +47,12 @@ test("an owner changes a member's role, and it holds after a reload", async ({
   const member = await seedUser({ joins: { by: owner } });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/settings/members`);
+  const row = page
+    .getByRole("list", { name: t("settings", "members.list") })
+    .getByRole("listitem")
+    .filter({ hasText: member.name });
+  await expect(row).toContainText(t("settings", "role.member"));
+  await row.getByRole("button").click();
   const role = page.getByRole("combobox", {
     name: t("settings", "members.changeRole", { name: member.name }),
   });
@@ -58,7 +66,7 @@ test("an owner changes a member's role, and it holds after a reload", async ({
     ),
   ).toBeVisible();
   await page.reload();
-  await expect(role).toHaveText(t("settings", "role.admin"));
+  await expect(row).toContainText(t("settings", "role.admin"));
 });
 
 test("a member reads the settings but changes nothing, and Storage is closed to them", async ({
@@ -73,10 +81,11 @@ test("a member reads the settings but changes nothing, and Storage is closed to 
   const base = `/workspace/${owner.workspace.id}/settings`;
 
   await page.goto(`${base}/general`);
-  const name = page.getByLabel(t("settings", "general.name"), { exact: true });
-  await expect(name).toHaveValue(owner.workspace.name);
-  await expect(name).toHaveAttribute("readonly", "");
+  await expect(page.getByRole("heading", { name: owner.workspace.name, exact: true })).toBeVisible();
   await expect(page.getByText(t("settings", "general.readOnly"))).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: new RegExp(`^${t("settings", "general.timezone")}`) }),
+  ).toHaveCount(0);
   const sections = page.getByRole("navigation", { name: t("shell", "settings.sections") });
   await expect(sections.getByRole("link", { name: t("shell", "settings.general") })).toBeVisible();
   await expect(sections.getByRole("link", { name: t("shell", "settings.storage") })).toHaveCount(0);
@@ -90,8 +99,8 @@ test("a member reads the settings but changes nothing, and Storage is closed to 
   await expect(people.getByRole("listitem").filter({ hasText: owner.name })).toContainText(
     t("settings", "role.owner"),
   );
-  await expect(page.getByRole("form", { name: t("settings", "members.inviteHeading") })).toHaveCount(0);
-  await expect(page.getByRole("combobox")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: t("settings", "members.inviteOpen") })).toHaveCount(0);
+  await expect(people.getByRole("button")).toHaveCount(0);
 
   // The server refuses what the screen does not offer.
   const refused = await page.request.patch(`/api/v1/workspaces/${owner.workspace.id}/settings`, {
@@ -110,6 +119,9 @@ test("an owner sets the storage destination to a bucket, tests it and saves it",
   const owner = await seedUser({ workspace: "Storage Journey" });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/settings/storage`);
+  const where = page.getByRole("button", { name: new RegExp(`^${t("settings", "storage.where")}`) });
+  await expect(where).toContainText(t("settings", "storage.kind.builtin"));
+  await where.click();
   await expect(page.getByRole("radio", { name: t("settings", "storage.kind.builtin") })).toBeChecked();
   await page.getByRole("radio", { name: t("settings", "storage.kind.s3") }).check();
   await page.getByLabel(t("settings", "storage.s3.endpoint"), { exact: true }).fill(bucket.endpoint);
@@ -130,8 +142,8 @@ test("an owner sets the storage destination to a bucket, tests it and saves it",
   await expect(page.getByText(t("settings", "storage.savedBucket"), { exact: true })).toBeVisible();
 
   await page.reload();
-  await expect(page.getByRole("radio", { name: t("settings", "storage.kind.s3") })).toBeChecked();
-  await expect(page.getByLabel(t("settings", "storage.s3.bucket"), { exact: true })).toHaveValue(bucket.name);
+  await expect(where).toContainText(t("settings", "storage.kind.s3Short"));
+  await expect(page.getByText(bucket.name, { exact: true })).toBeVisible();
   await expect(page.getByText(/0001/)).toBeVisible();
   await expect(page.getByRole("heading", { name: t("settings", "storage.copyTitle") })).toBeVisible();
 });

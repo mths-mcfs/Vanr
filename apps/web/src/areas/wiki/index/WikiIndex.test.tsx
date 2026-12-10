@@ -1,40 +1,108 @@
-// The wiki's index as a person uses it: the tree by folder, the pinned, recent and most read pages, the
-// search on the server and the tag filter, a new page (also from a link with no page), the import of
-// notes, the trash, and the loading, failed and empty states.
+// The wiki's index as a person uses it: the pages changed lately and the tree of every page, with who
+// owns each and the marks that set it apart, folders that close, the search on the server and the tag
+// filter, a new page (also from a link with no page), the import of notes, the trash and the Git sync
+// as sub-views with their own address, and the loading, failed and empty states.
 import { describe, expect, test } from "bun:test";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/wiki";
+const TITLES = ["Press checklist", "Ink suppliers", "Holidays", "Salaries", "Guillotine"];
 const tree = () => screen.findByRole("navigation", { name: "Pages by folder" });
+/** The pages in the tree, top to bottom, by title: a row also reads its owner and when it changed. */
 const treePages = async () =>
   within(await tree())
     .queryAllByRole("link")
-    .map((link) => link.textContent);
+    .map((link) => TITLES.find((title) => link.textContent?.startsWith(title)) ?? link.textContent);
+const openMenu = async (app: Awaited<ReturnType<typeof renderApp>>, item: string) => {
+  await app.user.click(screen.getByRole("button", { name: "More wiki actions" }));
+  await app.user.click(await screen.findByRole("menuitem", { name: item }));
+};
+
+/** A server whose wiki has `count` more pages, each changed an hour after the one before it. */
+function withMorePages(count: number) {
+  const server = newServer();
+  const latest = Math.max(...server.wiki.pages.map((page) => Date.parse(page.versions.at(-1)?.at ?? "")));
+  for (let index = 1; index <= count; index += 1) {
+    const title = `Extra page ${index}`;
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      slug: `extra-page-${index}`,
+      title,
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title,
+          body: "More words.",
+          author: { type: "person", id: "usr_ana" },
+          at: new Date(latest + index * 3_600_000).toISOString(),
+          note: null,
+        },
+      ],
+    });
+  }
+  return server;
+}
 
 describe("the wiki index", () => {
-  test("shows the pages by folder, with the pinned, the recent and the most read beside them", async () => {
+  test("shows every page in its folder, each with its owner and marks, and no recent group when all of them fit in it", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "Wiki" });
-    expect(await screen.findByText("4 pages")).toBeDefined();
-    expect(await treePages()).toEqual(["Holidays", "Salaries", "Press checklist", "Ink suppliers"]);
-    const salaries = within(await tree()).getByRole("link", { name: /Salaries/ });
+    expect(await treePages()).toEqual(["Press checklist", "Ink suppliers", "Holidays", "Salaries"]);
+    expect(screen.queryByRole("list", { name: "Changed recently" }) === null).toBe(true);
+    expect(screen.queryByText("Changed recently") === null).toBe(true);
+    const pages = await tree();
+    const salaries = within(pages).getByRole("link", { name: /Salaries/ });
     expect(within(salaries).getByRole("img", { name: "Restricted" })).toBeDefined();
-    const holidays = within(await tree()).getByRole("link", { name: /Holidays/ });
+    const holidays = within(pages).getByRole("link", { name: /Holidays/ });
     expect(within(holidays).getByRole("img", { name: "Locked" })).toBeDefined();
-    const pinned = screen.getByRole("region", { name: "Pinned" });
-    expect(within(pinned).getByRole("link", { name: /Press checklist/ })).toBeDefined();
-    const read = screen.getByRole("region", { name: "Most read by agents" });
-    expect(within(read).getByText("12 reads")).toBeDefined();
+    expect(holidays.textContent).toContain("Jonas Lind");
+    const checklist = within(pages).getByRole("link", { name: /Press checklist/ });
+    expect(within(checklist).getByRole("img", { name: "Pinned" })).toBeDefined();
+    expect(checklist.textContent).toContain("Scout");
+    expect(screen.queryByText("4 pages") === null).toBe(true);
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     expect(document.title).toBe("Wiki | Birchwood Labs | Vanr");
+  });
+
+  test("a wiki larger than the recent group opens with the five pages changed last", async () => {
+    await renderApp({ path: PATH, signedInAs: "usr_ana", server: withMorePages(2) });
+    expect((await treePages()).length).toBe(6);
+    const recent = screen.getByRole("list", { name: "Changed recently" });
+    const titles = within(recent)
+      .getAllByRole("link")
+      .map((link) => link.textContent ?? "");
+    expect(titles.length).toBe(5);
+    expect(titles[0]).toContain("Extra page 2");
+    expect(titles[1]).toContain("Extra page 1");
+    expect(titles[2]).toContain("Press checklist");
+  });
+
+  test("a folder closes and opens again", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await tree();
+    await app.user.click(within(await tree()).getByRole("button", { name: /Print/ }));
+    expect(await treePages()).toEqual(["Holidays", "Salaries"]);
+    await app.user.click(within(await tree()).getByRole("button", { name: /Print/ }));
+    expect(await treePages()).toEqual(["Press checklist", "Ink suppliers", "Holidays", "Salaries"]);
   });
 
   test("searches on the server, filters by tag, and says when nothing matches", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
-    await app.user.click(screen.getByRole("button", { name: "#daily" }));
+    await app.user.click(screen.getByRole("button", { name: "All tags" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "#daily" }));
     expect(await treePages()).toEqual(["Press checklist"]);
+    expect(screen.queryByRole("list", { name: "Changed recently" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "#daily" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "All tags" }));
     await app.user.type(screen.getByRole("searchbox", { name: "Search pages" }), "porto");
     await waitFor(async () => expect(await treePages()).toEqual(["Ink suppliers"]));
     expect(
@@ -106,6 +174,31 @@ describe("the wiki index", () => {
     expect(app.server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
   });
 
+  test("a title is needed before a page can be created", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await tree();
+    await app.user.click(screen.getByRole("button", { name: "New page" }));
+    const dialog = await screen.findByRole("dialog", { name: "New page" });
+    const create = within(dialog).getByRole("button", { name: "Create page" });
+    expect(create.hasAttribute("disabled")).toBe(true);
+    await app.user.type(within(dialog).getByLabelText(/Title/), "   ");
+    expect(create.hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
+  });
+
+  test("the import is in the more menu, and asks for the files", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await tree();
+    const picker = screen.getByTestId("wiki-import") as HTMLInputElement;
+    let asked = false;
+    picker.addEventListener("click", () => {
+      asked = true;
+    });
+    await openMenu(app, "Import notes…");
+    await waitFor(() => expect(asked).toBe(true));
+  });
+
   test("a vault is imported on its own: a zip picked with other files is refused", async () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
@@ -120,19 +213,6 @@ describe("the wiki index", () => {
     expect(
       await screen.findByText("Import a vault on its own: pick one .zip and nothing else."),
     ).toBeDefined();
-  });
-
-  test("a title is needed before a page can be created", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await tree();
-    await app.user.click(screen.getByRole("button", { name: "New page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    const create = within(dialog).getByRole("button", { name: "Create page" });
-    expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.type(within(dialog).getByLabelText(/Title/), "   ");
-    expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(app.address()).toBe(PATH));
   });
 
   test("imports Markdown notes and says how many came in; anything else alone is refused", async () => {
@@ -156,34 +236,91 @@ describe("the wiki index", () => {
     await waitFor(async () => expect(await treePages()).toContain("Guillotine"));
   });
 
-  test("the trash: restore opens the page; delete for good removes it", async () => {
+  test("a vault over 50 MB is refused before it is sent", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
-    await app.user.click(screen.getByRole("button", { name: "More wiki actions" }));
-    await app.user.click(await screen.findByRole("menuitem", { name: "Trash" }));
-    const dialog = await screen.findByRole("dialog", { name: "Wiki trash" });
-    const list = await within(dialog).findByRole("list", { name: "Pages in the trash" });
+    const zip = new File(["zip"], "vault.zip", { type: "application/zip" });
+    Object.defineProperty(zip, "size", { value: 50 * 1024 * 1024 + 1 });
+    fireEvent.change(screen.getByTestId("wiki-import"), { target: { files: [zip] } });
+    expect(
+      await screen.findByText("This vault is larger than 50 MB. Split it into smaller zips."),
+    ).toBeDefined();
+    expect(app.server.calls.some((call) => call.method === "importWikiVault")).toBe(false);
+  });
+
+  test("the trash opens at its own address, and the way back leads to the index", async () => {
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
+    await tree();
+    await openMenu(app, "Trash");
+    await waitFor(() => expect(app.address()).toBe(`${PATH}?view=trash`));
+    const list = await screen.findByRole("list", { name: "Wiki trash" });
     expect(within(list).getByText("Old price list")).toBeDefined();
+    expect(document.title).toBe("Wiki trash | Birchwood Labs | Vanr");
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki trash" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Wiki" }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
+    expect(await tree()).toBeDefined();
+  });
+
+  test("the trash: restore opens the page", async () => {
+    const app = await renderApp({ path: `${PATH}?view=trash`, signedInAs: "usr_ana" });
+    const list = await screen.findByRole("list", { name: "Wiki trash" });
     await app.user.click(within(list).getByRole("button", { name: "Restore Old price list" }));
     await waitFor(() => expect(app.address()).toBe(`${PATH}/old-price-list`));
   });
 
   test("delete for good, then the trash is empty", async () => {
+    const app = await renderApp({ path: `${PATH}?view=trash`, signedInAs: "usr_ana" });
+    await app.user.click(await screen.findByRole("button", { name: "Delete Old price list for good" }));
+    expect(await screen.findByText("The trash is empty")).toBeDefined();
+  });
+
+  test("someone who did not make a trashed page is told who can restore it", async () => {
+    await renderApp({ path: `${PATH}?view=trash`, signedInAs: "usr_iris" });
+    expect(await screen.findByText("Its author or an admin can restore it.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Restore Old price list" }) === null).toBe(true);
+  });
+
+  test("the Git sync opens over the index at its own address: a repository, its settings as rows, a sync, and the switch removes it", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
+    await openMenu(app, "Git sync…");
+    await waitFor(() => expect(app.address()).toBe(`${PATH}?view=git`));
+    const dialog = await screen.findByRole("dialog", { name: "Wiki Git sync" });
+    expect(within(dialog).getByText("Not connected")).toBeDefined();
+    expect(within(dialog).queryByRole("switch", { name: "Connected" }) === null).toBe(true);
+    await app.user.type(within(dialog).getByLabelText("Repository URL"), "https://git.example/wiki.git");
+    await app.user.type(within(dialog).getByLabelText("Access token"), "secret-token-1234");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save settings" }));
+    expect(await within(dialog).findByText("https://git.example/wiki.git")).toBeDefined();
+    expect(within(dialog).getByText("Branch main")).toBeDefined();
+    expect(within(dialog).getByText("Saved, ending in …1234")).toBeDefined();
+    expect(within(dialog).getByText("Never")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Sync now" }));
+    expect(await within(dialog).findByText("3 pushed")).toBeDefined();
+    expect(within(dialog).getByText("1 restricted skipped")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("switch", { name: "Connected" }));
+    await waitFor(() => expect(app.server.wiki.gitConfigs.size).toBe(0));
+    expect(await within(dialog).findByText("Not connected")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(app.address()).toBe(PATH));
+    // The open dialog hides the index from assistive tech; once it closes, the index's heading is back.
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Wiki Git sync" }) === null).toBe(true));
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
+  });
+
+  test("only an admin is offered the Git sync, even at its address", async () => {
+    const app = await renderApp({ path: `${PATH}?view=git`, signedInAs: "usr_iris" });
+    expect(await tree()).toBeDefined();
+    expect(screen.queryByRole("dialog", { name: "Wiki Git sync" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "More wiki actions" }));
-    await app.user.click(await screen.findByRole("menuitem", { name: "Trash" }));
-    const dialog = await screen.findByRole("dialog", { name: "Wiki trash" });
-    await app.user.click(
-      await within(dialog).findByRole("button", { name: "Delete Old price list for good" }),
-    );
-    expect(await within(dialog).findByText("The trash is empty")).toBeDefined();
+    expect(await screen.findByRole("menuitem", { name: "Trash" })).toBeDefined();
+    expect(screen.queryByRole("menuitem", { name: "Git sync…" }) === null).toBe(true);
   });
 
   test("a restricted page is not there for someone who does not read it: not in the tree, the search or its address", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_iris" });
-    expect(await screen.findByText("3 pages")).toBeDefined();
-    expect(await treePages()).not.toContain("Salaries");
+    expect(await treePages()).toEqual(["Press checklist", "Ink suppliers", "Holidays"]);
     await app.user.type(screen.getByRole("searchbox", { name: "Search pages" }), "founders");
     expect(await screen.findByText("No page matches.")).toBeDefined();
     app.unmount();
@@ -202,18 +339,6 @@ describe("the wiki index", () => {
     const dialog = await screen.findByRole("dialog", { name: "New page" });
     expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe(name);
     expect((within(dialog).getByLabelText(/Folder/) as HTMLInputElement).value).toBe(folder);
-  });
-
-  test("a vault over 50 MB is refused before it is sent", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await tree();
-    const zip = new File(["zip"], "vault.zip", { type: "application/zip" });
-    Object.defineProperty(zip, "size", { value: 50 * 1024 * 1024 + 1 });
-    fireEvent.change(screen.getByTestId("wiki-import"), { target: { files: [zip] } });
-    expect(
-      await screen.findByText("This vault is larger than 50 MB. Split it into smaller zips."),
-    ).toBeDefined();
-    expect(app.server.calls.some((call) => call.method === "importWikiVault")).toBe(false);
   });
 
   test("a new search says it is on its way while the last results stay", async () => {
@@ -250,16 +375,6 @@ describe("the wiki index", () => {
     expect(alert.textContent).not.toContain("NUL");
   });
 
-  test("someone who did not make a trashed page is told who can restore it", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_iris" });
-    await tree();
-    await app.user.click(screen.getByRole("button", { name: "More wiki actions" }));
-    await app.user.click(await screen.findByRole("menuitem", { name: "Trash" }));
-    const dialog = await screen.findByRole("dialog", { name: "Wiki trash" });
-    expect(await within(dialog).findByText("Its author or an admin can restore it.")).toBeDefined();
-    expect(within(dialog).queryByRole("button", { name: "Restore Old price list" }) === null).toBe(true);
-  });
-
   test("loading, failed with a retry that works, and empty", async () => {
     const server = newServer();
     const held = server.hold("listWikiPages");
@@ -272,6 +387,7 @@ describe("the wiki index", () => {
     server.wiki.pages = [];
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("No pages yet")).toBeDefined();
+    expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Write the first page" })).toBeDefined();
   });
 });
