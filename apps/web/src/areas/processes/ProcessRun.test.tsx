@@ -280,7 +280,8 @@ describe("a process run", () => {
       server,
     });
     await screen.findByRole("heading", { level: 1, name: "Pay supplier invoices" });
-    await app.user.click(screen.getByRole("button", { name: "Start a run" }));
+    await app.user.click(screen.getByRole("button", { name: "More actions" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Start a run" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Start a run" }));
     expect(dialog.getByText("Runs version 2 now.")).toBeDefined();
     const input = dialog.getByRole("textbox", { name: "Input" });
@@ -297,11 +298,10 @@ describe("a process run", () => {
     });
 
     await app.user.click(screen.getByRole("link", { name: "Pay supplier invoices" }));
-    await app.user.click(await screen.findByRole("tab", { name: "Runs" }));
+    await app.user.click(await screen.findByRole("link", { name: /^Runs/ }));
     const history = within(await screen.findByRole("list", { name: "Runs, newest first" }));
-    const row = within(await history.findByRole("article", { name: "Run run_inv8" }));
-    expect(row.getByText("Queued")).toBeDefined();
-    expect(row.getByRole("link", { name: "Run run_inv8" }).getAttribute("href")).toBe(`${RUN}/run_inv8`);
+    const row = await history.findByRole("link", { name: /Queued/ });
+    expect(row.getAttribute("href")).toBe(`${RUN}/run_inv8`);
     await app.user.selectOptions(screen.getByRole("combobox", { name: "Show" }), "Failed");
     expect(await screen.findByText("No runs yet.")).toBeDefined();
   });

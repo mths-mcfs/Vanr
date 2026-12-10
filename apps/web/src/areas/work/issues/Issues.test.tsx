@@ -3,6 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const ISSUES = "/workspace/workspace_birchwood/issues";
+const BOARD = `${ISSUES}?view=board`;
 
 /** The options a select offers, opened from the keyboard. */
 async function optionsOf(combobox: HTMLElement): Promise<string[]> {
@@ -17,12 +18,78 @@ const cardTitles = (region: HTMLElement) =>
   within(region)
     .queryAllByRole("listitem")
     .map((item) => within(item).getByRole("link").textContent);
+/** A group of the list, by its stage's label. */
+const group = (name: string) => screen.getByRole("list", { name });
+/** The numbers of the issues a group lists, in order: each row reads "#<number> <title>" first. */
+const rowNumbers = (list: HTMLElement) =>
+  within(list)
+    .queryAllByRole("link")
+    .map((link) => Number(/^#(\d+) /.exec(link.textContent ?? "")?.[1]));
+
+describe("the list", () => {
+  test("groups by stage, what moves first; the done ones fold away until asked for", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    await screen.findByRole("list", { name: "In progress" });
+    expect(screen.queryByRole("region", { name: /^To do/ }) === null).toBe(true);
+    expect(rowNumbers(group("In progress"))).toEqual([2]);
+    // Who it is with is the detail; the agent at work says so.
+    expect(within(group("In progress")).getByText("Ana Beatriz Souza · Scout at work")).toBeDefined();
+    const reprint = within(group("To do")).getByRole("link", { name: /^#1 Reprint the spring catalogue/ });
+    expect(within(reprint).getByText("Jonas Lind")).toBeDefined();
+    // A due date wins over the priority as the quiet value.
+    expect(within(reprint).getByText("Due Nov 11")).toBeDefined();
+    expect(rowNumbers(group("Done"))).toEqual([]);
+    await app.user.click(within(group("Done")).getByRole("button", { name: "Show 1 issue" }));
+    const archive = within(group("Done")).getByRole("link", { name: /^#3 Archive the old invoices/ });
+    expect(within(archive).getByText("Low")).toBeDefined();
+    await app.user.click(within(group("Done")).getByRole("button", { name: "Hide them" }));
+    expect(rowNumbers(group("Done"))).toEqual([]);
+  });
+
+  test("who it's with narrows the rows from the one menu; a search that finds nothing says so", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_jonas" });
+    await screen.findByRole("list", { name: "In progress" });
+    await app.user.click(screen.getByRole("button", { name: "All issues" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "With the agent" }));
+    expect(rowNumbers(group("In progress"))).toEqual([2]);
+    expect(screen.queryByRole("list", { name: "To do" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "All issues · With the agent" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Mine" }));
+    expect(rowNumbers(group("To do"))).toEqual([1]);
+    expect(screen.queryByRole("list", { name: "In progress" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "All issues · Mine" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Everyone" }));
+    await app.user.type(screen.getByRole("searchbox", { name: "Search issues" }), "pelican");
+    await app.advance(300);
+    expect(await screen.findByText("Nothing matches")).toBeDefined();
+    expect(app.server.calls.some((call) => call.method === "listIssues" && call.params.q === "pelican")).toBe(
+      true,
+    );
+  });
+
+  test("list and board are two views of the same issues, kept in the address", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    await screen.findByRole("list", { name: "In progress" });
+    // The other view is one item of the "more" menu, named after the view it opens.
+    const viewAs = async (item: string) => {
+      await app.user.click(screen.getByRole("button", { name: "More" }));
+      await app.user.click(await screen.findByRole("menuitem", { name: item }));
+    };
+    await viewAs("View as board");
+    expect(cardTitles(await screen.findByRole("region", { name: /^To do/ }))).toEqual([
+      "Reprint the spring catalogue",
+    ]);
+    expect(app.address()).toBe(`${ISSUES}?view=board`);
+    await viewAs("View as list");
+    expect(await screen.findByRole("list", { name: "To do" })).toBeDefined();
+    expect(app.address()).toBe(ISSUES);
+  });
+});
 
 describe("the board", () => {
   test("a column per open stage with its cards; the canceled column only on request", async () => {
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
-    await screen.findByRole("heading", { level: 1, name: "Issues" });
-    expect(screen.getByText("3 issues")).toBeDefined();
+    const app = await renderApp({ path: BOARD, signedInAs: "usr_ana" });
+    await screen.findByRole("region", { name: /^To do/ });
     expect(cardTitles(lane(/^To do/))).toEqual(["Reprint the spring catalogue"]);
     expect(cardTitles(lane(/^In progress/))).toEqual(["Draft the release notes"]);
     expect(within(lane(/^In review/)).getByText("Nothing here")).toBeDefined();
@@ -35,33 +102,13 @@ describe("the board", () => {
     // Delegated to Scout: the card names the agent and its session's state.
     expect(within(lane(/^In progress/)).getByText("Scout")).toBeDefined();
     expect(within(lane(/^In progress/)).getByText("Working")).toBeDefined();
-    await app.user.click(screen.getByRole("switch", { name: "Show canceled" }));
+    await app.user.click(screen.getByRole("button", { name: "All issues" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Show canceled" }));
     expect(screen.getByRole("region", { name: /^Canceled/ })).toBeDefined();
   });
 
-  test("who it's with narrows the cards; a search that finds nothing says so in the list", async () => {
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_jonas" });
-    await screen.findByRole("region", { name: /^To do/ });
-    await app.user.click(screen.getByRole("button", { name: "Agents" }));
-    expect(cardTitles(lane(/^To do/))).toEqual([]);
-    expect(cardTitles(lane(/^In progress/))).toEqual(["Draft the release notes"]);
-    await app.user.click(screen.getByRole("button", { name: "Mine" }));
-    expect(cardTitles(lane(/^To do/))).toEqual(["Reprint the spring catalogue"]);
-    expect(cardTitles(lane(/^In progress/))).toEqual([]);
-    await app.user.click(screen.getByRole("button", { name: "Everyone" }));
-    await app.user.click(screen.getByRole("tab", { name: "List" }));
-    const table = screen.getByRole("table", { name: "Issues" });
-    expect(within(table).getAllByRole("row")).toHaveLength(4);
-    await app.user.type(screen.getByRole("searchbox", { name: "Search issues" }), "pelican");
-    await app.advance(300);
-    expect(await screen.findByText("Nothing matches")).toBeDefined();
-    expect(app.server.calls.some((call) => call.method === "listIssues" && call.params.q === "pelican")).toBe(
-      true,
-    );
-  });
-
   test("Space picks a card up, the arrows carry it, Space drops it, and the server keeps it there", async () => {
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: BOARD, signedInAs: "usr_ana" });
     const grab = await screen.findByRole("button", { name: "Move #1" });
     await act(async () => grab.focus());
     // Focusing the grip selects the card; the selection doesn't take the focus from the grip.
@@ -94,7 +141,7 @@ describe("the board", () => {
   });
 
   test("Escape puts a carried card back without asking the server", async () => {
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: BOARD, signedInAs: "usr_ana" });
     const grab = await screen.findByRole("button", { name: "Move #1" });
     fireEvent.keyDown(grab, { key: "Enter" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
@@ -107,7 +154,7 @@ describe("the board", () => {
   test("a move the server refuses goes back, and a toast says why", async () => {
     const server = newServer();
     server.force("updateIssue", { kind: "error", status: 503, code: "unavailable" }, 4);
-    await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    await renderApp({ path: BOARD, signedInAs: "usr_ana", server });
     fireEvent.keyDown(await screen.findByRole("button", { name: "Move #1" }), { key: " " });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: " " });
@@ -122,7 +169,9 @@ describe("the issues' other states", () => {
     server.work.issues = [];
     await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
     expect(await screen.findByText("No issues yet")).toBeDefined();
-    expect(screen.getAllByRole("button", { name: "New issue" }).length).toBeGreaterThan(0);
+    // One way to add one: the screen's primary action, and nothing to narrow or switch yet.
+    expect(screen.getAllByRole("button", { name: "New issue" })).toHaveLength(1);
+    expect(screen.queryByRole("searchbox", { name: "Search issues" }) === null).toBe(true);
   });
 
   test("a list that did not load says so and loads again on retry", async () => {
@@ -131,7 +180,7 @@ describe("the issues' other states", () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
     expect(await screen.findByText("The issues could not be loaded")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("region", { name: /^To do/ })).toBeDefined();
+    expect(await screen.findByRole("list", { name: "To do" })).toBeDefined();
   });
 });
 
@@ -140,6 +189,8 @@ describe("a new issue", () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    // The title's count shows only near its limit.
+    expect(within(dialog).queryByText(/of 300 characters/) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Fix the guillotine");
     await app.user.click(within(dialog).getByRole("textbox", { name: "Description" }));
     await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done\n- ");
@@ -152,24 +203,15 @@ describe("a new issue", () => {
       ["Blade aligned", "Test cut done"],
       "none",
     ]);
-    await waitFor(() =>
-      expect(cardTitles(lane(/^To do/))).toEqual(["Fix the guillotine", "Reprint the spring catalogue"]),
-    );
+    await waitFor(() => expect(rowNumbers(group("To do"))).toEqual([4, 1]));
   });
 
-  test("the assignee is a person, only agents the person may set to work are offered, and no finished column", async () => {
-    const server = newServer();
-    const ledger = server.agents.find((agent) => agent.id === "agt_ledger");
-    if (ledger !== undefined) ledger.reachable = false;
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+  test("its settings are one group: a person as the assignee, the agent as one switch, no finished column", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
-    expect(await optionsOf(within(dialog).getByRole("combobox", { name: "Delegate to an agent" }))).toEqual([
-      "No agent",
-      "Scout (@scout)",
-      "Tally (@tally)",
-    ]);
-    await app.user.keyboard("{Escape}");
+    // No agent to pick among: the Principal Agent takes it, or nobody does.
+    expect(within(dialog).queryByRole("combobox", { name: "Delegate to an agent" }) === null).toBe(true);
     expect(await optionsOf(within(dialog).getByRole("combobox", { name: "Assignee" }))).toEqual([
       "Unassigned",
       "Ana Beatriz Souza (@ana)",
@@ -185,12 +227,32 @@ describe("a new issue", () => {
     ]);
     await app.user.keyboard("{Escape}");
     expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Oil the press");
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    expect(await screen.findByText("#4 created")).toBeDefined();
+    expect(app.server.work.issues.find((issue) => issue.number === 4)?.delegate).toEqual({
+      type: "agent",
+      id: "agt_scout",
+    });
+  });
+
+  test("the agent is not offered to someone who may not set it to work", async () => {
+    const server = newServer();
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    expect(within(dialog).getByRole("combobox", { name: "Priority" })).toBeDefined();
+    expect(within(dialog).queryByRole("switch") === null).toBe(true);
   });
 });
 
 describe("moving cards", () => {
   test("a card dragged with the mouse lands in the column it is dropped on", async () => {
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    const app = await renderApp({ path: BOARD, signedInAs: "usr_ana" });
     const card = within(await screen.findByRole("region", { name: /^To do/ })).getByRole("listitem");
     // The browser's drag data, as far as the board uses it.
     let data = "";
@@ -223,7 +285,7 @@ describe("moving cards", () => {
       (params) => params.issueId === first,
     );
     const held = server.hold("updateIssue");
-    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: BOARD, signedInAs: "usr_ana", server });
     for (const [number, way] of [
       [1, "ArrowRight"],
       [3, "ArrowLeft"],
@@ -242,7 +304,7 @@ describe("moving cards", () => {
   });
 
   test("a card put back with Escape keeps the focus on its move button", async () => {
-    await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
+    await renderApp({ path: BOARD, signedInAs: "usr_ana" });
     fireEvent.keyDown(await screen.findByRole("button", { name: "Move #1" }), { key: " " });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "Escape" });

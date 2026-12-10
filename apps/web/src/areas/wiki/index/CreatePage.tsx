@@ -46,7 +46,7 @@ export function CreatePageDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button

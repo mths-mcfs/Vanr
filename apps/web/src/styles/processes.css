@@ -2,9 +2,9 @@
  * The processes area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file
  * too).
  *
- * The list reads as cards, one per process. The editor is one column: the title and its actions, what keeps the
- * process from being published, then the view picked (a document of step cards, the flow canvas or the code).
- * A step waiting on a person, and the run waiting on one, carry the amber rail of every decision.
+ * The list reads as cards, one per process. The page of one process is groups of rows: who it is, its definition
+ * in the view picked (a document of rows, the flow canvas or the code), and its history; each step, the versions,
+ * the dry run and the runs open as sub-views. The run waiting on a person carries the amber rail of every decision.
  */
 @layer vanr.app {
   .processes__head {
@@ -61,9 +61,6 @@
   }
 
   .processes__list,
-  .processes__run-list,
-  .processes__steps,
-  .processes__plain,
   .processes__timeline {
     display: grid;
     gap: var(--vr-space-3);
@@ -73,8 +70,7 @@
   }
 
   .processes__row-card,
-  .processes__card,
-  .processes__run {
+  .processes__card {
     display: grid;
     gap: var(--vr-space-2);
     padding: var(--vr-space-4);
@@ -84,8 +80,7 @@
     box-shadow: var(--vr-shadow-card);
   }
 
-  .processes__row-head,
-  .processes__step-head {
+  .processes__row-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -140,8 +135,7 @@
     margin: 0;
   }
 
-  .processes__row,
-  .processes__mode-switch {
+  .processes__row {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
@@ -151,11 +145,7 @@
   .processes__form,
   .processes__document,
   .processes__drafter,
-  .processes__draft,
-  .processes__sim,
-  .processes__versions,
-  .processes__runs,
-  .processes__config {
+  .processes__draft {
     display: grid;
     gap: var(--vr-space-3);
   }
@@ -190,15 +180,6 @@
     font-size: 0.92em;
   }
 
-  .processes__entry {
-    padding: 0 var(--vr-space-2);
-    color: var(--vr-accent-fg);
-    background-color: var(--vr-accent-wash);
-    border-radius: var(--vr-radius-pill);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-  }
-
   .processes__ok {
     margin: 0;
     color: var(--vr-success-fg);
@@ -217,32 +198,32 @@
     color: var(--vr-danger-fg);
   }
 
-  .processes__summary {
-    margin-block: var(--vr-space-3);
-  }
-
-  .processes__modes {
-    display: grid;
-    gap: var(--vr-space-3);
-    margin-block: var(--vr-space-3);
+  /* The view switch: one compact control, the view shown raised on a sunken track. */
+  .processes__mode-switch {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    background-color: var(--vr-bg-sunken);
+    border-radius: var(--vr-radius-pill);
   }
 
   .processes__mode {
-    min-height: var(--vr-control-sm);
+    min-height: 1.75rem;
     padding: 0 var(--vr-space-3);
     color: var(--vr-fg-muted);
     background-color: transparent;
-    border: var(--vr-border) solid var(--vr-line-control);
+    border: 0;
     border-radius: var(--vr-radius-pill);
     font: inherit;
+    font-size: var(--vr-text-md);
     cursor: pointer;
   }
 
   .processes__mode[aria-pressed="true"] {
     color: var(--vr-fg);
-    background-color: var(--vr-bg-active);
-    border-color: var(--vr-fg);
-    font-weight: var(--vr-weight-strong);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    font-weight: var(--vr-weight-medium);
   }
 
   .processes__mode:disabled {
@@ -254,51 +235,35 @@
     outline: var(--vr-ring) solid var(--vr-focus);
   }
 
-  .processes__step[data-invalid] {
-    border-color: var(--vr-danger-fg);
-  }
-
-  .processes__step:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-  }
-
   .processes__step-n {
+    min-width: 1.25rem;
     color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    font-variant-numeric: tabular-nums;
   }
 
   .processes__step-tools {
-    display: flex;
+    display: inline-flex;
     gap: var(--vr-space-1);
-    margin-inline-start: auto;
-  }
-
-  .processes__reads,
-  .processes__next,
-  .processes__answers {
-    display: grid;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: var(--vr-space-3);
-    border: var(--vr-border) solid var(--vr-line);
-    border-radius: var(--vr-radius-2);
   }
 
   .processes__arrow {
     min-width: 8rem;
-  }
-
-  .processes__inline-drafter > summary {
-    cursor: pointer;
-    color: var(--vr-accent-fg);
+    font-size: var(--vr-text-md);
   }
 
   .processes__canvas {
-    min-height: 28rem;
+    min-height: 30rem;
   }
 
-  .processes__code {
-    display: grid;
-    gap: var(--vr-space-2);
+  /* The canvas fills its group: no frame of its own, its toolbar raised without an edge. */
+  .processes__flow .work-graph__frame {
+    border: 0;
+    border-radius: 0;
+  }
+
+  .processes__flow .work-graph__toolbar {
+    border-color: transparent;
   }
 
   .processes__code-label {
@@ -306,20 +271,193 @@
     font-weight: var(--vr-weight-medium);
   }
 
+  /* The editor runs edge to edge in its group, on a sunken band: no box around it. */
   .processes__code-editor {
-    padding: var(--vr-space-3);
+    padding: var(--vr-space-3) 1.125rem;
     background-color: var(--vr-bg-sunken);
-    border: var(--vr-border) solid var(--vr-line-control);
-    border-radius: var(--vr-radius-2);
   }
 
   .processes__code-editor:focus-within {
-    border-color: var(--vr-focus);
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: -2px;
   }
 
   .processes__code-verdict {
     margin: 0;
     color: var(--vr-fg);
+  }
+
+  /* The page of one process: the screen's actions, notes on the sheet, the head of the definition. */
+  .processes__bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    margin-block-end: var(--vr-space-4);
+  }
+
+  .processes__pending {
+    margin-inline-end: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+  }
+
+  .processes__notice,
+  .processes__empty {
+    margin: var(--vr-space-3) 4px 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .processes__notice[data-tone="warning"],
+  .processes__hint[data-tone="warning"] {
+    color: var(--vr-warning-fg);
+  }
+
+  .processes__definition-head,
+  .processes__runs-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+    margin: 2.125rem 0 0.625rem;
+  }
+
+  .processes--sub .processes__runs-head {
+    margin-block-start: 0;
+  }
+
+  .processes__definition-head > .vr-group-label,
+  .processes__runs-head > .vr-group-label {
+    margin: 0 4px;
+  }
+
+  .processes__stuck,
+  .processes__alert {
+    margin-block-end: var(--vr-space-3);
+  }
+
+  .processes__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin: 0 0 var(--vr-space-6) -2px;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    text-decoration: none;
+  }
+
+  .processes__back:hover {
+    color: var(--vr-fg);
+  }
+
+  /* Fields as rows of a group: each field, or a line of controls, one row. */
+  .processes__fields > .vr-field,
+  .processes__field-row {
+    margin: 0;
+    padding: 0.875rem 1.125rem;
+  }
+
+  .processes__trigger,
+  .processes__edge,
+  .processes__add-step {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-2) var(--vr-space-3);
+  }
+
+  .processes__trigger > .vr-field,
+  .processes__add-step > .vr-field {
+    flex: 1 1 14rem;
+  }
+
+  .processes__edge {
+    align-items: center;
+  }
+
+  .processes__edge > .vr-control {
+    flex: 1 1 10rem;
+    width: auto;
+  }
+
+  .processes__hint {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .processes__issues-row {
+    padding: var(--vr-space-3) 1.125rem;
+    font-size: var(--vr-text-md);
+  }
+
+  .processes__id-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--vr-text-md);
+  }
+
+  /* Lists of rows inside a group keep the group's hairline between their rows. */
+  .processes__step-rows,
+  .processes__edge-rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .processes__step-rows > li,
+  .processes__edge-rows > li {
+    position: relative;
+  }
+
+  .processes__step-rows > li + li::before,
+  .processes__edge-rows > li + li::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+    pointer-events: none;
+  }
+
+  .processes__picked {
+    background-color: var(--vr-bg-active);
+  }
+
+  /* Selects on the page of one process: a raised fill, like every text field. */
+  .processes--editor .processes__select,
+  .processes--sub .processes__select {
+    border-color: transparent;
+    box-shadow: var(--vr-shadow-card);
+  }
+
+  .processes--sub .processes__select--quiet {
+    min-height: 1.75rem;
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+  }
+
+  .processes__output {
+    margin: var(--vr-space-6) 4px 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+  }
+
+  .processes__output > summary {
+    cursor: pointer;
+  }
+
+  .processes__output > .processes__figure {
+    margin-block-start: var(--vr-space-3);
   }
 
   .processes__pre {
@@ -386,6 +524,19 @@
 
   .processes__table td[data-decision="ask"] {
     color: var(--vr-warning-fg);
+  }
+
+  .processes__table-group {
+    overflow-x: auto;
+  }
+
+  .processes__table-group .processes__table th,
+  .processes__table-group .processes__table td {
+    padding: var(--vr-space-3) 1.125rem;
+  }
+
+  .processes__table-group .processes__table tr:last-child td {
+    border-block-end: 0;
   }
 
   /* A run's page: groups of rows. Its one action and the "more" menu sit above the first group. */
@@ -459,10 +610,5 @@
     max-height: none;
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-  }
-
-  .processes__label {
-    color: var(--vr-fg-muted);
-    font-size: var(--vr-text-sm);
   }
 }

@@ -1,33 +1,35 @@
-// The workspace's mailboxes, for agents to read and send from: connected with an app password over IMAP
-// (with a provider's preset servers, or servers typed in), or with a sign-in on a hosted provider. Each
-// mailbox says which of its actions agents may take freely, only after a person approves, or not at all.
-// Which agents reach a mailbox, and how far, is set on each agent. A password is never shown back.
+// The workspace's mailboxes, for the agent to read and send from: connected with an app password over
+// IMAP (with a provider's preset servers, or servers typed in), or with a sign-in on a hosted provider.
+// Each mailbox says which of its actions the agent may take freely, only after a person approves, or not
+// at all. A password is never shown back: its row only says whether the mail server still takes it.
 import { isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { MailAccount, MailProviders } from "@vanr/contract";
 import {
   Button,
   Callout,
-  Chip,
   ConfirmDialog,
   Dialog,
   DialogContent,
-  EmptyState,
   Field,
-  Icon,
+  Group,
+  GroupActions,
+  IdentityRow,
   Input,
+  Row,
   Select,
   SelectItem,
 } from "@vanr/ui";
-import { Plus } from "lucide-react";
+import { Mail } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
 import {
-  Block,
   isLost,
   leaveFor,
+  MarkTile,
+  type Part,
   PartError,
   PartLoading,
   portOf,
@@ -59,11 +61,11 @@ const RULES = ["free", "ask", "off"] as const satisfies readonly Rule[];
 const HOSTED = { gmail: "Gmail", outlook: "Outlook" } as const;
 const READS = ["listMailAccounts"] as const;
 
-export function MailAccounts({ workspaceId }: { workspaceId: string }) {
+export function useMailAccounts(workspaceId: string, offersId: string): Part {
   const t = useMessages("control");
   const outcome = useOutcome();
   const latch = useLatch();
-  const focus = useReturnFocus();
+  const focus = useReturnFocus(offersId);
   const forget = useForgetOnLoss(workspaceId, READS);
   const accounts = useApiQuery("listMailAccounts", { workspaceId });
   const [adding, setAdding] = useState(false);
@@ -80,82 +82,13 @@ export function MailAccounts({ workspaceId }: { workspaceId: string }) {
     if (lost) setEditing(null);
   }, [lost]);
   const open = lost ? undefined : accounts.data?.find((each) => each.id === editing);
+  const edit = (account: MailAccount) => {
+    focus.remember();
+    setEditing(account.id);
+  };
 
-  let body: ReactNode;
-  if (accounts.isPending) body = <PartLoading />;
-  else if (accounts.isError)
-    body = (
-      <PartError title={t("box.failed")} error={accounts.error} onRetry={() => void accounts.refetch()} />
-    );
-  else if (accounts.data.length === 0)
-    body = <EmptyState title={t("box.none")} description={t("box.noneBody")} />;
-  else
-    body = (
-      <ul className="wire-list" aria-label={t("box.title")}>
-        {accounts.data.map((account) => {
-          const reaching = account.agents.filter((each) => each.level !== "none").length;
-          return (
-            <li key={account.id} className="wire-row" data-state={account.status}>
-              <div className="wire-row__who">
-                <span className="wire-row__name">{account.label}</span>
-                <span className="wire-row__address">{account.address}</span>
-                {account.status === "reauth_required" && (
-                  <span className="wire-row__note">{t("box.reauthBody")}</span>
-                )}
-              </div>
-              <div className="wire-row__chips">
-                <Chip className={account.status === "active" ? "wire-chip--live" : "wire-chip--attention"}>
-                  {t(`box.status.${account.status}`)}
-                </Chip>
-                <Chip>{reaching === 0 ? t("wire.noAgents") : t("wire.agentCount", { count: reaching })}</Chip>
-              </div>
-              <div className="wire-row__actions">
-                <Button
-                  size="sm"
-                  variant={account.status === "reauth_required" ? "primary" : "secondary"}
-                  aria-label={t("box.editNamed", { address: account.address })}
-                  onClick={() => {
-                    focus.remember();
-                    setEditing(account.id);
-                  }}
-                >
-                  {t(account.status === "reauth_required" ? "box.renew" : "wire.edit")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t("box.disconnectNamed", { address: account.address })}
-                  onClick={() => {
-                    focus.remember();
-                    setRemoving(account);
-                  }}
-                >
-                  {t("svc.disconnect")}
-                </Button>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    );
-
-  return (
-    <Block
-      title={t("box.title")}
-      lead={t("box.lead")}
-      action={
-        <Button
-          icon={<Icon icon={Plus} />}
-          onClick={() => {
-            focus.remember();
-            setAdding(true);
-          }}
-        >
-          {t("box.add")}
-        </Button>
-      }
-    >
-      {body}
+  const overlays = (
+    <>
       {adding && (
         <AddMailbox
           key={workspaceId}
@@ -203,8 +136,99 @@ export function MailAccounts({ workspaceId }: { workspaceId: string }) {
           );
         }}
       />
-    </Block>
+    </>
   );
+
+  if (accounts.isPending) return { kind: "mail", pending: true, groups: null, offers: [], overlays };
+  if (accounts.isError)
+    return {
+      kind: "mail",
+      pending: false,
+      groups: (
+        <PartError title={t("box.failed")} error={accounts.error} onRetry={() => void accounts.refetch()} />
+      ),
+      offers: [],
+      overlays,
+    };
+
+  const groups = accounts.data.map((account) => {
+    const refused = account.status === "reauth_required";
+    const rules = RULES.map((rule) => ({
+      rule,
+      count: MAIL_ACTIONS.filter((action) => ruleOf(account, action) === rule).length,
+    })).filter((each) => each.count > 0);
+    return (
+      <Group key={account.id} role="group" aria-label={account.address}>
+        <IdentityRow
+          tile={<MarkTile icon={Mail} />}
+          name={account.label}
+          nameAs="h3"
+          description={account.label === account.address ? t("box.gives") : account.address}
+          value={t(`box.status.${account.status}`)}
+          valueTone={refused ? "decision" : "muted"}
+        />
+        <Row
+          kind="property"
+          title={t("box.rules")}
+          value={rules.map((each) => t(`box.summary.${each.rule}`, { count: each.count })).join(" · ")}
+          trailing="chevron"
+          onClick={() => edit(account)}
+        />
+        {account.via === "imap" ? (
+          <Row
+            kind="property"
+            title={t("conn.password")}
+            value={t(refused ? "conn.passwordRefused" : "conn.passwordSaved")}
+            valueTone={refused ? "decision" : "muted"}
+            trailing="chevron"
+            onClick={() => edit(account)}
+          />
+        ) : (
+          <Row
+            kind="property"
+            title={t("box.via")}
+            value={Object.entries(HOSTED).find(([id]) => id === account.provider)?.[1] ?? account.provider}
+          />
+        )}
+        <GroupActions>
+          <Button
+            variant="quiet"
+            aria-label={t("box.disconnectNamed", { address: account.address })}
+            onClick={() => {
+              focus.remember();
+              setRemoving(account);
+            }}
+          >
+            {t("svc.disconnect")}
+          </Button>
+        </GroupActions>
+      </Group>
+    );
+  });
+
+  const offers = [
+    <Row
+      key="mailbox"
+      leading={<MarkTile icon={Mail} size="sm" />}
+      title={t("box.offerTitle")}
+      detail={t("box.offerDetail")}
+      trailing={
+        <Button
+          size="sm"
+          variant="quiet"
+          aria-label={t("conn.connectNamed", { name: t("box.offerTitle") })}
+          onClick={() => {
+            focus.remember();
+            setAdding(true);
+          }}
+        >
+          {t("svc.connect")}
+        </Button>
+      }
+    />,
+  ];
+
+  return { kind: "mail", pending: false, groups, offers, overlays };
 }
 
 type Servers = { imapHost: string; imapPort: string; smtpHost: string; smtpPort: string };
@@ -629,7 +653,6 @@ function EditMailbox({
                 <li key={action} className="wire-rules__row">
                   <span>{t(`box.action.${action}`)}</span>
                   <Select
-                    size="sm"
                     value={ruleNow(action)}
                     disabled={save.isPending}
                     aria-label={t("box.ruleFor", { action: t(`box.action.${action}`) })}

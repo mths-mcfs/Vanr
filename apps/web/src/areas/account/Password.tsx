@@ -1,5 +1,5 @@
 import { isApiError } from "@vanr/client";
-import { Button, Field, Input } from "@vanr/ui";
+import { Field, Input } from "@vanr/ui";
 import { useState } from "react";
 import { z } from "zod";
 import { useAuth } from "../../api/index.ts";
@@ -14,6 +14,7 @@ import {
   emailProblem,
   newPasswordProblem,
   PASSWORD_MAX,
+  PrimaryAction,
   ServerProblem,
   useSubmit,
 } from "./shared.tsx";
@@ -39,7 +40,7 @@ export function ForgotPasswordScreen() {
     setSentTo(email.trim());
   });
   const back = (
-    <AppLink className="app-link" route="login" params={{}}>
+    <AppLink className="account__link" route="login" params={{}}>
       {t("forgot.back")}
     </AppLink>
   );
@@ -48,12 +49,12 @@ export function ForgotPasswordScreen() {
       <AccountPage
         title={t("forgot.sent.title")}
         why={t("forgot.sent.body", { email: sentTo })}
-        footer={back}
+        after={back}
       />
     );
   }
   return (
-    <AccountPage title={t("forgot.title")} why={t("forgot.why")} footer={back}>
+    <AccountPage title={t("forgot.title")} after={back}>
       <AccountForm
         onSubmit={() => {
           setChecked(true);
@@ -75,11 +76,9 @@ export function ForgotPasswordScreen() {
           />
         </Field>
         <ServerProblem error={submit.error} waitUntil={submit.waitUntil} onRetry={() => void submit.run()} />
-        <div className="acct__actions">
-          <Button type="submit" variant="primary" size="lg" loading={submit.busy}>
-            {t("forgot.submit")}
-          </Button>
-        </div>
+        <PrimaryAction type="submit" loading={submit.busy}>
+          {t("forgot.submit")}
+        </PrimaryAction>
       </AccountForm>
     </AccountPage>
   );
@@ -105,13 +104,15 @@ export function ResetPasswordScreen() {
   const spent = isApiError(submit.error) && submit.error.rawCode === "invalid_token";
   if (token === undefined || spent) {
     return (
-      <AccountPage title={t("reset.invalid.title")} why={t("reset.invalid.body")}>
-        <p>
-          <AppLink className="app-link" route="forgotPassword" params={{}}>
+      <AccountPage
+        title={t("reset.invalid.title")}
+        why={t("reset.invalid.body")}
+        after={
+          <AppLink className="account__link" route="forgotPassword" params={{}}>
             {t("reset.invalid.action")}
           </AppLink>
-        </p>
-      </AccountPage>
+        }
+      />
     );
   }
   return (
@@ -138,11 +139,9 @@ export function ResetPasswordScreen() {
           />
         </Field>
         <ServerProblem error={submit.error} waitUntil={submit.waitUntil} onRetry={() => void submit.run()} />
-        <div className="acct__actions">
-          <Button type="submit" variant="primary" size="lg" loading={submit.busy}>
-            {t("reset.submit")}
-          </Button>
-        </div>
+        <PrimaryAction type="submit" loading={submit.busy}>
+          {t("reset.submit")}
+        </PrimaryAction>
       </AccountForm>
     </AccountPage>
   );

@@ -172,7 +172,7 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await signIn(owner);
   await page.goto(wsHome);
   await expect(page.getByRole("heading", { level: 1, name: owner.workspace.name })).toBeVisible();
-  await expect(page.getByRole("link", { name: /general/ })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: t("shell", "nav.label") })).toBeVisible();
 
   // 1. Navigation chords g w / g f / g a / g c / g h land on the real routes.
   await page.keyboard.press("g");
@@ -214,16 +214,7 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await page.keyboard.press("Escape");
   await expect(shortcutsDialog).toBeHidden();
 
-  // 3. Fuzzy + accent-folded Mod+K search across open tabs and agents.
-  // Visit the accented wiki page first so it becomes an open tab in TabStore, then return home.
-  const wikiEditor = page.getByRole("textbox", {
-    name: t("wiki", "page.editor", { title: "Ações da semana" }),
-  });
-  await page.goto(`${wsHome}/wiki/${wikiSlug}`);
-  await expect(wikiEditor).toBeVisible();
-  await page.goto(wsHome);
-  await expect(page.getByRole("heading", { level: 1, name: owner.workspace.name })).toBeVisible();
-
+  // 3. Fuzzy + accent-folded Mod+K search across channels and agents.
   await page.keyboard.press("ControlOrMeta+k");
   const combobox = page.getByRole("combobox", { name: t("shell", "palette.title") });
   await expect(combobox).toBeVisible();
@@ -233,16 +224,11 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   // The Principal Agent's direct message is its own place.
   await expect(page).toHaveURL(new RegExp(`${wsHome}/agent$`));
 
-  // Jump back to the open accented wiki page tab via accent-folded query `acoes`.
-  await page.keyboard.press("ControlOrMeta+k");
-  await expect(combobox).toBeVisible();
-  await combobox.fill("acoes");
-  await expect(page.getByRole("option", { name: "Ações da semana" })).toBeVisible();
-  await page.keyboard.press("Enter");
-  await expect(combobox).toBeHidden();
-  await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki/${wikiSlug}$`));
-
   // 4. Typing g, h, ? and pressing Mod+B inside real Milkdown wiki editor must stay 100% untouched.
+  const wikiEditor = page.getByRole("textbox", {
+    name: t("wiki", "page.editor", { title: "Ações da semana" }),
+  });
+  await page.goto(`${wsHome}/wiki/${wikiSlug}`);
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
@@ -255,7 +241,8 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await page.keyboard.type("strong");
   await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki/${wikiSlug}$`));
   await expect(shortcutsDialog).toBeHidden();
-  await expect(page.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
+  // Mod+B in the editor made the text bold; the column beside the sheet stayed where it was.
+  await expect(page.getByRole("complementary", { name: t("shell", "sidebar.label") })).toBeVisible();
   await expect(wikiEditor).toContainText("gh?");
   await expect(wikiEditor.locator("strong")).toContainText("strong");
 

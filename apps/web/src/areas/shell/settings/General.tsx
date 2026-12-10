@@ -1,19 +1,23 @@
 // The workspace's name, the context its agents read and its time zone, and the approval reviewer.
-// Every member can read them; only someone who may configure the workspace can change them.
+// Every member can read them; only someone who may configure the workspace can change them. Each
+// value is a row that opens its own small editor.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WorkspaceSettings } from "@vanr/contract";
-import { Button, Callout, Field, Input, Surface, Switch, Textarea } from "@vanr/ui";
-import { type FormEvent, useState } from "react";
+import { Field, Group, IdentityRow, Input, Row, SwitchRow, Textarea } from "@vanr/ui";
+import { useId, useRef, useState } from "react";
 import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import {
+  EditDialog,
   isTimeZone,
   SectionError,
   SectionLoading,
   timeZones,
   useOutcome,
   useWorkspaceAccess,
+  useWorkspaceSummary,
+  WorkspaceTile,
 } from "./shared.tsx";
 
 // The server's limits (routes/workspaces.ts).
@@ -23,7 +27,7 @@ const TIMEZONE_MAX = 64;
 /** The context shows how much is left once it is this close to the limit. */
 const CONTEXT_WARN = Math.floor(CONTEXT_MAX * 0.8);
 
-type Draft = Pick<WorkspaceSettings, "name" | "context" | "timezone">;
+type Key = "name" | "context" | "timezone";
 
 export function GeneralSection() {
   const t = useMessages("settings");
@@ -43,14 +47,18 @@ export function GeneralSection() {
   const editable = may("configure");
   return (
     <>
-      {!editable && <p className="page__muted">{t("general.readOnly")}</p>}
-      <WorkspaceForm workspaceId={workspaceId} saved={settings.data} editable={editable} />
+      <Workspace workspaceId={workspaceId} saved={settings.data} editable={editable} />
       <Reviewer workspaceId={workspaceId} on={settings.data.approvalReviewer} editable={editable} />
     </>
   );
 }
 
-function WorkspaceForm({
+/** The first line of the context, for its row. */
+function firstLine(text: string): string {
+  return text.trim().split("\n")[0] ?? "";
+}
+
+function Workspace({
   workspaceId,
   saved,
   editable,
@@ -60,109 +68,158 @@ function WorkspaceForm({
   editable: boolean;
 }) {
   const t = useMessages("settings");
+  const { role } = useWorkspaceAccess();
+  const { logo } = useWorkspaceSummary();
+  const [editing, setEditing] = useState<Key | null>(null);
+  const open = (key: Key) => (editable ? () => setEditing(key) : undefined);
+  const context = firstLine(saved.context);
+  return (
+    <Group>
+      <IdentityRow
+        tile={<WorkspaceTile name={saved.name} logo={logo} />}
+        name={saved.name}
+        nameAs="h3"
+        description={editable ? t(`general.you.${role}`) : t("general.readOnly")}
+        onClick={open("name")}
+        trailing={editable ? "chevron" : undefined}
+      />
+      <Row
+        kind="property"
+        title={t("general.context")}
+        detail={context === "" ? t("general.contextEmpty") : context}
+        // Someone who may only read opens it too: the row shows the first line, the dialog the rest.
+        onClick={() => setEditing("context")}
+        trailing="chevron"
+      />
+      <Row
+        kind="property"
+        title={t("general.timezone")}
+        value={saved.timezone}
+        onClick={open("timezone")}
+        trailing={editable ? "chevron" : undefined}
+      />
+      {editing !== null && (
+        <Editor
+          key={editing}
+          field={editing}
+          workspaceId={workspaceId}
+          saved={saved}
+          editable={editable}
+          onClose={() => setEditing(null)}
+        />
+      )}
+    </Group>
+  );
+}
+
+/** One value's editor. A change typed while the save is on its way keeps the dialog open with it. */
+function Editor({
+  field,
+  workspaceId,
+  saved,
+  editable,
+  onClose,
+}: {
+  field: Key;
+  workspaceId: string;
+  saved: WorkspaceSettings;
+  editable: boolean;
+  onClose: () => void;
+}) {
+  const t = useMessages("settings");
   const { session } = useRuntime();
   const outcome = useOutcome();
   const describe = useErrorMessage("settings");
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [value, setValue] = useState(saved[field]);
+  const latest = useRef(value);
+  latest.current = value;
   const save = useApiMutation("updateSettings", {
     invalidates: () => [
       { method: "getSettings", args: { workspaceId } },
       { method: "getWorkspace", args: { workspaceId } },
     ],
   });
-  const value: Draft = draft ?? { name: saved.name, context: saved.context, timezone: saved.timezone };
-  const nameError = value.name.trim() === "" ? t("general.nameRequired") : undefined;
-  const timezoneError = isTimeZone(value.timezone) ? undefined : t("general.timezoneInvalid");
-  const contextLeft = CONTEXT_MAX - value.context.length;
+  const error =
+    field === "name" && value.trim() === ""
+      ? t("general.nameRequired")
+      : field === "timezone" && !isTimeZone(value)
+        ? t("general.timezoneInvalid")
+        : undefined;
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (draft === null || nameError !== undefined || timezoneError !== undefined) return;
-    const sent = draft;
+  const submit = () => {
+    const typed = value;
+    const sent = field === "name" ? value.trim() : value;
+    const body =
+      field === "name" ? { name: sent } : field === "context" ? { context: sent } : { timezone: sent };
     save.mutate(
-      { workspaceId, body: { ...draft, name: draft.name.trim() } },
+      { workspaceId, body },
       {
         onSuccess: async () => {
-          // An edit made while this was saving stays a draft.
-          setDraft((current) => (current === sent ? null : current));
           // The frame shows the workspace's name from the session.
-          if (draft.name.trim() !== saved.name) await session.load(true);
+          if (field === "name" && sent !== saved.name) await session.load(true);
           outcome.done(t("general.saved"));
+          // What was typed while this was saving stays open, to be saved in turn.
+          if (latest.current === typed) onClose();
         },
       },
     );
   };
 
   return (
-    <Surface variant="card" className="section-card">
-      <form className="section-form" onSubmit={submit} aria-label={t("general.formLabel")} noValidate>
-        <Field label={t("general.name")} error={editable ? nameError : undefined}>
-          <Input
-            value={value.name}
-            maxLength={NAME_MAX}
-            readOnly={!editable}
-            onChange={(event) => setDraft({ ...value, name: event.target.value })}
-          />
+    <EditDialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      title={t(`general.edit.${field}`)}
+      size={field === "context" ? "lg" : "sm"}
+      {...(editable && { onSubmit: submit })}
+      saving={save.isPending}
+      invalid={error !== undefined || value === saved[field]}
+      error={save.isError ? { title: t("general.saveFailed"), body: describe(save.error) } : undefined}
+    >
+      {field === "name" && (
+        <Field label={t("general.name")} error={error}>
+          <Input value={value} maxLength={NAME_MAX} onChange={(event) => setValue(event.target.value)} />
         </Field>
+      )}
+      {field === "context" && (
         <Field
           label={t("general.context")}
           hint={
-            value.context.length >= CONTEXT_WARN
-              ? t("general.contextLeft", { count: contextLeft })
+            value.length >= CONTEXT_WARN
+              ? t("general.contextLeft", { count: CONTEXT_MAX - value.length })
               : t("general.contextHint")
           }
         >
           <Textarea
-            rows={6}
-            value={value.context}
+            rows={12}
+            value={value}
             maxLength={CONTEXT_MAX}
             readOnly={!editable}
-            onChange={(event) => setDraft({ ...value, context: event.target.value })}
+            onChange={(event) => setValue(event.target.value)}
           />
         </Field>
-        <Field
-          label={t("general.timezone")}
-          hint={t("general.timezoneHint")}
-          error={editable ? timezoneError : undefined}
-        >
-          <Input
-            value={value.timezone}
-            maxLength={TIMEZONE_MAX}
-            readOnly={!editable}
-            autoComplete="off"
-            list={editable ? "settings-time-zones" : undefined}
-            onChange={(event) => setDraft({ ...value, timezone: event.target.value })}
-          />
-        </Field>
-        {editable && (
+      )}
+      {field === "timezone" && (
+        <>
+          <Field label={t("general.timezone")} hint={t("general.timezoneHint")} error={error}>
+            <Input
+              value={value}
+              maxLength={TIMEZONE_MAX}
+              autoComplete="off"
+              list="settings-time-zones"
+              onChange={(event) => setValue(event.target.value)}
+            />
+          </Field>
           <datalist id="settings-time-zones">
             {timeZones().map((zone) => (
               <option key={zone} value={zone} />
             ))}
           </datalist>
-        )}
-        {save.isError && (
-          <Callout tone="danger" role="alert" title={t("general.saveFailed")}>
-            {describe(save.error)}
-          </Callout>
-        )}
-        {editable && draft !== null && (
-          <div className="section-form__actions">
-            <Button variant="ghost" onClick={() => setDraft(null)}>
-              {t("action.discard")}
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              loading={save.isPending}
-              disabled={nameError !== undefined || timezoneError !== undefined}
-            >
-              {t("action.save")}
-            </Button>
-          </div>
-        )}
-      </form>
-    </Surface>
+        </>
+      )}
+    </EditDialog>
   );
 }
 
@@ -170,26 +227,32 @@ function WorkspaceForm({
 function Reviewer({ workspaceId, on, editable }: { workspaceId: string; on: boolean; editable: boolean }) {
   const t = useMessages("settings");
   const outcome = useOutcome();
+  const hint = useId();
   const save = useApiMutation("updateSettings", {
     invalidates: () => [{ method: "getSettings", args: { workspaceId } }],
   });
   return (
-    <Surface variant="card" className="section-card">
-      <Switch
-        label={t("general.reviewer")}
-        hint={t("general.reviewerHint")}
-        checked={on}
-        disabled={!editable || save.isPending}
-        onCheckedChange={(next) =>
-          save.mutate(
-            { workspaceId, body: { approvalReviewer: next } },
-            {
-              onSuccess: () => outcome.done(t(next ? "general.reviewerOn" : "general.reviewerOff")),
-              onError: outcome.failed,
-            },
-          )
-        }
-      />
-    </Surface>
+    <>
+      <Group label={t("general.approvals")}>
+        <SwitchRow
+          title={t("general.reviewer")}
+          aria-describedby={hint}
+          checked={on}
+          disabled={!editable || save.isPending}
+          onCheckedChange={(next) =>
+            save.mutate(
+              { workspaceId, body: { approvalReviewer: next } },
+              {
+                onSuccess: () => outcome.done(t(next ? "general.reviewerOn" : "general.reviewerOff")),
+                onError: outcome.failed,
+              },
+            )
+          }
+        />
+      </Group>
+      <p className="settings-note" id={hint}>
+        {t("general.reviewerHint")}
+      </p>
+    </>
   );
 }

@@ -1,22 +1,15 @@
-// What was said, round by round, and the person's part in it. On their turn they give an answer, how
+// What was said, a group per round, and the person's part in it. On their turn they give an answer, how
 // sure they are and their argument, or skip the round; otherwise they may comment, which never counts as
-// a position. Nothing can be posted once the debate has closed or while its synthesis is being written.
+// a position. The page offers neither once the debate has closed or while its synthesis is being written.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateEvidenceCheck, DebatePost } from "@vanr/contract";
-import { AgentSigil, Avatar, Button, Callout, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem, Textarea } from "@vanr/ui";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSpeaker } from "./Positions.tsx";
-import { SectorMark } from "./parts.tsx";
-import {
-  type Directory,
-  debateKeys,
-  isFinished,
-  useDebateOutcome,
-  useLatchedMutation,
-  useMe,
-} from "./shared.tsx";
+import { SeatFace, TextRow } from "./parts.tsx";
+import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useMe } from "./shared.tsx";
 
 /** The server's limits on a post. */
 export const POST_MAX = 20_000;
@@ -24,54 +17,30 @@ export const ANSWER_MAX = 200;
 const CONFIDENCES = [20, 40, 60, 80, 100] as const;
 const NO_CONFIDENCE = "none";
 
-export function Talk({
-  workspaceId,
-  debate,
-  directory,
-  posts,
-}: {
-  workspaceId: string;
-  debate: DebateDetail;
-  directory: Directory;
-  posts: DebatePost[];
-}) {
+export function Talk({ directory, posts }: { directory: Directory; posts: DebatePost[] }) {
   const t = useMessages("debates");
   const rounds = [...new Set(posts.map((post) => post.round))].sort((a, b) => a - b);
-  const open = !isFinished(debate) && debate.status === "open" && debate.phase !== "concluding";
+  if (rounds.length === 0) return null;
   return (
-    <>
-      {rounds.length > 0 && (
-        <section className="debate-section" aria-labelledby="debate-talk">
-          <h2 className="debate-section__title" id="debate-talk">
-            {t("talk.title")}
-          </h2>
-          {rounds.map((round) => {
-            const name = round === 0 ? t("pos.opening") : t("pos.round", { round });
-            return (
-              <section key={round} className="debate-round" aria-label={name}>
-                <h3 className="debate-round__title">{name}</h3>
-                <ol className="debate-posts">
-                  {posts
-                    .filter((post) => post.round === round)
-                    .map((post) => (
-                      <Post key={post.id} post={post} directory={directory} />
-                    ))}
-                </ol>
-              </section>
-            );
-          })}
-        </section>
-      )}
-      {open ? (
-        <Composer workspaceId={workspaceId} debate={debate} />
-      ) : (
-        isFinished(debate) && <p className="debate-section__note">{t("page.ended")}</p>
-      )}
-    </>
+    <section className="debate-talk" aria-label={t("talk.title")}>
+      {rounds.map((round) => (
+        <Group
+          key={round}
+          className="debate-posts"
+          label={round === 0 ? t("pos.opening") : t("pos.round", { round })}
+        >
+          {posts
+            .filter((post) => post.round === round)
+            .map((post) => (
+              <Post key={post.id} post={post} directory={directory} />
+            ))}
+        </Group>
+      ))}
+    </section>
   );
 }
 
-/** Who spoke: their face, or the letter an agent speaks under while the debate is blind. */
+/** Who spoke: their face, or the letter an agent or a sector speaks under while the debate is blind. */
 function Face({ post, directory }: { post: DebatePost; directory: Directory }) {
   if (post.author === null)
     return (
@@ -79,13 +48,7 @@ function Face({ post, directory }: { post: DebatePost; directory: Directory }) {
         {post.pseudonym ?? "?"}
       </span>
     );
-  const name = directory.name(post.author);
-  if (post.author.type === "sector") return <SectorMark />;
-  return post.author.type === "agent" ? (
-    <AgentSigil agentId={post.author.id} name={name} aria-hidden="true" />
-  ) : (
-    <Avatar name={name} aria-hidden="true" />
-  );
+  return <SeatFace seat={post.author} directory={directory} />;
 }
 
 function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
@@ -98,12 +61,17 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
       ? t(`talk.kind.${post.kind}`)
       : null;
   return (
-    <li id={`debate-post-${post.id}`} className="debate-post" data-kind={post.kind}>
+    <article
+      id={`debate-post-${post.id}`}
+      className="debate-post"
+      data-kind={post.kind}
+      aria-label={speaker(post)}
+    >
       <Face post={post} directory={directory} />
-      <article aria-label={speaker(post)}>
+      <div className="debate-post__main">
         <header className="debate-post__head">
           <strong>{speaker(post)}</strong>
-          {kind !== null && <span className="debate-post__kind">{kind}</span>}
+          {kind !== null && <span>{kind}</span>}
           {claim !== null && (
             <span className="debate-post__answer">{t("talk.answer", { answer: claim.answer })}</span>
           )}
@@ -124,8 +92,8 @@ function Post({ post, directory }: { post: DebatePost; directory: Directory }) {
             </ul>
           </div>
         )}
-      </article>
-    </li>
+      </div>
+    </article>
   );
 }
 
@@ -163,7 +131,7 @@ function Checks({ post }: { post: DebatePost }) {
   );
 }
 
-function Composer({ workspaceId, debate }: { workspaceId: string; debate: DebateDetail }) {
+export function Composer({ workspaceId, debate }: { workspaceId: string; debate: DebateDetail }) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
   const outcome = useDebateOutcome(workspaceId, debate.id);
@@ -213,46 +181,51 @@ function Composer({ workspaceId, debate }: { workspaceId: string; debate: Debate
       },
     );
   };
-  return (
-    <section className="debate-composer" aria-label={myTurn ? t("turn.title") : t("comment.text")}>
-      {myTurn && (
-        <Callout tone="decision" title={t("turn.title")}>
-          {t("turn.body")}
-        </Callout>
-      )}
-      {notice !== null && (
-        <Callout tone="warning" role="status">
-          {notice}
-        </Callout>
-      )}
-      <form
-        className="debate-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          send();
-        }}
+  const answerField =
+    debate.options.length > 0 ? (
+      <Select
+        aria-label={t("turn.answer")}
+        value={answer}
+        onValueChange={setAnswer}
+        placeholder={t("turn.answer.pick")}
       >
+        {debate.options.map((option) => (
+          <SelectItem key={option} value={option}>
+            {option}
+          </SelectItem>
+        ))}
+      </Select>
+    ) : (
+      <Input
+        aria-label={t("turn.answer")}
+        value={answer}
+        maxLength={ANSWER_MAX}
+        onChange={(event) => setAnswer(event.target.value)}
+      />
+    );
+  return (
+    <form
+      className="debate-composer"
+      aria-label={myTurn ? t("turn.title") : t("comment.text")}
+      onSubmit={(event) => {
+        event.preventDefault();
+        send();
+      }}
+    >
+      <Group label={myTurn ? t("turn.title") : undefined}>
+        {myTurn && <TextRow tone="muted">{t("turn.body")}</TextRow>}
+        {notice !== null && (
+          <TextRow tone="danger" role="status">
+            {notice}
+          </TextRow>
+        )}
+        {myTurn && <Row kind="property" title={t("turn.answer")} value={answerField} />}
         {myTurn && (
-          <div className="debate-form__row">
-            <Field label={t("turn.answer")}>
-              {debate.options.length > 0 ? (
-                <Select value={answer} onValueChange={setAnswer} placeholder={t("turn.answer.pick")}>
-                  {debate.options.map((option) => (
-                    <SelectItem key={option} value={option}>
-                      {option}
-                    </SelectItem>
-                  ))}
-                </Select>
-              ) : (
-                <Input
-                  value={answer}
-                  maxLength={ANSWER_MAX}
-                  onChange={(event) => setAnswer(event.target.value)}
-                />
-              )}
-            </Field>
-            <Field label={t("turn.confidence")}>
-              <Select value={confidence} onValueChange={setConfidence}>
+          <Row
+            kind="property"
+            title={t("turn.confidence")}
+            value={
+              <Select aria-label={t("turn.confidence")} value={confidence} onValueChange={setConfidence}>
                 <SelectItem value={NO_CONFIDENCE}>{t("turn.confidence.none")}</SelectItem>
                 {CONFIDENCES.map((value) => (
                   <SelectItem key={value} value={String(value)}>
@@ -260,24 +233,26 @@ function Composer({ workspaceId, debate }: { workspaceId: string; debate: Debate
                   </SelectItem>
                 ))}
               </Select>
-            </Field>
-          </div>
-        )}
-        <Field
-          label={myTurn ? t("turn.text") : t("comment.text")}
-          hint={myTurn ? undefined : t("comment.hint")}
-        >
-          <Textarea
-            rows={4}
-            value={text}
-            maxLength={POST_MAX}
-            onChange={(event) => setText(event.target.value)}
+            }
           />
-        </Field>
-        <div className="debate-composer__actions">
+        )}
+        <div className="debate-field">
+          <Field
+            label={myTurn ? t("turn.text") : t("comment.text")}
+            hint={myTurn ? undefined : t("comment.hint")}
+          >
+            <Textarea
+              rows={4}
+              value={text}
+              maxLength={POST_MAX}
+              onChange={(event) => setText(event.target.value)}
+            />
+          </Field>
+        </div>
+        <GroupActions>
           {myTurn && (
             <Button
-              variant="ghost"
+              variant="quiet"
               loading={skip.isPending}
               disabled={busy}
               onClick={() =>
@@ -298,8 +273,8 @@ function Composer({ workspaceId, debate }: { workspaceId: string; debate: Debate
           >
             {myTurn ? t("turn.send") : t("comment.send")}
           </Button>
-        </div>
-      </form>
-    </section>
+        </GroupActions>
+      </Group>
+    </form>
   );
 }

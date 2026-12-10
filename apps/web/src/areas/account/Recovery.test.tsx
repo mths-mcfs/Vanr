@@ -113,7 +113,7 @@ describe("reset password", () => {
   ])("an address without a usable token shows the expired screen: %s", async (path) => {
     await renderApp({ path });
     await screen.findByRole("heading", { level: 1, name: "This reset link has expired" });
-    expect(screen.queryByLabelText("New password")).toBeNull();
+    expect(screen.queryByLabelText("New password") === null).toBe(true);
   });
 
   test("a numeric token is sent as the text it is", async () => {
@@ -186,7 +186,7 @@ describe("a link whose token cannot be one", () => {
   test("reset password: the expired-link screen, and nothing is sent", async () => {
     const app = await renderApp({ path: "/reset-password?token=a%20b" });
     await screen.findByRole("heading", { level: 1, name: "This reset link has expired" });
-    expect(screen.queryByLabelText("New password")).toBeNull();
+    expect(screen.queryByLabelText("New password") === null).toBe(true);
     expect(app.server.calls.some((call) => call.method === "resetPassword")).toBe(false);
   });
 
@@ -207,7 +207,7 @@ describe("a link whose token cannot be one", () => {
     async (path) => {
       await renderApp({ path });
       expect((await screen.findByRole("heading", { level: 1 })).textContent).not.toBe("");
-      expect(screen.queryByText("This screen stopped working")).toBeNull();
+      expect(screen.queryByText("This screen stopped working") === null).toBe(true);
     },
   );
 });

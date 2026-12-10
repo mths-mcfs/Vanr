@@ -25,7 +25,7 @@ export function FaqPreview({ workspaceId, sectorId }: { workspaceId: string; sec
   );
 
   let body: ReactNode;
-  if (sectorId === null) body = <p className="desk-sm desk-muted">{t("deskRuntime.faq.needsSector")}</p>;
+  if (sectorId === null) body = <p className="desk-faq__note">{t("deskRuntime.faq.needsSector")}</p>;
   else if (resources.isPending)
     body = (
       <div aria-busy="true">
@@ -44,36 +44,34 @@ export function FaqPreview({ workspaceId, sectorId }: { workspaceId: string; sec
     const { compiledAt, pages } = resources.data.faq;
     body =
       pages.length === 0 ? (
-        <UI.Callout tone="info" title={t("deskRuntime.faq.emptyTitle")} actions={wikiLink}>
-          <p>{t("deskRuntime.faq.emptyBody")}</p>
-        </UI.Callout>
+        <p className="desk-faq__note">
+          <span className="desk-faq__empty">{t("deskRuntime.faq.emptyTitle")}</span>{" "}
+          {t("deskRuntime.faq.emptyBody")} {wikiLink}
+        </p>
       ) : (
         <>
-          <p className="desk-sm desk-muted">
-            {t("deskRuntime.faq.summary", { count: pages.length })} ·{" "}
-            <time dateTime={compiledAt}>{t("deskRuntime.faq.compiled", { when: ago(compiledAt) })}</time>
-          </p>
-          <ul className="desk-list desk-grid desk-faq" aria-label={t("deskRuntime.faq.listLabel")}>
+          <UI.Group list aria-label={t("deskRuntime.faq.listLabel")}>
             {faqEntries(pages).map((e) => (
-              <li key={e.id} className="desk-faq__item desk-grid">
-                <span className="desk-strong">{e.title}</span>
-                {e.snippet && <span className="desk-sm desk-muted">{e.snippet}</span>}
-              </li>
+              <UI.Row key={e.id} title={e.title} {...(e.snippet ? { detail: e.snippet } : {})} />
             ))}
-          </ul>
-          {wikiLink}
+          </UI.Group>
+          <p className="desk-faq__note">
+            {t("deskRuntime.faq.summary", { count: pages.length })} ·{" "}
+            <time dateTime={compiledAt}>{t("deskRuntime.faq.compiled", { when: ago(compiledAt) })}</time> ·{" "}
+            {wikiLink}
+          </p>
         </>
       );
   }
 
   return (
-    <section className="desk-grid" aria-label={t("deskRuntime.faq.section")}>
-      <div className="desk-row desk-wrap desk-between">
-        <h3 className="desk-strong desk-section-title">{t("deskRuntime.faq.section")}</h3>
+    <section className="desk-faq" aria-label={t("deskRuntime.faq.section")}>
+      <div className="desk-faq__head">
+        <h3 className="desk-faq__title">{t("deskRuntime.faq.section")}</h3>
         {sectorId !== null && resources.isSuccess && (
           <UI.Button
             size="sm"
-            variant="ghost"
+            variant="quiet"
             loading={resources.isFetching}
             onClick={() => void resources.refetch()}
           >
@@ -81,7 +79,7 @@ export function FaqPreview({ workspaceId, sectorId }: { workspaceId: string; sec
           </UI.Button>
         )}
       </div>
-      <p className="desk-sm desk-muted">{t("deskRuntime.faq.lead")}</p>
+      <p className="desk-faq__note">{t("deskRuntime.faq.lead")}</p>
       {body}
     </section>
   );
