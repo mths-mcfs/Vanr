@@ -1,7 +1,7 @@
 import { useVanrClient } from "@vanr/client/react";
 import type { Me } from "@vanr/contract";
 import { Field, Input, Textarea } from "@vanr/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useSearch } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -73,6 +73,11 @@ function NewWorkspaceForm({ me }: { me: Me | null | undefined }) {
   // The second step needs a name: an address that skips the first one starts there.
   const step = useSearch(Search, NO_SEARCH).step;
   const onContext = step === "context" && (createdId !== undefined || nameError === undefined);
+  // The address then says the first step too, or the first letter of a name would jump to the second.
+  const skipped = step === "context" && !onContext;
+  useEffect(() => {
+    if (skipped) void go("onboarding", {}, { search: {}, replace: true });
+  }, [skipped, go]);
 
   const after = me !== null && me !== undefined && (
     <>
