@@ -1,6 +1,6 @@
-// A new assignment: its goal, an optional title, the agent (only one that can take an assignment now),
-// the channel it lives in, who does the work and how commands on the runner are approved. It opens on
-// its own page, not started: the agent drafts a plan and the owner starts it.
+// A new assignment: its goal, an optional title, the channel it lives in, who does the work and how commands
+// on the runner are approved. The workspace's one agent takes it, so nobody picks one. It opens on its own
+// page, not started: the agent drafts a plan and the owner starts it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AssignmentExecutor, CommandPolicy } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
@@ -8,7 +8,7 @@ import { useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { type Actors, useOutcome } from "../issues/shared.tsx";
+import { useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { ASSIGNMENT_TITLE_MAX, GOAL_MAX } from "./shared.tsx";
 
@@ -18,22 +18,15 @@ const POLICIES = ["agent", "when_safe", "always", "never"] as const satisfies re
   | "agent"
 )[];
 
-export function NewAssignmentDialog({
-  workspaceId,
-  actors,
-  onClose,
-}: {
-  workspaceId: string;
-  actors: Actors;
-  onClose: () => void;
-}) {
+export function NewAssignmentDialog({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const go = useGo();
+  // The server lists the agents the person may hand work to: the workspace's one agent, or none.
   const eligible = useApiQuery("listAssignmentEligibleAgents", { workspaceId });
-  const qualified = (eligible.data ?? []).filter((agent) => agent.qualifies);
+  const agent = (eligible.data ?? []).find((each) => each.qualifies);
   // The channels come with the agents: the form waits for both, and a failed load is retried here.
   const channels = useApiQuery("listChannels", { workspaceId });
   // The channels list has the person's direct messages too, and an assignment never lives in one.
@@ -46,7 +39,6 @@ export function NewAssignmentDialog({
   );
   const [goal, setGoal] = useState("");
   const [title, setTitle] = useState("");
-  const [chosenAgent, setAgentId] = useState("");
   const [chosenChannel, setChannelId] = useState("");
   const channelId = writable.some((channel) => channel.id === chosenChannel)
     ? chosenChannel
@@ -54,8 +46,8 @@ export function NewAssignmentDialog({
   const joining = writable.find((channel) => channel.id === channelId && !channel.isMember);
   const [chosenExecutor, setExecutor] = useState<AssignmentExecutor | "">("");
   const [policy, setPolicy] = useState<(typeof POLICIES)[number]>("agent");
-  const agentId = chosenAgent === "" ? (qualified[0]?.agentId ?? "") : chosenAgent;
-  const executors = qualified.find((agent) => agent.agentId === agentId)?.executors ?? [];
+  const agentId = agent?.agentId ?? "";
+  const executors = agent?.executors ?? [];
   const executor =
     chosenExecutor !== "" && executors.includes(chosenExecutor) ? chosenExecutor : executors[0];
   const create = useApiMutation("createAssignment", {
@@ -95,7 +87,7 @@ export function NewAssignmentDialog({
         closeLabel={common("action.close")}
         footer={
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="quiet" onClick={onClose}>
               {common("action.cancel")}
             </Button>
             <Button
@@ -127,7 +119,7 @@ export function NewAssignmentDialog({
               void dms.refetch();
             }}
           />
-        ) : qualified.length === 0 ? (
+        ) : agent === undefined ? (
           <p className="work-note">{t("asg.form.noAgent")}</p>
         ) : (
           <form
@@ -155,15 +147,6 @@ export function NewAssignmentDialog({
               />
             </Field>
             <div className="work-form__row">
-              <Field label={t("asg.form.agent")}>
-                <Select value={agentId} onValueChange={setAgentId}>
-                  {qualified.map((agent) => (
-                    <SelectItem key={agent.agentId} value={agent.agentId}>
-                      {actors.name({ type: "agent", id: agent.agentId })}
-                    </SelectItem>
-                  ))}
-                </Select>
-              </Field>
               <Field
                 label={t("asg.form.channel")}
                 {...(joining !== undefined && { hint: t("asg.form.joins", { channel: joining.name }) })}
@@ -176,8 +159,6 @@ export function NewAssignmentDialog({
                   ))}
                 </Select>
               </Field>
-            </div>
-            <div className="work-form__row">
               {executors.length > 1 && executor !== undefined && (
                 <Field label={t("asg.form.executor")}>
                   <Select

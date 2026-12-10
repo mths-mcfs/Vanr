@@ -21,7 +21,7 @@ test.describe("the assignments", () => {
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/assignments`);
 
-    await expect(page.getByText(t("work", "asg.empty.title"))).toBeVisible();
+    await expect(page.getByText(t("work", "asg.empty"))).toBeVisible();
     await page
       .getByRole("button", { name: t("work", "asg.new") })
       .first()
@@ -43,8 +43,11 @@ test.describe("the assignments", () => {
     await panel.getByRole("button", { name: t("work", "asg.resume") }).click();
     await expect(panel.getByText(t("work", "asg.status.active"), { exact: true })).toBeVisible();
 
-    await panel.getByRole("tab", { name: new RegExp(`^${t("work", "asg.tab.trail")}`) }).click();
+    // The trail is a sub-view of the assignment, with its own address; its back button returns.
+    await panel.getByRole("button", { name: new RegExp(`^${t("work", "asg.view.trail")}`) }).click();
+    await expect(page).toHaveURL(/\?view=trail$/);
     await expect(panel.getByText(new RegExp(t("work", "asg.ev.started")))).toBeVisible();
+    await panel.getByRole("button", { name: "Label the shelves" }).click();
 
     await panel.getByRole("button", { name: t("work", "asg.close") }).click();
     const close = page.getByRole("dialog", { name: t("work", "asg.close.title") });
@@ -55,9 +58,13 @@ test.describe("the assignments", () => {
     await expect(panel.getByText(t("work", "asg.status.done"), { exact: true })).toBeVisible();
     await expect(panel.getByRole("button", { name: t("work", "asg.close") })).toHaveCount(0);
 
-    await page.getByRole("link", { name: t("work", "asg.page.back") }).click();
-    await page.getByRole("tab", { name: t("work", "asg.tab.closed", { count: 1 }) }).click();
-    await expect(page.getByRole("article", { name: "Label the shelves" })).toBeVisible();
+    await page.goto(`/workspace/${owner.workspace.id}/assignments`);
+    await page.getByRole("button", { name: t("work", "asg.closed.show", { count: 1 }) }).click();
+    await expect(
+      page
+        .getByRole("list", { name: t("work", "asg.group.closed") })
+        .getByRole("link", { name: /Label the shelves/ }),
+    ).toBeVisible();
     const { assignments } = (await (await api.get(`${base}/assignments?status=closed`)).json()) as {
       assignments: { title: string; outcome: string | null }[];
     };
@@ -97,7 +104,6 @@ test.describe("the assignments", () => {
     await panel.getByRole("button", { name: t("work", "asg.start") }).click();
     await expect(panel.getByText(t("work", "asg.status.active"), { exact: true })).toBeVisible();
 
-    await panel.getByRole("tab", { name: new RegExp(`^${t("work", "asg.tab.waiting")}`) }).click();
     const decision = panel.getByRole("article", { name: t("work", "card.decision") });
     await expect(decision.getByText("Which supplier?")).toBeVisible({ timeout: 60_000 });
     await decision

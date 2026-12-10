@@ -1297,21 +1297,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* What a tab of an assignment holds, when it is not a list of cards of its own. */
-  .work-tab-card {
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-tab-card .work-facts {
-    padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-    font-variant-numeric: tabular-nums;
-  }
-
   /* ---------- routines ---------- */
 
   .work-routines__bar {
@@ -1546,92 +1531,6 @@
     }
   }
 
-  /* ---------- assignments ---------- */
-
-  .work-assignments,
-  .work-cards {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    max-width: 56rem;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .work-assignment {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-assignment__head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-  }
-
-  .work-assignment__title {
-    font-weight: var(--vr-weight-strong);
-    color: var(--vr-fg);
-    text-decoration: none;
-    overflow-wrap: anywhere;
-  }
-
-  .work-assignment__title:hover {
-    text-decoration: underline;
-  }
-
-  .work-assignment__meta,
-  .work-panel__facts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .work-assignment__waiting {
-    color: var(--vr-decision);
-  }
-
-  .work-panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-    max-width: 60rem;
-  }
-
-  .work-panel__head {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .work-panel__chips,
-  .work-panel__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .work-badge {
-    margin-inline-start: var(--vr-space-2);
-    padding: 0 var(--vr-space-2);
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-accent);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-on-accent);
-  }
-
   /* A status that is not work under way, done or waiting: the badge's shape, without a tone. */
   .work-pill {
     min-height: 1.25rem;
@@ -1641,142 +1540,166 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  .work-plan {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
+  /* ---------- assignments ---------- */
 
-  .work-plan__item {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-1);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .work-plan__item p {
-    margin: 0;
-  }
-
-  .work-plan__item--dropped {
-    opacity: 0.6;
-  }
-
-  .work-plan__head {
+  /* The list's search and its one action, above the first group. */
+  .work-asg__bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--vr-space-2);
+    justify-content: flex-end;
+    gap: var(--vr-space-3);
   }
 
-  .work-plan__title {
-    font-weight: var(--vr-weight-medium);
+  .work-asg__search {
+    flex: 1 1 16rem;
+  }
+
+  /* An empty list or a search with no match: one sentence on the sheet. */
+  .work-asg__note {
+    margin: var(--vr-space-8) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  /* A sentence under a group: who may act, the agent's question, a plan not written yet. */
+  .work-asg__aside {
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-asg__after .work-asg__aside {
+    margin: 0;
+  }
+
+  /* Back from a sub-view to the assignment. */
+  .work-asg__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+    cursor: pointer;
+  }
+
+  .work-asg__back:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-asg__back:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 2px;
+    border-radius: var(--vr-radius-1);
+  }
+
+  /* What was asked and what it produced: text at reading width, straight on the sheet, on the labels' edge. */
+  .work-asg__text {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     overflow-wrap: anywhere;
   }
 
-  .work-plan__by {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-subtle);
+  .work-asg__text > :not(.vr-group-label) {
+    margin: 0 4px var(--vr-space-3);
   }
 
-  .work-timeline__event.is-new {
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .work-people {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
+  /* A command inside a row reads as text in the mono face, not as a sunken block. */
+  .work-code.work-asg__code {
+    display: inline;
     padding: 0;
-    list-style: none;
+    background-color: transparent;
   }
 
-  .work-people li {
+  .work-asg__lead-action {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
+    justify-content: flex-end;
+    margin-bottom: var(--vr-space-3);
   }
 
-  .work-file__name {
+  .work-asg__after {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: var(--vr-space-3);
+  }
+
+  /* The limit fields, inside their group. */
+  .work-asg__fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-4) 1.125rem;
+  }
+
+  /* A file the agent wrote: its name as a row, its text below once opened. */
+  .work-asg__file-name {
+    display: flex;
+    align-items: center;
+    min-height: 3.125rem;
+    padding: var(--vr-space-2) 1.125rem;
     cursor: pointer;
     font-family: var(--vr-font-mono);
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
 
-  .work-file pre {
-    margin: var(--vr-space-2) 0 0;
+  .work-asg__file pre {
+    margin: 0 1.125rem var(--vr-space-4);
     white-space: pre-wrap;
+  }
+
+  .work-asg__buttons {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
   }
 
   /* ---------- an assignment's cards ---------- */
 
-  .work-card-box {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-    color: var(--vr-fg);
+  .work-asg-card + .work-asg-card {
+    margin-top: var(--vr-space-4);
   }
 
-  .work-card-box p {
-    margin: 0;
-  }
-
-  .work-card-box__head {
+  /* Something answered: one quiet line, like the agent's tool use in a conversation. */
+  .work-asg-card__line {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
-  }
-
-  .work-card-box__kind {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    font-weight: var(--vr-weight-medium);
+    margin-inline: 4px;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
   }
 
-  .work-card-box__title {
-    font-weight: var(--vr-weight-strong);
+  .work-asg-card__mark,
+  .work-asg-card__muted {
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-asg-card__text,
+  .work-asg-card__field {
+    padding: var(--vr-space-4) 1.125rem;
     overflow-wrap: anywhere;
   }
 
-  .work-card-box__options {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
+  .work-asg-card__text p {
     margin: 0;
-    padding: 0;
-    list-style: none;
   }
 
-  .work-card-box__options li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2);
+  .work-asg-card__text > * + * {
+    margin-top: var(--vr-space-2);
   }
 
-  .work-option.is-chosen {
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .work-card-box__actions {
+  .work-asg-card__buttons {
     display: flex;
     flex-wrap: wrap;
     gap: var(--vr-space-2);
@@ -2230,10 +2153,6 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--vr-space-3);
-  }
-
-  .work-assignment__list[hidden] {
-    display: none;
   }
 
   .work-graph {
