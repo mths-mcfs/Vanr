@@ -1,10 +1,11 @@
-// The parts of an assignment's panel. Each loads its own data, with its own loading and failed states,
-// so one that fails leaves the rest usable: the summary and its limits, the plan with a retry for a step
-// that stalled or didn't pass the check, the trail (read up to its end once seen, older events on request),
-// what waits on the person as cards, the people on it and their requests, and the files the agent wrote.
+// The parts of an assignment's page. Each loads its own data, with its own loading and failed states, so one
+// that fails leaves the rest usable: what waits on people (as cards), the steps with a retry for one that
+// stalled or didn't pass the check, and the sub-views: the trail (read up to its end once seen, older events on
+// request), the people on it and their requests, the files the agent wrote, and how it runs (what it used, its
+// limits, command approval, resuming jobs and the commands always allowed).
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Assignment, AssignmentEventKind, CommandPolicy, ParticipantRole } from "@vanr/contract";
-import { Button, Chip, Field, Input, Select, SelectItem, Switch } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem, SwitchRow } from "@vanr/ui";
 import { useEffect, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -18,124 +19,65 @@ import {
 } from "../cards/AssignmentCards.tsx";
 import { type Actors, useMyId, useOutcome, useSeesUsage } from "../issues/shared.tsx";
 import { decimalMark, formatLimit, type Limit, readLimit } from "../limits.ts";
-import { PartError, PartLoading, Standing } from "../parts.tsx";
-import { assignmentKeys, PLAN_BADGE, useActorName } from "./shared.tsx";
+import { PartError, PartLoading } from "../parts.tsx";
+import { assignmentKeys, useActorName, useStepValue } from "./shared.tsx";
 import { askOlder, EMPTY_TRAIL, type TrailState, withLatest, withOlder } from "./trail.ts";
 
 type Part = { workspaceId: string; assignment: Assignment };
 const TRAIL_PAGE = 50;
 
-export function Summary({ workspaceId, assignment }: Part) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
-  const summary = useApiQuery("getAssignmentSummary", { workspaceId, assignmentId: assignment.id });
-  const seesUsage = useSeesUsage(workspaceId);
-  const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
-  if (summary.isPending) return <PartLoading />;
-  if (summary.isError && summary.data === undefined) {
-    return (
-      <PartError
-        title={t("asg.summary.failed")}
-        error={summary.error}
-        onRetry={() => void summary.refetch()}
-      />
-    );
-  }
-  const { plan } = summary.data;
-  const { usage, limits } = assignment;
-  // Money only for who may view usage. The server may send no amount (null) to anyone else, so the
-  // amount is read as one that can be missing, whichever the contract says today.
-  const amount: number | null = usage.dollars;
-  const spent = seesUsage ? amount : null;
-  const meter = (used: string, limit: string | null) =>
-    limit === null ? used : t("asg.summary.of", { used, limit });
-  return (
-    <div className="work-section work-tab-card">
-      <p>
-        {t("asg.summary.plan", {
-          done: plan.done,
-          count: plan.total,
-          doing: plan.inProgress,
-          waiting: plan.waiting,
-        })}
-      </p>
-      <h3 className="work-subhead">{t("asg.summary.usage")}</h3>
-      <dl className="work-facts">
-        {spent !== null && (
-          <>
-            <dt>{t("asg.summary.usd")}</dt>
-            <dd>{meter(usd.format(spent), limits.dollars === null ? null : usd.format(limits.dollars))}</dd>
-          </>
-        )}
-        <dt>{t("asg.summary.steps")}</dt>
-        <dd>{meter(String(usage.steps), limits.steps === null ? null : String(limits.steps))}</dd>
-        <dt>{t("asg.summary.minutes")}</dt>
-        <dd>
-          {meter(String(Math.round(usage.minutes)), limits.minutes === null ? null : String(limits.minutes))}
-        </dd>
-      </dl>
-      {assignment.findings.length > 0 && (
-        <>
-          <h3 className="work-subhead">{t("asg.summary.findings")}</h3>
-          <ul>
-            {assignment.findings.map((finding) => (
-              <li key={finding}>{finding}</li>
-            ))}
-          </ul>
-        </>
-      )}
-    </div>
-  );
-}
-
-export function Plan({ workspaceId, assignment, actors }: Part & { actors: Actors }) {
+/** The steps of the plan as rows: what each is, what it came to, where it stands. */
+export function Steps({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const outcome = useOutcome();
-  const who = useActorName(actors);
+  const step = useStepValue();
   const plan = useApiQuery("getAssignmentPlan", { workspaceId, assignmentId: assignment.id });
   const retry = useApiMutation("retryAssignmentItem", {
     invalidates: () => assignmentKeys(workspaceId, assignment.id),
     onError: (error) => outcome.failed(error),
     onSuccess: () => outcome.done(t("asg.plan.retried")),
   });
+  const label = t("asg.section.steps");
   if (plan.isPending) return <PartLoading />;
   if (plan.isError && plan.data === undefined) {
     return <PartError title={t("asg.plan.failed")} error={plan.error} onRetry={() => void plan.refetch()} />;
   }
-  const current = plan.data.current;
-  if (current === null || current.items.length === 0)
-    return <p className="page__muted">{t("asg.plan.empty")}</p>;
+  const items = (plan.data.current?.items ?? []).filter((item) => item.status !== "dropped");
+  if (items.length === 0) {
+    return (
+      <section aria-label={label}>
+        <h2 className="vr-group-label">{label}</h2>
+        <p className="work-asg__aside">{t("asg.plan.empty")}</p>
+      </section>
+    );
+  }
   return (
-    <div className="work-section">
-      <p className="page__muted">{t("asg.plan.version", { version: current.version })}</p>
-      <ol className="work-plan">
-        {current.items.map((item) => {
-          const retryable = assignment.actionable && (item.stallReason !== null || item.passes === false);
-          return (
-            <li key={item.id} className={`work-plan__item work-plan__item--${item.status}`}>
-              <div className="work-plan__head">
-                <span className="work-plan__title">{item.title}</span>
-                <Standing badge={PLAN_BADGE[item.status]} label={t(`asg.item.${item.status}`)} />
-                {item.passes === true && <Chip>{t("asg.plan.passed")}</Chip>}
-                {item.passes === false && <Chip>{t("asg.plan.failedCheck")}</Chip>}
-              </div>
-              {item.criteria !== "" && <p className="page__muted">{item.criteria}</p>}
-              {item.summary !== null && <p>{item.summary}</p>}
-              <p className="work-plan__by">{who(item.updatedBy)}</p>
-              {retryable && (
+    <Group list label={label}>
+      {items.map((item) => {
+        const retryable = assignment.actionable && (item.stallReason !== null || item.passes === false);
+        return (
+          <Row
+            key={item.id}
+            title={item.title}
+            {...((item.summary ?? item.criteria) !== "" && { detail: item.summary ?? item.criteria })}
+            {...step(item)}
+            {...(retryable && {
+              trailing: (
                 <Button
                   size="sm"
-                  loading={retry.isPending}
+                  variant="quiet"
+                  loading={retry.isPending && retry.variables?.itemId === item.id}
+                  disabled={retry.isPending}
                   onClick={() => retry.mutate({ workspaceId, assignmentId: assignment.id, itemId: item.id })}
                 >
                   {t("asg.plan.retry")}
                 </Button>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    </div>
+              ),
+            })}
+          />
+        );
+      })}
+    </Group>
   );
 }
 
@@ -158,6 +100,7 @@ const KNOWN_EVENTS = [
   "proof_added",
 ] as const satisfies readonly AssignmentEventKind[];
 
+/** The trail, newest first: who did what and when; the events the person hadn't seen stand out. */
 export function Trail({ workspaceId, assignment, actors }: Part & { actors: Actors }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
@@ -199,6 +142,7 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
       setTrail((current) => withOlder(current, older, before, TRAIL_PAGE));
   }, [older, before]);
 
+  const label = t("asg.view.trail");
   if (latest.isPending) return <PartLoading />;
   if (latest.isError && latest.data === undefined) {
     return (
@@ -208,40 +152,48 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
   // Before the first page is taken in, it shows as it came.
   const taken = trail.events.length > 0;
   const events = taken ? trail.events : latest.data.events;
-  if (events.length === 0) return <p className="page__muted">{t("asg.trail.empty")}</p>;
+  if (events.length === 0) return <p className="work-asg__aside">{t("asg.trail.empty")}</p>;
   const more = taken ? !trail.complete : latest.data.events.length >= TRAIL_PAGE;
   const what = (kind: AssignmentEventKind) => {
     const known = KNOWN_EVENTS.find((each) => each === kind);
     return known === undefined ? t("asg.ev.other") : t(`asg.ev.${known}`);
   };
   return (
-    <div className="work-section work-tab-card">
-      <ol className="work-timeline">
+    <>
+      <Group list label={label}>
         {events.map((event) => (
-          <li
+          <Row
             key={event.seq}
-            className={event.seq > (seenSeq ?? 0) ? "work-timeline__event is-new" : "work-timeline__event"}
-          >
-            <span>{t("event.asg", { who: who(event.actor), what: what(event.kind) })}</span>{" "}
-            <time className="page__muted" dateTime={event.at}>
-              {ago(event.at)}
-            </time>
-          </li>
+            kind="property"
+            title={t("event.asg", { who: who(event.actor), what: what(event.kind) })}
+            value={
+              <time dateTime={event.at}>
+                {event.seq > (seenSeq ?? 0) ? t("asg.trail.isNew", { when: ago(event.at) }) : ago(event.at)}
+              </time>
+            }
+            valueTone={event.seq > (seenSeq ?? 0) ? "strong" : "muted"}
+          />
         ))}
-      </ol>
+      </Group>
       {page.isError && page.data === undefined ? (
         <PartError title={t("asg.trail.failed")} error={page.error} onRetry={() => void page.refetch()} />
       ) : (
         more && (
-          <Button size="sm" variant="ghost" loading={page.isFetching} onClick={() => setTrail(askOlder)}>
-            {t("asg.trail.older")}
-          </Button>
+          <div className="work-asg__after">
+            <Button variant="quiet" loading={page.isFetching} onClick={() => setTrail(askOlder)}>
+              {t("asg.trail.older")}
+            </Button>
+          </div>
         )
       )}
-    </div>
+    </>
   );
 }
 
+/**
+ * What the assignment asked of people: its decisions, results, reviews and commands, each a card (a group
+ * while it waits, one quiet line once answered). Nothing at all, and the section isn't there.
+ */
 export function Waiting({ workspaceId, assignment, rights }: Part & { rights: CardRights }) {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -275,24 +227,26 @@ export function Waiting({ workspaceId, assignment, rights }: Part & { rights: Ca
       <CommandCard key={command.id} command={command} {...base} />
     )),
   ];
+  if (cards.length === 0) return null;
+  const label = t("asg.section.asks");
   return (
-    <div className="work-section">
+    <section className="work-asg__asks" aria-label={label}>
+      <h2 className="vr-group-label">{label}</h2>
       {assignment.pending.provisional > 0 && rights.act && (
-        <Button size="sm" loading={approve.isPending} onClick={() => approve.mutate(args)}>
-          {t("card.decision.approveAll")}
-        </Button>
+        <div className="work-asg__lead-action">
+          <Button size="sm" variant="quiet" loading={approve.isPending} onClick={() => approve.mutate(args)}>
+            {t("card.decision.approveAll")}
+          </Button>
+        </div>
       )}
-      {cards.length === 0 ? (
-        <p className="page__muted">{t("asg.waiting.none")}</p>
-      ) : (
-        <div className="work-cards">{cards}</div>
-      )}
-    </div>
+      {cards}
+    </section>
   );
 }
 
 const ROLES = ["decide", "comment"] as const satisfies readonly ParticipantRole[];
 
+/** Who owns it, who takes part and how, the requests to take part, and asking to take part. */
 export function People({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -305,7 +259,7 @@ export function People({ workspaceId, assignment }: Part) {
     enabled: answers,
     refetchOnWindowFocus: true,
   });
-  // A change on the assignment (someone joined, left or asked) reaches this tab as it happens.
+  // A change on the assignment (someone joined, left or asked) reaches this view as it happens.
   useInvalidateOn("assignment.updated", { method: "listAssignmentParticipants", args });
   useInvalidateOn("assignment.updated", { method: "listAssignmentJoinRequests", args });
   const refresh = {
@@ -330,53 +284,65 @@ export function People({ workspaceId, assignment }: Part) {
   }
   const pending = (requests.data ?? []).filter((request) => request.status === "pending");
   const requestsFailed = answers && requests.isError && requests.data === undefined;
+  const asks = assignment.role === "view";
   return (
-    <div className="work-section work-tab-card">
-      <p>{t("asg.people.owner", { name: people.data.owner.name })}</p>
-      <ul className="work-people">
+    <>
+      <Group list label={t("asg.view.people")}>
+        <Row kind="property" title={people.data.owner.name} value={t("asg.people.ownerRole")} />
         {people.data.participants.map((person) => (
-          <li key={person.userId}>
-            <span>{person.name}</span>
-            {assignment.manageable ? (
-              <Select
-                aria-label={t("asg.people.role", { name: person.name })}
-                value={person.role}
-                onValueChange={(value) => {
-                  const next = ROLES.find((each) => each === value);
-                  if (next !== undefined)
-                    role.mutate({ ...args, participantId: person.userId, body: { role: next } });
-                }}
-              >
-                {ROLES.map((each) => (
-                  <SelectItem key={each} value={each}>
-                    {t(`asg.role.${each}`)}
-                  </SelectItem>
-                ))}
-              </Select>
-            ) : (
-              <Chip>{t(`asg.role.${person.role}`)}</Chip>
-            )}
-            {(assignment.manageable || person.userId === me) && (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={remove.isPending}
-                onClick={() => remove.mutate({ ...args, participantId: person.userId })}
-              >
-                {person.userId === me ? t("asg.people.leave") : t("asg.people.remove", { name: person.name })}
-              </Button>
-            )}
-          </li>
+          <Row
+            key={person.userId}
+            kind="property"
+            title={person.name}
+            value={
+              assignment.manageable ? (
+                <Select
+                  aria-label={t("asg.people.role", { name: person.name })}
+                  value={person.role}
+                  onValueChange={(value) => {
+                    const next = ROLES.find((each) => each === value);
+                    if (next !== undefined)
+                      role.mutate({ ...args, participantId: person.userId, body: { role: next } });
+                  }}
+                >
+                  {ROLES.map((each) => (
+                    <SelectItem key={each} value={each}>
+                      {t(`asg.role.${each}`)}
+                    </SelectItem>
+                  ))}
+                </Select>
+              ) : (
+                t(`asg.role.${person.role}`)
+              )
+            }
+            {...((assignment.manageable || person.userId === me) && {
+              trailing: (
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  disabled={remove.isPending}
+                  onClick={() => remove.mutate({ ...args, participantId: person.userId })}
+                >
+                  {person.userId === me
+                    ? t("asg.people.leave")
+                    : t("asg.people.remove", { name: person.name })}
+                </Button>
+              ),
+            })}
+          />
         ))}
-      </ul>
-      {assignment.role === "view" &&
-        (assignment.pendingJoin ? (
-          <p className="page__muted">{t("asg.people.asked")}</p>
-        ) : (
-          <Button size="sm" loading={ask.isPending} onClick={() => ask.mutate(args)}>
-            {t("asg.people.ask")}
-          </Button>
-        ))}
+      </Group>
+      {asks && (
+        <div className="work-asg__after">
+          {assignment.pendingJoin ? (
+            <p className="work-asg__aside">{t("asg.people.asked")}</p>
+          ) : (
+            <Button variant="primary" loading={ask.isPending} onClick={() => ask.mutate(args)}>
+              {t("asg.people.ask")}
+            </Button>
+          )}
+        </div>
+      )}
       {requestsFailed && (
         <PartError
           title={t("asg.people.requestsFailed")}
@@ -385,46 +351,50 @@ export function People({ workspaceId, assignment }: Part) {
         />
       )}
       {pending.length > 0 && (
-        <>
-          <h3 className="work-subhead">{t("asg.people.requests")}</h3>
-          <ul className="work-people">
-            {pending.map((request) => (
-              <li key={request.userId}>
-                <span>{request.name}</span>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={answer.isPending}
-                  onClick={() =>
-                    answer.mutate({
-                      ...args,
-                      joinRequestId: request.userId,
-                      action: "accept",
-                      body: { role: "comment" },
-                    })
-                  }
-                >
-                  {t("asg.people.accept", { name: request.name })}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={answer.isPending}
-                  onClick={() =>
-                    answer.mutate({ ...args, joinRequestId: request.userId, action: "decline", body: {} })
-                  }
-                >
-                  {t("asg.people.decline", { name: request.name })}
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </>
+        <Group list label={t("asg.people.requests")}>
+          {pending.map((request) => (
+            <Row
+              key={request.userId}
+              kind="property"
+              title={request.name}
+              trailing={
+                <span className="work-asg__buttons">
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    disabled={answer.isPending}
+                    onClick={() =>
+                      answer.mutate({ ...args, joinRequestId: request.userId, action: "decline", body: {} })
+                    }
+                  >
+                    {t("asg.people.decline", { name: request.name })}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={answer.isPending}
+                    onClick={() =>
+                      answer.mutate({
+                        ...args,
+                        joinRequestId: request.userId,
+                        action: "accept",
+                        body: { role: "comment" },
+                      })
+                    }
+                  >
+                    {t("asg.people.accept", { name: request.name })}
+                  </Button>
+                </span>
+              }
+            />
+          ))}
+        </Group>
       )}
-    </div>
+    </>
   );
 }
 
+/** The files the agent wrote, each opened in place. */
 export function Files({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const files = useApiQuery("listAssignmentFiles", { workspaceId, assignmentId: assignment.id });
@@ -438,16 +408,61 @@ export function Files({ workspaceId, assignment }: Part) {
     ...files.data.files.map((file) => ({ name: file.name, text: file.content })),
     ...files.data.editedOnRunner.map((file) => ({ name: file.name, text: file.diff })),
   ];
-  if (all.length === 0) return <p className="page__muted">{t("asg.files.empty")}</p>;
+  if (all.length === 0) return <p className="work-asg__aside">{t("asg.files.empty")}</p>;
   return (
-    <div className="work-section work-tab-card">
+    <Group label={t("asg.view.files")}>
       {all.map((file) => (
-        <details key={file.name} className="work-file">
-          <summary className="work-file__name">{file.name}</summary>
+        <details key={file.name} className="work-asg__file">
+          <summary className="work-asg__file-name">{file.name}</summary>
           <pre className="work-code">{file.text}</pre>
         </details>
       ))}
-    </div>
+    </Group>
+  );
+}
+
+/** What the assignment used so far, against its limits; money only for who may view usage. */
+export function Summary({ workspaceId, assignment }: Part) {
+  const t = useMessages("work");
+  const { locale } = useLocale();
+  const seesUsage = useSeesUsage(workspaceId);
+  const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
+  const { usage, limits } = assignment;
+  // The server may send no amount (null) to whoever may not view usage, so the amount is read as one that
+  // can be missing, whichever the contract says today.
+  const amount: number | null = usage.dollars;
+  const spent = seesUsage ? amount : null;
+  const meter = (used: string, limit: string | null) =>
+    limit === null ? (
+      used
+    ) : (
+      <>
+        {used} <small>{t("asg.summary.of", { limit })}</small>
+      </>
+    );
+  return (
+    <Group list label={t("asg.summary.usage")}>
+      {spent !== null && (
+        <Row
+          kind="property"
+          title={t("asg.summary.usd")}
+          value={meter(usd.format(spent), limits.dollars === null ? null : usd.format(limits.dollars))}
+        />
+      )}
+      <Row
+        kind="property"
+        title={t("asg.summary.steps")}
+        value={meter(String(usage.steps), limits.steps === null ? null : String(limits.steps))}
+      />
+      <Row
+        kind="property"
+        title={t("asg.summary.minutes")}
+        value={meter(
+          String(Math.round(usage.minutes)),
+          limits.minutes === null ? null : String(limits.minutes),
+        )}
+      />
+    </Group>
   );
 }
 
@@ -460,14 +475,38 @@ const BOUNDS: Record<(typeof LIMITS)[number], Limit> = {
   minutes: { min: 0, max: 1_000_000, step: 1 },
 };
 
-/** How the assignment runs: command approval on the runner, its limits and due date, and resuming jobs. */
-export function Settings(part: Part) {
+type LimitValues = Record<(typeof LIMITS)[number], string>;
+
+/**
+ * What the person typed in the limit fields and not saved yet, with the language they typed it in. The panel
+ * keeps it, so it survives going to another sub-view (the map) and back.
+ */
+export type LimitsDraft = { locale: string; values: LimitValues };
+
+/** How the assignment runs: what it used, command approval on the runner, its limits, and resuming jobs. */
+export function Settings({
+  draft,
+  onDraft,
+  ...part
+}: Part & { draft: LimitsDraft | null; onDraft: (draft: LimitsDraft) => void }) {
   // A change of language starts the fields again, so an amount is written with that language's mark.
   const { locale } = useLocale();
-  return <SettingsForm key={locale} {...part} />;
+  return (
+    <SettingsForm
+      key={locale}
+      {...part}
+      typed={draft?.locale === locale ? draft.values : null}
+      onType={(values) => onDraft({ locale, values })}
+    />
+  );
 }
 
-function SettingsForm({ workspaceId, assignment }: Part) {
+function SettingsForm({
+  workspaceId,
+  assignment,
+  typed,
+  onType,
+}: Part & { typed: LimitValues | null; onType: (values: LimitValues) => void }) {
   const t = useMessages("work");
   const mark = decimalMark(useLocale().locale);
   const outcome = useOutcome();
@@ -484,35 +523,59 @@ function SettingsForm({ workspaceId, assignment }: Part) {
   const policy = useApiMutation("setAssignmentCommandApproval", refresh);
   const update = useApiMutation("updateAssignment", refresh);
   const dropRule = useApiMutation("deleteAssignmentCommandRule", refresh);
-  const [limits, setLimits] = useState(() => ({
+  // Until the person types, the fields show the limits as saved.
+  const limits = typed ?? {
     dollars: assignment.limits.dollars === null ? "" : formatLimit(assignment.limits.dollars, mark),
     steps: assignment.limits.steps === null ? "" : String(assignment.limits.steps),
     minutes: assignment.limits.minutes === null ? "" : String(assignment.limits.minutes),
-  }));
-  if (!assignment.manageable) return <p className="page__muted">{t("asg.settings.owner")}</p>;
+  };
+  const setLimits = onType;
+  const used = <Summary workspaceId={workspaceId} assignment={assignment} />;
+  if (!assignment.manageable)
+    return (
+      <>
+        {used}
+        <p className="work-asg__aside">{t("asg.settings.owner")}</p>
+      </>
+    );
   // Empty is no limit; anything else has to read as the limit it is.
   const parsed = (key: (typeof LIMITS)[number]) =>
     limits[key].trim() === "" ? null : readLimit(limits[key], BOUNDS[key], mark);
   const valid = LIMITS.every((key) => parsed(key) !== undefined);
+  const rules = settings.data?.rules ?? [];
   return (
-    <div className="work-section work-tab-card">
-      <Field label={t("asg.form.policy")}>
-        <Select
-          value={assignment.commandPolicy}
-          onValueChange={(value) => {
-            const next = POLICIES.find((each) => each === value);
-            if (next !== undefined) policy.mutate({ ...args, body: { commandPolicy: next } });
-          }}
-        >
-          {POLICIES.map((each) => (
-            <SelectItem key={each} value={each}>
-              {t(`asg.form.policy.${each}`)}
-            </SelectItem>
-          ))}
-        </Select>
-      </Field>
+    <>
+      {used}
+      <Group label={t("asg.settings.how")}>
+        <Row
+          kind="property"
+          title={t("asg.form.policy")}
+          value={
+            <Select
+              aria-label={t("asg.form.policy")}
+              value={assignment.commandPolicy}
+              onValueChange={(value) => {
+                const next = POLICIES.find((each) => each === value);
+                if (next !== undefined) policy.mutate({ ...args, body: { commandPolicy: next } });
+              }}
+            >
+              {POLICIES.map((each) => (
+                <SelectItem key={each} value={each}>
+                  {t(`asg.form.policy.${each}`)}
+                </SelectItem>
+              ))}
+            </Select>
+          }
+        />
+        <SwitchRow
+          title={t("asg.settings.resumeJobs")}
+          checked={assignment.resumeJobs}
+          disabled={update.isPending}
+          onCheckedChange={(resumeJobs) => update.mutate({ ...args, body: { resumeJobs } })}
+        />
+      </Group>
       <form
-        className="work-form"
+        aria-label={t("asg.settings.limits")}
         onSubmit={(event) => {
           event.preventDefault();
           if (!valid) return;
@@ -528,39 +591,35 @@ function SettingsForm({ workspaceId, assignment }: Part) {
           });
         }}
       >
-        <div className="work-form__row">
-          {LIMITS.map((key) => (
-            <Field
-              key={key}
-              label={t(`asg.settings.${key}`)}
-              hint={t(key === "dollars" ? "asg.settings.dollarsHint" : "asg.settings.noLimit")}
-              {...(parsed(key) === undefined && {
-                error: t(key === "dollars" ? "recur.form.amountRange" : "recur.form.limitRange", {
-                  min: BOUNDS[key].min,
-                  max: BOUNDS[key].max,
-                }),
-              })}
-            >
-              <Input
-                inputMode={key === "dollars" ? "decimal" : "numeric"}
-                value={limits[key]}
-                onChange={(event) => setLimits({ ...limits, [key]: event.target.value })}
-              />
-            </Field>
-          ))}
-        </div>
-        <div>
-          <Button type="submit" size="sm" disabled={!valid} loading={update.isPending}>
-            {t("asg.settings.saveLimits")}
-          </Button>
-        </div>
+        <Group label={t("asg.settings.limits")}>
+          <div className="work-asg__fields">
+            {LIMITS.map((key) => (
+              <Field
+                key={key}
+                label={t(`asg.settings.${key}`)}
+                hint={t(key === "dollars" ? "asg.settings.dollarsHint" : "asg.settings.noLimit")}
+                {...(parsed(key) === undefined && {
+                  error: t(key === "dollars" ? "recur.form.amountRange" : "recur.form.limitRange", {
+                    min: BOUNDS[key].min,
+                    max: BOUNDS[key].max,
+                  }),
+                })}
+              >
+                <Input
+                  inputMode={key === "dollars" ? "decimal" : "numeric"}
+                  value={limits[key]}
+                  onChange={(event) => setLimits({ ...limits, [key]: event.target.value })}
+                />
+              </Field>
+            ))}
+          </div>
+          <GroupActions>
+            <Button type="submit" variant="primary" disabled={!valid} loading={update.isPending}>
+              {t("asg.settings.saveLimits")}
+            </Button>
+          </GroupActions>
+        </Group>
       </form>
-      <Switch
-        label={t("asg.settings.resumeJobs")}
-        checked={assignment.resumeJobs}
-        disabled={update.isPending}
-        onCheckedChange={(resumeJobs) => update.mutate({ ...args, body: { resumeJobs } })}
-      />
       {settings.isError && settings.data === undefined ? (
         <PartError
           title={t("asg.settings.failed")}
@@ -568,27 +627,28 @@ function SettingsForm({ workspaceId, assignment }: Part) {
           onRetry={() => void settings.refetch()}
         />
       ) : (
-        (settings.data?.rules.length ?? 0) > 0 && (
-          <>
-            <h3 className="work-subhead">{t("asg.settings.rules")}</h3>
-            <ul className="work-people">
-              {settings.data?.rules.map((rule) => (
-                <li key={rule.id}>
-                  <code className="work-code">{rule.rule}</code>
+        rules.length > 0 && (
+          <Group list label={t("asg.settings.rules")}>
+            {rules.map((rule) => (
+              <Row
+                key={rule.id}
+                kind="property"
+                title={<code className="work-code work-asg__code">{rule.rule}</code>}
+                trailing={
                   <Button
                     size="sm"
-                    variant="ghost"
+                    variant="quiet"
                     disabled={dropRule.isPending}
                     onClick={() => dropRule.mutate({ ...args, commandRuleId: rule.id })}
                   >
                     {t("asg.settings.dropRule")}
                   </Button>
-                </li>
-              ))}
-            </ul>
-          </>
+                }
+              />
+            ))}
+          </Group>
         )
       )}
-    </div>
+    </>
   );
 }
