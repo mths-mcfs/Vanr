@@ -3,10 +3,9 @@
  * sources, the agents' access and the usage. Loaded with the control area's chunk. Tokens only, as in
  * app.css (styles.test.ts reads this file).
  *
- * One mark of its own: the wire. Every connection is a card that starts with a short vertical bar whose tone
- * says whether it carries anything: live, waiting for a person (a sign-in again, tools to review), stopped,
- * or not plugged in at all. A column of services then reads by what works before a word of it is read.
- * The state is also written in a chip beside it, so it never depends on color alone.
+ * Connections are built with the shared blocks: a group per connected thing that opens with an identity
+ * row, and one group of rows for what can be connected. What is here is only what the blocks leave out:
+ * the neutral tile of a connection, long values cut inside a row, and the parts of the dialogs.
  */
 @layer vanr.app {
   .wire-block {
@@ -35,117 +34,63 @@
     max-width: 36rem;
   }
 
-  .wire-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
+  /* A connection's mark: its icon on a neutral tile. Connections carry no sector, so no sector tone. */
+  .conn-tile {
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg);
+  }
+
+  /* A long value in a row (an address, column names) is cut at its end instead of pushing the row. */
+  .conn-clip {
+    display: inline-block;
+    max-width: 18rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+  }
+
+  .conn-mono,
+  .conn-hint {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+  }
+
+  /* The last characters of a token after its name. */
+  .conn-hint {
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
+  }
+
+  /* A field written inside a group, in line with its rows. */
+  .conn-field {
+    padding: var(--vr-space-3) 1.125rem var(--vr-space-4);
+  }
+
+  /* The command that carries a new token, shown once. */
+  .conn-command {
     margin: 0;
-    padding: 0;
-    list-style: none;
+    padding: var(--vr-space-4) 1.125rem;
+    overflow-x: auto;
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+    white-space: pre;
   }
 
-  .wire-row {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    align-items: center;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-3) var(--vr-space-4) var(--vr-space-3) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .wire-row::before {
-    content: "";
-    position: absolute;
-    inset-block: var(--vr-space-3);
-    inset-inline-start: 0;
-    width: 3px;
-    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
-    background-color: var(--vr-line-control);
-  }
-
-  .wire-row[data-state="active"]::before {
-    background-color: var(--vr-success-fg);
-  }
-
-  .wire-row[data-state="reauth_required"]::before {
-    background-color: var(--vr-warning-fg);
-  }
-
-  .wire-row[data-state="suspended"]::before {
-    background-color: var(--vr-danger-fg);
-  }
-
-  .wire-row__who {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .wire-row__name {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .wire-row__what {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .conn-text {
+    margin: 0;
+    padding: var(--vr-space-4) 1.125rem 0;
     color: var(--vr-fg-muted);
   }
 
-  .wire-row[data-state="later"] .wire-row__name,
-  .wire-row[data-state="later"] .wire-row__what {
-    color: var(--vr-fg-subtle);
-  }
-
-  .wire-row__note {
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-warning-fg);
-  }
-
-  .wire-row__address {
-    overflow: hidden;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    color: var(--vr-fg-subtle);
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .wire-row__chips,
-  .wire-row__actions {
+  /* A sentence on the sheet under the groups, such as a read that failed, with its retry. */
+  .conn-note {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: flex-end;
     gap: var(--vr-space-2);
-  }
-
-  .wire-chip--live,
-  .wire-chip--attention,
-  .wire-chip--stopped {
-    min-height: 1.25rem;
-    border-color: transparent;
-    border-radius: var(--vr-radius-pill);
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .wire-chip--live {
-    color: var(--vr-success-fg);
-    background: var(--vr-success-wash);
-  }
-
-  .wire-chip--attention {
-    color: var(--vr-warning-fg);
-    background: var(--vr-warning-wash);
-  }
-
-  .wire-chip--stopped {
-    color: var(--vr-danger-fg);
-    background: var(--vr-danger-wash);
+    margin: var(--vr-space-3) 4px 0;
+    color: var(--vr-fg-muted);
   }
 
   /* The ways to connect a service, one above the other in its dialog. */
@@ -223,317 +168,62 @@
 
   .tool-review__name {
     font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
+    font-size: 0.92em;
     overflow-wrap: anywhere;
   }
 
   .tool-review__hint {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
     color: var(--vr-info-fg);
   }
 
-  /* The access matrix: agents down, connections across; the agent column stays put while it scrolls. */
-  .grid-wrap {
-    max-width: 100%;
-    overflow-x: auto;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
+  /* Access: a level picker at the end of a connection's row; a sentence or a wait in a muted line. */
+  .access-row__level {
+    min-inline-size: 10.5rem;
   }
 
-  .grid {
-    min-width: 100%;
-    border-collapse: separate;
-    border-spacing: 0 2px;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-  }
-
-  .grid th,
-  .grid td {
-    padding: var(--vr-space-2) var(--vr-space-3);
-    text-align: start;
-    white-space: nowrap;
-  }
-
-  .grid thead th {
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .grid tbody td {
-    background-color: var(--vr-bg-raised);
-  }
-
-  .grid th[scope="row"],
-  .grid thead th:first-child {
-    position: sticky;
-    inset-inline-start: 0;
-    z-index: 1;
-  }
-
-  .grid th[scope="row"] {
-    border-start-start-radius: var(--vr-radius-2);
-    border-end-start-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .grid tbody td:last-child {
-    border-start-end-radius: var(--vr-radius-2);
-    border-end-end-radius: var(--vr-radius-2);
-  }
-
-  /* An agent with everything: its cells are moot, and read as such. */
-  .grid tr[data-everything="true"] td + td > * {
-    opacity: 0.55;
-  }
-
-  .grid td[data-level="none"] .vr-select {
+  [data-everything="true"] .access-row__level {
     color: var(--vr-fg-subtle);
   }
 
-  /* Usage: the month's figure, its meter, and the rows by kind and by agent. */
-  .spend {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-5);
+  .access-muted {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
   }
 
-  .spend__total {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-5);
-  }
-
-  .spend__since {
-    margin: 0;
-    font-size: var(--vr-text-sm);
+  .access-note,
+  .usage-note {
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
-  .spend__figure {
-    margin: 0;
-  }
-
-  .spend__amount {
-    font-family: var(--vr-font-title);
-    font-size: var(--vr-text-2xl);
-    line-height: var(--vr-text-2xl-lh);
-    font-variant-numeric: tabular-nums;
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .spend__of {
-    color: var(--vr-fg-muted);
-  }
-
-  .spend__why {
-    max-width: 40rem;
-  }
-
-  .spend__part {
+  /* The label of the spend by kind, with the period picker on its right. */
+  .usage-period {
     display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .spend-meter {
-    display: block;
-    inline-size: 100%;
-    block-size: 6px;
-    appearance: none;
-    border: 0;
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-bg-sunken);
-  }
-
-  .spend-meter::-webkit-meter-bar {
-    border: 0;
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-bg-sunken);
-  }
-
-  .spend-meter::-webkit-meter-optimum-value,
-  .spend-meter::-webkit-meter-suboptimum-value,
-  .spend-meter::-webkit-meter-even-less-good-value {
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-accent);
-  }
-
-  .spend-meter::-moz-meter-bar {
-    border-radius: var(--vr-radius-pill);
-    background: var(--vr-accent);
-  }
-
-  .spend-meter[data-tone="near"]::-webkit-meter-optimum-value {
-    background: var(--vr-warning-fg);
-  }
-
-  .spend-meter[data-tone="near"]::-moz-meter-bar {
-    background: var(--vr-warning-fg);
-  }
-
-  .spend-meter[data-tone="over"]::-webkit-meter-optimum-value {
-    background: var(--vr-danger-fg);
-  }
-
-  .spend-meter[data-tone="over"]::-moz-meter-bar {
-    background: var(--vr-danger-fg);
-  }
-
-  .spend-list {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-    list-style: none;
-  }
-
-  .spend-list__row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    align-items: baseline;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-raised);
-  }
-
-  .spend-list__row--agent .spend-meter {
-    grid-column: 1 / -1;
-  }
-
-  .spend-list__name {
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .spend-list__calls {
-    font-size: var(--vr-text-sm);
-    color: var(--vr-fg-muted);
-  }
-
-  .spend-list__amount {
-    font-variant-numeric: tabular-nums;
-    text-align: end;
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-  }
-
-  .spend__default {
-    max-width: 24rem;
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  /* ---------- tokens for outside agents (MCP access) ---------- */
-
-  .mcp-access__form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-  }
-
-  .mcp-access__new {
-    display: flex;
-    flex-wrap: wrap;
     align-items: flex-end;
-    gap: var(--vr-space-3);
-  }
-
-  .mcp-access__new > .vr-field {
-    flex: 1 1 16rem;
-  }
-
-  .mcp-access__scopes-field {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .mcp-access__scopes-legend {
-    padding: 0;
-    font-size: var(--vr-text-sm);
-    font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg);
-  }
-
-  .mcp-access__scopes-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2) var(--vr-space-4);
-  }
-
-  .mcp-access__scopes {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1);
-    margin-top: var(--vr-space-1);
-  }
-
-  .mcp-access__command {
-    margin: 0;
-    padding: var(--vr-space-3);
-    overflow-x: auto;
-    border-radius: var(--vr-radius-2);
-    background: var(--vr-bg-sunken);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    white-space: pre;
-  }
-
-  .mcp-access__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .mcp-access__row {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
     gap: var(--vr-space-3);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
+    margin: 2.125rem 4px 0.625rem;
   }
 
-  .mcp-access__who {
+  .usage-period > .vr-group-label {
+    margin: 0;
+  }
+
+  .usage-period__control {
+    inline-size: auto;
+    min-inline-size: 9rem;
+  }
+
+  .usage-default {
     display: flex;
     flex-direction: column;
-    gap: var(--vr-space-1);
-    min-width: 0;
-    overflow-wrap: anywhere;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-4) 1.125rem;
   }
 
   @media (max-width: 40rem) {
-    .wire-row {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .wire-row > .vr-chip {
-      justify-self: start;
-    }
-
-    .wire-row__chips,
-    .wire-row__actions {
-      justify-content: flex-start;
-    }
-
     .tool-review__row,
     .wire-pair,
     .wire-rules__row {

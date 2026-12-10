@@ -1,7 +1,7 @@
 // The Data sources section against the real server: an owner connects a customer database (a Postgres
 // double on a local port) by its fields, unencrypted because the double speaks plain text. The server
-// opens a read-only session to check it, and the section then lists it with the column it suggests
-// hiding. After a reload the connection is still there, and its password is in no answer.
+// opens a read-only session to check it, and the section then shows its group with the column it
+// suggests hiding. After a reload the connection is still there, and its password is in no answer.
 import { expect, test } from "./fixtures.ts";
 import { type PostgresDouble, startPostgresDouble } from "./postgres-double.ts";
 
@@ -27,11 +27,16 @@ test("an owner connects a database source and it holds after a reload", async ({
   const double = pg;
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/settings/data-sources`);
-  const databases = page.getByRole("region", { name: t("control", "db.title") });
-  await expect(databases.getByText(t("control", "db.none"))).toBeVisible();
-  await expect(page.getByRole("region", { name: t("control", "box.title") })).toBeVisible();
+  const offers = page.getByRole("list", { name: t("control", "conn.offers") });
+  await expect(
+    offers.getByRole("button", {
+      name: t("control", "conn.connectNamed", { name: t("control", "box.offerTitle") }),
+    }),
+  ).toBeVisible();
 
-  await databases.getByRole("button", { name: t("control", "db.add") }).click();
+  await offers
+    .getByRole("button", { name: t("control", "conn.connectNamed", { name: t("control", "db.offerTitle") }) })
+    .click();
   const form = page.getByRole("form", { name: t("control", "db.addTitle") });
   await form.getByLabel(t("control", "db.name"), { exact: true }).fill("Shop customers");
   await form.getByRole("radio", { name: new RegExp(t("control", "db.byFields")) }).check();
@@ -49,12 +54,9 @@ test("an owner connects a database source and it holds after a reload", async ({
     page.getByText(t("control", "db.connected", { name: "Shop customers" }), { exact: true }),
   ).toBeVisible();
 
-  const listed = databases
-    .getByRole("list", { name: t("control", "db.title") })
-    .getByRole("listitem")
-    .filter({ hasText: "Shop customers" });
+  const listed = page.getByRole("group", { name: "Shop customers" });
   await expect(listed).toContainText(t("control", "db.status.active"));
-  await expect(listed).toContainText(t("control", "wire.noAgents"));
+  await expect(listed).toContainText(t("control", "conn.passwordSaved"));
   await expect(listed).toContainText("public.customers.card_number");
 
   await page.reload();

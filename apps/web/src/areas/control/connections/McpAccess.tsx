@@ -10,12 +10,13 @@ import {
   type McpToken,
   type McpTokenCreated,
 } from "@vanr/contract";
-import { Button, Callout, Checkbox, Chip, EmptyState, Field, Input } from "@vanr/ui";
+import { Button, Field, Group, GroupActions, IdentityRow, Input, Row, SwitchRow } from "@vanr/ui";
+import { KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouteParams } from "../../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useOutcome } from "../shared.tsx";
-import { Block, PartError, PartLoading, SECRET, useLatch } from "./shared.tsx";
+import { MarkTile, PartError, PartLoading, SECRET, useLatch } from "./shared.tsx";
 
 const NAME_MAX = 80;
 /** The name the server gives itself in `serverInfo`. */
@@ -132,121 +133,129 @@ export function McpAccessSection() {
     );
 
   return (
-    <Block title={t("mcpToken.title")} lead={t("mcpToken.lead")}>
+    <>
       <form
-        className="mcp-access__form"
+        aria-label={t("mcpToken.title")}
         onSubmit={(e) => {
           e.preventDefault();
           onCreate();
         }}
       >
-        <div className="mcp-access__new">
-          <Field label={t("mcpToken.name")}>
-            <Input
-              value={name}
-              maxLength={NAME_MAX}
-              placeholder={t("mcpToken.namePlaceholder")}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </Field>
-          <Button
-            type="submit"
-            variant="primary"
-            loading={create.isPending}
-            disabled={!name.trim() || selected.length === 0}
-          >
-            {t("mcpToken.create")}
-          </Button>
-        </div>
-        <fieldset className="mcp-access__scopes-field">
-          <legend className="mcp-access__scopes-legend">{t("mcpToken.scopes")}</legend>
-          <p className="control-note">{t("mcpToken.scopesHint")}</p>
-          <div className="mcp-access__scopes-grid">
-            {MCP_SCOPES.map((scope) => (
-              <Checkbox
-                key={scope}
-                label={t(SCOPE_KEY[scope])}
-                checked={selected.includes(scope)}
-                disabled={create.isPending}
-                onCheckedChange={(checked) => toggleScope(scope, checked === true)}
+        <Group>
+          <IdentityRow
+            tile={<MarkTile icon={KeyRound} />}
+            name={t("mcpToken.title")}
+            nameAs="h3"
+            description={t("mcpToken.lead")}
+          />
+          <div className="conn-field">
+            <Field label={t("mcpToken.name")}>
+              <Input
+                value={name}
+                maxLength={NAME_MAX}
+                placeholder={t("mcpToken.namePlaceholder")}
+                onChange={(e) => setName(e.target.value)}
               />
-            ))}
+            </Field>
           </div>
-        </fieldset>
+        </Group>
+        <Group label={t("mcpToken.scopes")}>
+          {MCP_SCOPES.map((scope) => (
+            <SwitchRow
+              key={scope}
+              title={t(SCOPE_KEY[scope])}
+              checked={selected.includes(scope)}
+              disabled={create.isPending}
+              onCheckedChange={(checked) => toggleScope(scope, checked)}
+            />
+          ))}
+          <GroupActions>
+            <Button
+              type="submit"
+              variant="primary"
+              loading={create.isPending}
+              disabled={!name.trim() || selected.length === 0}
+            >
+              {t("mcpToken.create")}
+            </Button>
+          </GroupActions>
+        </Group>
       </form>
       {banner?.kind === "created" && (
-        <Callout tone="warning" title={t("mcpToken.copyNow")}>
-          <pre className="mcp-access__command">{command}</pre>
-          <div className="approval__actions">
-            <Button variant="secondary" size="sm" onClick={() => setBanner(null)}>
+        <Group label={t("mcpToken.copyNow")}>
+          <pre className="conn-command">{command}</pre>
+          <GroupActions>
+            <Button variant="quiet" onClick={() => setBanner(null)}>
               {t("mcpToken.done")}
             </Button>
-          </div>
-        </Callout>
+          </GroupActions>
+        </Group>
       )}
       {banner?.kind === "mismatch" && (
-        <Callout tone="danger" title={t("mcpToken.scopeMismatchTitle")}>
-          <p>
+        <Group label={t("mcpToken.scopeMismatchTitle")}>
+          <p className="conn-text" role="alert">
             {t("mcpToken.scopeMismatchBody", {
               scopes: banner.token.scopes.map((scope) => t(SCOPE_KEY[scope])).join(", "),
             })}
           </p>
-          <div className="approval__actions">
+          <GroupActions>
+            <Button variant="quiet" onClick={() => setBanner(null)}>
+              {t("mcpToken.dismiss")}
+            </Button>
             <Button
               variant="danger"
-              size="sm"
               loading={revoke.isPending && revoke.variables?.tokenId === banner.token.id}
               disabled={revoke.isPending}
               onClick={() => revokeToken(banner.token.id)}
             >
               {t("mcpToken.revoke")}
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => setBanner(null)}>
-              {t("mcpToken.dismiss")}
-            </Button>
-          </div>
-        </Callout>
+          </GroupActions>
+        </Group>
       )}
       {tokens.isPending ? (
         <PartLoading />
       ) : tokens.isError ? (
         <PartError title={t("mcpToken.failed")} error={tokens.error} onRetry={() => void tokens.refetch()} />
-      ) : tokens.data.length === 0 ? (
-        <EmptyState title={t("mcpToken.empty")} />
       ) : (
-        <ul className="mcp-access__list" aria-label={t("mcpToken.list")}>
-          {tokens.data.map((token) => (
-            <li key={token.id} className="mcp-access__row">
-              <span className="mcp-access__who">
-                <span>
-                  <strong>{token.name}</strong> <code>…{token.hint}</code>
-                </span>
-                <span className="mcp-access__scopes">
-                  {token.scopes.map((scope) => (
-                    <Chip key={scope}>{t(SCOPE_KEY[scope])}</Chip>
-                  ))}
-                </span>
-                <span className="control-note">
-                  {t("mcpToken.expires", { date: date(token.expiresAt) })} ·{" "}
-                  {token.lastUsedAt
-                    ? t("mcpToken.used", { date: date(token.lastUsedAt) })
-                    : t("mcpToken.never")}
-                </span>
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                loading={revoke.isPending && revoke.variables?.tokenId === token.id}
-                disabled={revoke.isPending}
-                aria-label={t("mcpToken.revokeOne", { name: token.name })}
-                onClick={() => revokeToken(token.id)}
-              >
-                {t("mcpToken.revoke")}
-              </Button>
-            </li>
-          ))}
-        </ul>
+        tokens.data.length > 0 && (
+          <Group label={t("mcpToken.list")}>
+            {tokens.data.map((token) => (
+              <Row
+                key={token.id}
+                title={
+                  <>
+                    {token.name} <span className="conn-hint">…{token.hint}</span>
+                  </>
+                }
+                detail={token.scopes.map((scope) => t(SCOPE_KEY[scope])).join(", ")}
+                value={
+                  <>
+                    {t("mcpToken.expires", { date: date(token.expiresAt) })}
+                    <small>
+                      {token.lastUsedAt
+                        ? t("mcpToken.used", { date: date(token.lastUsedAt) })
+                        : t("mcpToken.never")}
+                    </small>
+                  </>
+                }
+                trailing={
+                  <Button
+                    variant="quiet"
+                    size="sm"
+                    loading={revoke.isPending && revoke.variables?.tokenId === token.id}
+                    disabled={revoke.isPending}
+                    aria-label={t("mcpToken.revokeOne", { name: token.name })}
+                    onClick={() => revokeToken(token.id)}
+                  >
+                    {t("mcpToken.revoke")}
+                  </Button>
+                }
+              />
+            ))}
+          </Group>
+        )
       )}
-    </Block>
+    </>
   );
 }

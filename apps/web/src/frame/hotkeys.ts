@@ -43,7 +43,7 @@ export type FrameShortcutItem = {
     | "shortcuts.toggleSidebar"
     | "shortcuts.title"
     | "route.home"
-    | "rail.chat"
+    | "rail.conversations"
     | "route.wiki"
     | "route.files"
     | "route.assignments";
@@ -56,7 +56,7 @@ export const FRAME_SHORTCUTS: readonly FrameShortcutItem[] = [
   { id: "sidebar", group: "general", labelKey: "shortcuts.toggleSidebar", hotkeys: ["Mod+B", "Mod+\\"] },
   { id: "shortcuts", group: "general", labelKey: "shortcuts.title", hotkeys: ["?"] },
   { id: "home", group: "navigation", labelKey: "route.home", hotkeys: [["G", "H"]] },
-  { id: "chat", group: "navigation", labelKey: "rail.chat", hotkeys: [["G", "C"]] },
+  { id: "chat", group: "navigation", labelKey: "rail.conversations", hotkeys: [["G", "C"]] },
   { id: "wiki", group: "navigation", labelKey: "route.wiki", hotkeys: [["G", "W"]] },
   { id: "files", group: "navigation", labelKey: "route.files", hotkeys: [["G", "F"]] },
   { id: "assignments", group: "navigation", labelKey: "route.assignments", hotkeys: [["G", "A"]] },

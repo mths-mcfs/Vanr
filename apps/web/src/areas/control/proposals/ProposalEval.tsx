@@ -1,12 +1,12 @@
-// On the card of a pending change to an agent's instructions: run the agent's test cases with the
+// In the group of a pending change to an agent's instructions: run the agent's test cases with the
 // current and the proposed text and compare. It only informs the decision. While a run is going it is
-// read again every 1.5 s, as the cases finish one by one. When the cases can't be read, the block
-// stays out of the way.
+// read again every 1.5 s, as the cases finish one by one. When the cases can't be read, or the agent
+// has none, the block stays out of the way.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentEval, AgentEvalSide, Proposal } from "@vanr/contract";
-import { Button, Callout, Chip } from "@vanr/ui";
+import { Button } from "@vanr/ui";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
-import { Block, useOutcome } from "../shared.tsx";
+import { Passage, useOutcome } from "../shared.tsx";
 
 const POLL_MS = 1500;
 
@@ -23,7 +23,7 @@ function Side({ label, side }: { label: string; side: AgentEvalSide }) {
   return (
     <div className="eval-side" data-pass={side.pass}>
       <span className="eval-side__label">
-        {label} <Chip>{side.pass ? t("eval.pass") : t("eval.fail")}</Chip>
+        {label} · <span className="eval-side__verdict">{side.pass ? t("eval.pass") : t("eval.fail")}</span>
       </span>
       <p className="eval-side__text">{side.text}</p>
       {side.failed.length > 0 && (
@@ -63,18 +63,21 @@ function EvalResult({ run }: { run: AgentEval }) {
   return (
     <div className="eval">
       {run.status === "failed" && (
-        <Callout tone="danger">{t("eval.failed", { error: run.error ?? "" })}</Callout>
+        <p className="eval__failed" role="alert">
+          {t("eval.failed", { error: run.error ?? "" })}
+        </p>
       )}
       {summary !== null && (
         <p className="eval__score">
           <strong>
             {t("eval.score", { before: summary.beforePass, after: summary.afterPass, cases: summary.cases })}
-          </strong>{" "}
-          <Chip>
+          </strong>
+          {" · "}
+          <span data-worse={summary.regressions > 0 || undefined}>
             {summary.regressions > 0
               ? t("eval.regressions", { count: summary.regressions })
               : t("eval.noRegressions")}
-          </Chip>
+          </span>
         </p>
       )}
       <ol className="eval__cases">
@@ -88,7 +91,7 @@ function EvalResult({ run }: { run: AgentEval }) {
           </li>
         ))}
       </ol>
-      <p className="control-note">
+      <p className="eval__note">
         {t("eval.advisory")}
         {cost !== null && <> {t("eval.cost", { value: cost })}</>}
       </p>
@@ -120,30 +123,27 @@ export function ProposalEval({ workspaceId, proposal }: { workspaceId: string; p
   if (agentId === "" || cases.isError || cases.isPending) return null;
   const latest = evals.data?.[0];
   const count = cases.data.length;
+  // Nothing to run and nothing that ran: the section is left out.
+  if (count === 0 && latest === undefined) return null;
   return (
-    <Block label={t("eval.title")}>
+    <Passage label={t("eval.title")}>
       {latest !== undefined && <EvalResult run={latest} />}
-      {count === 0 ? (
-        <p className="control-note">{t("eval.noCases")}</p>
-      ) : (
-        latest?.status !== "running" &&
-        proposal.status === "pending" && (
-          <div>
-            <Button
-              variant="secondary"
-              loading={start.isPending}
-              onClick={() =>
-                start.mutate(
-                  { workspaceId, agentId, body: { proposalId: proposal.id } },
-                  { onError: (error) => outcome.failed(error) },
-                )
-              }
-            >
-              {latest === undefined ? t("eval.run", { count }) : t("eval.rerun")}
-            </Button>
-          </div>
-        )
+      {count > 0 && latest?.status !== "running" && proposal.status === "pending" && (
+        <div className="eval__run">
+          <Button
+            variant="quiet"
+            loading={start.isPending}
+            onClick={() =>
+              start.mutate(
+                { workspaceId, agentId, body: { proposalId: proposal.id } },
+                { onError: (error) => outcome.failed(error) },
+              )
+            }
+          >
+            {latest === undefined ? t("eval.run", { count }) : t("eval.rerun")}
+          </Button>
+        </div>
       )}
-    </Block>
+    </Passage>
   );
 }

@@ -2,539 +2,225 @@
  * The debates area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
  * file too).
  *
- * A debate reads as an article: one column, the question on top, who sits at the table, then what each one
- * holds and said. A position is a raised block with its speaker's face; a comment stays on the page. The round
- * rail says how far it went: a ring for the sealed opening, then a notch per round of challenge, filled as the
- * debate reaches it. What waits on the reader carries the amber rail of every decision.
+ * Both screens are built from the shared blocks (Screen, Group, Row, IdentityRow): this file only adds
+ * what the blocks don't draw. A line of text that wraps inside a group, a field inside a group, the
+ * positions table and the posts of the talk take the rows' rhythm: 18px in from the box's edge, a faint
+ * hairline between them, no boxes of their own.
  */
 @layer vanr.app {
-  .debates__head {
+  /* The list's bar: the search on the left, then "more" and the one primary action. */
+  .debates-bar {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--vr-space-4);
-    margin-block-end: 0;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-block-end: var(--vr-space-2);
   }
 
-  .debates__lead {
-    max-width: 40rem;
-  }
-
-  .debates__group {
-    margin: 0;
-  }
-
-  .debates__group-title {
-    margin: 0 0 var(--vr-space-3);
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .debates__tools {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: var(--vr-space-4);
-    margin-block-end: calc(-1 * var(--vr-space-2));
-  }
-
-  .debates__search {
-    flex: 1 1 16rem;
-    max-width: 28rem;
-  }
-
-  .debates__note {
-    margin: 0;
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    max-width: 56rem;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .debate-row {
+  .debates-bar__search {
     position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: var(--vr-space-2) var(--vr-space-4);
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  /* It waits on the reader: an amber bar, set in from the card's edge. */
-  .debates__group--you .debate-row::before,
-  .debate-verdict[data-state="pending"]::before,
-  .debate-destination[data-status="proposed"]::before {
-    content: "";
-    position: absolute;
-    inset-block: var(--vr-space-3);
-    inset-inline-start: 0;
-    width: 3px;
-    border-radius: 0 var(--vr-radius-1) var(--vr-radius-1) 0;
-    background-color: var(--vr-decision);
-  }
-
-  .debate-row__head {
     display: flex;
-    flex-wrap: wrap;
+    flex: 1 1 auto;
     align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    grid-column: 1 / -1;
+    min-width: 0;
+    max-width: 20rem;
+    margin-inline-end: auto;
+    color: var(--vr-fg-subtle);
   }
 
-  .debate-row__title {
+  .debates-bar__search > svg {
+    position: absolute;
+    inset-inline-start: var(--vr-space-3);
+    pointer-events: none;
+  }
+
+  .debates-bar__search > input {
+    width: 100%;
+    padding-inline-start: var(--vr-space-8);
+  }
+
+  /* A quiet sentence on the sheet, under a group: a note, an empty search, a warning. */
+  .debates__note {
+    margin: var(--vr-space-3) 4px 0;
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-strong);
-    color: var(--vr-fg);
-    text-decoration: none;
-    overflow-wrap: anywhere;
-  }
-
-  .debate-row__title:hover {
-    text-decoration: underline;
-  }
-
-  .debate-row__progress {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    grid-column: 1 / -1;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
     color: var(--vr-fg-muted);
   }
 
-  .debate-row__goal {
-    margin: 0;
-    max-width: 70ch;
-    color: var(--vr-fg-muted);
-    overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .debate-row__goal[data-stuck] {
+  .debates__note[data-tone="danger"] {
     color: var(--vr-danger-fg);
   }
 
-  .debate-row__when {
-    margin: 0;
-    align-self: end;
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-subtle);
+  /* An empty state is one sentence and one action, on the sheet, without a box. */
+  .debates .vr-empty {
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  /* The way back from a sub-view. */
+  .debate-back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    max-width: 100%;
+    margin: 0 4px var(--vr-space-2);
+    overflow: hidden;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  /* The round rail: a ring for the sealed opening, then a notch per round of challenge. */
-  .debate-rail {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-  }
-
-  .debate-rail__opening {
-    inline-size: 10px;
-    block-size: 10px;
-    border: 2px solid var(--vr-accent);
-    border-radius: 50%;
-  }
-
-  .debate-rail__notch {
-    inline-size: 14px;
-    block-size: 6px;
-    border-radius: var(--vr-radius-1);
-    background-color: var(--vr-bg-active);
-  }
-
-  .debate-rail__notch[data-reached] {
-    background-color: var(--vr-accent);
-  }
-
-  .debate-rail__notch[data-current] {
-    outline: 2px solid var(--vr-accent-wash);
-    outline-offset: 1px;
-  }
-
-  .debate-rail[data-finished] .debate-rail__opening {
-    border-color: var(--vr-fg-subtle);
-  }
-
-  .debate-rail[data-finished] .debate-rail__notch[data-reached] {
-    background-color: var(--vr-fg-subtle);
-  }
-
-  [data-status="done"] .debate-rail[data-finished] .debate-rail__opening {
-    border-color: var(--vr-success-fg);
-  }
-
-  [data-status="done"] .debate-rail[data-finished] .debate-rail__notch[data-reached] {
-    background-color: var(--vr-success-fg);
-  }
-
-  /* The table in a list's row: one small seat per participant in speaking order, the awaited one ringed. */
-  .debate-table {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .debate-table__seat {
-    display: inline-flex;
-    border-radius: 50%;
-    outline: 2px solid transparent;
-    outline-offset: 1px;
-  }
-
-  .debate-table__seat[data-waited] {
-    outline-color: var(--vr-decision);
-  }
-
-  /* The table on the debate's own page: a card per participant, with its face and its name. */
-  .debate-seats {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .debate-seats__seat {
-    display: flex;
-    align-items: center;
-    gap: var(--vr-space-3);
-    min-width: 0;
-    padding: var(--vr-space-3);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-    font-weight: var(--vr-weight-medium);
-    overflow-wrap: anywhere;
-  }
-
-  .debate-seats__seat > :last-child {
-    min-width: 0;
-  }
-
-  .debate-seats__seat[data-waited] {
-    background-color: var(--vr-decision-wash);
-    color: var(--vr-decision);
-  }
-
-  /* The numbers of the last days, folded until asked for. */
-  .debate-metrics {
-    max-width: 56rem;
-  }
-
-  .debate-metrics__toggle {
-    cursor: pointer;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-metrics__toggle:hover {
+  .debate-back:hover {
     color: var(--vr-fg);
   }
 
-  .debate-metrics__body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin-block-start: var(--vr-space-3);
+  .debate-back + .vr-group-label {
+    margin-top: var(--vr-space-4);
   }
 
-  .debate-metrics__note {
-    margin: var(--vr-space-3) 0 0;
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-metrics__figures {
+  /* A line of a group whose text wraps: a goal, a summary, points, a proposal's text. */
+  .debate-text {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
-    gap: var(--vr-space-2);
-    margin: 0;
-  }
-
-  .debate-metrics__figure {
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: var(--vr-space-2);
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .debate-metrics__figure dt {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-metrics__figure dd {
-    margin: 0;
-    font-size: var(--vr-text-xl);
-    line-height: var(--vr-text-xl-lh);
-    font-weight: var(--vr-weight-strong);
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* A figure that is a sentence rather than a number takes two columns and the body size. */
-  .debate-metrics__figure[data-long] {
-    grid-column: span 2;
-  }
-
-  .debate-metrics__figure[data-long] dd {
-    font-size: var(--vr-text-md);
-    line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-medium);
-  }
-
-  /* Starting a debate. */
-  .debate-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-4);
-  }
-
-  .debate-form__row {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
-    gap: var(--vr-space-4);
-  }
-
-  .debate-form__seats {
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .debate-form__seats legend {
-    padding: 0;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .debate-form__hint {
-    margin: var(--vr-space-1) 0 var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-form__choices {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-    gap: var(--vr-space-2) var(--vr-space-4);
-  }
-
-  .debate-form__estimate {
-    margin: 0 auto 0 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  /* One debate's page. */
-  .debate-page__back {
-    display: inline-flex;
-    align-items: center;
     gap: var(--vr-space-1);
-  }
-
-  /* One reading column. */
-  .debate-page > * {
-    width: 100%;
-    max-width: 50rem;
-  }
-
-  .debate-page > .debate-page__back {
-    width: fit-content;
-  }
-
-  .debate-page {
-    gap: var(--vr-space-5);
-  }
-
-  .debate-page__head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: var(--vr-space-4);
-  }
-
-  .debate-page__heading {
-    flex: 1 1 28rem;
-    min-width: 0;
-  }
-
-  .debate-page__title {
-    overflow-wrap: anywhere;
-  }
-
-  .debate-page__origin {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: 0 0 var(--vr-space-1);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-page__facts {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--vr-space-2) var(--vr-space-3);
-    margin-block-start: var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-page__steer {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .debate-page__goal {
-    max-width: 70ch;
-    margin: 0;
-    font-size: var(--vr-text-lg);
-    line-height: var(--vr-text-lg-lh);
-    overflow-wrap: anywhere;
-    white-space: pre-wrap;
-  }
-
-  .debate-page__table {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .debate-page__spend {
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-    font-variant-numeric: tabular-nums;
-    text-align: end;
-  }
-
-  .debate-page__notices {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-  }
-
-  .debate-page__notices:empty {
-    display: none;
-  }
-
-  .debate-page__note,
-  .debate-section__note {
-    margin: 0;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-section {
-    margin-block-start: var(--vr-space-4);
-  }
-
-  /* The reader's own part in it: a seat, a vote, a turn. */
-  .debate-seat,
-  .debate-vote,
-  .debate-composer {
-    padding: var(--vr-space-4) var(--vr-space-5) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .debate-section__title {
-    margin: 0 0 var(--vr-space-3);
-    font-size: var(--vr-text-lg);
-    line-height: var(--vr-text-lg-lh);
-    font-weight: var(--vr-weight-strong);
-  }
-
-  .debate-section h3 {
-    margin: var(--vr-space-4) 0 var(--vr-space-2);
+    padding: var(--vr-space-3) 1.125rem;
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .debate-text__label {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-text__body {
+    white-space: pre-line;
+  }
+
+  .debate-text__body :is(p, ul) {
+    margin: 0;
+  }
+
+  .debate-text__body ul {
+    padding-inline-start: var(--vr-space-5);
+    white-space: normal;
+  }
+
+  .debate-text__point + .debate-text__point {
+    margin-top: var(--vr-space-2);
+  }
+
+  .debate-text[data-tone="strong"] .debate-text__body {
     font-weight: var(--vr-weight-medium);
   }
 
-  /* The positions grid: rows are participants, columns are rounds. */
+  .debate-text[data-tone="muted"] {
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-text[data-tone="danger"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .debate-text[data-tone="decision"] .debate-text__body {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .debate-text[role="alert"] {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center;
+  }
+
+  /* One answer of the blind read, marked once picked. */
+  .debate-text[data-picked] .debate-text__label {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  /* A field inside a group: its label above, the raised field below, in the rows' rhythm. */
+  .debate-field {
+    padding: var(--vr-space-3) 1.125rem;
+  }
+
+  /* A select in a row's value keeps to its content's width. */
+  .vr-row__value > .vr-select {
+    min-width: 12rem;
+  }
+
+  /* A destination is a few lines of its group: the hairlines go between its own lines too. */
+  .debate-destination > * {
+    position: relative;
+  }
+
+  .debate-destination > * + *::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+  }
+
+  /* Starting a debate: the estimate on the left of the buttons, under the last group. */
+  .debate-new__foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    margin-top: var(--vr-space-6);
+  }
+
+  .debate-new__estimate {
+    flex: 1 1 16rem;
+    margin: 0 4px;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* The positions: a table that keeps its nature, set in the group's rows. */
   .debate-grid__scroll {
     overflow-x: auto;
-    padding: var(--vr-space-1);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
   }
 
   .debate-grid {
     width: 100%;
-    border-collapse: separate;
-    border-spacing: 0 2px;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    border-collapse: collapse;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
   .debate-grid th,
   .debate-grid td {
-    padding: var(--vr-space-2) var(--vr-space-3);
+    padding: var(--vr-space-3) var(--vr-space-3);
     text-align: start;
     vertical-align: top;
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  .debate-grid :is(th, td):first-child {
+    padding-inline-start: 1.125rem;
+  }
+
+  .debate-grid :is(th, td):last-child {
+    padding-inline-end: 1.125rem;
   }
 
   .debate-grid thead th {
+    border-top: 0;
     font-weight: var(--vr-weight-medium);
-    color: var(--vr-fg-muted);
+    color: var(--vr-fg-subtle);
   }
 
-  .debate-grid tbody :is(th, td) {
-    background-color: var(--vr-bg-raised);
-  }
-
-  .debate-grid tbody th {
-    border-start-start-radius: var(--vr-radius-2);
-    border-end-start-radius: var(--vr-radius-2);
-  }
-
-  .debate-grid tbody td:last-child {
-    border-start-end-radius: var(--vr-radius-2);
-    border-end-end-radius: var(--vr-radius-2);
-  }
-
-  .debate-grid tfoot th,
-  .debate-grid tfoot td {
+  .debate-grid tfoot :is(th, td) {
     color: var(--vr-fg-muted);
   }
 
@@ -545,13 +231,9 @@
 
   .debate-grid__letter {
     margin-inline-start: var(--vr-space-2);
-    padding: 0 var(--vr-space-1);
-    background-color: var(--vr-bg-sunken);
     font-family: var(--vr-font-mono);
-    border-radius: var(--vr-radius-1);
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
+    font-weight: var(--vr-weight-regular);
+    color: var(--vr-fg-subtle);
   }
 
   .debate-grid__cell[data-muted] {
@@ -572,95 +254,39 @@
   .debate-grid__confidence,
   .debate-grid__changed {
     display: block;
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
     color: var(--vr-fg-muted);
     font-variant-numeric: tabular-nums;
-  }
-
-  .debate-grid__cell[data-changed="argued"] .debate-grid__changed {
-    color: var(--vr-accent-fg);
   }
 
   .debate-grid__cell[data-changed="bare"] .debate-grid__changed {
     color: var(--vr-warning-fg);
   }
 
-  /* What was said. */
-  .debate-round__title {
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-posts {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
+  .debate-grid__note {
     margin: 0;
-    padding: 0;
-    list-style: none;
+    padding: var(--vr-space-3) 1.125rem;
+    border-top: var(--vr-border) solid var(--vr-line);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-subtle);
   }
 
+  /* What was said: a post is a line of its round's group, face on the left. */
   .debate-post {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
     gap: var(--vr-space-3);
-    padding: var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .debate-post[data-kind="comment"],
-  .debate-post[data-kind="free"] {
-    padding-block: var(--vr-space-2);
-    background: none;
-    box-shadow: none;
+    padding: var(--vr-space-4) 1.125rem;
   }
 
   .debate-post:target {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: 1px;
+    background-color: var(--vr-bg-hover);
   }
 
-  /* A sector at the table: a building, not a face, at the size of the faces beside it. */
-  .debate-sector {
+  .debate-post__main {
     display: grid;
-    place-items: center;
-    flex: none;
-    width: 1.75rem;
-    height: 1.75rem;
-    border-radius: 24%;
-    background-color: var(--vr-accent-wash);
-    color: var(--vr-accent);
-  }
-
-  .debate-sector[data-size="sm"] {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  .debate-sector[data-size="lg"] {
-    width: 2.25rem;
-    height: 2.25rem;
-  }
-
-  .debate-sector[data-working] {
-    outline: var(--vr-ring) solid var(--vr-accent);
-    outline-offset: 1px;
-  }
-
-  /* Who spoke under a letter has no face yet. */
-  .debate-post__letter {
-    display: grid;
-    place-items: center;
-    width: 1.75rem;
-    height: 1.75rem;
-    border-radius: 24%;
-    background-color: var(--vr-bg-active);
-    color: var(--vr-fg);
-    font-family: var(--vr-font-mono);
-    font-size: var(--vr-text-sm);
-    font-weight: var(--vr-weight-strong);
+    gap: var(--vr-space-1);
+    min-width: 0;
   }
 
   .debate-post__head {
@@ -668,252 +294,76 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: var(--vr-space-1) var(--vr-space-3);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
   }
 
-  .debate-post__kind,
-  .debate-post__when,
-  .debate-post__reply {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
+  .debate-post__head strong {
+    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg);
+  }
+
+  .debate-post__answer {
+    color: var(--vr-fg);
+  }
+
+  .debate-post__when {
+    margin-inline-start: auto;
+    color: var(--vr-fg-subtle);
+  }
+
+  .debate-post__letter {
+    display: inline-grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 10px;
+    background-color: var(--vr-bg-sunken);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     color: var(--vr-fg-muted);
   }
 
   .debate-post__reply {
-    margin: var(--vr-space-1) 0 0;
-  }
-
-  .debate-post__answer {
-    padding: 0 var(--vr-space-2);
-    border-radius: var(--vr-radius-pill);
-    background-color: var(--vr-accent-wash);
-    color: var(--vr-accent-fg);
-    font-size: var(--vr-text-sm);
+    margin: 0;
+    font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
-    font-weight: var(--vr-weight-medium);
+    color: var(--vr-fg-subtle);
   }
 
   .debate-post__body {
-    max-width: 70ch;
-    margin: var(--vr-space-1) 0 0;
+    margin: 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
-  .debate-post__evidence {
-    margin-block-start: var(--vr-space-2);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+  .debate-post[data-kind="out_of_budget"] .debate-post__body {
     color: var(--vr-fg-muted);
   }
 
-  .debate-post__evidence ul {
+  .debate-post__evidence {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .debate-post__evidence ul,
+  .debate-checks {
     margin: var(--vr-space-1) 0 0;
     padding-inline-start: var(--vr-space-5);
   }
 
-  .debate-composer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin-block-start: var(--vr-space-4);
-  }
-
-  .debate-composer__actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--vr-space-2);
-  }
-
-  /* How it ended. */
-  .debate-outcome__decision {
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-success-wash);
-  }
-
-  .debate-outcome__decision h3 {
-    margin-block-start: 0;
-  }
-
-  .debate-outcome__decision p {
-    font-size: var(--vr-text-lg);
-    line-height: var(--vr-text-lg-lh);
-  }
-
-  .debate-outcome__decision p,
-  .debate-outcome__summary {
-    margin: 0;
-    max-width: 70ch;
-    white-space: pre-wrap;
-  }
-
-  .debate-outcome__summary {
-    margin-block-start: var(--vr-space-3);
-  }
-
-  .debate-outcome__open .debate-outcome__point {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .debate-outcome__point + .debate-outcome__point {
-    margin-block-start: var(--vr-space-2);
-  }
-
-  .debate-outcome__point p {
-    margin: 0;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .debate-outcome__votes {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-    gap: var(--vr-space-2);
-    margin: var(--vr-space-4) 0 0;
-  }
-
-  .debate-outcome__votes > div {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .debate-outcome__vote-label {
-    font-size: var(--vr-text-xs);
-    line-height: var(--vr-text-xs-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-outcome__vote {
-    margin: 0;
-    font-weight: var(--vr-weight-medium);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .debate-outcome__steps {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--vr-space-3);
-  }
-
-  .debate-verdict {
-    position: relative;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--vr-space-3);
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-raised);
-    box-shadow: var(--vr-shadow-card);
-  }
-
-  .debate-verdict p {
-    margin: 0;
-  }
-
-  .debate-verdict[data-state="accepted"] {
-    background-color: var(--vr-success-wash);
-  }
-
-  .debate-verdict[data-state="reverted"] {
-    background-color: var(--vr-danger-wash);
-  }
-
-  .debate-blind {
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .debate-blind summary {
-    cursor: pointer;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .debate-blind__body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-3);
-    margin-block-start: var(--vr-space-3);
-  }
-
-  .debate-blind__pair {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
-    gap: var(--vr-space-4);
-  }
-
-  .debate-blind__side {
-    padding: var(--vr-space-3) var(--vr-space-4);
-    border: var(--vr-border) solid transparent;
-    background-color: var(--vr-bg-raised);
-    border-radius: var(--vr-radius-2);
-  }
-
-  .debate-blind__side[data-picked] {
-    border-color: var(--vr-accent);
-  }
-
-  .debate-blind__side h3 {
-    margin-block-start: 0;
-  }
-
-  .debate-blind__side p {
-    margin: 0;
-    white-space: pre-wrap;
-  }
-
-  @media (max-width: 40rem) {
-    .debate-metrics__figure[data-long] {
-      grid-column: auto;
-    }
-
-    .debate-row {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .debate-row__when {
-      align-self: start;
-    }
-  }
-
-  .debate-roles {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-4);
-    margin: var(--vr-space-2) 0 0;
-    padding: 0;
-    list-style: none;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-form__roles {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-    gap: var(--vr-space-3) var(--vr-space-4);
-  }
-
   .debate-checks {
-    margin: var(--vr-space-2) 0 0;
-    padding-inline-start: var(--vr-space-5);
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
   }
 
-  .debate-checks li[data-verdict="refuted"] strong {
+  .debate-checks [data-verdict="refuted"] strong {
     color: var(--vr-danger-fg);
-  }
-
-  .debate-checks li[data-verdict="supported"] strong {
-    color: var(--vr-success-fg);
   }
 
   .debate-checks__source {
@@ -921,136 +371,29 @@
     color: var(--vr-fg-muted);
   }
 
-  .debate-vote__form {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: var(--vr-space-3);
-    max-width: 40rem;
-    margin-block-start: var(--vr-space-3);
+  /* The graph keeps its nature and sits on the sheet: no frame, no fill, no dots. */
+  .debate-graph .work-graph__frame {
+    height: 36rem;
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
   }
 
-  .debate-vote__form > :first-child {
-    flex: 1 1 16rem;
+  .debate-graph .react-flow__background {
+    display: none;
   }
 
-  .debate-vote__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .debate-verdict__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-2);
-  }
-
-  .debate-verdict__veto {
-    flex-basis: 100%;
-  }
-
-  .debate-vote__tally {
-    margin: 0;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .debate-verdict[data-state="vetoed"] {
-    background-color: var(--vr-danger-wash);
-  }
-
-  .debate-destinations__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .debate-destination {
-    position: relative;
-    padding: var(--vr-space-4) var(--vr-space-5);
-    border-radius: var(--vr-radius-3);
+  .debate-graph .work-graph__node {
+    border-color: transparent;
+    border-radius: 14px;
     background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
   }
+}
 
-  .debate-destination[data-status="refused"] .debate-post__body {
-    color: var(--vr-fg-muted);
-  }
-
-  .debate-destinations__new {
-    margin-block-start: var(--vr-space-4);
-  }
-
-  .debate-destinations__new summary {
-    cursor: pointer;
-    font-weight: var(--vr-weight-medium);
-  }
-
-  .debate-destinations__new .debate-form {
-    margin-block-start: var(--vr-space-3);
-  }
-
-  /* View switcher (List / Graph) and wide graph frame on one debate's page. */
-  .debate-page__view {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-  }
-
-  .debate-choice {
-    display: inline-flex;
-    gap: 2px;
-    min-inline-size: 0;
-    margin: 0;
-    padding: 3px;
-    border: 0;
-    border-radius: var(--vr-radius-2);
-    background-color: var(--vr-bg-sunken);
-  }
-
-  .debate-choice__option {
-    min-height: var(--vr-control-sm);
-    padding: 0 var(--vr-space-3);
-    border: 0;
-    border-radius: var(--vr-radius-1);
-    background-color: transparent;
-    color: var(--vr-fg-muted);
-    font: inherit;
-    font-size: var(--vr-text-sm);
-    line-height: var(--vr-text-sm-lh);
-    cursor: pointer;
-  }
-
-  .debate-choice__option:hover {
-    color: var(--vr-fg);
-  }
-
-  .debate-choice__option[aria-pressed="true"] {
-    background-color: var(--vr-bg-raised);
-    color: var(--vr-fg);
-    font-weight: var(--vr-weight-medium);
-    box-shadow: var(--vr-shadow-control);
-  }
-
-  .debate-choice__option:focus-visible {
-    outline: var(--vr-ring) solid var(--vr-focus);
-    outline-offset: 1px;
-  }
-
-  .debate-page > .debate-graph {
-    max-width: none;
-  }
-
-  .debate-page__list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--vr-space-5);
-  }
-
-  .debate-page__list[hidden] {
-    display: none;
-  }
+/* Outside @layer vanr.app, as work.css's own override of the graph library is: the graph's canvas takes
+   the sheet's color instead of its sunken fill. */
+.work-graph.debate-graph .react-flow {
+  --xy-background-color: transparent;
+  background-color: transparent;
 }

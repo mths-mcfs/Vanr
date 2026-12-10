@@ -71,8 +71,9 @@ describe("signing out ends the generation", () => {
   test("a write whose answer arrives after signing out changes nothing on screen", async () => {
     const app = await renderApp({ path: "/onboarding", signedInAs: "usr_noor" });
     await app.user.type(await screen.findByLabelText("Workspace name"), "Elsewhere Press");
+    await app.user.click(screen.getByRole("button", { name: "Continue" }));
     const late = app.server.delay("createWorkspace");
-    await app.user.click(screen.getByRole("button", { name: "Create workspace" }));
+    await app.user.click(await screen.findByRole("button", { name: "Create workspace" }));
     await waitFor(() => expect(calls(app, "createWorkspace")).toBe(1));
     await app.user.click(screen.getByRole("button", { name: "Sign out" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
@@ -161,7 +162,8 @@ describe("two tabs of one browser", () => {
     app.runtime.drafts.write("note", "Ana's half sentence");
     await act(() => app.runtime.router.navigate({ to: "/onboarding" }));
     await app.user.type(await screen.findByLabelText("Workspace name"), "Private workspace");
-    await app.user.type(screen.getByLabelText("What does this team do?"), "Private context");
+    await app.user.click(screen.getByRole("button", { name: "Continue" }));
+    await app.user.type(await screen.findByLabelText("What does this team do?"), "Private context");
     const tab = otherTab(app);
     await tab.runtime.api.auth.signOut();
     await tab.runtime.api.auth.signIn({
@@ -174,8 +176,9 @@ describe("two tabs of one browser", () => {
     expect(app.runtime.api.client).not.toBe(before);
     expect(app.runtime.drafts.read("note")).toBeUndefined();
     await screen.findByText("Signed in as jonas@birchwood.example.");
+    // The name is gone, so the second question gives way to the first, empty.
     expect(screen.getByLabelText<HTMLInputElement>("Workspace name").value).toBe("");
-    expect(screen.getByLabelText<HTMLTextAreaElement>("What does this team do?").value).toBe("");
+    expect(screen.queryByLabelText("What does this team do?") === null).toBe(true);
     await act(() => app.runtime.router.navigate({ to: HOME }));
     await screen.findByRole("button", { name: "Jonas Lind, account menu" });
     await waitFor(() => expect(screen.queryByText(/decisions are waiting for you/)).toBeNull());

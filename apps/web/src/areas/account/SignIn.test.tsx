@@ -14,10 +14,11 @@ const signIns = (app: App) => app.server.calls.filter((call) => call.method === 
 
 // Every state of the sign-in screen, against the fake server.
 describe("sign in", () => {
-  test("idle: the title, the reason and the fields", async () => {
+  test("idle: the sentence, the fields and the way to the other path", async () => {
     await renderApp({ path: "/login" });
     expect(await screen.findByRole("heading", { level: 1, name: "Sign in" })).toBeDefined();
-    expect(screen.getByText("Use the email your workspace knows you by.")).toBeDefined();
+    expect(screen.getByRole("link", { name: "Create an account" }).getAttribute("href")).toBe("/signup");
+    expect(screen.getByRole("link", { name: "Forgot your password?" })).toBeDefined();
     expect(screen.getByLabelText("Email").getAttribute("autocomplete")).toBe("username");
     expect(screen.getByLabelText("Password").getAttribute("type")).toBe("password");
     expect(document.title).toBe("Sign in | Vanr");
@@ -87,7 +88,7 @@ describe("sign in", () => {
     await fill(app, "ana@birchwood.example", EXAMPLE_PASSWORD);
     await submit(app);
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("The server is busy");
+    expect(alert.textContent).toContain("Another sign-up is creating the first account.");
     expect(alert.textContent).toContain("Try again in 5 seconds.");
     const retry = screen.getByRole<HTMLButtonElement>("button", { name: "Retry" });
     expect(retry.disabled).toBe(true);
@@ -120,7 +121,7 @@ describe("sign in", () => {
     await app.advance(4999);
     await submit(app);
     expect(signIns(app)).toHaveLength(1);
-    expect(screen.getByRole("alert").textContent).toContain("The server is busy");
+    expect(screen.getByRole("alert").textContent).toContain("Another sign-up is creating the first account.");
 
     await app.advance(1);
     await submit(app);
@@ -290,7 +291,7 @@ describe("sign in: where it leads", () => {
   test("an unknown reason in the address is ignored", async () => {
     await renderApp({ path: "/login?reason=%3Cscript%3E" });
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("status") === null).toBe(true);
   });
 
   test("the way to sign-up carries the address to return to and the email typed so far", async () => {

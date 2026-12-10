@@ -6,6 +6,7 @@ process.env.TZ = "UTC";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
 import { browserTimezone, dayKey, weekDays } from "../time.ts";
 import {
+  agentOf,
   dayParts,
   draggable,
   type Entry,
@@ -71,10 +72,8 @@ const label = (entry: Entry) => {
       return "busy";
   }
 };
-const on = (map: Map<string, { people: Entry[]; agents: Entry[] }>, day: Date | undefined) => {
-  const parts = map.get(dayKey(day ?? new Date(0)));
-  return { people: parts?.people.map(label) ?? [], agents: parts?.agents.map(label) ?? [] };
-};
+const on = (map: Map<string, Entry[]>, day: Date | undefined) =>
+  (map.get(dayKey(day ?? new Date(0))) ?? []).map(label);
 
 describe("what a day holds", () => {
   test("a year-long all-day event shows on every day of the week", () => {
@@ -86,7 +85,7 @@ describe("what a day holds", () => {
       }),
       week,
     );
-    for (const day of week) expect(on(map, day).people).toEqual(["Fiscal year"]);
+    for (const day of week) expect(on(map, day)).toEqual(["Fiscal year"]);
   });
 
   test("an event across midnight shows on both days, and not on the day its end touches", () => {
@@ -107,11 +106,11 @@ describe("what a day holds", () => {
       }),
       week,
     );
-    expect(on(map, week[0]).people).toEqual(["Night run", "Late shift"]);
-    expect(on(map, week[1]).people).toEqual([]);
+    expect(on(map, week[0])).toEqual(["Night run", "Late shift"]);
+    expect(on(map, week[1])).toEqual([]);
   });
 
-  test("people's part and the agents' part: runs, sessions, delegated issues and an agent's event go under the agents", () => {
+  test("one list a day, by the hour; the agent's runs, sessions, delegated issues and events say it does them", () => {
     const at = (h: number) => new Date(2026, 10, 10, h).toISOString();
     const r = range({
       events: [
@@ -148,18 +147,17 @@ describe("what a day holds", () => {
         },
       ],
     });
-    expect(on(dayParts(r, week), week[1])).toEqual({
-      people: ["due #7", "Standup", "busy"],
-      agents: ["due #8", "run Digest", "session #4", "Supplier call"],
-    });
-    expect(on(dayParts(r, week, "people"), week[1])).toEqual({
-      people: ["due #7", "Standup", "busy"],
-      agents: [],
-    });
-    expect(on(dayParts(r, week, "agents"), week[1])).toEqual({
-      people: [],
-      agents: ["due #8", "run Digest", "session #4", "Supplier call"],
-    });
+    const day = dayParts(r, week).get(dayKey(week[1] ?? new Date(0))) ?? [];
+    expect(day.map(label)).toEqual([
+      "due #7",
+      "due #8",
+      "run Digest",
+      "Standup",
+      "busy",
+      "session #4",
+      "Supplier call",
+    ]);
+    expect(day.map(agentOf)).toEqual([null, "agt_scout", "agt_scout", null, null, "agt_scout", "agt_scout"]);
   });
 });
 
@@ -222,7 +220,7 @@ describe("views and moves", () => {
         }),
       ],
     });
-    const { whole, hours } = hoursOf(dayParts(day, days).get("2026-11-13") ?? { people: [], agents: [] });
+    const { whole, hours } = hoursOf(dayParts(day, days).get("2026-11-13") ?? []);
     const titles = (entries: Entry[] | undefined) =>
       (entries ?? []).map((entry) => (entry.kind === "event" ? entry.event.title : entry.kind));
     expect(titles(whole)).toEqual(["Off"]);
