@@ -3,14 +3,12 @@ import { screen } from "@testing-library/react";
 import { EXAMPLE_PASSWORD } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 
-const facts = () => {
-  const list = screen.getByRole("heading", { level: 1 }).closest("main")?.querySelector("dl");
-  if (!list) throw new Error("no invitation facts on screen");
-  return [...list.querySelectorAll("div")].map((row) => [
-    row.querySelector("dt")?.textContent,
-    row.querySelector("dd")?.textContent,
-  ]);
-};
+/** Each fact of the invitation as the person reads its row: the label, then the value. */
+const facts = (labels: string[]) =>
+  labels.map((label) => {
+    const row = screen.getByText(label).parentElement;
+    return [label, row?.textContent?.slice(label.length)];
+  });
 
 describe("invitation", () => {
   test.each([
@@ -24,7 +22,7 @@ describe("invitation", () => {
     expect((await screen.findByRole("status")).textContent).toBe("Loading");
     held.release();
     await screen.findByRole("alert");
-    expect(screen.queryByText(action)).toBeNull();
+    expect(screen.queryByText(action) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText(action);
   });
@@ -36,7 +34,7 @@ describe("invitation", () => {
     await screen.findByRole("heading", { level: 1, name: "Loading the invitation" });
     held.release();
     await screen.findByRole("heading", { level: 1, name: "You are invited to Birchwood Labs" });
-    expect(facts()).toEqual([
+    expect(facts(["Role", "Invited by", "For", "Valid until"])).toEqual([
       ["Role", "Member"],
       ["Invited by", "Ana Beatriz Souza"],
       ["For", "mel@birchwood.example"],
@@ -85,7 +83,7 @@ describe("invitation", () => {
     await screen.findByText(
       "This invitation is for mel@birchwood.example. You are signed in as noor@elsewhere.example.",
     );
-    expect(screen.queryByRole("button", { name: "Accept invitation" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Accept invitation" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Sign out and switch account" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     expect(app.address()).toBe("/login?redirect=%2Finvite%2Finv-mel-pending&email=mel%40birchwood.example");
@@ -104,7 +102,7 @@ describe("invitation", () => {
     await screen.findByRole("heading", { level: 1, name: "This invitation has expired" });
     await app.user.click(screen.getByRole("button", { name: "Ask for a new one" }));
     expect((await screen.findByRole("status")).textContent).toBe("We told the person who invited you.");
-    expect(screen.queryByRole("button", { name: "Ask for a new one" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for a new one" }) === null).toBe(true);
     expect(
       app.server.invitations.find((invitation) => invitation.token === "inv-expired")?.requestedNew,
     ).toBe(true);
@@ -118,7 +116,7 @@ describe("invitation", () => {
   test("already used: no asking for another, only the way to sign in", async () => {
     await renderApp({ path: "/invite/inv-used" });
     await screen.findByRole("heading", { level: 1, name: "This invitation was already used" });
-    expect(screen.queryByRole("button", { name: "Ask for a new one" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for a new one" }) === null).toBe(true);
     expect(screen.getByRole("link", { name: "Sign in" })).toBeDefined();
   });
 
@@ -139,7 +137,7 @@ describe("invitation", () => {
     expect(screen.getByRole("alert").textContent).toBe(
       "Vanr could not be reached. Check your connection and try again.",
     );
-    expect(screen.queryByRole("button", { name: "Ask for a new one" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for a new one" }) === null).toBe(true);
     await again.user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByRole("heading", { level: 1, name: "You are invited to Birchwood Labs" });
   });
@@ -147,7 +145,7 @@ describe("invitation", () => {
   test("in Portuguese: the role, the date and the next step", async () => {
     await renderApp({ path: "/invite/inv-mel-pending", languages: ["pt-BR"] });
     await screen.findByRole("heading", { level: 1, name: "Você recebeu um convite para Birchwood Labs" });
-    expect(facts()).toEqual([
+    expect(facts(["Papel", "Convite de", "Para", "Vale até"])).toEqual([
       ["Papel", "Membro"],
       ["Convite de", "Ana Beatriz Souza"],
       ["Para", "mel@birchwood.example"],
@@ -161,13 +159,13 @@ describe("an invitation address that carries no token", () => {
   test("a token with a space in it: the expired screen, nothing asked and nothing to ask for", async () => {
     const app = await renderApp({ path: "/invite/a%20b" });
     await screen.findByRole("heading", { level: 1, name: "This invitation has expired" });
-    expect(screen.queryByRole("button", { name: "Ask for a new one" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Ask for a new one" }) === null).toBe(true);
     expect(app.server.calls.some((call) => call.method === "getInvitation")).toBe(false);
   });
 
   test("a broken escape in the path does not break the screen", async () => {
     await renderApp({ path: "/invite/%" });
     expect((await screen.findByRole("heading", { level: 1 })).textContent).not.toBe("");
-    expect(screen.queryByText("This screen stopped working")).toBeNull();
+    expect(screen.queryByText("This screen stopped working") === null).toBe(true);
   });
 });
