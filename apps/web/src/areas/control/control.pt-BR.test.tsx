@@ -11,37 +11,39 @@ test("the approvals page, in Portuguese", async () => {
     signedInAs: "usr_ana",
     languages,
   });
-  await screen.findByRole("heading", { level: 1, name: "Aprovações" });
   const post = await screen.findByRole("article", { name: "Postar em #print-queue" });
-  expect(within(post).getByRole("img", { name: "Alcance: Age fora do espaço de trabalho" })).toBeDefined();
-  expect(within(post).getByText("Scout pede")).toBeDefined();
-  expect(within(post).getByText(/Postar em #print-queue\. O agente para de pedir/)).toBeDefined();
-  expect(screen.getByText("1 espera uma decisão.")).toBeDefined();
+  expect(within(post).getByText("Scout, pedido há 20 minutos")).toBeDefined();
+  expect(within(post).getByText("Decida em até 3 h")).toBeDefined();
+  expect(within(post).getByText("Alcance")).toBeDefined();
+  expect(within(post).getByText("Age fora do espaço de trabalho")).toBeDefined();
+  expect(within(post).getByText("Por que parou")).toBeDefined();
   const mail = screen.getByRole("article", { name: "Email the October invoices" });
   expect(within(mail).getByText("Esperando Jonas Lind decidir.")).toBeDefined();
 
-  await app.user.click(within(post).getByRole("checkbox", { name: /Permitir sempre por 30 dias/ }));
+  await app.user.click(within(post).getByRole("switch", { name: "Permitir sempre por 30 dias" }));
+  expect(within(post).getByRole("button", { name: "Recusar" })).toBeDefined();
   await app.user.click(within(post).getByRole("button", { name: "Pode enviar" }));
   expect(await within(post).findByText("Aprovada por Ana Beatriz Souza.")).toBeDefined();
   const receipt = await within(post).findByRole("region", { name: "O que o agente mudou" });
   expect(within(receipt).getByRole("timer").textContent).toBe("Sai em 30 segundos");
   await app.user.click(within(receipt).getByRole("button", { name: "Desfazer" }));
   expect(await within(receipt).findByText("Cancelado por Ana Beatriz Souza. Nada saiu.")).toBeDefined();
-  const rules = screen.getByRole("list", { name: "Regras de sempre permitir" });
-  expect(await within(rules).findByText("Postar em #print-queue")).toBeDefined();
+  expect(await screen.findByRole("switch", { name: "Postar em #print-queue" })).toBeDefined();
+  expect(screen.getByText("Permitido sem pedir, por 30 dias")).toBeDefined();
+  expect(screen.getByRole("link", { name: "Já decididas" })).toBeDefined();
   expect(document.title).toBe("Aprovações | Birchwood Labs | Vanr");
 });
 
 test("the proposals page, in Portuguese", async () => {
   await renderApp({ path: "/workspace/workspace_birchwood/proposals", signedInAs: "usr_ana", languages });
-  await screen.findByRole("heading", { level: 1, name: "Propostas" });
   const tone = await screen.findByRole("article", { name: "Answer print questions with the shop's hours" });
-  expect(within(tone).getByText("Scout propõe")).toBeDefined();
-  expect(within(tone).getByText("Instruções de Scout")).toBeDefined();
-  expect(within(tone).getByRole("button", { name: "Aceitar" })).toBeDefined();
-  expect(screen.getByText("1 para decidir.")).toBeDefined();
+  expect(within(tone).getByText("Instruções de Scout, proposta há 2 horas")).toBeDefined();
+  expect(within(tone).getByRole("button", { name: "Mudar as instruções" })).toBeDefined();
+  expect(within(tone).getByRole("button", { name: "Recusar" })).toBeDefined();
   const stale = screen.getByRole("article", { name: "Mention the new address" });
-  expect(within(stale).getByText("O contexto do espaço de trabalho")).toBeDefined();
+  expect(within(stale).getByText(/^O contexto do espaço de trabalho, proposta/)).toBeDefined();
+  expect(within(stale).getByText("Desatualizada")).toBeDefined();
+  expect(document.title).toBe("Propostas | Birchwood Labs | Vanr");
 });
 
 test("the connectors section, in Portuguese", async () => {
