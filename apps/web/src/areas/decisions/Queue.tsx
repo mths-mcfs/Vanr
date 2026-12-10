@@ -1,6 +1,6 @@
 // The decisions that wait for the person, one group each, decided in place; or the ones already decided,
 // one row each. Which of the two is open, and the sector or kind it is narrowed to, live in the address
-// (`?view=decided`, `?sector=`, `?kind=`), so the shell's column and other screens link straight to them.
+// (`?status=closed`, `?sector=`, `?kind=`), so the shell's column and other screens link straight to them.
 // No count and no statistics: the rail's badge already says how many wait. A page holds 50 items and
 // "Load more" adds the next one after it.
 import { useApiQuery } from "@vanr/client/react";
@@ -19,7 +19,7 @@ import { ItemTile, type Processes, type Sectors, useProcesses, useSectors } from
 export const PAGE_SIZE = 50;
 
 const Address = z.object({
-  view: z.enum(["waiting", "decided"]).optional(),
+  status: z.enum(["open", "closed"]).optional(),
   sector: z.string().min(1).optional(),
   kind: z.enum(DECISION_KINDS).optional(),
 });
@@ -33,7 +33,7 @@ export function DecisionsScreen() {
   const { workspaceId } = useRouteParams("decisions");
   const address = useSearch(Address, EVERYTHING);
   const filter: Filter = {
-    view: address.view ?? "waiting",
+    view: address.status === "closed" ? "decided" : "waiting",
     kind: address.kind ?? null,
     sectorId: address.sector ?? null,
   };
@@ -214,7 +214,7 @@ function Empty({ workspaceId, view }: { workspaceId: string; view: View }) {
     <li className="decisions-empty">
       <p>{view === "waiting" ? t("list.empty.waiting") : t("list.empty.decided")}</p>
       {view === "waiting" && (
-        <AppLink route="decisions" params={{ workspaceId }} search={{ view: "decided" }}>
+        <AppLink route="decisions" params={{ workspaceId }} search={{ status: "closed" }}>
           {t("list.empty.seeDecided")}
         </AppLink>
       )}
