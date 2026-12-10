@@ -68,6 +68,7 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   // The owner signs up through the form and names the workspace.
   await signUpThroughForm(page, t, owner);
   await page.getByLabel(t("account", "workspace.name")).fill(workspace);
+  await page.getByRole("button", { name: t("account", "workspace.next") }).click();
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
   await expect(page.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
   await expect(page).toHaveURL(/\/workspace\/[^/]+$/);
