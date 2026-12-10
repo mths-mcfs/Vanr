@@ -196,6 +196,22 @@ export function isInterruptedPaidStep(checkpoint: Record<string, unknown> | null
   return isPlain(progress) && progress.inFlight === true;
 }
 
+function readWorkerProgress(checkpoint: Record<string, unknown> | null | undefined): WorkerProgress | null {
+  if (!checkpoint || !isPlain(checkpoint)) return null;
+  const raw = checkpoint._progress;
+  if (!isPlain(raw)) return null;
+  const recordedCostUsd =
+    typeof raw.recordedCostUsd === "number" && Number.isFinite(raw.recordedCostUsd) ? raw.recordedCostUsd : 0;
+  const turns = typeof raw.turns === "number" && Number.isInteger(raw.turns) ? raw.turns : 0;
+  const risk = isPlain(raw.risk) ? (raw.risk as StepRiskProvenance) : undefined;
+  return {
+    inFlight: raw.inFlight === true,
+    recordedCostUsd,
+    turns,
+    ...(risk ? { risk } : {}),
+  };
+}
+
 function readFanOutProgress(checkpoint: Record<string, unknown> | null | undefined): FanOutProgress | null {
   if (!checkpoint || !isPlain(checkpoint)) return null;
   const raw = checkpoint._progress;
@@ -384,18 +400,14 @@ export function parseOrchestratePlan(
     return { ok: false, error: `Planner output failed validation: ${z.prettifyError(res.error)}` };
   }
   const seen = new Set<string>();
-  const skillSet = allowedSkills?.length ? new Set(allowedSkills) : null;
+  const skillSet = new Set(allowedSkills ?? []);
   const subtasks: OrchestrateSubtask[] = [];
   for (const s of res.data) {
     if (seen.has(s.id)) {
       return { ok: false, error: `Planner returned duplicate subtask id "${s.id}"` };
     }
     seen.add(s.id);
-    const filteredSkills = s.skills
-      ? skillSet
-        ? s.skills.filter((sk) => skillSet.has(sk))
-        : s.skills
-      : undefined;
+    const filteredSkills = s.skills ? s.skills.filter((sk) => skillSet.has(sk)) : undefined;
     subtasks.push({
       id: s.id,
       role: s.role,
@@ -729,7 +741,7 @@ const useSkillWorkerTool: SectorWorkerToolDef<{ name: string; part: number }> = 
       .strict(),
   ),
   async run(rt, input) {
-    if (rt.allowedSkills && rt.allowedSkills.length > 0 && !rt.allowedSkills.includes(input.name)) {
+    if (!rt.allowedSkills?.includes(input.name)) {
       throw new ToolInputError(`Skill "${input.name}" is not allowed for this step.`);
     }
     const [skill] = await rt.deps.db
@@ -1451,13 +1463,17 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
         progress.plan = plan;
         await enqueueSave(false);
       }
-      workItems = plan.map((sub) => ({
-        id: sub.id,
-        role: sub.role,
-        instructions: sub.instructions,
-        payload: sub.input ?? null,
-        skills: sub.skills ?? opts.skills,
-      }));
+      const stepSkillSet = new Set(opts.skills ?? []);
+      workItems = plan.map((sub) => {
+        const subSkills = sub.skills?.filter((sk) => stepSkillSet.has(sk));
+        return {
+          id: sub.id,
+          role: sub.role,
+          instructions: sub.instructions,
+          payload: sub.input ?? null,
+          skills: subSkills && subSkills.length > 0 ? subSkills : opts.skills,
+        };
+      });
     }
 
     // ---- Step 2: Dispatch pending workers under per-step & sector-wide caps (S6, S9, S10, S12) ----
@@ -1765,8 +1781,12 @@ export async function runSectorAgentTaskWorker(
     );
   }
 
+  const prior = readWorkerProgress(opts.checkpoint);
+  const priorCostUsd = prior?.recordedCostUsd ?? 0;
+  const priorTurns = prior?.turns ?? 0;
+  const priorRisk = prior?.risk;
   let markedInFlight = false;
-  const untrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A");
+  const untrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A") || Boolean(priorRisk?.readExternal);
   const outcome = await runSectorWorker(deps, {
     stepCtx,
     signal: stepCtx.signal,
@@ -1787,48 +1807,51 @@ export async function runSectorAgentTaskWorker(
           deps,
           stepCtx.runId,
           opts.stepRowId,
-          { inFlight: true, recordedCostUsd: 0 },
-          0,
+          {
+            inFlight: true,
+            recordedCostUsd: priorCostUsd,
+            turns: priorTurns,
+            ...(priorRisk ? { risk: priorRisk } : {}),
+          },
+          priorCostUsd,
         );
       }
     },
   });
+
+  const totalCostUsd = priorCostUsd + outcome.costUsd;
+  const totalTurns = priorTurns + outcome.turns;
+  const mergedRisk = mergeRisk(priorRisk, outcome.risk);
 
   if (outcome.kind === "canceled") {
     await persistStepProgress(
       deps,
       stepCtx.runId,
       opts.stepRowId,
-      { inFlight: false, recordedCostUsd: outcome.costUsd, risk: outcome.risk },
-      outcome.costUsd,
+      { inFlight: false, recordedCostUsd: totalCostUsd, turns: totalTurns, risk: mergedRisk },
+      totalCostUsd,
     );
-    throw new StepCanceled(outcome.costUsd);
+    throw new StepCanceled(totalCostUsd);
   }
   if (outcome.kind === "paused") {
-    // If paused after turn 1 already ran, we cannot safely replay turn 1; if paused before any turn, cleanly pause.
     await persistStepProgress(
       deps,
       stepCtx.runId,
       opts.stepRowId,
-      {
-        inFlight: outcome.turns > 0,
-        recordedCostUsd: outcome.costUsd,
-        turns: outcome.turns,
-        risk: outcome.risk,
-      },
-      outcome.costUsd,
+      { inFlight: false, recordedCostUsd: totalCostUsd, turns: totalTurns, risk: mergedRisk },
+      totalCostUsd,
     );
-    throw new StepPaused(outcome.reason, outcome.costUsd);
+    throw new StepPaused(outcome.reason, totalCostUsd);
   }
   if (outcome.kind === "failed") {
     await persistStepProgress(
       deps,
       stepCtx.runId,
       opts.stepRowId,
-      { inFlight: false, recordedCostUsd: outcome.costUsd, turns: outcome.turns, risk: outcome.risk },
-      outcome.costUsd,
+      { inFlight: false, recordedCostUsd: totalCostUsd, turns: totalTurns, risk: mergedRisk },
+      totalCostUsd,
     );
-    throw new StepError(outcome.code, outcome.error, outcome.retryable, outcome.costUsd);
+    throw new StepError(outcome.code, outcome.error, outcome.retryable, totalCostUsd);
   }
 
   const text = outcome.text;
@@ -1840,14 +1863,14 @@ export async function runSectorAgentTaskWorker(
   }
   const output: Record<string, unknown> =
     json !== null && typeof json === "object" && !Array.isArray(json)
-      ? { text, json: json as Record<string, unknown>, turns: outcome.turns }
-      : { text, turns: outcome.turns };
+      ? { text, json: json as Record<string, unknown>, turns: totalTurns }
+      : { text, turns: totalTurns };
 
-  const risk = mergeRisk({ readPrivate: true }, outcome.risk);
+  const risk = mergeRisk({ readPrivate: true }, mergedRisk);
   return {
     output,
     agentRunId: outcome.lastRunId,
-    costUsd: outcome.costUsd,
+    costUsd: totalCostUsd,
     risk,
   };
 }

@@ -36,6 +36,9 @@ describe("worker-loop pure helpers", () => {
         { id: "t2", role: "Reviewer", instructions: "Check policy", input: { id: 2 } },
       ]);
     }
+    // Fail-closed D1: omitted allowedSkills drops all planner-requested skills instead of widening.
+    const noSkills = parseOrchestratePlan(fenced, 5);
+    expect(noSkills.ok && noSkills.subtasks[0]?.skills).toBeUndefined();
     expect(parseOrchestratePlan("not json", 5).ok).toBe(false);
     expect(parseOrchestratePlan("[]", 5).ok).toBe(false);
     expect(

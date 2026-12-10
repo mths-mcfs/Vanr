@@ -1990,4 +1990,134 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "O1/D1 regressions: agent_task mid-step pause resumes with summed cost, and use_skill fails closed without skills allowlist",
+    async () => {
+      const { db } = wServer.deps;
+      const sec = newId("sec");
+      await db.insert(sectors).values({ id: sec, workspaceId: wWs, name: "PauseSkill", slug: `ps-${++wn}` });
+      await db.insert(schema.skills).values({
+        id: newId("skl"),
+        workspaceId: wWs,
+        name: "hidden-skill",
+        body: "SECRET_SKILL_BODY",
+      });
+
+      // O1: pause sector during turn 1 (tool_use) of agent_task, resumeSectorPaused -> succeeds with full cost sum.
+      let turnCalls = 0;
+      handler = async function* () {
+        turnCalls++;
+        if (turnCalls === 1) {
+          await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, sec));
+          yield {
+            type: "turn",
+            content: [{ type: "tool_use", id: "t1", name: "search_wiki", input: { query: "any" } }],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        yield* textTurn("Resumed cleanly after pause");
+      };
+      const pauseProc = await publishLive(sec, {
+        version: 1,
+        name: "O1 Agent Pause",
+        triggers: [{ kind: "manual" }],
+        entry: "task",
+        steps: [
+          {
+            id: "task",
+            title: "Lookup",
+            kind: "agent_task",
+            config: { instructions: "Look up wiki", tools: ["search_wiki"], maxTurns: 3 },
+          },
+        ],
+        edges: [],
+      });
+      const launched = await wMotor.launch({
+        workspaceId: wWs,
+        processId: pauseProc,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!launched.ok) throw new Error(launched.reason);
+      await wMotor.idle();
+
+      const [paused] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      expect(paused?.status).toBe("paused");
+      expect(turnCalls).toBe(1);
+
+      await db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, sec));
+      await wMotor.resumeSectorPaused(wWs, sec);
+      await wMotor.idle();
+
+      const [done] = await db.select().from(processRuns).where(eq(processRuns.id, launched.run.id));
+      expect(done?.status).toBe("succeeded");
+      expect(turnCalls).toBe(2);
+      const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
+      const lines = await db
+        .select()
+        .from(usageLines)
+        .where(
+          inArray(
+            usageLines.runId,
+            runRows.map((r) => r.id),
+          ),
+        );
+      expect(lines).toHaveLength(2);
+      const lineSum = lines.reduce((sum, l) => sum + (l.costMicros ?? 0) / 1_000_000, 0);
+      expect(done?.costUsd).toBeGreaterThan(0);
+      expect(done?.costUsd).toBeCloseTo(lineSum, 9);
+
+      // D1: use_skill without step.config.skills configured refuses reading workspace skill (fail-closed).
+      let skillErr: { content: string; isError: boolean } | undefined;
+      let skillTurn = 0;
+      handler = async function* (req) {
+        skillTurn++;
+        if (skillTurn === 1) {
+          yield {
+            type: "turn",
+            content: [{ type: "tool_use", id: "sk1", name: "use_skill", input: { name: "hidden-skill" } }],
+            raw: undefined,
+            stop: "tool_use",
+            usage: USAGE_UNIT,
+          };
+          return;
+        }
+        const blk = req.messages.at(-1)?.content.find((b) => b.type === "tool_result");
+        if (blk?.type === "tool_result") skillErr = { content: blk.content, isError: blk.isError };
+        yield* textTurn("Skill denied");
+      };
+      const denyProc = await publishLive(sec, {
+        version: 1,
+        name: "D1 Skill Fail Closed",
+        triggers: [{ kind: "manual" }],
+        entry: "task",
+        steps: [
+          {
+            id: "task",
+            title: "Try skill",
+            kind: "agent_task",
+            config: { instructions: "Try reading skill", tools: ["use_skill"], maxTurns: 3 },
+          },
+        ],
+        edges: [],
+      });
+      const denied = await wMotor.launch({
+        workspaceId: wWs,
+        processId: denyProc,
+        input: {},
+        startedBy: wBy(),
+        trigger: "manual",
+      });
+      if (!denied.ok) throw new Error(denied.reason);
+      await wMotor.idle();
+      expect(skillErr?.isError).toBe(true);
+      expect(skillErr?.content).not.toContain("SECRET_SKILL_BODY");
+    },
+    SERVER_TEST_MS,
+  );
 });
