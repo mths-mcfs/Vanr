@@ -85,7 +85,7 @@ async function inSector(ctx: ToolContext, r: Requester, sectorId: string): Promi
 }
 
 /** Whether the person reads and writes the Base: its host page live and theirs to read, its sector theirs. */
-async function reachesBase(ctx: ToolContext, r: Requester, base: DatabaseRow): Promise<boolean> {
+export async function reachesBase(ctx: ToolContext, r: Requester, base: DatabaseRow): Promise<boolean> {
   if (base.workspaceId !== ctx.workspaceId) return false;
   if (base.pageId) {
     const [host] = await ctx.deps.db
@@ -104,7 +104,7 @@ const notFoundBase = (ref: string) => new ToolInputError(`Base ${ref} not found.
  * A Base the person reaches, by its id or its exact title (case doesn't matter), with the table it shows: its own,
  * or for a linked Base the source its first view shows (whose Base the person must reach too).
  */
-async function findBase(
+export async function findBase(
   ctx: ToolContext,
   r: Requester,
   ref: string,

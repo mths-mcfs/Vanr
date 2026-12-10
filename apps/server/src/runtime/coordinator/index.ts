@@ -29,6 +29,7 @@ import {
   listSectorsStatus,
   triggerSectorProcess,
 } from "./status";
+import { spawnSubagents } from "./subagents";
 
 export { PROCESS_INPUT_MAX_CHARS } from "./status";
 
@@ -58,5 +59,6 @@ export function coordinatorTools(ports: CoordinatorPorts): ToolDef<unknown>[] {
     getDecisionTool(),
     listDeskBridgesTool(),
     configureDeskBridgeTool(),
+    spawnSubagents(),
   ];
 }

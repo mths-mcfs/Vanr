@@ -1,7 +1,15 @@
 import type { ActiveRun, Message, MessageMeta, Role } from "@vanr/contract";
 import type { BlobStore } from "@vanr/engine/blobs";
 import type { Db } from "@vanr/engine/db";
-import type { ImageMediaType, ModelProvider } from "@vanr/engine/models/types";
+import type {
+  ImageMediaType,
+  ModelContent,
+  ModelMessage,
+  ModelProvider,
+  StopReason,
+  ToolSpec,
+  Usage,
+} from "@vanr/engine/models/types";
 import type { Sealer } from "@vanr/engine/seal";
 import type { PgSearchIndex } from "@vanr/engine/search-pg";
 import type { BudgetScope, UsageLedger, UsageSource } from "@vanr/engine/usage";
@@ -159,6 +167,61 @@ export type CompleteResult =
       scope?: BudgetScope["kind"];
     };
 
+export type ModelToolUse = Extract<ModelContent, { type: "tool_use" }>;
+
+/** What `RuntimePort.modelTurn` asks for: one bounded, budget-reserved model turn with optional tools. */
+export interface ModelTurnInput {
+  agent: AgentRow;
+  /** Who asked (a subagent, routine, etc.). A personal-plan agent only serves whoever paired its runner. */
+  initiatedBy: string | null;
+  system: string;
+  messages: ModelMessage[];
+  tools?: ToolSpec[];
+  what: string;
+  maxTokens?: number;
+  /** The feature that pays for the call in the ledger (required: without it the line has no owner). */
+  source: UsageSource;
+  /** Caps beyond the agent's month (e.g. `workspaceBudgetScope`, `routine_run`, `debate`, `assignment`). */
+  scopes?: readonly BudgetScope[];
+  assignmentId?: string;
+  debateId?: string;
+  sourceChannelId?: string | null;
+  /** The call's time limit (default 15 min). */
+  timeoutMs?: number;
+  /** Caller cancellation signal (combined with `timeoutMs`). */
+  signal?: AbortSignal;
+  /** Claude model of a product call, in place of the agent's; another provider answers it with its utility model. */
+  model?: string;
+  channelId?: string | null;
+  processRunId?: string;
+  sectorId?: string;
+}
+
+export type ModelTurnResult =
+  | {
+      ok: true;
+      runId: string;
+      content: ModelContent[];
+      raw: unknown;
+      text: string;
+      toolUses: ModelToolUse[];
+      stop: StopReason;
+      usage: Usage;
+      costUsd: number;
+    }
+  | {
+      ok: false;
+      code: "budget" | "routine_budget" | "failed" | "personal_plan" | "canceled";
+      error: string;
+      /** Which cap rejected it (only on `budget` and `routine_budget`). */
+      scope?: BudgetScope["kind"];
+      /** Settled cost when the provider billed before failing (0 when unbilled or refused before calling). */
+      costUsd: number;
+      /** Usage reported by the provider when it billed before failing. */
+      usage?: Usage;
+      runId?: string;
+    };
+
 /** The agent runtime (runtime/runtime) as the modules outside runtime/ call it. Each method says who calls it. */
 export interface RuntimePort {
   /**
@@ -175,6 +238,11 @@ export interface RuntimePort {
    * the assignment verifier, agent-builder and skill-drafts.
    */
   complete(input: CompleteInput): Promise<CompleteResult>;
+  /**
+   * Runs one bounded, budget-reserved model turn with explicit messages, tools, signal and budget scopes,
+   * returning content blocks, tool calls, usage, and settled cost even on billed failures.
+   */
+  modelTurn(input: ModelTurnInput): Promise<ModelTurnResult>;
   /**
    * Asks a sector itself for a text, with no agent: its execution profile picks the model and the credential (which
    * must still be granted to the sector), and the call reserves on the workspace's month and the sector's cap first.
