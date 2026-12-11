@@ -2307,7 +2307,8 @@ function createEngine(): GlassEngine | null {
   };
   const lights = new Map<GlassView, Lit>();
   let relit = false;
-  const hostOf = (v: GlassView) => v.canvas.parentElement;
+  const hostOf = (v: GlassView) =>
+    v.canvas.closest<HTMLElement>("[data-glass-host]") ?? v.canvas.parentElement;
   /** The pointer is on this glass: inside its body, and on its host (not on something lying over it). */
   const onBlob = (s: Lit) =>
     !!s.blob &&

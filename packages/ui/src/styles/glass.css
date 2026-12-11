@@ -82,6 +82,6 @@
   overflow: visible;
 }
 
-[data-glass-ready] [data-glass-fallback] {
+[data-glass-host][data-glass-ready] > [data-glass-fallback] {
   visibility: hidden;
 }

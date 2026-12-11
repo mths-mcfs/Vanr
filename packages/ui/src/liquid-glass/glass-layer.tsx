@@ -324,9 +324,9 @@ ${TEMPO_CSS}
 [data-glass-draw]{stroke-dasharray:25;animation:glass-draw .42s cubic-bezier(.65,0,.35,1) .12s both}
 @keyframes glass-spin{to{transform:rotate(1turn)}}
 [data-glass-spin]{animation:glass-spin .8s linear infinite}
-[data-glass-ready] [data-glass-fallback]{visibility:hidden}
+[data-glass-host][data-glass-ready]>[data-glass-fallback]{visibility:hidden}
 /* A hidden fallback stops moving too. Its marquee ran on unseen, on the main thread, and made the browser work out the page's layers again on every frame of anything else on the page. */
-[data-glass-ready] [data-glass-fallback] [data-glass-marquee]{animation:none}
+[data-glass-host][data-glass-ready]>[data-glass-fallback] [data-glass-marquee]{animation:none}
 /* Reduced motion keeps what is not movement: a swap fades, a spinner breathes instead of turning. */
 @keyframes glass-fade{from{opacity:0}}
 @keyframes glass-breathe{50%{opacity:.35}}
@@ -614,7 +614,7 @@ export function GlassLayer({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    const host = canvas?.parentElement;
+    const host = canvas?.closest<HTMLElement>("[data-glass-host]") ?? canvas?.parentElement;
     const ctx = canvas?.getContext("2d");
     const engine = effectiveDisabled ? null : getGlassEngine();
     if (!canvas || !host || !ctx || !engine) return;
@@ -1586,6 +1586,10 @@ export function GlassLayer({
         for (const name of ["--glass-drop-x", "--glass-drop-size", "--glass-drop-out"])
           b.el.style.removeProperty(name);
       canvas.style.scale = "";
+      canvas.style.width = "0px";
+      canvas.style.height = "0px";
+      canvas.style.left = "";
+      canvas.style.top = "";
       pokeRef.current = null;
       pulseRef.current = null;
       nodRef.current = null;
@@ -1596,18 +1600,29 @@ export function GlassLayer({
   return (
     <>
       <GlassStyles />
-      <canvas
-        ref={canvasRef}
+      <span
         aria-hidden
+        data-glass-stage=""
         style={{
           position: "absolute",
-          zIndex: -1,
-          maxWidth: "none",
+          inset: 0,
+          contain: "layout",
           pointerEvents: "none",
-          width: 0,
-          height: 0,
+          zIndex: -1,
         }}
-      />
+      >
+        <canvas
+          ref={canvasRef}
+          aria-hidden
+          style={{
+            position: "absolute",
+            maxWidth: "none",
+            pointerEvents: "none",
+            width: 0,
+            height: 0,
+          }}
+        />
+      </span>
     </>
   );
 }

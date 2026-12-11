@@ -525,5 +525,86 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
         expect(Number.parseFloat(cs.minHeight), `${inner} min-height`).toBe(0);
       }
     });
+
+    test("data-glass-fallback hides only on direct ready hosts, keeping disabled controls inside glass overlays visible", async () => {
+      const glassCss = readFileSync(join(SRC, "styles", "glass.css"), "utf8");
+      const style = document.createElement("style");
+      style.textContent = glassCss.replace(/@layer\s+vanr\.components\s*\{([\s\S]*?)\n\}/, "$1");
+      document.head.append(style);
+
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            <div data-glass-host="" data-glass-ready="">
+              <Checkbox label="Disabled checked" checked disabled />
+              <Switch label="Disabled on" checked disabled />
+              <Switch label="Ready switch" checked />
+            </div>,
+          );
+        });
+
+        const disabledCheckboxIndicator = container.querySelector(
+          ".vr-checkbox[data-disabled] [data-glass-fallback]",
+        );
+        const disabledSwitchThumb = container.querySelector(
+          ".vr-switch[data-disabled] [data-glass-fallback]",
+        );
+        const readySwitch = container.querySelector(".vr-switch:not([data-disabled])");
+        readySwitch?.setAttribute("data-glass-ready", "");
+        const readySwitchThumb = readySwitch?.querySelector("[data-glass-fallback]");
+
+        if (!disabledCheckboxIndicator || !disabledSwitchThumb || !readySwitchThumb) {
+          throw new Error("Expected fallback elements for Checkbox and Switch");
+        }
+        expect(getComputedStyle(disabledCheckboxIndicator).visibility).not.toBe("hidden");
+        expect(getComputedStyle(disabledSwitchThumb).visibility).not.toBe("hidden");
+        expect(getComputedStyle(readySwitchThumb).visibility).toBe("hidden");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        container.remove();
+      }
+    });
+
+    test("TabsList asChild and TabsTrigger asChild preserve Radix Slot single-child contract", async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            <Tabs defaultValue="a">
+              <TabsList asChild>
+                <div data-testid="custom-tablist">
+                  <TabsTrigger asChild value="a">
+                    <button type="button">A</button>
+                  </TabsTrigger>
+                </div>
+              </TabsList>
+              <TabsContent value="a">Panel A</TabsContent>
+            </Tabs>,
+          );
+        });
+
+        const list = container.querySelector('[data-testid="custom-tablist"]');
+        const trigger = container.querySelector('button[role="tab"]');
+        expect(list?.getAttribute("role")).toBe("tablist");
+        expect(list?.querySelector("canvas")).toBeNull();
+        expect(trigger?.textContent).toBe("A");
+        expect(trigger?.getAttribute("data-state")).toBe("active");
+        expect(logged).toEqual([]);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        container.remove();
+      }
+    });
   });
 }

@@ -32,6 +32,13 @@ export function TabsList({
   ...props
 }: ComponentPropsWithRef<typeof TabsPrimitive.List>) {
   const active = useContext(TabsContext);
+  if (props.asChild) {
+    return (
+      <TabsPrimitive.List {...props} className={cx("vr-tabs__list", className)}>
+        {children}
+      </TabsPrimitive.List>
+    );
+  }
   return (
     <TabsPrimitive.List {...props} data-glass-host="" className={cx("vr-tabs__list", className)}>
       <GlassLens value={active} />
@@ -48,6 +55,13 @@ export function TabsTrigger({
 }: ComponentPropsWithRef<typeof TabsPrimitive.Trigger>) {
   const active = useContext(TabsContext);
   const selected = active === value;
+  if (props.asChild) {
+    return (
+      <TabsPrimitive.Trigger {...props} value={value} className={cx("vr-tabs__trigger", className)}>
+        {children}
+      </TabsPrimitive.Trigger>
+    );
+  }
   return (
     <TabsPrimitive.Trigger {...props} value={value} className={cx("vr-tabs__trigger", className)}>
       {selected && <span aria-hidden="true" data-glass-highlight="" className="vr-tabs__highlight" />}
