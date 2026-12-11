@@ -166,3 +166,43 @@ test("an owner sets the storage destination to a bucket, tests it and saves it",
   await expect(page.getByText(/0001/)).toBeVisible();
   await expect(page.getByRole("heading", { name: t("settings", "storage.copyTitle") })).toBeVisible();
 });
+
+test("Personalize toggles Liquid glass live and keeps the choice after reload", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+}) => {
+  const owner = await seedUser({ workspace: "Glass Journey" });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/settings/general`);
+
+  const openPersonalize = async () => {
+    await page.getByRole("button", { name: t("shell", "settings.appearance") }).click();
+    return page.getByRole("dialog", { name: t("shell", "look.title") });
+  };
+
+  const look = await openPersonalize();
+  const glassSwitch = look.getByRole("switch", { name: t("shell", "look.glass") });
+  await expect(glassSwitch).toBeChecked();
+  await expect(page.locator("html")).not.toHaveAttribute("data-glass");
+  await expect.poll(() => page.locator("[data-glass-ready]").count()).toBeGreaterThan(0);
+
+  await glassSwitch.click();
+  await expect(glassSwitch).not.toBeChecked();
+  await expect(page.locator("html")).toHaveAttribute("data-glass", "off");
+  await expect(page.locator("[data-glass-ready]")).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-glass", "off");
+  await expect(page.locator("[data-glass-ready]")).toHaveCount(0);
+
+  const reopened = await openPersonalize();
+  const reopenedSwitch = reopened.getByRole("switch", { name: t("shell", "look.glass") });
+  await expect(reopenedSwitch).not.toBeChecked();
+
+  await reopenedSwitch.click();
+  await expect(reopenedSwitch).toBeChecked();
+  await expect(page.locator("html")).not.toHaveAttribute("data-glass");
+  await expect.poll(() => page.locator("[data-glass-ready]").count()).toBeGreaterThan(0);
+});
