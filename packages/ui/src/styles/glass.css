@@ -1,0 +1,25 @@
+/* Liquid Glass host rules. Layered inside vanr.components so fixed overlays win over relative. */
+@layer vanr.components {
+  :where([data-glass-host]) {
+    position: relative;
+    isolation: isolate;
+  }
+
+  [data-glass-host],
+  [data-glass-anchor] {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Unlayered on purpose: once WebGL2 draws the first frame, the host drops its CSS fill and shadow. */
+[data-glass-host][data-glass-ready] {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-glass-ready] [data-glass-fallback] {
+  visibility: hidden;
+}

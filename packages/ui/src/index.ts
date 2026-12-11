@@ -132,3 +132,11 @@ export { type ToastInput, ToastProvider, type ToastProviderProps, useToast } fro
 export { Tooltip, type TooltipProps } from "./components/Tooltip.tsx";
 export type { Tone } from "./components/tone.ts";
 export { Wordmark, type WordmarkProps } from "./components/Wordmark.tsx";
+export {
+  GlassLayer,
+  type GlassLayerProps,
+  GlassLens,
+  type GlassLensProps,
+  type GlassMaterial,
+  type GlassOptics,
+} from "./liquid-glass/index.ts";
