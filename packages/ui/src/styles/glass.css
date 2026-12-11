@@ -9,17 +9,79 @@
   [data-glass-anchor] {
     -webkit-tap-highlight-color: transparent;
   }
+
+  .vr-button[data-glass-host] > .vr-button__content {
+    position: relative;
+    z-index: 1;
+  }
+
+  .vr-button[data-glass-host] > .vr-button__spinner {
+    z-index: 1;
+  }
+
+  .vr-tabs__highlight {
+    position: absolute;
+    inset: 2px 0;
+    z-index: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    pointer-events: none;
+  }
+
+  :root[data-glass="off"] .vr-tabs__highlight {
+    opacity: 0;
+  }
+
+  .vr-tabs__label {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: inherit;
+  }
+
+  .vr-tabs__list[data-glass-moving] {
+    overflow: visible;
+  }
+
+  .vr-tabs__list[data-glass-moving] .vr-tabs__highlight {
+    opacity: 0;
+  }
+
+  .vr-tabs__list[data-glass-moving] .vr-tabs__trigger[data-state="active"] {
+    box-shadow: none;
+  }
+
+  .vr-tabs__list[data-glass-traveling] .vr-tabs__trigger[data-state="active"] {
+    color: var(--vr-fg-muted);
+  }
+
+  .vr-glass-control-canvas {
+    position: absolute;
+    z-index: 1;
+    max-width: none;
+    pointer-events: none;
+  }
 }
 
-/* Unlayered on purpose: once WebGL2 draws the first frame, the host drops its CSS fill and shadow. */
+/* Unlayered on purpose: once WebGL2 draws the first frame, the host drops its CSS fill and border. */
 [data-glass-host][data-glass-ready] {
   background: transparent !important;
   border-color: transparent !important;
-  box-shadow: none !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
 
-[data-glass-ready] [data-glass-fallback] {
+/* Controls cast their drop shadow inside the glass canvas; overlays use shadow: 0 and keep Vanr's CSS shadow. */
+[data-glass-host][data-glass-ready]:not(.vr-dialog, .vr-popover, .vr-drawer--floating, .vr-toast) {
+  box-shadow: none !important;
+}
+
+/* Keep the glass canvas overhang unclipped even when a consumer sets overflow: hidden on an overlay. */
+[data-glass-host][data-glass-ready]:is(.vr-dialog, .vr-popover, .vr-drawer--floating) {
+  overflow: visible;
+}
+
+[data-glass-host][data-glass-ready] > [data-glass-fallback] {
   visibility: hidden;
 }

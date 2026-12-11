@@ -2,6 +2,8 @@ import { Check, ChevronDown } from "lucide-react";
 import { Select as SelectPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
+import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
+import { GlassLayer } from "../liquid-glass/index.ts";
 import { markFieldControl, useFieldControl } from "./Field.tsx";
 import { Icon } from "./Icon.tsx";
 
@@ -70,7 +72,21 @@ export function Select({
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>
-        <SelectPrimitive.Content className="vr-popover vr-select__content" position="popper" sideOffset={4}>
+        <SelectPrimitive.Content
+          data-glass-host=""
+          className="vr-popover vr-select__content"
+          position="popper"
+          sideOffset={4}
+        >
+          <GlassLayer
+            material="clear"
+            blur={10.25}
+            tint={0.82}
+            restHeight={64}
+            swell={false}
+            pull={false}
+            optics={OVERLAY_GLASS_OPTICS}
+          />
           <SelectPrimitive.Viewport className="vr-select__viewport">{children}</SelectPrimitive.Viewport>
         </SelectPrimitive.Content>
       </SelectPrimitive.Portal>
@@ -82,7 +98,11 @@ export type SelectItemProps = ComponentPropsWithRef<typeof SelectPrimitive.Item>
 
 export function SelectItem({ children, className, ...props }: SelectItemProps) {
   return (
-    <SelectPrimitive.Item {...props} className={cx("vr-menu-item", "vr-select__item", className)}>
+    <SelectPrimitive.Item
+      {...props}
+      data-glass-item=""
+      className={cx("vr-menu-item", "vr-select__item", className)}
+    >
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
       <SelectPrimitive.ItemIndicator className="vr-menu-item__end">
         <Icon icon={Check} size="sm" />

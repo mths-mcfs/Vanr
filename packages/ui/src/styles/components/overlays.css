@@ -55,11 +55,13 @@
 
   .vr-popover {
     z-index: var(--vr-z-dropdown);
+    display: flex;
+    flex-direction: column;
     min-width: max(10rem, var(--radix-popper-anchor-width, 0px));
     max-width: min(22rem, calc(100vw - 2rem));
     max-height: var(--radix-popper-available-height, 24rem);
-    padding: var(--vr-space-1);
-    overflow-y: auto;
+    padding: 0;
+    overflow: visible;
     border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-overlay);
@@ -69,8 +71,23 @@
     transform-origin: var(--radix-popper-transform-origin);
   }
 
+  .vr-popover__scroll {
+    display: inherit;
+    flex-direction: inherit;
+    grid-template-columns: inherit;
+    gap: inherit;
+    grid-column: 1 / -1;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: var(--vr-space-1);
+    overflow-y: auto;
+  }
+
   .vr-popover--panel {
     width: 18rem;
+  }
+
+  .vr-popover--panel > .vr-popover__scroll {
     padding: var(--vr-space-4);
   }
 
@@ -81,6 +98,13 @@
   .vr-select__content {
     min-width: var(--radix-select-trigger-width);
     max-height: var(--radix-select-content-available-height, 24rem);
+  }
+
+  .vr-select__viewport {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: var(--vr-space-1);
+    overflow-y: auto;
   }
 
   .vr-menu-item {
@@ -182,7 +206,7 @@
     width: min(var(--_width), calc(100vw - 2rem));
     max-height: calc(100vh - max(var(--vr-space-4), 12vh) - var(--vr-space-4));
     padding: var(--vr-space-5);
-    overflow-y: auto;
+    overflow: visible;
     border: var(--vr-border) solid var(--vr-line);
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-overlay);
@@ -229,8 +253,18 @@
     top: var(--_gap);
     bottom: var(--_gap);
     width: min(22.5rem, calc(100vw - 2 * var(--_gap)));
+    overflow: visible;
     background-color: var(--vr-bg-overlay);
     background-image: var(--vr-grain-float);
+  }
+
+  .vr-drawer__scroll {
+    display: flex;
+    flex-direction: column;
+    gap: inherit;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .vr-drawer--floating[data-side] {
@@ -265,6 +299,7 @@
 
   .vr-dialog__header {
     display: flex;
+    flex-shrink: 0;
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--vr-space-3);
@@ -282,18 +317,28 @@
   }
 
   .vr-dialog__description {
+    flex-shrink: 0;
     color: var(--vr-fg-muted);
     overflow-wrap: break-word;
   }
 
   .vr-dialog__body {
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
     gap: var(--vr-space-4);
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .vr-dialog:not([data-bare]) > .vr-dialog__body {
+    margin: -4px -10px -12px;
+    padding: 4px 10px 12px;
   }
 
   .vr-dialog__footer {
     display: flex;
+    flex-shrink: 0;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--vr-space-2);

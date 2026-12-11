@@ -1,6 +1,8 @@
 import { X } from "lucide-react";
 import { Toast as ToastPrimitive } from "radix-ui";
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
+import { GlassLayer } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
 import { TONE_ICON, type Tone } from "./tone.ts";
 
@@ -75,6 +77,7 @@ export function ToastProvider({
         {shown.map((toast) => (
           <ToastPrimitive.Root
             key={toast.id}
+            data-glass-host=""
             className="vr-toast"
             data-tone={toast.tone}
             open={toast.open}
@@ -84,6 +87,15 @@ export function ToastProvider({
             {...(toast.duration !== undefined && { duration: toast.duration })}
             type={toast.tone === "danger" ? "foreground" : "background"}
           >
+            <GlassLayer
+              material="clear"
+              blur={10.25}
+              tint={0.82}
+              restHeight={64}
+              swell={false}
+              pull={false}
+              optics={OVERLAY_GLASS_OPTICS}
+            />
             <Icon icon={TONE_ICON[toast.tone]} className="vr-toast__icon" />
             <div className="vr-toast__text">
               <ToastPrimitive.Title className="vr-toast__title">{toast.title}</ToastPrimitive.Title>

@@ -2,6 +2,8 @@ import { X } from "lucide-react";
 import { AlertDialog as AlertPrimitive, Dialog as DialogPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
+import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
+import { GlassLayer } from "../liquid-glass/index.ts";
 import { Button } from "./Button.tsx";
 import { Icon } from "./Icon.tsx";
 
@@ -42,8 +44,19 @@ export function DialogContent({
       <DialogPrimitive.Content
         {...props}
         {...(description === undefined && { "aria-describedby": undefined })}
+        data-glass-host=""
+        data-bare={bare || undefined}
         className={cx("vr-dialog", `vr-dialog--${size}`, className)}
       >
+        <GlassLayer
+          material="clear"
+          blur={10.25}
+          tint={0.82}
+          restHeight={64}
+          swell={false}
+          pull={false}
+          optics={OVERLAY_GLASS_OPTICS}
+        />
         {bare ? (
           <DialogPrimitive.Title className="vr-visually-hidden">{title}</DialogPrimitive.Title>
         ) : (
@@ -113,6 +126,7 @@ export function ConfirmDialog({
       <AlertPrimitive.Portal>
         <AlertPrimitive.Overlay className="vr-dialog__overlay" />
         <AlertPrimitive.Content
+          data-glass-host=""
           className="vr-dialog vr-dialog--sm"
           data-tone={tone}
           {...(returnFocus !== undefined && {
@@ -122,12 +136,23 @@ export function ConfirmDialog({
             },
           })}
         >
+          <GlassLayer
+            material="clear"
+            blur={10.25}
+            tint={0.82}
+            restHeight={64}
+            swell={false}
+            pull={false}
+            optics={OVERLAY_GLASS_OPTICS}
+          />
           <header className="vr-dialog__header">
             <AlertPrimitive.Title className="vr-dialog__title">{title}</AlertPrimitive.Title>
           </header>
-          <AlertPrimitive.Description className="vr-dialog__description">
-            {description}
-          </AlertPrimitive.Description>
+          <div className="vr-dialog__body">
+            <AlertPrimitive.Description className="vr-dialog__description">
+              {description}
+            </AlertPrimitive.Description>
+          </div>
           <footer className="vr-dialog__footer">
             <AlertPrimitive.Cancel asChild>
               <Button variant="secondary">{cancelLabel}</Button>

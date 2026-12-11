@@ -1,6 +1,8 @@
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef } from "react";
 import { cx } from "../internal/cx.ts";
+import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
+import { GlassLayer } from "../liquid-glass/index.ts";
 
 export const Drawer = DialogPrimitive.Root;
 export const DrawerTrigger = DialogPrimitive.Trigger;
@@ -26,6 +28,7 @@ export function DrawerContent({
   className,
   ...props
 }: DrawerContentProps) {
+  const floating = variant === "floating";
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay className="vr-dialog__overlay" />
@@ -33,10 +36,22 @@ export function DrawerContent({
         {...props}
         aria-describedby={undefined}
         data-side={side}
-        className={cx("vr-drawer", variant === "floating" && "vr-drawer--floating", className)}
+        data-glass-host={floating ? "" : undefined}
+        className={cx("vr-drawer", floating && "vr-drawer--floating", className)}
       >
+        {floating && (
+          <GlassLayer
+            material="clear"
+            blur={10.25}
+            tint={0.82}
+            restHeight={64}
+            swell={false}
+            pull={false}
+            optics={OVERLAY_GLASS_OPTICS}
+          />
+        )}
         <DialogPrimitive.Title className="vr-visually-hidden">{title}</DialogPrimitive.Title>
-        {children}
+        {floating ? <div className="vr-drawer__scroll">{children}</div> : children}
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
   );
@@ -83,6 +98,7 @@ export function FloatingPanel({ label, onClose, children, className, id }: Float
       tabIndex={-1}
       data-side="right"
       data-state="open"
+      data-glass-host=""
       className={cx("vr-drawer", "vr-drawer--floating", "vr-drawer--inline", className)}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -90,7 +106,16 @@ export function FloatingPanel({ label, onClose, children, className, id }: Float
         onClose();
       }}
     >
-      {children}
+      <GlassLayer
+        material="clear"
+        blur={10.25}
+        tint={0.82}
+        restHeight={64}
+        swell={false}
+        pull={false}
+        optics={OVERLAY_GLASS_OPTICS}
+      />
+      <div className="vr-drawer__scroll">{children}</div>
     </div>
   );
 }
