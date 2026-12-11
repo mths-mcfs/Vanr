@@ -106,6 +106,7 @@ export default {
   "look.shape.square": "Quadrado",
   "look.followCursor": "Olhos seguem o cursor",
   "look.motion": "Animação",
+  "look.glass": "Vidro líquido",
 
   "channels.title": "Canais",
   "channels.reserved": "A lista de canais ainda não faz parte desta versão.",

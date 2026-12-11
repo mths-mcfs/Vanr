@@ -642,9 +642,12 @@ describe("Personalize", () => {
       await app.user.click(within(look).getByRole("radio", { name }));
     await app.user.click(within(look).getByRole("switch", { name: "Animation" }));
     await app.user.click(within(look).getByRole("switch", { name: "Eyes follow the pointer" }));
+    await app.user.click(within(look).getByRole("switch", { name: "Liquid glass" }));
     const attributes = () =>
-      ["accent", "depth", "grain", "shape", "motion"].map((name) => root.getAttribute(`data-${name}`));
-    expect(attributes()).toEqual(["violet", "rich", "off", "round", "off"]);
+      ["accent", "depth", "grain", "shape", "motion", "glass"].map((name) =>
+        root.getAttribute(`data-${name}`),
+      );
+    expect(attributes()).toEqual(["violet", "rich", "off", "round", "off", "off"]);
     expect(document.querySelector(".rail .vr-sigil--letters") === null).toBe(false);
     expect(readAppearance(app.runtime.store)).toEqual({
       theme: "system",
@@ -655,10 +658,13 @@ describe("Personalize", () => {
       shape: "round",
       followCursor: "off",
       motion: "off",
+      glass: "off",
     });
     for (const name of ["Neutral", "Subtle", "By kind"])
       await app.user.click(within(look).getByRole("radio", { name }));
-    expect(attributes()).toEqual([null, null, "off", null, "off"]);
+    await app.user.click(within(look).getByRole("switch", { name: "Liquid glass" }));
+    expect(attributes()).toEqual([null, null, "off", null, "off", null]);
+    expect(readAppearance(app.runtime.store).glass).toBe("on");
   });
 
   test("the theme here and in the account menu is the same one", async () => {
@@ -672,8 +678,13 @@ describe("Personalize", () => {
 
   test("a stored value that is not a choice falls back alone", () => {
     const store = memoryStore();
-    store.setItem(STORAGE_KEYS.appearance, '{"accent":"neon","grain":"off"}');
-    expect(readAppearance(store)).toMatchObject({ accent: "mono", grain: "off", depth: "subtle" });
+    store.setItem(STORAGE_KEYS.appearance, '{"accent":"neon","grain":"off","glass":"frosted"}');
+    expect(readAppearance(store)).toMatchObject({
+      accent: "mono",
+      grain: "off",
+      depth: "subtle",
+      glass: "on",
+    });
   });
 
   test("before React runs, the page already has the attributes the app will set", async () => {

@@ -1,7 +1,7 @@
-// How the interface looks, as each person wants it: the theme, the accent, depth and grain of the
-// surfaces, how agents are drawn and whether things move. Each choice is an attribute on <html>, which
-// the design tokens read; the default of each one is no attribute. index.html sets the ones that would
-// flash before React runs.
+// How the interface looks, as each person wants it: the theme, the accent, depth, grain and glass of
+// the surfaces, how agents are drawn and whether things move. Each choice is an attribute on <html>,
+// which the design tokens read; the default of each one is no attribute. index.html sets the ones that
+// would flash before React runs.
 import {
   createContext,
   type ReactNode,
@@ -26,13 +26,14 @@ export const APPEARANCE = {
   /** The agents' eyes turn to the pointer. */
   followCursor: ["on", "off"],
   motion: ["on", "off"],
+  glass: ["on", "off"],
 } as const;
 
 export type AppearanceName = keyof typeof APPEARANCE;
 export type Appearance = { [Name in AppearanceName]: (typeof APPEARANCE)[Name][number] };
 
 /** Choices the design tokens read from <html>; the others go to the components as props. */
-const ATTRIBUTES = ["theme", "accent", "depth", "grain", "shape", "motion"] as const;
+const ATTRIBUTES = ["theme", "accent", "depth", "grain", "shape", "motion", "glass"] as const;
 
 const ThemeSchema = z.enum(APPEARANCE.theme);
 // One value that is not a choice falls back alone; the others stay.
@@ -44,6 +45,7 @@ const AppearanceSchema = z.object({
   shape: z.enum(APPEARANCE.shape).catch("mixed"),
   followCursor: z.enum(APPEARANCE.followCursor).catch("on"),
   motion: z.enum(APPEARANCE.motion).catch("on"),
+  glass: z.enum(APPEARANCE.glass).catch("on"),
 }) satisfies z.ZodType<Omit<Appearance, "theme">>;
 
 export function readAppearance(store: KeyValueStore): Appearance {

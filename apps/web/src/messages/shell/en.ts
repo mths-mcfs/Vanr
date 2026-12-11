@@ -106,6 +106,7 @@ export default {
   "look.shape.square": "Square",
   "look.followCursor": "Eyes follow the pointer",
   "look.motion": "Animation",
+  "look.glass": "Liquid glass",
 
   "channels.title": "Channels",
   "channels.reserved": "The channel list is not part of this build yet.",

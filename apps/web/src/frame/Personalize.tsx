@@ -72,6 +72,12 @@ export function Personalize() {
         checked={appearance.motion === "on"}
         onCheckedChange={(on) => change("motion", on ? "on" : "off")}
       />
+      <Switch
+        className="look__switch"
+        label={t("look.glass")}
+        checked={appearance.glass === "on"}
+        onCheckedChange={(on) => change("glass", on ? "on" : "off")}
+      />
     </div>
   );
 }
