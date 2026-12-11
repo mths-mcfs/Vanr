@@ -2,33 +2,9 @@ import { Check } from "lucide-react";
 import { ContextMenu as ContextPrimitive, DropdownMenu as DropdownPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
-import { GlassLayer, type GlassOptics } from "../liquid-glass/index.ts";
+import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
+import { GlassLayer } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
-
-const OVERLAY_GLASS_OPTICS: GlassOptics = {
-  bendMode: "radial",
-  tintColor: "var(--vr-bg-overlay)",
-  borderColor: "var(--vr-line)",
-  borderAlpha: 0.72,
-  borderWidth: 1,
-  frostMix: 0.89,
-  frostEdge: 1.15,
-  saturation: 1.4,
-  refraction: 1,
-  bendDepth: 0.7,
-  bendCurve: 12,
-  dispersion: 0.06,
-  magnify: 0,
-  light: 0.65,
-  cursorLight: false,
-  shadow: 1,
-  dark: {
-    tint: 0.84,
-    tintColor: "var(--vr-bg-overlay)",
-    borderColor: "#ffffff",
-    borderAlpha: 0.22,
-  },
-};
 
 type ItemExtras = {
   /** Leading icon, usually an <Icon />. */

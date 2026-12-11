@@ -16,10 +16,11 @@ const SECONDARY_GLASS_OPTICS: GlassOptics = {
   borderColor: "var(--vr-line-control)",
   borderAlpha: 0.72,
   borderWidth: 1,
-  frostMix: 0.9,
+  clearBlur: 1.4,
+  clearBlurEdge: 2.6,
   saturation: 1.25,
   dark: {
-    tint: 0.7,
+    tint: 0.72,
     tintColor: "var(--vr-bg-raised)",
     borderColor: "var(--vr-line-control)",
     borderAlpha: 0.78,
@@ -31,11 +32,12 @@ const QUIET_GLASS_OPTICS: GlassOptics = {
   borderColor: "var(--vr-line)",
   borderAlpha: 0.45,
   borderWidth: 0.8,
-  frostMix: 0.88,
+  clearBlur: 1.2,
+  clearBlurEdge: 2.4,
   saturation: 1.2,
   shadow: 0.45,
   dark: {
-    tint: 0.6,
+    tint: 0.62,
     tintColor: "var(--vr-bg-sunken)",
     borderColor: "var(--vr-line)",
     borderAlpha: 0.55,
@@ -107,8 +109,7 @@ export function Button({
       {usesGlass && (
         <GlassLayer
           material={isTinted ? "tinted" : "clear"}
-          blur={isTinted ? 0 : 4}
-          tint={isTinted ? undefined : variant === "secondary" ? 0.74 : 0.64}
+          tint={isTinted ? undefined : variant === "secondary" ? 0.76 : 0.66}
           optics={
             isTinted ? undefined : variant === "secondary" ? SECONDARY_GLASS_OPTICS : QUIET_GLASS_OPTICS
           }

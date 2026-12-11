@@ -10,7 +10,15 @@
 // three made of that graph, statement for statement, with its variables given names.
 // MIT — https://github.com/bilalgursen/liquid-glass (commit 81a9f3aa)
 
-import { HANDED_ON, isReducedMotion, LIGHT, type Spring, stepSpring, surfaceColorOf } from "../engine.ts";
+import {
+  HANDED_ON,
+  isReducedMotion,
+  isSoftwareWebGL,
+  LIGHT,
+  type Spring,
+  stepSpring,
+  surfaceColorOf,
+} from "../engine.ts";
 import type { LensState } from "./physics.ts";
 import {
   cssColorToRgb,
@@ -540,6 +548,7 @@ async function createRuntime() {
   }
 
   const views = new Set<View>();
+  const softwareGl = isSoftwareWebGL(gl);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
 
@@ -614,7 +623,7 @@ async function createRuntime() {
   reducedMotion.addEventListener("change", themeChanged);
 
   function resizeLayers(v: View, spec: GlassViewSpec) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = softwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     const devW = Math.max(2, Math.round(spec.width * dpr));
     const devH = Math.max(2, Math.round(spec.height * dpr));
     if (devW === v.devW && devH === v.devH && dpr === v.dpr) return;
@@ -635,6 +644,7 @@ async function createRuntime() {
   window.addEventListener(
     "pointermove",
     (e) => {
+      if (softwareGl) return;
       pointer.x = e.clientX;
       pointer.y = e.clientY;
       pointer.active = true;
@@ -647,12 +657,14 @@ async function createRuntime() {
   window.addEventListener(
     "scroll",
     () => {
+      if (softwareGl) return;
       pointer.moved = true;
       wake();
     },
     { passive: true, capture: true },
   );
   document.documentElement.addEventListener("pointerleave", () => {
+    if (softwareGl) return;
     pointer.active = false;
     pointer.moved = true;
     wake();
@@ -680,7 +692,7 @@ async function createRuntime() {
   window.addEventListener(
     "pointerdown",
     (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return;
+      if (!LIGHT.on || softwareGl || e.button !== 0 || HANDED_ON.has(e)) return;
       beam.x = e.clientX;
       beam.y = e.clientY;
       beam.over = e.target;
@@ -696,7 +708,7 @@ async function createRuntime() {
   window.addEventListener("pointerup", lift, { passive: true, capture: true });
   window.addEventListener("pointercancel", lift, { passive: true, capture: true });
   const key = (e: KeyboardEvent) => {
-    if (e.key !== " " && e.key !== "Enter") return;
+    if (softwareGl || (e.key !== " " && e.key !== "Enter")) return;
     const down = e.type === "keydown";
     if (down && (!LIGHT.on || e.repeat)) return;
     const focused = document.activeElement;
@@ -937,7 +949,7 @@ async function createRuntime() {
     }
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
     last = now;
-    const still = isReducedMotion(reducedMotion);
+    const still = softwareGl || isReducedMotion(reducedMotion);
     const mixTarget = pointer.active && !still ? 1 : 0;
     const mixBefore = pointer.mix;
     pointer.mix = still ? mixTarget : pointer.mix + (mixTarget - pointer.mix) * Math.min(1, dt * 6);

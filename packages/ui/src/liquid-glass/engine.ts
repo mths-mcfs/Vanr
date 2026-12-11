@@ -335,6 +335,19 @@ export function isReducedMotion(media?: MediaQueryList): boolean {
   return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+/** Detects CPU-backed WebGL2 rasterizers (SwiftShader, llvmpipe, softpipe) so springs settle immediately and dpr stays at 1. */
+export function isSoftwareWebGL(gl: WebGL2RenderingContext): boolean {
+  try {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = String(
+      (info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null) ?? gl.getParameter(gl.RENDERER) ?? "",
+    );
+    return /swiftshader|llvmpipe|softpipe|software|subzero/i.test(renderer);
+  } catch {
+    return false;
+  }
+}
+
 /** Damped spring. `omega` = speed (rad/s), `zeta` = damping ratio (< 1 bounces). Returns true while moving. */
 export type Spring = { x: number; v: number };
 export function stepSpring(
@@ -1706,10 +1719,94 @@ void main() {
 }
 `;
 
+// Compact shader for CPU-backed WebGL2 rasterizers (SwiftShader/llvmpipe): preserves SDF shape,
+// mipmap frost blur, edge refraction, tint, rim light, border, drop shadow, and front layer
+// while compiling in ~40ms instead of ~1.7s per page load.
+const FRAGMENT_LITE = `#version 300 es
+precision highp float;
+uniform sampler2D uBack, uFront;
+uniform vec2 uSize, uCenter, uHalf, uLightDir;
+uniform float uUnit, uDevicePx, uBodyX, uBevel, uTextured, uRefract, uBlurCenter, uBlurEdge, uBlurShift;
+uniform float uFrost, uBackSkip, uFrostBlur, uSaturation, uRim, uRimWidth, uInner, uTopRefl, uTopBase;
+uniform float uShadow, uShadowSoft, uShadowOffset, uShadowFlush, uEdgeClear;
+uniform float uBorderWidth, uBorderAlpha, uOutlineWidth;
+uniform vec4 uCorners, uOutline;
+uniform vec3 uSurface, uColor, uBorder;
+out vec4 outColor;
+
+vec2 toUv(vec2 d) {
+  vec2 q = d * uUnit;
+  return clamp(vec2(q.x / uSize.x, 1.0 - q.y / uSize.y), vec2(0.0005), vec2(0.9995));
+}
+vec3 backdrop(vec2 st, float lod) {
+  vec4 c = textureLod(uBack, st, max(lod - uBackSkip, 0.0));
+  return c.rgb + (1.0 - c.a) * uSurface;
+}
+float bodyRect(vec2 p, vec4 r) {
+  float cr = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);
+  vec2 q = abs(p) - uHalf + cr;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cr;
+}
+float dim(float k) { return pow(max(k, 0.0), 0.45454545454545453); }
+
+void main() {
+  vec2 px = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
+  vec2 local = px / uUnit - uCenter;
+  vec2 body = local - vec2(uBodyX, 0.0);
+  float dist = bodyRect(body, uCorners);
+  vec4 outsideCol = vec4(0.0);
+  if (uShadow > 0.0001) {
+    float ny = local.y / max(uHalf.y, 1.0);
+    float vFade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+    float outside = mix(smoothstep(-4.0, 14.0, dist), 1.0, uShadowFlush);
+    float nearS = 1.0 - smoothstep(-6.0, uShadowSoft, bodyRect(body - vec2(0.0, uShadowOffset), uCorners));
+    float farS = 1.0 - smoothstep(-10.0, uShadowSoft * 1.5, bodyRect(body - vec2(0.0, uShadowOffset * 1.6), uCorners));
+    float edgePx = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
+    float sh = clamp((nearS + farS) * uShadow * vFade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, edgePx);
+    outsideCol = vec4(0.0, 0.0, 0.0, 1.0 - dim(1.0 - sh));
+  }
+  float aa = max(uDevicePx, 1e-4);
+  float mask = 1.0 - smoothstep(-aa, aa, dist);
+  if (mask <= 0.0) {
+    outColor = outsideCol;
+    return;
+  }
+  float bevel = max(uBevel, 2.0);
+  float edge = 1.0 - smoothstep(0.0, bevel * 0.35, -dist);
+  vec2 dir = normalize(vec2(bodyRect(body + vec2(1.25, 0.0), uCorners) - dist, bodyRect(body + vec2(0.0, 1.25), uCorners) - dist) + 1e-6);
+  vec3 glass;
+  if (uTextured > 0.5) {
+    float frostLod = uFrostBlur > 0.0 ? max(log2(max(uFrostBlur * 0.8 * uUnit, 1.0)) + 0.5, 0.0) : 0.0;
+    float lod = max(frostLod, max(mix(uBlurCenter, uBlurEdge, edge) + uBlurShift, 0.0));
+    vec2 bend = -dir * uRefract * edge * 0.35;
+    vec3 bg = backdrop(toUv(uCenter + local + bend), lod);
+    if (uSaturation != 1.0) bg = max(mix(vec3(dot(bg, vec3(0.2126, 0.7152, 0.0722))), bg, uSaturation), 0.0);
+    glass = mix(bg, uColor, clamp(uFrost, 0.0, 1.0));
+  } else {
+    float topBand = smoothstep(0.0, 1.0, -local.y / max(uHalf.y, 1.0));
+    glass = mix(uSurface, uColor, 1.0 - edge * uEdgeClear) * dim(1.0 - (uTopBase + uTopRefl * 0.25) * (1.0 - topBand));
+  }
+  float rimW = max(uDevicePx * 1.1, 1.0) * uRimWidth;
+  float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dist + rimW * 1.8));
+  float rimDir = clamp(dir.x, 0.0, 1.0) * 0.65 + clamp(-dir.y, 0.0, 1.0) * 0.45 + clamp(-dir.x, 0.0, 1.0) * 0.35;
+  glass += vec3(1.0) * rimLine * rimDir * uRim * 0.85;
+  if (uBorderWidth > 0.0) {
+    glass = mix(glass, uBorder, smoothstep(-uBorderWidth - aa, -uBorderWidth + aa, dist) * uBorderAlpha);
+  }
+  if (uOutlineWidth > 0.0) {
+    glass = mix(glass, uOutline.rgb, smoothstep(-uOutlineWidth - aa, -uOutlineWidth + aa, dist) * uOutline.a);
+  }
+  vec4 col = mix(outsideCol, vec4(clamp(glass, 0.0, 1.0), 1.0), mask);
+  vec4 fg = texture(uFront, gl_FragCoord.xy / uSize) * mask * uFrost * step(0.5, uTextured);
+  outColor = fg + col * (1.0 - fg.a);
+}
+`;
+
 function createEngine(): GlassEngine | null {
   const glCanvas = document.createElement("canvas");
   const gl = glCanvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false });
   if (!gl) return null;
+  const softwareGl = isSoftwareWebGL(gl);
   const compile = (type: number, src: string) => {
     const s = gl.createShader(type);
     if (!s) return null;
@@ -1718,7 +1815,7 @@ function createEngine(): GlassEngine | null {
     return s;
   };
   const vs = compile(gl.VERTEX_SHADER, VERTEX);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT);
+  const fs = compile(gl.FRAGMENT_SHADER, softwareGl ? FRAGMENT_LITE : FRAGMENT);
   const program = gl.createProgram();
   if (!vs || !fs || !program) return null;
   gl.attachShader(program, vs);
@@ -2932,7 +3029,7 @@ function createEngine(): GlassEngine | null {
       st.width = `${m.width}px`;
       st.height = `${m.height}px`;
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = softwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     const devW = Math.max(2, Math.round(m.width * dpr));
     const devH = Math.max(2, Math.round(m.height * dpr));
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -2981,7 +3078,8 @@ function createEngine(): GlassEngine | null {
         Math.abs(pointer.y - m.screenY) <= m.height / 2 + POINTER_NEAR.reach
       )
         p.near = now;
-      const away = lightOnly && now - p.near > POINTER_NEAR.after;
+      const stillLight = lightOnly && !m.cursorLight && m.pointerLight === false;
+      const away = lightOnly && (stillLight || now - p.near > POINTER_NEAR.after);
       fresh = !repaint && sized && held && (kept || away || now - p.at < REPAINT_EVERY);
       if (!fresh) {
         // The page's picture, smaller where the frost never reads it at full size (BACK_SKIP),
@@ -3411,7 +3509,7 @@ function createEngine(): GlassEngine | null {
         ? Math.max(0, r.blur ?? 0) * Math.min(1, Math.max(0.05, k.frostEdge ?? 1)) * dpr
         : 0;
     const texel =
-      sigma >= FROST_PASS.sigma && 4 * m.hx * m.hy * dpr * dpr >= FROST_PASS.area
+      !softwareGl && sigma >= FROST_PASS.sigma && 4 * m.hx * m.hy * dpr * dpr >= FROST_PASS.area
         ? Math.min(FROST_PASS.most, Math.floor(sigma / FROST_PASS.texel))
         : 0;
     const fw = texel >= 2 ? Math.ceil(devW / texel) + 1 : 0;
@@ -3496,7 +3594,7 @@ function createEngine(): GlassEngine | null {
     if (dead) return;
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
     last = now;
-    const still = isReducedMotion(reduced);
+    const still = softwareGl || isReducedMotion(reduced);
     const target = pointer.active && !still ? 1 : 0;
     const before = pointer.mix;
     pointer.mix += (target - pointer.mix) * Math.min(1, dt * 6);
@@ -3685,7 +3783,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener(
     "pointermove",
     (e) => {
-      if (e.pointerType !== "mouse") return;
+      if (e.pointerType !== "mouse" || softwareGl) return;
       pointer.x = e.clientX;
       pointer.y = e.clientY;
       pointer.active = true;
@@ -3695,6 +3793,7 @@ function createEngine(): GlassEngine | null {
     { passive: true },
   );
   document.documentElement.addEventListener("pointerleave", () => {
+    if (softwareGl) return;
     pointer.active = false;
     pointer.moved = true;
     wake();
@@ -3707,6 +3806,7 @@ function createEngine(): GlassEngine | null {
       if (
         !PULL.on ||
         e.button !== 0 ||
+        softwareGl ||
         isReducedMotion(reduced) ||
         !(e.target instanceof Node) ||
         HANDED_ON.has(e)
@@ -3797,7 +3897,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener(
     "pointerdown",
     (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return;
+      if (!LIGHT.on || softwareGl || e.button !== 0 || HANDED_ON.has(e)) return;
       beam.x = e.clientX;
       beam.y = e.clientY;
       beam.over = e.target;
@@ -3819,7 +3919,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener(
     "pointerdown",
     (e) => {
-      if (e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return;
+      if (softwareGl || e.button !== 0 || HANDED_ON.has(e) || !(e.target instanceof Node)) return;
       // A choice pressed inside a surface lights that surface around it.
       const choice = e.target instanceof Element ? e.target.closest<HTMLElement>(CHOICES) : null;
       const chosen = choice && !choice.matches('[data-disabled], [aria-disabled="true"]') ? choice : null;
@@ -3855,7 +3955,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener("pointerup", unflash, { passive: true, capture: true });
   window.addEventListener("pointercancel", unflash, { passive: true, capture: true });
   const flashKey = (e: KeyboardEvent) => {
-    if (e.key !== " " && e.key !== "Enter") return;
+    if (softwareGl || (e.key !== " " && e.key !== "Enter")) return;
     const down = e.type === "keydown";
     if (down && e.repeat) return;
     if (!down) {

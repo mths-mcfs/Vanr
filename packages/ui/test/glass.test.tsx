@@ -5,7 +5,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act } from "react";
 import { renderToString } from "react-dom/server";
 import { GlassLayer, GlassLens } from "../src/index.ts";
-import { isReducedMotion } from "../src/liquid-glass/engine.ts";
+import { isReducedMotion, isSoftwareWebGL } from "../src/liquid-glass/engine.ts";
 import { GlassStyles, useGlassEnabled } from "../src/liquid-glass/index.ts";
 
 const STYLES = join(import.meta.dir, "..", "src", "styles");
@@ -219,6 +219,27 @@ describe("Liquid Glass fallback and Vanr attributes", () => {
 
     document.documentElement.removeAttribute("data-motion");
     expect(isReducedMotion(noReduce)).toBe(false);
+  });
+
+  test("isSoftwareWebGL identifies CPU rasterizers without flagging hardware GPUs", () => {
+    const fakeGl = (unmasked: string | null, renderer = "WebKit WebGL") =>
+      ({
+        RENDERER: 0x1f01,
+        getExtension: () => (unmasked !== null ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null),
+        getParameter: (param: number) => (param === 0x9246 ? unmasked : renderer),
+      }) as unknown as WebGL2RenderingContext;
+
+    expect(
+      isSoftwareWebGL(
+        fakeGl(
+          "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+        ),
+      ),
+    ).toBe(true);
+    expect(isSoftwareWebGL(fakeGl("llvmpipe (LLVM 19.1.7, 256 bits)"))).toBe(true);
+    expect(isSoftwareWebGL(fakeGl(null, "Google SwiftShader"))).toBe(true);
+    expect(isSoftwareWebGL(fakeGl("ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro)"))).toBe(false);
+    expect(isSoftwareWebGL(fakeGl(null, "WebKit WebGL"))).toBe(false);
   });
 
   test("engine observes all Vanr root attributes", () => {

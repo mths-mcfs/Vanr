@@ -64,13 +64,17 @@
   }
 }
 
-/* Unlayered on purpose: once WebGL2 draws the first frame, the host drops its CSS fill and shadow. */
+/* Unlayered on purpose: once WebGL2 draws the first frame, the host drops its CSS fill and border. */
 [data-glass-host][data-glass-ready] {
   background: transparent !important;
   border-color: transparent !important;
-  box-shadow: none !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+}
+
+/* Controls cast their drop shadow inside the glass canvas; overlays use shadow: 0 and keep Vanr's CSS shadow. */
+[data-glass-host][data-glass-ready]:not(.vr-dialog, .vr-popover, .vr-drawer--floating, .vr-toast) {
+  box-shadow: none !important;
 }
 
 /* Keep the glass canvas overhang unclipped even when a consumer sets overflow: hidden on an overlay. */
