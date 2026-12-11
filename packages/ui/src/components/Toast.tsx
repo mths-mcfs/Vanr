@@ -1,8 +1,34 @@
 import { X } from "lucide-react";
 import { Toast as ToastPrimitive } from "radix-ui";
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { GlassLayer, type GlassOptics } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
 import { TONE_ICON, type Tone } from "./tone.ts";
+
+const OVERLAY_GLASS_OPTICS: GlassOptics = {
+  bendMode: "radial",
+  tintColor: "var(--vr-bg-overlay)",
+  borderColor: "var(--vr-line)",
+  borderAlpha: 0.72,
+  borderWidth: 1,
+  frostMix: 0.89,
+  frostEdge: 1.15,
+  saturation: 1.4,
+  refraction: 1,
+  bendDepth: 0.7,
+  bendCurve: 12,
+  dispersion: 0.06,
+  magnify: 0,
+  light: 0.65,
+  cursorLight: false,
+  shadow: 1,
+  dark: {
+    tint: 0.84,
+    tintColor: "var(--vr-bg-overlay)",
+    borderColor: "#ffffff",
+    borderAlpha: 0.22,
+  },
+};
 
 export type ToastInput = {
   tone: Tone;
@@ -75,6 +101,7 @@ export function ToastProvider({
         {shown.map((toast) => (
           <ToastPrimitive.Root
             key={toast.id}
+            data-glass-host=""
             className="vr-toast"
             data-tone={toast.tone}
             open={toast.open}
@@ -84,6 +111,15 @@ export function ToastProvider({
             {...(toast.duration !== undefined && { duration: toast.duration })}
             type={toast.tone === "danger" ? "foreground" : "background"}
           >
+            <GlassLayer
+              material="clear"
+              blur={10.25}
+              tint={0.82}
+              restHeight={64}
+              swell={false}
+              pull={false}
+              optics={OVERLAY_GLASS_OPTICS}
+            />
             <Icon icon={TONE_ICON[toast.tone]} className="vr-toast__icon" />
             <div className="vr-toast__text">
               <ToastPrimitive.Title className="vr-toast__title">{toast.title}</ToastPrimitive.Title>

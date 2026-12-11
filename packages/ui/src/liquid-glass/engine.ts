@@ -2744,10 +2744,14 @@ function createEngine(): GlassEngine | null {
     const changed = new Set<GlassView>();
     const regrouped = new Set<GlassView>();
     const melted = new Set<GlassView>();
+    const layerOf = (el: Element) =>
+      el.parentElement?.closest('[role="dialog"], [role="alertdialog"], [data-glass-host]') ?? null;
     for (const a of pool) {
+      const layerA = layerOf(a.host);
       const found: { b: Melt; gap: number; k: number; join: number }[] = [];
       for (const b of pool) {
         if (b === a || a.host.contains(b.host) || b.host.contains(a.host)) continue;
+        if (layerA !== layerOf(b.host)) continue;
         const soft = cohesionSoftness(Math.min(a.rest, b.rest));
         if (soft <= 0) continue;
         const gap = Math.max(Math.abs(b.x - a.x) - a.hx - b.hx, Math.abs(b.y - a.y) - a.hy - b.hy);

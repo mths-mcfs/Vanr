@@ -1,5 +1,6 @@
 import type { ComponentPropsWithRef, MouseEvent, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
+import { GlassLayer, type GlassOptics } from "../liquid-glass/index.ts";
 import { Spinner } from "./Spinner.tsx";
 
 /**
@@ -9,6 +10,37 @@ import { Spinner } from "./Spinner.tsx";
  */
 export type ButtonVariant = "primary" | "quiet" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md" | "lg";
+
+const SECONDARY_GLASS_OPTICS: GlassOptics = {
+  tintColor: "var(--vr-bg-raised)",
+  borderColor: "var(--vr-line-control)",
+  borderAlpha: 0.72,
+  borderWidth: 1,
+  frostMix: 0.9,
+  saturation: 1.25,
+  dark: {
+    tint: 0.7,
+    tintColor: "var(--vr-bg-raised)",
+    borderColor: "var(--vr-line-control)",
+    borderAlpha: 0.78,
+  },
+};
+
+const QUIET_GLASS_OPTICS: GlassOptics = {
+  tintColor: "var(--vr-bg-sunken)",
+  borderColor: "var(--vr-line)",
+  borderAlpha: 0.45,
+  borderWidth: 0.8,
+  frostMix: 0.88,
+  saturation: 1.2,
+  shadow: 0.45,
+  dark: {
+    tint: 0.6,
+    tintColor: "var(--vr-bg-sunken)",
+    borderColor: "var(--vr-line)",
+    borderAlpha: 0.55,
+  },
+};
 
 type BaseProps = Omit<ComponentPropsWithRef<"button">, "children"> & {
   variant?: ButtonVariant;
@@ -44,6 +76,10 @@ export function Button({
   ...props
 }: ButtonProps) {
   const iconOnly = children === undefined;
+  const usesGlass = variant !== "ghost";
+  const interactive = !props.disabled && !loading;
+  const isTinted = variant === "primary" || variant === "danger";
+
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     if (loading) {
       event.preventDefault();
@@ -59,6 +95,7 @@ export function Button({
       aria-busy={loading || undefined}
       aria-disabled={loading || props["aria-disabled"] || undefined}
       data-loading={loading || undefined}
+      data-glass-host={usesGlass ? "" : undefined}
       className={cx(
         "vr-button",
         `vr-button--${variant}`,
@@ -67,6 +104,19 @@ export function Button({
         className,
       )}
     >
+      {usesGlass && (
+        <GlassLayer
+          material={isTinted ? "tinted" : "clear"}
+          blur={isTinted ? 0 : 4}
+          tint={isTinted ? undefined : variant === "secondary" ? 0.74 : 0.64}
+          optics={
+            isTinted ? undefined : variant === "secondary" ? SECONDARY_GLASS_OPTICS : QUIET_GLASS_OPTICS
+          }
+          disabled={Boolean(props.disabled)}
+          swell={interactive}
+          pull={interactive}
+        />
+      )}
       <span className="vr-button__content">
         {icon !== undefined && <span className="vr-button__icon">{icon}</span>}
         {!iconOnly && <span className="vr-button__label">{children}</span>}
