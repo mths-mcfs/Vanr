@@ -1,5 +1,6 @@
 // The browser's WebSocket: /api/v1/realtime?workspaceId=. It authenticates by the session cookie, checks that
 // the person is a member of the workspace and only lets them subscribe to a channel they can read.
+import type { Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, gt } from "drizzle-orm";
 import { z } from "zod";
@@ -95,10 +96,10 @@ export const REVALIDATE_MS = 15_000;
  * The right that opened the socket still holds: its session exists and hasn't expired (by the server's clock)
  * and the person is still a member of the workspace. Otherwise the socket is cut at once.
  */
-async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<boolean> {
+async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<Role | null> {
   const { sessions, members } = schema;
   const [row] = await deps.db
-    .select({ id: sessions.id })
+    .select({ role: members.role })
     .from(sessions)
     .innerJoin(
       members,
@@ -111,10 +112,10 @@ async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<boolean> 
         gt(sessions.expiresAt, deps.now()),
       ),
     );
-  if (row) return true;
+  if (row) return row.role;
   deps.hub.cut(ws, 4401, "access ended");
   await revalidateInterventions(deps);
-  return false;
+  return null;
 }
 
 /** The sweep (every REVALIDATE_MS): every socket's right, the private channels it follows, the agents it watches. */
@@ -178,7 +179,8 @@ async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
   // A frame with an effect is taken only while the right that opened the socket still holds.
   const effect =
     frame.type !== "ping" && frame.type !== "unsubscribe" && frame.type !== "live_view.unsubscribe";
-  if (effect && !(await stillAllowed(deps, ws))) return;
+  const role = effect ? await stillAllowed(deps, ws) : null;
+  if (effect && !role) return;
   switch (frame.type) {
     case "ping":
       return reply(ws, { type: "pong" });
@@ -219,11 +221,8 @@ async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
     case "live_view.fetch_dialog":
       return liveViewDialog(deps, ws, frame.agentId);
     case "live_view.input":
-      // Still allowed to see that agent (its audience may have changed since the watch began).
-      await expireRunnerRequests(deps);
-      await revalidateInterventions(deps);
-      await recheckLiveViews(deps, ws);
-      return liveViewInput(deps, ws, frame.agentId, frame.events);
+      if (!role) return;
+      return liveViewInput(deps, ws, frame.agentId, frame.events, role);
     default: {
       const _exhaustive: never = frame;
       return _exhaustive;

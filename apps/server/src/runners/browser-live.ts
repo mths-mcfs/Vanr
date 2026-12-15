@@ -5,20 +5,21 @@
 // goes binary (`@vanr/contract`'s live frame), one buffer for every watcher; a watcher on a slow network
 // skips frames instead of piling up a queue, and gets the latest once its socket drains.
 
-import { encodeLiveFrame, type RunnerAccess } from "@vanr/contract";
+import { encodeLiveFrame, type Role, type RunnerAccess } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import type { RunnerFrame } from "@vanr/engine/runner-protocol";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import type { BrowserSocket } from "../realtime/hub";
 import { canTalkTo } from "../runtime/route";
 import { openIntervention, policyFor } from "./browser-guard";
 import { withPlanOwner } from "./plans";
-import { interventionSession } from "./requests";
-import { personMayUseRunner } from "./runners";
+import { expireRunnerRequests, interventionSession, revalidateInterventions } from "./requests";
+import { canUseRunner, personMayUseRunner } from "./runners";
+import { inScope } from "./sector-scope";
 
-const { agents, runners } = schema;
+const { agents, browserInterventions, runners } = schema;
 const WATCH_FPS = 1;
 const CONTROL_FPS = 15;
 const UNWATCH_GRACE_MS = 1500;
@@ -258,28 +259,68 @@ export async function liveViewInput(
   ws: BrowserSocket,
   agentId: string,
   events: Record<string, unknown>[],
+  role?: Role,
 ) {
-  const s = streams.get(agentId);
-  if (!s?.watchers.has(ws)) return send(ws, { type: "error", code: "not_watching", agentId });
-  const intervention = await openIntervention(deps.db, agentId, null, deps.now());
-  if (
-    intervention?.status !== "active" ||
-    intervention.controllingUserId !== ws.data.userId ||
-    interventionSession(deps, intervention.id) !== ws.data.sessionId
-  )
-    return send(ws, { type: "error", code: "not_in_control", agentId });
-  const now = deps.now().getTime();
-  let b = s.inputs.get(ws);
-  if (!b) {
-    b = bucket(INPUT_RATE, now);
-    s.inputs.set(ws, b);
+  let verifiedStream: Stream | null = null;
+  let revoked = false;
+  for (const [watchedId, s] of [...streams]) {
+    if (!s.watchers.has(ws)) continue;
+    if (await recheckStream(deps, watchedId, s, ws, role)) revoked = true;
+    else if (watchedId === agentId && streams.get(agentId) === s && s.watchers.has(ws)) verifiedStream = s;
   }
-  if (!take(b, now, INPUT_RATE, INPUT_RATE)) return send(ws, { type: "error", code: "rate_limit", agentId });
+  if (revoked) await revalidateInterventions(deps);
+  if (!verifiedStream || streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
+    return send(ws, { type: "error", code: "not_watching", agentId });
+  }
+  const open = await deps.db
+    .select()
+    .from(browserInterventions)
+    .where(
+      and(
+        eq(browserInterventions.agentId, agentId),
+        inScope(browserInterventions.sectorId, null),
+        inArray(browserInterventions.status, ["pending", "active"]),
+      ),
+    );
+  let now = deps.now();
+  if (streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
+    return send(ws, { type: "error", code: "not_watching", agentId });
+  }
+  if (open.some((row) => row.expiresAt.getTime() <= now.getTime())) {
+    await expireRunnerRequests(deps, agentId);
+    now = deps.now();
+    if (streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
+      return send(ws, { type: "error", code: "not_watching", agentId });
+    }
+  }
+  const active = open.find((row) => row.status === "active" && row.expiresAt.getTime() > now.getTime());
+  if (!active) return send(ws, { type: "error", code: "not_in_control", agentId });
+  const controlSessionId = interventionSession(deps, active.id);
+  if (active.runnerId !== verifiedStream.runnerId || !controlSessionId) {
+    await revalidateInterventions(deps);
+    return send(ws, { type: "error", code: "not_in_control", agentId });
+  }
+  if (
+    active.workspaceId !== ws.data.workspaceId ||
+    active.controllingUserId !== ws.data.userId ||
+    controlSessionId !== ws.data.sessionId
+  ) {
+    return send(ws, { type: "error", code: "not_in_control", agentId });
+  }
+  const nowMs = now.getTime();
+  let b = verifiedStream.inputs.get(ws);
+  if (!b) {
+    b = bucket(INPUT_RATE, nowMs);
+    verifiedStream.inputs.set(ws, b);
+  }
+  if (!take(b, nowMs, INPUT_RATE, INPUT_RATE)) {
+    return send(ws, { type: "error", code: "rate_limit", agentId });
+  }
   // Only who has the control gets here. The runner already has the rule with the person driving, from the
   // driver notice (`pushPolicy`); input that reaches it after they hand back doesn't count.
   void deps.runners
     .call(
-      s.runnerId,
+      verifiedStream.runnerId,
       "live_view.input",
       { events: events.slice(0, 100) },
       { agent: { id: agentId, handle: "" }, timeoutMs: 10_000 },
@@ -466,26 +507,49 @@ export async function recheckLiveViews(deps: AppDeps, only?: BrowserSocket) {
 }
 
 /** What the check finds acts only on the stream it checked: one that replaced it meanwhile has its own checks. */
-async function recheckStream(deps: AppDeps, agentId: string, s: Stream, only?: BrowserSocket) {
+async function recheckStream(
+  deps: AppDeps,
+  agentId: string,
+  s: Stream,
+  only?: BrowserSocket,
+  knownRole?: Role,
+): Promise<boolean> {
   const current = () => streams.get(agentId) === s;
-  const [agent] = await deps.db.select().from(agents).where(eq(agents.id, agentId));
-  if (!current()) return;
-  if (!agent || agent.environmentId !== s.runnerId) return endLiveView(deps, agentId);
-  const [runner] = await deps.db.select().from(runners).where(eq(runners.id, s.runnerId));
-  if (!current()) return;
-  if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser)
-    return endLiveView(deps, agentId);
-  const talker = await withPlanOwner(deps.db, agent);
+  const [row] = await deps.db
+    .select({ agent: agents, runner: runners })
+    .from(agents)
+    .leftJoin(runners, eq(runners.id, s.runnerId))
+    .where(eq(agents.id, agentId));
+  if (!current()) return false;
+  const agent = row?.agent;
+  const runner = row?.runner;
+  if (!agent || agent.environmentId !== s.runnerId) {
+    endLiveView(deps, agentId);
+    return true;
+  }
+  if (!runner || runner.removedAt || runner.revokedAt || !runner.browser || !runner.access.tools.browser) {
+    endLiveView(deps, agentId);
+    return true;
+  }
+  const talker = {
+    ...agent,
+    planOwnerUserId: agent.harnessKind !== "model" ? runner.pairedByUserId : null,
+  };
+  let revoked = false;
   for (const w of [...s.watchers]) {
     if (only && w !== only) continue;
     const allowed =
       w.data.workspaceId === agent.workspaceId &&
       canTalkTo(talker, w.data.userId) &&
-      (await personMayUseRunner(deps.db, w.data, runner));
-    if (!current()) return;
+      (knownRole !== undefined && w === only
+        ? canUseRunner({ userId: w.data.userId, role: knownRole }, runner)
+        : await personMayUseRunner(deps.db, w.data, runner));
+    if (!current()) return revoked;
     if (allowed) continue;
     liveViewUnsubscribe(deps, w, agentId);
     send(w, { type: "live_view.unavailable", agentId, reason: "forbidden" });
+    revoked = true;
   }
   if (s.fps === null && deps.runners.isOnline(s.runnerId)) await refreshStream(deps, agentId);
+  return revoked;
 }
