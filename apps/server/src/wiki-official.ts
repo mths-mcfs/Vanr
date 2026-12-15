@@ -15,6 +15,7 @@ import type {
   ActorRef,
   CompiledFaqPackage,
   FaqCompilerPort,
+  WikiCover,
   WikiTxPageWrite,
   WikiTxWriterPort,
 } from "@vanr/contract";
@@ -32,8 +33,11 @@ import { decisionChanged } from "./realtime/signals";
 import {
   afterWrite,
   bypassesLock,
+  checkCoverShape,
+  checkIcon,
   checkVersion,
   type DocFields,
+  governedText,
   governorOnly,
   governs,
   insertPage,
@@ -45,6 +49,7 @@ import {
   pageLocked,
   rejectNul,
   requireReader,
+  requireVisibleCover,
   requireWriter,
   sectorRole,
   type Tx,
@@ -184,6 +189,9 @@ export async function patchMeta(
     aliases?: string[];
     tags?: string[];
     agentEdits?: WikiRow["agentEdits"];
+    icon?: string | null;
+    cover?: WikiCover | null;
+    isTemplate?: boolean;
     doc: DocFields;
   },
 ): Promise<WikiRow> {
@@ -191,6 +199,8 @@ export async function patchMeta(
   if (doc.docStatus === "official")
     throw new HttpError(400, "wiki.official.promote", "Promote the page to make it official");
   const who: ActorRef = { type: "person", id: me.userId };
+  const checkedIcon = checkIcon(input.icon);
+  checkCoverShape(input.cover);
   const version = { author: who, canBypassLock: can(me.role, "configure"), note: "meta" };
   checkVersion({ ...version, aliases: input.aliases, tags: input.tags, props: input.props, doc }, row);
   const docChanged =
@@ -208,6 +218,9 @@ export async function patchMeta(
       throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
         currentVersion: page.version,
       });
+    if (input.cover !== undefined) {
+      await requireVisibleCover(tx, page.workspaceId, who, input.cover);
+    }
     if (versioned) {
       const saved = await writeVersion(
         tx,
@@ -225,11 +238,34 @@ export async function patchMeta(
       );
       page = saved.row;
     }
+    const directPatch: Partial<typeof knowledgePages.$inferInsert> = {};
     if (input.agentEdits && input.agentEdits !== page.agentEdits) {
+      directPatch.agentEdits = input.agentEdits;
+    }
+    let notionMetaChanged = false;
+    if (checkedIcon !== undefined && checkedIcon !== page.icon) {
+      directPatch.icon = checkedIcon;
+      notionMetaChanged = true;
+    }
+    if (input.cover !== undefined && JSON.stringify(input.cover) !== JSON.stringify(page.cover)) {
+      directPatch.cover = input.cover;
+      notionMetaChanged = true;
+    }
+    if (input.isTemplate !== undefined && input.isTemplate !== page.isTemplate) {
+      directPatch.isTemplate = input.isTemplate;
+      notionMetaChanged = true;
+    }
+    if (Object.keys(directPatch).length > 0) {
       if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
+      if (
+        notionMetaChanged &&
+        governedText(page) &&
+        !(await governs(tx, page.workspaceId, who, page.sectorId))
+      )
+        throw governorOnly(page.sectorId);
       const [updated] = await tx
         .update(knowledgePages)
-        .set({ agentEdits: input.agentEdits })
+        .set(directPatch)
         .where(eq(knowledgePages.id, page.id))
         .returning();
       if (!updated) throw notFound("Page not found");

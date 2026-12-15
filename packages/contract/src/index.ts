@@ -584,6 +584,7 @@ export type {
   WikiCheckReport,
   WikiComment,
   WikiCommentInput,
+  WikiCover,
   WikiDecision,
   WikiDecisionInput,
   WikiDiff,

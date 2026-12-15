@@ -37,15 +37,21 @@ import {
   type Author,
   accessManagerOnly,
   adminOnly,
+  applyTemplate,
+  COVER_PRESET_RE,
+  createPageFromRoute,
   createPages,
+  favoritePage,
   historyOf,
   listPageNodes,
   listPageSummaries,
   MAX_BODY,
+  MAX_ICON,
   memberOnly,
   normalizeFolder,
   pageBySlug,
   patchPage,
+  projectForReader,
   propSchemaOf,
   provenanceOf,
   purgePage,
@@ -57,6 +63,7 @@ import {
   toPage,
   toSummary,
   trashPage,
+  unfavoritePage,
   unlockedFor,
   untrashPage,
   viewerOf,
@@ -107,12 +114,33 @@ import { workspaceOutOfBudget } from "../workspace-spend";
 const { knowledgePages, pageRevisions, sectorMembers, wikiPageViews } = schema;
 const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const title = z.string().trim().min(1).max(200);
+const optionalTitle = z.string().trim().max(200).optional();
 const tags = z.array(z.string().max(60)).max(40);
 const altTitles = z.array(z.string().max(200)).max(20);
 const folder = z.string().max(300);
 const docKind = z.enum(["doc", "policy", "faq_external"]);
 const sectorId = z.string().min(1).max(64).nullable();
 const policySpec = z.record(z.string(), z.unknown()).nullable();
+const pageIdRef = z.string().min(1).max(64);
+const iconInput = z.string().trim().min(1).max(MAX_ICON).nullable();
+const coverInput = z
+  .discriminatedUnion("kind", [
+    z
+      .object({
+        kind: z.literal("preset"),
+        value: z.string().trim().min(1).max(64).regex(COVER_PRESET_RE),
+        positionY: z.number().finite().min(0).max(100).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("file"),
+        fileId: z.string().min(1).max(64),
+        positionY: z.number().finite().min(0).max(100).optional(),
+      })
+      .strict(),
+  ])
+  .nullable();
 const watcherName = z.string().trim().min(1).max(200);
 const isAdmin = (me: WorkspaceMember) => can(me.role, "configure");
 /** Versions and other numbers of the routes are Postgres integers: past 32 bits they are rejected here. */
@@ -267,29 +295,39 @@ export function registerWiki(app: Hono<AppEnv>) {
     const { q } = readQuery(c, z.object({ q: z.string().trim().max(200).default("") }));
     if (!q) return c.json({ pages: [] });
     const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
-    const rows = await db
-      .select()
-      .from(knowledgePages)
-      .where(
-        and(
-          eq(knowledgePages.workspaceId, me.workspaceId),
-          isNull(knowledgePages.deletedAt),
-          readablePagesSql(viewerOf(me)),
-          or(
-            ilike(knowledgePages.title, like),
-            ilike(knowledgePages.body, like),
-            sql`${knowledgePages.tags}::text ilike ${like}`,
-            sql`${knowledgePages.aliases}::text ilike ${like}`,
+    const viewer = viewerOf(me);
+    const pages = await snapshot(db, async (tx) => {
+      const rows = await tx
+        .select()
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, me.workspaceId),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(viewer),
+            or(
+              ilike(knowledgePages.title, like),
+              ilike(knowledgePages.body, like),
+              sql`${knowledgePages.tags}::text ilike ${like}`,
+              sql`${knowledgePages.aliases}::text ilike ${like}`,
+            ),
           ),
-        ),
-      )
-      // A title (or alternate title) that matches comes before the body.
-      .orderBy(
-        sql`case when ${knowledgePages.title} ilike ${like} or ${knowledgePages.aliases}::text ilike ${like} then 0 else 1 end`,
-        desc(knowledgePages.updatedAt),
-      )
-      .limit(50);
-    return c.json({ pages: rows.map(toSummary) });
+        )
+        // A title (or alternate title) that matches comes before the body.
+        .orderBy(
+          sql`case when ${knowledgePages.title} ilike ${like} or ${knowledgePages.aliases}::text ilike ${like} then 0 else 1 end`,
+          desc(knowledgePages.updatedAt),
+        )
+        .limit(50);
+      const proj = await projectForReader(tx, viewer, rows);
+      return rows.map((row) =>
+        toSummary(row, {
+          favorited: proj.favorites.has(row.id),
+          parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
+        }),
+      );
+    });
+    return c.json({ pages });
   });
 
   app.post(`${WORKSPACE}/wiki/pages`, async (c) => {
@@ -299,7 +337,7 @@ export function registerWiki(app: Hono<AppEnv>) {
       c,
       z
         .object({
-          title,
+          title: optionalTitle,
           folder: folder.optional(),
           body: z.string().max(MAX_BODY).optional(),
           tags: tags.optional(),
@@ -308,6 +346,13 @@ export function registerWiki(app: Hono<AppEnv>) {
           docKind: docKind.optional(),
           sectorId: sectorId.optional(),
           policySpec: policySpec.optional(),
+          parentId: pageIdRef.nullable().optional(),
+          sortOrder: z.number().finite().nullable().optional(),
+          icon: iconInput.optional(),
+          cover: coverInput.optional(),
+          isTemplate: z.boolean().optional(),
+          fromTemplateId: pageIdRef.optional(),
+          access: accessInput.optional(),
         })
         .strict(),
     );
@@ -316,27 +361,27 @@ export function registerWiki(app: Hono<AppEnv>) {
       : undefined;
     // A new page is a draft: making it official is the promotion's.
     const doc = { docKind: input.docKind, sectorId: input.sectorId, policySpec: input.policySpec };
-    const [row] = await createPages(
+    const row = await createPageFromRoute(
       deps,
-      me.workspaceId,
-      me$(me),
-      [
-        {
-          workspaceId: me.workspaceId,
-          title: input.title,
-          folder: input.folder,
-          body: input.body,
-          tags: input.tags,
-          aliases: input.altTitles,
-          props,
-          author: me$(me),
-          doc,
-        },
-      ],
-      undefined,
+      me,
+      {
+        title: input.title,
+        folder: input.folder,
+        body: input.body,
+        tags: input.tags,
+        altTitles: input.altTitles,
+        props,
+        doc,
+        parentId: input.parentId,
+        sortOrder: input.sortOrder,
+        icon: input.icon,
+        cover: input.cover,
+        isTemplate: input.isTemplate,
+        fromTemplateId: input.fromTemplateId,
+        access: input.access,
+      },
       (tx) => checkNewDoc(tx, me.workspaceId, doc, me$(me)),
     );
-    if (!row) throw new Error("wiki insert failed");
     return c.json(await pageView(c, me, row.slug), 201);
   });
 
@@ -388,6 +433,9 @@ export function registerWiki(app: Hono<AppEnv>) {
           docStatus: z.enum(["draft", "archived"]).optional(),
           sectorId: sectorId.optional(),
           policySpec: policySpec.optional(),
+          icon: iconInput.optional(),
+          cover: coverInput.optional(),
+          isTemplate: z.boolean().optional(),
         })
         .strict(),
     );
@@ -402,6 +450,9 @@ export function registerWiki(app: Hono<AppEnv>) {
       aliases: input.altTitles,
       tags: input.tags,
       agentEdits: input.agentEdits,
+      icon: input.icon,
+      cover: input.cover,
+      isTemplate: input.isTemplate,
       doc: {
         docKind: input.docKind,
         docStatus: input.docStatus,
@@ -631,6 +682,30 @@ export function registerWiki(app: Hono<AppEnv>) {
     const { pinned } = await readWikiJson(c, z.object({ pinned: z.boolean() }).strict());
     const pinnedRow = await patchPage(deps, row, { pinned }, memberOnly(me$(me)));
     return c.json(await pageView(c, me, pinnedRow.slug));
+  });
+
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/favorite`, async (c) => {
+    const me = requireMember(c);
+    await favoritePage(c.get("deps"), me, param(c, "pageId"));
+    return c.body(null, 204);
+  });
+
+  app.delete(`${WORKSPACE}/wiki/pages/:pageId/favorite`, async (c) => {
+    const me = requireMember(c);
+    await unfavoritePage(c.get("deps"), me, param(c, "pageId"));
+    return c.body(null, 204);
+  });
+
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/apply-template`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const row = await page(c, me);
+    const input = await readWikiJson(
+      c,
+      z.object({ templateId: pageIdRef, parentVersion: version.optional() }).strict(),
+    );
+    const updated = await applyTemplate(deps, row, me, input);
+    return c.json(await pageView(c, me, updated.slug));
   });
 
   // Deleting sends it to the trash (30 days). Deleting for good is in the trash.

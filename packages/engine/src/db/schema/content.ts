@@ -10,6 +10,7 @@ import type {
   DebateStyle,
   DebateVeto,
   KnowledgeWatcherStatus,
+  WikiCover,
   WikiDocKind,
   WikiDocStatus,
   WikiPolicySpec,
@@ -29,6 +30,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import { users } from "./auth";
 import { dbDatabases } from "./bases";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Props } from "./json";
@@ -228,6 +230,16 @@ export const knowledgePages = pgTable(
     sectorId: text("sector_id"),
     /** Machine-checkable limits of a `policy` page. */
     policySpec: jsonb("policy_spec_json").$type<WikiPolicySpec>(),
+    /** Parent page in the workspace tree; null = root page. */
+    parentId: text("parent_id"),
+    /** Sibling ordering position within the parent (or root). */
+    sortOrder: doublePrecision("sort_order"),
+    /** Optional page icon (emoji or icon key, up to 64 chars). */
+    icon: text("icon"),
+    /** Optional page cover (built-in preset or Drive fileId). */
+    cover: jsonb("cover").$type<WikiCover>(),
+    /** Whether the page can be used as a template for new or empty pages. */
+    isTemplate: boolean("is_template").notNull().default(false),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     /** In the trash: hidden from lists, links and search; deleted for good at `expungeAt`. */
@@ -242,6 +254,13 @@ export const knowledgePages = pgTable(
     index("knowledge_pages_purge_idx").on(t.expungeAt).where(sql`deleted_at is not null`),
     index("knowledge_pages_doc_idx").on(t.workspaceId, t.docKind, t.docStatus),
     index("knowledge_pages_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
+    index("knowledge_pages_parent_idx").on(t.workspaceId, t.parentId),
+    // Deleting the parent clears only `parent_id` (`ON DELETE SET NULL (parent_id)` in migration SQL).
+    foreignKey({
+      name: "knowledge_pages_parent_tenant_fk",
+      columns: [t.workspaceId, t.parentId],
+      foreignColumns: [t.workspaceId, t.id],
+    }).onDelete("set null"),
     // Deleting the sector must not turn its policies into workspace-wide ones: archive the sector instead.
     foreignKey({
       name: "knowledge_pages_sector_tenant_fk",
@@ -482,6 +501,27 @@ export const wikiPageViews = pgTable(
     lastAt: ts("last_at").notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.pageId, t.readerType, t.readerId] })],
+);
+
+/** Personal favorites per user on wiki pages. */
+export const wikiPageFavorites = pgTable(
+  "wiki_page_favorites",
+  {
+    workspaceId: workspace(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    pageId: text("page_id").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.workspaceId, t.userId, t.pageId] }),
+    foreignKey({
+      name: "wiki_page_favorites_page_tenant_fk",
+      columns: [t.workspaceId, t.pageId],
+      foreignColumns: [knowledgePages.workspaceId, knowledgePages.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 // ---- Debates ----
