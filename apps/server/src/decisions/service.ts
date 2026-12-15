@@ -25,7 +25,7 @@ import {
 } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
 import { readableChannelsSql } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
 import {
@@ -289,6 +289,46 @@ export async function listDecisions(
     decisions: await withoutUnreadPages(db, me, page),
     nextCursor: rows.length > limit && last ? encodeCursor(last.row) : null,
   };
+}
+
+/**
+ * Counts open decisions visible to `me` per sector in one grouped query, matching `listDecisions` with
+ * `{ status: "open", sectorId }`: approval items follow their approval's status and visibility, and require
+ * `seesWorkSql(me)` to be attributed to the sector.
+ */
+export async function countOpenDecisionsBySector(
+  db: Db,
+  me: WorkspaceMember,
+  sectorIds: readonly string[],
+): Promise<Map<string, number>> {
+  const ids = [...new Set(sectorIds)];
+  if (ids.length === 0) return new Map();
+  const rows = await db
+    .select({
+      sectorId: decisionItems.sectorId,
+      n: count(),
+    })
+    .from(decisionItems)
+    .leftJoin(
+      approvals,
+      and(eq(approvals.id, decisionItems.approvalId), eq(approvals.workspaceId, decisionItems.workspaceId)),
+    )
+    .leftJoin(agents, eq(agents.id, approvals.agentId))
+    .where(
+      and(
+        eq(decisionItems.workspaceId, me.workspaceId),
+        inArray(decisionItems.sectorId, ids),
+        visibleSql(me),
+        seesWorkSql(me),
+        sql`${effectiveStatus} = 'pending'`,
+      ),
+    )
+    .groupBy(decisionItems.sectorId);
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.sectorId !== null) counts.set(row.sectorId, Number(row.n));
+  }
+  return counts;
 }
 
 /** The item as the viewer may see it; 404 for another workspace's or one they may not see. */

@@ -2,20 +2,14 @@
 // decisions waiting for a person, its knowledge coverage and, only for whoever may `view_usage`, its month's spend
 // against its cap. A plain member reads only the sectors they belong to; whoever configures the workspace reads every
 // live one. A sector the person may not see answers 404, as one that doesn't exist.
-import {
-  type CoveragePort,
-  type CoverageWindow,
-  can,
-  type KnowledgeCoverage,
-  type SectorBudgetPort,
-  type SectorStatus,
-} from "@vanr/contract";
+import { type CoverageWindow, can, type KnowledgeCoverage, type SectorStatus } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, count, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import type { WorkspaceMember } from "./context";
-import { WINDOW_DAYS } from "./decisions/coverage";
-import { listDecisions } from "./decisions/service";
+import { type BatchCoveragePort, WINDOW_DAYS } from "./decisions/coverage";
+import { countOpenDecisionsBySector } from "./decisions/service";
 import { notFound } from "./http";
+import type { BatchSectorBudgetPort } from "./sectors";
 
 const { sectors, sectorMembers, processRuns } = schema;
 
@@ -26,9 +20,9 @@ const UNFINISHED = ["queued", "running", "waiting", "paused"] as const;
 const DECISIONS_PAGE = 100;
 
 export interface SectorActivityPorts {
-  budget: SectorBudgetPort;
+  budget: BatchSectorBudgetPort;
   /** The coverage as the viewer sees it (only the conversations they read count). */
-  coverage(viewer: { workspaceId: string; userId: string }): CoveragePort;
+  coverage(viewer: { workspaceId: string; userId: string }): BatchCoveragePort;
 }
 
 export interface SectorActivity {
@@ -108,14 +102,42 @@ export async function summarizeSectorActivity(
     )
     .groupBy(processRuns.sectorId, processRuns.status);
   const active = new Map(unfinished.map((r) => [r.sectorId, r.n]));
-  const ended = (sectorId: string, status: "succeeded" | "failed") =>
-    finished.find((r) => r.sectorId === sectorId && r.status === status)?.n ?? 0;
+  const succeededBySector = new Map<string, number>();
+  const failedBySector = new Map<string, number>();
+  for (const r of finished) {
+    if (r.status === "succeeded") succeededBySector.set(r.sectorId, r.n);
+    else if (r.status === "failed") failedBySector.set(r.sectorId, r.n);
+  }
+  const openDecisions = await countOpenDecisionsBySector(db, me, ids);
   const money = can(me.role, "view_usage");
-  const coverage = ports.coverage({ workspaceId: me.workspaceId, userId: me.userId });
+  const coveragePort = ports.coverage({ workspaceId: me.workspaceId, userId: me.userId });
+  const batchedCoverage = coveragePort.coverageBatch
+    ? await coveragePort.coverageBatch({
+        workspaceId: me.workspaceId,
+        sectorIds: ids,
+        window: opts.window,
+        at: opts.at,
+      })
+    : null;
+  const batchedBudgets =
+    money && ports.budget.statuses
+      ? await ports.budget.statuses({
+          workspaceId: me.workspaceId,
+          sectorIds: ids,
+          at: opts.at,
+        })
+      : null;
   const out: SectorActivity[] = [];
   for (const s of rows) {
-    // The queue's own visibility: an approval from a conversation the viewer doesn't read doesn't count.
-    const open = await listDecisions(db, me, { status: "open", sectorId: s.id, limit: DECISIONS_PAGE });
+    const rawOpen = openDecisions.get(s.id) ?? 0;
+    const coverage =
+      batchedCoverage?.get(s.id) ??
+      (await coveragePort.coverage({
+        workspaceId: me.workspaceId,
+        sectorId: s.id,
+        window: opts.window,
+        at: opts.at,
+      }));
     const item: SectorActivity = {
       sectorId: s.id,
       name: s.name,
@@ -123,19 +145,16 @@ export async function summarizeSectorActivity(
       status: s.status,
       pausedReason: s.pausedReason,
       activeRuns: active.get(s.id) ?? 0,
-      succeeded: ended(s.id, "succeeded"),
-      failed: ended(s.id, "failed"),
-      pendingDecisions: open.decisions.length,
-      pendingDecisionsMore: open.nextCursor !== null,
-      coverage: await coverage.coverage({
-        workspaceId: me.workspaceId,
-        sectorId: s.id,
-        window: opts.window,
-        at: opts.at,
-      }),
+      succeeded: succeededBySector.get(s.id) ?? 0,
+      failed: failedBySector.get(s.id) ?? 0,
+      pendingDecisions: Math.min(rawOpen, DECISIONS_PAGE),
+      pendingDecisionsMore: rawOpen > DECISIONS_PAGE,
+      coverage,
     };
     if (money) {
-      const b = await ports.budget.status({ workspaceId: me.workspaceId, sectorId: s.id, at: opts.at });
+      const b =
+        batchedBudgets?.get(s.id) ??
+        (await ports.budget.status({ workspaceId: me.workspaceId, sectorId: s.id, at: opts.at }));
       item.spendUsd = b.spentUsd;
       item.capUsd = b.limitUsd;
     }
