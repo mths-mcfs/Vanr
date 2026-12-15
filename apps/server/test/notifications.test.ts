@@ -6,12 +6,14 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
 import { eq, inArray } from "drizzle-orm";
+import postgres from "postgres";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { countsFor, notify, reclassify } from "../src/notifications";
 import { saveSettings } from "../src/notify-settings";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { seedChannel } from "./seed";
 
 let clock = new Date("2026-12-01T12:00:00Z");
@@ -29,19 +31,37 @@ const email = (who: string) => `${who}${++seq}@notif-batch.test`;
 
 async function countSql<T>(fn: () => Promise<T>): Promise<{ result: T; queries: number }> {
   const client = (
-    server.deps.db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } }
+    server.deps.db as unknown as {
+      $client: {
+        query: (...args: unknown[]) => Promise<unknown>;
+        transaction: <R>(
+          cb: (tx: { query: (...args: unknown[]) => Promise<unknown> }) => Promise<R>,
+        ) => Promise<R>;
+      };
+    }
   ).$client;
-  const orig = client.query.bind(client);
+  const origQuery = client.query.bind(client);
+  const origTx = client.transaction.bind(client);
   let queries = 0;
   client.query = (...args: unknown[]) => {
     queries++;
-    return orig(...args);
+    return origQuery(...args);
   };
+  client.transaction = (cb) =>
+    origTx((tx) => {
+      const origTxQuery = tx.query.bind(tx);
+      tx.query = (...args: unknown[]) => {
+        queries++;
+        return origTxQuery(...args);
+      };
+      return cb(tx);
+    });
   try {
     const result = await fn();
     return { result, queries };
   } finally {
-    client.query = orig;
+    client.query = origQuery;
+    client.transaction = origTx;
   }
 }
 
@@ -217,8 +237,8 @@ describe("notifications bulk reclassify", () => {
 
       // 30 visible toFyi + 1 snoozed toFyi + 20 toActionRule = 51 changed rows.
       expect(changedCount).toBe(51);
-      // 1 SELECT + 1 guarded bulk UPDATE (all groups in one chunk) + 1 countsFor = 3 SQL.
-      expect(queries).toBe(3);
+      // 1 SELECT + 1 SELECT FOR SHARE + 1 guarded bulk UPDATE + 1 countsFor = 4 SQL.
+      expect(queries).toBe(4);
 
       const shown = published.filter((p) => p.event.type === "notification.shown");
       const hidden = published.filter((p) => p.event.type === "notification.hidden");
@@ -473,8 +493,8 @@ describe("notifications bulk reclassify", () => {
         reclassify(server.deps, workspaceId, ana.user.id, settings),
       );
       expect(result).toBe(500);
-      // 1 SELECT + 1 chunked bulk UPDATE + 1 countsFor = 3 SQL for 500 rows across 2 rules.
-      expect(queries).toBe(3);
+      // 1 SELECT + 1 SELECT FOR SHARE + 1 chunked bulk UPDATE + 1 countsFor = 4 SQL (O(1) for 500 rows).
+      expect(queries).toBe(4);
     },
     SERVER_TEST_MS,
   );
@@ -751,6 +771,150 @@ describe("notifications bulk reclassify", () => {
         .map((p) => p.event.notification as AppNotification)
         .filter((n) => n.ruleId === "rule_a");
       expect(staleEvents).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+async function waitForLockWait(pg: ReturnType<typeof postgres>, pattern: string, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = await pg`
+      select 1
+      from pg_stat_activity
+      where datname = current_database()
+        and pid <> pg_backend_pid()
+        and wait_event_type = 'Lock'
+        and query ilike ${pattern}
+    `;
+    if (rows.length > 0) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for lock matching ${pattern}`);
+}
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wait on Postgres"), () => {
+  test(
+    "linearizes PUT B behind PUT A via FOR SHARE on notification_settings while PUT A waits on a notification row lock",
+    async () => {
+      const dbUrl = await testDatabaseUrl("notif_reclassify");
+      const pgServer = await startTestServer({ env: { DATABASE_URL: dbUrl } });
+      const locker = postgres(dbUrl, { max: 2, onnotice: () => {} });
+      let held: Awaited<ReturnType<typeof locker.reserve>> | null = null;
+      try {
+        const ana = await signedIn(pgServer, "Ana", "ana@notif-pg.test");
+        const beto = await signedIn(pgServer, "Beto", "beto@notif-pg.test");
+        const { workspaceId, defaultChannelId } = await createWorkspace(pgServer.deps.db, {
+          name: "NotifPgLock",
+          context: "",
+          user: ana.user,
+        });
+        await joinWorkspace(pgServer.deps.db, {
+          workspaceId,
+          userId: beto.user.id,
+          name: "Beto",
+          role: "member",
+        });
+
+        const reactionId = newId("ntf");
+        const mentionIds = [newId("ntf"), newId("ntf"), newId("ntf")];
+        await pgServer.deps.db.insert(schema.notifications).values([
+          {
+            id: reactionId,
+            workspaceId,
+            userId: ana.user.id,
+            kind: "reaction",
+            groupKey: "reaction:pg-lock-1",
+            waiting: false,
+            tab: "fyi",
+            critical: false,
+            reason: "reacted",
+            ruleId: null,
+            priority: null,
+            actors: [{ type: "person", id: beto.user.id }],
+            source: { channelId: defaultChannelId, messageId: "m_pg_r" },
+            latest: { text: "r", emojis: ["+1"] },
+          },
+          ...mentionIds.map((id, i) => ({
+            id,
+            workspaceId,
+            userId: ana.user.id,
+            kind: "mention" as const,
+            groupKey: `mention:pg-lock-${i}`,
+            waiting: false,
+            tab: "action_needed" as const,
+            critical: false,
+            reason: "mentioned",
+            ruleId: null,
+            priority: null,
+            actors: [{ type: "person" as const, id: beto.user.id }],
+            source: { channelId: defaultChannelId, messageId: `m_pg_${i}` },
+            latest: { text: `m ${i}` },
+          })),
+        ]);
+
+        // Hold FOR UPDATE on the reaction row in an external transaction.
+        held = await locker.reserve();
+        await held`begin`;
+        await held`select id from notifications where id = ${reactionId} for update`;
+
+        const settingsPath = `/api/v1/workspaces/${workspaceId}/notifications/settings`;
+        const settingsA: NotificationSettings = {
+          ...DEFAULT_SETTINGS,
+          rules: [{ id: "rule_a", tab: "action_needed" }],
+        };
+        const settingsB: NotificationSettings = {
+          ...DEFAULT_SETTINGS,
+          rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
+        };
+
+        // Start PUT A: saves A, acquires FOR SHARE on notification_settings, then blocks on reactionId.
+        const putA = ana.browser.json(settingsPath, "PUT", settingsA);
+        await waitForLockWait(locker, '%update "notifications"%');
+
+        // Start PUT B: blocks on A's FOR SHARE lock on notification_settings instead of racing ahead.
+        const putB = ana.browser.json(settingsPath, "PUT", settingsB);
+        await waitForLockWait(locker, "%notification_settings%");
+
+        // Release the reaction row lock; A commits first, then B saves and reclassifies cleanly to B.
+        await held`rollback`;
+        held.release();
+        held = null;
+
+        const [resA, resB] = await Promise.all([putA, putB]);
+        expect(resA.status).toBe(200);
+        expect(resB.status).toBe(200);
+
+        const getSettings = await ana.browser.json(settingsPath, "GET");
+        expect(getSettings.status).toBe(200);
+        expect(((await getSettings.json()) as NotificationSettings).rules).toEqual(settingsB.rules);
+
+        const after = await pgServer.deps.db
+          .select()
+          .from(schema.notifications)
+          .where(inArray(schema.notifications.id, [reactionId, ...mentionIds]));
+        const byId = new Map(after.map((r) => [r.id, r]));
+        expect(byId.get(reactionId)).toMatchObject({ tab: "fyi", ruleId: null });
+        for (const id of mentionIds) {
+          expect(byId.get(id)).toMatchObject({ tab: "fyi", ruleId: "rule_b" });
+        }
+
+        const getCounts = await ana.browser.json(
+          `/api/v1/workspaces/${workspaceId}/notifications/counts`,
+          "GET",
+        );
+        expect(getCounts.status).toBe(200);
+        expect(await getCounts.json()).toMatchObject({ actionNeeded: 0, badge: 0, fyi: 4 });
+      } finally {
+        if (held) {
+          await held`rollback`.catch(() => {});
+          held.release();
+        }
+        await locker.end({ timeout: 5 });
+        await pgServer.stop();
+      }
     },
     SERVER_TEST_MS,
   );

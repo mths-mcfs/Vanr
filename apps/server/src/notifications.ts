@@ -579,59 +579,73 @@ async function applyReclassifyPatches(
   rules: NotificationSettings["rules"],
   patches: ReclassifyPatch[],
 ): Promise<{ updated: Row[]; missedIds: string[] }> {
-  const updated: Row[] = [];
-  const missedIds: string[] = [];
+  if (patches.length === 0) return { updated: [], missedIds: [] };
   const rulesJson = JSON.stringify(rules);
-  for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
-    const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-    const rows = await db
-      .update(notifications)
-      .set({
-        tab: sql`v.v_tab`,
-        ruleId: sql`v.v_rule_id`,
+  return db.transaction(async (tx) => {
+    // Hold FOR SHARE on notification_settings through COMMIT so a concurrent saveSettings()
+    // cannot commit newer rules while this batch is running or blocked on a notification row lock.
+    const [ns] = await tx
+      .select({
+        stale: sql<boolean>`coalesce(${schema.notificationSettings.settings} -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb`,
       })
-      .from(
-        sql`jsonb_to_recordset(${JSON.stringify(slice)}::jsonb) as v(
-          v_id text,
-          v_tab text,
-          v_rule_id text,
-          v_kind text,
-          v_reason text,
-          v_priority text,
-          v_waiting boolean,
-          v_channel_id text,
-          v_actors jsonb
-        )`,
-      )
+      .from(schema.notificationSettings)
       .where(
         and(
-          sql`${notifications.id} = v.v_id`,
-          isNull(notifications.doneAt),
-          sql`${notifications.kind} = v.v_kind`,
-          sql`${notifications.reason} = v.v_reason`,
-          sql`${notifications.priority} is not distinct from v.v_priority`,
-          sql`${notifications.waiting} = v.v_waiting`,
-          sql`(case when jsonb_typeof(${notifications.source} -> 'channelId') = 'string' then ${notifications.source} ->> 'channelId' else null end) is not distinct from v.v_channel_id`,
-          sql`${notifications.actors} = v.v_actors`,
-          sql`(${notifications.tab} <> v.v_tab or ${notifications.ruleId} is distinct from v.v_rule_id)`,
-          sql`not exists (
-            select 1 from ${schema.notificationSettings} ns
-            where ns.workspace_id = ${workspaceId}
-              and ns.user_id = ${userId}
-              and coalesce(ns.settings -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb
-          )`,
+          eq(schema.notificationSettings.workspaceId, workspaceId),
+          eq(schema.notificationSettings.userId, userId),
         ),
       )
-      .returning(getTableColumns(notifications));
-    updated.push(...rows);
-    if (rows.length < slice.length) {
-      const hit = new Set(rows.map((r) => r.id));
-      for (const p of slice) {
-        if (!hit.has(p.v_id)) missedIds.push(p.v_id);
+      .for("share");
+    if (ns?.stale) {
+      return { updated: [], missedIds: patches.map((p) => p.v_id) };
+    }
+    const updated: Row[] = [];
+    const missedIds: string[] = [];
+    for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
+      const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
+      const rows = await tx
+        .update(notifications)
+        .set({
+          tab: sql`v.v_tab`,
+          ruleId: sql`v.v_rule_id`,
+        })
+        .from(
+          sql`jsonb_to_recordset(${JSON.stringify(slice)}::jsonb) as v(
+            v_id text,
+            v_tab text,
+            v_rule_id text,
+            v_kind text,
+            v_reason text,
+            v_priority text,
+            v_waiting boolean,
+            v_channel_id text,
+            v_actors jsonb
+          )`,
+        )
+        .where(
+          and(
+            sql`${notifications.id} = v.v_id`,
+            isNull(notifications.doneAt),
+            sql`${notifications.kind} = v.v_kind`,
+            sql`${notifications.reason} = v.v_reason`,
+            sql`${notifications.priority} is not distinct from v.v_priority`,
+            sql`${notifications.waiting} = v.v_waiting`,
+            sql`(case when jsonb_typeof(${notifications.source} -> 'channelId') = 'string' then ${notifications.source} ->> 'channelId' else null end) is not distinct from v.v_channel_id`,
+            sql`${notifications.actors} = v.v_actors`,
+            sql`(${notifications.tab} <> v.v_tab or ${notifications.ruleId} is distinct from v.v_rule_id)`,
+          ),
+        )
+        .returning(getTableColumns(notifications));
+      updated.push(...rows);
+      if (rows.length < slice.length) {
+        const hit = new Set(rows.map((r) => r.id));
+        for (const p of slice) {
+          if (!hit.has(p.v_id)) missedIds.push(p.v_id);
+        }
       }
     }
-  }
-  return { updated, missedIds };
+    return { updated, missedIds };
+  });
 }
 
 async function latestSettings(
