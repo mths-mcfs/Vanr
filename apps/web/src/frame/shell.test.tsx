@@ -5,7 +5,8 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
 import { APPEARANCE, readAppearance } from "../app/theme.tsx";
 import { memoryStore, STORAGE_KEYS } from "../platform/storage.ts";
-import { foldText, rankPaletteItems } from "./CommandPalette.tsx";
+import { CommandPalette, foldText, rankPaletteItems } from "./CommandPalette.tsx";
+import { setCommandPaletteLoaderForTest } from "./Frame.tsx";
 
 const WS = "workspace_birchwood";
 const HOME = `/workspace/${WS}`;
@@ -30,6 +31,174 @@ describe("the command palette", () => {
     await commandK();
     return field();
   };
+
+  const deferPaletteLoad = () => {
+    let resolve!: (module: { default: typeof CommandPalette }) => void;
+    const promise = new Promise<{ default: typeof CommandPalette }>((done) => {
+      resolve = done;
+    });
+    let calls = 0;
+    setCommandPaletteLoaderForTest(() => {
+      calls += 1;
+      return promise;
+    });
+    return {
+      calls: () => calls,
+      resolveNow: () => resolve({ default: CommandPalette }),
+      resolve: () => act(async () => resolve({ default: CommandPalette })),
+    };
+  };
+
+  test("does not mount before the first Mod+K open, then mounts lazily and restores focus on close", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Hide navigation" });
+      expect(loader.calls()).toBe(0);
+
+      await visit(app, "/wiki");
+      await screen.findByRole("heading", { level: 1, name: "Wiki" });
+      act(() => toggle.focus());
+      expect(loader.calls()).toBe(0);
+
+      await commandK();
+      expect(loader.calls()).toBe(1);
+      await loader.resolve();
+      const input = await field();
+      expect(document.activeElement === input).toBe(true);
+
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
+
+      await commandK();
+      await field();
+      await app.user.keyboard("PRÍNT");
+      await app.user.keyboard("{Enter}");
+      await waitFor(() => expect(app.address()).toBe(`${HOME}/channel/ch_print`));
+      await waitFor(() => expect(document.activeElement?.id).toBe("content"));
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
+
+  test("while the first chunk is pending, Mod+K protects the composer and Escape cancels without opening later", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      const app = await open(`${HOME}/channel/ch_general`);
+      const composer = await screen.findByRole("textbox", { name: /general/ });
+      act(() => composer.focus());
+      expect(document.activeElement === composer).toBe(true);
+
+      await commandK();
+      const pending = await screen.findByRole("dialog", { name: "Search or jump to" });
+      expect(pending.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement === composer).toBe(false);
+
+      await app.user.keyboard("wiki{Enter}");
+      expect(app.server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(0);
+
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+      await waitFor(() => expect(document.activeElement === composer).toBe(true));
+
+      await loader.resolve();
+      expect(screen.queryByRole("dialog") === null).toBe(true);
+      expect(document.activeElement === composer).toBe(true);
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
+
+  test("opened from the drawer and cancelled with Mod+K while pending restores focus to the drawer toggle", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      await setViewportWidth(390);
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Open navigation" });
+      await app.user.click(toggle);
+      await screen.findByRole("dialog", { name: "Workspace sidebar" });
+
+      await commandK();
+      await screen.findByRole("dialog", { name: "Search or jump to" });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Workspace sidebar" }) === null).toBe(true),
+      );
+
+      await commandK();
+      await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
+
+      await loader.resolve();
+      expect(screen.queryByRole("dialog") === null).toBe(true);
+      expect(document.activeElement === toggle).toBe(true);
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
+
+  test("opened from the drawer and cancelled with Mod+K right after the chunk resolves still restores focus to the drawer toggle", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      await setViewportWidth(390);
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Open navigation" });
+      await app.user.click(toggle);
+      await screen.findByRole("dialog", { name: "Workspace sidebar" });
+
+      await commandK();
+      await screen.findByRole("dialog", { name: "Search or jump to" });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Workspace sidebar" }) === null).toBe(true),
+      );
+
+      // Resolve the chunk and press Mod+K before the Suspense reveal mounts the real combobox.
+      await act(async () => {
+        loader.resolveNow();
+        await Promise.resolve();
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "k", ctrlKey: true });
+      });
+
+      expect(screen.queryByRole("dialog") === null).toBe(true);
+      expect(screen.queryByRole("combobox", { name: "Search or jump to" }) === null).toBe(true);
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
+
+  test("resolving the pending chunk hands focus to the combobox without jumping back to the opener", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Hide navigation" });
+      act(() => toggle.focus());
+
+      await commandK();
+      const pending = await screen.findByRole("dialog", { name: "Search or jump to" });
+      expect(pending.contains(document.activeElement)).toBe(true);
+
+      let jumpedToOpener = 0;
+      const onOpenerFocus = () => {
+        jumpedToOpener += 1;
+      };
+      toggle.addEventListener("focus", onOpenerFocus);
+      try {
+        await loader.resolve();
+        const input = await field();
+        expect(document.activeElement === input).toBe(true);
+        expect(jumpedToOpener).toBe(0);
+      } finally {
+        toggle.removeEventListener("focus", onOpenerFocus);
+      }
+
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
 
   test("Ctrl+K opens and closes it; it finds channels, agents and areas, without accents or case", async () => {
     const app = await open();
