@@ -6,6 +6,9 @@ import {
   type CohesionCandidate,
   clamp,
   cohesionSoftness,
+  createGlassEngine,
+  type GlassLens,
+  type GlassView,
   parseAbsoluteRgba,
   selectCohesionNeighbors,
   smooth,
@@ -200,5 +203,969 @@ describe("parseColorSchemeMode", () => {
     expect(parseColorSchemeMode("dark light")).toBe("both");
     expect(parseColorSchemeMode("")).toBe("empty");
     expect(parseColorSchemeMode("normal")).toBe("unknown");
+  });
+});
+
+type RecordedEvent =
+  | { kind: "clear"; scissorEnabled: boolean; glW: number; glH: number }
+  | {
+      kind: "draw";
+      program: string;
+      fbo: string | null;
+      viewport: [number, number, number, number];
+      scissor: [number, number, number, number] | null;
+      origin: [number, number] | null;
+      frostPass: [number, number, number, number] | null;
+      glW: number;
+      glH: number;
+    }
+  | { kind: "clearRect"; view: string; args: [number, number, number, number] }
+  | {
+      kind: "drawImage";
+      view: string;
+      src: [number, number, number, number];
+      dst: [number, number, number, number];
+      glW: number;
+      glH: number;
+    }
+  | { kind: "drawn"; view: string }
+  | { kind: "readPixels"; x: number; y: number; w: number; h: number }
+  | { kind: "fenceSync"; id: number }
+  | { kind: "clientWaitSync"; id: number }
+  | { kind: "getBufferSubData"; byteLength: number };
+
+type MockEngineOptions = {
+  maxTexSize?: number;
+  maxRbSize?: number;
+  maxVpDims?: [number, number];
+  renderer?: string;
+  pboAvailable?: boolean;
+  initialGlW?: number;
+  initialGlH?: number;
+  dpr?: number;
+};
+
+function setupMockGlEngine(opts: MockEngineOptions = {}) {
+  const events: RecordedEvent[] = [];
+  const shaderSources: string[] = [];
+  const texStorages: { w: number; h: number }[] = [];
+  const pboReadValues = new Map<number, number[]>();
+  const syncResults = new Map<number, number>();
+  let nextSyncId = 1;
+  let nextTexId = 1;
+  let nextBufId = 1;
+  let nextFboId = 1;
+  let nextProgId = 1;
+  let nextShaderId = 1;
+  let activeProgram = "";
+  let activeFbo: string | null = null;
+  let activePbo: number | null = null;
+  let scissorEnabled = false;
+  let viewport: [number, number, number, number] = [0, 0, 0, 0];
+  let scissor: [number, number, number, number] = [0, 0, 0, 0];
+  let currentOrigin: [number, number] | null = null;
+  let currentFrostPass: [number, number, number, number] | null = null;
+  let glCanvasRef: HTMLCanvasElement | null = null;
+  let glanceImageByte = 10;
+  let glanceGetImageDataCalls = 0;
+  let glResizeCount = 0;
+
+  const programNames = new Map<object, string>();
+  const shaderKind = new Map<object, string>();
+  const fboNames = new Map<object, string>();
+  const pboIds = new Map<object, number>();
+  const syncIds = new Map<object, number>();
+  const pboBySync = new Map<number, number>();
+  let lastReadPboId = 0;
+  let batchReadIndex = 0;
+  const queuedBatchDiffs: number[][] = [];
+
+  const GL_CONSTS = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    LINK_STATUS: 0x8b82,
+    COMPILE_STATUS: 0x8b81,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88e4,
+    FLOAT: 0x1406,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    CLAMP_TO_EDGE: 0x812f,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_MIN_FILTER: 0x2801,
+    LINEAR: 0x2601,
+    LINEAR_MIPMAP_LINEAR: 0x2703,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    UNSIGNED_BYTE: 0x1401,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE2: 0x84c2,
+    TEXTURE3: 0x84c3,
+    TEXTURE4: 0x84c4,
+    TEXTURE5: 0x84c5,
+    UNPACK_FLIP_Y_WEBGL: 0x9240,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    FRAMEBUFFER: 0x8d40,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    TRIANGLES: 0x0004,
+    SCISSOR_TEST: 0x0c11,
+    COLOR_BUFFER_BIT: 0x4000,
+    RENDERER: 0x1f01,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    MAX_RENDERBUFFER_SIZE: 0x84e8,
+    MAX_VIEWPORT_DIMS: 0x0d3a,
+    PIXEL_PACK_BUFFER: opts.pboAvailable === false ? undefined : 0x88eb,
+    STREAM_READ: 0x88e1,
+    SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+    TIMEOUT_EXPIRED: 0x911b,
+    ALREADY_SIGNALED: 0x911a,
+    CONDITION_SATISFIED: 0x911c,
+  };
+
+  const mockGl: Record<string, unknown> = {
+    ...GL_CONSTS,
+    getExtension: () => null,
+    getParameter: (p: number) => {
+      if (p === GL_CONSTS.RENDERER) return opts.renderer ?? "Mock GPU";
+      if (p === GL_CONSTS.MAX_TEXTURE_SIZE) return opts.maxTexSize ?? 2048;
+      if (p === GL_CONSTS.MAX_RENDERBUFFER_SIZE) return opts.maxRbSize ?? 2048;
+      if (p === GL_CONSTS.MAX_VIEWPORT_DIMS) return opts.maxVpDims ?? [2048, 2048];
+      return 0;
+    },
+    createShader: () => ({ id: nextShaderId++ }),
+    shaderSource: (s: object, src: string) => {
+      shaderSources.push(src);
+      if (src.includes("uniform vec4 uMix")) shaderKind.set(s, "mix");
+      else if (src.includes("uniform int uLod")) shaderKind.set(s, "glanceDiff");
+      else if (src.includes("uOrigin")) shaderKind.set(s, "lens");
+    },
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => "",
+    createProgram: () => {
+      const p = { id: nextProgId++ };
+      programNames.set(p, `prog-${p.id}`);
+      return p;
+    },
+    attachShader: (p: object, s: object) => {
+      const k = shaderKind.get(s);
+      if (k) programNames.set(p, k);
+    },
+    bindAttribLocation: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    useProgram: (p: object | null) => {
+      activeProgram = p ? (programNames.get(p) ?? "") : "";
+    },
+    deleteProgram: () => {},
+    createBuffer: () => {
+      const b = { id: nextBufId++ };
+      pboIds.set(b, b.id);
+      return b;
+    },
+    bindBuffer: (target: number, b: object | null) => {
+      if (target === GL_CONSTS.PIXEL_PACK_BUFFER) activePbo = b ? (pboIds.get(b) ?? null) : null;
+    },
+    bufferData: () => {},
+    deleteBuffer: () => {},
+    getAttribLocation: () => 0,
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    createTexture: () => ({ id: nextTexId++ }),
+    activeTexture: () => {},
+    bindTexture: () => {},
+    texParameteri: () => {},
+    texImage2D: () => {},
+    texStorage2D: (_t: number, _l: number, _fmt: number, w: number, h: number) => {
+      texStorages.push({ w, h });
+    },
+    texSubImage2D: () => {},
+    generateMipmap: () => {},
+    deleteTexture: () => {},
+    createFramebuffer: () => {
+      const f = { id: nextFboId++ };
+      fboNames.set(f, `fbo-${f.id}`);
+      return f;
+    },
+    bindFramebuffer: (_t: number, f: object | null) => {
+      activeFbo = f ? (fboNames.get(f) ?? "fbo") : null;
+    },
+    framebufferTexture2D: () => {},
+    checkFramebufferStatus: () => GL_CONSTS.FRAMEBUFFER_COMPLETE,
+    invalidateFramebuffer: () => {},
+    deleteFramebuffer: () => {},
+    getUniformLocation: (_p: object, name: string) => ({ name }),
+    uniform1i: () => {},
+    uniform1f: () => {},
+    uniform2f: (loc: { name: string } | null, x: number, y: number) => {
+      if (loc?.name === "uOrigin") currentOrigin = [x, y];
+    },
+    uniform3f: () => {},
+    uniform4f: (loc: { name: string } | null, a: number, b: number, c: number, d: number) => {
+      if (loc?.name === "uFrostPass") currentFrostPass = [a, b, c, d];
+    },
+    pixelStorei: () => {},
+    viewport: (x: number, y: number, w: number, h: number) => {
+      viewport = [x, y, w, h];
+    },
+    enable: (cap: number) => {
+      if (cap === GL_CONSTS.SCISSOR_TEST) scissorEnabled = true;
+    },
+    disable: (cap: number) => {
+      if (cap === GL_CONSTS.SCISSOR_TEST) scissorEnabled = false;
+    },
+    scissor: (x: number, y: number, w: number, h: number) => {
+      scissor = [x, y, w, h];
+    },
+    clearColor: () => {},
+    clear: () => {
+      events.push({
+        kind: "clear",
+        scissorEnabled,
+        glW: glCanvasRef?.width ?? 0,
+        glH: glCanvasRef?.height ?? 0,
+      });
+    },
+    drawArrays: () => {
+      events.push({
+        kind: "draw",
+        program: activeProgram,
+        fbo: activeFbo,
+        viewport: [...viewport] as [number, number, number, number],
+        scissor: scissorEnabled ? ([...scissor] as [number, number, number, number]) : null,
+        origin: currentOrigin ? ([...currentOrigin] as [number, number]) : null,
+        frostPass: currentFrostPass ? ([...currentFrostPass] as [number, number, number, number]) : null,
+        glW: glCanvasRef?.width ?? 0,
+        glH: glCanvasRef?.height ?? 0,
+      });
+    },
+    readPixels: (x: number, y: number, w: number, h: number) => {
+      events.push({ kind: "readPixels", x, y, w, h });
+      if (activePbo !== null) {
+        lastReadPboId = activePbo;
+        const diffs = queuedBatchDiffs[batchReadIndex++] ?? [];
+        pboReadValues.set(activePbo, diffs);
+      }
+    },
+    fenceSync:
+      opts.pboAvailable === false
+        ? undefined
+        : () => {
+            const id = nextSyncId++;
+            const sync = { id };
+            syncIds.set(sync, id);
+            pboBySync.set(id, lastReadPboId);
+            events.push({ kind: "fenceSync", id });
+            return sync;
+          },
+    clientWaitSync:
+      opts.pboAvailable === false
+        ? undefined
+        : (sync: object) => {
+            const id = syncIds.get(sync) ?? 0;
+            events.push({ kind: "clientWaitSync", id });
+            return syncResults.get(id) ?? GL_CONSTS.ALREADY_SIGNALED;
+          },
+    getBufferSubData:
+      opts.pboAvailable === false
+        ? undefined
+        : (_target: number, _offset: number, dst: Uint8Array) => {
+            events.push({ kind: "getBufferSubData", byteLength: dst.byteLength });
+            const diffs = activePbo !== null ? (pboReadValues.get(activePbo) ?? []) : [];
+            dst.fill(0);
+            for (let i = 0; i < diffs.length && i * 4 < dst.length; i++) {
+              dst[i * 4] = diffs[i]!;
+            }
+          },
+    deleteSync: () => {},
+  };
+
+  const makeMock2dCtx = (viewName?: string, trackGlance = false) =>
+    ({
+      globalCompositeOperation: "source-over",
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "low",
+      fillStyle: "",
+      setTransform: () => {},
+      fillRect: () => {},
+      clearRect: (x: number, y: number, w: number, h: number) => {
+        if (viewName) events.push({ kind: "clearRect", view: viewName, args: [x, y, w, h] });
+      },
+      drawImage: (
+        _src: unknown,
+        sx: number,
+        sy: number,
+        sw: number,
+        sh: number,
+        dx?: number,
+        dy?: number,
+        dw?: number,
+        dh?: number,
+      ) => {
+        if (viewName && dx !== undefined && dy !== undefined && dw !== undefined && dh !== undefined) {
+          events.push({
+            kind: "drawImage",
+            view: viewName,
+            src: [sx, sy, sw, sh],
+            dst: [dx, dy, dw, dh],
+            glW: glCanvasRef?.width ?? 0,
+            glH: glCanvasRef?.height ?? 0,
+          });
+        }
+      },
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        if (trackGlance) glanceGetImageDataCalls++;
+        const data = new Uint8ClampedArray(w * h * 4);
+        data.fill(glanceImageByte);
+        return { data };
+      },
+    }) as unknown as CanvasRenderingContext2D;
+
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  const origRaf = window.requestAnimationFrame;
+  const origNow = performance.now;
+  const origDprDesc = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+
+  let nowMs = 1000;
+  let rafId = 0;
+  const rafQueue: FrameRequestCallback[] = [];
+  let createdCanvases = 0;
+
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    rafQueue.push(cb);
+    return ++rafId;
+  }) as typeof window.requestAnimationFrame;
+  performance.now = () => nowMs;
+  Object.defineProperty(window, "devicePixelRatio", {
+    configurable: true,
+    writable: true,
+    value: opts.dpr ?? 1,
+  });
+
+  HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string) {
+    if (type === "webgl2") {
+      glCanvasRef = this;
+      if (opts.initialGlW !== undefined) this.width = opts.initialGlW;
+      if (opts.initialGlH !== undefined) this.height = opts.initialGlH;
+      const wDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width");
+      const hDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "height");
+      if (wDesc?.get && wDesc?.set && hDesc?.get && hDesc?.set) {
+        Object.defineProperty(this, "width", {
+          configurable: true,
+          get: () => wDesc.get!.call(this),
+          set: (v: number) => {
+            if (wDesc.get!.call(this) !== v) glResizeCount++;
+            wDesc.set!.call(this, v);
+          },
+        });
+        Object.defineProperty(this, "height", {
+          configurable: true,
+          get: () => hDesc.get!.call(this),
+          set: (v: number) => {
+            if (hDesc.get!.call(this) !== v) glResizeCount++;
+            hDesc.set!.call(this, v);
+          },
+        });
+      }
+      return mockGl as unknown as WebGL2RenderingContext;
+    }
+    createdCanvases++;
+    // The 5th 2D canvas created during createGlassEngine is the CPU glance canvas (after strip, back, front, around, probeCanvas is 6th).
+    const trackGlance = createdCanvases === 5;
+    return makeMock2dCtx(undefined, trackGlance);
+  } as typeof HTMLCanvasElement.prototype.getContext;
+
+  const engine = createGlassEngine();
+  if (!engine) throw new Error("createGlassEngine returned null");
+
+  const makeView = (name: string, lensFn: (refresh: boolean) => GlassLens | null): GlassView => {
+    const host = document.createElement("div");
+    const canvas = document.createElement("canvas");
+    host.append(canvas);
+    document.body.append(host);
+    const ctx = makeMock2dCtx(name);
+    return {
+      canvas,
+      ctx,
+      dirty: true,
+      visible: true,
+      step: () => false,
+      lens: lensFn,
+      drawn: () => {
+        events.push({ kind: "drawn", view: name });
+      },
+      lost: () => {},
+    };
+  };
+
+  const stepFrame = (advanceMs = 16) => {
+    nowMs += advanceMs;
+    const batch = rafQueue.splice(0);
+    for (const cb of batch) cb(nowMs);
+    return batch.length;
+  };
+
+  const cleanup = () => {
+    glCanvasRef?.dispatchEvent(new Event("webglcontextlost"));
+    HTMLCanvasElement.prototype.getContext = origGetContext;
+    window.requestAnimationFrame = origRaf;
+    performance.now = origNow;
+    if (origDprDesc) Object.defineProperty(window, "devicePixelRatio", origDprDesc);
+  };
+
+  return {
+    engine,
+    events,
+    shaderSources,
+    texStorages,
+    queuedBatchDiffs,
+    syncResults,
+    makeView,
+    stepFrame,
+    cleanup,
+    get glCanvas() {
+      return glCanvasRef!;
+    },
+    get glResizeCount() {
+      return glResizeCount;
+    },
+    resetGlResizeCount() {
+      glResizeCount = 0;
+    },
+    get glanceGetImageDataCalls() {
+      return glanceGetImageDataCalls;
+    },
+    setGlanceImageByte(v: number) {
+      glanceImageByte = v;
+    },
+    get pendingRafCount() {
+      return rafQueue.length;
+    },
+  };
+}
+
+function makeLens(overrides: Partial<GlassLens> = {}): GlassLens {
+  const width = overrides.width ?? 120;
+  const height = overrides.height ?? 60;
+  return {
+    left: 0,
+    top: 0,
+    width,
+    height,
+    unit: 0.5,
+    cx: width / 2,
+    cy: height / 2,
+    hx: width / 2 - 4,
+    hy: height / 2 - 4,
+    radius: 12,
+    bodyX: 0,
+    bevel: 12,
+    shadow: 0,
+    shadowSoftness: 8,
+    shadowOffset: 4,
+    strength: 1,
+    color: [1, 1, 1],
+    surface: [1, 1, 1],
+    edgeClear: 0.5,
+    cursorLight: false,
+    pointerLight: false,
+    screenX: width / 2,
+    screenY: height / 2,
+    ...overrides,
+  };
+}
+
+type DrawEvent = Extract<RecordedEvent, { kind: "draw" }>;
+const isDraw = (e: RecordedEvent, program?: string): e is DrawEvent =>
+  e.kind === "draw" && (program === undefined || e.program === program);
+
+describe("tiled WebGL-to-2D batch blit", () => {
+  test("shelf-packs tiles into one WebGL pass with exact uOrigin, viewport, scissor, Y-flipped drawImage, and clearRect", () => {
+    const h = setupMockGlEngine({ initialGlW: 300, initialGlH: 150, dpr: 1 });
+    try {
+      const fragSrc = h.shaderSources.find((s) => s.includes("uOrigin")) ?? "";
+      expect(fragSrc).toContain("uniform vec2 uSize, uOrigin");
+      expect(fragSrc).toContain("gl_FragCoord.xy - uOrigin");
+      // Every gl_FragCoord usage in FRAGMENT must subtract uOrigin.
+      const rawFragCoords = fragSrc.match(/gl_FragCoord\b[^\n]*/g) ?? [];
+      expect(rawFragCoords.length).toBeGreaterThan(0);
+      for (const line of rawFragCoords) {
+        expect(line).toContain("gl_FragCoord.xy - uOrigin");
+      }
+
+      const v0 = h.makeView("v0", () => makeLens({ width: 120, height: 60 }));
+      const v1 = h.makeView("v1", () => makeLens({ width: 140, height: 60 }));
+      const v2 = h.makeView("v2", () => makeLens({ width: 120, height: 80 }));
+      h.engine.add(v0);
+      h.engine.add(v1);
+      h.engine.add(v2);
+
+      h.stepFrame();
+
+      const clears = h.events.filter((e) => e.kind === "clear");
+      const draws = h.events.filter((e): e is DrawEvent => isDraw(e, "lens"));
+      const blits = h.events.filter((e) => e.kind === "drawImage");
+      const clearRects = h.events.filter((e) => e.kind === "clearRect");
+      const drawns = h.events.filter((e) => e.kind === "drawn");
+
+      expect(clears).toEqual([{ kind: "clear", scissorEnabled: false, glW: 300, glH: 150 }]);
+      expect(draws.length).toBe(3);
+      expect(blits.length).toBe(3);
+      expect(clearRects.length).toBe(3);
+      expect(drawns.map((d) => d.view)).toEqual(["v0", "v1", "v2"]);
+
+      // All 3 WebGL draws happen before any 2D drawImage copy (single-pass batching).
+      const lastDrawIdx = h.events.findLastIndex((e) => e.kind === "draw" && e.program === "lens");
+      const firstBlitIdx = h.events.findIndex((e) => e.kind === "drawImage");
+      expect(lastDrawIdx).toBeLessThan(firstBlitIdx);
+
+      // Exact shelf-packed origins, viewports, and scissors (bottom-left WebGL coordinates).
+      expect(draws[0]!.origin).toEqual([0, 0]);
+      expect(draws[0]!.viewport).toEqual([0, 0, 120, 60]);
+      expect(draws[0]!.scissor).toEqual([0, 0, 120, 60]);
+
+      expect(draws[1]!.origin).toEqual([120, 0]);
+      expect(draws[1]!.viewport).toEqual([120, 0, 140, 60]);
+      expect(draws[1]!.scissor).toEqual([120, 0, 140, 60]);
+
+      expect(draws[2]!.origin).toEqual([0, 60]);
+      expect(draws[2]!.viewport).toEqual([0, 60, 120, 80]);
+      expect(draws[2]!.scissor).toEqual([0, 60, 120, 80]);
+
+      // Exact Y-flipped 2D drawImage source rects: srcY = glCanvas.height (150) - tileY - tileH.
+      expect(blits[0]).toMatchObject({ view: "v0", src: [0, 90, 120, 60], dst: [0, 0, 120, 60] });
+      expect(blits[1]).toMatchObject({ view: "v1", src: [120, 90, 140, 60], dst: [0, 0, 140, 60] });
+      expect(blits[2]).toMatchObject({ view: "v2", src: [0, 10, 120, 80], dst: [0, 0, 120, 80] });
+
+      // Every destination canvas is cleared immediately before drawImage.
+      for (const name of ["v0", "v1", "v2"]) {
+        const crIdx = h.events.findIndex((e) => e.kind === "clearRect" && e.view === name);
+        const diIdx = h.events.findIndex((e) => e.kind === "drawImage" && e.view === name);
+        const dnIdx = h.events.findIndex((e) => e.kind === "drawn" && e.view === name);
+        expect(crIdx).toBeGreaterThan(-1);
+        expect(crIdx).toBeLessThan(diIdx);
+        expect(diIdx).toBeLessThan(dnIdx);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("translates shownOf sub-rects, resets uOrigin during frost pre-pass, and patches FRAGMENT_LITE", () => {
+    const h = setupMockGlEngine({ initialGlW: 1024, initialGlH: 512, dpr: 1 });
+    try {
+      const lead = h.makeView("lead", () => makeLens({ width: 100, height: 60 }));
+      // Large canvas with a tiny centered body so shownOf() returns a strict sub-rect.
+      const sub = h.makeView("sub", () =>
+        makeLens({ width: 400, height: 100, cx: 200, cy: 50, hx: 20, hy: 20, shadow: 0 }),
+      );
+      // Large softly frosted card so FROST_PASS triggers at a non-zero tile origin.
+      const frosted = h.makeView("frosted", () =>
+        makeLens({
+          width: 440,
+          height: 400,
+          cx: 220,
+          cy: 200,
+          hx: 210,
+          hy: 190,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0.2,
+            blur: 10,
+          },
+        }),
+      );
+      h.engine.add(lead);
+      h.engine.add(sub);
+      h.engine.add(frosted);
+      h.stepFrame();
+
+      const lensDraws = h.events.filter((e): e is DrawEvent => isDraw(e, "lens"));
+      // Draws: lead (main), sub (main), frosted (pre-pass), frosted (main).
+      expect(lensDraws.length).toBe(4);
+
+      // Sub-rect view: body spans [180..220] x [30..70] padded by SHOWN.pad=3 and even-aligned for 2x2 quad parity
+      // -> { x: 176, y: 27, w: 47, h: 47 }.
+      const subDraw = lensDraws[1]!;
+      expect(subDraw.viewport).toEqual([100, 0, 47, 47]);
+      expect(subDraw.scissor).toEqual([100, 0, 47, 47]);
+      // uOrigin = (tileX - only.x, tileY - (devH - only.y - only.h)) = (100 - 176, 0 - (100 - 27 - 47)) = (-76, -26).
+      expect(subDraw.origin).toEqual([-76, -26]);
+      const subClear = h.events.find((e) => e.kind === "clearRect" && e.view === "sub");
+      const subBlit = h.events.find((e) => e.kind === "drawImage" && e.view === "sub");
+      expect(subClear).toMatchObject({ args: [0, 0, 400, 100] });
+      expect(subBlit).toMatchObject({
+        src: [100, 512 - 0 - 47, 47, 47],
+        dst: [176, 27, 47, 47],
+      });
+
+      // Frosted card: pre-pass runs with uOrigin = (0, 0) into frostPic FBO, main pass uses even-aligned tile origin (148, 0).
+      const frostPre = lensDraws[2]!;
+      const frostMain = lensDraws[3]!;
+      expect(frostPre.fbo).not.toBeNull();
+      expect(frostPre.frostPass?.[0]).toBe(1);
+      expect(frostPre.origin).toEqual([0, 0]);
+      expect(frostMain.fbo).toBeNull();
+      expect(frostMain.frostPass?.[0]).toBe(2);
+      expect(frostMain.origin).toEqual([148, 0]);
+      expect(frostMain.viewport).toEqual([148, 0, 440, 400]);
+    } finally {
+      h.cleanup();
+    }
+
+    // Software WebGL (FRAGMENT_LITE) must also subtract uOrigin from every gl_FragCoord read.
+    const sw = setupMockGlEngine({
+      renderer: "Google SwiftShader",
+      initialGlW: 300,
+      initialGlH: 150,
+      dpr: 2,
+    });
+    try {
+      const liteSrc = sw.shaderSources.find((s) => s.includes("uOrigin")) ?? "";
+      expect(liteSrc).toContain("uniform vec2 uSize, uOrigin");
+      const rawFragCoords = liteSrc.match(/gl_FragCoord\b[^\n]*/g) ?? [];
+      expect(rawFragCoords.length).toBeGreaterThan(0);
+      for (const line of rawFragCoords) {
+        expect(line).toContain("gl_FragCoord.xy - uOrigin");
+      }
+    } finally {
+      sw.cleanup();
+    }
+  });
+
+  test("flushes cleanly across multiple batches on overflow and falls back safely for oversized lenses", () => {
+    const h = setupMockGlEngine({
+      maxTexSize: 512,
+      maxRbSize: 512,
+      maxVpDims: [512, 512],
+      initialGlW: 512,
+      initialGlH: 512,
+      dpr: 1,
+    });
+    try {
+      const views: GlassView[] = [];
+      for (let i = 0; i < 10; i++) {
+        const v = h.makeView(`v${i}`, () => makeLens({ width: 200, height: 200 }));
+        views.push(v);
+        h.engine.add(v);
+      }
+
+      h.stepFrame();
+
+      // Bounded at 512x512 -> 0 resizes, 4 tiles per batch -> 3 batches (4 + 4 + 2).
+      expect(h.glCanvas.width).toBe(512);
+      expect(h.glCanvas.height).toBe(512);
+      expect(h.glResizeCount).toBe(0);
+
+      const clears = h.events.filter((e) => e.kind === "clear");
+      expect(clears.length).toBe(3);
+
+      // Verify exact batch boundaries: 4 draws -> 4 blits -> clear -> 4 draws -> 4 blits -> clear -> 2 draws -> 2 blits.
+      const seq = h.events
+        .filter(
+          (e) => e.kind === "clear" || (e.kind === "draw" && e.program === "lens") || e.kind === "drawImage",
+        )
+        .map((e) => e.kind);
+      expect(seq).toEqual([
+        "clear",
+        "draw",
+        "draw",
+        "draw",
+        "draw",
+        "drawImage",
+        "drawImage",
+        "drawImage",
+        "drawImage",
+        "clear",
+        "draw",
+        "draw",
+        "draw",
+        "draw",
+        "drawImage",
+        "drawImage",
+        "drawImage",
+        "drawImage",
+        "clear",
+        "draw",
+        "draw",
+        "drawImage",
+        "drawImage",
+      ]);
+
+      // Oversized lens fallback: remove old views, queue 1 normal + 1 oversized (600x200 > 512) + 1 normal.
+      for (const v of views) h.engine.remove(v);
+      h.events.length = 0;
+
+      const before = h.makeView("before", () => makeLens({ width: 100, height: 100 }));
+      const huge = h.makeView("huge", () => makeLens({ width: 600, height: 200 }));
+      const after = h.makeView("after", () => makeLens({ width: 100, height: 100 }));
+      h.engine.add(before);
+      h.engine.add(huge);
+      h.engine.add(after);
+      h.stepFrame();
+
+      // `before` must be flushed BEFORE `huge` resizes glCanvas to 600x512.
+      const beforeBlit = h.events.find((e) => e.kind === "drawImage" && e.view === "before");
+      const hugeDraw = h.events.find(
+        (e) => e.kind === "draw" && e.program === "lens" && e.viewport[2] === 600,
+      );
+      const hugeBlit = h.events.find((e) => e.kind === "drawImage" && e.view === "huge");
+      const afterBlit = h.events.find((e) => e.kind === "drawImage" && e.view === "after");
+
+      expect(beforeBlit).toMatchObject({ glW: 512, glH: 512, src: [0, 412, 100, 100] });
+      expect(hugeDraw).toMatchObject({ origin: [0, 0], viewport: [0, 0, 600, 200], glW: 600, glH: 512 });
+      expect(hugeBlit).toMatchObject({ glW: 600, glH: 512, src: [0, 312, 600, 200], dst: [0, 0, 600, 200] });
+      expect(afterBlit).toMatchObject({ glW: 600, glH: 512, src: [0, 412, 100, 100], dst: [0, 0, 100, 100] });
+
+      const beforeBlitIdx = h.events.indexOf(beforeBlit!);
+      const hugeDrawIdx = h.events.indexOf(hugeDraw!);
+      const hugeBlitIdx = h.events.indexOf(hugeBlit!);
+      const afterBlitIdx = h.events.indexOf(afterBlit!);
+      expect(beforeBlitIdx).toBeLessThan(hugeDrawIdx);
+      expect(hugeDrawIdx).toBeLessThan(hugeBlitIdx);
+      expect(hugeBlitIdx).toBeLessThan(afterBlitIdx);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("handles DPR resize and WebGL context loss safely without corrupting batch state", () => {
+    const h = setupMockGlEngine({ initialGlW: 512, initialGlH: 512, dpr: 1 });
+    try {
+      let lostCalled = 0;
+      const v = h.makeView("dpr-view", () => makeLens({ width: 100, height: 50 }));
+      v.lost = () => {
+        lostCalled++;
+      };
+      h.engine.add(v);
+      h.stepFrame();
+      expect(v.canvas.width).toBe(100);
+      expect(v.canvas.height).toBe(50);
+
+      // Switch DPR to 2 and redraw.
+      h.events.length = 0;
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, writable: true, value: 2 });
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame();
+
+      expect(v.canvas.width).toBe(200);
+      expect(v.canvas.height).toBe(100);
+      const blit = h.events.find((e) => e.kind === "drawImage" && e.view === "dpr-view");
+      expect(blit).toMatchObject({ src: [0, 512 - 100, 200, 100], dst: [0, 0, 200, 100] });
+
+      // Context loss notifies view, clears canvas, and stops subsequent frames.
+      h.events.length = 0;
+      h.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      expect(lostCalled).toBe(1);
+      expect(h.events.some((e) => e.kind === "clearRect" && e.view === "dpr-view")).toBe(true);
+
+      h.events.length = 0;
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame();
+      expect(h.events.length).toBe(0);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("coalesced 64x1 glanceProbe batch readback", () => {
+  const reflectedLens = () =>
+    makeLens({
+      width: 100,
+      height: 50,
+      refraction: {
+        paint: () => {},
+        refract: 8,
+        magnify: 0,
+        dispersion: 0,
+        blurCenter: 0,
+        blurEdge: 0,
+        frost: 0,
+      },
+      reflection: {
+        paint: () => {},
+        height: 50,
+      },
+    });
+
+  test("coalesces multiple lenses into a single 64x1 FBO/PBO readback and preserves settle/fade/redirect parity", () => {
+    const h = setupMockGlEngine({ initialGlW: 1024, initialGlH: 512, dpr: 1 });
+    try {
+      const views = ["r0", "r1", "r2", "r3"].map((name) => h.makeView(name, reflectedLens));
+      for (const v of views) h.engine.add(v);
+
+      // Frame 1: initial reflection pictures (creates 64x1 glanceDiff strip texture, no probes yet).
+      h.stepFrame(16);
+      expect(h.texStorages.some((s) => s.w === 64 && s.h === 1)).toBe(true);
+      expect(h.events.filter((e) => e.kind === "readPixels").length).toBe(0);
+
+      // Frame 2 (> AROUND_EVERY = 400ms later): all 4 views take new reflection pictures -> 1 batched readback.
+      h.events.length = 0;
+      h.queuedBatchDiffs.push([0, 2, 3, 40]); // r0 & r1 <= GLANCE_APART (settle), r2 & r3 > GLANCE_APART (fade)
+      for (const v of views) v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+
+      const diffDraws = h.events.filter((e): e is DrawEvent => isDraw(e, "glanceDiff"));
+      expect(diffDraws.map((d) => d.viewport)).toEqual([
+        [0, 0, 1, 1],
+        [1, 0, 1, 1],
+        [2, 0, 1, 1],
+        [3, 0, 1, 1],
+      ]);
+      expect(diffDraws.map((d) => d.scissor)).toEqual([
+        [0, 0, 1, 1],
+        [1, 0, 1, 1],
+        [2, 0, 1, 1],
+        [3, 0, 1, 1],
+      ]);
+      expect(h.events.filter((e) => e.kind === "readPixels")).toEqual([
+        { kind: "readPixels", x: 0, y: 0, w: 4, h: 1 },
+      ]);
+      expect(h.events.filter((e) => e.kind === "fenceSync").length).toBe(1);
+
+      // Frame 3: single coalesced poll at start of runFrame settles r0 & r1 and keeps r2 & r3 fading.
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "clientWaitSync").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "getBufferSubData")).toEqual([
+        { kind: "getBufferSubData", byteLength: 16 },
+      ]);
+      // Only r2 and r3 should mix (2 mix draws), while r0 and r1 settled and still redrew their settled picture (4 blits).
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(2);
+      expect(h.events.filter((e) => e.kind === "drawImage").length).toBe(4);
+
+      // Frame 4: r0 and r1 are completely idle; only r2 and r3 remain turning and mixing.
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "drawImage").map((e) => e.view)).toEqual(["r2", "r3"]);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(2);
+
+      // Redirect probe test: mid-fade (> AROUND_EVERY = 400ms but < MIRROR.fade = 600ms), refresh r2 & r3.
+      // r2 gets diff=1 (no redirect), r3 gets diff=30 (redirect resets fade start time).
+      h.events.length = 0;
+      h.queuedBatchDiffs.push([1, 30]);
+      views[2]!.dirty = true;
+      views[3]!.dirty = true;
+      h.engine.wake();
+      h.stepFrame(420);
+      expect(h.events.filter((e) => e.kind === "readPixels")).toEqual([
+        { kind: "readPixels", x: 0, y: 0, w: 2, h: 1 },
+      ]);
+
+      // Frame 6: poll resolves redirect batch; then advance 200ms so original fade (started at frame 2) finishes for r2
+      // while redirected fade for r3 is still mid-fade!
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "getBufferSubData")).toEqual([
+        { kind: "getBufferSubData", byteLength: 8 },
+      ]);
+
+      h.events.length = 0;
+      h.stepFrame(250);
+      // r2 reached share >= 1 and settled (0 mix); r3 was redirected at frame 5 so it is still mixing (1 mix)!
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(1);
+
+      // Next frame: only r3 keeps turning.
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "drawImage").map((e) => e.view)).toEqual(["r3"]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("chunks more than 64 simultaneous glanceProbes into multiple 64x1 strip readbacks", () => {
+    const h = setupMockGlEngine({ initialGlW: 2048, initialGlH: 2048, dpr: 1 });
+    try {
+      const views: GlassView[] = [];
+      for (let i = 0; i < 70; i++) {
+        const v = h.makeView(`g${i}`, reflectedLens);
+        views.push(v);
+        h.engine.add(v);
+      }
+
+      // Frame 1: initial reflection pictures.
+      h.stepFrame(16);
+
+      // Frame 2: all 70 lenses take new reflection pictures -> 64-slot strip + 6-slot strip.
+      h.events.length = 0;
+      const chunk1 = new Array<number>(64).fill(0);
+      chunk1[0] = 25; // g0 keeps fading
+      const chunk2 = new Array<number>(6).fill(0);
+      chunk2[5] = 25; // g69 keeps fading
+      h.queuedBatchDiffs.push(chunk1, chunk2);
+      for (const v of views) v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+
+      expect(h.events.filter((e) => e.kind === "readPixels")).toEqual([
+        { kind: "readPixels", x: 0, y: 0, w: 64, h: 1 },
+        { kind: "readPixels", x: 0, y: 0, w: 6, h: 1 },
+      ]);
+      expect(h.events.filter((e) => e.kind === "fenceSync").length).toBe(2);
+
+      // Frame 3: polls both batches once at start of runFrame -> only g0 and g69 keep mixing.
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "clientWaitSync").length).toBe(2);
+      expect(h.events.filter((e) => e.kind === "getBufferSubData")).toEqual([
+        { kind: "getBufferSubData", byteLength: 256 },
+        { kind: "getBufferSubData", byteLength: 24 },
+      ]);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(2);
+
+      // Frame 4: only g0 and g69 remain turning.
+      h.events.length = 0;
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "drawImage").map((e) => e.view)).toEqual(["g0", "g69"]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("falls back cleanly to CPU glanceOf when WebGL2 PBO/sync is unavailable", () => {
+    const h = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1, pboAvailable: false });
+    try {
+      const v = h.makeView("cpu-fallback", reflectedLens);
+      h.engine.add(v);
+
+      // Frame 1: initial picture captured on CPU glance canvas.
+      h.setGlanceImageByte(10);
+      h.stepFrame(16);
+      expect(h.glanceGetImageDataCalls).toBe(1);
+      expect(h.events.filter((e) => e.kind === "readPixels").length).toBe(0);
+
+      // Frame 2: identical pixels -> CPU fallback skips fade (0 mix draws).
+      h.events.length = 0;
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+      expect(h.glanceGetImageDataCalls).toBe(2);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff").length).toBe(0);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(0);
+
+      // Frame 3: changed pixels (> GLANCE_APART) -> CPU fallback starts fade (mix draws).
+      h.events.length = 0;
+      h.setGlanceImageByte(80);
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+      expect(h.glanceGetImageDataCalls).toBe(3);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(1);
+    } finally {
+      h.cleanup();
+    }
   });
 });
