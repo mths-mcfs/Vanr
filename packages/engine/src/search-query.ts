@@ -801,7 +801,12 @@ function mapIndex(original: string, i: number): number {
   let folded = 0;
   for (let k = 0; k < original.length; k++) {
     if (folded >= i) return k;
-    folded += fold(original[k] as string).length;
+    const code = original.charCodeAt(k);
+    if (code < 128) {
+      if (code !== 94 && code !== 96) folded++;
+    } else {
+      folded += fold(original[k] as string).length;
+    }
   }
   return original.length;
 }

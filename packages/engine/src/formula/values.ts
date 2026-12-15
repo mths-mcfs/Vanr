@@ -121,11 +121,13 @@ export type ComputedJson =
   | { err: string };
 
 // what JSON escapes: a quote or a backslash becomes 2 characters; a control character, up to 6 (\u0001)
-// biome-ignore lint/suspicious/noControlCharactersInRegex: these are exactly the characters JSON escapes
-const ESCAPED = /["\\\u0000-\u001f]/g;
 const escapedSize = (s: string) => {
   let n = s.length + 2;
-  for (const m of s.matchAll(ESCAPED)) n += m[0] < " " ? 5 : 1;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20) n += 5;
+    else if (c === 0x22 || c === 0x5c) n += 1;
+  }
   return n;
 };
 

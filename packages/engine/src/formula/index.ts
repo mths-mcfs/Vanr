@@ -107,11 +107,103 @@ function typeOfResult(r: FormulaResultType | undefined): FType {
 
 /** Finds the property of `prop("…")`: id first, then exact name, then name without case. */
 export function resolveProp(defs: readonly PropDef[], ref: string): PropDef | undefined {
-  return (
-    defs.find((d) => d.id === ref) ??
-    defs.find((d) => d.name === ref) ??
-    defs.find((d) => d.name.toLowerCase() === ref.toLowerCase())
-  );
+  let byName: PropDef | undefined;
+  for (const d of defs) {
+    if (d.id === ref) return d;
+    if (byName === undefined && d.name === ref) byName = d;
+  }
+  if (byName) return byName;
+  const lower = ref.toLowerCase();
+  for (const d of defs) {
+    if (d.name.toLowerCase() === lower) return d;
+  }
+  return undefined;
+}
+
+/**
+ * Ephemeral lookup index for a single check/plan/evaluate call; discarded when the call returns so
+ * mutated `defs` can never leave stale entries behind.
+ */
+class PropIndex {
+  private readonly resolved = new Map<string, PropDef | undefined>();
+  private byId: Map<string, PropDef> | null = null;
+  private byName: Map<string, PropDef> | null = null;
+  private byLower: Map<string, PropDef> | null = null;
+  private optionsByProp: Map<PropDef, Map<string, string> | null> | null = null;
+  private misses = 0;
+
+  constructor(private readonly defs: readonly PropDef[]) {}
+
+  resolve(ref: string): PropDef | undefined {
+    const cached = this.resolved.get(ref);
+    if (cached !== undefined || this.resolved.has(ref)) return cached;
+    let def: PropDef | undefined;
+    if (!this.byId) {
+      if (this.misses < 4 || this.defs.length <= 16) {
+        this.misses++;
+        def = resolveProp(this.defs, ref);
+        this.resolved.set(ref, def);
+        return def;
+      }
+      const byId = new Map<string, PropDef>();
+      const byName = new Map<string, PropDef>();
+      for (const d of this.defs) {
+        if (!byId.has(d.id)) byId.set(d.id, d);
+        if (!byName.has(d.name)) byName.set(d.name, d);
+      }
+      this.byId = byId;
+      this.byName = byName;
+    }
+    def = this.byId.get(ref) ?? this.byName?.get(ref);
+    if (!def) {
+      if (!this.byLower) {
+        const byLower = new Map<string, PropDef>();
+        for (const d of this.defs) {
+          const lower = d.name.toLowerCase();
+          if (!byLower.has(lower)) byLower.set(lower, d);
+        }
+        this.byLower = byLower;
+      }
+      def = this.byLower.get(ref.toLowerCase());
+    }
+    this.resolved.set(ref, def);
+    return def;
+  }
+
+  optionName(def: PropDef, id: string): string {
+    const options = def.options;
+    if (!options?.length) return id;
+    if (!this.optionsByProp) this.optionsByProp = new Map();
+    const entry = this.optionsByProp.get(def);
+    if (entry) return entry.get(id) ?? id;
+    if (entry === undefined) {
+      this.optionsByProp.set(def, null);
+      for (const o of options) if (o.id === id) return o.name;
+      return id;
+    }
+    return this.buildOptionMap(def, options).get(id) ?? id;
+  }
+
+  optionsMap(def: PropDef): ReadonlyMap<string, string> | null {
+    const options = def.options;
+    if (!options?.length) return null;
+    if (!this.optionsByProp) this.optionsByProp = new Map();
+    const entry = this.optionsByProp.get(def);
+    if (entry) return entry;
+    return this.buildOptionMap(def, options);
+  }
+
+  private buildOptionMap(
+    def: PropDef,
+    options: readonly { id: string; name: string }[],
+  ): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const o of options) {
+      if (!map.has(o.id)) map.set(o.id, o.name);
+    }
+    this.optionsByProp?.set(def, map);
+    return map;
+  }
 }
 
 function collectRefs(n: Node, out: Node[] = []): Node[] {
@@ -134,7 +226,7 @@ class TypeChecker implements Checker {
   errors: FormulaError[] = [];
   volatile = false;
   constructor(
-    private readonly defs: readonly PropDef[],
+    private readonly index: PropIndex,
     private readonly formulaTypes: ReadonlyMap<string, FType>,
   ) {}
 
@@ -153,7 +245,7 @@ class TypeChecker implements Checker {
       case "list":
         return T.list(n.items.reduce<FType>((acc, x) => unify(acc, this.infer(x, scope)), T.empty));
       case "prop": {
-        const def = resolveProp(this.defs, n.ref);
+        const def = this.index.resolve(n.ref);
         if (!def) {
           this.error("unknown_prop", n.refAt, { name: n.ref });
           return T.any;
@@ -261,12 +353,13 @@ export function checkFormula(
       return { type: T.any, errors: [err.error], deps: [], volatile: false };
     throw err;
   }
-  const checker = new TypeChecker(defs, formulaTypes);
+  const index = new PropIndex(defs);
+  const checker = new TypeChecker(index, formulaTypes);
   const type = checker.infer(ast, new Map());
   const deps = [
     ...new Set(
       collectRefs(ast)
-        .map((r) => resolveProp(defs, (r as { ref: string }).ref)?.id)
+        .map((r) => index.resolve((r as { ref: string }).ref)?.id)
         .filter((x): x is string => Boolean(x)),
     ),
   ];
@@ -292,6 +385,7 @@ export interface FormulaPlan {
 
 /** Compiles every formula of the table, in dependency graph order. */
 export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
+  const index = new PropIndex(defs);
   const formulas = defs.filter((d) => d.type === "formula");
   const errors = new Map<string, FormulaError[]>();
   const types = new Map<string, FType>();
@@ -302,7 +396,7 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
       const ast = parseFormula(d.formula?.expression ?? "");
       asts.set(d.id, ast);
       const ids = collectRefs(ast)
-        .map((r) => resolveProp(defs, (r as { ref: string }).ref))
+        .map((r) => index.resolve((r as { ref: string }).ref))
         .filter((x): x is PropDef => x?.type === "formula")
         .map((x) => x.id);
       deps.set(d.id, [...new Set(ids)]);
@@ -338,7 +432,7 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
       bad.add(id);
       continue;
     }
-    const checker = new TypeChecker(defs, types);
+    const checker = new TypeChecker(index, types);
     const type = checker.infer(ast, new Map());
     types.set(id, type);
     if (checker.errors.length) {
@@ -350,7 +444,7 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
     const allDeps = [
       ...new Set(
         collectRefs(ast)
-          .map((r) => resolveProp(defs, (r as { ref: string }).ref)?.id)
+          .map((r) => index.resolve((r as { ref: string }).ref)?.id)
           .filter((x): x is string => Boolean(x)),
       ),
     ];
@@ -404,8 +498,16 @@ function instant(text: string | undefined): FValue {
 
 /** Value of a stored property, as the formula sees it. */
 export function propValue(def: PropDef, row: RowData, names?: (a: PropActor) => string): FValue {
+  return readPropValue(def, row, names);
+}
+
+function readPropValue(
+  def: PropDef,
+  row: RowData,
+  names?: (a: PropActor) => string,
+  index?: PropIndex,
+): FValue {
   const v = row.props[def.id];
-  const option = (id: string) => def.options?.find((o) => o.id === id)?.name ?? id;
   switch (def.type) {
     case "created_time":
       return instant(row.createdAt);
@@ -426,10 +528,26 @@ export function propValue(def: PropDef, row: RowData, names?: (a: PropActor) => 
     return def.type === "multi_select" || def.type === "person" || def.type === "file" ? [] : null;
   switch (def.type) {
     case "select":
-    case "status":
-      return option(String(v));
-    case "multi_select":
-      return (v as string[]).map(option);
+    case "status": {
+      const id = String(v);
+      return index ? index.optionName(def, id) : (def.options?.find((o) => o.id === id)?.name ?? id);
+    }
+    case "multi_select": {
+      const ids = v as string[];
+      if (index && Array.isArray(ids)) {
+        if (!ids.length) return [];
+        if (ids.length === 1) return [index.optionName(def, ids[0] as string)];
+        const optMap = index.optionsMap(def);
+        if (!optMap) return [...ids];
+        const out = new Array<string>(ids.length);
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i] as string;
+          out[i] = optMap.get(id) ?? id;
+        }
+        return out;
+      }
+      return ids.map((id) => def.options?.find((o) => o.id === id)?.name ?? id);
+    }
     case "date": {
       const d = v as { start: string; end?: string };
       const s = parseIso(d.start);
@@ -456,7 +574,7 @@ export function propValue(def: PropDef, row: RowData, names?: (a: PropActor) => 
 class RowEvaluator implements Evaluator {
   steps = 0;
   constructor(
-    private readonly defs: readonly PropDef[],
+    private readonly index: PropIndex,
     private readonly row: RowData,
     private readonly ctx: EvalContext,
     private readonly formulaValues: ReadonlyMap<string, FValue | FormulaRuntimeError>,
@@ -511,7 +629,7 @@ class RowEvaluator implements Evaluator {
       case "prop": {
         // A property read is a door through which a list enters: a stored list is copied on every read
         // (propValue) and another formula's list is handed over. Both pay per item, like a made value.
-        const def = resolveProp(this.defs, n.ref);
+        const def = this.index.resolve(n.ref);
         if (!def) return this.fail("dependency_error", n.at, { name: n.ref });
         if (def.type === "formula") {
           const v = this.formulaValues.get(def.id);
@@ -519,7 +637,7 @@ class RowEvaluator implements Evaluator {
             this.fail("dependency_error", n.at, { name: def.name });
           return this.made(v as FValue, n.at);
         }
-        return this.made(propValue(def, this.row, this.ctx.names), n.at);
+        return this.made(readPropValue(def, this.row, this.ctx.names, this.index), n.at);
       }
       case "var":
         return scope.get(n.name) ?? null;
@@ -645,8 +763,9 @@ export function evaluateRow(
   const budget = { steps: 0 };
   let steps = 0;
   for (const [id, errs] of plan.errors) computed[id] = { err: errs[0]?.code ?? "invalid" };
+  const index = new PropIndex(defs);
   for (const f of plan.order) {
-    const ev = new RowEvaluator(defs, row, ctx, values, budget);
+    const ev = new RowEvaluator(index, row, ctx, values, budget);
     try {
       const v = ev.eval(f.ast, new Map());
       const size = v === null ? 0 : jsonSize(v, FORMULA_LIMITS.maxRowOutput - output);

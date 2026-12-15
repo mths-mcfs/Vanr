@@ -2,6 +2,22 @@
 
 /** Lowercase, without accents. */
 export function fold(text: string): string {
+  // Short ASCII inputs (handles, slugs, query terms, single-char lookups) skip NFD + Unicode regex.
+  // Excludes `^` (94) and `` ` `` (96), which match `\p{Diacritic}` and fold to "".
+  if (text.length <= 64) {
+    let hasUpper = false;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 128 || code === 94 || code === 96) {
+        return text
+          .normalize("NFD")
+          .replace(/\p{Diacritic}/gu, "")
+          .toLowerCase();
+      }
+      if (code >= 65 && code <= 90) hasUpper = true;
+    }
+    return hasUpper ? text.toLowerCase() : text;
+  }
   return text
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")

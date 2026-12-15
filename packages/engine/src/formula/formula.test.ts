@@ -8,10 +8,12 @@ import {
   planFormulas,
   previewFormula,
   type RowData,
+  resolveProp,
   rewritePropRefs,
   typeName,
 } from "./index";
 import { parseFormula, tokenize } from "./syntax";
+import { jsonSize } from "./values";
 
 const DEFS: PropDef[] = [
   { id: "p_name", name: "Name", type: "text" },
@@ -562,6 +564,170 @@ describe("limits of the whole row", () => {
     // the text functions count by whole character; this covers what comes from outside unvalidated
     expect(run('substring("\u{1F600}x", 0, 1)')).toBe("\u{1F600}");
     expect(run('prop("Name") + "!"', { p_name: "a\u0000b\uD800c" })).toBe("ab\uFFFDc!");
+  });
+
+  test("jsonSize reserves 6 chars for control characters (including \\n and NUL) and 2 for quotes/backslashes", () => {
+    expect(jsonSize("", 1e9)).toBe(2);
+    expect(jsonSize("abc", 1e9)).toBe(5);
+    expect(jsonSize(" ", 1e9)).toBe(3);
+    expect(jsonSize("\n", 1e9)).toBe(8);
+    expect(jsonSize("\r", 1e9)).toBe(8);
+    expect(jsonSize("\t", 1e9)).toBe(8);
+    expect(jsonSize("\u0000", 1e9)).toBe(8);
+    expect(jsonSize("\u0001", 1e9)).toBe(8);
+    expect(jsonSize("\u001f", 1e9)).toBe(8);
+    expect(jsonSize('"', 1e9)).toBe(4);
+    expect(jsonSize("\\", 1e9)).toBe(4);
+    expect(jsonSize('a\nb"c\\d\u0000e\u001ff', 1e9)).toBe(30);
+
+    // Exhaustive check across all 65,536 UTF-16 code units for exact bit-for-bit parity.
+    for (let c = 0; c <= 0xffff; c++) {
+      const expected = c < 0x20 ? 8 : c === 0x22 || c === 0x5c ? 4 : 3;
+      expect(jsonSize(String.fromCharCode(c), 1e9)).toBe(expected);
+    }
+
+    // Verify exact too_large threshold for "\n" (6 chars reserved per newline + 2 quotes).
+    const maxNewlines = Math.floor((FORMULA_LIMITS.maxRowOutput - 2) / 6);
+    const defs = formulas(['prop("Name")']);
+    const withName = [...DEFS, ...defs];
+    const plan = planFormulas(withName);
+    const okRow = evaluateRow(plan, withName, row({ p_name: "\n".repeat(maxNewlines) }), { now: NOW });
+    expect(okRow.computed.f0).toBe("\n".repeat(maxNewlines));
+    const overRow = evaluateRow(plan, withName, row({ p_name: "\n".repeat(maxNewlines + 1) }), { now: NOW });
+    expect(overRow.computed.f0).toEqual({ err: "too_large" });
+  });
+});
+
+describe("indexed prop and option resolution", () => {
+  test("resolveProp enforces id -> exact name -> case-insensitive name priority and first-match tie-breaking", () => {
+    const defs: PropDef[] = [
+      // Extra padding columns (>16) so PropIndex exercises its Map-backed tier path too.
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `pad_${i}`,
+        name: `Pad ${i}`,
+        type: "number" as const,
+      })),
+      { id: "p_lower_first", name: "ALPHA", type: "number" },
+      { id: "p_lower_second", name: "Alpha", type: "number" },
+      { id: "p_exact_first", name: "alpha", type: "number" },
+      { id: "p_exact_second", name: "alpha", type: "number" },
+      { id: "alpha", name: "ByIdWins", type: "number" },
+      { id: "p_ci_1", name: "Beta", type: "number" },
+      { id: "p_ci_2", name: "BETA", type: "number" },
+      { id: "p_exact_only_1", name: "Gamma", type: "number" },
+      { id: "p_exact_only_2", name: "Gamma", type: "number" },
+      { id: "p_case_mix_1", name: "delta", type: "number" },
+      { id: "p_case_mix_2", name: "Delta", type: "number" },
+    ];
+
+    expect(resolveProp(defs, "alpha")?.id).toBe("alpha");
+    expect(resolveProp(defs, "beta")?.id).toBe("p_ci_1");
+    expect(resolveProp(defs, "Gamma")?.id).toBe("p_exact_only_1");
+    expect(resolveProp(defs, "Delta")?.id).toBe("p_case_mix_2");
+    expect(resolveProp(defs, "DELTA")?.id).toBe("p_case_mix_1");
+    expect(resolveProp(defs, "missing")).toBeUndefined();
+
+    // Same priority and tie-breaking inside evaluateRow after >4 distinct misses (triggers Map index).
+    const withFormula: PropDef[] = [
+      ...defs,
+      {
+        id: "f_tie",
+        name: "Tie",
+        type: "formula",
+        formula: {
+          expression:
+            'prop("Pad 0") + prop("Pad 1") + prop("Pad 2") + prop("Pad 3") + prop("Pad 4") + prop("alpha") + prop("beta") + prop("Gamma") + prop("Delta") + prop("DELTA")',
+        },
+      },
+    ];
+    const plan = planFormulas(withFormula);
+    const r = evaluateRow(
+      plan,
+      withFormula,
+      row({
+        pad_0: 1,
+        pad_1: 2,
+        pad_2: 3,
+        pad_3: 4,
+        pad_4: 5,
+        alpha: 100,
+        p_exact_first: 999,
+        p_ci_1: 200,
+        p_ci_2: 999,
+        p_exact_only_1: 300,
+        p_exact_only_2: 999,
+        p_case_mix_2: 400,
+        p_case_mix_1: 500,
+      }),
+      { now: NOW },
+    );
+    expect(r.computed.f_tie).toBe(1 + 2 + 3 + 4 + 5 + 100 + 200 + 300 + 400 + 500);
+  });
+
+  test("indexes are discarded after evaluation so mutated defs and options take effect immediately", () => {
+    const statusOpt = { id: "o_1", name: "First" };
+    const tagOpt = { id: "t_a", name: "Alpha" };
+    const defs: PropDef[] = [
+      {
+        id: "p_status",
+        name: "Status",
+        type: "status",
+        options: [statusOpt, { id: "o_1", name: "DuplicateIgnored" }, { id: "o_2", name: "Second" }],
+      },
+      {
+        id: "p_tags",
+        name: "Tags",
+        type: "multi_select",
+        options: [tagOpt, { id: "t_a", name: "AlphaDup" }, { id: "t_b", name: "Beta" }],
+      },
+      {
+        id: "f_out",
+        name: "Out",
+        type: "formula",
+        formula: {
+          expression: 'prop("Tags").map(current + ":" + prop("Status")).join(",")',
+        },
+      },
+    ];
+    const plan = planFormulas(defs);
+    const data = row({ p_status: "o_1", p_tags: ["t_a", "t_b", "t_unknown"] });
+    expect(evaluateRow(plan, defs, data, { now: NOW }).computed.f_out).toBe(
+      "Alpha:First,Beta:First,t_unknown:First",
+    );
+
+    // Mutate option names in place between evaluations: no stale cached Map may survive.
+    statusOpt.name = "RenamedStatus";
+    tagOpt.name = "RenamedAlpha";
+    expect(evaluateRow(plan, defs, data, { now: NOW }).computed.f_out).toBe(
+      "RenamedAlpha:RenamedStatus,Beta:RenamedStatus,t_unknown:RenamedStatus",
+    );
+  });
+
+  test("multi_select fast path rejects non-array prototype values like constructor", () => {
+    const defs: PropDef[] = [
+      { id: "constructor", name: "Constructor", type: "multi_select", options: [{ id: "a", name: "A" }] },
+      { id: "f_len", name: "Len", type: "formula", formula: { expression: 'length(prop("constructor"))' } },
+      {
+        id: "f_empty",
+        name: "Empty",
+        type: "formula",
+        formula: { expression: 'empty(prop("constructor"))' },
+      },
+    ];
+    const plan = planFormulas(defs);
+    const lenOnly = evaluateRow(
+      planFormulas([defs[0] as PropDef, defs[1] as PropDef]),
+      [defs[0] as PropDef, defs[1] as PropDef],
+      row({}),
+      { now: NOW },
+    );
+    expect(lenOnly.computed.f_len).toEqual({ err: "internal" });
+    expect(lenOnly.steps).toBe(2);
+
+    const both = evaluateRow(plan, defs, row({}), { now: NOW });
+    expect(both.computed.f_len).toEqual({ err: "internal" });
+    expect(both.computed.f_empty).toEqual({ err: "internal" });
+    expect(both.steps).toBe(4);
   });
 });
 
