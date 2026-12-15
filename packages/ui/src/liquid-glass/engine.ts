@@ -2161,8 +2161,9 @@ export function createGlassEngine(): GlassEngine | null {
     dy: number;
   };
   type GlanceProbe = GlanceProbeInfo & {
-    owner: Mirrored;
-    view: GlassView;
+    owner: Mirrored | null;
+    view: GlassView | null;
+    batch: GlanceBatch | null;
     slot: number;
     cancelled: boolean;
   };
@@ -2170,7 +2171,8 @@ export function createGlassEngine(): GlassEngine | null {
     pbo: WebGLBuffer;
     sync: WebGLSync;
     count: number;
-    probes: GlanceProbe[];
+    active: number;
+    probes: (GlanceProbe | null)[];
   };
   /**
    * `busy`: a picture is due (or was taken) while something on the page moved or was lit: it is taken once all is still.
@@ -2330,14 +2332,31 @@ export function createGlassEngine(): GlassEngine | null {
     if (glancePboPool.length < 4) glancePboPool.push(pbo);
     else gl.deleteBuffer(pbo);
   };
+  const releaseGlanceBatch = (batch: GlanceBatch) => {
+    const idx = inFlightGlanceBatches.indexOf(batch);
+    if (idx !== -1) inFlightGlanceBatches.splice(idx, 1);
+    gl.deleteSync(batch.sync);
+    recycleGlancePbo(batch.pbo);
+    batch.probes.length = 0;
+  };
   const dropProbe = (a: Mirrored) => {
-    if (!a.probe) return;
-    a.probe.cancelled = true;
-    if (a.probe.staged?.tex) {
-      gl.deleteTexture(a.probe.staged.tex);
-      a.probe.staged = null;
-    }
+    const p = a.probe;
+    if (!p) return;
     a.probe = null;
+    p.cancelled = true;
+    p.owner = null;
+    p.view = null;
+    if (p.staged?.tex) {
+      gl.deleteTexture(p.staged.tex);
+      p.staged = null;
+    }
+    const batch = p.batch;
+    p.batch = null;
+    if (batch) {
+      batch.probes[p.slot] = null;
+      batch.active -= 1;
+      if (batch.active <= 0) releaseGlanceBatch(batch);
+    }
   };
   const applyRedirect = (
     a: Mirrored,
@@ -2353,9 +2372,15 @@ export function createGlassEngine(): GlassEngine | null {
     a.dx = info.dx;
     a.dy = info.dy;
   };
-  const abortOpenProbes = (probes: GlanceProbe[]) => {
+  const abortOpenProbes = (probes: (GlanceProbe | null)[]) => {
     for (const p of probes) {
-      if (p.cancelled || p.owner.probe !== p) {
+      if (!p) continue;
+      const owner = p.owner;
+      const view = p.view;
+      p.owner = null;
+      p.view = null;
+      p.batch = null;
+      if (p.cancelled || !owner || !view || owner.probe !== p) {
         if (p.staged?.tex) {
           gl.deleteTexture(p.staged.tex);
           p.staged = null;
@@ -2364,12 +2389,12 @@ export function createGlassEngine(): GlassEngine | null {
       }
       const staged = p.staged;
       p.staged = null;
-      p.owner.probe = null;
+      owner.probe = null;
       if (p.redirect && staged?.tex) {
-        applyRedirect(p.owner, staged, p);
-        const s = shown.get(p.view);
+        applyRedirect(owner, staged, p);
+        const s = shown.get(view);
         if (s) s.sent.length = 0;
-        turning.add(p.view);
+        turning.add(view);
       } else if (staged?.tex) {
         gl.deleteTexture(staged.tex);
       }
@@ -2377,9 +2402,18 @@ export function createGlassEngine(): GlassEngine | null {
   };
   const commitGlanceBatch = () => {
     if (!openProbes.length) return;
-    const probes = openProbes.splice(0);
+    const raw = openProbes.splice(0);
+    const probes: (GlanceProbe | null)[] = new Array(raw.length);
     let active = 0;
-    for (const p of probes) if (!p.cancelled && p.owner.probe === p) active++;
+    for (let i = 0; i < raw.length; i++) {
+      const p = raw[i]!;
+      if (!p.cancelled && p.owner && p.view && p.owner.probe === p) {
+        probes[i] = p;
+        active++;
+      } else {
+        probes[i] = null;
+      }
+    }
     if (!active) return;
     const gd = glanceDiffOf();
     const pbo = gd ? acquireGlancePbo() : null;
@@ -2399,7 +2433,9 @@ export function createGlassEngine(): GlassEngine | null {
       abortOpenProbes(probes);
       return;
     }
-    inFlightGlanceBatches.push({ pbo, sync, count, probes });
+    const batch: GlanceBatch = { pbo, sync, count, active, probes };
+    for (const p of probes) if (p) p.batch = batch;
+    inFlightGlanceBatches.push(batch);
   };
   const queueGlanceProbe = (
     v: GlassView,
@@ -2432,7 +2468,7 @@ export function createGlassEngine(): GlassEngine | null {
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(program);
-    const entry: GlanceProbe = { owner: a, view: v, slot, cancelled: false, ...info };
+    const entry: GlanceProbe = { owner: a, view: v, batch: null, slot, cancelled: false, ...info };
     openProbes.push(entry);
     a.probe = entry;
     return true;
@@ -2442,16 +2478,10 @@ export function createGlassEngine(): GlassEngine | null {
     let write = 0;
     for (let i = 0; i < inFlightGlanceBatches.length; i++) {
       const batch = inFlightGlanceBatches[i]!;
-      let hasActive = false;
-      for (const p of batch.probes) {
-        if (!p.cancelled && p.owner.probe === p) {
-          hasActive = true;
-          break;
-        }
-      }
-      if (!hasActive) {
+      if (batch.active <= 0) {
         gl.deleteSync(batch.sync);
         recycleGlancePbo(batch.pbo);
+        batch.probes.length = 0;
         continue;
       }
       const status = gl.clientWaitSync(batch.sync, 0, 0);
@@ -2467,8 +2497,16 @@ export function createGlassEngine(): GlassEngine | null {
       }
       gl.deleteSync(batch.sync);
       recycleGlancePbo(batch.pbo);
-      for (const p of batch.probes) {
-        if (p.cancelled || p.owner.probe !== p) {
+      const probes = batch.probes.splice(0);
+      batch.active = 0;
+      for (const p of probes) {
+        if (!p) continue;
+        const owner = p.owner;
+        const view = p.view;
+        p.owner = null;
+        p.view = null;
+        p.batch = null;
+        if (p.cancelled || !owner || !view || owner.probe !== p) {
           if (p.staged?.tex) {
             gl.deleteTexture(p.staged.tex);
             p.staged = null;
@@ -2476,23 +2514,23 @@ export function createGlassEngine(): GlassEngine | null {
           continue;
         }
         const diff = ready ? glanceStripBytes[p.slot * 4]! : GLANCE_APART + 1;
-        p.owner.probe = null;
+        owner.probe = null;
         if (p.redirect) {
           const staged = p.staged;
           p.staged = null;
           if (diff > GLANCE_APART && staged?.tex) {
-            applyRedirect(p.owner, staged, p);
-            const s = shown.get(p.view);
+            applyRedirect(owner, staged, p);
+            const s = shown.get(view);
             if (s) s.sent.length = 0;
-            turning.add(p.view);
+            turning.add(view);
           } else if (staged?.tex) {
             gl.deleteTexture(staged.tex);
           }
         } else if (diff <= GLANCE_APART) {
-          settle(p.owner);
-          const s = shown.get(p.view);
+          settle(owner);
+          const s = shown.get(view);
           if (s) s.sent.length = 0;
-          turning.add(p.view);
+          turning.add(view);
         }
       }
     }
@@ -2601,6 +2639,7 @@ export function createGlassEngine(): GlassEngine | null {
     dstY: number;
     devW: number;
     devH: number;
+    cancelled: boolean;
   };
   const blits: BlitJob[] = [];
   let shelfX = 0;
@@ -2629,6 +2668,11 @@ export function createGlassEngine(): GlassEngine | null {
       job.tileH,
     );
   };
+  const canBlit = (job: BlitJob) => {
+    if (job.cancelled || !views.has(job.v)) return false;
+    const canvas = job.v.ctx.canvas ?? job.v.canvas;
+    return canvas.width === job.devW && canvas.height === job.devH;
+  };
   const flushBlits = () => {
     if (!blits.length) return;
     const jobs = blits.splice(0);
@@ -2637,8 +2681,15 @@ export function createGlassEngine(): GlassEngine | null {
     shelfH = 0;
     batchCleared = false;
     if (dead) return;
-    for (const job of jobs) blitTile(job);
-    for (const job of jobs) job.v.drawn?.();
+    const blitted: BlitJob[] = [];
+    for (const job of jobs) {
+      if (!canBlit(job)) continue;
+      blitTile(job);
+      blitted.push(job);
+    }
+    for (const job of blitted) {
+      if (!job.cancelled && views.has(job.v)) job.v.drawn?.();
+    }
   };
   const clearBatchBuffer = () => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -4142,7 +4193,7 @@ export function createGlassEngine(): GlassEngine | null {
     gl.scissor(tileX, tileY, tileW, tileH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
-    const job: BlitJob = { v, tileX, tileY, tileW, tileH, dstX, dstY, devW, devH };
+    const job: BlitJob = { v, tileX, tileY, tileW, tileH, dstX, dstY, devW, devH, cancelled: false };
     if (oversized) {
       blitTile(job);
       v.drawn?.();
@@ -4311,9 +4362,9 @@ export function createGlassEngine(): GlassEngine | null {
       }
       if (again) wake();
     }
-    // A fade of the surroundings asks for the next frame and for nothing else: it is no motion on
-    // the page, and no picture waits for it to end.
-    if (turning.size || waiting) wake();
+    // A fade of the surroundings (or an in-flight glance probe batch) asks for the next frame and
+    // for nothing else: it is no motion on the page, and no picture waits for it to end.
+    if (turning.size || waiting || inFlightGlanceBatches.length) wake();
   };
   const wake = () => {
     if (!raf && !dead) raf = requestAnimationFrame(frame);
@@ -4658,6 +4709,7 @@ export function createGlassEngine(): GlassEngine | null {
   glCanvas.addEventListener("webglcontextlost", () => {
     dead = true;
     resetBatch();
+    for (const a of mirrored.values()) a.probe = null;
     openProbes.length = 0;
     inFlightGlanceBatches.length = 0;
     glancePboPool.length = 0;
@@ -4685,6 +4737,9 @@ export function createGlassEngine(): GlassEngine | null {
     },
     remove: (v) => {
       views.delete(v);
+      for (const job of blits) {
+        if (job.v === v) job.cancelled = true;
+      }
       lights.delete(v);
       flashes.delete(v);
       // The glass that melted into it lets go.

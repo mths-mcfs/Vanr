@@ -231,6 +231,7 @@ type RecordedEvent =
   | { kind: "drawn"; view: string }
   | { kind: "readPixels"; x: number; y: number; w: number; h: number }
   | { kind: "fenceSync"; id: number }
+  | { kind: "deleteSync"; id: number }
   | { kind: "clientWaitSync"; id: number }
   | { kind: "getBufferSubData"; byteLength: number };
 
@@ -275,7 +276,9 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   const fboNames = new Map<object, string>();
   const pboIds = new Map<object, number>();
   const syncIds = new Map<object, number>();
+  const activeSyncs = new Set<number>();
   const pboBySync = new Map<number, number>();
+  let pboBufferCount = 0;
   let lastReadPboId = 0;
   let batchReadIndex = 0;
   const queuedBatchDiffs: number[][] = [];
@@ -369,7 +372,9 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     bindBuffer: (target: number, b: object | null) => {
       if (target === GL_CONSTS.PIXEL_PACK_BUFFER) activePbo = b ? (pboIds.get(b) ?? null) : null;
     },
-    bufferData: () => {},
+    bufferData: (target: number) => {
+      if (target === GL_CONSTS.PIXEL_PACK_BUFFER) pboBufferCount++;
+    },
     deleteBuffer: () => {},
     getAttribLocation: () => 0,
     enableVertexAttribArray: () => {},
@@ -457,6 +462,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
             const id = nextSyncId++;
             const sync = { id };
             syncIds.set(sync, id);
+            activeSyncs.add(id);
             pboBySync.set(id, lastReadPboId);
             events.push({ kind: "fenceSync", id });
             return sync;
@@ -480,11 +486,17 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
               dst[i * 4] = diffs[i]!;
             }
           },
-    deleteSync: () => {},
+    deleteSync: (sync: object | null) => {
+      if (!sync) return;
+      const id = syncIds.get(sync) ?? 0;
+      activeSyncs.delete(id);
+      events.push({ kind: "deleteSync", id });
+    },
   };
 
-  const makeMock2dCtx = (viewName?: string, trackGlance = false) =>
+  const makeMock2dCtx = (viewName?: string, trackGlance = false, canvas?: HTMLCanvasElement) =>
     ({
+      canvas,
       globalCompositeOperation: "source-over",
       imageSmoothingEnabled: true,
       imageSmoothingQuality: "low",
@@ -586,7 +598,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     const canvas = document.createElement("canvas");
     host.append(canvas);
     document.body.append(host);
-    const ctx = makeMock2dCtx(name);
+    const ctx = makeMock2dCtx(name, false, canvas);
     return {
       canvas,
       ctx,
@@ -623,11 +635,16 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     texStorages,
     queuedBatchDiffs,
     syncResults,
+    activeSyncs,
+    GL_CONSTS,
     makeView,
     stepFrame,
     cleanup,
     get glCanvas() {
       return glCanvasRef!;
+    },
+    get pboBufferCount() {
+      return pboBufferCount;
     },
     get glResizeCount() {
       return glResizeCount;
@@ -977,6 +994,53 @@ describe("tiled WebGL-to-2D batch blit", () => {
       h.cleanup();
     }
   });
+
+  test("skips pending blit and drawn callback when a lens is removed or resized before flushBlits", () => {
+    // Case 1: lens A is queued in the batch, then removed during lens B's step() in the same frame.
+    const h1 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h1.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h1.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      b.step = () => {
+        h1.engine.remove(a);
+        return false;
+      };
+      h1.engine.add(a);
+      h1.engine.add(b);
+      h1.stepFrame();
+
+      expect(h1.events.filter((e) => e.kind === "clearRect" && e.view === "A")).toEqual([]);
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "A")).toEqual([]);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "A")).toEqual([]);
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "B").length).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "B").length).toBe(1);
+    } finally {
+      h1.cleanup();
+    }
+
+    // Case 2: lens A is queued at 120x60, then its destination canvas is resized to 240x120 during lens B's step().
+    const h2 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h2.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h2.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      b.step = () => {
+        a.canvas.width = 240;
+        a.canvas.height = 120;
+        return false;
+      };
+      h2.engine.add(a);
+      h2.engine.add(b);
+      h2.stepFrame();
+
+      expect(h2.events.filter((e) => e.kind === "clearRect" && e.view === "A")).toEqual([]);
+      expect(h2.events.filter((e) => e.kind === "drawImage" && e.view === "A")).toEqual([]);
+      expect(h2.events.filter((e) => e.kind === "drawn" && e.view === "A")).toEqual([]);
+      expect(h2.events.filter((e) => e.kind === "drawImage" && e.view === "B").length).toBe(1);
+      expect(h2.events.filter((e) => e.kind === "drawn" && e.view === "B").length).toBe(1);
+    } finally {
+      h2.cleanup();
+    }
+  });
 });
 
 describe("coalesced 64x1 glanceProbe batch readback", () => {
@@ -1166,6 +1230,87 @@ describe("coalesced 64x1 glanceProbe batch readback", () => {
       expect(h.events.filter((e) => e.kind === "draw" && e.program === "mix").length).toBe(1);
     } finally {
       h.cleanup();
+    }
+  });
+
+  test("immediately deletes sync fence and releases PBO when last probe in timed-out batch is removed while idle, and keeps polling live probes", () => {
+    // Case 1: single non-button lens times out while invisible, then is removed while engine is idle -> immediate release.
+    const h1 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const v = h1.makeView("solo", reflectedLens);
+      h1.engine.add(v);
+      h1.stepFrame(16);
+
+      // Second capture after 500ms creates sync #1 and PBO #1.
+      h1.queuedBatchDiffs.push([0]);
+      h1.syncResults.set(1, h1.GL_CONSTS.TIMEOUT_EXPIRED);
+      v.dirty = true;
+      h1.engine.wake();
+      h1.stepFrame(500);
+      expect(h1.activeSyncs.has(1)).toBe(true);
+      expect(h1.pboBufferCount).toBe(1);
+
+      // Hide lens and step: clientWaitSync returns TIMEOUT_EXPIRED; live batch stays pending and schedules a follow-up frame.
+      h1.events.length = 0;
+      v.visible = false;
+      h1.stepFrame(16);
+      expect(h1.activeSyncs.has(1)).toBe(true);
+      expect(h1.pendingRafCount).toBe(1);
+
+      // Remove the sole lens without stepping another frame -> sync #1 must be deleted and PBO returned to pool immediately.
+      h1.events.length = 0;
+      h1.engine.remove(v);
+      expect(h1.activeSyncs.size).toBe(0);
+      expect(h1.events.filter((e) => e.kind === "deleteSync")).toEqual([{ kind: "deleteSync", id: 1 }]);
+
+      // Stepping the queued rAF sees no in-flight batches (no clientWaitSync) and does not schedule another frame.
+      h1.events.length = 0;
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "clientWaitSync")).toEqual([]);
+      expect(h1.pendingRafCount).toBe(0);
+
+      // A new lens probing later reuses the pooled PBO (still only 1 PBO allocated total).
+      const v2 = h1.makeView("reuser", reflectedLens);
+      h1.engine.add(v2);
+      h1.stepFrame(16);
+      h1.queuedBatchDiffs.push([0]);
+      v2.dirty = true;
+      h1.engine.wake();
+      h1.stepFrame(500);
+      expect(h1.pboBufferCount).toBe(1);
+    } finally {
+      h1.cleanup();
+    }
+
+    // Case 2: live invisible lens whose timed-out batch later signals resolves on the scheduled follow-up frame and then idles.
+    const h2 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const v = h2.makeView("hidden-live", reflectedLens);
+      h2.engine.add(v);
+      h2.stepFrame(16);
+
+      h2.queuedBatchDiffs.push([0]);
+      h2.syncResults.set(1, h2.GL_CONSTS.TIMEOUT_EXPIRED);
+      v.dirty = true;
+      h2.engine.wake();
+      h2.stepFrame(500);
+      expect(h2.activeSyncs.has(1)).toBe(true);
+
+      // Frame 3: lens is invisible and fence times out -> schedules follow-up frame so live probe does not stall permanently.
+      v.visible = false;
+      h2.stepFrame(16);
+      expect(h2.activeSyncs.has(1)).toBe(true);
+      expect(h2.pendingRafCount).toBe(1);
+
+      // Frame 4: fence signals -> batch resolves, sync #1 deleted, engine returns to idle (0 pending rAFs).
+      h2.events.length = 0;
+      h2.syncResults.set(1, h2.GL_CONSTS.ALREADY_SIGNALED);
+      h2.stepFrame(16);
+      expect(h2.activeSyncs.size).toBe(0);
+      expect(h2.events.filter((e) => e.kind === "deleteSync")).toEqual([{ kind: "deleteSync", id: 1 }]);
+      expect(h2.pendingRafCount).toBe(0);
+    } finally {
+      h2.cleanup();
     }
   });
 });
