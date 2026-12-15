@@ -1091,7 +1091,12 @@ function compileMasks(prepared: PreparedMasks): CompiledMasks {
     }
   }
   patterns.sort((a, b) => b.length - a.length);
-  const regex = new RegExp(patterns.map(escapeRegExp).join("|"), "g");
+  let regex: RegExp | null = null;
+  try {
+    regex = new RegExp(patterns.map(escapeRegExp).join("|"), "g");
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+  }
   return { forms, labels, maxLen, regex, formByText, labelByText };
 }
 
@@ -1182,7 +1187,7 @@ function scan(
   segments?: MaskedSpanSegment[],
 ): { out: string; rest: string; changed: boolean } {
   const { forms, labels, maxLen, regex, formByText, labelByText } = compiled;
-  if (!regex || !text.length) {
+  if (!forms.length || !text.length) {
     if (segments && text.length) {
       segments.push({
         kind: "plain",
@@ -1216,7 +1221,7 @@ function scan(
   // Before `safeEnd`, `text.length - pos >= maxLen`, so no form or label can still be an incomplete prefix.
   const safeEnd = final ? text.length : Math.max(0, text.length - maxLen + 1);
 
-  if (safeEnd > 0) {
+  if (regex && safeEnd > 0) {
     regex.lastIndex = 0;
     while (pos < safeEnd) {
       const m = regex.exec(text);

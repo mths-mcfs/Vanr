@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
 import { agentDir } from "./access";
-import { maskBytes, maskBytesPrefix, maskSecrets, SecretStore, StreamMasker } from "./secrets";
+import {
+  maskBytes,
+  maskBytesPrefix,
+  maskSecrets,
+  maxSecretFormBytes,
+  SecretStore,
+  StreamMasker,
+} from "./secrets";
 
 // Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
 // terminal with `\r\n`, never show up in clear.
@@ -596,6 +603,30 @@ describe("self-referential and overlapping mask labels", () => {
     const heldLabel = maskBytesPrefix(tailLabel, selfRefMasks, 512, true);
     expect(heldLabel.bytes.toString("utf8")).toBe("b".repeat(256));
     expect(heldLabel.truncated).toBe(true);
+  });
+
+  test("falls back to literal scan when large multiline secrets exceed RegExp size limit", () => {
+    const secretA = `${"A".repeat(64)}\n`.repeat(200);
+    const secretB = `${"B".repeat(64)}\n`.repeat(200);
+    const largeMasks: [string, string][] = [
+      [secretA, "[secret:A]"],
+      [secretB, "[secret:B]"],
+    ];
+    // JSON-escaped CRLF form in UTF-16 is the longest byte form: 200 * (64 + 4) * 2 = 27200 bytes.
+    expect(maxSecretFormBytes(largeMasks)).toBe(27_200);
+
+    const payload = Buffer.from(`pre ${secretA} mid ${secretB} post`, "utf8");
+    expect(maskBytes(payload, largeMasks).toString("utf8")).toBe("pre [secret:A] mid [secret:B] post");
+
+    const prefix = maskBytesPrefix(payload, largeMasks, 18);
+    expect(prefix.bytes.toString("utf8")).toBe("pre [secret:A] mid");
+    expect(prefix.truncated).toBe(true);
+
+    // Partial trailing prefix of a large secret is still held when sourceTruncated=true.
+    const partial = Buffer.from(`x ${secretA.slice(0, 100)}`, "utf8");
+    const held = maskBytesPrefix(partial, largeMasks, 512, true);
+    expect(held.bytes.toString("utf8")).toBe("x ");
+    expect(held.truncated).toBe(true);
   });
 });
 
