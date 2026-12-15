@@ -382,15 +382,59 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
     title: x.title,
     status: stageOf(x.columnId),
   });
-  const refs = (list: string[]) =>
-    list.flatMap((id) => {
-      const x = linked.get(id);
-      return x ? [ref(x)] : [];
-    });
+  const parentById = new Map(parents.map((p) => [p.id, { id: p.id, number: p.number, title: p.title }]));
+  const childrenByParent = new Map<string, IssueRef[]>();
+  for (const ch of children) {
+    if (!ch.parentId) continue;
+    let list = childrenByParent.get(ch.parentId);
+    if (!list) {
+      list = [];
+      childrenByParent.set(ch.parentId, list);
+    }
+    list.push(ref(ch));
+  }
+  const blockedByMap = new Map<string, IssueRef[]>();
+  const blocksMap = new Map<string, IssueRef[]>();
+  for (const l of links) {
+    const blocker = linked.get(l.blockerId);
+    if (blocker) {
+      let list = blockedByMap.get(l.blockedId);
+      if (!list) {
+        list = [];
+        blockedByMap.set(l.blockedId, list);
+      }
+      list.push(ref(blocker));
+    }
+    const blocked = linked.get(l.blockedId);
+    if (blocked) {
+      let list = blocksMap.get(l.blockerId);
+      if (!list) {
+        list = [];
+        blocksMap.set(l.blockerId, list);
+      }
+      list.push(ref(blocked));
+    }
+  }
+  const idSet = new Set(ids);
+  const debatesByIssue = new Map<string, { id: string; title: string }[]>();
+  for (const d of debatesLinked) {
+    const originId = originIssue(d.origin);
+    const matched = new Set<string>(d.issueIds);
+    if (originId) matched.add(originId);
+    const entry = { id: d.id, title: d.title };
+    for (const issueId of matched) {
+      if (!idSet.has(issueId)) continue;
+      let list = debatesByIssue.get(issueId);
+      if (!list) {
+        list = [];
+        debatesByIssue.set(issueId, list);
+      }
+      list.push(entry);
+    }
+  }
   return rows.map((r) => {
     const source = issueSource.safeParse(r.source);
     const session = sessions.get(r.id) ?? null;
-    const parent = r.parentId ? parents.find((p) => p.id === r.parentId) : undefined;
     return {
       id: r.id,
       number: r.number,
@@ -407,9 +451,9 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
       fields: r.fields,
       triage: r.triage ?? null,
       session,
-      parent: parent ? { id: parent.id, number: parent.number, title: parent.title } : null,
-      blockedBy: refs(links.filter((l) => l.blockedId === r.id).map((l) => l.blockerId)),
-      blocks: refs(links.filter((l) => l.blockerId === r.id).map((l) => l.blockedId)),
+      parent: r.parentId ? (parentById.get(r.parentId) ?? null) : null,
+      blockedBy: blockedByMap.get(r.id) ?? [],
+      blocks: blocksMap.get(r.id) ?? [],
       createdBy: r.createdBy,
       createdAt: r.createdAt.toISOString(),
       updatedAt: r.updatedAt.toISOString(),
@@ -419,10 +463,8 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
       channelId: r.channelId,
       pullRequests: r.pullRequests,
       files: r.fileIds,
-      subIssues: children.filter((ch) => ch.parentId === r.id).map(ref),
-      debates: debatesLinked
-        .filter((d) => d.issueIds.includes(r.id) || originIssue(d.origin) === r.id)
-        .map((d) => ({ id: d.id, title: d.title })),
+      subIssues: childrenByParent.get(r.id) ?? [],
+      debates: debatesByIssue.get(r.id) ?? [],
       work: workOf(session),
     };
   });

@@ -5,12 +5,17 @@
 // with it. Ana owns the workspace; Beto and Caio are members; #sales is private with Ana and Beto.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
-import { eq } from "drizzle-orm";
+import { newId } from "@vanr/engine/ids";
+import { eq, inArray } from "drizzle-orm";
+import { roleOf, waitingFor } from "../src/assignments/core";
+import { MAX_TURNS } from "../src/assignments/state";
 import { channelInWorkspace } from "../src/channels";
 import { listMessages, postMessage } from "../src/messages";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
+import { threadInfos } from "../src/threads";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
+import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
@@ -503,6 +508,260 @@ describe("threads: who may see and change them", () => {
         expect(events.every((e) => e.event.channelId === general)).toBe(true);
       } finally {
         off();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "threadInfos hides retracted last-reply and root excerpts, keeps first-seen participant order, and batches assignments in O(1) SQL",
+    async () => {
+      const { workspaceId, general, sales, ana, beto, caio } = await team();
+      const db = server.deps.db;
+      const now = new Date("2030-06-01T12:00:00.000Z");
+
+      // 1. Retracted root + retracted last reply + participant order with same-timestamp tie-breaker
+      const root1 = await post(workspaceId, general, ana, "Secret opening text");
+      await db
+        .update(schema.messages)
+        .set({ meta: { retracted: { at: now.toISOString(), by: { type: "person", id: ana.user.id } } } })
+        .where(eq(schema.messages.id, root1.id));
+      await ok(
+        await call(ana, `${W(workspaceId)}/threads`, "POST", { channelId: general, messageId: root1.id }),
+        201,
+      );
+      const t1 = new Date("2030-06-01T12:00:01.000Z");
+      const t2 = new Date("2030-06-01T12:00:02.000Z");
+      const t3 = new Date("2030-06-01T12:00:03.000Z");
+      // Same timestamp t1: Caio has smaller id than Beto, and Beto posts again at t2 with an even smaller id.
+      // First-seen order must still be [Ana (opener), Caio (t1, msg_b), Beto (t1, msg_c)].
+      await db.insert(schema.messages).values([
+        {
+          id: `msg_c_${newId("r")}`,
+          workspaceId,
+          channelId: general,
+          threadId: root1.id,
+          authorKind: "person",
+          authorId: beto.user.id,
+          body: "Beto first",
+          createdAt: t1,
+        },
+        {
+          id: `msg_b_${newId("r")}`,
+          workspaceId,
+          channelId: general,
+          threadId: root1.id,
+          authorKind: "person",
+          authorId: caio.user.id,
+          body: "Caio earlier id at t1",
+          createdAt: t1,
+        },
+        {
+          id: `msg_a_${newId("r")}`,
+          workspaceId,
+          channelId: general,
+          threadId: root1.id,
+          authorKind: "person",
+          authorId: beto.user.id,
+          body: "Beto second smaller id at t2",
+          createdAt: t2,
+        },
+        {
+          id: `msg_d_${newId("r")}`,
+          workspaceId,
+          channelId: general,
+          threadId: root1.id,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: "Retracted last reply body should never leak",
+          meta: { retracted: { at: t3.toISOString(), by: { type: "person", id: ana.user.id } } },
+          createdAt: t3,
+        },
+      ]);
+
+      // 2. Long (>140 chars) last reply excerpt truncation parity
+      const root2 = await post(workspaceId, general, beto, "A".repeat(200));
+      await post(workspaceId, general, caio, "B".repeat(200), { threadId: root2.id });
+
+      // 3. Multiple threads with assignments covering role/blockedOnYou rules and O(1) SQL
+      const agent = await swapPrincipal(db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Helper",
+        handle: "helper",
+        ownerUserId: ana.user.id,
+        model: "fake",
+        appearance: { color: "#5e6ad2", eyes: "dots", adornment: "none" },
+      });
+      const asgThreadIds: string[] = [];
+      const asgIds: string[] = [];
+      const specs: {
+        channelId: string;
+        ownerId: string;
+        status: "active" | "paused" | "done";
+        ceiling?: "usd" | null;
+        betoRole?: "decide" | "comment";
+        pendingDecision?: boolean;
+        pendingJoin?: boolean;
+        stuckTurns?: boolean;
+      }[] = [
+        { channelId: general, ownerId: ana.user.id, status: "active", pendingDecision: true },
+        {
+          channelId: general,
+          ownerId: ana.user.id,
+          status: "paused",
+          ceiling: "usd",
+          betoRole: "decide",
+        },
+        { channelId: general, ownerId: ana.user.id, status: "active", betoRole: "decide", stuckTurns: true },
+        { channelId: sales, ownerId: beto.user.id, status: "active", pendingJoin: true },
+        { channelId: general, ownerId: ana.user.id, status: "done", pendingDecision: true },
+      ];
+      for (const [i, sp] of specs.entries()) {
+        const r = await post(workspaceId, sp.channelId, sp.ownerId === ana.user.id ? ana : beto, `Asg ${i}`);
+        await post(workspaceId, sp.channelId, beto, `Reply ${i}`, { threadId: r.id });
+        asgThreadIds.push(r.id);
+        const asgId = newId("asg");
+        asgIds.push(asgId);
+        await db.insert(schema.assignments).values({
+          id: asgId,
+          workspaceId,
+          channelId: sp.channelId,
+          threadId: r.id,
+          agentId: agent.id,
+          ownerId: sp.ownerId,
+          title: `Asg ${i}`,
+          goal: "Goal",
+          status: sp.status,
+          ceiling: sp.ceiling ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (sp.betoRole) {
+          await db.insert(schema.assignmentParticipants).values({
+            assignmentId: asgId,
+            userId: beto.user.id,
+            role: sp.betoRole,
+          });
+        }
+        await db.insert(schema.assignmentPlanItems).values([
+          {
+            assignmentId: asgId,
+            id: "p1",
+            ord: 0,
+            title: "Done step",
+            status: "done",
+            createdBy: { type: "agent", id: agent.id },
+            updatedBy: { type: "agent", id: agent.id },
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            assignmentId: asgId,
+            id: "p2",
+            ord: 1,
+            title: "Dropped step",
+            status: "dropped",
+            createdBy: { type: "agent", id: agent.id },
+            updatedBy: { type: "agent", id: agent.id },
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            assignmentId: asgId,
+            id: "p3",
+            ord: 2,
+            title: "Todo step",
+            status: "todo",
+            turns: sp.stuckTurns ? MAX_TURNS : 0,
+            createdBy: { type: "agent", id: agent.id },
+            updatedBy: { type: "agent", id: agent.id },
+            createdAt: now,
+            updatedAt: now,
+          },
+        ]);
+        if (sp.pendingDecision) {
+          await db.insert(schema.assignmentDecisions).values({
+            id: newId("dec"),
+            assignmentId: asgId,
+            question: "Pick one",
+            options: ["A", "B"],
+            status: "pending",
+            createdAt: now,
+          });
+        }
+        if (sp.pendingJoin) {
+          await db.insert(schema.assignmentJoinRequests).values({
+            assignmentId: asgId,
+            userId: caio.user.id,
+            status: "pending",
+            createdAt: now,
+          });
+        }
+      }
+
+      const allThreadIds = [root1.id, root2.id, ...asgThreadIds];
+      const threadRows = await db
+        .select()
+        .from(schema.threads)
+        .where(inArray(schema.threads.id, allThreadIds));
+      const asgRows = new Map(
+        (await db.select().from(schema.assignments).where(inArray(schema.assignments.id, asgIds))).map(
+          (a) => [a.id, a],
+        ),
+      );
+
+      // Count SQL statements for threadInfos across all 7 threads (with 5 assignments)
+      const client = (db as unknown as { $client: { query: (...a: unknown[]) => unknown } }).$client;
+      const origQuery = client.query.bind(client);
+      let sqlCount = 0;
+      client.query = (...args: unknown[]) => {
+        sqlCount++;
+        return origQuery(...args);
+      };
+      const anaViewer = { workspaceId, userId: ana.user.id, role: "owner" as const };
+      let anaInfos: Awaited<ReturnType<typeof threadInfos>>;
+      try {
+        anaInfos = await threadInfos(db, anaViewer, threadRows);
+      } finally {
+        client.query = origQuery;
+      }
+      expect(sqlCount).toBeLessThanOrEqual(11);
+
+      const byId = new Map(anaInfos.map((t) => [t.id, t]));
+      const info1 = byId.get(root1.id);
+      if (!info1) throw new Error("missing root1 thread info");
+      expect(info1.openingText).toBe("");
+      expect(info1.lastMessage?.excerpt).toBe("");
+      expect(info1.lastMessage?.author).toEqual({ type: "person", id: ana.user.id });
+      expect(info1.context.count).toBe(4);
+      expect(info1.participants).toEqual([
+        { type: "person", id: ana.user.id },
+        { type: "person", id: caio.user.id },
+        { type: "person", id: beto.user.id },
+      ]);
+
+      const info2 = byId.get(root2.id);
+      if (!info2) throw new Error("missing root2 thread info");
+      expect(info2.openingText).toBe(`${"A".repeat(139)}…`);
+      expect(info2.lastMessage?.excerpt).toBe(`${"B".repeat(139)}…`);
+
+      // Verify exact parity with roleOf + waitingFor for both owner (Ana) and member (Beto) and outsider (Caio)
+      for (const viewer of [
+        anaViewer,
+        { workspaceId, userId: beto.user.id, role: "member" as const },
+        { workspaceId, userId: caio.user.id, role: "member" as const },
+      ]) {
+        const infos = await threadInfos(db, viewer, threadRows);
+        for (const info of infos) {
+          if (!info.assignment) continue;
+          const row = asgRows.get(info.assignment.assignmentId);
+          if (!row) throw new Error("missing assignment row");
+          expect(info.assignment.stepsDone).toBe(1);
+          expect(info.assignment.stepsTotal).toBe(2);
+          expect(info.assignment.role).toBe(await roleOf(db, viewer, row));
+          expect(info.assignment.blockedOnYou).toBe(await waitingFor(db, viewer, row));
+        }
       }
     },
     SERVER_TEST_MS,
