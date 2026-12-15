@@ -104,19 +104,64 @@ export function debateEstimate(
   return { calls, upToUsd };
 }
 
+async function speakerAgentsMap(
+  db: Db,
+  workspaceId: string,
+  ids: readonly string[],
+): Promise<Map<string, AgentRow>> {
+  const unique = [...new Set(ids)];
+  const byId = new Map<string, AgentRow>();
+  if (unique.length === 0) return byId;
+  const rows = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, unique)));
+  for (const r of rows) if (!r.archivedAt) byId.set(r.id, r);
+  return byId;
+}
+
+async function speakerSectorsMap(
+  db: Db,
+  workspaceId: string,
+  ids: readonly string[],
+): Promise<Map<string, SectorSpeaker>> {
+  const unique = [...new Set(ids)];
+  const byId = new Map<string, SectorSpeaker>();
+  if (unique.length === 0) return byId;
+  const rows = await db
+    .select()
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, workspaceId), inArray(sectors.id, unique)));
+  for (const r of rows) {
+    if (!r.archivedAt)
+      byId.set(r.id, {
+        name: r.name,
+        description: r.description,
+        model: r.executionProfile.model ?? DEFAULT_MODEL,
+      });
+  }
+  return byId;
+}
+
+function pickOrdered<T>(ids: readonly string[], byId: ReadonlyMap<string, T>): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const item = byId.get(id);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
 /** The workspace's agents, in the order asked (a repeated one counts once; an archived or outside one, none). */
 export async function speakerAgents(
   db: Db,
   workspaceId: string,
   ids: readonly string[],
 ): Promise<AgentRow[]> {
-  const unique = [...new Set(ids)];
-  if (unique.length === 0) return [];
-  const rows = await db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, unique)));
-  return unique.flatMap((id) => rows.filter((r) => r.id === id && !r.archivedAt));
+  return pickOrdered(ids, await speakerAgentsMap(db, workspaceId, ids));
 }
 
 /** The workspace's live sectors, in the order asked (a repeated one counts once), with their turn's model. */
@@ -125,21 +170,38 @@ export async function speakerSectors(
   workspaceId: string,
   ids: readonly string[],
 ): Promise<SectorSpeaker[]> {
-  const unique = [...new Set(ids)];
-  if (unique.length === 0) return [];
-  const rows = await db
-    .select()
-    .from(sectors)
-    .where(and(eq(sectors.workspaceId, workspaceId), inArray(sectors.id, unique)));
-  return unique.flatMap((id) =>
-    rows
-      .filter((r) => r.id === id && !r.archivedAt)
-      .map((r) => ({
-        name: r.name,
-        description: r.description,
-        model: r.executionProfile.model ?? DEFAULT_MODEL,
-      })),
-  );
+  return pickOrdered(ids, await speakerSectorsMap(db, workspaceId, ids));
+}
+
+/** Preloaded live agents and sectors for batching `estimateRoutine` across a list of routines. */
+export interface RoutineSpeakers {
+  agents: ReadonlyMap<string, AgentRow>;
+  sectors: ReadonlyMap<string, SectorSpeaker>;
+}
+
+/** Loads all live agents and sectors referenced by `file` and `debate` routines in at most 2 queries. */
+export async function loadRoutineSpeakers(
+  db: Db,
+  workspaceId: string,
+  rows: readonly RoutineRow[],
+): Promise<RoutineSpeakers> {
+  const agentIds = new Set<string>();
+  const sectorIds = new Set<string>();
+  for (const row of rows) {
+    const target = targetOf(row);
+    if (target.kind === "file") {
+      if (row.agentId) agentIds.add(row.agentId);
+    } else if (target.kind === "debate") {
+      for (const id of target.agentIds) agentIds.add(id);
+      for (const id of target.sectorIds ?? []) sectorIds.add(id);
+      if (row.agentId) agentIds.add(row.agentId);
+    }
+  }
+  const [agentsById, sectorsById] = await Promise.all([
+    speakerAgentsMap(db, workspaceId, [...agentIds]),
+    speakerSectorsMap(db, workspaceId, [...sectorIds]),
+  ]);
+  return { agents: agentsById, sectors: sectorsById };
 }
 
 /**
@@ -154,26 +216,68 @@ export async function recentRoutineCosts(
   viewer: { workspaceId: string; userId: string },
 ): Promise<Map<string, number[]>> {
   const out = new Map<string, number[]>();
-  if (routineIds.length === 0) return out;
-  const seen = visibleRunsSql(db, viewer, {
-    channelId: sql.raw("r2.channel_id"),
-    runId: sql.raw("r2.run_id"),
-  });
-  const rows = await db
-    .select({ routineId: routineExecutions.routineId, cost: runs.costUsd })
+  const uniqueIds = [...new Set(routineIds)];
+  if (uniqueIds.length === 0) return out;
+  const ranked = db
+    .select({
+      id: routineExecutions.id,
+      routineId: routineExecutions.routineId,
+      runId: routineExecutions.runId,
+      at: routineExecutions.at,
+      rn: sql<number>`row_number() over (partition by ${routineExecutions.routineId} order by ${routineExecutions.at} desc, ${routineExecutions.id} desc)`.as(
+        "rn",
+      ),
+    })
     .from(routineExecutions)
-    .innerJoin(runs, eq(runs.id, routineExecutions.runId))
     .where(
       and(
-        inArray(routineExecutions.routineId, [...routineIds]),
+        inArray(routineExecutions.routineId, uniqueIds),
         isNotNull(routineExecutions.runId),
-        sql`${routineExecutions.id} in (select r2.id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
-          and r2.run_id is not null and ${seen} order by r2.at desc limit ${RECENT_RUNS})`,
+        visibleRunsSql(db, viewer),
       ),
     )
-    .orderBy(desc(routineExecutions.at));
-  for (const r of rows) out.set(r.routineId, [...(out.get(r.routineId) ?? []), Number(r.cost ?? 0)]);
+    .as("ranked");
+  const rows = await db
+    .select({ routineId: ranked.routineId, cost: runs.costUsd })
+    .from(ranked)
+    .innerJoin(runs, eq(runs.id, ranked.runId))
+    .where(sql`${ranked.rn} <= ${RECENT_RUNS}`)
+    .orderBy(desc(ranked.at), desc(ranked.id));
+  for (const r of rows) {
+    const cost = Number(r.cost ?? 0);
+    const list = out.get(r.routineId);
+    if (list) list.push(cost);
+    else out.set(r.routineId, [cost]);
+  }
   return out;
+}
+
+/** `estimateRoutine`, evaluated synchronously against preloaded `RoutineSpeakers`. */
+export function estimateRoutineWithSpeakers(
+  row: RoutineRow,
+  recent: number[],
+  at: Date,
+  speakers: RoutineSpeakers,
+): RoutineEstimate {
+  const target = targetOf(row);
+  const extra = contextChars(triggersOf(row));
+  let bound: { upToUsd: number | null; calls: number } | null = null;
+  if (target.kind === "file") {
+    const agent = row.agentId ? speakers.agents.get(row.agentId) : undefined;
+    if (agent && priced([agent], at))
+      bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
+  } else if (target.kind === "debate") {
+    bound = debateEstimate(
+      pickOrdered(target.agentIds, speakers.agents),
+      { roundLimit: target.roundLimit, titleChars: row.name.length, goalChars: row.prompt.length + extra },
+      at,
+      {
+        sectors: pickOrdered(target.sectorIds ?? [], speakers.sectors),
+        lead: row.agentId ? (speakers.agents.get(row.agentId) ?? null) : null,
+      },
+    );
+  }
+  return routineEstimate({ upToUsd: bound?.upToUsd ?? null, calls: bound?.calls ?? null, recent });
 }
 
 /**
@@ -186,25 +290,10 @@ export async function estimateRoutine(
   row: RoutineRow,
   recent: number[],
   at: Date,
+  speakers?: RoutineSpeakers,
 ): Promise<RoutineEstimate> {
-  const target = targetOf(row);
-  const extra = contextChars(triggersOf(row));
-  let bound: { upToUsd: number | null; calls: number } | null = null;
-  if (target.kind === "file") {
-    const [agent] = row.agentId ? await speakerAgents(db, workspaceId, [row.agentId]) : [];
-    if (agent && priced([agent], at))
-      bound = { upToUsd: fileUpToUsd(agent, fileRoutineSystem(agent), row.prompt, extra, at), calls: 1 };
-  } else if (target.kind === "debate")
-    bound = debateEstimate(
-      await speakerAgents(db, workspaceId, target.agentIds),
-      { roundLimit: target.roundLimit, titleChars: row.name.length, goalChars: row.prompt.length + extra },
-      at,
-      {
-        sectors: await speakerSectors(db, workspaceId, target.sectorIds ?? []),
-        lead: row.agentId ? ((await speakerAgents(db, workspaceId, [row.agentId]))[0] ?? null) : null,
-      },
-    );
-  return routineEstimate({ upToUsd: bound?.upToUsd ?? null, calls: bound?.calls ?? null, recent });
+  const loaded = speakers ?? (await loadRoutineSpeakers(db, workspaceId, [row]));
+  return estimateRoutineWithSpeakers(row, recent, at, loaded);
 }
 
 export function routineEstimate(input: {

@@ -43,6 +43,7 @@ import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../h
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
 import {
   canSeeRoutine,
+  canSeeRoutineWithAccess,
   checkRule,
   contentOf,
   DEFAULT_POLICY,
@@ -54,11 +55,13 @@ import {
   insertRoutine,
   launchAuthority,
   listedVersionOf,
+  loadRoutineAccess,
   patternProblem,
   policySchema,
   type RoutineEdit,
   type RoutineRow,
   readsContent,
+  readsContentWithAccess,
   readsSector,
   rebased,
   registerFire,
@@ -589,9 +592,18 @@ export function registerRoutines(app: Hono<AppEnv>) {
       .where(eq(routines.workspaceId, me.workspaceId))
       .orderBy(desc(routines.createdAt))
       .limit(500);
+    if (rows.length === 0) return c.json<{ routines: Routine[] }>({ routines: [] });
+    const parsed = rows.map((row) => {
+      const target = storedTargetOf(row);
+      const draft = draftOf(row);
+      return { row, target, targets: draft ? [target, draft.target] : [target] };
+    });
+    const access = await loadRoutineAccess(deps.db, me, parsed);
     const visible: RoutineRow[] = [];
-    for (const row of rows) if (await canSeeRoutine(deps, me, row)) visible.push(row);
-    return c.json<{ routines: Routine[] }>({ routines: await toRoutines(deps, me, visible) });
+    for (const item of parsed) {
+      if (canSeeRoutineWithAccess(me, item.row, item.target, access)) visible.push(item.row);
+    }
+    return c.json<{ routines: Routine[] }>({ routines: await toRoutines(deps, me, visible, access) });
   });
 
   app.post(`${WORKSPACE}/routines`, async (c) => {
@@ -713,8 +725,10 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await routineOf(c, me);
     const versions = await versionsOf(deps.db, row);
+    const targets = versions.flatMap((v) => (v.content ? [v.content.target] : []));
+    const access = await loadRoutineAccess(deps.db, me, [{ row, targets }]);
     for (const v of versions)
-      if (v.content && !(await readsContent(deps, me, row, v.content.target))) v.content = null;
+      if (v.content && !readsContentWithAccess(me, row, v.content.target, access)) v.content = null;
     return c.json<RoutineVersions>({ versions });
   });
 
@@ -909,7 +923,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
           edits ? undefined : ne(routineExecutions.trigger, "test"),
         ),
       )
-      .orderBy(desc(routineExecutions.at))
+      .orderBy(desc(routineExecutions.at), desc(routineExecutions.id))
       .limit(30);
     return c.json<{ runs: RoutineRun[] }>({ runs: rows.map(toRun) });
   });

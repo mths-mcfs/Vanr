@@ -82,6 +82,8 @@ const {
   routineExecutions,
   routineVersions,
   agents,
+  channels,
+  channelMemberships,
   messages,
   runs,
   mailConnections,
@@ -430,29 +432,53 @@ export function visibleRunsSql(
   return sql`((${at.channelId} is null or ${at.channelId} in ${readableChannelsSql(viewer)}) and (${at.runId} is null or ${at.runId} in ${readable}))`;
 }
 
+type RecentFireRow = Pick<ExecutionRow, "id" | "routineId" | "at" | "status">;
+
 /** The latest executions up to now (a "skip this one" marked for later hasn't happened yet). */
 async function recentFires(
   db: Db,
   viewer: { workspaceId: string; userId: string },
   ids: string[],
   now: Date,
-): Promise<Map<string, ExecutionRow[]>> {
-  const out = new Map<string, ExecutionRow[]>();
-  if (ids.length === 0) return out;
-  const rows = await db
-    .select()
+): Promise<Map<string, RecentFireRow[]>> {
+  const out = new Map<string, RecentFireRow[]>();
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return out;
+  const ranked = db
+    .select({
+      id: routineExecutions.id,
+      routineId: routineExecutions.routineId,
+      at: routineExecutions.at,
+      status: routineExecutions.status,
+      rn: sql<number>`row_number() over (partition by ${routineExecutions.routineId} order by ${routineExecutions.at} desc, ${routineExecutions.id} desc)`.as(
+        "rn",
+      ),
+    })
     .from(routineExecutions)
     .where(
       and(
-        inArray(routineExecutions.routineId, ids),
-        sql`${routineExecutions.id} in (select id from routine_executions r2 where r2.routine_id = ${routineExecutions.routineId}
-          and (r2.trigger is distinct from 'test' or r2.channel_id is not null)
-          and r2.at <= ${now.toISOString()}::timestamptz
-          and ${visibleRunsSql(db, viewer, { channelId: sql.raw("r2.channel_id"), runId: sql.raw("r2.run_id") })} order by r2.at desc limit ${RECENT})`,
+        inArray(routineExecutions.routineId, uniqueIds),
+        sql`(${routineExecutions.trigger} is distinct from 'test' or ${routineExecutions.channelId} is not null)`,
+        lte(routineExecutions.at, now),
+        visibleRunsSql(db, viewer),
       ),
     )
-    .orderBy(desc(routineExecutions.at));
-  for (const r of rows) out.set(r.routineId, [...(out.get(r.routineId) ?? []), r]);
+    .as("ranked");
+  const rows = await db
+    .select({
+      id: ranked.id,
+      routineId: ranked.routineId,
+      at: ranked.at,
+      status: ranked.status,
+    })
+    .from(ranked)
+    .where(sql`${ranked.rn} <= ${RECENT}`)
+    .orderBy(desc(ranked.at), desc(ranked.id));
+  for (const r of rows) {
+    const list = out.get(r.routineId);
+    if (list) list.push(r);
+    else out.set(r.routineId, [r]);
+  }
   return out;
 }
 
@@ -462,13 +488,14 @@ async function visiblyRunning(
   viewer: { workspaceId: string; userId: string },
   ids: string[],
 ): Promise<Set<string>> {
-  if (ids.length === 0) return new Set();
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return new Set();
   const rows = await db
     .selectDistinct({ routineId: routineExecutions.routineId })
     .from(routineExecutions)
     .where(
       and(
-        inArray(routineExecutions.routineId, ids),
+        inArray(routineExecutions.routineId, uniqueIds),
         eq(routineExecutions.status, "running"),
         sql`(${routineExecutions.trigger} is distinct from 'test' or ${routineExecutions.channelId} is not null)`,
         visibleRunsSql(db, viewer),
@@ -477,27 +504,37 @@ async function visiblyRunning(
   return new Set(rows.map((r) => r.routineId));
 }
 
-async function withMailStatus(db: Db, rows: RoutineRow[]): Promise<Map<string, RoutineTrigger[]>> {
-  const ids = rows.flatMap((r) => {
-    const t = emailTrigger(triggersOf(r));
-    return t ? [t.accountId] : [];
-  });
+async function withMailStatus(
+  db: Db,
+  rows: RoutineRow[],
+  parsedTriggers?: ReadonlyMap<string, RoutineTrigger[]>,
+): Promise<Map<string, RoutineTrigger[]>> {
+  const triggerMap = parsedTriggers ?? new Map(rows.map((r) => [r.id, triggersOf(r)]));
+  const idSet = new Set<string>();
+  for (const row of rows) {
+    const t = emailTrigger(triggerMap.get(row.id) ?? triggersOf(row));
+    if (t) idSet.add(t.accountId);
+  }
+  const ids = [...idSet];
   const accounts = ids.length
     ? await db
         .select({ id: mailConnections.id, status: mailConnections.status })
         .from(mailConnections)
         .where(inArray(mailConnections.id, ids))
     : [];
+  const accountStatus = new Map(accounts.map((a) => [a.id, a.status]));
   const out = new Map<string, RoutineTrigger[]>();
-  for (const row of rows)
+  for (const row of rows) {
+    const list = triggerMap.get(row.id) ?? triggersOf(row);
     out.set(
       row.id,
-      triggersOf(row).map((t) => {
+      list.map((t) => {
         if (t.kind !== "email") return t;
-        const status = accounts.find((a) => a.id === t.accountId)?.status;
+        const status = accountStatus.get(t.accountId);
         return { ...t, status: status === "active" ? "active" : status ? "reauth_required" : "disconnected" };
       }),
     );
+  }
   return out;
 }
 
@@ -567,6 +604,117 @@ export async function stopsRoutine(
   return !!row.sectorId && (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead";
 }
 
+/** Preloaded channel readability and sector roles for batching routine ACL checks in O(1) queries. */
+export interface RoutineAccess {
+  readableChannels: ReadonlySet<string>;
+  sectorRoles: ReadonlyMap<string, SectorMemberRole>;
+}
+
+const EMPTY_ROUTINE_ACCESS: RoutineAccess = {
+  readableChannels: new Set(),
+  sectorRoles: new Map(),
+};
+
+export interface RoutineAccessSubject {
+  row: Pick<RoutineRow, "createdBy" | "sectorId">;
+  targets: readonly StoredTarget[];
+}
+
+/**
+ * Preloads channel readability and sector membership roles for a batch of routines (and any targets to check,
+ * such as published targets, draft targets, or version targets) in at most 2 queries.
+ */
+export async function loadRoutineAccess(
+  db: Db,
+  me: WorkspaceMember,
+  subjects: readonly RoutineAccessSubject[],
+): Promise<RoutineAccess> {
+  const channelIds = new Set<string>();
+  const sectorIds = new Set<string>();
+  const configures = can(me.role, "configure");
+  for (const { row, targets } of subjects) {
+    if (!configures && row.sectorId) sectorIds.add(row.sectorId);
+    if (row.createdBy !== me.userId) {
+      for (const target of targets) {
+        if (target.kind === "channel") channelIds.add(target.channelId);
+      }
+    }
+  }
+  const [channelRows, sectorRows] = await Promise.all([
+    channelIds.size
+      ? db
+          .select({ id: channels.id })
+          .from(channels)
+          .where(
+            and(
+              eq(channels.workspaceId, me.workspaceId),
+              inArray(channels.id, [...channelIds]),
+              or(
+                and(eq(channels.kind, "channel"), eq(channels.visibility, "public")),
+                sql`${channels.id} in (
+                  select ${channelMemberships.channelId} from ${channelMemberships}
+                  where ${channelMemberships.memberType} = 'person' and ${channelMemberships.memberId} = ${me.userId}
+                )`,
+              ),
+            ),
+          )
+      : Promise.resolve([]),
+    sectorIds.size
+      ? db
+          .select({ sectorId: sectorMembers.sectorId, role: sectorMembers.role })
+          .from(sectorMembers)
+          .where(
+            and(
+              eq(sectorMembers.workspaceId, me.workspaceId),
+              eq(sectorMembers.userId, me.userId),
+              inArray(sectorMembers.sectorId, [...sectorIds]),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+  return {
+    readableChannels: new Set(channelRows.map((c) => c.id)),
+    sectorRoles: new Map(sectorRows.map((s) => [s.sectorId, s.role])),
+  };
+}
+
+/** `editsRoutine`, evaluated synchronously against preloaded `RoutineAccess`. */
+export function editsRoutineWithAccess(
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+  access: RoutineAccess,
+): boolean {
+  return canEditRoutine(me, row, !!row.sectorId && access.sectorRoles.get(row.sectorId) === "lead");
+}
+
+/** `canSeeRoutine`, evaluated synchronously against preloaded `RoutineAccess`. */
+export function canSeeRoutineWithAccess(
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+  target: StoredTarget,
+  access: RoutineAccess,
+): boolean {
+  const inSector = !!row.sectorId && access.sectorRoles.has(row.sectorId);
+  if (
+    row.createdBy === me.userId &&
+    (!row.sectorId || target.kind !== "process" || can(me.role, "configure") || inSector)
+  )
+    return true;
+  if (target.kind === "process") return can(me.role, "configure") || inSector;
+  if (target.kind === "channel") return access.readableChannels.has(target.channelId);
+  return target.kind === "file" || target.kind === "debate";
+}
+
+/** `readsContent`, evaluated synchronously against preloaded `RoutineAccess`. */
+export function readsContentWithAccess(
+  me: WorkspaceMember,
+  row: Pick<RoutineRow, "createdBy" | "sectorId">,
+  target: StoredTarget,
+  access: RoutineAccess,
+): boolean {
+  return editsRoutineWithAccess(me, row, access) && canSeeRoutineWithAccess(me, row, target, access);
+}
+
 /**
  * The routines as the person sees them: their recent runs only as far as `visibleRunsSql` lets, and the draft only
  * for whoever may change the routine.
@@ -575,34 +723,49 @@ export async function toRoutines(
   deps: AppDeps,
   viewer: WorkspaceMember,
   rows: RoutineRow[],
+  access?: RoutineAccess,
 ): Promise<Routine[]> {
-  const byRoutine = await recentFires(
-    deps.db,
-    viewer,
-    rows.map((r) => r.id),
-    deps.now(),
-  );
-  const triggers = await withMailStatus(deps.db, rows);
-  const drafts = new Map<string, StoredDraft>();
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+  const parsedTriggers = new Map<string, RoutineTrigger[]>();
+  const parsedTargets = new Map<string, StoredTarget>();
+  const parsedDrafts = new Map<string, StoredDraft>();
   for (const row of rows) {
+    parsedTriggers.set(row.id, triggersOf(row));
+    parsedTargets.set(row.id, storedTargetOf(row));
     const d = draftOf(row);
-    if (d && (await readsContent(deps, viewer, row, d.target))) drafts.set(row.id, d);
+    if (d) parsedDrafts.set(row.id, d);
   }
-  const running = await visiblyRunning(
-    deps.db,
-    viewer,
-    rows.map((r) => r.id),
-  );
+  const [byRoutine, triggers, running, resolvedAccess] = await Promise.all([
+    recentFires(deps.db, viewer, ids, deps.now()),
+    withMailStatus(deps.db, rows, parsedTriggers),
+    visiblyRunning(deps.db, viewer, ids),
+    access
+      ? Promise.resolve(access)
+      : parsedDrafts.size > 0
+        ? loadRoutineAccess(
+            deps.db,
+            viewer,
+            rows.flatMap((row) => {
+              const d = parsedDrafts.get(row.id);
+              return d ? [{ row, targets: [d.target] }] : [];
+            }),
+          )
+        : Promise.resolve(EMPTY_ROUTINE_ACCESS),
+  ]);
   return rows.map((row) => {
     const recent = (byRoutine.get(row.id) ?? []).map((r) => ({ at: r.at.toISOString(), status: r.status }));
-    const list = triggers.get(row.id) ?? triggersOf(row);
-    const draft = drafts.get(row.id);
+    const list = triggers.get(row.id) ?? parsedTriggers.get(row.id) ?? triggersOf(row);
+    const rawDraft = parsedDrafts.get(row.id);
+    const draft =
+      rawDraft && readsContentWithAccess(viewer, row, rawDraft.target, resolvedAccess) ? rawDraft : null;
+    const target = parsedTargets.get(row.id) ?? storedTargetOf(row);
     return {
       id: row.id,
       name: row.name,
       prompt: row.prompt,
       agentId: row.agentId,
-      target: contractView({ target: storedTargetOf(row) }).target,
+      target: contractView({ target }).target,
       trigger: list[0] ?? triggerOf(row),
       triggers: list,
       policy: policyOf(row),
@@ -615,7 +778,10 @@ export async function toRoutines(
       nextFireAt: row.active ? (row.nextFireAt?.toISOString() ?? null) : null,
       lastRun: recent[0] ?? null,
       recentFires: recent,
-      webhookUrl: webhookUrl(deps, row),
+      webhookUrl:
+        hasWebhook(list) && row.hookId
+          ? `${deps.config.publicUrl}/api/v1/hooks/routines/${row.hookId}`
+          : null,
       webhookHasSecret: !!row.webhookSecret,
       createdBy: row.createdBy,
       createdAt: row.createdAt.toISOString(),
