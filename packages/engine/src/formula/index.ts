@@ -534,8 +534,8 @@ function readPropValue(
     }
     case "multi_select": {
       const ids = v as string[];
-      if (!ids.length) return [];
-      if (index) {
+      if (index && Array.isArray(ids)) {
+        if (!ids.length) return [];
         if (ids.length === 1) return [index.optionName(def, ids[0] as string)];
         const optMap = index.optionsMap(def);
         if (!optMap) return [...ids];

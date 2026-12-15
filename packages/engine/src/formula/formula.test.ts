@@ -702,6 +702,33 @@ describe("indexed prop and option resolution", () => {
       "RenamedAlpha:RenamedStatus,Beta:RenamedStatus,t_unknown:RenamedStatus",
     );
   });
+
+  test("multi_select fast path rejects non-array prototype values like constructor", () => {
+    const defs: PropDef[] = [
+      { id: "constructor", name: "Constructor", type: "multi_select", options: [{ id: "a", name: "A" }] },
+      { id: "f_len", name: "Len", type: "formula", formula: { expression: 'length(prop("constructor"))' } },
+      {
+        id: "f_empty",
+        name: "Empty",
+        type: "formula",
+        formula: { expression: 'empty(prop("constructor"))' },
+      },
+    ];
+    const plan = planFormulas(defs);
+    const lenOnly = evaluateRow(
+      planFormulas([defs[0] as PropDef, defs[1] as PropDef]),
+      [defs[0] as PropDef, defs[1] as PropDef],
+      row({}),
+      { now: NOW },
+    );
+    expect(lenOnly.computed.f_len).toEqual({ err: "internal" });
+    expect(lenOnly.steps).toBe(2);
+
+    const both = evaluateRow(plan, defs, row({}), { now: NOW });
+    expect(both.computed.f_len).toEqual({ err: "internal" });
+    expect(both.computed.f_empty).toEqual({ err: "internal" });
+    expect(both.steps).toBe(4);
+  });
 });
 
 describe("people and row", () => {
