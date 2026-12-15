@@ -8,6 +8,7 @@ import { BarChart3, Download, Plus, Table2, Trash2 } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { ScreenError, ScreenLoading } from "../../../app/screens.tsx";
+import { numberFormat } from "../../../i18n/format.ts";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useActorName } from "../shared.tsx";
 import {
@@ -222,10 +223,12 @@ function useLoadedDataset(
   return { status: state.status, base: state.base, data: state.data, error: state.error };
 }
 
+const BI_NUMBER: Intl.NumberFormatOptions = { maximumFractionDigits: 2 };
+
 function formatCell(value: BiValue | undefined, locale: string, emptyLabel: string): string {
   if (value === null || value === undefined || value === "") return emptyLabel;
   if (typeof value === "number") {
-    return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value);
+    return numberFormat(locale, BI_NUMBER).format(value);
   }
   if (typeof value === "boolean") return value ? "true" : "false";
   return value;

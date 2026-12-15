@@ -18,6 +18,7 @@ import { previewFormula } from "@vanr/engine/formula";
 import { rewritePropRefs } from "@vanr/engine/formula/syntax";
 import { parseIso, typeName } from "@vanr/engine/formula/values";
 import type { PropDef } from "@vanr/engine/props";
+import { dateTimeFormat, numberFormat } from "../../../i18n/format.ts";
 
 export type Names = (actor: ActorRef) => string;
 
@@ -129,31 +130,50 @@ export function actorsOf(def: BasePropDef, row: BaseRow): ActorRef[] {
   return each.every(isActor) ? each : [];
 }
 
+const PERCENT: Intl.NumberFormatOptions = { style: "percent", maximumFractionDigits: 2 };
+const CURRENCY_BRL: Intl.NumberFormatOptions = { style: "currency", currency: "BRL" };
+const CURRENCY_USD: Intl.NumberFormatOptions = { style: "currency", currency: "USD" };
+const PLAIN_NUMBER: Intl.NumberFormatOptions = { maximumFractionDigits: 10 };
+
 export function formatNumber(n: number, format: BasePropDef["numberFormat"], locale: string): string {
   switch (format) {
     case "percent":
-      return new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }).format(n);
+      return numberFormat(locale, PERCENT).format(n);
     case "currency_brl":
-      return new Intl.NumberFormat(locale, { style: "currency", currency: "BRL" }).format(n);
+      return numberFormat(locale, CURRENCY_BRL).format(n);
     case "currency_usd":
-      return new Intl.NumberFormat(locale, { style: "currency", currency: "USD" }).format(n);
+      return numberFormat(locale, CURRENCY_USD).format(n);
     default:
-      return new Intl.NumberFormat(locale, { maximumFractionDigits: 10 }).format(n);
+      return numberFormat(locale, PLAIN_NUMBER).format(n);
   }
 }
+
+const DAY_UTC: Intl.DateTimeFormatOptions = {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+};
+const DAY_LOCAL: Intl.DateTimeFormatOptions = {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+};
+const DAY_LOCAL_TIME: Intl.DateTimeFormatOptions = {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+};
 
 /** A day ("2026-11-01") or an instant, in the interface language; a day never moves with the time zone. */
 export function formatDay(iso: string, locale: string, withTime = false): string {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(iso);
   const date = new Date(day ? `${iso}T12:00:00Z` : iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat(locale, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    ...(withTime && !day ? { hour: "2-digit", minute: "2-digit" } : {}),
-    ...(day ? { timeZone: "UTC" } : {}),
-  }).format(date);
+  const options = day ? DAY_UTC : withTime ? DAY_LOCAL_TIME : DAY_LOCAL;
+  return dateTimeFormat(locale, options).format(date);
 }
 
 /** The text of a computed value: a number, a date, a person, or a list of them. */

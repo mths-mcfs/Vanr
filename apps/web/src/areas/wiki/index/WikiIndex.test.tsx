@@ -390,4 +390,74 @@ describe("the wiki index", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Write the first page" })).toBeDefined();
   });
+
+  test("virtualizes folders and pages when the scroller has height, falls back to all rows when height is 0, and shares one timer", async () => {
+    const buildServer = () => {
+      const server = newServer();
+      const latest = Math.max(...server.wiki.pages.map((page) => Date.parse(page.versions.at(-1)?.at ?? "")));
+      for (let i = 1; i <= 80; i += 1) {
+        const folder = i <= 40 ? "Alpha" : "Beta";
+        const title = `Bulk page ${String(i).padStart(2, "0")}`;
+        server.wiki.pages.push({
+          workspaceId: "workspace_birchwood",
+          slug: `bulk-page-${i}`,
+          title,
+          folder,
+          tags: [],
+          altTitles: [],
+          props: {},
+          pinned: false,
+          locked: false,
+          deletedAt: null,
+          deletedBy: null,
+          versions: [
+            {
+              version: 1,
+              title,
+              body: "Text.",
+              author: { type: "person", id: "usr_ana" },
+              at: new Date(latest + i * 60_000).toISOString(),
+              note: null,
+            },
+          ],
+        });
+      }
+      return server;
+    };
+
+    // clientHeight === 0 (default Happy DOM): every page and folder mounts unchanged, sharing one clock timer.
+    const unvirtualized = await renderApp({ path: PATH, signedInAs: "usr_ana", server: buildServer() });
+    const fullNav = await tree();
+    expect(within(fullNav).getAllByRole("link")).toHaveLength(84);
+    expect(within(fullNav).getAllByRole("button")).toHaveLength(3); // Alpha, Beta, Print
+    expect(unvirtualized.clock.pending().filter((ms) => ms === 60_000)).toHaveLength(1);
+    unvirtualized.unmount();
+
+    // Measurable scroller height: mounts only a bounded slice and updates cleanly when collapsing a folder.
+    const origDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        return this.id === "content" ? 400 : 0;
+      },
+    });
+    try {
+      const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server: buildServer() });
+      const nav = await tree();
+      const mountedLinks = within(nav).getAllByRole("link");
+      expect(mountedLinks.length).toBeGreaterThan(0);
+      expect(mountedLinks.length).toBeLessThan(40);
+      expect(within(nav).getByRole("button", { name: /Alpha/ })).toBeDefined();
+      expect(app.clock.pending().filter((ms) => ms === 60_000)).toHaveLength(1);
+
+      // Collapsing Alpha removes its 40 child pages and immediately reveals Beta in the visible window.
+      await app.user.click(within(nav).getByRole("button", { name: /Alpha/ }));
+      expect(within(nav).getByRole("button", { name: /Beta/ })).toBeDefined();
+      expect(within(nav).queryByRole("link", { name: /Bulk page 01/ })).toBeNull();
+      expect(within(nav).getByRole("link", { name: /Bulk page 41/ })).toBeDefined();
+    } finally {
+      if (origDesc) Object.defineProperty(HTMLElement.prototype, "clientHeight", origDesc);
+      else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+  });
 });

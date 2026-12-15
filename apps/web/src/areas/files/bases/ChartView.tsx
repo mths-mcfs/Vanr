@@ -19,6 +19,7 @@ import {
   YAxis,
 } from "recharts";
 import { ScreenError, ScreenLoading } from "../../../app/screens.tsx";
+import { numberFormat as cachedNumberFormat } from "../../../i18n/format.ts";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { useTotals } from "./data.ts";
 import { type Chart, chartReady, formatDay, formatNumber, optionName } from "./model.ts";
@@ -78,7 +79,7 @@ export default function ChartView({
   const numberFormat = chart.y?.numberFormat ?? "plain";
   const format = (n: number) =>
     chart.agg === "avg" && numberFormat === "plain"
-      ? new Intl.NumberFormat(context.locale, AVERAGE).format(n)
+      ? cachedNumberFormat(context.locale, AVERAGE).format(n)
       : formatNumber(n, numberFormat, context.locale);
   const groupName = (key: string | null): string => {
     const { x } = chart;

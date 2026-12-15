@@ -1,7 +1,8 @@
 // Relative dates in the interface language ("3 hours ago", "in 2 days"), kept current with the app's
 // clock. Every area that shows when something happened uses these.
-import { useEffect, useState } from "react";
-import { useClock } from "../platform/clock.tsx";
+import { useSyncExternalStore } from "react";
+import { type Clock, useClock } from "../platform/clock.tsx";
+import { relativeTimeFormat } from "./format.ts";
 import { useLocale } from "./react.tsx";
 
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
@@ -13,10 +14,12 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ["minute", 60_000],
 ];
 
+const RELATIVE_OPTIONS: Intl.RelativeTimeFormatOptions = { numeric: "auto" };
+
 /** "3 hours ago", "in 2 days": the distance from now in the largest unit that fits. */
 export function relativeTime(iso: string, now: number, locale: string): string {
   const delta = Date.parse(iso) - now;
-  const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  const format = relativeTimeFormat(locale, RELATIVE_OPTIONS);
   for (const [unit, ms] of UNITS) {
     if (Math.abs(delta) >= ms) return format.format(Math.round(delta / ms), unit);
   }
@@ -26,21 +29,58 @@ export function relativeTime(iso: string, now: number, locale: string): string {
 /** How often relative times are worked out again: their smallest unit is the minute. */
 const RELATIVE_TICK_MS = 60_000;
 
+type Ticker = {
+  tick: number;
+  listeners: Set<() => void>;
+  cancel: (() => void) | null;
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+};
+
+const tickers = new WeakMap<Clock, Ticker>();
+
+/** One shared 60s ticker per Clock: starts on first subscriber, stops when the last unmounts. */
+function tickerFor(clock: Clock): Ticker {
+  const existing = tickers.get(clock);
+  if (existing !== undefined) return existing;
+
+  const ticker: Ticker = {
+    tick: 0,
+    listeners: new Set(),
+    cancel: null,
+    subscribe: (listener) => {
+      ticker.listeners.add(listener);
+      if (ticker.cancel === null) schedule();
+      return () => {
+        ticker.listeners.delete(listener);
+        if (ticker.listeners.size === 0 && ticker.cancel !== null) {
+          ticker.cancel();
+          ticker.cancel = null;
+        }
+      };
+    },
+    getSnapshot: () => ticker.tick,
+  };
+
+  const schedule = () => {
+    ticker.cancel = clock.setTimer(() => {
+      ticker.cancel = null;
+      if (ticker.listeners.size === 0) return;
+      ticker.tick += 1;
+      schedule();
+      for (const notify of [...ticker.listeners]) notify();
+    }, RELATIVE_TICK_MS);
+  };
+
+  tickers.set(clock, ticker);
+  return ticker;
+}
+
 /** The relative time of a date, kept current with the app's clock. */
 export function useRelativeTime(): (iso: string) => string {
   const { locale } = useLocale();
   const clock = useClock();
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    let cancel = () => {};
-    const schedule = () => {
-      cancel = clock.setTimer(() => {
-        setTick((tick) => tick + 1);
-        schedule();
-      }, RELATIVE_TICK_MS);
-    };
-    schedule();
-    return () => cancel();
-  }, [clock]);
+  const ticker = tickerFor(clock);
+  useSyncExternalStore(ticker.subscribe, ticker.getSnapshot, ticker.getSnapshot);
   return (iso) => relativeTime(iso, clock.now(), locale);
 }
