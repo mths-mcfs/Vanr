@@ -417,15 +417,23 @@ export const routineVersions = pgTable(
  * execution's plus the hash of the tool and payload. A second attempt with the same effect does not redo
  * it; it gets the stored result (or "maybe already done" if the first one died midway).
  */
-export const effectKeys = pgTable("effect_keys", {
-  key: text("key").primaryKey(),
-  workspaceId: workspace(),
-  tool: text("tool").notNull(),
-  runId: text("run_id"),
-  status: text("status", { enum: ["pending", "done", "failed"] }).notNull(),
-  output: jsonb("output").$type<{ content: string; isError: boolean }>(),
-  createdAt: createdAt(),
-});
+export const effectKeys = pgTable(
+  "effect_keys",
+  {
+    key: text("key").primaryKey(),
+    workspaceId: workspace(),
+    tool: text("tool").notNull(),
+    runId: text("run_id"),
+    status: text("status", { enum: ["pending", "done", "failed"] }).notNull(),
+    output: jsonb("output").$type<{ content: string; isError: boolean }>(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("effect_keys_debate_concluded_pending_idx")
+      .on(t.key)
+      .where(sql`tool = 'debate.concluded' and status = 'pending'`),
+  ],
+);
 
 // ---- Calendar ----
 
@@ -730,6 +738,7 @@ export const notifications = pgTable(
     index("notifications_user_idx").on(t.workspaceId, t.userId, t.updatedAt),
     index("notifications_waiting_idx").on(t.id).where(sql`${t.waiting}`),
     index("notifications_remind_idx").on(t.remindAt).where(sql`${t.remindAt} is not null`),
+    index("notifications_muted_idx").on(t.mutedUntil).where(sql`muted_until is not null and done_at is null`),
   ],
 );
 

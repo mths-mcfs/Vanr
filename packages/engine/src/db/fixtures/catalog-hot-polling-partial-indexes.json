@@ -1,0 +1,54 @@
+{
+  "indexes": [
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_open_expires_idx",
+      "definition": "CREATE INDEX browser_interventions_open_expires_idx ON public.browser_interventions USING btree (expires_at) WHERE (status = ANY (ARRAY['active'::text, 'pending'::text]))"
+    },
+    {
+      "table": "debates",
+      "name": "debates_open_deadline_idx",
+      "definition": "CREATE INDEX debates_open_deadline_idx ON public.debates USING btree (deadline) WHERE (status = 'open'::text)"
+    },
+    {
+      "table": "effect_keys",
+      "name": "effect_keys_debate_concluded_pending_idx",
+      "definition": "CREATE INDEX effect_keys_debate_concluded_pending_idx ON public.effect_keys USING btree (key) WHERE ((tool = 'debate.concluded'::text) AND (status = 'pending'::text))"
+    },
+    {
+      "table": "memories",
+      "name": "memories_origin_message_idx",
+      "definition": "CREATE INDEX memories_origin_message_idx ON public.memories USING btree (origin_message_id) WHERE ((scope = 'agent'::text) AND (archived = false))"
+    },
+    {
+      "table": "messages",
+      "name": "messages_effects_pending_agent_idx",
+      "definition": "CREATE INDEX messages_effects_pending_agent_idx ON public.messages USING btree (created_at) WHERE ((effects_pending = true) AND (author_kind = 'agent'::text) AND (deleted_at IS NULL))"
+    },
+    {
+      "table": "notifications",
+      "name": "notifications_muted_idx",
+      "definition": "CREATE INDEX notifications_muted_idx ON public.notifications USING btree (muted_until) WHERE ((muted_until IS NOT NULL) AND (done_at IS NULL))"
+    },
+    {
+      "table": "questions",
+      "name": "questions_open_created_idx",
+      "definition": "CREATE INDEX questions_open_created_idx ON public.questions USING btree (created_at) WHERE (status = 'open'::text)"
+    },
+    {
+      "table": "reversible_actions",
+      "name": "reversible_actions_outbox_idx",
+      "definition": "CREATE INDEX reversible_actions_outbox_idx ON public.reversible_actions USING btree (((params ->> 'outboxId'::text))) WHERE ((target ->> 'type'::text) = 'outbox'::text)"
+    },
+    {
+      "table": "search_chunks",
+      "name": "search_chunks_embed_id_idx",
+      "definition": "CREATE INDEX search_chunks_embed_id_idx ON public.search_chunks USING btree (id) WHERE (embed_state = ANY (ARRAY['pending'::text, 'working'::text]))"
+    },
+    {
+      "table": "secret_prompts",
+      "name": "secret_prompts_pending_expires_idx",
+      "definition": "CREATE INDEX secret_prompts_pending_expires_idx ON public.secret_prompts USING btree (expires_at) WHERE (status = 'pending'::text)"
+    }
+  ]
+}

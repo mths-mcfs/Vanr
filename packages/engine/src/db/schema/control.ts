@@ -265,7 +265,10 @@ export const questions = pgTable(
     createdAt: createdAt(),
     answeredAt: ts("answered_at"),
   },
-  (t) => [index("questions_workspace_idx").on(t.workspaceId, t.createdAt)],
+  (t) => [
+    index("questions_workspace_idx").on(t.workspaceId, t.createdAt),
+    index("questions_open_created_idx").on(t.createdAt).where(sql`status = 'open'`),
+  ],
 );
 
 /** Something the agent changed outside the conversation that can be undone for a while. */
@@ -292,6 +295,9 @@ export const reversibleActions = pgTable(
   (t) => [
     index("reversible_actions_message_idx").on(t.messageId),
     index("reversible_actions_run_idx").on(t.runId),
+    index("reversible_actions_outbox_idx")
+      .on(sql`(${t.params}->>'outboxId')`)
+      .where(sql`target->>'type' = 'outbox'`),
   ],
 );
 

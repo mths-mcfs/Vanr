@@ -372,6 +372,7 @@ export const secretPrompts = pgTable(
   },
   (t) => [
     index("secret_prompts_agent_idx").on(t.agentId),
+    index("secret_prompts_pending_expires_idx").on(t.expiresAt).where(sql`status = 'pending'`),
     foreignKey({
       name: "secret_prompts_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
@@ -454,6 +455,9 @@ export const browserInterventions = pgTable(
   },
   (t) => [
     index("browser_interventions_agent_idx").on(t.agentId),
+    index("browser_interventions_open_expires_idx")
+      .on(t.expiresAt)
+      .where(sql`status in ('active', 'pending')`),
     foreignKey({
       name: "browser_interventions_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],

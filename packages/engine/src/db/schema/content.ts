@@ -572,6 +572,7 @@ export const debates = pgTable(
   },
   (t) => [
     index("debates_workspace_idx").on(t.workspaceId, t.updatedAt),
+    index("debates_open_deadline_idx").on(t.deadline).where(sql`status = 'open'`),
     index("debates_durable_start_intent_idx")
       .on(t.durableStartIntentAt)
       .where(sql`status = 'open' and durable_start_intent_at is not null`),
