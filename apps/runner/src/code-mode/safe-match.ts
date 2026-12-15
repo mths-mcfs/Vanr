@@ -882,6 +882,7 @@ function anchorPasses(anchor: AnchorKind, line: string, pos: number): boolean {
 }
 
 export interface SafeRegexMatcher {
+  readonly stateCount: number;
   test(line: string): boolean;
   /** Runs the NFA in bounded chunks, calling `checkLive()` and yielding via `setImmediate` so long lines never stall cancellation/deadline handlers. */
   testAsync(line: string, checkLive: () => void): Promise<boolean>;
@@ -893,6 +894,7 @@ const NFA_CHECK_STEP_BUDGET = 8_192;
 const NFA_YIELD_MS = 5;
 const MAX_PREFILTER_ALTS = 16;
 const MAX_PREFILTER_REPEAT = 32;
+const MAX_PREFILTER_LITERAL_CHARS = 128;
 
 interface LiteralInfo {
   readonly exact: string | null;
@@ -987,18 +989,15 @@ function compileRegexPrefilter(ast: RegexAst, caseSensitive: boolean): ((text: s
         }
         const b = extract(node.body);
         if (b.exact !== null) {
-          if (node.max === node.min) {
-            const rep = b.exact.repeat(node.min);
-            return {
-              exact: rep,
-              prefix: rep,
-              suffix: rep,
-              anyOf: rep.length > 0 ? [rep] : null,
-            };
+          if (b.exact.length === 0) {
+            return { exact: "", prefix: "", suffix: "", anyOf: null };
           }
-          const rep = b.exact.repeat(Math.min(node.min, MAX_PREFILTER_REPEAT));
+          const maxReps = Math.max(1, Math.floor(MAX_PREFILTER_LITERAL_CHARS / b.exact.length));
+          const repCount = Math.min(node.min, MAX_PREFILTER_REPEAT, maxReps);
+          const rep = b.exact.repeat(repCount);
+          const exact = node.max === node.min && repCount === node.min ? rep : null;
           return {
-            exact: null,
+            exact,
             prefix: rep,
             suffix: rep,
             anyOf: rep.length > 0 ? [rep] : null,
@@ -1082,8 +1081,8 @@ function yieldOnce(): Promise<void> {
  */
 export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean): SafeRegexMatcher {
   const ast = new RegexParser(pattern, caseSensitive).parse();
-  const prefilter = compileRegexPrefilter(ast, caseSensitive);
   const { states, start } = buildNfa(ast);
+  const prefilter = compileRegexPrefilter(ast, caseSensitive);
   const stateCount = states.length;
   const vis = new Int32Array(stateCount);
   let gen = 0;
@@ -1201,7 +1200,7 @@ export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean)
     return false;
   };
 
-  return { test, testAsync, mayMatchText };
+  return { stateCount, test, testAsync, mayMatchText };
 }
 
 /**

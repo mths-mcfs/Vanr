@@ -2574,4 +2574,76 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+  test("R2 S1/S2: nested huge quantifiers reject before prefilter expansion and heavy short-line regex grep yields/times out on deadline", async () => {
+    // S1: 3 nested `{100}` quantifiers must hit the 1,024-state NFA cap before prefilter string expansion.
+    const repeatSpy = spyOn(String.prototype, "repeat");
+    try {
+      const t0 = performance.now();
+      expect(() => compileSafeRegexMatcher("((a{100}){100}){100}", true)).toThrow(/exceeds 1024 NFA states/);
+      expect(performance.now() - t0).toBeLessThan(100);
+      expect(repeatSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      repeatSpy.mockRestore();
+    }
+
+    // S2: 32 x 2,048 'a' lines with `[a-z]{64}[0-9]` must let a 5ms timer fire and time out on deadline.
+    const { ctx, root } = makeEnv();
+    writeFileSync(
+      join(root, "heavy-short.txt"),
+      `${Array.from({ length: 32 }, () => "a".repeat(2_048)).join("\n")}\n`,
+    );
+    writeFileSync(
+      join(root, "medium-short.txt"),
+      `${Array.from({ length: 48 }, () => "a".repeat(500)).join("\n")}\n`,
+    );
+    const scratch = mkdtempSync(join(tmpdir(), "cm-w3a5-r2-s2-"));
+    try {
+      let timerFired = false;
+      const timer = setTimeout(() => {
+        timerFired = true;
+      }, 5);
+      try {
+        const host = new RunnerCodeHost({
+          ctx,
+          policy: AUTO_SANDBOXED,
+          scratchDir: scratch,
+          deadlineMs: Date.now() + 20,
+          masks: () => [],
+        });
+        const reply = await host.dispatch(
+          "grep",
+          { pattern: "[a-z]{64}[0-9]", path: "heavy-short.txt", regex: true },
+          new AbortController().signal,
+        );
+        expect(reply).toMatchObject({ ok: false, error: { code: "timeout" } });
+        expect(timerFired).toBe(true);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      // Cumulative work-budget path (sync lines with `lineWork <= GREP_SYNC_NFA_WORK_LIMIT`) also yields and cancels.
+      const abortCtrl = new AbortController();
+      const abortTimer = setTimeout(() => abortCtrl.abort(), 5);
+      try {
+        const host = new RunnerCodeHost({
+          ctx,
+          policy: AUTO_SANDBOXED,
+          scratchDir: scratch,
+          deadlineMs: Date.now() + 10_000,
+          masks: () => [],
+        });
+        const reply = await host.dispatch(
+          "grep",
+          { pattern: "[a-z]{64}[0-9]", path: "medium-short.txt", regex: true },
+          abortCtrl.signal,
+        );
+        expect(reply).toMatchObject({ ok: false, error: { code: "cancelled" } });
+      } finally {
+        clearTimeout(abortTimer);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
 });

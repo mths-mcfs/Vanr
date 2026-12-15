@@ -73,6 +73,8 @@ const GREP_DEFAULT_MATCHES = 100;
 const GREP_MAX_MATCHES = 500;
 const GREP_LINE_MAX_CHARS = 500;
 const GREP_SYNC_LINE_MAX_CHARS = 2_048;
+const GREP_NFA_CHECK_WORK_BUDGET = 8_192;
+const GREP_SYNC_NFA_WORK_LIMIT = 65_536;
 const BASH_STDOUT_MAX = 64 * 1024;
 const BASH_STDERR_MAX = 32 * 1024;
 const BASH_KILL_GRACE_MS = 250;
@@ -1132,6 +1134,7 @@ export class RunnerCodeHost {
 
     const matches: { path: string; line: number; text: string }[] = [];
     let filesSearched = 0;
+    let nfaWork = 0;
 
     for (const file of candidates) {
       this.#assertLive(callSignal);
@@ -1185,23 +1188,39 @@ export class RunnerCodeHost {
 
       const lines = masked.split("\n");
       for (let i = 0; i < lines.length; i++) {
-        if (i % 64 === 0 && performance.now() - lastYield >= HOST_YIELD_MS) {
-          await yieldMacrotask();
-          lastYield = performance.now();
+        if (i % 64 === 0) {
           this.#assertLive(callSignal);
+          if (performance.now() - lastYield >= HOST_YIELD_MS) {
+            await yieldMacrotask();
+            lastYield = performance.now();
+            this.#assertLive(callSignal);
+          }
         }
         const line = lines[i] ?? "";
         let matched: boolean;
         if (regexMatcher !== null) {
-          if (line.length <= GREP_SYNC_LINE_MAX_CHARS) {
-            matched = regexMatcher.test(line);
-          } else {
+          if (!regexMatcher.mayMatchText(line)) continue;
+          const lineWork = (line.length + 1) * regexMatcher.stateCount;
+          if (line.length > GREP_SYNC_LINE_MAX_CHARS || lineWork > GREP_SYNC_NFA_WORK_LIMIT) {
+            this.#assertLive(callSignal);
             if (performance.now() - lastYield >= HOST_YIELD_MS) {
               await yieldMacrotask();
               lastYield = performance.now();
               this.#assertLive(callSignal);
             }
-            matched = regexMatcher.mayMatchText(line) ? await regexMatcher.testAsync(line, checkLive) : false;
+            matched = await regexMatcher.testAsync(line, checkLive);
+          } else {
+            nfaWork += lineWork;
+            if (nfaWork >= GREP_NFA_CHECK_WORK_BUDGET) {
+              nfaWork = 0;
+              this.#assertLive(callSignal);
+              if (performance.now() - lastYield >= HOST_YIELD_MS) {
+                await yieldMacrotask();
+                lastYield = performance.now();
+                this.#assertLive(callSignal);
+              }
+            }
+            matched = regexMatcher.test(line);
           }
         } else {
           matched = (args.caseSensitive ? line : line.toLowerCase()).includes(literalNeedle);
