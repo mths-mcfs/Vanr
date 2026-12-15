@@ -1,12 +1,14 @@
 // A conversation that stays right while things change under it: losing a private channel while it is
 // open, older pages kept current, a run that survives leaving and coming back, a clock that stops once
 // runs end, and what a run says while it consults or can't work.
-import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, spyOn, test } from "bun:test";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
+import * as composerMod from "./Composer.tsx";
 import { MessageItem } from "./Message.tsx";
+import { MessageLog } from "./MessageLog.tsx";
 
 const WS = "workspace_birchwood";
 const at = (minutes: number) => new Date(TEST_NOW.getTime() + minutes * 60_000).toISOString();
@@ -582,4 +584,195 @@ test("streaming run.text_delta updates do not re-render history MessageItems whi
   } finally {
     memoItem.type = originalType;
   }
+});
+
+describe("live run streaming isolation and delivery updates", () => {
+  test("channel streaming triggers 0 Composer/MessageLog renders and 0 reflows, while run start/end updates Composer delivery", async () => {
+    const composerSpy = spyOn(composerMod, "Composer");
+    const memoLog = MessageLog as unknown as { type: (...args: unknown[]) => unknown };
+    const origLog = memoLog.type;
+    let messageLogRenders = 0;
+    memoLog.type = function countedMessageLog(...args: unknown[]) {
+      messageLogRenders += 1;
+      return origLog.apply(this, args);
+    };
+    let rectCalls = 0;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+
+    try {
+      const server = newServer();
+      server.state.messages = [message({ id: "msg_ch_1", body: "Ready for review", createdAt: at(-5) })];
+      const app = await open("/channel/ch_general", "usr_ana", server);
+      const field = await screen.findByRole("textbox", { name: "Write in #general" });
+      fireEvent.change(field, { target: { value: "@scout check this" } });
+      // Before any run starts, no delivery selector is shown.
+      expect(screen.queryByRole("radio", { name: "After it finishes" })).toBeNull();
+
+      // Run starts in the channel -> liveAgents updates immediately and delivery options appear.
+      const base = { runId: "run_iso_ch", agentId: "agt_scout", channelId: "ch_general", threadId: null };
+      server.chat.startRun({
+        workspaceId: WS,
+        runId: "run_iso_ch",
+        agentId: "agt_scout",
+        channelId: "ch_general",
+        initiatedBy: "usr_ana",
+      });
+      await act(async () => {
+        server.emit(WS, { type: "run.status_changed", ...base, status: "running" }, "ch_general");
+      });
+      await screen.findByRole("region", { name: "Scout at work" });
+      const queueRadio = await screen.findByRole("radio", { name: "After it finishes" });
+      await app.user.click(queueRadio);
+
+      // Stream text, thinking, and tool deltas -> 0 Composer renders, 0 MessageLog renders, 0 layout reflows.
+      composerSpy.mockClear();
+      messageLogRenders = 0;
+      rectCalls = 0;
+      HTMLElement.prototype.getBoundingClientRect = function countedRect(...args) {
+        rectCalls += 1;
+        return origRect.apply(this, args);
+      };
+      for (let seq = 0; seq < 40; seq += 1) {
+        act(() => {
+          server.emit(WS, { type: "run.text_delta", ...base, seq, text: `chunk${seq} ` }, "ch_general");
+        });
+      }
+      act(() => {
+        server.emit(WS, { type: "run.thinking", ...base }, "ch_general");
+        server.emit(
+          WS,
+          { type: "run.tool_call", ...base, toolUseId: "tu_1", tool: "search", detail: "docs" },
+          "ch_general",
+        );
+      });
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+
+      expect(composerSpy.mock.calls.length).toBe(0);
+      expect(messageLogRenders).toBe(0);
+      expect(rectCalls).toBe(0);
+      expect(screen.getByRole("region", { name: "Scout at work" }).textContent).toContain("chunk39");
+
+      // Sending while the run is live attaches the selected delivery mode.
+      await app.user.click(screen.getByRole("button", { name: "Send after it finishes" }));
+      await waitFor(() =>
+        expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(1),
+      );
+      expect(server.calls.find((call) => call.method === "createChannelMessage")?.params.delivery).toBe(
+        "queue",
+      );
+
+      // Run ends -> liveAgents clears immediately, delivery selector disappears, next send omits delivery.
+      server.chat.endRun("run_iso_ch");
+      await act(async () => {
+        server.emit(WS, { type: "run.stopped", ...base }, "ch_general");
+      });
+      fireEvent.change(field, { target: { value: "@scout follow up" } });
+      await waitFor(() => expect(screen.queryByRole("radio", { name: "After it finishes" })).toBeNull());
+      await app.user.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() =>
+        expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(2),
+      );
+      const secondSend = server.calls.filter((call) => call.method === "createChannelMessage")[1];
+      expect(secondSend?.params.delivery).toBeUndefined();
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+      composerSpy.mockRestore();
+      memoLog.type = origLog;
+    }
+  });
+
+  test("thread streaming triggers 0 Composer/MessageItem renders, while run start/end updates thread Composer delivery", async () => {
+    const composerSpy = spyOn(composerMod, "Composer");
+    const memoItem = MessageItem as unknown as { type: (...args: unknown[]) => unknown };
+    const origItem = memoItem.type;
+    let messageItemRenders = 0;
+    memoItem.type = function countedThreadItem(...args: unknown[]) {
+      messageItemRenders += 1;
+      return origItem.apply(this, args);
+    };
+
+    try {
+      const server = newServer();
+      server.state.messages = [
+        message({ id: "msg_root", body: "Thread opener", replyCount: 1, createdAt: at(-10) }),
+        message({
+          id: "msg_reply_1",
+          body: "Scout joined this thread.",
+          author: { type: "agent", id: "agt_scout" },
+          threadId: "msg_root",
+          createdAt: at(-8),
+        }),
+      ];
+      server.chat.thread("msg_root", "usr_jonas", { title: "Streaming thread" });
+
+      const app = await open("/threads/msg_root", "usr_ana", server);
+      const panel = await screen.findByRole("region", { name: "Thread" });
+      await within(panel).findByText("Scout joined this thread.");
+      const field = within(panel).getByRole("textbox", { name: "Reply in the thread" });
+      fireEvent.change(field, { target: { value: "check progress" } });
+      expect(within(panel).queryByRole("radio", { name: "After it finishes" })).toBeNull();
+
+      // Run starts in this thread -> thread liveAgents updates immediately.
+      const base = {
+        runId: "run_iso_th",
+        agentId: "agt_scout",
+        channelId: "ch_general",
+        threadId: "msg_root",
+      };
+      server.chat.startRun({
+        workspaceId: WS,
+        runId: "run_iso_th",
+        agentId: "agt_scout",
+        channelId: "ch_general",
+        threadId: "msg_root",
+        initiatedBy: "usr_ana",
+      });
+      await act(async () => {
+        server.emit(WS, { type: "run.status_changed", ...base, status: "running" }, "ch_general");
+      });
+      await within(panel).findByRole("region", { name: "Scout at work" });
+      const queueRadio = await within(panel).findByRole("radio", { name: "After it finishes" });
+      await app.user.click(queueRadio);
+
+      // Stream deltas in the thread -> 0 Composer renders and 0 MessageItem renders.
+      composerSpy.mockClear();
+      messageItemRenders = 0;
+      for (let seq = 0; seq < 40; seq += 1) {
+        act(() => {
+          server.emit(WS, { type: "run.text_delta", ...base, seq, text: `ttok${seq} ` }, "ch_general");
+        });
+      }
+      expect(composerSpy.mock.calls.length).toBe(0);
+      expect(messageItemRenders).toBe(0);
+      expect(within(panel).getByRole("region", { name: "Scout at work" }).textContent).toContain("ttok39");
+
+      // Sending attaches delivery: "queue".
+      await app.user.click(within(panel).getByRole("button", { name: "Send after it finishes" }));
+      await waitFor(() =>
+        expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(1),
+      );
+      expect(server.calls.find((call) => call.method === "createChannelMessage")?.params.delivery).toBe(
+        "queue",
+      );
+
+      // Run ends -> thread liveAgents clears immediately, delivery selector disappears, next send omits delivery.
+      server.chat.endRun("run_iso_th");
+      await act(async () => {
+        server.emit(WS, { type: "run.completed", ...base, messageId: "msg_done" }, "ch_general");
+      });
+      fireEvent.change(field, { target: { value: "next question" } });
+      await waitFor(() =>
+        expect(within(panel).queryByRole("radio", { name: "After it finishes" })).toBeNull(),
+      );
+      await app.user.click(within(panel).getByRole("button", { name: "Send" }));
+      await waitFor(() =>
+        expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(2),
+      );
+      const secondSend = server.calls.filter((call) => call.method === "createChannelMessage")[1];
+      expect(secondSend?.params.delivery).toBeUndefined();
+    } finally {
+      composerSpy.mockRestore();
+      memoItem.type = origItem;
+    }
+  });
 });

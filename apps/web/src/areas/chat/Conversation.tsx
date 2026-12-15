@@ -9,7 +9,7 @@ import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/cli
 import type { Channel, Message } from "@vanr/contract";
 import { Button, Icon, Menu, MenuContent, MenuItem, MenuTrigger, Screen, Spinner } from "@vanr/ui";
 import { Lock, MoreHorizontal, Pin, Settings2, Users, WifiOff } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
@@ -25,15 +25,18 @@ import { Drafts } from "./Drafts.tsx";
 import {
   useFollowEnd,
   useForgetChannel,
+  useHasShowingRuns,
   useHistory,
+  useLiveAgents,
   useLiveRuns,
   useMarkRead,
   useTicker,
   useTypingPeople,
   useTypingSignal,
+  useWorkingRuns,
 } from "./hooks.ts";
 import { LiveRuns } from "./LiveRuns.tsx";
-import { LANDING_MS, type LiveRun, showing } from "./live.ts";
+import { LANDING_MS, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
 import { dayKey, MessageLog } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
@@ -52,6 +55,7 @@ const ThreadAddress = z.object({
 });
 const NO_THREAD: z.infer<typeof ThreadAddress> = {};
 const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
+const EMPTY_ANSWERS: ReadonlySet<string> = new Set();
 
 /** A message to bring on screen; `at` changes on every request, even for the same message. */
 type Focus = { id: string; at: number };
@@ -81,7 +85,7 @@ function DayLabel({ iso, now }: { iso: string; now: number }) {
 }
 
 /** Draws again at the next local midnight, so "today" and "yesterday" stay true in an idle conversation. */
-function useMidnight() {
+function useMidnight(): number {
   const clock = useClock();
   const [, setDay] = useState(0);
   const at = clock.now();
@@ -90,6 +94,36 @@ function useMidnight() {
     next.setHours(24, 0, 0, 0);
     return clock.setTimer(() => setDay((day) => day + 1), next.getTime() - at + 1);
   }, [at, clock]);
+  // Local noon stays constant all day (preserving memoization) and stays on yesterday across DST shifts.
+  const noon = new Date(at);
+  noon.setHours(12, 0, 0, 0);
+  return noon.getTime();
+}
+
+/** Subscribes to streaming run updates and the 1s elapsed ticker in isolation from History/MessageLog/Composer. */
+function ChannelLiveRuns({
+  workspaceId,
+  channelId,
+  answers,
+  scope,
+  shownApprovalIds,
+}: {
+  workspaceId: string;
+  channelId: string;
+  answers: ReadonlySet<string>;
+  scope: RefObject<HTMLDivElement | null>;
+  shownApprovalIds: ReadonlySet<string>;
+}) {
+  const { runs, active } = useLiveRuns(workspaceId, channelId);
+  // The clock ticks only while a run is live or has just ended: an idle conversation stays still.
+  const clockNow = useClock().now();
+  const moving = runs.some((run) => run.endedAt === null || clockNow - run.endedAt < LANDING_MS);
+  const now = useTicker(moving, 1000);
+  const live = showing(runs, answers, now);
+  const onCheck = useCallback(() => void active.refetch(), [active]);
+  return (
+    <LiveRuns runs={live} now={now} onCheck={onCheck} scope={scope} shownApprovalIds={shownApprovalIds} />
+  );
 }
 
 function TypingLine({ userIds }: { userIds: string[] }) {
@@ -181,7 +215,7 @@ function History({
   const describe = useErrorMessage("chat");
   const { workspaceId, channelId, me } = useConversation();
   const history = useHistory(workspaceId, channelId, me.userId);
-  const { runs, active } = useLiveRuns(workspaceId, channelId);
+  const liveAgents = useLiveAgents(workspaceId, channelId, null);
   const typing = useTypingPeople(channelId, me.userId);
   const signal = useTypingSignal(channelId);
   const status = useRealtimeStatus();
@@ -194,28 +228,28 @@ function History({
   const [unread] = useState(unreadAtOpen);
 
   const { messages } = history;
+  const hasLiveRuns = useHasShowingRuns(workspaceId, channelId, messages.length === 0);
   const lastServer = [...messages].reverse().find((message) => message.local === undefined);
   useMarkRead(workspaceId, channelId, member, lastServer?.id);
-  const answers = new Set(messages.map((message) => message.id));
-  const shownApprovalIds = new Set(
-    messages.flatMap((message) =>
-      message.deletedAt == null &&
-      message.meta.retracted === undefined &&
-      message.meta.approvalId !== undefined
-        ? [message.meta.approvalId]
-        : [],
-    ),
+  const answers = useMemo(() => new Set(messages.map((message) => message.id)), [messages]);
+  const shownApprovalIds = useMemo(
+    () =>
+      new Set(
+        messages.flatMap((message) =>
+          message.deletedAt == null &&
+          message.meta.retracted === undefined &&
+          message.meta.approvalId !== undefined
+            ? [message.meta.approvalId]
+            : [],
+        ),
+      ),
+    [messages],
   );
   const { lost } = history;
   useEffect(() => {
     if (lost) onLost();
   }, [lost, onLost]);
-  // The clock ticks only while a run is live or has just ended: an idle conversation stays still.
-  const clockNow = useClock().now();
-  const moving = runs.some((run) => run.endedAt === null || clockNow - run.endedAt < LANDING_MS);
-  const now = useTicker(moving, 1000);
-  useMidnight();
-  const live = showing(runs, answers, now);
+  const dayNoon = useMidnight();
   const jumpTo = useCallback(() => {
     root.current?.querySelector(".chat-live")?.scrollIntoView({ block: "nearest" });
   }, []);
@@ -231,16 +265,31 @@ function History({
   };
 
   const onQuote = useCallback((message: Message) => setQuoting(message), []);
-  const pin = usePinToggle(target.kind === "channel" && member);
+  const onClearQuote = useCallback(() => setQuoting(null), []);
+  const isChannelMember = target.kind === "channel" && member;
+  const pin = usePinToggle(isChannelMember);
   const onRetry = history.retry;
+  const renderDay = useCallback((iso: string) => <DayLabel iso={iso} now={dayNoon} />, [dayNoon]);
+  const renderMessage = useCallback(
+    (message: Message, continued: boolean) => (
+      <MessageItem
+        message={message}
+        continued={continued}
+        onQuote={onQuote}
+        onRetry={onRetry}
+        onOpenThread={onOpenThread}
+        {...(isChannelMember && { pin })}
+      />
+    ),
+    [onQuote, onRetry, onOpenThread, isChannelMember, pin],
+  );
+  const audience = useMemo(() => ({ isDm: target.kind !== "channel" }), [target.kind]);
+  const attach = useMemo(() => ({ workspaceId, channelId }), [workspaceId, channelId]);
 
   const placeholder =
     target.kind === "channel"
       ? t("composer.hintChannel", { channel: target.channel.name })
       : t("composer.hintDm");
-  const liveAgents = new Set(
-    live.flatMap((run) => (run.endedAt === null && run.threadId === null ? [run.agentId] : [])),
-  );
 
   if (history.latest.isPending) return <ScreenLoading />;
   if (history.latest.isError)
@@ -254,10 +303,10 @@ function History({
               onRetry={() => void history.latest.refetch()}
               namespace="chat"
             />
-            <LiveRuns
-              runs={live}
-              now={now}
-              onCheck={() => void active.refetch()}
+            <ChannelLiveRuns
+              workspaceId={workspaceId}
+              channelId={channelId}
+              answers={EMPTY_ANSWERS}
               scope={root}
               shownApprovalIds={EMPTY_APPROVAL_IDS}
             />
@@ -282,7 +331,7 @@ function History({
               )}
             </div>
           )}
-          {messages.length === 0 && live.length === 0 ? (
+          {messages.length === 0 && !hasLiveRuns ? (
             <p className="chat-empty">
               {target.kind === "channel" ? t("history.emptyChannel") : t("history.emptyDm")}
             </p>
@@ -295,23 +344,15 @@ function History({
               prepending={prepending}
               focus={focus}
               label={t("history.label")}
-              renderDay={(iso) => <DayLabel iso={iso} now={now} />}
-              renderMessage={(message, continued) => (
-                <MessageItem
-                  message={message}
-                  continued={continued}
-                  onQuote={onQuote}
-                  onRetry={onRetry}
-                  onOpenThread={onOpenThread}
-                  {...(target.kind === "channel" && member && { pin })}
-                />
-              )}
+              hasHeader={history.canLoadOlder}
+              renderDay={renderDay}
+              renderMessage={renderMessage}
             />
           )}
-          <LiveRuns
-            runs={live}
-            now={now}
-            onCheck={() => void active.refetch()}
+          <ChannelLiveRuns
+            workspaceId={workspaceId}
+            channelId={channelId}
+            answers={answers}
             scope={root}
             shownApprovalIds={shownApprovalIds}
           />
@@ -319,7 +360,7 @@ function History({
         </div>
       </div>
       <TypingLine userIds={typing} />
-      <WorkingNotice runs={live} onJump={jumpTo} />
+      <WorkingNotice workspaceId={workspaceId} channelId={channelId} onJump={jumpTo} />
       <AgentNotices />
       {status === "reconnecting" && (
         <p className="chat-note chat__offline" role="status">
@@ -330,14 +371,14 @@ function History({
       {member || target.kind !== "channel" ? (
         <Composer
           quoting={quoting}
-          onClearQuote={() => setQuoting(null)}
+          onClearQuote={onClearQuote}
           onSend={history.send}
           onTyping={signal}
           placeholder={placeholder}
           draftId={`chat:${channelId}`}
-          audience={{ isDm: target.kind !== "channel" }}
+          audience={audience}
           liveAgents={liveAgents}
-          attach={{ workspaceId, channelId }}
+          attach={attach}
           starters={starters}
         />
       ) : (
@@ -446,15 +487,23 @@ function Forgotten({ workspaceId, channelId }: { workspaceId: string; channelId:
 }
 
 /** Above the composer: which agents are at work here, with a way to the run. */
-function WorkingNotice({ runs, onJump }: { runs: readonly LiveRun[]; onJump: () => void }) {
+function WorkingNotice({
+  workspaceId,
+  channelId,
+  onJump,
+}: {
+  workspaceId: string;
+  channelId: string;
+  onJump: () => void;
+}) {
   const t = useMessages("chat");
   const { directory } = useConversation();
-  const working = runs.filter((run) => run.endedAt === null && run.threadId === null);
-  if (working.length === 0) return null;
-  const agents = [...new Set(working.map((run) => directory.agentName(run.agentId)))].join(", ");
+  const { count, agentIds } = useWorkingRuns(workspaceId, channelId);
+  if (count === 0) return null;
+  const agents = [...new Set(agentIds.map((agentId) => directory.agentName(agentId)))].join(", ");
   return (
     <p className="chat-note chat__working">
-      <span>{t("run.notice", { count: working.length, agents })}</span>
+      <span>{t("run.notice", { count, agents })}</span>
       <button type="button" className="app-link-button" onClick={onJump}>
         {t("run.jump")}
       </button>
