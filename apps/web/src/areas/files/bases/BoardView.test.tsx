@@ -687,6 +687,70 @@ describe("a card dragged by the pointer", () => {
       HTMLElement.prototype.getBoundingClientRect = origRect;
     }
   });
+
+  test("invalidates midpoint cache when a concurrent base.rows update shifts card heights before drop", async () => {
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    try {
+      const board = await openBoard();
+      const todo = screen.getByRole("region", { name: "To do" });
+      const washId = board.id("Wash");
+      const foldId = board.id("Fold");
+      const ironId = board.id("Iron");
+
+      let foldExpanded = false;
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        const cardId = this.getAttribute("data-card");
+        if (cardId === washId) return new DOMRect(0, 0, 240, 80);
+        if (cardId === foldId) {
+          // Before edit: mid = 40; after edit: mid = 105.
+          return foldExpanded ? new DOMRect(0, 0, 240, 210) : new DOMRect(0, 0, 240, 80);
+        }
+        if (cardId === ironId) {
+          // Before edit: mid = 140; after edit: mid = 270.
+          return foldExpanded ? new DOMRect(0, 230, 240, 80) : new DOMRect(0, 100, 240, 80);
+        }
+        return origRect.call(this);
+      };
+      document.elementsFromPoint = () => [todo];
+
+      const pointer = { button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+      const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
+      const wash = screen.getByRole("button", { name: "Wash" }).closest("li") as HTMLElement;
+
+      // Start dragging Wash to y=246 and populate cache with pre-edit midpoints (Fold=40, Iron=140 -> index 2).
+      await act(async () => void fireEvent.pointerDown(wash, at(50, 5)));
+      await act(async () => void fireEvent.pointerMove(document, at(50, 246)));
+      await act(() => Bun.sleep(20));
+      expect(board.column("To do")).toEqual(["Fold", "Iron", "Wash"]);
+
+      // Concurrent base.rows update edits Fold without changing places or board height.
+      const fold = board.tasks.rows.find((row) => row.id === foldId);
+      if (fold === undefined) throw new Error("no Fold");
+      fold.props.hours = 99;
+      fold.version += 1;
+      foldExpanded = true;
+      act(() =>
+        board.server.emit("workspace_birchwood", {
+          type: "base.rows",
+          baseId: board.tasks.id,
+          tableId: board.tasks.table.id,
+        }),
+      );
+      await waitFor(() => expect(within(todo).getByText("99")).toBeDefined());
+
+      // Drop directly at y=246 with no further pointermove: fresh midpoints (105, 270) place Wash after Fold, not Iron.
+      await act(async () => void fireEvent.pointerUp(document, at(50, 246)));
+      await act(() => Bun.sleep(50));
+      await waitFor(() =>
+        expect(board.updates()).toEqual([
+          { rowId: washId, props: undefined, afterId: foldId, beforeId: undefined },
+        ]),
+      );
+      expect(board.column("To do")).toEqual(["Fold", "Wash", "Iron"]);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+    }
+  });
 });
 
 test("the board speaks Portuguese", async () => {

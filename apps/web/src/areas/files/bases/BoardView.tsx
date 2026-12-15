@@ -73,6 +73,7 @@ const ANY_COLUMN = "card";
 type ColumnMidpoints = { mids: number[]; monotonic: boolean };
 type MidpointCache = {
   places: Places;
+  rows: readonly BaseRow[];
   draggedId: string;
   columns: Map<number, ColumnMidpoints>;
 };
@@ -353,8 +354,10 @@ function Board({
 
   const midpointCache = useRef<MidpointCache | null>(null);
   useLayoutEffect(() => {
-    if (midpointCache.current?.places !== places) midpointCache.current = null;
-  }, [places]);
+    if (midpointCache.current?.places !== places || midpointCache.current?.rows !== props.rows) {
+      midpointCache.current = null;
+    }
+  }, [places, props.rows]);
   useEffect(() => {
     const invalidate = () => {
       midpointCache.current = null;
@@ -397,8 +400,8 @@ function Board({
     const home = savedColumnById.get(id) ?? -1;
     if (column < 0 || (column !== home && !across) || (column === home && !within)) return saved;
     let cache = midpointCache.current;
-    if (cache === null || cache.places !== places || cache.draggedId !== id) {
-      cache = { places, draggedId: id, columns: new Map() };
+    if (cache === null || cache.places !== places || cache.rows !== props.rows || cache.draggedId !== id) {
+      cache = { places, rows: props.rows, draggedId: id, columns: new Map() };
       midpointCache.current = cache;
     }
     let entry = cache.columns.get(column);
@@ -477,6 +480,7 @@ function Board({
         onDragMove={({ operation, to }) => void follow(operation, to ?? operation.position.current)}
         onDragOver={({ operation }) => void follow(operation, operation.position.current)}
         onDragEnd={({ operation, canceled }) => {
+          midpointCache.current = null;
           const last = canceled ? null : follow(operation, operation.position.current);
           midpointCache.current = null;
           if (last === null) setMoving(null);
