@@ -127,6 +127,9 @@ export const messages = pgTable(
   (t) => [
     index("messages_channel_idx").on(t.channelId, t.createdAt),
     index("messages_thread_idx").on(t.threadId, t.createdAt),
+    index("messages_effects_pending_agent_idx")
+      .on(t.createdAt)
+      .where(sql`effects_pending = true and author_kind = 'agent' and deleted_at is null`),
     uniqueIndex("messages_client_uq").on(t.channelId, t.authorId, t.clientId),
   ],
 );

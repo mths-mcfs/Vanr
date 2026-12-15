@@ -306,6 +306,9 @@ export const memories = pgTable(
       .on(t.workspaceId, t.processId, t.path)
       .where(sql`scope = 'process' and archived = false and path is not null`),
     index("memories_sector_idx").on(t.workspaceId, t.sectorId, t.processId).where(sql`sector_id is not null`),
+    index("memories_origin_message_idx")
+      .on(t.originMessageId)
+      .where(sql`scope = 'agent' and archived = false`),
     // Precedents keep their owner: a sector or process with precedents is archived, not deleted.
     foreignKey({
       name: "memories_sector_tenant_fk",

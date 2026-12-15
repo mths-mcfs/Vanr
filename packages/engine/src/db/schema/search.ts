@@ -58,5 +58,6 @@ export const searchChunks = pgTable(
     index("search_chunks_title_trgm_idx").using("gin", sql`${t.titleFold} gin_trgm_ops`),
     index("search_chunks_channel_idx").on(t.channelId),
     index("search_chunks_embed_idx").on(t.embedState).where(sql`embed_state in ('pending', 'working')`),
+    index("search_chunks_embed_id_idx").on(t.id).where(sql`embed_state in ('pending', 'working')`),
   ],
 );

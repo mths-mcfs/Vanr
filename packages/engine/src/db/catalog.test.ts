@@ -17,6 +17,7 @@ import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channe
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
+import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
@@ -118,6 +119,7 @@ const additions: MigrationDelta[] = [
   postBotsCore,
   principalSectorsCore,
   singletonPrincipalCutover,
+  hotPollingPartialIndexes,
 ];
 
 const sections = [
