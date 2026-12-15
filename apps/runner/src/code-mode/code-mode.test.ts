@@ -2025,3 +2025,553 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
     }
   });
 });
+
+describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions", () => {
+  test("mid-walk secret-file addition is excluded from glob and grep revalidates opened files freshly", async () => {
+    const { ctx: baseCtx, root } = makeEnv();
+    for (let i = 0; i < 600; i++) {
+      writeFileSync(join(root, `entry-${String(i).padStart(3, "0")}.txt`), `row-${i}\n`);
+    }
+
+    const firstTarget = join(root, "entry-000.txt");
+    const lastTarget = join(root, "entry-599.txt");
+    const dynamicSecrets: string[] = [];
+    let secretFileCalls = 0;
+    let scheduled = false;
+
+    const dynamicCtx: OpContext = {
+      ...baseCtx,
+      secrets: {
+        secretFiles: () => {
+          secretFileCalls++;
+          if (!scheduled) {
+            scheduled = true;
+            // Simulates a secret file being registered while `#walkFiles` yields to the macrotask queue.
+            setImmediate(() => {
+              dynamicSecrets.push(firstTarget, lastTarget);
+            });
+          }
+          return [...dynamicSecrets];
+        },
+        masks: async () => [],
+        materialize: async () => ({ env: {}, masks: [], release: () => {} }),
+      } as unknown as SecretStore,
+    };
+
+    const scratch = mkdtempSync(join(tmpdir(), "cm-w3a5-secret-walk-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx: dynamicCtx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const globReply = await host.dispatch(
+        "glob",
+        { pattern: "*.txt", maxResults: 1_000 },
+        new AbortController().signal,
+      );
+      expect(globReply.ok).toBe(true);
+      if (globReply.ok) {
+        const val = globReply.value as { matches: string[]; truncated: boolean };
+        expect(val.truncated).toBe(false);
+        expect(val.matches).not.toContain("entry-000.txt");
+        expect(val.matches).not.toContain("entry-599.txt");
+        expect(val.matches.length).toBe(598);
+      }
+      // Hoisting avoids per-entry reads while still revalidating across awaits.
+      expect(secretFileCalls).toBeGreaterThan(1);
+      expect(secretFileCalls).toBeLessThan(50);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+
+    // `#grep` must revalidate every opened file path freshly even if it was not secret during `#walkFiles`.
+    const { ctx: grepBaseCtx, root: grepRoot } = makeEnv();
+    writeFileSync(join(grepRoot, "a.txt"), "TARGET_MATCH\n");
+    writeFileSync(join(grepRoot, "b.txt"), "TARGET_MATCH\n");
+    writeFileSync(join(grepRoot, "c.txt"), "TARGET_MATCH\n");
+    const secretB = join(grepRoot, "b.txt");
+    let grepSecretCalls = 0;
+    const grepDynamicCtx: OpContext = {
+      ...grepBaseCtx,
+      secrets: {
+        secretFiles: () => {
+          grepSecretCalls++;
+          // Calls 1-3 happen on root check + `#walkFiles`; call 4 is opening `a.txt`, call 5+ is opening `b.txt`.
+          return grepSecretCalls >= 5 ? [secretB] : [];
+        },
+        masks: async () => [],
+        materialize: async () => ({ env: {}, masks: [], release: () => {} }),
+      } as unknown as SecretStore,
+    };
+    const grepScratch = mkdtempSync(join(tmpdir(), "cm-w3a5-secret-grep-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx: grepDynamicCtx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: grepScratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const grepReply = await host.dispatch(
+        "grep",
+        { pattern: "TARGET_MATCH", regex: false },
+        new AbortController().signal,
+      );
+      expect(grepReply.ok).toBe(true);
+      if (grepReply.ok) {
+        const val = grepReply.value as { matches: { path: string }[] };
+        expect(val.matches.map((m) => m.path)).toEqual(["a.txt", "c.txt"]);
+      }
+    } finally {
+      rmSync(grepScratch, { recursive: true, force: true });
+    }
+  });
+
+  test("secret masking always runs before grep prefilter for literal and regex queries", async () => {
+    const { ctx, root } = makeEnv({ useSecrets: true });
+    writeFileSync(
+      join(root, "env.txt"),
+      `agent=${AGENT_MASK_FIXTURE}\nglobal=${GLOBAL_MASK_FIXTURE}\nvisible=plain-ok-hit\n`,
+    );
+
+    const scratch = mkdtempSync(join(tmpdir(), "cm-w3a5-mask-grep-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [[GLOBAL_MASK_FIXTURE, "[secret:GLOBAL]"]],
+      });
+      const sig = new AbortController().signal;
+
+      const queries = [
+        { pattern: AGENT_MASK_FIXTURE, regex: false, caseSensitive: true },
+        { pattern: AGENT_MASK_FIXTURE.toUpperCase(), regex: false, caseSensitive: false },
+        { pattern: `${AGENT_MASK_FIXTURE.slice(0, 10)}.*`, regex: true, caseSensitive: true },
+        {
+          pattern: `(${AGENT_MASK_FIXTURE.slice(0, 10)}|${GLOBAL_MASK_FIXTURE.slice(0, 10)})`,
+          regex: true,
+          caseSensitive: false,
+        },
+      ];
+      for (const q of queries) {
+        const r = await host.dispatch("grep", q, sig);
+        expect(r.ok).toBe(true);
+        if (r.ok) {
+          expect((r.value as { matches: unknown[] }).matches).toEqual([]);
+        }
+      }
+
+      // Masked placeholder and plain text remain searchable after `maskBytesPrefix`.
+      const maskedLabel = await host.dispatch(
+        "grep",
+        { pattern: "\\[secret:API_KEY\\]", regex: true, caseSensitive: true },
+        sig,
+      );
+      expect(maskedLabel.ok).toBe(true);
+      if (maskedLabel.ok) {
+        const val = maskedLabel.value as { matches: { path: string; line: number; text: string }[] };
+        expect(val.matches).toEqual([{ path: "env.txt", line: 1, text: "agent=[secret:API_KEY]" }]);
+      }
+
+      const plain = await host.dispatch(
+        "grep",
+        { pattern: "plain-ok-hit", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(plain.ok).toBe(true);
+      if (plain.ok) {
+        expect((plain.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([3]);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("Greek ΟΣ/οσ and Unicode case-insensitive regex grep preserve per-character Thompson NFA parity", async () => {
+    // Direct matcher checks for context-dependent Greek sigma, Kelvin sign, and Turkish dotted I.
+    expect(compileSafeRegex("οσ", false)("ΟΣ")).toBe(true);
+    expect(compileSafeRegex("οσ", false)("Ος")).toBe(false);
+    expect(compileSafeRegex("fooοσbar", false)("FOOΟΣBAR")).toBe(true);
+    expect(compileSafeRegex("(xyz|οσ)", false)("ΟΣ")).toBe(true);
+    expect(compileSafeRegex("k", false)("\u212A")).toBe(true);
+    expect(compileSafeRegex("\u0130", false)("\u0130")).toBe(true);
+
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "greek.txt"), "ΟΣ\nplain\nFOOΟΣBAR\n\u212Aelvin\n\u0130stanbul\n");
+    const scratch = mkdtempSync(join(tmpdir(), "cm-w3a5-greek-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const sig = new AbortController().signal;
+
+      const greek = await host.dispatch(
+        "grep",
+        { pattern: "οσ", path: "greek.txt", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(greek.ok).toBe(true);
+      if (greek.ok) {
+        expect((greek.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([1, 3]);
+      }
+
+      const greekAlt = await host.dispatch(
+        "grep",
+        { pattern: "(nomatch|οσ)", path: "greek.txt", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(greekAlt.ok).toBe(true);
+      if (greekAlt.ok) {
+        expect((greekAlt.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([
+          1, 3,
+        ]);
+      }
+
+      const mixedAsciiGreek = await host.dispatch(
+        "grep",
+        { pattern: "fooοσbar", path: "greek.txt", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(mixedAsciiGreek.ok).toBe(true);
+      if (mixedAsciiGreek.ok) {
+        expect((mixedAsciiGreek.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual(
+          [3],
+        );
+      }
+
+      const kelvin = await host.dispatch(
+        "grep",
+        { pattern: "kelvin", path: "greek.txt", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(kelvin.ok).toBe(true);
+      if (kelvin.ok) {
+        expect((kelvin.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([4]);
+      }
+
+      const dottedI = await host.dispatch(
+        "grep",
+        { pattern: "\u0130stanbul", path: "greek.txt", regex: true, caseSensitive: false },
+        sig,
+      );
+      expect(dottedI.ok).toBe(true);
+      if (dottedI.ok) {
+        expect((dottedI.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([5]);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("compileGlob fast paths, AST regex prefilter, long-line grep, and UTF-8 BOM decode maintain exact parity", async () => {
+    // 1. Reference DP glob matcher parity across fast paths and complex patterns.
+    const refGlob = (pattern: string, str: string): boolean => {
+      const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
+      const open = normalized.indexOf("{");
+      const close = open === -1 ? -1 : normalized.indexOf("}", open + 1);
+      const variants =
+        open !== -1 && close !== -1
+          ? (() => {
+              const alts = normalized.slice(open + 1, close).split(",");
+              return alts.length > 1 && alts.length <= 20
+                ? alts.map((a) => `${normalized.slice(0, open)}${a}${normalized.slice(close + 1)}`)
+                : [normalized];
+            })()
+          : [normalized];
+
+      return variants.some((raw) => {
+        const collapsed = raw.replace(/\*{2,}/g, "**").replace(/(\*\*\/)+/g, "**/");
+        const tokens: (
+          | { kind: "starstar_dir" | "starstar" | "star" | "qmark" }
+          | { kind: "class"; match: (ch: string) => boolean }
+          | { kind: "lit"; ch: string }
+        )[] = [];
+        for (let i = 0; i < collapsed.length; ) {
+          const ch = collapsed[i] as string;
+          if (ch === "*") {
+            if (collapsed[i + 1] === "*") {
+              if (collapsed[i + 2] === "/") {
+                tokens.push({ kind: "starstar_dir" });
+                i += 3;
+              } else {
+                tokens.push({ kind: "starstar" });
+                i += 2;
+              }
+            } else {
+              tokens.push({ kind: "star" });
+              i += 1;
+            }
+          } else if (ch === "?") {
+            tokens.push({ kind: "qmark" });
+            i += 1;
+          } else if (ch === "[") {
+            const end = collapsed.indexOf("]", i + 1);
+            if (end !== -1 && end > i + 1) {
+              const spec = collapsed.slice(i + 1, end);
+              const neg = spec[0] === "!" || spec[0] === "^";
+              const body = neg ? spec.slice(1) : spec;
+              tokens.push({
+                kind: "class",
+                match: (c) => {
+                  if (c === "/") return false;
+                  let hit = false;
+                  for (let k = 0; k < body.length; ) {
+                    if (k + 2 < body.length && body[k + 1] === "-") {
+                      const a = body.charCodeAt(k);
+                      const b = body.charCodeAt(k + 2);
+                      const code = c.charCodeAt(0);
+                      if (code >= Math.min(a, b) && code <= Math.max(a, b)) hit = true;
+                      k += 3;
+                    } else {
+                      if (body[k] === c) hit = true;
+                      k += 1;
+                    }
+                  }
+                  return neg ? !hit : hit;
+                },
+              });
+              i = end + 1;
+            } else {
+              tokens.push({ kind: "lit", ch: "[" });
+              i += 1;
+            }
+          } else {
+            tokens.push({ kind: "lit", ch });
+            i += 1;
+          }
+        }
+        const n = str.length;
+        let prev = new Uint8Array(n + 1);
+        let next = new Uint8Array(n + 1);
+        prev[0] = 1;
+        for (const tok of tokens) {
+          next.fill(0);
+          if (tok.kind === "starstar") {
+            let seen = false;
+            for (let i = 0; i <= n; i++) {
+              if (prev[i]) seen = true;
+              if (seen) next[i] = 1;
+            }
+          } else if (tok.kind === "starstar_dir") {
+            let seen = false;
+            for (let i = 0; i <= n; i++) {
+              if (prev[i]) {
+                seen = true;
+                next[i] = 1;
+              } else if (seen && i > 0 && str[i - 1] === "/") {
+                next[i] = 1;
+              }
+            }
+          } else if (tok.kind === "star") {
+            let active = false;
+            for (let i = 0; i <= n; i++) {
+              if (prev[i]) active = true;
+              if (active) next[i] = 1;
+              if (i < n && str[i] === "/") active = false;
+            }
+          } else if (tok.kind === "qmark") {
+            for (let i = 0; i < n; i++) if (prev[i] && str[i] !== "/") next[i + 1] = 1;
+          } else if (tok.kind === "class") {
+            for (let i = 0; i < n; i++) if (prev[i] && tok.match(str[i] as string)) next[i + 1] = 1;
+          } else if (tok.kind === "lit") {
+            for (let i = 0; i < n; i++) if (prev[i] && str[i] === tok.ch) next[i + 1] = 1;
+          }
+          const tmp = prev;
+          prev = next;
+          next = tmp;
+        }
+        return prev[n] === 1;
+      });
+    };
+
+    const globPatterns = [
+      "",
+      "src/index.ts",
+      "*",
+      "**",
+      "**/",
+      "**/*",
+      "*.ts",
+      "src/*.ts",
+      "*/index.ts",
+      "src/**",
+      "**foo",
+      "a**b",
+      "**/package.json",
+      "src/**/index.ts",
+      "**/a/b.ts",
+      "**/*.ts",
+      "apps/runner/**/*.ts",
+      "foo**/*.ts",
+      "src/**/test-*.ts",
+      "*secret*",
+      "src/*mid*.ts",
+      "**/*.{ts,tsx}",
+      "apps/*/src/mod-*/sub-?/file-*[0-9].ts",
+      "a/[!0-9]/?.ts",
+      "a/[unclosed.ts",
+      "a/**/**/b.ts",
+      "./src//a.ts",
+      "src\\a.ts",
+    ];
+    const globPaths = [
+      "",
+      "/",
+      ".ts",
+      "a.ts",
+      "a.tsx",
+      "package.json",
+      "my-package.json",
+      "x/package.json",
+      "src/index.ts",
+      "src/a.ts",
+      "src/sub/index.ts",
+      "src/myindex.ts",
+      "src/test-1.ts",
+      "src/sub/test-1.ts",
+      "src/a-mid-b.ts",
+      "src/a/mid/b.ts",
+      "foo.ts",
+      "foobar.ts",
+      "foo/bar.ts",
+      "foobar/baz.ts",
+      "a/b.ts",
+      "x/a/b.ts",
+      "xa/b.ts",
+      "apps/runner/a.ts",
+      "apps/runner/src/mod-1/sub-2/file-9.ts",
+      "apps/runner/src/mod-1/sub-22/file-9.ts",
+      "apps/runner.ts",
+      "apps/runner2/a.ts",
+      "a/x/y.ts",
+      "a/5/y.ts",
+      "a/[unclosed.ts",
+      "dump-[secret:GLOBAL].txt",
+      "dir/dump-[secret:GLOBAL].txt",
+      "/index.ts",
+      "foo/index.ts",
+      "a/b/index.ts",
+      "a/",
+      "a/b",
+      "ab",
+      "afoo",
+    ];
+    for (const pat of globPatterns) {
+      const compiled = compileGlob(pat);
+      for (const p of globPaths) {
+        expect(compiled(p)).toBe(refGlob(pat, p));
+      }
+    }
+
+    // 2. AST prefilter + `test()` vs exact unprefiltered Thompson NFA (`testAsync()`) parity.
+    const regexPatterns = [
+      "^hello-[0-9]+$",
+      "\\b(TODO|FIXME|HACK)\\b",
+      "a+b+c+",
+      "a{3}",
+      "(ab){2,3}",
+      "foo|bar",
+      "foo|",
+      "fooBar|fooBaz",
+      "fooBar|bazBar",
+      "a0|a1|a2|a3|a4|a5|a6|a7|a8|a9|a10|a11|a12|a13|a14|a15|a16|a17",
+      "export\\s+function\\s+\\w+",
+      "a*b",
+      "a?b",
+      "οσ",
+      "fooοσbar",
+      "k",
+      "\u0130",
+      "\\.",
+    ];
+    const regexLines = [
+      "",
+      "hello-123",
+      "HELLO-123",
+      "x TODO y",
+      "fixme!",
+      "aabbcc",
+      "aaa",
+      "abab",
+      "fooBar",
+      "BAZBAR",
+      "a17",
+      "export function testFn()",
+      "b",
+      "ΟΣ",
+      "Ος",
+      "FOOΟΣBAR",
+      "\u212A",
+      "\u0130",
+      "a.b",
+    ];
+    for (const pat of regexPatterns) {
+      for (const cs of [true, false]) {
+        const m = compileSafeRegexMatcher(pat, cs);
+        for (const line of regexLines) {
+          const nfaHit = await m.testAsync(line, () => {});
+          expect(m.test(line)).toBe(nfaHit);
+          if (nfaHit) {
+            expect(m.mayMatchText(line)).toBe(true);
+          }
+        }
+      }
+    }
+
+    // 3. Long-line (> 2,048 chars) grep and single-pass UTF-8 BOM + binary handling.
+    const { ctx, root } = makeEnv();
+    writeFileSync(join(root, "bom.txt"), Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("hello-bom\n")]));
+    writeFileSync(join(root, "bad-utf8.bin"), Buffer.from([0xff, 0xfe, 0x41]));
+    writeFileSync(
+      join(root, "long-lines.txt"),
+      `${"x".repeat(3_000)}LONG_HIT_42${"y".repeat(500)}\n${"z".repeat(3_000)}\nshort_hit\n`,
+    );
+    const scratch = mkdtempSync(join(tmpdir(), "cm-w3a5-parity-"));
+    try {
+      const host = new RunnerCodeHost({
+        ctx,
+        policy: AUTO_SANDBOXED,
+        scratchDir: scratch,
+        deadlineMs: Date.now() + 15_000,
+        masks: () => [],
+      });
+      const sig = new AbortController().signal;
+
+      const bomRead = await host.dispatch("read", { path: "bom.txt" }, sig);
+      expect(bomRead.ok).toBe(true);
+      if (bomRead.ok) {
+        expect((bomRead.value as { content: string; binary: boolean }).binary).toBe(false);
+        expect((bomRead.value as { content: string }).content).toBe("\uFEFFhello-bom\n");
+      }
+
+      const binRead = await host.dispatch("read", { path: "bad-utf8.bin" }, sig);
+      expect(binRead.ok).toBe(true);
+      if (binRead.ok) {
+        expect((binRead.value as { binary: boolean }).binary).toBe(true);
+      }
+
+      const longGrep = await host.dispatch(
+        "grep",
+        { pattern: "LONG_HIT_\\d+|short_hit", path: "long-lines.txt", regex: true },
+        sig,
+      );
+      expect(longGrep.ok).toBe(true);
+      if (longGrep.ok) {
+        expect((longGrep.value as { matches: { line: number }[] }).matches.map((m) => m.line)).toEqual([
+          1, 3,
+        ]);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});

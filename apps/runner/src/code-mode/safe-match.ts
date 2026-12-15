@@ -11,8 +11,10 @@ type GlobToken =
   | { readonly kind: "starstar" }
   | { readonly kind: "star" }
   | { readonly kind: "qmark" }
-  | { readonly kind: "class"; readonly match: (ch: string) => boolean }
-  | { readonly kind: "lit"; readonly ch: string };
+  | { readonly kind: "class"; readonly match: (code: number) => boolean }
+  | { readonly kind: "lit"; readonly code: number; readonly ch: string };
+
+const SLASH_CODE = 47;
 
 /** Expands a single-level `{a,b}` brace group into concrete patterns (bounded to avoid blowup). */
 function expandBraces(pattern: string): string[] {
@@ -28,14 +30,14 @@ function expandBraces(pattern: string): string[] {
   return alts.map((a) => `${head}${a}${tail}`);
 }
 
-function compileGlobClass(spec: string): (ch: string) => boolean {
+function compileGlobClass(spec: string): (code: number) => boolean {
   let negated = false;
   let i = 0;
   if (spec[0] === "!" || spec[0] === "^") {
     negated = true;
     i = 1;
   }
-  const singles = new Set<string>();
+  const singles = new Set<number>();
   const ranges: [number, number][] = [];
   while (i < spec.length) {
     const c = spec[i] as string;
@@ -45,15 +47,14 @@ function compileGlobClass(spec: string): (ch: string) => boolean {
       ranges.push(a <= b ? [a, b] : [b, a]);
       i += 3;
     } else {
-      singles.add(c);
+      singles.add(c.charCodeAt(0));
       i += 1;
     }
   }
-  return (ch: string): boolean => {
-    if (ch === "/") return false;
-    let hit = singles.has(ch);
+  return (code: number): boolean => {
+    if (code === SLASH_CODE) return false;
+    let hit = singles.has(code);
     if (!hit && ranges.length > 0) {
-      const code = ch.charCodeAt(0);
       for (const [lo, hi] of ranges) {
         if (code >= lo && code <= hi) {
           hit = true;
@@ -93,87 +94,293 @@ function tokenizeGlob(raw: string): GlobToken[] {
         tokens.push({ kind: "class", match: compileGlobClass(collapsed.slice(i + 1, end)) });
         i = end + 1;
       } else {
-        tokens.push({ kind: "lit", ch: "[" });
+        tokens.push({ kind: "lit", code: 91, ch: "[" });
         i += 1;
       }
     } else {
-      tokens.push({ kind: "lit", ch });
+      tokens.push({ kind: "lit", code: ch.charCodeAt(0), ch });
       i += 1;
     }
   }
   return tokens;
 }
 
-function matchGlobTokens(tokens: readonly GlobToken[], str: string): boolean {
-  const n = str.length;
-  let prev = new Uint8Array(n + 1);
-  let next = new Uint8Array(n + 1);
-  prev[0] = 1;
+function tokensToLiteral(tokens: readonly GlobToken[], start: number, end: number): string {
+  let out = "";
+  for (let i = start; i < end; i++) {
+    out += (tokens[i] as GlobToken & { kind: "lit" }).ch;
+  }
+  return out;
+}
 
-  for (const tok of tokens) {
-    next.fill(0);
-    switch (tok.kind) {
-      case "starstar": {
-        let seen = false;
-        for (let i = 0; i <= n; i++) {
-          if (prev[i]) seen = true;
-          if (seen) next[i] = 1;
-        }
-        break;
+function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => boolean {
+  const wildIndices: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if ((tokens[i] as GlobToken).kind !== "lit") wildIndices.push(i);
+  }
+
+  // Exact literal path (e.g. `src/index.ts`).
+  if (wildIndices.length === 0) {
+    const exact = tokensToLiteral(tokens, 0, tokens.length);
+    return (s) => s === exact;
+  }
+
+  // Single wildcard fast paths (`*`, `*.ext`, `dir/*.ext`, `**/file`, `prefix/**`, `**`).
+  if (wildIndices.length === 1) {
+    const w = wildIndices[0] as number;
+    const tok = tokens[w] as GlobToken;
+    const prefix = tokensToLiteral(tokens, 0, w);
+    const suffix = tokensToLiteral(tokens, w + 1, tokens.length);
+    const pLen = prefix.length;
+    const sLen = suffix.length;
+
+    if (tok.kind === "starstar") {
+      if (pLen === 0 && sLen === 0) return () => true;
+      const minLen = pLen + sLen;
+      return (s) =>
+        s.length >= minLen && (pLen === 0 || s.startsWith(prefix)) && (sLen === 0 || s.endsWith(suffix));
+    }
+
+    if (tok.kind === "starstar_dir") {
+      if (pLen === 0 && sLen === 0) return (s) => s.length === 0 || s.endsWith("/");
+      return (s) => {
+        const pos = s.length - sLen;
+        if (pos < pLen) return false;
+        if (pLen > 0 && !s.startsWith(prefix)) return false;
+        if (sLen > 0 && !s.endsWith(suffix)) return false;
+        return pos === pLen || s.charCodeAt(pos - 1) === SLASH_CODE;
+      };
+    }
+
+    if (tok.kind === "star") {
+      if (pLen === 0 && !suffix.includes("/")) {
+        return sLen === 0 ? (s) => !s.includes("/") : (s) => s.endsWith(suffix) && !s.includes("/");
       }
-      case "starstar_dir": {
-        // Matches empty string OR any sequence ending with `/`.
-        let seen = false;
-        for (let i = 0; i <= n; i++) {
-          if (prev[i]) {
-            seen = true;
-            next[i] = 1;
-          } else if (seen && i > 0 && str[i - 1] === "/") {
-            next[i] = 1;
-          }
+      return (s) => {
+        const midEnd = s.length - sLen;
+        if (midEnd < pLen) return false;
+        if (pLen > 0 && !s.startsWith(prefix)) return false;
+        if (sLen > 0 && !s.endsWith(suffix)) return false;
+        const slash = s.indexOf("/", pLen);
+        return slash === -1 || slash >= midEnd;
+      };
+    }
+  }
+
+  // Two-wildcard fast paths (`**/*.ext`, `prefix/**/*.ext`, `prefix/**/name*.ext`, `*sub*`).
+  if (wildIndices.length === 2) {
+    const w1 = wildIndices[0] as number;
+    const w2 = wildIndices[1] as number;
+    const t1 = tokens[w1] as GlobToken;
+    const t2 = tokens[w2] as GlobToken;
+
+    if (t1.kind === "starstar_dir" && t2.kind === "star") {
+      const prefix = tokensToLiteral(tokens, 0, w1);
+      const segPrefix = tokensToLiteral(tokens, w1 + 1, w2);
+      const segSuffix = tokensToLiteral(tokens, w2 + 1, tokens.length);
+      if (!segPrefix.includes("/") && !segSuffix.includes("/")) {
+        const pLen = prefix.length;
+        const spLen = segPrefix.length;
+        const ssLen = segSuffix.length;
+        if (pLen === 0 && spLen === 0) {
+          return ssLen === 0 ? () => true : (s) => s.endsWith(segSuffix);
         }
-        break;
+        const minSeg = spLen + ssLen;
+        return (s) => {
+          if (s.length < pLen + minSeg) return false;
+          if (pLen > 0 && !s.startsWith(prefix)) return false;
+          if (ssLen > 0 && !s.endsWith(segSuffix)) return false;
+          const segStart = Math.max(pLen, s.lastIndexOf("/") + 1);
+          if (s.length - segStart < minSeg) return false;
+          return spLen === 0 || s.startsWith(segPrefix, segStart);
+        };
       }
-      case "star": {
-        let active = false;
-        for (let i = 0; i <= n; i++) {
-          if (prev[i]) active = true;
-          if (active) next[i] = 1;
-          if (i < n && str[i] === "/") active = false;
-        }
-        break;
-      }
-      case "qmark": {
-        for (let i = 0; i < n; i++) {
-          if (prev[i] && str[i] !== "/") next[i + 1] = 1;
-        }
-        break;
-      }
-      case "class": {
-        for (let i = 0; i < n; i++) {
-          if (prev[i] && tok.match(str[i] as string)) next[i + 1] = 1;
-        }
-        break;
-      }
-      case "lit": {
-        for (let i = 0; i < n; i++) {
-          if (prev[i] && str[i] === tok.ch) next[i + 1] = 1;
-        }
-        break;
+    } else if (t1.kind === "star" && t2.kind === "star") {
+      const prefix = tokensToLiteral(tokens, 0, w1);
+      const mid = tokensToLiteral(tokens, w1 + 1, w2);
+      const suffix = tokensToLiteral(tokens, w2 + 1, tokens.length);
+      if (!mid.includes("/")) {
+        const pLen = prefix.length;
+        const mLen = mid.length;
+        const sLen = suffix.length;
+        return (s) => {
+          const midEnd = s.length - sLen;
+          if (midEnd - pLen < mLen) return false;
+          if (pLen > 0 && !s.startsWith(prefix)) return false;
+          if (sLen > 0 && !s.endsWith(suffix)) return false;
+          const slash = s.indexOf("/", pLen);
+          if (slash !== -1 && slash < midEnd) return false;
+          if (mLen === 0) return true;
+          const idx = s.indexOf(mid, pLen);
+          return idx !== -1 && idx + mLen <= midEnd;
+        };
       }
     }
-    const tmp = prev;
-    prev = next;
-    next = tmp;
   }
-  return prev[n] === 1;
+
+  // Merge adjacent literal tokens into runs and peel head/tail literal guards for O(1) prefix/suffix rejection.
+  type MergedToken = GlobToken | { readonly kind: "lits"; readonly text: string };
+  const merged: MergedToken[] = [];
+  for (let i = 0; i < tokens.length; ) {
+    const tok = tokens[i] as GlobToken;
+    if (tok.kind === "lit") {
+      let j = i + 1;
+      while (j < tokens.length && (tokens[j] as GlobToken).kind === "lit") j++;
+      if (j - i === 1) {
+        merged.push(tok);
+      } else {
+        merged.push({ kind: "lits", text: tokensToLiteral(tokens, i, j) });
+      }
+      i = j;
+    } else {
+      merged.push(tok);
+      i++;
+    }
+  }
+
+  let headLit = "";
+  let tailLit = "";
+  let midStart = 0;
+  let midEnd = merged.length;
+  const firstTok = merged[0];
+  if (firstTok && (firstTok.kind === "lit" || firstTok.kind === "lits")) {
+    headLit = firstTok.kind === "lit" ? firstTok.ch : firstTok.text;
+    midStart = 1;
+  }
+  const lastTok = midEnd > midStart ? merged[midEnd - 1] : undefined;
+  if (lastTok && (lastTok.kind === "lit" || lastTok.kind === "lits")) {
+    tailLit = lastTok.kind === "lit" ? lastTok.ch : lastTok.text;
+    midEnd--;
+  }
+  const midTokens = merged.slice(midStart, midEnd);
+  const hLen = headLit.length;
+  const tLen = tailLit.length;
+  const minTotal = hLen + tLen;
+
+  // General linear-time DP matcher with reusable scratch buffers (zero per-path allocations).
+  let prevBuf = new Uint8Array(128);
+  let nextBuf = new Uint8Array(128);
+  return (str: string): boolean => {
+    const n = str.length;
+    if (n < minTotal) return false;
+    if (hLen > 0 && !str.startsWith(headLit)) return false;
+    if (tLen > 0 && !str.endsWith(tailLit)) return false;
+
+    const endPos = n - tLen;
+    const needed = endPos + 1;
+    if (needed > prevBuf.length) {
+      let cap = prevBuf.length;
+      while (cap < needed) cap *= 2;
+      prevBuf = new Uint8Array(cap);
+      nextBuf = new Uint8Array(cap);
+    }
+    let prev = prevBuf;
+    let next = nextBuf;
+    prev.fill(0, hLen, needed);
+    prev[hLen] = 1;
+
+    for (let t = 0; t < midTokens.length; t++) {
+      const tok = midTokens[t] as MergedToken;
+      next.fill(0, hLen, needed);
+      let any = false;
+      switch (tok.kind) {
+        case "starstar": {
+          let seen = false;
+          for (let i = hLen; i <= endPos; i++) {
+            if (prev[i]) seen = true;
+            if (seen) {
+              next[i] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+        case "starstar_dir": {
+          // Matches empty string OR any sequence ending with `/`.
+          let seen = false;
+          for (let i = hLen; i <= endPos; i++) {
+            if (prev[i]) {
+              seen = true;
+              next[i] = 1;
+              any = true;
+            } else if (seen && i > 0 && str.charCodeAt(i - 1) === SLASH_CODE) {
+              next[i] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+        case "star": {
+          let active = false;
+          for (let i = hLen; i <= endPos; i++) {
+            if (prev[i]) active = true;
+            if (active) {
+              next[i] = 1;
+              any = true;
+            }
+            if (i < endPos && str.charCodeAt(i) === SLASH_CODE) active = false;
+          }
+          break;
+        }
+        case "qmark": {
+          for (let i = hLen; i < endPos; i++) {
+            if (prev[i] && str.charCodeAt(i) !== SLASH_CODE) {
+              next[i + 1] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+        case "class": {
+          for (let i = hLen; i < endPos; i++) {
+            if (prev[i] && tok.match(str.charCodeAt(i))) {
+              next[i + 1] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+        case "lit": {
+          for (let i = hLen; i < endPos; i++) {
+            if (prev[i] && str.charCodeAt(i) === tok.code) {
+              next[i + 1] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+        case "lits": {
+          const text = tok.text;
+          const maxI = endPos - text.length;
+          for (let i = hLen; i <= maxI; i++) {
+            if (prev[i] && str.startsWith(text, i)) {
+              next[i + text.length] = 1;
+              any = true;
+            }
+          }
+          break;
+        }
+      }
+      if (!any) return false;
+      const tmp = prev;
+      prev = next;
+      next = tmp;
+    }
+    return prev[endPos] === 1;
+  };
 }
 
 /** Compiles a POSIX-like glob pattern (`**`, `*`, `?`, `[abc]`, `{a,b}`) into a guaranteed O(P*S) matcher. */
 export function compileGlob(pattern: string): (relPosix: string) => boolean {
   const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
-  const variants = expandBraces(normalized).map(tokenizeGlob);
-  return (relPosix: string) => variants.some((tokens) => matchGlobTokens(tokens, relPosix));
+  const matchers = expandBraces(normalized).map((v) => compileGlobVariant(tokenizeGlob(v)));
+  if (matchers.length === 1) return matchers[0] as (relPosix: string) => boolean;
+  return (relPosix: string) => {
+    for (let i = 0; i < matchers.length; i++) {
+      if ((matchers[i] as (s: string) => boolean)(relPosix)) return true;
+    }
+    return false;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +401,7 @@ type NfaState =
 
 type RegexAst =
   | { readonly kind: "empty" }
-  | { readonly kind: "char"; readonly pred: CharPred }
+  | { readonly kind: "char"; readonly pred: CharPred; readonly literal?: string }
   | { readonly kind: "anchor"; readonly anchor: AnchorKind }
   | { readonly kind: "seq"; readonly items: RegexAst[] }
   | { readonly kind: "alt"; readonly branches: RegexAst[] }
@@ -399,7 +606,7 @@ class RegexParser {
       return this.#parseEscape();
     }
     this.#pos++;
-    return { kind: "char", pred: charLiteralPred(ch, this.#caseSensitive) };
+    return { kind: "char", pred: charLiteralPred(ch, this.#caseSensitive), literal: ch };
   }
 
   #parseEscape(): RegexAst {
@@ -426,7 +633,7 @@ class RegexParser {
       return { kind: "char", pred: short };
     }
     const lit = this.#readEscapedChar();
-    return { kind: "char", pred: charLiteralPred(lit, this.#caseSensitive) };
+    return { kind: "char", pred: charLiteralPred(lit, this.#caseSensitive), literal: lit };
   }
 
   #readEscapedChar(): string {
@@ -678,10 +885,192 @@ export interface SafeRegexMatcher {
   test(line: string): boolean;
   /** Runs the NFA in bounded chunks, calling `checkLive()` and yielding via `setImmediate` so long lines never stall cancellation/deadline handlers. */
   testAsync(line: string, checkLive: () => void): Promise<boolean>;
+  /** Sound literal prefilter on a full file or line; returning false guarantees no match in `text`. */
+  mayMatchText(text: string): boolean;
 }
 
 const NFA_CHECK_STEP_BUDGET = 8_192;
 const NFA_YIELD_MS = 5;
+const MAX_PREFILTER_ALTS = 16;
+const MAX_PREFILTER_REPEAT = 32;
+
+interface LiteralInfo {
+  readonly exact: string | null;
+  readonly prefix: string;
+  readonly suffix: string;
+  readonly anyOf: readonly string[] | null;
+}
+
+function commonPrefix(a: string, b: string): string {
+  const max = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < max && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return a.slice(0, i);
+}
+
+function commonSuffix(a: string, b: string): string {
+  const max = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < max && a.charCodeAt(a.length - 1 - i) === b.charCodeAt(b.length - 1 - i)) i++;
+  return i === 0 ? "" : a.slice(a.length - i);
+}
+
+function minLiteralLength(list: readonly string[]): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < list.length; i++) {
+    const len = (list[i] as string).length;
+    if (len < min) min = len;
+  }
+  return min;
+}
+
+function bestAnyOf(a: readonly string[] | null, b: readonly string[] | null): readonly string[] | null {
+  if (!a) return b;
+  if (!b) return a;
+  const minA = minLiteralLength(a);
+  const minB = minLiteralLength(b);
+  if (minA !== minB) return minA > minB ? a : b;
+  return a.length <= b.length ? a : b;
+}
+
+/**
+ * Extracts sound required literal(s) from `RegexAst` for fast prefiltering before Thompson NFA confirmation.
+ * When `caseSensitive` is false, restricts literals to pure ASCII (`<= 0x7f`) so whole-string `.toLowerCase()`
+ * matches the NFA's per-character `foldCode` semantics on every BMP code unit (preventing Unicode context
+ * mismatches such as Greek `Σ` lowercasing to final `ς` in `"ΟΣ"` while `foldCode` maps `Σ` to `σ`).
+ */
+function compileRegexPrefilter(ast: RegexAst, caseSensitive: boolean): ((text: string) => boolean) | null {
+  const extract = (node: RegexAst): LiteralInfo => {
+    switch (node.kind) {
+      case "empty":
+      case "anchor":
+        return { exact: "", prefix: "", suffix: "", anyOf: null };
+      case "char": {
+        if (node.literal !== undefined) {
+          if (caseSensitive) {
+            return {
+              exact: node.literal,
+              prefix: node.literal,
+              suffix: node.literal,
+              anyOf: [node.literal],
+            };
+          }
+          if (node.literal.charCodeAt(0) <= 0x7f) {
+            const low = node.literal.toLowerCase();
+            return { exact: low, prefix: low, suffix: low, anyOf: [low] };
+          }
+        }
+        return { exact: null, prefix: "", suffix: "", anyOf: null };
+      }
+      case "seq": {
+        let exact: string | null = "";
+        let prefix = "";
+        let suffix = "";
+        let anyOf: readonly string[] | null = null;
+        for (let i = 0; i < node.items.length; i++) {
+          const cur = extract(node.items[i] as RegexAst);
+          const boundary = suffix + cur.prefix;
+          const nextExact: string | null = exact !== null && cur.exact !== null ? exact + cur.exact : null;
+          const nextPrefix = exact !== null ? exact + cur.prefix : prefix;
+          const nextSuffix = cur.exact !== null ? suffix + cur.exact : cur.suffix;
+          anyOf = bestAnyOf(anyOf, cur.anyOf);
+          if (boundary.length > 0) anyOf = bestAnyOf(anyOf, [boundary]);
+          exact = nextExact;
+          prefix = nextPrefix;
+          suffix = nextSuffix;
+        }
+        return { exact, prefix, suffix, anyOf };
+      }
+      case "repeat": {
+        if (node.min === 0) {
+          return { exact: node.max === 0 ? "" : null, prefix: "", suffix: "", anyOf: null };
+        }
+        const b = extract(node.body);
+        if (b.exact !== null) {
+          if (node.max === node.min) {
+            const rep = b.exact.repeat(node.min);
+            return {
+              exact: rep,
+              prefix: rep,
+              suffix: rep,
+              anyOf: rep.length > 0 ? [rep] : null,
+            };
+          }
+          const rep = b.exact.repeat(Math.min(node.min, MAX_PREFILTER_REPEAT));
+          return {
+            exact: null,
+            prefix: rep,
+            suffix: rep,
+            anyOf: rep.length > 0 ? [rep] : null,
+          };
+        }
+        const boundary = node.min >= 2 ? b.suffix + b.prefix : "";
+        const anyOf = boundary.length > 0 ? bestAnyOf(b.anyOf, [boundary]) : b.anyOf;
+        return { exact: null, prefix: b.prefix, suffix: b.suffix, anyOf };
+      }
+      case "alt": {
+        const infos = node.branches.map(extract);
+        const first = infos[0] as LiteralInfo;
+        let exact: string | null = first.exact;
+        let prefix = first.prefix;
+        let suffix = first.suffix;
+        let allHaveAnyOf = first.anyOf !== null;
+        for (let i = 1; i < infos.length; i++) {
+          const info = infos[i] as LiteralInfo;
+          if (exact !== info.exact) exact = null;
+          if (prefix.length > 0) prefix = commonPrefix(prefix, info.prefix);
+          if (suffix.length > 0) suffix = commonSuffix(suffix, info.suffix);
+          if (info.anyOf === null) allHaveAnyOf = false;
+        }
+        let anyOf: readonly string[] | null = null;
+        if (allHaveAnyOf) {
+          const dedup = new Set<string>();
+          for (const info of infos) {
+            for (const s of info.anyOf as readonly string[]) {
+              dedup.add(s);
+              if (dedup.size > MAX_PREFILTER_ALTS) break;
+            }
+            if (dedup.size > MAX_PREFILTER_ALTS) break;
+          }
+          if (dedup.size > 0 && dedup.size <= MAX_PREFILTER_ALTS) {
+            anyOf = [...dedup];
+          }
+        }
+        if (prefix.length > 0) anyOf = bestAnyOf(anyOf, [prefix]);
+        if (suffix.length > 0) anyOf = bestAnyOf(anyOf, [suffix]);
+        return { exact, prefix, suffix, anyOf };
+      }
+    }
+  };
+
+  const anyOf = extract(ast).anyOf;
+  if (!anyOf || anyOf.length === 0) return null;
+
+  if (caseSensitive) {
+    if (anyOf.length === 1) {
+      const lit = anyOf[0] as string;
+      return (text: string) => text.includes(lit);
+    }
+    return (text: string) => {
+      for (let i = 0; i < anyOf.length; i++) {
+        if (text.includes(anyOf[i] as string)) return true;
+      }
+      return false;
+    };
+  }
+
+  if (anyOf.length === 1) {
+    const lit = anyOf[0] as string;
+    return (text: string) => text.toLowerCase().includes(lit);
+  }
+  return (text: string) => {
+    const low = text.toLowerCase();
+    for (let i = 0; i < anyOf.length; i++) {
+      if (low.includes(anyOf[i] as string)) return true;
+    }
+    return false;
+  };
+}
 
 function yieldOnce(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -693,10 +1082,14 @@ function yieldOnce(): Promise<void> {
  */
 export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean): SafeRegexMatcher {
   const ast = new RegexParser(pattern, caseSensitive).parse();
+  const prefilter = compileRegexPrefilter(ast, caseSensitive);
   const { states, start } = buildNfa(ast);
   const stateCount = states.length;
   const vis = new Int32Array(stateCount);
   let gen = 0;
+  let syncCur: number[] = [];
+  let syncNext: number[] = [];
+  const syncStack: number[] = [];
 
   const nextGen = (): number => {
     gen = (gen + 1) | 0;
@@ -734,14 +1127,17 @@ export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean)
     return false;
   };
 
+  const mayMatchText = prefilter ?? (() => true);
+
   const test = (line: string): boolean => {
+    if (prefilter && !prefilter(line)) return false;
     const n = line.length;
-    let cur: number[] = [];
-    let next: number[] = [];
-    const stack: number[] = [];
+    let cur = syncCur;
+    let next = syncNext;
+    cur.length = 0;
 
     let g = nextGen();
-    if (addClosure(line, cur, start, 0, g, stack)) return true;
+    if (addClosure(line, cur, start, 0, g, syncStack)) return true;
 
     for (let pos = 0; pos < n; pos++) {
       const code = line.charCodeAt(pos);
@@ -750,14 +1146,16 @@ export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean)
       for (let i = 0; i < cur.length; i++) {
         const st = states[cur[i] as number] as NfaState & { op: "char" };
         if (st.pred(code)) {
-          if (addClosure(line, next, st.out, pos + 1, g, stack)) return true;
+          if (addClosure(line, next, st.out, pos + 1, g, syncStack)) return true;
         }
       }
-      if (addClosure(line, next, start, pos + 1, g, stack)) return true;
+      if (addClosure(line, next, start, pos + 1, g, syncStack)) return true;
       const tmp = cur;
       cur = next;
       next = tmp;
     }
+    syncCur = cur;
+    syncNext = next;
 
     return false;
   };
@@ -803,7 +1201,7 @@ export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean)
     return false;
   };
 
-  return { test, testAsync };
+  return { test, testAsync, mayMatchText };
 }
 
 /**
