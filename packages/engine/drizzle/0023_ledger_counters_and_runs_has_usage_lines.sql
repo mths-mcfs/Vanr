@@ -1,6 +1,15 @@
-ALTER TABLE "runs" ADD COLUMN "has_usage_lines" boolean DEFAULT false NOT NULL;--> statement-breakpoint
-UPDATE "runs" SET "has_usage_lines" = true WHERE EXISTS (SELECT 1 FROM "usage_lines" ul WHERE ul."run_id" = "runs"."id");--> statement-breakpoint
-CREATE INDEX "runs_unledgered_cost_idx" ON "runs" USING btree ("workspace_id", "created_at") INCLUDE ("cost_usd") WHERE cost_usd > 0 AND NOT has_usage_lines;--> statement-breakpoint
+ALTER TABLE "runs" ADD COLUMN "usage_line_count" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+LOCK TABLE "runs", "usage_lines", "budget_counters" IN SHARE ROW EXCLUSIVE MODE;--> statement-breakpoint
+UPDATE "runs" r
+SET "usage_line_count" = c."cnt"
+FROM (
+  SELECT "run_id", count(*)::integer AS "cnt"
+  FROM "usage_lines"
+  WHERE "run_id" IS NOT NULL
+  GROUP BY "run_id"
+) c
+WHERE r."id" = c."run_id";--> statement-breakpoint
+CREATE INDEX "runs_unledgered_cost_idx" ON "runs" USING btree ("workspace_id", "created_at") INCLUDE ("cost_usd") WHERE cost_usd <> 0 AND usage_line_count = 0;--> statement-breakpoint
 DELETE FROM "budget_counters" WHERE "scope" LIKE 'workspace:%' OR "scope" LIKE 'sector:%';--> statement-breakpoint
 INSERT INTO "budget_counters" ("scope", "period", "workspace_id", "spent_micros")
 SELECT
@@ -11,7 +20,6 @@ SELECT
 FROM "usage_lines"
 WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
 GROUP BY "workspace_id", to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM')
-HAVING SUM("cost_micros") <> 0
 ON CONFLICT ("scope", "period") DO UPDATE SET "spent_micros" = EXCLUDED."spent_micros";--> statement-breakpoint
 INSERT INTO "budget_counters" ("scope", "period", "workspace_id", "spent_micros")
 SELECT
@@ -22,108 +30,205 @@ SELECT
 FROM "usage_lines"
 WHERE "sector_id" IS NOT NULL
 GROUP BY "workspace_id", "sector_id", to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM')
-HAVING SUM("cost_micros") <> 0
 ON CONFLICT ("scope", "period") DO UPDATE SET "spent_micros" = EXCLUDED."spent_micros";--> statement-breakpoint
-CREATE FUNCTION "usage_lines_sync_counters"() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
-  v_old_period text;
-  v_new_period text;
-  v_old_ws boolean;
-  v_new_ws boolean;
+CREATE FUNCTION "runs_init_usage_line_count"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_OP = 'INSERT' THEN
-    v_new_period := to_char(NEW."at" AT TIME ZONE 'UTC', 'YYYY-MM');
-    v_new_ws := NOT (NEW."source" = 'embedding' OR (NEW."source" = 'search' AND NEW."user_id" IS NULL));
-    IF NEW."sector_id" IS NOT NULL AND NEW."cost_micros" <> 0 THEN
-      INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
-      VALUES ('sector:' || NEW."sector_id", v_new_period, NEW."workspace_id", NEW."cost_micros")
-      ON CONFLICT ("scope", "period") DO UPDATE
-        SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
-    END IF;
-    IF v_new_ws AND NEW."cost_micros" <> 0 THEN
-      INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
-      VALUES ('workspace:' || NEW."workspace_id", v_new_period, NEW."workspace_id", NEW."cost_micros")
-      ON CONFLICT ("scope", "period") DO UPDATE
-        SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
-    END IF;
-    IF NEW."run_id" IS NOT NULL THEN
-      UPDATE public."runs" SET "has_usage_lines" = true
-      WHERE "id" = NEW."run_id" AND NOT "has_usage_lines";
-    END IF;
-    RETURN NEW;
-  END IF;
-
-  IF TG_OP = 'DELETE' THEN
-    v_old_period := to_char(OLD."at" AT TIME ZONE 'UTC', 'YYYY-MM');
-    v_old_ws := NOT (OLD."source" = 'embedding' OR (OLD."source" = 'search' AND OLD."user_id" IS NULL));
-    IF OLD."sector_id" IS NOT NULL AND OLD."cost_micros" <> 0 THEN
-      UPDATE public."budget_counters"
-      SET "spent_micros" = "spent_micros" - OLD."cost_micros"
-      WHERE "scope" = 'sector:' || OLD."sector_id" AND "period" = v_old_period;
-    END IF;
-    IF v_old_ws AND OLD."cost_micros" <> 0 THEN
-      UPDATE public."budget_counters"
-      SET "spent_micros" = "spent_micros" - OLD."cost_micros"
-      WHERE "scope" = 'workspace:' || OLD."workspace_id" AND "period" = v_old_period;
-    END IF;
-    IF OLD."run_id" IS NOT NULL THEN
-      UPDATE public."runs"
-      SET "has_usage_lines" = EXISTS (SELECT 1 FROM public."usage_lines" l WHERE l."run_id" = OLD."run_id")
-      WHERE "id" = OLD."run_id" AND "has_usage_lines";
-    END IF;
-    RETURN OLD;
-  END IF;
-
-  v_old_period := to_char(OLD."at" AT TIME ZONE 'UTC', 'YYYY-MM');
-  v_new_period := to_char(NEW."at" AT TIME ZONE 'UTC', 'YYYY-MM');
-  v_old_ws := NOT (OLD."source" = 'embedding' OR (OLD."source" = 'search' AND OLD."user_id" IS NULL));
-  v_new_ws := NOT (NEW."source" = 'embedding' OR (NEW."source" = 'search' AND NEW."user_id" IS NULL));
-
-  IF OLD."sector_id" IS DISTINCT FROM NEW."sector_id"
-     OR OLD."workspace_id" IS DISTINCT FROM NEW."workspace_id"
-     OR v_old_period IS DISTINCT FROM v_new_period
-     OR v_old_ws IS DISTINCT FROM v_new_ws
-     OR OLD."cost_micros" IS DISTINCT FROM NEW."cost_micros"
-  THEN
-    IF OLD."sector_id" IS NOT NULL AND OLD."cost_micros" <> 0 THEN
-      UPDATE public."budget_counters"
-      SET "spent_micros" = "spent_micros" - OLD."cost_micros"
-      WHERE "scope" = 'sector:' || OLD."sector_id" AND "period" = v_old_period;
-    END IF;
-    IF NEW."sector_id" IS NOT NULL AND NEW."cost_micros" <> 0 THEN
-      INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
-      VALUES ('sector:' || NEW."sector_id", v_new_period, NEW."workspace_id", NEW."cost_micros")
-      ON CONFLICT ("scope", "period") DO UPDATE
-        SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
-    END IF;
-    IF v_old_ws AND OLD."cost_micros" <> 0 THEN
-      UPDATE public."budget_counters"
-      SET "spent_micros" = "spent_micros" - OLD."cost_micros"
-      WHERE "scope" = 'workspace:' || OLD."workspace_id" AND "period" = v_old_period;
-    END IF;
-    IF v_new_ws AND NEW."cost_micros" <> 0 THEN
-      INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
-      VALUES ('workspace:' || NEW."workspace_id", v_new_period, NEW."workspace_id", NEW."cost_micros")
-      ON CONFLICT ("scope", "period") DO UPDATE
-        SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
-    END IF;
-  END IF;
-
-  IF OLD."run_id" IS DISTINCT FROM NEW."run_id" THEN
-    IF OLD."run_id" IS NOT NULL THEN
-      UPDATE public."runs"
-      SET "has_usage_lines" = EXISTS (SELECT 1 FROM public."usage_lines" l WHERE l."run_id" = OLD."run_id")
-      WHERE "id" = OLD."run_id" AND "has_usage_lines";
-    END IF;
-    IF NEW."run_id" IS NOT NULL THEN
-      UPDATE public."runs" SET "has_usage_lines" = true
-      WHERE "id" = NEW."run_id" AND NOT "has_usage_lines";
-    END IF;
-  END IF;
-
+  PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || NEW."id", 0));
+  SELECT count(*)::integer INTO NEW."usage_line_count"
+  FROM public."usage_lines" l
+  WHERE l."run_id" = NEW."id";
   RETURN NEW;
 END
 $$;--> statement-breakpoint
-CREATE TRIGGER "usage_lines_sync_counters_trg"
-  AFTER INSERT OR UPDATE OR DELETE ON "usage_lines"
-  FOR EACH ROW EXECUTE FUNCTION "usage_lines_sync_counters"();
+CREATE TRIGGER "runs_init_usage_line_count_trg"
+  BEFORE INSERT ON "runs"
+  FOR EACH ROW EXECUTE FUNCTION "runs_init_usage_line_count"();--> statement-breakpoint
+CREATE FUNCTION "usage_lines_sync_counters_ins"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
+    FROM (
+      SELECT
+        'sector:' || "sector_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        "cost_micros" AS "delta"
+      FROM new_rows
+      WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
+      UNION ALL
+      SELECT
+        'workspace:' || "workspace_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        "cost_micros" AS "delta"
+      FROM new_rows
+      WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
+        AND "cost_micros" <> 0
+    ) d
+    GROUP BY "scope", "period"
+    HAVING sum("delta") <> 0
+    ORDER BY "scope" COLLATE "C" ASC, "period" COLLATE "C" ASC
+  LOOP
+    INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
+    SELECT r."scope", r."period", r."workspace_id", r."delta"
+    FROM public."workspaces" w
+    WHERE w."id" = r."workspace_id"
+    ON CONFLICT ("scope", "period") DO UPDATE
+      SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
+  END LOOP;
+
+  FOR r IN
+    SELECT "run_id", count(*)::integer AS "delta"
+    FROM new_rows
+    WHERE "run_id" IS NOT NULL
+    GROUP BY "run_id"
+    ORDER BY "run_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
+    UPDATE public."runs"
+    SET "usage_line_count" = "usage_line_count" + r."delta"
+    WHERE "id" = r."run_id";
+  END LOOP;
+
+  RETURN NULL;
+END
+$$;--> statement-breakpoint
+CREATE TRIGGER "usage_lines_sync_counters_ins_trg"
+  AFTER INSERT ON "usage_lines"
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_sync_counters_ins"();--> statement-breakpoint
+CREATE FUNCTION "usage_lines_sync_counters_upd"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
+    FROM (
+      SELECT
+        'sector:' || "sector_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        -"cost_micros" AS "delta"
+      FROM old_rows
+      WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
+      UNION ALL
+      SELECT
+        'sector:' || "sector_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        "cost_micros" AS "delta"
+      FROM new_rows
+      WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
+      UNION ALL
+      SELECT
+        'workspace:' || "workspace_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        -"cost_micros" AS "delta"
+      FROM old_rows
+      WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
+        AND "cost_micros" <> 0
+      UNION ALL
+      SELECT
+        'workspace:' || "workspace_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        "cost_micros" AS "delta"
+      FROM new_rows
+      WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
+        AND "cost_micros" <> 0
+    ) d
+    GROUP BY "scope", "period"
+    HAVING sum("delta") <> 0
+    ORDER BY "scope" COLLATE "C" ASC, "period" COLLATE "C" ASC
+  LOOP
+    INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
+    SELECT r."scope", r."period", r."workspace_id", r."delta"
+    FROM public."workspaces" w
+    WHERE w."id" = r."workspace_id"
+    ON CONFLICT ("scope", "period") DO UPDATE
+      SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
+  END LOOP;
+
+  FOR r IN
+    SELECT "run_id", sum("delta")::integer AS "delta"
+    FROM (
+      SELECT "run_id", -1 AS "delta" FROM old_rows WHERE "run_id" IS NOT NULL
+      UNION ALL
+      SELECT "run_id", 1 AS "delta" FROM new_rows WHERE "run_id" IS NOT NULL
+    ) d
+    GROUP BY "run_id"
+    HAVING sum("delta") <> 0
+    ORDER BY "run_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
+    UPDATE public."runs"
+    SET "usage_line_count" = "usage_line_count" + r."delta"
+    WHERE "id" = r."run_id";
+  END LOOP;
+
+  RETURN NULL;
+END
+$$;--> statement-breakpoint
+CREATE TRIGGER "usage_lines_sync_counters_upd_trg"
+  AFTER UPDATE ON "usage_lines"
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_sync_counters_upd"();--> statement-breakpoint
+CREATE FUNCTION "usage_lines_sync_counters_del"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
+    FROM (
+      SELECT
+        'sector:' || "sector_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        -"cost_micros" AS "delta"
+      FROM old_rows
+      WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
+      UNION ALL
+      SELECT
+        'workspace:' || "workspace_id" AS "scope",
+        to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
+        "workspace_id",
+        -"cost_micros" AS "delta"
+      FROM old_rows
+      WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
+        AND "cost_micros" <> 0
+    ) d
+    GROUP BY "scope", "period"
+    HAVING sum("delta") <> 0
+    ORDER BY "scope" COLLATE "C" ASC, "period" COLLATE "C" ASC
+  LOOP
+    INSERT INTO public."budget_counters" ("scope", "period", "workspace_id", "spent_micros")
+    SELECT r."scope", r."period", r."workspace_id", r."delta"
+    FROM public."workspaces" w
+    WHERE w."id" = r."workspace_id"
+    ON CONFLICT ("scope", "period") DO UPDATE
+      SET "spent_micros" = public."budget_counters"."spent_micros" + EXCLUDED."spent_micros";
+  END LOOP;
+
+  FOR r IN
+    SELECT "run_id", (-count(*))::integer AS "delta"
+    FROM old_rows
+    WHERE "run_id" IS NOT NULL
+    GROUP BY "run_id"
+    ORDER BY "run_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
+    UPDATE public."runs"
+    SET "usage_line_count" = "usage_line_count" + r."delta"
+    WHERE "id" = r."run_id";
+  END LOOP;
+
+  RETURN NULL;
+END
+$$;--> statement-breakpoint
+CREATE TRIGGER "usage_lines_sync_counters_del_trg"
+  AFTER DELETE ON "usage_lines"
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_sync_counters_del"();

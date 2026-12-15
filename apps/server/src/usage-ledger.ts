@@ -107,7 +107,8 @@ async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number
 
 /**
  * Unledgered legacy runs' cost in the scope's period, in micros. Literal predicates match
- * `runs_unledgered_cost_idx` (`WHERE cost_usd > 0 AND NOT has_usage_lines`) so Postgres plans an index-only scan.
+ * `runs_unledgered_cost_idx` (`WHERE cost_usd <> 0 AND usage_line_count = 0`) so Postgres plans an index-only scan
+ * while preserving negative legacy adjustments.
  */
 async function unledgeredRunsMicros(tx: Tx | Db, scope: BudgetScope, at: Date): Promise<number> {
   const from = periodStart(scope, at) ?? new Date(0);
@@ -125,8 +126,8 @@ async function unledgeredRunsMicros(tx: Tx | Db, scope: BudgetScope, at: Date): 
         eq(runs.workspaceId, scope.id),
         sql`${runs.createdAt} >= ${start}::timestamptz`,
         sql`${runs.createdAt} < ${end}::timestamptz`,
-        sql`${runs.costUsd} > 0`,
-        sql`not ${runs.hasUsageLines}`,
+        sql`${runs.costUsd} <> 0`,
+        sql`${runs.usageLineCount} = 0`,
       ),
     );
   return toMicros(Number(row?.runs ?? 0));
@@ -134,15 +135,15 @@ async function unledgeredRunsMicros(tx: Tx | Db, scope: BudgetScope, at: Date): 
 
 /**
  * What the workspace scope counts, in micros: the authoritative `workspace:<id>` counter (maintained by the
- * `usage_lines` trigger, excluding platform embeddings) plus any unledgered legacy runs (`cost_usd > 0 AND NOT
- * has_usage_lines`) in the period.
+ * `usage_lines` triggers, excluding platform embeddings) plus any unledgered legacy runs (`cost_usd <> 0 AND
+ * usage_line_count = 0`) in the period.
  */
 export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date): Promise<number> {
   const from = periodStart(scope, at) ?? new Date(0);
   const to =
     scope.period === "month" ? new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1)) : null;
   // One statement, so one snapshot: a run whose rows a settle commits meanwhile counts by its counter (with
-  // has_usage_lines = true) or by its legacy cost, never by both or neither. Bound as text: the postgres driver
+  // usage_line_count > 0) or by its legacy cost, never by both or neither. Bound as text: the postgres driver
   // takes no Date in a raw template.
   const start = from.toISOString();
   const end = (to ?? new Date("9999-12-31T00:00:00Z")).toISOString();
@@ -162,7 +163,7 @@ export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date):
       runs: sql<number | string | null>`(
         select sum(r.cost_usd) from runs r
         where r.workspace_id = ${scope.id} and r.created_at >= ${start}::timestamptz and r.created_at < ${end}::timestamptz
-          and r.cost_usd > 0 and not r.has_usage_lines)`,
+          and r.cost_usd <> 0 and r.usage_line_count = 0)`,
     })
     .from(sql`(select 1) as one`);
   return Number(row?.lines ?? 0) + toMicros(Number(row?.runs ?? 0));
@@ -249,23 +250,31 @@ async function lockCounter(tx: Tx, workspaceId: string, scope: BudgetScope, at: 
   return row?.spentMicros ?? 0;
 }
 
-const byKey = (scopes: readonly BudgetScope[], at?: Date) => {
+/** Binary UTF-8 comparison matching PostgreSQL `COLLATE "C"` so app and triggers lock keys in identical order. */
+const compareUtf8 = (a: string, b: string) =>
+  a === b ? 0 : Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+
+const counterKey = (s: BudgetScope, at?: Date) => `${scopeKey(s)}\0${at ? periodKey(s, at) : s.period}`;
+
+/** All scopes sorted in `COLLATE "C"` order by `(scope, period)`, preserving duplicate keys (e.g. tighter caps). */
+const sortByKey = (scopes: readonly BudgetScope[], at?: Date) =>
+  [...scopes].sort((a, b) => {
+    const k = compareUtf8(scopeKey(a), scopeKey(b));
+    if (k !== 0) return k;
+    return compareUtf8(at ? periodKey(a, at) : a.period, at ? periodKey(b, at) : b.period);
+  });
+
+/** Distinct `(scope, period)` entries in `COLLATE "C"` order, for locking and incrementing each counter once. */
+const uniqueByKey = (scopes: readonly BudgetScope[], at?: Date) => {
   const seen = new Set<string>();
   const unique: BudgetScope[] = [];
-  for (const s of scopes) {
-    const k = `${scopeKey(s)}:${at ? periodKey(s, at) : s.period}`;
+  for (const s of sortByKey(scopes, at)) {
+    const k = counterKey(s, at);
     if (seen.has(k)) continue;
     seen.add(k);
     unique.push(s);
   }
-  return unique.sort((a, b) => {
-    const ka = scopeKey(a);
-    const kb = scopeKey(b);
-    if (ka !== kb) return ka < kb ? -1 : 1;
-    const pa = at ? periodKey(a, at) : a.period;
-    const pb = at ? periodKey(b, at) : b.period;
-    return pa < pb ? -1 : pa > pb ? 1 : 0;
-  });
+  return unique;
 };
 
 /**
@@ -325,7 +334,7 @@ async function lockSector(tx: Tx, workspaceId: string, sectorId: string) {
  * reads the ledger, and a counter born after the rows would count the same call twice.
  */
 async function lockCounters(tx: Tx, workspaceId: string, scopes: readonly BudgetScope[], at: Date) {
-  for (const scope of byKey(scopes, at)) await lockCounter(tx, workspaceId, scope, at);
+  for (const scope of uniqueByKey(scopes, at)) await lockCounter(tx, workspaceId, scope, at);
 }
 
 async function addSpent(
@@ -336,8 +345,8 @@ async function addSpent(
   micros: number,
 ) {
   if (micros === 0) return;
-  // `workspace:<id>` and `sector:<id>` counters are maintained atomically by the `usage_lines` trigger.
-  const manual = byKey(
+  // `workspace:<id>` and `sector:<id>` counters are maintained atomically by the `usage_lines` triggers.
+  const manual = uniqueByKey(
     scopes.filter((s) => s.kind !== "workspace" && s.kind !== "sector"),
     at,
   );
@@ -424,15 +433,32 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
-        for (const scope of byKey(scopes, at)) {
-          const counted = await lockCounter(tx, workspaceId, scope, at);
-          const spent =
-            scope.kind === "workspace"
-              ? scope.period === "month"
-                ? counted + (await unledgeredRunsMicros(tx, scope, at))
-                : await workspaceSpent(tx, scope, at)
-              : counted;
-          const reserved = await reservedMicros(tx, scope, at);
+        // Lock every distinct counter once in COLLATE "C" order, then check every requested scope (preserving tighter
+        // limits when a caller passes duplicate `(scope, period)` entries).
+        const locked = new Map<string, number>();
+        for (const scope of uniqueByKey(scopes, at)) {
+          locked.set(counterKey(scope, at), await lockCounter(tx, workspaceId, scope, at));
+        }
+        const spentByKey = new Map<string, number>();
+        const reservedByKey = new Map<string, number>();
+        for (const scope of sortByKey(scopes, at)) {
+          const k = counterKey(scope, at);
+          let spent = spentByKey.get(k);
+          if (spent === undefined) {
+            const counted = locked.get(k) ?? 0;
+            spent =
+              scope.kind === "workspace"
+                ? scope.period === "month"
+                  ? counted + (await unledgeredRunsMicros(tx, scope, at))
+                  : await workspaceSpent(tx, scope, at)
+                : counted;
+            spentByKey.set(k, spent);
+          }
+          let reserved = reservedByKey.get(k);
+          if (reserved === undefined) {
+            reserved = await reservedMicros(tx, scope, at);
+            reservedByKey.set(k, reserved);
+          }
           if (spent + reserved + estimate > toMicros(scope.limitUsd))
             return {
               ok: false as const,

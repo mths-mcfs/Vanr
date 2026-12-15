@@ -2,40 +2,70 @@
   "columns": [
     {
       "table": "runs",
-      "name": "has_usage_lines",
-      "type": "boolean",
+      "name": "usage_line_count",
+      "type": "integer",
       "notNull": true,
-      "default": "false",
+      "default": "0",
       "collation": null
     }
   ],
   "constraints": [
     {
       "table": "runs",
-      "name": "runs_has_usage_lines_not_null",
+      "name": "runs_usage_line_count_not_null",
       "type": "n",
-      "definition": "NOT NULL has_usage_lines"
+      "definition": "NOT NULL usage_line_count"
     }
   ],
   "indexes": [
     {
       "table": "runs",
       "name": "runs_unledgered_cost_idx",
-      "definition": "CREATE INDEX runs_unledgered_cost_idx ON public.runs USING btree (workspace_id, created_at) INCLUDE (cost_usd) WHERE ((cost_usd > (0)::double precision) AND (NOT has_usage_lines))"
+      "definition": "CREATE INDEX runs_unledgered_cost_idx ON public.runs USING btree (workspace_id, created_at) INCLUDE (cost_usd) WHERE ((cost_usd <> (0)::double precision) AND (usage_line_count = 0))"
     }
   ],
   "triggers": [
     {
+      "table": "runs",
+      "name": "runs_init_usage_line_count_trg",
+      "definition": "CREATE TRIGGER runs_init_usage_line_count_trg BEFORE INSERT ON public.runs FOR EACH ROW EXECUTE FUNCTION runs_init_usage_line_count()",
+      "enabled": "O"
+    },
+    {
       "table": "usage_lines",
-      "name": "usage_lines_sync_counters_trg",
-      "definition": "CREATE TRIGGER usage_lines_sync_counters_trg AFTER INSERT OR DELETE OR UPDATE ON public.usage_lines FOR EACH ROW EXECUTE FUNCTION usage_lines_sync_counters()",
+      "name": "usage_lines_sync_counters_del_trg",
+      "definition": "CREATE TRIGGER usage_lines_sync_counters_del_trg AFTER DELETE ON public.usage_lines REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION usage_lines_sync_counters_del()",
+      "enabled": "O"
+    },
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sync_counters_ins_trg",
+      "definition": "CREATE TRIGGER usage_lines_sync_counters_ins_trg AFTER INSERT ON public.usage_lines REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION usage_lines_sync_counters_ins()",
+      "enabled": "O"
+    },
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sync_counters_upd_trg",
+      "definition": "CREATE TRIGGER usage_lines_sync_counters_upd_trg AFTER UPDATE ON public.usage_lines REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION usage_lines_sync_counters_upd()",
       "enabled": "O"
     }
   ],
   "functions": [
     {
-      "name": "usage_lines_sync_counters",
-      "definition": "CREATE OR REPLACE FUNCTION public.usage_lines_sync_counters()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  v_old_period text;\n  v_new_period text;\n  v_old_ws boolean;\n  v_new_ws boolean;\nBEGIN\n  IF TG_OP = 'INSERT' THEN\n    v_new_period := to_char(NEW.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n    v_new_ws := NOT (NEW.\"source\" = 'embedding' OR (NEW.\"source\" = 'search' AND NEW.\"user_id\" IS NULL));\n    IF NEW.\"sector_id\" IS NOT NULL AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('sector:' || NEW.\"sector_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF v_new_ws AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('workspace:' || NEW.\"workspace_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF NEW.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\" SET \"has_usage_lines\" = true\n      WHERE \"id\" = NEW.\"run_id\" AND NOT \"has_usage_lines\";\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  IF TG_OP = 'DELETE' THEN\n    v_old_period := to_char(OLD.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n    v_old_ws := NOT (OLD.\"source\" = 'embedding' OR (OLD.\"source\" = 'search' AND OLD.\"user_id\" IS NULL));\n    IF OLD.\"sector_id\" IS NOT NULL AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'sector:' || OLD.\"sector_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF v_old_ws AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'workspace:' || OLD.\"workspace_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF OLD.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\"\n      SET \"has_usage_lines\" = EXISTS (SELECT 1 FROM public.\"usage_lines\" l WHERE l.\"run_id\" = OLD.\"run_id\")\n      WHERE \"id\" = OLD.\"run_id\" AND \"has_usage_lines\";\n    END IF;\n    RETURN OLD;\n  END IF;\n\n  v_old_period := to_char(OLD.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n  v_new_period := to_char(NEW.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n  v_old_ws := NOT (OLD.\"source\" = 'embedding' OR (OLD.\"source\" = 'search' AND OLD.\"user_id\" IS NULL));\n  v_new_ws := NOT (NEW.\"source\" = 'embedding' OR (NEW.\"source\" = 'search' AND NEW.\"user_id\" IS NULL));\n\n  IF OLD.\"sector_id\" IS DISTINCT FROM NEW.\"sector_id\"\n     OR OLD.\"workspace_id\" IS DISTINCT FROM NEW.\"workspace_id\"\n     OR v_old_period IS DISTINCT FROM v_new_period\n     OR v_old_ws IS DISTINCT FROM v_new_ws\n     OR OLD.\"cost_micros\" IS DISTINCT FROM NEW.\"cost_micros\"\n  THEN\n    IF OLD.\"sector_id\" IS NOT NULL AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'sector:' || OLD.\"sector_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF NEW.\"sector_id\" IS NOT NULL AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('sector:' || NEW.\"sector_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF v_old_ws AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'workspace:' || OLD.\"workspace_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF v_new_ws AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('workspace:' || NEW.\"workspace_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n  END IF;\n\n  IF OLD.\"run_id\" IS DISTINCT FROM NEW.\"run_id\" THEN\n    IF OLD.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\"\n      SET \"has_usage_lines\" = EXISTS (SELECT 1 FROM public.\"usage_lines\" l WHERE l.\"run_id\" = OLD.\"run_id\")\n      WHERE \"id\" = OLD.\"run_id\" AND \"has_usage_lines\";\n    END IF;\n    IF NEW.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\" SET \"has_usage_lines\" = true\n      WHERE \"id\" = NEW.\"run_id\" AND NOT \"has_usage_lines\";\n    END IF;\n  END IF;\n\n  RETURN NEW;\nEND\n$function$\n"
+      "name": "runs_init_usage_line_count",
+      "definition": "CREATE OR REPLACE FUNCTION public.runs_init_usage_line_count()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n  PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || NEW.\"id\", 0));\n  SELECT count(*)::integer INTO NEW.\"usage_line_count\"\n  FROM public.\"usage_lines\" l\n  WHERE l.\"run_id\" = NEW.\"id\";\n  RETURN NEW;\nEND\n$function$\n"
+    },
+    {
+      "name": "usage_lines_sync_counters_del",
+      "definition": "CREATE OR REPLACE FUNCTION public.usage_lines_sync_counters_del()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  r record;\nBEGIN\n  FOR r IN\n    SELECT \"scope\", \"period\", min(\"workspace_id\") AS \"workspace_id\", sum(\"delta\")::bigint AS \"delta\"\n    FROM (\n      SELECT\n        'sector:' || \"sector_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        -\"cost_micros\" AS \"delta\"\n      FROM old_rows\n      WHERE \"sector_id\" IS NOT NULL AND \"cost_micros\" <> 0\n      UNION ALL\n      SELECT\n        'workspace:' || \"workspace_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        -\"cost_micros\" AS \"delta\"\n      FROM old_rows\n      WHERE NOT (\"source\" = 'embedding' OR (\"source\" = 'search' AND \"user_id\" IS NULL))\n        AND \"cost_micros\" <> 0\n    ) d\n    GROUP BY \"scope\", \"period\"\n    HAVING sum(\"delta\") <> 0\n    ORDER BY \"scope\" COLLATE \"C\" ASC, \"period\" COLLATE \"C\" ASC\n  LOOP\n    INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n    SELECT r.\"scope\", r.\"period\", r.\"workspace_id\", r.\"delta\"\n    FROM public.\"workspaces\" w\n    WHERE w.\"id\" = r.\"workspace_id\"\n    ON CONFLICT (\"scope\", \"period\") DO UPDATE\n      SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n  END LOOP;\n\n  FOR r IN\n    SELECT \"run_id\", (-count(*))::integer AS \"delta\"\n    FROM old_rows\n    WHERE \"run_id\" IS NOT NULL\n    GROUP BY \"run_id\"\n    ORDER BY \"run_id\" COLLATE \"C\" ASC\n  LOOP\n    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r.\"run_id\", 0));\n    UPDATE public.\"runs\"\n    SET \"usage_line_count\" = \"usage_line_count\" + r.\"delta\"\n    WHERE \"id\" = r.\"run_id\";\n  END LOOP;\n\n  RETURN NULL;\nEND\n$function$\n"
+    },
+    {
+      "name": "usage_lines_sync_counters_ins",
+      "definition": "CREATE OR REPLACE FUNCTION public.usage_lines_sync_counters_ins()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  r record;\nBEGIN\n  FOR r IN\n    SELECT \"scope\", \"period\", min(\"workspace_id\") AS \"workspace_id\", sum(\"delta\")::bigint AS \"delta\"\n    FROM (\n      SELECT\n        'sector:' || \"sector_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        \"cost_micros\" AS \"delta\"\n      FROM new_rows\n      WHERE \"sector_id\" IS NOT NULL AND \"cost_micros\" <> 0\n      UNION ALL\n      SELECT\n        'workspace:' || \"workspace_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        \"cost_micros\" AS \"delta\"\n      FROM new_rows\n      WHERE NOT (\"source\" = 'embedding' OR (\"source\" = 'search' AND \"user_id\" IS NULL))\n        AND \"cost_micros\" <> 0\n    ) d\n    GROUP BY \"scope\", \"period\"\n    HAVING sum(\"delta\") <> 0\n    ORDER BY \"scope\" COLLATE \"C\" ASC, \"period\" COLLATE \"C\" ASC\n  LOOP\n    INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n    SELECT r.\"scope\", r.\"period\", r.\"workspace_id\", r.\"delta\"\n    FROM public.\"workspaces\" w\n    WHERE w.\"id\" = r.\"workspace_id\"\n    ON CONFLICT (\"scope\", \"period\") DO UPDATE\n      SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n  END LOOP;\n\n  FOR r IN\n    SELECT \"run_id\", count(*)::integer AS \"delta\"\n    FROM new_rows\n    WHERE \"run_id\" IS NOT NULL\n    GROUP BY \"run_id\"\n    ORDER BY \"run_id\" COLLATE \"C\" ASC\n  LOOP\n    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r.\"run_id\", 0));\n    UPDATE public.\"runs\"\n    SET \"usage_line_count\" = \"usage_line_count\" + r.\"delta\"\n    WHERE \"id\" = r.\"run_id\";\n  END LOOP;\n\n  RETURN NULL;\nEND\n$function$\n"
+    },
+    {
+      "name": "usage_lines_sync_counters_upd",
+      "definition": "CREATE OR REPLACE FUNCTION public.usage_lines_sync_counters_upd()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  r record;\nBEGIN\n  FOR r IN\n    SELECT \"scope\", \"period\", min(\"workspace_id\") AS \"workspace_id\", sum(\"delta\")::bigint AS \"delta\"\n    FROM (\n      SELECT\n        'sector:' || \"sector_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        -\"cost_micros\" AS \"delta\"\n      FROM old_rows\n      WHERE \"sector_id\" IS NOT NULL AND \"cost_micros\" <> 0\n      UNION ALL\n      SELECT\n        'sector:' || \"sector_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        \"cost_micros\" AS \"delta\"\n      FROM new_rows\n      WHERE \"sector_id\" IS NOT NULL AND \"cost_micros\" <> 0\n      UNION ALL\n      SELECT\n        'workspace:' || \"workspace_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        -\"cost_micros\" AS \"delta\"\n      FROM old_rows\n      WHERE NOT (\"source\" = 'embedding' OR (\"source\" = 'search' AND \"user_id\" IS NULL))\n        AND \"cost_micros\" <> 0\n      UNION ALL\n      SELECT\n        'workspace:' || \"workspace_id\" AS \"scope\",\n        to_char(\"at\" AT TIME ZONE 'UTC', 'YYYY-MM') AS \"period\",\n        \"workspace_id\",\n        \"cost_micros\" AS \"delta\"\n      FROM new_rows\n      WHERE NOT (\"source\" = 'embedding' OR (\"source\" = 'search' AND \"user_id\" IS NULL))\n        AND \"cost_micros\" <> 0\n    ) d\n    GROUP BY \"scope\", \"period\"\n    HAVING sum(\"delta\") <> 0\n    ORDER BY \"scope\" COLLATE \"C\" ASC, \"period\" COLLATE \"C\" ASC\n  LOOP\n    INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n    SELECT r.\"scope\", r.\"period\", r.\"workspace_id\", r.\"delta\"\n    FROM public.\"workspaces\" w\n    WHERE w.\"id\" = r.\"workspace_id\"\n    ON CONFLICT (\"scope\", \"period\") DO UPDATE\n      SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n  END LOOP;\n\n  FOR r IN\n    SELECT \"run_id\", sum(\"delta\")::integer AS \"delta\"\n    FROM (\n      SELECT \"run_id\", -1 AS \"delta\" FROM old_rows WHERE \"run_id\" IS NOT NULL\n      UNION ALL\n      SELECT \"run_id\", 1 AS \"delta\" FROM new_rows WHERE \"run_id\" IS NOT NULL\n    ) d\n    GROUP BY \"run_id\"\n    HAVING sum(\"delta\") <> 0\n    ORDER BY \"run_id\" COLLATE \"C\" ASC\n  LOOP\n    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r.\"run_id\", 0));\n    UPDATE public.\"runs\"\n    SET \"usage_line_count\" = \"usage_line_count\" + r.\"delta\"\n    WHERE \"id\" = r.\"run_id\";\n  END LOOP;\n\n  RETURN NULL;\nEND\n$function$\n"
     }
   ]
 }

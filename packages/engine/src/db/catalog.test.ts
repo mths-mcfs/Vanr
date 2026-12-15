@@ -1223,16 +1223,23 @@ describe("the migrations", () => {
     }
   });
 
-  test("0023 backfills runs.has_usage_lines and workspace/sector counters, and keeps them in sync via trigger", async () => {
+  test("0023 backfills runs.usage_line_count and workspace/sector counters (including zero-sum), locks tables, and syncs via triggers", async () => {
     const pg = new PGlite({ extensions: { pg_trgm } });
     try {
       const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
       const tags: string[] = entries.map((e: { tag: string }) => e.tag);
       const run = async (tag: string) => {
-        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
-          "--> statement-breakpoint",
-        ))
-          if (st.trim()) await pg.exec(st);
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
       };
       const target = tags.find((t) => t.startsWith("0023_")) ?? "";
       expect(target).toStartWith("0023_");
@@ -1241,16 +1248,21 @@ describe("the migrations", () => {
         insert into workspaces (id, name) values ('w1', 'W1');
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
           ('ag1', 'w1', 'Principal', 'principal', 'm', 'u1', '{}', true);
-        insert into sectors (id, workspace_id, name, slug) values ('sec1', 'w1', 'Sales', 'sales');
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec1', 'w1', 'Sales', 'sales'),
+          ('sec_zero', 'w1', 'Zero', 'zero');
         insert into runs (id, workspace_id, agent_id, model, cost_usd, created_at) values
           ('run_legacy', 'w1', 'ag1', 'm', 0.5, '2026-09-15T00:00:00Z'),
           ('run_cross', 'w1', 'ag1', 'm', 0.75, '2026-09-30T23:55:00Z'),
           ('run_same', 'w1', 'ag1', 'm', 0.25, '2026-10-05T12:00:00Z');
         insert into usage_lines (id, workspace_id, agent_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
-          ('ul_cross', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 750000, '2026-10-01T00:05:00Z'),
+          ('ul_cross_1', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 500000, '2026-09-30T23:56:00Z'),
+          ('ul_cross_2', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 250000, '2026-10-01T00:05:00Z'),
           ('ul_same', 'w1', 'ag1', 'u1', 'run_same', null, 'chat', 'm', 250000, '2026-10-05T12:00:00Z'),
           ('ul_emb', 'w1', null, null, null, 'sec1', 'embedding', 'm', 900000, '2026-10-06T00:00:00Z'),
-          ('ul_old_search', 'w1', null, null, null, null, 'search', 'm', 400000, '2026-10-07T00:00:00Z');
+          ('ul_old_search', 'w1', null, null, null, null, 'search', 'm', 400000, '2026-10-07T00:00:00Z'),
+          ('ul_zero_pos', 'w1', 'ag1', 'u1', null, 'sec_zero', 'chat', 'm', 500000, '2026-11-01T00:00:00Z'),
+          ('ul_zero_neg', 'w1', 'ag1', 'u1', null, 'sec_zero', 'chat', 'm', -500000, '2026-11-02T00:00:00Z');
         insert into budget_counters (scope, period, workspace_id, spent_micros) values
           ('workspace:w1', '2026-10', 'w1', 123),
           ('sector:sec1', '2026-10', 'w1', 456),
@@ -1258,53 +1270,59 @@ describe("the migrations", () => {
       `);
       await run(target);
 
-      expect((await pg.query("select id, has_usage_lines from runs order by id")).rows).toEqual([
-        { id: "run_cross", has_usage_lines: true },
-        { id: "run_legacy", has_usage_lines: false },
-        { id: "run_same", has_usage_lines: true },
+      expect((await pg.query("select id, usage_line_count from runs order by id")).rows).toEqual([
+        { id: "run_cross", usage_line_count: 2 },
+        { id: "run_legacy", usage_line_count: 0 },
+        { id: "run_same", usage_line_count: 1 },
       ]);
       expect(
         (await pg.query("select scope, period, spent_micros from budget_counters order by scope, period"))
           .rows,
       ).toEqual([
         { scope: "agent:ag1", period: "2026-10", spent_micros: 789 },
-        { scope: "sector:sec1", period: "2026-10", spent_micros: 1650000 },
-        { scope: "workspace:w1", period: "2026-10", spent_micros: 1000000 },
+        { scope: "sector:sec1", period: "2026-09", spent_micros: 500000 },
+        { scope: "sector:sec1", period: "2026-10", spent_micros: 1150000 },
+        { scope: "sector:sec_zero", period: "2026-11", spent_micros: 0 },
+        { scope: "workspace:w1", period: "2026-09", spent_micros: 500000 },
+        { scope: "workspace:w1", period: "2026-10", spent_micros: 500000 },
+        { scope: "workspace:w1", period: "2026-11", spent_micros: 0 },
       ]);
 
-      // Direct post-0023 insert updates counters and flips runs.has_usage_lines (including across months).
+      // S5: Deleting the negative line from a zero-sum pre-migration month raises both counters to +500000.
+      await pg.exec("delete from usage_lines where id = 'ul_zero_neg'");
+      expect(
+        (
+          await pg.query(
+            "select scope, spent_micros from budget_counters where period = '2026-11' order by scope",
+          )
+        ).rows,
+      ).toEqual([
+        { scope: "sector:sec_zero", spent_micros: 500000 },
+        { scope: "workspace:w1", spent_micros: 500000 },
+      ]);
+
+      // S3: Inserting usage_lines BEFORE runs initializes runs.usage_line_count from existing usage_lines.
+      await pg.exec(`
+        insert into usage_lines (id, workspace_id, user_id, run_id, source, model, cost_micros, at) values
+          ('ul_before_run', 'w1', 'u1', 'run_after', 'chat', 'm', 600000, '2026-10-12T00:00:00Z');
+        insert into runs (id, workspace_id, agent_id, model, cost_usd, created_at) values
+          ('run_after', 'w1', 'ag1', 'm', 0.6, '2026-09-20T00:00:00Z');
+      `);
+      expect((await pg.query("select usage_line_count from runs where id = 'run_after'")).rows).toEqual([
+        { usage_line_count: 1 },
+      ]);
+
+      // Direct post-0023 insert increments counters and usage_line_count; deleting decrements back to 0.
       await pg.exec(`
         insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
           ('ul_late', 'w1', 'u1', 'run_legacy', 'sec1', 'search', 'm', 300000, '2026-10-10T00:00:00Z');
       `);
-      expect((await pg.query("select has_usage_lines from runs where id = 'run_legacy'")).rows).toEqual([
-        { has_usage_lines: true },
+      expect((await pg.query("select usage_line_count from runs where id = 'run_legacy'")).rows).toEqual([
+        { usage_line_count: 1 },
       ]);
-      expect(
-        (
-          await pg.query(
-            "select scope, spent_micros from budget_counters where scope in ('sector:sec1', 'workspace:w1') order by scope",
-          )
-        ).rows,
-      ).toEqual([
-        { scope: "sector:sec1", spent_micros: 1950000 },
-        { scope: "workspace:w1", spent_micros: 1300000 },
-      ]);
-
-      // Deleting the line reverses the counter and clears runs.has_usage_lines when no other line remains.
       await pg.exec("delete from usage_lines where id = 'ul_late'");
-      expect((await pg.query("select has_usage_lines from runs where id = 'run_legacy'")).rows).toEqual([
-        { has_usage_lines: false },
-      ]);
-      expect(
-        (
-          await pg.query(
-            "select scope, spent_micros from budget_counters where scope in ('sector:sec1', 'workspace:w1') order by scope",
-          )
-        ).rows,
-      ).toEqual([
-        { scope: "sector:sec1", spent_micros: 1650000 },
-        { scope: "workspace:w1", spent_micros: 1000000 },
+      expect((await pg.query("select usage_line_count from runs where id = 'run_legacy'")).rows).toEqual([
+        { usage_line_count: 0 },
       ]);
 
       // Cascading workspace delete completes cleanly even though usage_lines and budget_counters both cascade.
