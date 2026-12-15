@@ -20,6 +20,7 @@ import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
+import ledgerCountersAndRunsHasUsageLines from "./fixtures/catalog-ledger-counters-and-runs-has-usage-lines.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
 import memoryBitemporalAndArchives from "./fixtures/catalog-memory-bitemporal-and-archives.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
@@ -120,6 +121,7 @@ const additions: MigrationDelta[] = [
   principalSectorsCore,
   singletonPrincipalCutover,
   hotPollingPartialIndexes,
+  ledgerCountersAndRunsHasUsageLines,
 ];
 
 const sections = [
@@ -1216,6 +1218,98 @@ describe("the migrations", () => {
       await pg.exec(`update agents set archived_at = now(), is_primary = false where id = 'ag_lead';
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
           ('ag_next', 'w3', 'Next', 'next', 'm', 'u1', '{}', true)`);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0023 backfills runs.has_usage_lines and workspace/sector counters, and keeps them in sync via trigger", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+          "--> statement-breakpoint",
+        ))
+          if (st.trim()) await pg.exec(st);
+      };
+      const target = tags.find((t) => t.startsWith("0023_")) ?? "";
+      expect(target).toStartWith("0023_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
+          ('ag1', 'w1', 'Principal', 'principal', 'm', 'u1', '{}', true);
+        insert into sectors (id, workspace_id, name, slug) values ('sec1', 'w1', 'Sales', 'sales');
+        insert into runs (id, workspace_id, agent_id, model, cost_usd, created_at) values
+          ('run_legacy', 'w1', 'ag1', 'm', 0.5, '2026-09-15T00:00:00Z'),
+          ('run_cross', 'w1', 'ag1', 'm', 0.75, '2026-09-30T23:55:00Z'),
+          ('run_same', 'w1', 'ag1', 'm', 0.25, '2026-10-05T12:00:00Z');
+        insert into usage_lines (id, workspace_id, agent_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
+          ('ul_cross', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 750000, '2026-10-01T00:05:00Z'),
+          ('ul_same', 'w1', 'ag1', 'u1', 'run_same', null, 'chat', 'm', 250000, '2026-10-05T12:00:00Z'),
+          ('ul_emb', 'w1', null, null, null, 'sec1', 'embedding', 'm', 900000, '2026-10-06T00:00:00Z'),
+          ('ul_old_search', 'w1', null, null, null, null, 'search', 'm', 400000, '2026-10-07T00:00:00Z');
+        insert into budget_counters (scope, period, workspace_id, spent_micros) values
+          ('workspace:w1', '2026-10', 'w1', 123),
+          ('sector:sec1', '2026-10', 'w1', 456),
+          ('agent:ag1', '2026-10', 'w1', 789);
+      `);
+      await run(target);
+
+      expect((await pg.query("select id, has_usage_lines from runs order by id")).rows).toEqual([
+        { id: "run_cross", has_usage_lines: true },
+        { id: "run_legacy", has_usage_lines: false },
+        { id: "run_same", has_usage_lines: true },
+      ]);
+      expect(
+        (await pg.query("select scope, period, spent_micros from budget_counters order by scope, period"))
+          .rows,
+      ).toEqual([
+        { scope: "agent:ag1", period: "2026-10", spent_micros: 789 },
+        { scope: "sector:sec1", period: "2026-10", spent_micros: 1650000 },
+        { scope: "workspace:w1", period: "2026-10", spent_micros: 1000000 },
+      ]);
+
+      // Direct post-0023 insert updates counters and flips runs.has_usage_lines (including across months).
+      await pg.exec(`
+        insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
+          ('ul_late', 'w1', 'u1', 'run_legacy', 'sec1', 'search', 'm', 300000, '2026-10-10T00:00:00Z');
+      `);
+      expect((await pg.query("select has_usage_lines from runs where id = 'run_legacy'")).rows).toEqual([
+        { has_usage_lines: true },
+      ]);
+      expect(
+        (
+          await pg.query(
+            "select scope, spent_micros from budget_counters where scope in ('sector:sec1', 'workspace:w1') order by scope",
+          )
+        ).rows,
+      ).toEqual([
+        { scope: "sector:sec1", spent_micros: 1950000 },
+        { scope: "workspace:w1", spent_micros: 1300000 },
+      ]);
+
+      // Deleting the line reverses the counter and clears runs.has_usage_lines when no other line remains.
+      await pg.exec("delete from usage_lines where id = 'ul_late'");
+      expect((await pg.query("select has_usage_lines from runs where id = 'run_legacy'")).rows).toEqual([
+        { has_usage_lines: false },
+      ]);
+      expect(
+        (
+          await pg.query(
+            "select scope, spent_micros from budget_counters where scope in ('sector:sec1', 'workspace:w1') order by scope",
+          )
+        ).rows,
+      ).toEqual([
+        { scope: "sector:sec1", spent_micros: 1650000 },
+        { scope: "workspace:w1", spent_micros: 1000000 },
+      ]);
+
+      // Cascading workspace delete completes cleanly even though usage_lines and budget_counters both cascade.
+      await pg.exec("delete from workspaces where id = 'w1'");
+      expect((await pg.query("select 1 from budget_counters")).rows).toHaveLength(0);
     } finally {
       await pg.close();
     }

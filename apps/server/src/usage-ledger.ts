@@ -12,6 +12,7 @@ import {
   type PriceBook,
   periodKey,
   periodStart,
+  platformEmbedding,
   RESERVATION_TTL_MS,
   type Reservation,
   type UsageLedger,
@@ -105,58 +106,83 @@ async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number
 }
 
 /**
- * What the workspace scope counts, in micros: every ledger row of the workspace in the month whatever scopes its call
- * went through (an agent's run reserves only its own), but the platform's embeddings (`platformEmbedding`); and a
- * run of the month with a cost and no ledger row (from before the ledger), once. Its counter row is only the lock
- * that makes the reservations of the scope go one at a time.
+ * Unledgered legacy runs' cost in the scope's period, in micros. Literal predicates match
+ * `runs_unledgered_cost_idx` (`WHERE cost_usd > 0 AND NOT has_usage_lines`) so Postgres plans an index-only scan.
+ */
+async function unledgeredRunsMicros(tx: Tx | Db, scope: BudgetScope, at: Date): Promise<number> {
+  const from = periodStart(scope, at) ?? new Date(0);
+  const to =
+    scope.period === "month" ? new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1)) : null;
+  const start = from.toISOString();
+  const end = (to ?? new Date("9999-12-31T00:00:00Z")).toISOString();
+  const [row] = await tx
+    .select({
+      runs: sql<number | string | null>`sum(${runs.costUsd})`,
+    })
+    .from(runs)
+    .where(
+      and(
+        eq(runs.workspaceId, scope.id),
+        sql`${runs.createdAt} >= ${start}::timestamptz`,
+        sql`${runs.createdAt} < ${end}::timestamptz`,
+        sql`${runs.costUsd} > 0`,
+        sql`not ${runs.hasUsageLines}`,
+      ),
+    );
+  return toMicros(Number(row?.runs ?? 0));
+}
+
+/**
+ * What the workspace scope counts, in micros: the authoritative `workspace:<id>` counter (maintained by the
+ * `usage_lines` trigger, excluding platform embeddings) plus any unledgered legacy runs (`cost_usd > 0 AND NOT
+ * has_usage_lines`) in the period.
  */
 export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date): Promise<number> {
   const from = periodStart(scope, at) ?? new Date(0);
   const to =
     scope.period === "month" ? new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1)) : null;
-  // One statement, so one snapshot: a run whose rows a settle commits meanwhile counts by its rows or by its cost,
-  // never by neither. The names are written out: inside the subqueries a bare column would bind to the wrong table.
-  // Bound as text: the postgres driver takes no Date in a raw template.
+  // One statement, so one snapshot: a run whose rows a settle commits meanwhile counts by its counter (with
+  // has_usage_lines = true) or by its legacy cost, never by both or neither. Bound as text: the postgres driver
+  // takes no Date in a raw template.
   const start = from.toISOString();
   const end = (to ?? new Date("9999-12-31T00:00:00Z")).toISOString();
+  const key = scopeKey(scope);
+  const period = periodKey(scope, at);
+  const linesQuery =
+    scope.period === "month"
+      ? sql<number | string | null>`(
+          select c.spent_micros from budget_counters c
+          where c.scope = ${key} and c.period = ${period})`
+      : sql<number | string | null>`(
+          select sum(c.spent_micros) from budget_counters c
+          where c.scope = ${key} and c.period <> 'total')`;
   const [row] = await tx
     .select({
-      lines: sql<number | string | null>`(
-        select sum(l.cost_micros) from usage_lines l
-        where l.workspace_id = ${scope.id} and l.at >= ${start}::timestamptz and l.at < ${end}::timestamptz
-          and not (l.source = 'embedding' or (l.source = 'search' and l.user_id is null)))`,
+      lines: linesQuery,
       runs: sql<number | string | null>`(
         select sum(r.cost_usd) from runs r
         where r.workspace_id = ${scope.id} and r.created_at >= ${start}::timestamptz and r.created_at < ${end}::timestamptz
-          and not exists (select 1 from usage_lines l where l.run_id = r.id))`,
+          and r.cost_usd > 0 and not r.has_usage_lines)`,
     })
     .from(sql`(select 1) as one`);
   return Number(row?.lines ?? 0) + toMicros(Number(row?.runs ?? 0));
 }
 
-const monthBounds = (at: Date) => ({
-  start: new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1)).toISOString(),
-  end: new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1)).toISOString(),
-});
-
 /**
- * A sector's spend in the month of `at`, in micros: its ledger rows, whatever scopes their calls went through, so a
- * month with the cap turned off for a while still counts in full when it comes back. The counter row of
- * `sector:<id>` is only the lock that makes the sector's reservations and writes go one at a time.
+ * A sector's spend in the month of `at`, in micros, read in O(1) from the authoritative `sector:<id>` counter
+ * (maintained by the `usage_lines` trigger regardless of whether a cap was active when the line was written).
  */
 async function sectorSpent(tx: Tx | Db, sectorId: string, at: Date): Promise<number> {
-  const { start, end } = monthBounds(at);
   const [row] = await tx
-    .select({ sum: sql<number | string | null>`sum(${lines.costMicros})` })
-    .from(lines)
+    .select({ spent: budgetCounters.spentMicros })
+    .from(budgetCounters)
     .where(
       and(
-        eq(lines.sectorId, sectorId),
-        sql`${lines.at} >= ${start}::timestamptz`,
-        sql`${lines.at} < ${end}::timestamptz`,
+        eq(budgetCounters.scope, `sector:${sectorId}`),
+        eq(budgetCounters.period, periodKey({ period: "month" }, at)),
       ),
     );
-  return Number(row?.sum ?? 0);
+  return row?.spent ?? 0;
 }
 
 /**
@@ -168,13 +194,13 @@ export async function sectorMonth(
   sectorId: string,
   at: Date,
 ): Promise<{ spent: number; reserved: number }> {
-  const { start, end } = monthBounds(at);
   const scope = `sector:${sectorId}`;
+  const period = periodKey({ period: "month" }, at);
   const [row] = await db
     .select({
       spent: sql<number | string | null>`(
-        select sum(l.cost_micros) from usage_lines l
-        where l.sector_id = ${sectorId} and l.at >= ${start}::timestamptz and l.at < ${end}::timestamptz)`,
+        select c.spent_micros from budget_counters c
+        where c.scope = ${scope} and c.period = ${period})`,
       reserved: sql<number | string | null>`(
         select sum(r.estimate_micros) from usage_reservation_scopes s
         join usage_reservations r on r.id = s.reservation_id
@@ -223,8 +249,24 @@ async function lockCounter(tx: Tx, workspaceId: string, scope: BudgetScope, at: 
   return row?.spentMicros ?? 0;
 }
 
-const byKey = (scopes: readonly BudgetScope[]) =>
-  [...scopes].sort((a, b) => (scopeKey(a) < scopeKey(b) ? -1 : 1));
+const byKey = (scopes: readonly BudgetScope[], at?: Date) => {
+  const seen = new Set<string>();
+  const unique: BudgetScope[] = [];
+  for (const s of scopes) {
+    const k = `${scopeKey(s)}:${at ? periodKey(s, at) : s.period}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    unique.push(s);
+  }
+  return unique.sort((a, b) => {
+    const ka = scopeKey(a);
+    const kb = scopeKey(b);
+    if (ka !== kb) return ka < kb ? -1 : 1;
+    const pa = at ? periodKey(a, at) : a.period;
+    const pb = at ? periodKey(b, at) : b.period;
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+  });
+};
 
 /**
  * The one sector a call is for: the call's own, the reservation's, or the one its sector scope names. Two different
@@ -238,12 +280,28 @@ function oneSector(scopes: readonly BudgetScope[], ...given: (string | null | un
 }
 
 /**
- * The scopes whose counters a write locks: the call's, plus its sector even with the cap off, so a write that
- * carries the sector waits for a reservation of the sector in flight and the next one sees it.
+ * The scopes a reservation holds: the call's, plus its sector even with the cap off, so a delete sees the call in
+ * flight and a cap set meanwhile counts it.
  */
-function writeScopes(scopes: readonly BudgetScope[], sectorId: string | null): readonly BudgetScope[] {
+function heldScopes(scopes: readonly BudgetScope[], sectorId: string | null): readonly BudgetScope[] {
   if (!sectorId || scopes.some((s) => s.kind === "sector")) return scopes;
   return [...scopes, { kind: "sector", id: sectorId, limitUsd: 0, period: "month" }];
+}
+
+/**
+ * All counters a settle/record write locks in `byKey` order before `writeLines`: the call's scopes, its sector
+ * (capped or not), and `workspace:<id>` whenever any line counts toward workspace spend. Locking them upfront in
+ * key order ensures the `usage_lines` trigger updates already-locked rows and never deadlocks with reservations.
+ */
+function writeLockScopes(
+  scopes: readonly BudgetScope[],
+  workspaceId: string,
+  sectorId: string | null,
+  billableToWorkspace: boolean,
+): readonly BudgetScope[] {
+  const out: BudgetScope[] = [...heldScopes(scopes, sectorId)];
+  if (billableToWorkspace) out.push({ kind: "workspace", id: workspaceId, limitUsd: 0, period: "month" });
+  return out;
 }
 
 /**
@@ -267,7 +325,7 @@ async function lockSector(tx: Tx, workspaceId: string, sectorId: string) {
  * reads the ledger, and a counter born after the rows would count the same call twice.
  */
 async function lockCounters(tx: Tx, workspaceId: string, scopes: readonly BudgetScope[], at: Date) {
-  for (const scope of byKey(scopes)) await lockCounter(tx, workspaceId, scope, at);
+  for (const scope of byKey(scopes, at)) await lockCounter(tx, workspaceId, scope, at);
 }
 
 async function addSpent(
@@ -277,7 +335,13 @@ async function addSpent(
   at: Date,
   micros: number,
 ) {
-  for (const scope of byKey(scopes)) {
+  if (micros === 0) return;
+  // `workspace:<id>` and `sector:<id>` counters are maintained atomically by the `usage_lines` trigger.
+  const manual = byKey(
+    scopes.filter((s) => s.kind !== "workspace" && s.kind !== "sector"),
+    at,
+  );
+  for (const scope of manual) {
     await lockCounter(tx, workspaceId, scope, at);
     await tx
       .update(budgetCounters)
@@ -288,12 +352,10 @@ async function addSpent(
 
 async function writeLines(
   tx: Tx,
-  book: PriceBook,
-  call: ModelCall,
+  out: ReturnType<typeof checkedLines>,
   reservation: Reservation | null,
   sectorId: string | null,
 ): Promise<number> {
-  const out = checkedLines(book, call, reservation?.estimateUsd);
   if (out.length === 0) return 0;
   const inserted = await tx
     .insert(lines)
@@ -362,14 +424,14 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
-        for (const scope of byKey(scopes)) {
+        for (const scope of byKey(scopes, at)) {
           const counted = await lockCounter(tx, workspaceId, scope, at);
           const spent =
             scope.kind === "workspace"
-              ? await workspaceSpent(tx, scope, at)
-              : scope.kind === "sector"
-                ? await sectorSpent(tx, scope.id, at)
-                : counted;
+              ? scope.period === "month"
+                ? counted + (await unledgeredRunsMicros(tx, scope, at))
+                : await workspaceSpent(tx, scope, at)
+              : counted;
           const reserved = await reservedMicros(tx, scope, at);
           if (spent + reserved + estimate > toMicros(scope.limitUsd))
             return {
@@ -398,7 +460,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           expiresAt: reservation.expiresAt,
         });
         // The sector's link, capped or not: a delete sees the call in flight, and a cap set meanwhile counts it.
-        const held = writeScopes(scopes, sectorId);
+        const held = heldScopes(scopes, sectorId);
         if (held.length)
           await tx
             .insert(usageReservationScopes)
@@ -417,7 +479,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
     async settle(reservation, call) {
       const out = checkedLines(book, call, reservation.estimateUsd);
       const sectorId = oneSector(reservation.scopes, call.sectorId, reservation.sectorId);
-      const scopes = writeScopes(reservation.scopes, sectorId);
+      const billableToWorkspace = out.some((l) => !platformEmbedding(l) && toMicros(l.costUsd) > 0);
+      const scopes = writeLockScopes(reservation.scopes, call.workspaceId, sectorId, billableToWorkspace);
       return db.transaction(async (tx) => {
         const [claimed] = await tx
           .update(usageReservations)
@@ -429,7 +492,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         // Already recorded (or released): repeating does not record again.
         if (!claimed) return { costUsd: cost };
         await lockCounters(tx, reservation.workspaceId, scopes, call.at);
-        const micros = await writeLines(tx, book, call, reservation, sectorId);
+        const micros = await writeLines(tx, out, reservation, sectorId);
         await addSpent(tx, reservation.workspaceId, scopes, call.at, micros);
         return { costUsd: cost };
       });
@@ -443,12 +506,13 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
     },
 
     async record(call, capScopes) {
-      checkedLines(book, call);
+      const out = checkedLines(book, call);
       const sectorId = oneSector(capScopes, call.sectorId);
-      const scopes = writeScopes(capScopes, sectorId);
+      const billableToWorkspace = out.some((l) => !platformEmbedding(l) && toMicros(l.costUsd) > 0);
+      const scopes = writeLockScopes(capScopes, call.workspaceId, sectorId, billableToWorkspace);
       return db.transaction(async (tx) => {
         await lockCounters(tx, call.workspaceId, scopes, call.at);
-        const micros = await writeLines(tx, book, call, null, sectorId);
+        const micros = await writeLines(tx, out, null, sectorId);
         await addSpent(tx, call.workspaceId, scopes, call.at, micros);
         return { costUsd: micros / 1_000_000 };
       });

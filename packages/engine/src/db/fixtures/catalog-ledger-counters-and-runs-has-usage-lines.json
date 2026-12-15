@@ -1,0 +1,41 @@
+{
+  "columns": [
+    {
+      "table": "runs",
+      "name": "has_usage_lines",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "runs",
+      "name": "runs_has_usage_lines_not_null",
+      "type": "n",
+      "definition": "NOT NULL has_usage_lines"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "runs",
+      "name": "runs_unledgered_cost_idx",
+      "definition": "CREATE INDEX runs_unledgered_cost_idx ON public.runs USING btree (workspace_id, created_at) INCLUDE (cost_usd) WHERE ((cost_usd > (0)::double precision) AND (NOT has_usage_lines))"
+    }
+  ],
+  "triggers": [
+    {
+      "table": "usage_lines",
+      "name": "usage_lines_sync_counters_trg",
+      "definition": "CREATE TRIGGER usage_lines_sync_counters_trg AFTER INSERT OR DELETE OR UPDATE ON public.usage_lines FOR EACH ROW EXECUTE FUNCTION usage_lines_sync_counters()",
+      "enabled": "O"
+    }
+  ],
+  "functions": [
+    {
+      "name": "usage_lines_sync_counters",
+      "definition": "CREATE OR REPLACE FUNCTION public.usage_lines_sync_counters()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\n  v_old_period text;\n  v_new_period text;\n  v_old_ws boolean;\n  v_new_ws boolean;\nBEGIN\n  IF TG_OP = 'INSERT' THEN\n    v_new_period := to_char(NEW.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n    v_new_ws := NOT (NEW.\"source\" = 'embedding' OR (NEW.\"source\" = 'search' AND NEW.\"user_id\" IS NULL));\n    IF NEW.\"sector_id\" IS NOT NULL AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('sector:' || NEW.\"sector_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF v_new_ws AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('workspace:' || NEW.\"workspace_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF NEW.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\" SET \"has_usage_lines\" = true\n      WHERE \"id\" = NEW.\"run_id\" AND NOT \"has_usage_lines\";\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  IF TG_OP = 'DELETE' THEN\n    v_old_period := to_char(OLD.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n    v_old_ws := NOT (OLD.\"source\" = 'embedding' OR (OLD.\"source\" = 'search' AND OLD.\"user_id\" IS NULL));\n    IF OLD.\"sector_id\" IS NOT NULL AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'sector:' || OLD.\"sector_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF v_old_ws AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'workspace:' || OLD.\"workspace_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF OLD.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\"\n      SET \"has_usage_lines\" = EXISTS (SELECT 1 FROM public.\"usage_lines\" l WHERE l.\"run_id\" = OLD.\"run_id\")\n      WHERE \"id\" = OLD.\"run_id\" AND \"has_usage_lines\";\n    END IF;\n    RETURN OLD;\n  END IF;\n\n  v_old_period := to_char(OLD.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n  v_new_period := to_char(NEW.\"at\" AT TIME ZONE 'UTC', 'YYYY-MM');\n  v_old_ws := NOT (OLD.\"source\" = 'embedding' OR (OLD.\"source\" = 'search' AND OLD.\"user_id\" IS NULL));\n  v_new_ws := NOT (NEW.\"source\" = 'embedding' OR (NEW.\"source\" = 'search' AND NEW.\"user_id\" IS NULL));\n\n  IF OLD.\"sector_id\" IS DISTINCT FROM NEW.\"sector_id\"\n     OR OLD.\"workspace_id\" IS DISTINCT FROM NEW.\"workspace_id\"\n     OR v_old_period IS DISTINCT FROM v_new_period\n     OR v_old_ws IS DISTINCT FROM v_new_ws\n     OR OLD.\"cost_micros\" IS DISTINCT FROM NEW.\"cost_micros\"\n  THEN\n    IF OLD.\"sector_id\" IS NOT NULL AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'sector:' || OLD.\"sector_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF NEW.\"sector_id\" IS NOT NULL AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('sector:' || NEW.\"sector_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n    IF v_old_ws AND OLD.\"cost_micros\" <> 0 THEN\n      UPDATE public.\"budget_counters\"\n      SET \"spent_micros\" = \"spent_micros\" - OLD.\"cost_micros\"\n      WHERE \"scope\" = 'workspace:' || OLD.\"workspace_id\" AND \"period\" = v_old_period;\n    END IF;\n    IF v_new_ws AND NEW.\"cost_micros\" <> 0 THEN\n      INSERT INTO public.\"budget_counters\" (\"scope\", \"period\", \"workspace_id\", \"spent_micros\")\n      VALUES ('workspace:' || NEW.\"workspace_id\", v_new_period, NEW.\"workspace_id\", NEW.\"cost_micros\")\n      ON CONFLICT (\"scope\", \"period\") DO UPDATE\n        SET \"spent_micros\" = public.\"budget_counters\".\"spent_micros\" + EXCLUDED.\"spent_micros\";\n    END IF;\n  END IF;\n\n  IF OLD.\"run_id\" IS DISTINCT FROM NEW.\"run_id\" THEN\n    IF OLD.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\"\n      SET \"has_usage_lines\" = EXISTS (SELECT 1 FROM public.\"usage_lines\" l WHERE l.\"run_id\" = OLD.\"run_id\")\n      WHERE \"id\" = OLD.\"run_id\" AND \"has_usage_lines\";\n    END IF;\n    IF NEW.\"run_id\" IS NOT NULL THEN\n      UPDATE public.\"runs\" SET \"has_usage_lines\" = true\n      WHERE \"id\" = NEW.\"run_id\" AND NOT \"has_usage_lines\";\n    END IF;\n  END IF;\n\n  RETURN NEW;\nEND\n$function$\n"
+    }
+  ]
+}

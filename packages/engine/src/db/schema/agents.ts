@@ -148,6 +148,8 @@ export const runs = pgTable(
     cachedTokens: integer("cached_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
     costUsd: doublePrecision("cost_usd").notNull().default(0),
+    /** True once any `usage_lines` row references this run; maintained by the `usage_lines` sync trigger. */
+    hasUsageLines: boolean("has_usage_lines").notNull().default(false),
     createdAt: createdAt(),
     startedAt: ts("started_at"),
     lastPingAt: ts("last_ping_at"),
