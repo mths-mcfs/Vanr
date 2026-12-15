@@ -1,10 +1,13 @@
 // UI tests for the toggleable Human vs Agent provenance gutter (EN & PT-BR) and
 // admin-only Wiki Git Sync access in the Wiki Index.
 import { describe, expect, test } from "bun:test";
+import { Schema } from "@milkdown/kit/prose/model";
+import { EditorState } from "@milkdown/kit/prose/state";
 import { screen, waitFor, within } from "@testing-library/react";
+import type { WikiProvenanceBlock, WikiProvenanceBlockType } from "@vanr/contract";
 import { deriveWikiProvenance, provenanceBlockHash } from "@vanr/engine/wiki/provenance";
 import { renderApp } from "../../../../test/app.tsx";
-import { alignProvenanceBlocks } from "../editor/provenance.ts";
+import { alignProvenanceBlocks, collectDocBlocks } from "../editor/provenance.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 /** The page with its drawer open, where authorship is switched on and off. */
@@ -92,6 +95,255 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
     expect(aligned[1]).toBeUndefined();
     expect(aligned[2]?.authorKind).toBe("person");
     expect(aligned[3]?.authorKind).toBe("agent");
+  });
+});
+
+function makeDocBlock(text: string, blockType: WikiProvenanceBlockType = "paragraph") {
+  return {
+    blockType,
+    textHash: provenanceBlockHash(blockType === "thematic_break" ? "" : text),
+  };
+}
+
+function makeProvBlock(
+  index: number,
+  text: string,
+  authorKind: "person" | "agent",
+  authorId: string,
+  blockType: WikiProvenanceBlockType = "paragraph",
+): WikiProvenanceBlock {
+  return {
+    blockIndex: index,
+    blockType,
+    textHash: provenanceBlockHash(blockType === "thematic_break" ? "" : text),
+    startLine: index + 1,
+    endLine: index + 1,
+    authorKind,
+    author: { type: authorKind, id: authorId },
+    source: "revision",
+    version: index + 1,
+    updatedAt: "2026-11-01T10:00:00.000Z",
+  };
+}
+
+describe("alignProvenanceBlocks and collectDocBlocks regression guards", () => {
+  test("preserves leftmost-match author attribution on duplicate blocks ([A] vs [B, A1, A2] and mirror)", () => {
+    const prov = [
+      makeProvBlock(0, "B", "person", "usr_b"),
+      makeProvBlock(1, "A", "person", "usr_a1"),
+      makeProvBlock(2, "A", "agent", "agt_a2"),
+    ];
+    const aligned = alignProvenanceBlocks([makeDocBlock("A")], prov);
+    expect(aligned).toHaveLength(1);
+    expect(aligned[0]?.author.id).toBe("usr_a1");
+    expect(aligned[0]?.authorKind).toBe("person");
+
+    // Mirror case: [B, A1, A2] vs [A] must attribute the leftmost doc block A1, not A2.
+    const mirror = alignProvenanceBlocks(
+      [makeDocBlock("B"), makeDocBlock("A"), makeDocBlock("A")],
+      [makeProvBlock(0, "A", "agent", "agt_only")],
+    );
+    expect(mirror[0]).toBeUndefined();
+    expect(mirror[1]?.author.id).toBe("agt_only");
+    expect(mirror[2]).toBeUndefined();
+
+    // Edited first block where prov[0] collides with the first suffix block ([C, B, A] vs [B0, B1, A]).
+    const collidedSuffix = alignProvenanceBlocks(
+      [makeDocBlock("C"), makeDocBlock("B"), makeDocBlock("A")],
+      [
+        makeProvBlock(0, "B", "person", "usr_b0"),
+        makeProvBlock(1, "B", "agent", "agt_b1"),
+        makeProvBlock(2, "A", "person", "usr_a"),
+      ],
+    );
+    expect(collidedSuffix[0]).toBeUndefined();
+    expect(collidedSuffix[1]?.author.id).toBe("usr_b0");
+    expect(collidedSuffix[2]?.author.id).toBe("usr_a");
+  });
+
+  test("handles inline edit, insert, delete, split with duplicate thematic breaks, and reorder", () => {
+    const baseProv = [
+      makeProvBlock(0, "Title", "person", "usr_1", "heading"),
+      makeProvBlock(1, "Alpha", "person", "usr_2"),
+      makeProvBlock(2, "", "agent", "agt_hr1", "thematic_break"),
+      makeProvBlock(3, "Beta", "agent", "agt_3"),
+      makeProvBlock(4, "", "person", "usr_hr2", "thematic_break"),
+      makeProvBlock(5, "Gamma", "person", "usr_4"),
+    ];
+
+    // Inline edit of block 1 (same blockType -> 1:1 gap fill keeps usr_2; suffix keeps all attributions).
+    const inlineEdited = alignProvenanceBlocks(
+      [
+        makeDocBlock("Title", "heading"),
+        makeDocBlock("Alpha edited"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Beta"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Gamma"),
+      ],
+      baseProv,
+    );
+    expect(inlineEdited.map((b) => b?.author.id)).toEqual([
+      "usr_1",
+      "usr_2",
+      "agt_hr1",
+      "agt_3",
+      "usr_hr2",
+      "usr_4",
+    ]);
+
+    // Inline edit changing blockType (paragraph -> heading) must NOT carry over attribution.
+    const typeChanged = alignProvenanceBlocks(
+      [
+        makeDocBlock("Title", "heading"),
+        makeDocBlock("Alpha edited", "heading"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Beta"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Gamma"),
+      ],
+      baseProv,
+    );
+    expect(typeChanged[1]).toBeUndefined();
+    expect(typeChanged[3]?.author.id).toBe("agt_3");
+
+    // Insert a single paragraph in the middle.
+    const inserted = alignProvenanceBlocks(
+      [
+        makeDocBlock("Title", "heading"),
+        makeDocBlock("Alpha"),
+        makeDocBlock("Inserted paragraph"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Beta"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Gamma"),
+      ],
+      baseProv,
+    );
+    expect(inserted.map((b) => b?.author.id)).toEqual([
+      "usr_1",
+      "usr_2",
+      undefined,
+      "agt_hr1",
+      "agt_3",
+      "usr_hr2",
+      "usr_4",
+    ]);
+
+    // Delete a single paragraph in the middle.
+    const deleted = alignProvenanceBlocks(
+      [
+        makeDocBlock("Title", "heading"),
+        makeDocBlock("Alpha"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Gamma"),
+      ],
+      baseProv,
+    );
+    expect(deleted.map((b) => b?.author.id)).toEqual(["usr_1", "usr_2", "agt_hr1", "usr_hr2", "usr_4"]);
+
+    // Split 1 paragraph into 2 edited paragraphs while trailing suffix has duplicate thematic breaks.
+    const split = alignProvenanceBlocks(
+      [
+        makeDocBlock("Title", "heading"),
+        makeDocBlock("Alpha part 1"),
+        makeDocBlock("Alpha part 2"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Beta"),
+        makeDocBlock("", "thematic_break"),
+        makeDocBlock("Gamma"),
+      ],
+      baseProv,
+    );
+    expect(split.map((b) => b?.author.id)).toEqual([
+      "usr_1",
+      undefined,
+      undefined,
+      "agt_hr1",
+      "agt_3",
+      "usr_hr2",
+      "usr_4",
+    ]);
+
+    // Reorder: swapping Alpha and Beta preserves exact LCS tie-breaking (Alpha stays matched, Beta is unmatched).
+    const reordered = alignProvenanceBlocks(
+      [makeDocBlock("Title", "heading"), makeDocBlock("Beta"), makeDocBlock("Alpha"), makeDocBlock("Gamma")],
+      [
+        makeProvBlock(0, "Title", "person", "usr_1", "heading"),
+        makeProvBlock(1, "Alpha", "person", "usr_2"),
+        makeProvBlock(2, "Beta", "agent", "agt_3"),
+        makeProvBlock(3, "Gamma", "person", "usr_4"),
+      ],
+    );
+    expect(reordered.map((b) => b?.author.id)).toEqual(["usr_1", undefined, "usr_2", "usr_4"]);
+  });
+
+  test("enforces the 250,000-cell cap before prefix/suffix trimming", () => {
+    // 500 x 501 = 250,500 > 250,000. Even though 499 trailing blocks match as a suffix,
+    // enforcing the cap before trimming keeps the linear fallback where deleting prov[1]
+    // stalls the linear pointer at index 1 instead of running suffix-trimmed LCS.
+    const prov501: WikiProvenanceBlock[] = [
+      makeProvBlock(0, "Block 0", "person", "usr_0"),
+      makeProvBlock(1, "Deleted extra", "agent", "agt_extra"),
+      ...Array.from({ length: 499 }, (_, i) =>
+        makeProvBlock(i + 2, `Block ${i + 1}`, "person", `usr_${i + 1}`),
+      ),
+    ];
+    const doc500 = Array.from({ length: 500 }, (_, i) => makeDocBlock(`Block ${i}`));
+
+    const overCap = alignProvenanceBlocks(doc500, prov501);
+    expect(overCap[0]?.author.id).toBe("usr_0");
+    expect(overCap[1]).toBeUndefined();
+    expect(overCap[499]).toBeUndefined();
+
+    // At the exact 500 x 500 = 250,000 boundary, LCS runs and aligns the shifted tail.
+    const prov500 = prov501.slice(0, 500);
+    const atCap = alignProvenanceBlocks(doc500, prov500);
+    expect(atCap[0]?.author.id).toBe("usr_0");
+    expect(atCap[1]?.author.id).toBe("usr_1");
+    expect(atCap[498]?.author.id).toBe("usr_498");
+    expect(atCap[499]).toBeUndefined();
+  });
+
+  test("collectDocBlocks caches unchanged ProseMirror nodes and updates edited nodes", () => {
+    const schema = new Schema({
+      nodes: {
+        doc: { content: "block+" },
+        paragraph: { group: "block", content: "text*" },
+        heading: { group: "block", content: "text*", attrs: { level: { default: 2 } } },
+        hr: { group: "block" },
+        text: { inline: true },
+      },
+    });
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.heading.create({ level: 2 }, schema.text("Overview")),
+      schema.nodes.paragraph.create(null, schema.text("First paragraph")),
+      schema.nodes.hr.create(),
+      schema.nodes.paragraph.create(null, schema.text("Second paragraph")),
+    ]);
+
+    const first = collectDocBlocks(doc);
+    expect(first.map((b) => b.blockType)).toEqual(["heading", "paragraph", "thematic_break", "paragraph"]);
+
+    let state = EditorState.create({ doc });
+    // Edit inside the first paragraph (offset = heading.nodeSize + 1)
+    const paraStart = doc.child(0).nodeSize + 1;
+    state = state.apply(state.tr.insertText(" edited", paraStart + "First paragraph".length));
+
+    // Unchanged sibling nodes keep object identity; only paragraph 1 gets a new Node and hash.
+    expect(state.doc.child(0)).toBe(doc.child(0));
+    expect(state.doc.child(1)).not.toBe(doc.child(1));
+    expect(state.doc.child(2)).toBe(doc.child(2));
+    expect(state.doc.child(3)).toBe(doc.child(3));
+
+    const second = collectDocBlocks(state.doc);
+    expect(second[0]?.textHash).toBe(first[0]?.textHash);
+    expect(second[1]?.textHash).toBe(provenanceBlockHash("First paragraph edited"));
+    expect(second[1]?.textHash).not.toBe(first[1]?.textHash);
+    expect(second[2]?.textHash).toBe(first[2]?.textHash);
+    expect(second[3]?.textHash).toBe(first[3]?.textHash);
+    expect(second[3]?.offset).toBe((first[3]?.offset ?? 0) + " edited".length);
   });
 });
 
