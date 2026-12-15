@@ -1,6 +1,7 @@
 // The live wiki's test client: the Hocuspocus provider over the real /api/v1/wiki/collab socket, with the
 // session cookie of a signed-in `Browser`, and the waits the live tests share.
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { COLLAB_PATH } from "../src/wiki-collab";
@@ -62,17 +63,20 @@ export function connect(
   browser: Browser,
   workspaceId: string,
   name: string,
-  opts: { origin?: string } = {},
+  opts: { origin?: string; schemaVersion?: number | null } = {},
 ): Client {
   const cookie = [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
   const origin = opts.origin ?? srv.url;
+  const schemaVersion = opts.schemaVersion === undefined ? WIKI_EDITOR_SCHEMA_VERSION : opts.schemaVersion;
+  const versionParam =
+    schemaVersion === null ? "" : `&schemaVersion=${encodeURIComponent(String(schemaVersion))}`;
   class CookieSocket extends WebSocket {
     constructor(url: string | URL) {
       super(url, { headers: { cookie, origin } } as never);
     }
   }
   const socket = new HocuspocusProviderWebsocket({
-    url: `${srv.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${encodeURIComponent(workspaceId)}`,
+    url: `${srv.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${encodeURIComponent(workspaceId)}${versionParam}`,
     WebSocketPolyfill: CookieSocket,
     maxAttempts: 1,
   });
@@ -154,11 +158,21 @@ export interface Raw {
   synced(doc: string): Promise<boolean>;
 }
 
-export function rawSocket(srv: RunningServer, browser: Browser, workspaceId: string): Promise<Raw> {
+export function rawSocket(
+  srv: RunningServer,
+  browser: Browser,
+  workspaceId: string,
+  schemaVersion: number | null = WIKI_EDITOR_SCHEMA_VERSION,
+): Promise<Raw> {
   const cookie = [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
-  const ws = new WebSocket(`${srv.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${workspaceId}`, {
-    headers: { cookie, origin: srv.url },
-  } as never);
+  const versionParam =
+    schemaVersion === null ? "" : `&schemaVersion=${encodeURIComponent(String(schemaVersion))}`;
+  const ws = new WebSocket(
+    `${srv.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${workspaceId}${versionParam}`,
+    {
+      headers: { cookie, origin: srv.url },
+    } as never,
+  );
   ws.binaryType = "arraybuffer";
   const received: Uint8Array[] = [];
   const closed = new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)));

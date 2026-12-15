@@ -345,6 +345,63 @@ describe("alignProvenanceBlocks and collectDocBlocks regression guards", () => {
     expect(second[3]?.textHash).toBe(first[3]?.textHash);
     expect(second[3]?.offset).toBe((first[3]?.offset ?? 0) + " edited".length);
   });
+
+  test("collectDocBlocks fingerprints toggle summary + body and wiki_mention atoms to match Markdown provenance", () => {
+    const schema = new Schema({
+      nodes: {
+        doc: { content: "block+" },
+        paragraph: { group: "block", content: "inline*" },
+        toggle_summary: { content: "text*" },
+        toggle: { group: "block", content: "toggle_summary block*" },
+        wiki_mention: {
+          group: "inline",
+          inline: true,
+          atom: true,
+          attrs: { kind: { default: "person" }, id: { default: "" } },
+        },
+        text: { group: "inline", inline: true },
+      },
+    });
+    const md = [
+      "Ping @(vanr:person:usr_ana).",
+      "",
+      "<details><summary>Release Notes</summary>",
+      "",
+      "Shipped by @(vanr:agent:agt_1).",
+      "",
+      "</details>",
+      "",
+    ].join("\n");
+    const prov = deriveWikiProvenance([
+      {
+        version: 1,
+        body: md,
+        author: { type: "agent", id: "agt_1" },
+        createdAt: "2026-11-01T10:00:00.000Z",
+      },
+    ]);
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(null, [
+        schema.text("Ping "),
+        schema.nodes.wiki_mention.create({ kind: "person", id: "usr_ana" }),
+        schema.text("."),
+      ]),
+      schema.nodes.toggle.create(null, [
+        schema.nodes.toggle_summary.create(null, schema.text("Release Notes")),
+        schema.nodes.paragraph.create(null, [
+          schema.text("Shipped by "),
+          schema.nodes.wiki_mention.create({ kind: "agent", id: "agt_1" }),
+          schema.text("."),
+        ]),
+      ]),
+    ]);
+    const blocks = collectDocBlocks(doc);
+    expect(blocks.map((b) => [b.blockType, b.textHash])).toEqual(
+      prov.blocks.map((b) => [b.blockType, b.textHash]),
+    );
+    const aligned = alignProvenanceBlocks(blocks, prov.blocks);
+    expect(aligned.map((b) => b?.author.id)).toEqual(["agt_1", "agt_1"]);
+  });
 });
 
 describe("wiki index Git sync menu is strictly admin-only", () => {

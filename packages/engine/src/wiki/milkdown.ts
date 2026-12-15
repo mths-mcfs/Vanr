@@ -1,8 +1,11 @@
 // Wiki editor schema on Milkdown 7 (ProseMirror + remark), the same in the browser and on the server.
 // The markdown is the source of truth and the round trip md → editor → md must not change the text.
-// What plain markdown does not know becomes an atom that comes out identical:
+// What plain markdown does not know becomes a first-class node/mark or an atom that comes out identical:
+// - `highlight` mark: ==highlighted text==;
+// - `toggle` / `toggle_summary`: <details><summary>...</summary>\n\n...\n\n</details>;
+// - `wiki_mention`: opaque entity reference @(vanr:<kind>:<id>);
 // - `wiki_link`: [[target]], [[target|text]], [[target#Heading]], [[target#^block]], ![[embed]];
-// - `wiki_raw`: %%comment%%, ==highlight==, [!callout], $math$, #tag, ^block id, link reference and
+// - `wiki_raw`: %%comment%%, [!callout], $math$, #tag, ^block id, link reference and
 //   definition (`[x][ref]`, `[ref]: url`), a lone `<br>`, $$ and %% blocks.
 import { remarkStringifyOptionsCtx } from "@milkdown/kit/core";
 import type { Ctx, MilkdownPlugin } from "@milkdown/kit/ctx";
@@ -14,14 +17,18 @@ import {
   tableHeaderSchema,
 } from "@milkdown/kit/preset/gfm";
 import type { RemarkPluginRaw } from "@milkdown/kit/transformer";
-import { $nodeSchema, $remark, type GetNodeSchema } from "@milkdown/kit/utils";
+import { $markSchema, $nodeSchema, $remark, type GetNodeSchema } from "@milkdown/kit/utils";
 import { parseLinkInner } from "./links";
+import { formatWikiMention, isValidMentionId, isWikiMentionKind, parseWikiMention } from "./mentions";
+import { encodeToggleSummary, groupToggleItems, type ToggleOpenMatch } from "./toggle";
+
+export { WIKI_EDITOR_SCHEMA_VERSION } from "./schema-version";
 
 export type RawKind = "comment" | "mark" | "callout" | "math" | "tag" | "block" | "ref" | "html";
 
 /** Inline snippets kept as atoms. Order matters: links before everything else. */
 export const INLINE_RAW =
-  /!?\[\[[^\]\n]+?\]\]|%%[^\n]*?%%|==[^=\n]+==|\[![A-Za-z-]+\][+-]?|\$(?=\S)[^$\n]*?\S\$(?!\d)|(?<=^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|(?<=\s)\^[A-Za-z0-9-]+(?=\s*$)/mu;
+  /!?\[\[[^\]\n]+?\]\]|%%[^\n]*?%%|\[![A-Za-z-]+\][+-]?|\$(?=\S)[^$\n]*?\S\$(?!\d)|(?<=^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|(?<=\s)\^[A-Za-z0-9-]+(?=\s*$)/mu;
 
 /**
  * A whole paragraph that is a raw block: $$ math $$, a multi-line %% comment %%, or a paragraph with an
@@ -67,32 +74,261 @@ export function rawKind(raw: string): RawKind | "link" {
   return "ref";
 }
 
+type MdPos = {
+  start: { line?: number; column?: number; offset?: number };
+  end: { line?: number; column?: number; offset?: number };
+};
+
 type MdNode = {
   type: string;
   value?: string;
+  summary?: string;
+  kind?: string;
+  id?: string;
   children?: MdNode[];
-  position?: {
-    start: { line?: number; column?: number; offset?: number };
-    end: { line?: number; column?: number; offset?: number };
-  };
+  position?: MdPos;
 };
 
 const atom = (raw: string): MdNode =>
   rawKind(raw) === "link" ? { type: "wikiLink", value: raw } : { type: "wikiRaw", value: raw };
 
+// ---- Micromark highlight (`==text==`) helpers matching CommonMark/GFM flanking semantics.
+
+const ASCII_PUNCT = new Uint8Array(128);
+for (const ch of "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~") ASCII_PUNCT[ch.charCodeAt(0)] = 1;
+const UNICODE_WS = /\s/;
+const UNICODE_PUNCT = /[\p{P}\p{S}]/u;
+
+/** Classifies a micromark code: 1 = whitespace/eof, 2 = punctuation, undefined = other. */
+function classifyCode(code: number | null): 1 | 2 | undefined {
+  if (code === null || code <= 0) return 1;
+  if (code < 128) {
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12) return 1;
+    if (ASCII_PUNCT[code] === 1) return 2;
+    return undefined;
+  }
+  const ch = String.fromCodePoint(code);
+  if (UNICODE_WS.test(ch)) return 1;
+  if (UNICODE_PUNCT.test(ch)) return 2;
+  return undefined;
+}
+
+type MicromarkToken = {
+  type: string;
+  start: Record<string, unknown>;
+  end: Record<string, unknown>;
+  _open?: boolean;
+  _close?: boolean;
+};
+type MicromarkEvent = ["enter" | "exit", MicromarkToken, unknown];
+type MicromarkResolver = (events: MicromarkEvent[], context: MicromarkContext) => MicromarkEvent[];
+type MicromarkContext = {
+  previous: number | null;
+  events: MicromarkEvent[];
+  parser: { constructs: { insideSpan: { null?: { resolveAll?: MicromarkResolver }[] } } };
+};
+
+function chunkedSplice<T>(list: T[], start: number, remove: number, items: T[]): void {
+  const CHUNK = 10_000;
+  if (items.length <= CHUNK) {
+    list.splice(start, remove, ...items);
+    return;
+  }
+  list.splice(start, remove);
+  for (let i = 0; i < items.length; i += CHUNK) {
+    list.splice(start + i, 0, ...items.slice(i, i + CHUNK));
+  }
+}
+
+function runResolvers(
+  constructs: readonly { resolveAll?: MicromarkResolver }[],
+  events: MicromarkEvent[],
+  context: MicromarkContext,
+): MicromarkEvent[] {
+  const called: MicromarkResolver[] = [];
+  let out = events;
+  for (const c of constructs) {
+    if (c.resolveAll && !called.includes(c.resolveAll)) {
+      out = c.resolveAll(out, context);
+      called.push(c.resolveAll);
+    }
+  }
+  return out;
+}
+
+function resolveAllHighlight(events: MicromarkEvent[], context: MicromarkContext): MicromarkEvent[] {
+  let index = -1;
+  while (++index < events.length) {
+    const ev = events[index];
+    if (ev && ev[0] === "enter" && ev[1].type === "wikiHighlightSequenceTemporary" && ev[1]._close) {
+      let open = index;
+      while (open--) {
+        const openEv = events[open];
+        if (
+          openEv &&
+          openEv[0] === "exit" &&
+          openEv[1].type === "wikiHighlightSequenceTemporary" &&
+          openEv[1]._open
+        ) {
+          ev[1].type = "wikiHighlightSequence";
+          openEv[1].type = "wikiHighlightSequence";
+          const highlight: MicromarkToken = {
+            type: "wikiHighlight",
+            start: { ...openEv[1].start },
+            end: { ...ev[1].end },
+          };
+          const text: MicromarkToken = {
+            type: "wikiHighlightText",
+            start: { ...openEv[1].end },
+            end: { ...ev[1].start },
+          };
+          const nextEvents: MicromarkEvent[] = [
+            ["enter", highlight, context],
+            ["enter", openEv[1], context],
+            ["exit", openEv[1], context],
+            ["enter", text, context],
+          ];
+          const insideSpan = context.parser.constructs.insideSpan.null;
+          const middle = insideSpan
+            ? runResolvers(insideSpan, events.slice(open + 1, index), context)
+            : events.slice(open + 1, index);
+          chunkedSplice(nextEvents, nextEvents.length, 0, middle);
+          nextEvents.push(
+            ["exit", text, context],
+            ["enter", ev[1], context],
+            ["exit", ev[1], context],
+            ["exit", highlight, context],
+          );
+          chunkedSplice(events, open - 1, index - open + 3, nextEvents);
+          index = open + nextEvents.length - 2;
+          break;
+        }
+      }
+    }
+  }
+  for (const ev of events) {
+    if (ev[1].type === "wikiHighlightSequenceTemporary") ev[1].type = "data";
+  }
+  return events;
+}
+
+const CONSTRUCTS_WITHOUT_INLINE = [
+  "autolink",
+  "destinationLiteral",
+  "destinationRaw",
+  "reference",
+  "titleQuote",
+  "titleApostrophe",
+];
+
+type ToMdState = {
+  bulletLastUsed?: string;
+  createTracker(info: unknown): { move(v: string): string; current(): Record<string, unknown> };
+  enter(name: string): () => void;
+  containerPhrasing(node: unknown, info: Record<string, unknown>): string;
+  containerFlow(node: unknown, info: unknown): string;
+};
+
+const highlightHandler = Object.assign(
+  (node: MdNode, _parent: unknown, state: ToMdState, info: unknown) => {
+    const tracker = state.createTracker(info);
+    const exit = state.enter("wikiHighlight");
+    const open = tracker.move("==");
+    const inner = state.containerPhrasing(node, {
+      ...tracker.current(),
+      before: open,
+      after: "=",
+    });
+    const close = tracker.move("==");
+    exit();
+    return inner ? `${open}${inner}${close}` : "";
+  },
+  { peek: () => "=" },
+);
+
+const toggleHandler = Object.assign(
+  (node: MdNode, _parent: unknown, state: ToMdState, info: unknown) => {
+    const summary = encodeToggleSummary(String(node.summary ?? ""));
+    const open = `<details><summary>${summary}</summary>`;
+    const close = "</details>";
+    if (!node.children || node.children.length === 0) return `${open}\n\n${close}`;
+    const exit = state.enter("wikiToggle");
+    state.bulletLastUsed = undefined;
+    const body = state.containerFlow(node, info);
+    state.bulletLastUsed = undefined;
+    exit();
+    return body ? `${open}\n\n${body}\n\n${close}` : `${open}\n\n${close}`;
+  },
+  { peek: () => "<" },
+);
+
+function makeToggleSummaryNode(src: string, open: MdNode, match: ToggleOpenMatch): MdNode {
+  const baseStart = open.position?.start.offset;
+  const baseEnd = open.position?.end.offset;
+  if (baseStart !== undefined && baseEnd !== undefined) {
+    const slice = src.slice(baseStart, baseEnd);
+    let tagStart = match.summaryTagStart;
+    let tagEnd = match.summaryTagEnd;
+    let textStart = match.summaryTextStart;
+    let textEnd = match.summaryTextEnd;
+    if (slice !== (open.value ?? "")) {
+      const lower = slice.toLowerCase();
+      const sOpen = lower.indexOf("<summary>");
+      const sClose = sOpen >= 0 ? lower.indexOf("</summary>", sOpen + 9) : -1;
+      if (sOpen >= 0 && sClose >= 0) {
+        tagStart = sOpen;
+        textStart = sOpen + 9;
+        textEnd = sClose;
+        tagEnd = sClose + 10;
+      }
+    }
+    return {
+      type: "wikiToggleSummary",
+      children: match.summary
+        ? [
+            {
+              type: "text",
+              value: match.summary,
+              position: { start: { offset: baseStart + textStart }, end: { offset: baseStart + textEnd } },
+            },
+          ]
+        : [],
+      position: { start: { offset: baseStart + tagStart }, end: { offset: baseStart + tagEnd } },
+    };
+  }
+  return {
+    type: "wikiToggleSummary",
+    children: match.summary ? [{ type: "text", value: match.summary }] : [],
+  };
+}
+
 /**
- * A remark plugin that runs before commonmark: replaces the syntax Milkdown does not know (or would
- * rewrite) with `wikiLink`/`wikiRaw` nodes holding the original text, using the position in the source.
+ * A remark plugin that runs before commonmark: parses `highlight` (`==...==`), opaque `wiki_mention`
+ * (`@(vanr:<kind>:<id>)`), grouped `toggle` blocks (`<details><summary>...</summary>`), and replaces
+ * syntax Milkdown does not know with `wikiLink`/`wikiRaw` nodes holding the original text.
  */
 export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown>>) {
   // Consume raw source as an HTML token, before CommonMark decodes escapes or parses marks.
   const inline = new RegExp(`^(?:${INLINE_RAW.source})$`, "mu");
-  const data = this.data();
+  const data = this.data() as {
+    micromarkExtensions?: Record<string, unknown>[];
+    fromMarkdownExtensions?: Record<string, unknown>[];
+    toMarkdownExtensions?: Record<string, unknown>[];
+  };
   data.micromarkExtensions ??= [];
+  data.fromMarkdownExtensions ??= [];
+  data.toMarkdownExtensions ??= [];
+
   type State = (code: number | null) => State | undefined;
-  const construct: NonNullable<(typeof data.micromarkExtensions)[number]["text"]>[number] = {
+  type Effects = {
+    enter(type: string): MicromarkToken;
+    exit(type: string): MicromarkToken;
+    consume(code: number | null): void;
+  };
+
+  const rawConstruct = {
     name: "wikiRaw",
-    tokenize(effects, ok, nok) {
+    tokenize(effects: Effects, ok: State, nok: State) {
       let raw = "";
       let suffix = "";
       let prefix = "";
@@ -136,16 +372,178 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
       }
     },
   };
+
+  const highlightConstruct = {
+    name: "wikiHighlight",
+    tokenize(this: MicromarkContext, effects: Effects, ok: State, nok: State) {
+      const previous = this.previous;
+      const events = this.events;
+      let size = 0;
+      return start;
+      function start(code: number | null): State | undefined {
+        if (previous === 61 && events[events.length - 1]?.[1].type !== "characterEscape") return nok(code);
+        effects.enter("wikiHighlightSequenceTemporary");
+        return more(code);
+      }
+      function more(code: number | null): State | undefined {
+        const before = classifyCode(previous);
+        if (code === 61) {
+          if (size > 1) return nok(code);
+          effects.consume(code);
+          size++;
+          return more;
+        }
+        if (size !== 2) return nok(code);
+        const token = effects.exit("wikiHighlightSequenceTemporary");
+        const after = classifyCode(code);
+        token._open = !after || (after === 2 && Boolean(before));
+        token._close = !before || (before === 2 && Boolean(after));
+        return ok(code);
+      }
+    },
+    resolveAll: resolveAllHighlight,
+  };
+
+  const MENTION_PREFIX = "@(vanr:";
+  const mentionConstruct = {
+    name: "wikiMention",
+    tokenize(effects: Effects, ok: State, nok: State) {
+      let raw = "";
+      return start;
+      function start(code: number | null): State | undefined {
+        if (code !== 64) return nok(code);
+        effects.enter("wikiMention");
+        effects.consume(code);
+        raw = "@";
+        return readPrefix;
+      }
+      function readPrefix(code: number | null): State | undefined {
+        if (raw.length < MENTION_PREFIX.length) {
+          if (code === null || code < 0 || String.fromCharCode(code) !== MENTION_PREFIX[raw.length]) {
+            return nok(code);
+          }
+          raw += MENTION_PREFIX[raw.length];
+          effects.consume(code);
+          return readPrefix;
+        }
+        return readBody(code);
+      }
+      function readBody(code: number | null): State | undefined {
+        if (code === 41) {
+          raw += ")";
+          if (!parseWikiMention(raw)) return nok(code);
+          effects.consume(code);
+          effects.exit("wikiMention");
+          return ok;
+        }
+        if (code === null || code < 0 || raw.length >= 160) return nok(code);
+        const ch = String.fromCharCode(code);
+        if (!/[A-Za-z0-9_.:-]/.test(ch)) return nok(code);
+        raw += ch;
+        effects.consume(code);
+        return readBody;
+      }
+    },
+  };
+
   data.micromarkExtensions.push({
-    text: { 33: construct, 36: construct, 37: construct, 61: construct, 91: construct, 92: construct },
+    text: {
+      33: rawConstruct,
+      36: rawConstruct,
+      37: rawConstruct,
+      61: highlightConstruct,
+      64: mentionConstruct,
+      91: rawConstruct,
+      92: rawConstruct,
+    },
+    insideSpan: { null: [highlightConstruct] },
+    attentionMarkers: { null: [61] },
   });
+
+  data.fromMarkdownExtensions.push({
+    canContainEols: ["wikiHighlight"],
+    enter: {
+      wikiHighlight(this: { enter(node: MdNode, token: unknown): void }, token: unknown) {
+        this.enter({ type: "wikiHighlight", children: [] }, token);
+      },
+      wikiMention(
+        this: { enter(node: MdNode, token: unknown): void; sliceSerialize(token: unknown): string },
+        token: unknown,
+      ) {
+        const raw = this.sliceSerialize(token);
+        const parsed = parseWikiMention(raw);
+        this.enter(
+          {
+            type: "wikiMention",
+            value: raw,
+            ...(parsed ? { kind: parsed.kind, id: parsed.id } : {}),
+          },
+          token,
+        );
+      },
+    },
+    exit: {
+      wikiHighlight(this: { exit(token: unknown): void }, token: unknown) {
+        this.exit(token);
+      },
+      wikiMention(this: { exit(token: unknown): void }, token: unknown) {
+        this.exit(token);
+      },
+    },
+  });
+
+  data.toMarkdownExtensions.push({
+    handlers: {
+      wikiHighlight: highlightHandler,
+      wikiToggle: toggleHandler,
+    },
+    unsafe: [
+      {
+        character: "=",
+        before: "^|[^=]",
+        after: "=[^=\\s]",
+        inConstruct: "phrasing",
+        notInConstruct: CONSTRUCTS_WITHOUT_INLINE,
+      },
+      {
+        character: "@",
+        after: "\\(vanr:",
+        inConstruct: "phrasing",
+        notInConstruct: CONSTRUCTS_WITHOUT_INLINE,
+      },
+    ],
+  });
+
   return (tree: unknown, file: unknown) => {
     const src = String(file);
     const walk = (node: MdNode) => {
       if (!node.children) return;
-      const flow = node.type === "root" || node.type === "blockquote" || node.type === "listItem";
+      const flow =
+        node.type === "root" ||
+        node.type === "blockquote" ||
+        node.type === "listItem" ||
+        node.type === "wikiToggle";
+      const children = flow
+        ? groupToggleItems(node.children, {
+            htmlOf: (item) => (item.type === "html" ? (item.value ?? "") : null),
+            createToggle: (open, match, body, close) => {
+              const start = open.position?.start;
+              const end = (close ?? open).position?.end;
+              return {
+                type: "wikiToggle",
+                summary: match.summary,
+                children: [makeToggleSummaryNode(src, open, match), ...body],
+                ...(start && end ? { position: { start, end } } : {}),
+              };
+            },
+          })
+        : node.children;
       const out: MdNode[] = [];
-      for (const child of node.children) {
+      for (const child of children) {
+        if (child.type === "wikiToggleSummary") {
+          out.push(child);
+          continue;
+        }
         const a = child.position?.start.offset;
         const b = child.position?.end.offset;
         const slice = a !== undefined && b !== undefined ? src.slice(a, b) : null;
@@ -235,6 +633,26 @@ export function linkLabel(raw: string): string {
   return anchor ? `${target} › ${anchor}` : target;
 }
 
+export const highlightMark = $markSchema("highlight", () => ({
+  priority: 45,
+  parseDOM: [{ tag: "mark" }, { tag: "span.wiki-raw--mark" }],
+  toDOM: () => ["mark", { class: "wiki-highlight" }, 0],
+  parseMarkdown: {
+    match: (n) => n.type === "wikiHighlight",
+    runner: (state, n, markType) => {
+      state.openMark(markType);
+      state.next(n.children);
+      state.closeMark(markType);
+    },
+  },
+  toMarkdown: {
+    match: (m) => m.type.name === "highlight",
+    runner: (state, m) => {
+      state.withMark(m, "wikiHighlight");
+    },
+  },
+}));
+
 export const wikiLinkNode = $nodeSchema("wiki_link", () => ({
   group: "inline",
   inline: true,
@@ -277,6 +695,60 @@ export const wikiLinkNode = $nodeSchema("wiki_link", () => ({
   },
 }));
 
+export const wikiMentionNode = $nodeSchema("wiki_mention", () => ({
+  group: "inline",
+  inline: true,
+  atom: true,
+  attrs: {
+    kind: { default: "person" },
+    id: { default: "" },
+  },
+  toDOM: (node) => {
+    const kind = String(node.attrs.kind ?? "");
+    const id = String(node.attrs.id ?? "");
+    const raw = isWikiMentionKind(kind) && isValidMentionId(id) ? formatWikiMention({ kind, id }) : "";
+    return [
+      "span",
+      {
+        class: `wiki-mention wiki-mention--${kind}`,
+        "data-mention-kind": kind,
+        "data-mention-id": id,
+        "data-raw": raw,
+      },
+      `@${kind}`,
+    ];
+  },
+  parseDOM: [
+    {
+      tag: "span.wiki-mention[data-mention-kind][data-mention-id]",
+      getAttrs: (dom) => {
+        const el = dom as { getAttribute(name: string): string | null };
+        const kind = el.getAttribute("data-mention-kind") ?? "";
+        const id = el.getAttribute("data-mention-id") ?? "";
+        if (!isWikiMentionKind(kind) || !isValidMentionId(id)) return false;
+        return { kind, id };
+      },
+    },
+  ],
+  parseMarkdown: {
+    match: (n) => n.type === "wikiMention",
+    runner: (state, n, type) => {
+      const parsed = parseWikiMention(String(n.value ?? ""));
+      if (parsed) state.addNode(type, { kind: parsed.kind, id: parsed.id });
+    },
+  },
+  toMarkdown: {
+    match: (n) => n.type.name === "wiki_mention",
+    runner: (state, n) => {
+      const kind = String(n.attrs.kind ?? "");
+      const id = String(n.attrs.id ?? "");
+      if (isWikiMentionKind(kind) && isValidMentionId(id)) {
+        state.addNode("wikiRaw", undefined, formatWikiMention({ kind, id }));
+      }
+    },
+  },
+}));
+
 export const wikiRawNode = $nodeSchema("wiki_raw", () => ({
   group: "inline",
   inline: true,
@@ -304,6 +776,55 @@ export const wikiRawNode = $nodeSchema("wiki_raw", () => ({
     match: (n) => n.type.name === "wiki_raw",
     runner: (state, n) => {
       state.addNode("wikiRaw", undefined, String(n.attrs.raw));
+    },
+  },
+}));
+
+export const toggleSummaryNode = $nodeSchema("toggle_summary", () => ({
+  content: "text*",
+  marks: "",
+  defining: true,
+  toDOM: () => ["summary", { class: "wiki-toggle__summary" }, 0],
+  parseDOM: [{ tag: "summary" }],
+  parseMarkdown: {
+    match: (n) => n.type === "wikiToggleSummary",
+    runner: (state, n, type) => {
+      state.openNode(type);
+      state.next(n.children);
+      state.closeNode();
+    },
+  },
+  toMarkdown: {
+    match: (n) => n.type.name === "toggle_summary",
+    runner: () => {
+      // Serialized by the parent `toggle` node into `<details><summary>...</summary>`.
+    },
+  },
+}));
+
+export const toggleNode = $nodeSchema("toggle", () => ({
+  group: "block",
+  content: "toggle_summary block*",
+  defining: true,
+  toDOM: () => ["details", { class: "wiki-toggle", open: "" }, 0],
+  parseDOM: [{ tag: "details" }],
+  parseMarkdown: {
+    match: (n) => n.type === "wikiToggle",
+    runner: (state, n, type) => {
+      state.openNode(type);
+      state.next(n.children);
+      state.closeNode();
+    },
+  },
+  toMarkdown: {
+    match: (n) => n.type.name === "toggle",
+    runner: (state, n) => {
+      const first = n.firstChild;
+      const summary = first?.type.name === "toggle_summary" ? first.textContent : "";
+      state.openNode("wikiToggle", undefined, { summary });
+      const body = first?.type.name === "toggle_summary" ? n.content.cut(first.nodeSize) : n.content;
+      state.next(body);
+      state.closeNode();
     },
   },
 }));
@@ -344,13 +865,18 @@ const alignNull =
  */
 export const wikiMarkdownPlugins: MilkdownPlugin[] = [
   wikiSyntax,
+  highlightMark,
   wikiLinkNode,
+  wikiMentionNode,
   wikiRawNode,
   // Without the automatic heading ids: the browser wrote them into the document when the page opened,
   // and in Yjs that becomes an edit by someone who is only reading (a dirty draft and the wrong author).
   // The table of contents uses the heading position, not the id.
   commonmark.filter((p) => p !== syncHeadingIdPlugin),
   gfm,
+  // Keep `paragraph` first in the `block` group so empty docs fill with a paragraph, not a toggle.
+  toggleSummaryNode,
+  toggleNode,
   tableCellSchema.extendSchema(alignNull),
   tableHeaderSchema.extendSchema(alignNull),
   extendListItemSchemaForTask.extendSchema((prev) => (ctx) => {

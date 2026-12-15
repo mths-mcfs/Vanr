@@ -7,6 +7,7 @@
 import { Editor, parserCtx, rootCtx, schemaCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node as PMNode, Schema } from "@milkdown/kit/prose/model";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { groupToggleItems } from "@vanr/engine/wiki/toggle";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
@@ -86,15 +87,29 @@ async function createEditor() {
 }
 
 type Block = { start: number; end: number; text: string };
+type AstBlock = {
+  type: string;
+  value?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+};
 const blockParser = unified().use(remarkParse).use(remarkGfm);
 
 /** Top-level blocks with their position in the text. */
 function topBlocks(md: string): Block[] {
-  const tree = blockParser.parse(md) as {
-    children: { position?: { start: { offset?: number }; end: { offset?: number } } }[];
-  };
+  const tree = blockParser.parse(md) as { children: AstBlock[] };
+  const grouped = groupToggleItems(tree.children, {
+    htmlOf: (item) => (item.type === "html" ? (item.value ?? "") : null),
+    createToggle: (open, _match, _body, close) => {
+      const start = open.position?.start;
+      const end = (close ?? open).position?.end;
+      return {
+        type: "wikiToggle",
+        ...(start && end ? { position: { start, end } } : {}),
+      };
+    },
+  });
   const out: Block[] = [];
-  for (const c of tree.children) {
+  for (const c of grouped) {
     const start = c.position?.start.offset;
     const end = c.position?.end.offset;
     if (start === undefined || end === undefined) return [];

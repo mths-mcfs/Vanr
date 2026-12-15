@@ -11,7 +11,7 @@ import * as Y from "yjs";
 import { useRuntime } from "../../../app/context.tsx";
 import { WIKI_CLOSE, wikiCollabUrl, wikiDocumentName } from "../../../realtime/wiki-collab.ts";
 
-export type LiveStatus = "connecting" | "synced" | "offline" | "denied";
+export type LiveStatus = "connecting" | "synced" | "offline" | "denied" | "outdated";
 
 export type LivePeer = {
   clientId: number;
@@ -116,15 +116,21 @@ export function useLive(
       ...(openSocket.wikiSocket !== undefined && { WebSocketPolyfill: openSocket.wikiSocket }),
     });
     const doc = new Y.Doc();
-    let denied = false;
+    let stopped = false;
     // What the first sync brings is the draft as the page was read; what the server sends after it is new.
     let synced = false;
     /** The server took the page away from this person: stop for good, never reconnect. */
     const deny = () => {
-      denied = true;
+      stopped = true;
       setStatus("denied");
       socket.disconnect();
       handler.current({ type: "rights" });
+    };
+    /** The client's editor schema is older than the server's: stop reconnecting and ask for a reload. */
+    const outdated = () => {
+      stopped = true;
+      setStatus("outdated");
+      socket.disconnect();
     };
     const provider = new HocuspocusProvider({
       websocketProvider: socket,
@@ -146,7 +152,7 @@ export function useLive(
       },
       onAuthenticationFailed: deny,
       onStatus: ({ status: next }) => {
-        if (denied) return;
+        if (stopped) return;
         // Once the page was live, every retry is still "offline" to the person, not a new start.
         if (next === "disconnected") setStatus("offline");
         else if (next === "connecting")
@@ -155,6 +161,7 @@ export function useLive(
       onClose: ({ event }) => {
         if (event.code === WIKI_CLOSE.sessionEnded) gate.ended();
         else if (event.code === WIKI_CLOSE.revoked) deny();
+        else if (event.code === WIKI_CLOSE.OUTDATED_SCHEMA) outdated();
         else if (event.code === WIKI_CLOSE.readOnly) {
           // Locked while open: write nothing until the reconnect says which scope this person has now.
           setReadOnly(true);

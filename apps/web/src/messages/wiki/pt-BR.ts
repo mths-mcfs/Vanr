@@ -167,6 +167,11 @@ export default {
   "draft.published": "Versão {version} publicada",
   "draft.readOnly": "Só leitura",
   "draft.readOnlyBody": "O rascunho ao vivo não está aberto para você, então este é o texto publicado.",
+  "draft.outdated": "Atualização necessária",
+  "draft.outdatedTitle": "Há uma versão mais nova do editor",
+  "draft.outdatedBody":
+    "Recarregue esta página para continuar editando no formato mais recente do documento.",
+  "draft.reload": "Recarregar página",
   "draft.publish": "Publicar",
   "draft.publishedToast": "Publicada como versão {version}.",
   "draft.discard": "Descartar rascunho",

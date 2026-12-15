@@ -9,8 +9,9 @@ import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-
 import * as Y from "yjs";
 import { LocaleProvider } from "../../../i18n/react.tsx";
 import { memoryStore } from "../../../platform/storage.ts";
+import { anchorFor } from "../page/Annotations.tsx";
 import type { Live } from "../page/collab.ts";
-import { Editor } from "./Editor.tsx";
+import { Editor, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
 const BODY = `# Closing
@@ -602,5 +603,117 @@ describe("a table", () => {
     await act(async () => text.querySelector<HTMLElement>('[data-role="col-drag-handle"]')?.click());
     await act(async () => within(text).getByRole("button", { name: "Align the column right" }).click());
     expect(markdownOf(mine)).toContain("| ---: | ----- |");
+  });
+});
+
+describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki_mention)", () => {
+  test("opening a page with toggle, checklist, bold highlight, mention, table and callout emits zero Yjs updates", async () => {
+    const rich = [
+      "Intro ==**bold** highlight== and @(vanr:person:usr_1) and [link](https://example.com).",
+      "",
+      "<details><summary>Release checklist</summary>",
+      "",
+      "- [x] Verify ==important step== with @(vanr:agent:agt_1)",
+      "- [ ] Update [[Guide]]",
+      "",
+      "</details>",
+      "",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "> [!note] Callout",
+      "> Body text.",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+    const { mine } = shared(rich);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const editor = await open(mine, none(rich));
+
+    expect(written).toEqual([]);
+    expect(editor.text.querySelector("details.wiki-toggle")).not.toBeNull();
+    expect(editor.text.querySelector("summary.wiki-toggle__summary")?.textContent).toBe("Release checklist");
+    expect(editor.text.querySelector("mark.wiki-highlight")?.textContent).toBe("bold highlight");
+    expect(editor.text.querySelector('[data-mention-kind="person"][data-mention-id="usr_1"]')).not.toBeNull();
+    expect(markdownOf(mine)).toBe(
+      rich.replace("| --- | --- |\n| 1 | 2 |", "| ----- | ----- |\n| 1     | 2     |"),
+    );
+  });
+
+  test("proposals before, inside summary, inside body, and after a toggle align accurately (F10)", async () => {
+    const docBody = [
+      "Before toggle.",
+      "",
+      "<details><summary>Summary title</summary>",
+      "",
+      "- [x] First task",
+      "- [ ] Second task",
+      "",
+      "Inside paragraph.",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+
+    const editor = await open(
+      shared(docBody).mine,
+      asksOn(
+        docBody,
+        ["Before toggle.", "Before toggle updated."],
+        ["<summary>Summary title</summary>", "<summary>Updated title</summary>"],
+        ["- [x] First task", "- [x] First task done"],
+        ["Inside paragraph.", "Inside paragraph edited."],
+        ["The end.", "Final line."],
+      ),
+    );
+
+    expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2", "change p/3", "change p/4"]);
+    expect(editor.before("p/0")).toBe("Before toggle.");
+    expect(editor.before("p/1")).toBe("Summary title");
+    expect(editor.before("p/2")).toBe("First task");
+    expect(editor.before("p/3")).toBe("Inside paragraph.");
+    expect(editor.before("p/4")).toBe("The end.");
+    expect(editor.struck()).toEqual(["Summary", "The end"]);
+  });
+
+  test("text inside ==highlight== is selectable for commenting (F11)", async () => {
+    const body = "Read ==important clause== carefully.\n";
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            source={{ kind: "static", body }}
+            editable={false}
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() =>
+      expect(text.querySelector("mark.wiki-highlight")?.textContent).toBe("important clause"),
+    );
+    // Verify text inside highlight is selectable ProseMirror text and anchors cleanly in the published Markdown.
+    const parsed = parse(body);
+    const from = 6;
+    const to = 15;
+    const picked = trimPicked(
+      parsed.textBetween(from, to, "\n\n"),
+      parsed.textBetween(0, from, "\n\n"),
+      parsed.textBetween(to, parsed.content.size, "\n\n"),
+    );
+    expect(picked).toEqual({ quote: "important", before: "Read ", after: " clause carefully." });
+    const anchor = anchorFor(body, picked as NonNullable<typeof picked>);
+    expect(anchor.quote).toBe("important");
+    expect(anchor.position).toBe(body.indexOf("important"));
   });
 });

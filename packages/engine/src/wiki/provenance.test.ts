@@ -595,6 +595,36 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       ["blockquote", 1, 1],
       ["list", 2, 2],
     ]);
+
+    // Schema v2: toggle blocks, highlight marks (combined with bold), and opaque wiki_mention hashes match Milkdown 1-to-1.
+    const v2Doc = [
+      "Before ==**bold** highlight== and @(vanr:person:usr_ana).",
+      "",
+      "<details><summary>Release Steps</summary>",
+      "",
+      "- [x] Ship ==feature== with @(vanr:agent:agt_1)",
+      "- [ ] Update [[Guide|the guide]]",
+      "",
+      "</details>",
+      "",
+      "> [!note] Callout",
+      "> Still a raw atom.",
+      "",
+      "After [link](https://example.com) and \\@(vanr:person:usr_esc).",
+    ].join("\n");
+    const v2Blocks = assertMatchesMilkdown(v2Doc);
+    expect(v2Blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["paragraph", 1, 1],
+      ["toggle", 3, 8],
+      ["blockquote", 10, 11],
+      ["paragraph", 13, 13],
+    ]);
+
+    // Changing a mention ID or toggle summary changes the block textHash (F10 + F12).
+    const swappedMention = assertMatchesMilkdown(v2Doc.replace("usr_ana", "usr_jo"));
+    expect(swappedMention[0]?.textHash).not.toBe(v2Blocks[0]?.textHash);
+    const renamedSummary = assertMatchesMilkdown(v2Doc.replace("Release Steps", "Deploy Steps"));
+    expect(renamedSummary[1]?.textHash).not.toBe(v2Blocks[1]?.textHash);
   });
 
   test("stays linear on adversarial emphasis and link reference definition inputs", () => {

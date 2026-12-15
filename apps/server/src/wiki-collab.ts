@@ -17,6 +17,7 @@ import type { ActorRef } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { merge3 } from "@vanr/engine/wiki/merge";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
 import { and, eq, inArray } from "drizzle-orm";
 import * as Y from "yjs";
@@ -108,6 +109,8 @@ const CLOSE = {
   // was rejected), so the client drops its local document and loads the page again from the server.
   tooLarge: [4413, "content-too-large"],
   outOfSync: [4412, "out-of-sync"],
+  // The client's editor schema is older than the server's: reject before syncing so old nodes cannot strip new ones.
+  outdatedSchema: [4414, "outdated-schema"],
   // Too much at once from one person: incoming buffer full or too many sockets on the page.
   tooMany: [4429, "too-many-messages"],
 } as const satisfies Record<string, readonly [number, string]>;
@@ -152,6 +155,8 @@ export interface CollabSocketData {
   sessionId: string;
   /** When that session expires (ms): checked against the clock on every message, without the database. */
   sessionExpiresAt: number;
+  /** Editor schema version negotiated via the `schemaVersion` query parameter (0 when missing or invalid). */
+  schemaVersion: number;
   req: Request;
   peer?: Peer;
   conn?: ReturnType<Hocuspocus["handleConnection"]>;
@@ -306,8 +311,14 @@ export async function checkCollabUpgrade(
   if (isClosing()) return unavailable();
   const origin = req.headers.get("origin");
   if (origin && !trustedOrigins.includes(origin)) return fail(403, "forbidden", "Origin not allowed");
-  const workspaceId = new URL(req.url).searchParams.get("workspaceId");
+  const url = new URL(req.url);
+  const workspaceId = url.searchParams.get("workspaceId");
   if (!workspaceId) return fail(400, "invalid_request", "Missing workspaceId");
+  const rawSchemaVersion = url.searchParams.get("schemaVersion");
+  const schemaVersion =
+    rawSchemaVersion !== null && /^[1-9]\d*$/.test(rawSchemaVersion)
+      ? Number.parseInt(rawSchemaVersion, 10)
+      : 0;
   const session = await deps.auth.api.getSession({ headers: req.headers });
   if (isClosing()) return unavailable();
   if (!session) return fail(401, "unauthorized", "Sign in to continue");
@@ -326,6 +337,7 @@ export async function checkCollabUpgrade(
       name: session.user.name,
       sessionId: session.session.id,
       sessionExpiresAt: new Date(session.session.expiresAt).getTime(),
+      schemaVersion,
       req,
     },
   };
@@ -1002,6 +1014,10 @@ export function createWikiCollab(
     maxDebounce: 10_000,
     quiet: true,
     onAuthenticate: track(async ({ documentName, context, connectionConfig }) => {
+      if (context.peer.data.schemaVersion < WIKI_EDITOR_SCHEMA_VERSION) {
+        context.peer.close(CLOSE.outdatedSchema);
+        throw new Error("outdated_schema");
+      }
       const [kind, workspaceId, slug, ...rest] = documentName.split("/");
       if (kind !== "wiki" || !workspaceId || !slug || rest.length || workspaceId !== context.workspaceId)
         throw new Error("forbidden");
@@ -1603,6 +1619,7 @@ export function createWikiCollab(
   const socket = {
     open(ws: Bun.ServerWebSocket<CollabSocketData>) {
       if (closing) return ws.close(...CLOSE.revoked);
+      if (ws.data.schemaVersion < WIKI_EDITOR_SCHEMA_VERSION) return ws.close(...CLOSE.outdatedSchema);
       // Upgrades checked at the same time can all pass the cap at the upgrade; the extra ones close here.
       if (socketsOf(ws.data.userId) >= LIVE_LIMITS.connectionsPerPerson) return ws.close(...CLOSE.tooMany);
       const peer = new Peer(ws.data, ws, { verdict, deliver });

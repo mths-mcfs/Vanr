@@ -18,6 +18,7 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
 import { slugify } from "@vanr/engine/wiki/links";
+import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
 import {
   deriveWikiProvenance,
   type LiveProvenanceStep,
@@ -136,7 +137,9 @@ function linkTargets(text: string): string {
 }
 
 export function excerptOf(body: string): string {
-  const plain = linkTargets(body.replace(/```[\s\S]*?```/g, " ").replace(/%%[\s\S]*?%%/g, " "))
+  const plain = linkTargets(
+    stripWikiMentions(body.replace(/```[\s\S]*?```/g, " ").replace(/%%[\s\S]*?%%/g, " "), " "),
+  )
     .replace(/[#>*_`~[\]()!-]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -146,8 +149,8 @@ export function excerptOf(body: string): string {
 /**
  * Computes the exact `excerptOf(fullBody)` from a strict prefix of `fullBody`, or returns `null` when
  * the suffix past the prefix could still alter the first `EXCERPT` normalized characters or the `…`
- * truncation decision (e.g. an unclosed code fence, `%%` comment, `[[target|alias` cut at the boundary,
- * or fewer than `EXCERPT + 1` stable normalized characters).
+ * truncation decision (e.g. an unclosed code fence, `%%` comment, `@(vanr:...` mention, `[[target|alias`
+ * cut at the boundary, or fewer than `EXCERPT + 1` stable normalized characters).
  */
 export function excerptFromPrefix(prefix: string): string | null {
   const afterFences = prefix.replace(/```[\s\S]*?```/g, " ");
@@ -156,12 +159,25 @@ export function excerptFromPrefix(prefix: string): string | null {
 
   const afterComments = s1.replace(/%%[\s\S]*?%%/g, " ");
   const commentIdx = afterComments.indexOf("%%");
-  const s2 =
+  const s2Raw =
     commentIdx >= 0
       ? afterComments.slice(0, commentIdx)
       : afterComments.endsWith("%")
         ? afterComments.slice(0, -1)
         : afterComments;
+
+  const lastAt = s2Raw.lastIndexOf("@");
+  let s2Safe = s2Raw;
+  if (lastAt >= 0 && s2Raw.length - lastAt <= 160) {
+    const tail = s2Raw.slice(lastAt);
+    if (
+      "@(vanr:".startsWith(tail) ||
+      (tail.startsWith("@(vanr:") && !tail.includes(")") && /^[A-Za-z0-9_.:-]*$/.test(tail.slice(7)))
+    ) {
+      s2Safe = s2Raw.slice(0, lastAt);
+    }
+  }
+  const s2 = stripWikiMentions(s2Safe, " ");
 
   const len = s2.length;
   const stop = new Int32Array(len + 1).fill(len);

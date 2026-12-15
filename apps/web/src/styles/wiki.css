@@ -801,7 +801,8 @@
     color: var(--vr-fg-muted);
   }
 
-  .wiki-raw--mark {
+  .wiki-raw--mark,
+  .wiki-highlight {
     background: var(--vr-warning-wash);
     color: var(--vr-fg);
   }

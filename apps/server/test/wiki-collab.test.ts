@@ -14,7 +14,7 @@ import { YFRAGMENT } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
-import { connect, unloaded, until } from "./wiki-live";
+import { connect, rawSocket, unloaded, until } from "./wiki-live";
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -642,5 +642,48 @@ describe("the live session without a test in the origin", () => {
     expect(published.body).toContain("Reviewed.");
     expect(published.body).not.toContain("90%");
     a.close();
+  });
+
+  test("rejects outdated or missing schemaVersion with 4414 before syncing any Yjs updates (F1)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const richBody = [
+      "Hello @(vanr:person:usr_1) with ==**bold** highlight==.",
+      "",
+      "<details><summary>Checklist</summary>",
+      "",
+      "- [x] Verified",
+      "",
+      "</details>",
+      "",
+    ].join("\n");
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Schema gated",
+      body: richBody,
+    });
+    const name = `wiki/${workspaceId}/${page.slug}`;
+
+    // Up-to-date v2 client opens the rich document cleanly with zero Yjs writes.
+    const current = connect(server, ana.browser, workspaceId, name);
+    await current.synced;
+    expect(await current.md(richBody)).toBe(richBody);
+
+    // Outdated client (schemaVersion=1) and legacy client (no schemaVersion) are closed with 4414 immediately.
+    for (const version of [null, 1] as const) {
+      const outdated = connect(server, beto.browser, workspaceId, name, { schemaVersion: version });
+      await until(() => outdated.closeCodes.length > 0);
+      expect(outdated.closeCodes[0]).toBe(4414);
+      expect(outdated.doc.getXmlFragment(YFRAGMENT).length).toBe(0);
+      outdated.close();
+
+      // Raw socket also closes with 4414 without delivering any Hocuspocus message.
+      const raw = await rawSocket(server, beto.browser, workspaceId, version);
+      expect(await raw.closed).toBe(4414);
+      expect(raw.received).toEqual([]);
+    }
+
+    // The v2 document on the server remains completely intact and clean.
+    expect(await current.md(richBody)).toBe(richBody);
+    expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
+    current.close();
   });
 });

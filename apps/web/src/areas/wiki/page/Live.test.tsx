@@ -332,4 +332,27 @@ describe("a live wiki page", () => {
       HTMLElement.prototype.scrollIntoView = original;
     }
   });
+
+  test("sends schemaVersion=2 and handles 4414 outdated schema without reconnecting (F1)", async () => {
+    const server = withIrisPage();
+    await renderApp({
+      path: `${WIKI}/iris-note?mode=edit`,
+      signedInAs: "usr_iris",
+      wikiSocket: live,
+      server,
+    });
+    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    expect(new URL(socket().url).searchParams.get("schemaVersion")).toBe("2");
+
+    await act(async () => socket().serverClose(4414, "outdated-schema"));
+    await waitFor(() => expect(status()).toBe("Update required"));
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("A newer version of the editor is available")).toBeDefined();
+    expect(within(alert).getByRole("button", { name: "Reload page" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Page title" }) === null).toBe(true);
+
+    // Must not enter a reconnect loop after 4414.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(FakeCollabSocket.instances).toHaveLength(1);
+  });
 });

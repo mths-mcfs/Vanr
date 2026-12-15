@@ -8,7 +8,9 @@ import type {
   WikiProvenanceLine,
 } from "@vanr/contract";
 import { diffLines } from "diff";
+import { matchWikiMentionAt } from "./mentions";
 import { normalizeProvenanceText, provenanceBlockHash } from "./provenance-hash";
+import { groupToggleItems } from "./toggle";
 
 export { normalizeProvenanceText, provenanceBlockHash };
 
@@ -212,11 +214,12 @@ type BlockNode =
     }
   | { kind: "thematic_break"; startLine: number; endLine: number }
   | { kind: "table"; rows: string[][]; colCount: number; startLine: number; endLine: number }
-  | { kind: "definition"; raw: string; startLine: number; endLine: number };
+  | { kind: "definition"; raw: string; startLine: number; endLine: number }
+  | { kind: "toggle"; summary: string; children: BlockNode[]; startLine: number; endLine: number };
 
 type ContainerNode = Extract<
   BlockNode,
-  { kind: "doc" | "blockquote" | "list" | "list_item" | "footnote_definition" }
+  { kind: "doc" | "blockquote" | "list" | "list_item" | "footnote_definition" | "toggle" }
 >;
 
 function isContainer(node: BlockNode): node is ContainerNode {
@@ -225,7 +228,8 @@ function isContainer(node: BlockNode): node is ContainerNode {
     node.kind === "blockquote" ||
     node.kind === "list" ||
     node.kind === "list_item" ||
-    node.kind === "footnote_definition"
+    node.kind === "footnote_definition" ||
+    node.kind === "toggle"
   );
 }
 
@@ -708,6 +712,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
   const refDefs = new Set<string>();
   const footnoteDefs = new Set<string>();
   const stack: BlockNode[] = [doc];
+  let hasHtmlBlock = false;
 
   const finalizeNode = (node: BlockNode, parent: ContainerNode) => {
     if (node.kind === "paragraph") {
@@ -1122,6 +1127,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
                 startLine: lineNum,
                 endLine: lineNum,
               };
+              hasHtmlBlock = true;
               pushNode(htmlNode);
               if (htmlBlockEndsOnLine(htmlType, fullLine)) {
                 stack.pop();
@@ -1281,7 +1287,41 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
   }
 
   closeFrom(1);
+  if (hasHtmlBlock) groupTogglesInContainer(doc);
   return { doc, refDefs, footnoteDefs };
+}
+
+function groupTogglesInContainer(root: ContainerNode): void {
+  const work: ContainerNode[] = [root];
+  while (work.length > 0) {
+    const container = work.pop();
+    if (!container) break;
+    const flow =
+      container.kind === "doc" ||
+      container.kind === "blockquote" ||
+      container.kind === "list_item" ||
+      container.kind === "toggle";
+    if (flow && container.children.some((item) => item.kind === "html_block")) {
+      container.children = groupToggleItems(container.children, {
+        htmlOf: (item) =>
+          item.kind === "html_block"
+            ? item.lines.length === 1
+              ? (item.lines[0] ?? "")
+              : item.lines.join("\n")
+            : null,
+        createToggle: (open, match, body, close) => ({
+          kind: "toggle",
+          summary: match.summary,
+          children: body,
+          startLine: open.startLine,
+          endLine: (close ?? open).endLine,
+        }),
+      });
+    }
+    for (const child of container.children) {
+      if (isContainer(child)) work.push(child);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,7 +1409,7 @@ for (const ch of "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~") {
 }
 
 const INLINE_SPECIAL_TABLE = new Uint8Array(128);
-for (const code of [10, 33, 36, 37, 38, 42, 60, 61, 91, 92, 93, 95, 96, 126]) {
+for (const code of [10, 33, 36, 37, 38, 42, 60, 61, 64, 91, 92, 93, 95, 96, 126]) {
   INLINE_SPECIAL_TABLE[code] = 1;
 }
 
@@ -1552,16 +1592,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `==...==` (no `=` or `\n`, at least 1 char) -> wikiRaw verbatim
-  if (c === 61 && s.charCodeAt(pos + 1) === 61) {
-    let i = pos + 2;
-    while (i < s.length && s.charCodeAt(i) !== 61 && s.charCodeAt(i) !== 10) i++;
-    if (i > pos + 2 && s.charCodeAt(i) === 61 && s.charCodeAt(i + 1) === 61) {
-      return { text: s.slice(pos, i + 2), end: i + 2 };
-    }
-    return null;
-  }
-
   // `$...$` (`$(?=\S)[^$\n]*?\S$(?!\d)`) -> wikiRaw verbatim
   if (c === 36 && pos + 2 < s.length) {
     const nextCh = s.charCodeAt(pos + 1);
@@ -1692,7 +1722,7 @@ function matchRefLabel(s: string, pos: number): { label: string; end: number } |
 }
 
 interface DelimToken {
-  char: "*" | "_" | "~";
+  char: "*" | "_" | "~" | "=";
   origLen: number;
   remLen: number;
   canOpen: boolean;
@@ -1733,7 +1763,7 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
   };
 
   // Indexed by `(charIdx * 6) + (origLen % 3) * 2 + (canOpen ? 1 : 0)`, initialized to -1.
-  const openersBottom = new Int32Array(18).fill(-1);
+  const openersBottom = new Int32Array(24).fill(-1);
   let closerIdx = 0;
 
   while (closerIdx >= 0) {
@@ -1743,7 +1773,7 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       continue;
     }
 
-    const charSlot = closer.char === "*" ? 0 : closer.char === "_" ? 1 : 2;
+    const charSlot = closer.char === "*" ? 0 : closer.char === "_" ? 1 : closer.char === "~" ? 2 : 3;
     const bottomKey = charSlot * 6 + (closer.origLen % 3) * 2 + (closer.canOpen ? 1 : 0);
     const minOpener = openersBottom[bottomKey] as number;
 
@@ -1755,6 +1785,11 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       if (typeof opener === "object" && opener.remLen > 0 && opener.canOpen && opener.char === closer.char) {
         if (closer.char === "~") {
           if (opener.origLen <= 2 && closer.origLen <= 2 && opener.origLen === closer.origLen) {
+            found = true;
+            break;
+          }
+        } else if (closer.char === "=") {
+          if (opener.origLen === 2 && closer.origLen === 2) {
             found = true;
             break;
           }
@@ -1783,7 +1818,12 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
     }
 
     const opener = tokens[delimIndices[bottomDelimIdx + openerIdx] as number] as DelimToken;
-    const useDelims = closer.char === "~" ? opener.remLen : opener.remLen >= 2 && closer.remLen >= 2 ? 2 : 1;
+    const useDelims =
+      closer.char === "~" || closer.char === "="
+        ? opener.remLen
+        : opener.remLen >= 2 && closer.remLen >= 2
+          ? 2
+          : 1;
     opener.remLen -= useDelims;
     closer.remLen -= useDelims;
 
@@ -1879,8 +1919,16 @@ function extractInlineText(
       continue;
     }
 
-    // 2. Wiki inline atoms (`\[[...]]`, `![[...]]`, `[[...]]`, `[!callout]`, `%%...%%`, `==...==`, `$...$`)
-    if (c === 33 || c === 36 || c === 37 || c === 61 || c === 91 || c === 92) {
+    // 2. Wiki inline atoms (`\[[...]]`, `![[...]]`, `[[...]]`, `[!callout]`, `%%...%%`, `$...$`) and `@(vanr:...)` mentions
+    if (c === 64) {
+      const mention = matchWikiMentionAt(s, pos);
+      if (mention !== null) {
+        tokens.push(mention.raw);
+        pos = mention.end;
+        continue;
+      }
+    }
+    if (c === 33 || c === 36 || c === 37 || c === 91 || c === 92) {
       const atom = matchWikiInlineAtom(s, pos);
       if (atom !== null) {
         tokens.push(atom.text);
@@ -2076,9 +2124,9 @@ function extractInlineText(
       continue;
     }
 
-    // 10. Emphasis (`*`, `_`) and GFM strikethrough (`~`) delimiter runs
-    if (c === 42 || c === 95 || c === 126) {
-      const ch = c === 42 ? "*" : c === 95 ? "_" : "~";
+    // 10. Emphasis (`*`, `_`), GFM strikethrough (`~`), and wiki highlight (`==`) delimiter runs
+    if (c === 42 || c === 95 || c === 126 || c === 61) {
+      const ch = c === 42 ? "*" : c === 95 ? "_" : c === 126 ? "~" : "=";
       let runLen = 0;
       while (pos + runLen < n && s.charCodeAt(pos + runLen) === c) runLen++;
 
@@ -2096,6 +2144,9 @@ function extractInlineText(
       } else if (ch === "~") {
         canOpen = runLen <= 2 && leftFlanking;
         canClose = runLen <= 2 && rightFlanking;
+      } else if (ch === "=") {
+        canOpen = runLen === 2 && leftFlanking;
+        canClose = runLen === 2 && rightFlanking;
       } else {
         canOpen = leftFlanking;
         canClose = rightFlanking;
@@ -2230,6 +2281,18 @@ function extractBlockText(
         }
         break;
       }
+      case "toggle": {
+        if (node.summary) parts.push(node.summary);
+        const children = node.children;
+        for (let i = children.length - 1; i >= 0; i--) {
+          work.push({
+            node: children[i] as BlockNode,
+            inFlow: true,
+            isFirstInListItem: false,
+          });
+        }
+        break;
+      }
       case "blockquote":
       case "list":
       case "footnote_definition":
@@ -2268,6 +2331,8 @@ function blockNodeType(node: BlockNode): WikiProvenanceBlockType {
       return "table";
     case "thematic_break":
       return "thematic_break";
+    case "toggle":
+      return "toggle";
     default:
       return "paragraph";
   }

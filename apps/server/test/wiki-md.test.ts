@@ -108,3 +108,65 @@ test("preservation respects deliberate mark removal from images and atoms", asyn
     expect(md.serializePreserving(edited, base)).toBe(md.serialize(edited));
   }
 });
+
+describe("wiki-md schema v2 (toggle, highlight, wiki_mention)", () => {
+  const V2_DOC = [
+    "Intro with ==**bold** highlight==, @(vanr:person:usr_1), and [docs](https://example.com).",
+    "",
+    "<details><summary>Release checklist</summary>",
+    "",
+    "- [x] Verify ==marked item== with @(vanr:agent:agt_2)",
+    "- [ ] Review [[Guide|the guide]]",
+    "",
+    "</details>",
+    "",
+    "| Item | Owner |",
+    "| --- | --- |",
+    "| Deploy | @(vanr:issue:iss_7) |",
+    "",
+    "> [!note] Heads up",
+    "> Keep callouts as raw atoms.",
+    "",
+  ].join("\n");
+
+  test("idempotent md -> PM -> Yjs -> PM -> md round-trip with zero Yjs updates on read", async () => {
+    const md = await wikiMarkdown();
+    const ydoc = md.toYDoc(V2_DOC);
+    const updates: Uint8Array[] = [];
+    ydoc.on("update", (u: Uint8Array) => updates.push(u));
+
+    const fromY = md.fromYDoc(ydoc);
+    expect(updates).toEqual([]);
+    expect(md.serializePreserving(fromY, V2_DOC)).toBe(V2_DOC);
+
+    // Re-applying canonical serialization through replaceYContent produces zero spurious mutations on second pass.
+    const serialized = md.serialize(fromY);
+    expect(md.parse(serialized).eq(fromY)).toBe(true);
+    expect(md.serialize(md.fromYDoc(md.toYDoc(serialized)))).toBe(serialized);
+  });
+
+  test("editing after a toggle preserves the toggle block verbatim via shared topBlocks grouping", async () => {
+    const md = await wikiMarkdown();
+    const base =
+      "* one\n\n<details><summary>Keep me</summary>\n\n- [x] Done\n\n</details>\n\nTrailing line.\n";
+    const ydoc = md.toYDoc(base);
+    md.replaceYContent(ydoc, base.replace("Trailing line.", "Updated trailing line."));
+    expect(md.serializePreserving(md.fromYDoc(ydoc), base)).toBe(
+      "* one\n\n<details><summary>Keep me</summary>\n\n- [x] Done\n\n</details>\n\nUpdated trailing line.\n",
+    );
+  });
+
+  test("legacy v1 Yjs draft with wiki_raw ==highlight== still serializes without data loss", async () => {
+    const md = await wikiMarkdown();
+    const legacy = new Y.Doc();
+    const para = new Y.XmlElement("paragraph");
+    const raw = new Y.XmlElement("wiki_raw");
+    raw.setAttribute("raw", "==legacy mark==");
+    para.insert(0, [new Y.XmlText("Keep "), raw, new Y.XmlText(" intact.")]);
+    legacy.getXmlFragment(YFRAGMENT).push([para]);
+
+    const serialized = md.serialize(md.fromYDoc(legacy));
+    expect(serialized).toBe("Keep ==legacy mark== intact.\n");
+    expect(JSON.stringify(md.parse(serialized).toJSON())).toContain('"type":"highlight"');
+  });
+});
