@@ -9,15 +9,17 @@ import { occurrences } from "@vanr/engine/recurrence";
 import { and, desc, eq, gte, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
 import { seesSpend } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { estimateRoutine, recentRoutineCosts } from "./estimates";
+import { estimateRoutineWithSpeakers, loadRoutineSpeakers, recentRoutineCosts } from "./estimates";
 import { seesSessionSpend, toSessions } from "./issue-sessions";
 import { columnsOf, peopleOf, visibleIssuesSql } from "./issues";
 import { log } from "./logger";
 import {
   anchorOf,
-  canSeeRoutine,
-  editsRoutine,
+  canSeeRoutineWithAccess,
+  editsRoutineWithAccess,
   isTimed,
+  loadRoutineAccess,
+  type RoutineAccess,
   type RoutineRow,
   seriesRule,
   targetOf,
@@ -36,9 +38,14 @@ const OPEN_SESSIONS = ["pending", "active", "awaiting_input"] as const;
 type Slot = Omit<CalendarRange["routines"][number], "estimate" | "canSkip" | "skipped">;
 
 /** The routine's timed trigger and target; an unreadable one is left out of the calendar instead of failing it. */
-function readable(r: RoutineRow): { timed: ReturnType<typeof timedTrigger>; target: RoutineTarget } | null {
+function readable(r: RoutineRow): {
+  timed: ReturnType<typeof timedTrigger>;
+  target: RoutineTarget;
+  triggers: ReturnType<typeof triggersOf>;
+} | null {
   try {
-    return { timed: timedTrigger(triggersOf(r)), target: targetOf(r) };
+    const triggers = triggersOf(r);
+    return { timed: timedTrigger(triggers), target: targetOf(r), triggers };
   } catch {
     log.warn("calendar.routine_unreadable", { routineId: r.id });
     return null;
@@ -60,15 +67,19 @@ export async function routineSlots(
     .select()
     .from(routines)
     .where(and(eq(routines.workspaceId, me.workspaceId), eq(routines.active, true)));
+  const parsed = active.flatMap((row) => {
+    const read = readable(row);
+    return read ? [{ row, ...read, targets: [read.target] }] : [];
+  });
+  const access = await loadRoutineAccess(deps.db, me, parsed);
   const visible: RoutineRow[] = [];
   const targets = new Map<string, RoutineTarget>();
-  for (const r of active) {
-    const read = readable(r);
-    if (!read || !(await canSeeRoutine(deps, me, r))) continue;
+  for (const item of parsed) {
+    const { row: r, timed, target, triggers } = item;
+    if (!canSeeRoutineWithAccess(me, r, target, access)) continue;
     visible.push(r);
-    targets.set(r.id, read.target);
-    const base = { routineId: r.id, name: r.name, agentId: r.agentId, target: read.target };
-    const { timed } = read;
+    targets.set(r.id, target);
+    const base = { routineId: r.id, name: r.name, agentId: r.agentId, target };
     if (timed?.kind === "schedule" && start < to) {
       const anchor = anchorOf(r);
       for (const at of occurrences(seriesRule(timed.rule, anchor), {
@@ -83,7 +94,7 @@ export async function routineSlots(
       if (at >= start && at < to) list.push({ ...base, at: at.toISOString() });
     }
     // A routine with many triggers: the timed one goes on the calendar, each of the others under "on event".
-    for (const t of triggersOf(r))
+    for (const t of triggers)
       if (!isTimed(t))
         eventRoutines.push({ routineId: r.id, name: r.name, agentId: r.agentId, kind: t.kind });
   }
@@ -121,7 +132,7 @@ export async function routineSlots(
         });
     }
   }
-  return { routines: await withCosts(deps, me, visible, list, start, to), eventRoutines };
+  return { routines: await withCosts(deps, me, visible, list, start, to, access), eventRoutines };
 }
 
 /** The runs someone chose to skip, as `routineId|ISO time`: the agenda strikes them through, the feed leaves them out. */
@@ -160,24 +171,25 @@ async function withCosts(
   list: Slot[],
   from: Date,
   to: Date,
+  access: RoutineAccess,
 ): Promise<CalendarRange["routines"]> {
-  const shown = visible.filter((r) => list.some((x) => x.routineId === r.id));
+  const shownIds = new Set(list.map((x) => x.routineId));
+  const shown = visible.filter((r) => shownIds.has(r.id));
+  if (shown.length === 0) return [];
   const ids = shown.map((r) => r.id);
   // What the latest runs cost is spend: only with view_usage, as on the routine's own estimate.
-  const recent = seesSpend(me) ? await recentRoutineCosts(deps.db, ids, me) : new Map<string, number[]>();
+  const [recent, speakers, skipped] = await Promise.all([
+    seesSpend(me) ? recentRoutineCosts(deps.db, ids, me) : Promise.resolve(new Map<string, number[]>()),
+    loadRoutineSpeakers(deps.db, me.workspaceId, shown),
+    skippedRuns(deps, me, ids, from, to),
+  ]);
   const at = deps.now();
   const estimates = new Map(
-    await Promise.all(
-      shown.map(
-        async (r) =>
-          [r.id, await estimateRoutine(deps.db, me.workspaceId, r, recent.get(r.id) ?? [], at)] as const,
-      ),
-    ),
+    shown.map((r) => [r.id, estimateRoutineWithSpeakers(r, recent.get(r.id) ?? [], at, speakers)] as const),
   );
-  const skipped = await skippedRuns(deps, me, ids, from, to);
   // A sector's routine is editable by its creator only while they lead the sector, as on the routine's routes.
   const editable = new Set<string>();
-  for (const r of shown) if (await editsRoutine(deps.db, me, r)) editable.add(r.id);
+  for (const r of shown) if (editsRoutineWithAccess(me, r, access)) editable.add(r.id);
   return list
     .flatMap((x) => {
       const estimate = estimates.get(x.routineId);
