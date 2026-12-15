@@ -5,12 +5,13 @@ import { type Db, schema } from "@vanr/engine/db";
 import {
   blockIds,
   cleanHeading,
+  createTargetIndex,
   headings,
   parseWikiLinks,
-  resolveTarget,
   rewriteLinks,
   slugify,
   stripMd,
+  type TargetIndex,
 } from "@vanr/engine/wiki/links";
 import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { HttpError } from "./http";
@@ -138,9 +139,10 @@ export async function targetsFor(
   const pages = again.length
     ? await candidates(db, viewer.workspaceId, [...new Set(again.map((l) => l.targetText))], viewer)
     : [];
+  const index = pages.length ? createTargetIndex(pages) : null;
   return links.map((l) => {
     if (!l.targetId || readable.has(l.targetId)) return l.targetId;
-    return resolveTarget(l.targetText, pages)?.id ?? null;
+    return index?.resolve(l.targetText)?.id ?? null;
   });
 }
 
@@ -240,7 +242,8 @@ export async function missingTargets(
 ): Promise<string[]> {
   const targets = [...new Set(parseWikiLinks(md).flatMap((r) => (r.embed || !r.target ? [] : [r.target])))];
   const pages = await candidates(db, workspaceId, targets, viewer);
-  return targets.filter((t) => !resolveTarget(t, pages));
+  const index = createTargetIndex(pages);
+  return targets.filter((t) => !index.resolve(t));
 }
 
 /** Replaces the page's links with the ones of the current body. Runs inside the transaction that saves the version. */
@@ -252,12 +255,13 @@ export async function syncLinks(db: Conn, page: Pick<WikiRow, "id" | "workspaceI
   const pages = await candidates(db, page.workspaceId, [
     ...new Set(refs.map((r) => r.target).filter(Boolean)),
   ]);
+  const index = createTargetIndex(pages);
   const rows = refs.map((r, ordinal) => ({
     sourceId: page.id,
     ordinal,
     workspaceId: page.workspaceId,
     // [[#Heading]] points to the page itself.
-    targetId: r.target ? (resolveTarget(r.target, pages)?.id ?? null) : page.id,
+    targetId: r.target ? (index.resolve(r.target)?.id ?? null) : page.id,
     targetText: r.target,
     targetSlug: r.target ? slugify(stripMd(r.target)) : "",
     anchor: r.anchor,
@@ -296,9 +300,10 @@ export async function reresolveLinks(db: Conn, workspaceId: string, names: reado
     );
   if (!links.length) return;
   const pages = await candidates(db, workspaceId, [...new Set(links.map((l) => l.targetText))]);
+  const index = createTargetIndex(pages);
   const moves = new Map<string | null, typeof links>();
   for (const l of links) {
-    const next = resolveTarget(l.targetText, pages)?.id ?? (l.targetTrashed ? l.targetId : null);
+    const next = index.resolve(l.targetText)?.id ?? (l.targetTrashed ? l.targetId : null);
     if (next === l.targetId) continue;
     moves.set(next, [...(moves.get(next) ?? []), l]);
   }
@@ -465,14 +470,16 @@ export async function planRenames(
   const targets = [...new Set(bodies.flatMap((b) => parseWikiLinks(b).map((l) => l.target)))].filter(Boolean);
   const before = await candidates(db, row.workspaceId, [...targets, newTitle, ...(newPath ? [newPath] : [])]);
   const after = before.map((p) => (p.id === row.id ? { ...p, title: newTitle } : p));
-  const leadsHere = (t: string, pages: LinkTarget[]) => resolveTarget(t, pages)?.id === row.id;
+  const beforeIndex = createTargetIndex(before);
+  const afterIndex = createTargetIndex(after);
+  const leadsHere = (t: string, index: TargetIndex<LinkTarget>) => index.resolve(t)?.id === row.id;
   return bodies.map((body) =>
     rewriteLinks(body, (l) => {
       const k = stripMd(l.target).toLowerCase();
       const byPath = oldPath !== null && k === oldPath;
-      if ((k !== old && !byPath) || !leadsHere(l.target, before)) return null;
+      if ((k !== old && !byPath) || !leadsHere(l.target, beforeIndex)) return null;
       const options = byPath && newPath ? [newPath, newTitle] : [newTitle, ...(newPath ? [newPath] : [])];
-      const target = options.find((t) => leadsHere(t, after));
+      const target = options.find((t) => leadsHere(t, afterIndex));
       return target ? { target } : { target: row.slug, linkText: l.linkText ?? newTitle };
     }),
   );
