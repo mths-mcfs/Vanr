@@ -574,10 +574,14 @@ function buildReclassifyPatches(
 
 async function applyReclassifyPatches(
   db: Db,
+  workspaceId: string,
+  userId: string,
+  rules: NotificationSettings["rules"],
   patches: ReclassifyPatch[],
 ): Promise<{ updated: Row[]; missedIds: string[] }> {
   const updated: Row[] = [];
   const missedIds: string[] = [];
+  const rulesJson = JSON.stringify(rules);
   for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
     const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
     const rows = await db
@@ -610,6 +614,12 @@ async function applyReclassifyPatches(
           sql`(case when jsonb_typeof(${notifications.source} -> 'channelId') = 'string' then ${notifications.source} ->> 'channelId' else null end) is not distinct from v.v_channel_id`,
           sql`${notifications.actors} = v.v_actors`,
           sql`(${notifications.tab} <> v.v_tab or ${notifications.ruleId} is distinct from v.v_rule_id)`,
+          sql`not exists (
+            select 1 from ${schema.notificationSettings} ns
+            where ns.workspace_id = ${workspaceId}
+              and ns.user_id = ${userId}
+              and coalesce(ns.settings -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb
+          )`,
         ),
       )
       .returning(getTableColumns(notifications));
@@ -664,7 +674,13 @@ export async function reclassify(
     )
     .limit(5000);
   const patches = buildReclassifyPatches(rows, settings.rules);
-  const { updated: changed, missedIds } = await applyReclassifyPatches(deps.db, patches);
+  const { updated: changed, missedIds } = await applyReclassifyPatches(
+    deps.db,
+    workspaceId,
+    userId,
+    settings.rules,
+    patches,
+  );
   if (missedIds.length > 0) {
     const freshRows: typeof rows = [];
     for (let i = 0; i < missedIds.length; i += RECLASSIFY_CHUNK) {
@@ -685,7 +701,13 @@ export async function reclassify(
       const currentSettings = await latestSettings(deps.db, workspaceId, userId, settings);
       const retryPatches = buildReclassifyPatches(freshRows, currentSettings.rules);
       if (retryPatches.length > 0) {
-        const retried = await applyReclassifyPatches(deps.db, retryPatches);
+        const retried = await applyReclassifyPatches(
+          deps.db,
+          workspaceId,
+          userId,
+          currentSettings.rules,
+          retryPatches,
+        );
         changed.push(...retried.updated);
       }
     }

@@ -614,9 +614,8 @@ describe("notifications bulk reclassify", () => {
         ...DEFAULT_SETTINGS,
         rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
       };
-      // Persisted settings end at B (A saved, then B saved before either reclassify finishes).
+      // A is saved first; A's reclassify writes action_needed/rule_a before B saves and finishes its UPDATE.
       await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
-      await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
 
       const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
         .$client;
@@ -628,8 +627,9 @@ describe("notifications bulk reclassify", () => {
         if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
           injected = true;
           client.query = orig;
-          // A's reclassify lands first and writes action_needed/rule_a onto all 3 mentions.
+          // A's reclassify lands first and writes action_needed/rule_a onto all 3 mentions, then B is saved.
           expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsA)).toBe(3);
+          await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
         }
         return res;
       };
@@ -651,6 +651,106 @@ describe("notifications bulk reclassify", () => {
       }
       const counts = await countsFor(db, workspaceId, ana.user.id, clock);
       expect(counts).toMatchObject({ actionNeeded: 0, badge: 0, fyi: 3 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "does not let stale rule A overwrite rule B when B's UPDATE runs before A's UPDATE (B -> A order)",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "NotifPutRaceBA",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const db = server.deps.db;
+      const ids = [newId("ntf"), newId("ntf"), newId("ntf")];
+      await db.insert(schema.notifications).values(
+        ids.map((id, i) => ({
+          id,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "mention" as const,
+          groupKey: `mention:putrace-ba-${++seq}-${i}`,
+          waiting: false,
+          tab: "action_needed" as const,
+          critical: false,
+          reason: "mentioned",
+          ruleId: null,
+          priority: null,
+          actors: [{ type: "person" as const, id: beto.user.id }],
+          source: { channelId: defaultChannelId, messageId: `m_pr_ba_${i}` },
+          latest: { text: `mention ${i}` },
+          createdAt: clock,
+          updatedAt: clock,
+        })),
+      );
+
+      const settingsA: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_a", kind: "mention", tab: "action_needed" }],
+      };
+      const settingsB: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
+      };
+      // Persisted settings end at B (A saved, then B saved).
+      await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
+      await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
+
+      // Intercept right after A's initial SELECT (before A's UPDATE) and run B's full reclassify()
+      // first so B moves all 3 mentions to fyi/rule_b before A executes its UPDATE.
+      const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
+        .$client;
+      const orig = client.query.bind(client);
+      let injected = false;
+      const publishedAfterB: { target: string; event: RealtimeEvent }[] = [];
+      client.query = async (...args: unknown[]) => {
+        const sqlText = typeof args[0] === "string" ? args[0] : "";
+        const res = await orig(...args);
+        if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
+          injected = true;
+          client.query = orig;
+          expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsB)).toBe(3);
+          // Snapshot events published after B finished (i.e. anything A publishes).
+          published.length = 0;
+        }
+        return res;
+      };
+
+      let changedA = -1;
+      try {
+        changedA = await reclassify(server.deps, workspaceId, ana.user.id, settingsA);
+        publishedAfterB.push(...published);
+      } finally {
+        client.query = orig;
+      }
+
+      expect(injected).toBe(true);
+      expect(changedA).toBe(0);
+
+      const after = await db.select().from(schema.notifications).where(inArray(schema.notifications.id, ids));
+      expect(after).toHaveLength(3);
+      for (const row of after) {
+        expect(row).toMatchObject({ tab: "fyi", ruleId: "rule_b" });
+      }
+      const counts = await countsFor(db, workspaceId, ana.user.id, clock);
+      expect(counts).toMatchObject({ actionNeeded: 0, badge: 0, fyi: 3 });
+
+      // Stale A must NOT publish action_needed/rule_a events after B already settled fyi/rule_b.
+      const staleEvents = publishedAfterB
+        .filter((p) => p.event.type === "notification.shown")
+        .map((p) => p.event.notification as AppNotification)
+        .filter((n) => n.ruleId === "rule_a");
+      expect(staleEvents).toHaveLength(0);
     },
     SERVER_TEST_MS,
   );
