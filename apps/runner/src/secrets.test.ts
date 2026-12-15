@@ -1,5 +1,17 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { maskBytes, maskBytesPrefix, maskSecrets, StreamMasker } from "./secrets";
+import { mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sealSecret } from "@vanr/contract";
+import { agentDir } from "./access";
+import {
+  maskBytes,
+  maskBytesPrefix,
+  maskSecrets,
+  maxSecretFormBytes,
+  SecretStore,
+  StreamMasker,
+} from "./secrets";
 
 // Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
 // terminal with `\r\n`, never show up in clear.
@@ -526,6 +538,188 @@ describe("self-referential and overlapping mask labels", () => {
       expect(masker.push("new-secret") + masker.end()).toBe("[secret:NEW]");
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  test("cross-credential UTF-16LE/BE 0x00 boundary does not leak a sibling BE secret", () => {
+    const pair: [string, string][] = [
+      ["ALPHA", "[secret:A]"],
+      ["BRAVO", "[secret:B]"],
+    ];
+    const alphaLe = Buffer.from("ALPHA", "utf16le");
+    const bravoBe = Buffer.from("BRAVO", "utf16le").swap16();
+    // ALPHA in UTF-16LE ends with 0x00, which is also the leading byte of BRAVO in UTF-16BE.
+    const input = Buffer.concat([alphaLe, bravoBe.subarray(1)]);
+    expect(input.includes(bravoBe)).toBe(true);
+
+    const masked = maskBytes(input, pair);
+    expect(masked.includes(alphaLe)).toBe(false);
+    expect(masked.includes(bravoBe)).toBe(false);
+    expect(maskBytes(masked, pair).equals(masked)).toBe(true);
+
+    const prefix = maskBytesPrefix(input, pair, masked.byteLength);
+    expect(prefix.bytes.equals(masked)).toBe(true);
+    expect(prefix.truncated).toBe(false);
+  });
+
+  test("mask cache preserves arrival-order tie-breaking on duplicate secrets and handles in-place mutation", () => {
+    const pair: [string, string][] = [
+      ["ALPHA", "[secret:A]"],
+      ["ALPHA", "[secret:B]"],
+    ];
+    expect(maskSecrets("ALPHA", pair)).toBe("[secret:A]");
+    expect(maskBytes(Buffer.from("ALPHA", "utf8"), pair).toString("utf8")).toBe("[secret:A]");
+
+    // In-place reverse must not hit the previous arrival-order cache entry.
+    pair.reverse();
+    expect(maskSecrets("ALPHA", pair)).toBe("[secret:B]");
+    expect(maskBytes(Buffer.from("ALPHA", "utf8"), pair).toString("utf8")).toBe("[secret:B]");
+
+    // Identical duplicate pairs deduplicate in arrival order without changing tie-breaking.
+    const withDups: [string, string][] = [
+      ["ALPHA", "[secret:A]"],
+      ["BRAVO", "[secret:B]"],
+      ["ALPHA", "[secret:A]"],
+      ["ALPHA", "[secret:C]"],
+    ];
+    expect(maskSecrets("ALPHA BRAVO", withDups)).toBe("[secret:A] [secret:B]");
+  });
+
+  test("maskBytesPrefix holds trailing secret and self-referential label prefixes when sourceTruncated is true", () => {
+    const secretMasks: [string, string][] = [["TOKEN_12345", "[secret:T]"]];
+    const tailSecret = Buffer.from(`${"a".repeat(256)}TOKEN_12`, "utf8");
+    const heldSecret = maskBytesPrefix(tailSecret, secretMasks, 512, true);
+    expect(heldSecret.bytes.toString("utf8")).toBe("a".repeat(256));
+    expect(heldSecret.truncated).toBe(true);
+
+    // Same buffer with sourceTruncated=false treats EOF as final and releases the non-matching tail.
+    const finalSecret = maskBytesPrefix(tailSecret, secretMasks, 512, false);
+    expect(finalSecret.bytes.toString("utf8")).toBe(`${"a".repeat(256)}TOKEN_12`);
+    expect(finalSecret.truncated).toBe(false);
+
+    // Trailing prefix of a self-referential label is held when sourceTruncated=true.
+    const selfRefMasks: [string, string][] = [["TOKEN", "[secret:TOKEN]"]];
+    const tailLabel = Buffer.from(`${"b".repeat(256)}[secret:TO`, "utf8");
+    const heldLabel = maskBytesPrefix(tailLabel, selfRefMasks, 512, true);
+    expect(heldLabel.bytes.toString("utf8")).toBe("b".repeat(256));
+    expect(heldLabel.truncated).toBe(true);
+  });
+
+  test("falls back to literal scan when large multiline secrets exceed RegExp size limit", () => {
+    const secretA = `${"A".repeat(64)}\n`.repeat(200);
+    const secretB = `${"B".repeat(64)}\n`.repeat(200);
+    const largeMasks: [string, string][] = [
+      [secretA, "[secret:A]"],
+      [secretB, "[secret:B]"],
+    ];
+    // JSON-escaped CRLF form in UTF-16 is the longest byte form: 200 * (64 + 4) * 2 = 27200 bytes.
+    expect(maxSecretFormBytes(largeMasks)).toBe(27_200);
+
+    const payload = Buffer.from(`pre ${secretA} mid ${secretB} post`, "utf8");
+    expect(maskBytes(payload, largeMasks).toString("utf8")).toBe("pre [secret:A] mid [secret:B] post");
+
+    const prefix = maskBytesPrefix(payload, largeMasks, 18);
+    expect(prefix.bytes.toString("utf8")).toBe("pre [secret:A] mid");
+    expect(prefix.truncated).toBe(true);
+
+    // Partial trailing prefix of a large secret is still held when sourceTruncated=true.
+    const partial = Buffer.from(`x ${secretA.slice(0, 100)}`, "utf8");
+    const held = maskBytesPrefix(partial, largeMasks, 512, true);
+    expect(held.bytes.toString("utf8")).toBe("x ");
+    expect(held.truncated).toBe(true);
+  });
+});
+
+describe("SecretStore cache invalidation", () => {
+  test("invalidates on same-size same-mtime atomic rename, aborted store, remove, and read error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vanr-secret-cache-"));
+    try {
+      const homeA = join(dir, "home-a");
+      const homeB = join(dir, "home-b");
+      const keyB64 = Buffer.alloc(32, 7).toString("base64");
+      const agent = { id: "agt_cache1", handle: "bot" };
+
+      const storeA = new SecretStore(homeA);
+      const storeB = new SecretStore(homeB);
+      await storeA.unlock(keyB64, "rnr_cache");
+      await storeB.unlock(keyB64, "rnr_cache");
+
+      const addTo = async (
+        store: SecretStore,
+        reqId: string,
+        name: string,
+        value: string,
+        signal?: AbortSignal,
+      ) => {
+        const { publicKey } = await store.prepare(reqId);
+        const box = await sealSecret(publicKey, value, {
+          requestId: reqId,
+          workspaceId: "ws_1",
+          name,
+          target: "env",
+          browser: null,
+        });
+        return store.store(
+          agent,
+          { requestId: reqId, workspaceId: "ws_1", name, target: "env", box },
+          signal,
+        );
+      };
+
+      await addTo(storeA, "req_a1", "KEY_A", "val-aaaa");
+      await addTo(storeB, "req_b1", "KEY_B", "val-bbbb");
+
+      // Warm cache on storeA.
+      expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_A"]);
+      expect(await storeA.masks(agent)).toEqual([["val-aaaa", "[secret:KEY_A]"]]);
+
+      // Atomically replace storeA's store.json with storeB's store.json using identical byte length and mtime.
+      const pathA = join(homeA, "secrets", agentDir(agent), "store.json");
+      const pathB = join(homeB, "secrets", agentDir(agent), "store.json");
+      const statBefore = statSync(pathA);
+      const tmp = `${pathA}.swap`;
+      const rawA = await Bun.file(pathA).text();
+      let rawB = await Bun.file(pathB).text();
+      if (rawB.length < rawA.length) rawB += " ".repeat(rawA.length - rawB.length);
+      else if (rawB.length > rawA.length) {
+        writeFileSync(pathA, rawA + " ".repeat(rawB.length - rawA.length), { mode: 0o600 });
+        utimesSync(pathA, statBefore.atime, statBefore.mtime);
+        expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_A"]);
+      }
+      const statWarm = statSync(pathA);
+      writeFileSync(tmp, rawB, { mode: 0o600 });
+      utimesSync(tmp, statWarm.atime, statWarm.mtime);
+      expect(statSync(tmp).size).toBe(statWarm.size);
+      renameSync(tmp, pathA);
+
+      expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_B"]);
+      expect(await storeA.masks(agent)).toEqual([["val-bbbb", "[secret:KEY_B]"]]);
+
+      // An aborted store() mutates its local read copy before checking signal.aborted; cache must stay clean.
+      const abort = new AbortController();
+      const origSeal = Reflect.get(storeA, "seal").bind(storeA);
+      Reflect.set(storeA, "seal", async (plain: string, aad: string) => {
+        const res = await origSeal(plain, aad);
+        if (!aad.startsWith("pending|")) abort.abort();
+        return res;
+      });
+      await expect(addTo(storeA, "req_cancel", "KEY_C", "val-cccc", abort.signal)).rejects.toThrow(
+        "Canceled",
+      );
+      Reflect.set(storeA, "seal", origSeal);
+      expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_B"]);
+
+      // remove() invalidates the cache.
+      expect(storeA.remove(agent, "KEY_B")).toEqual({ removed: true });
+      expect(storeA.list(agent)).toEqual([]);
+
+      // Corrupted file invalidates cache and throws on read; removing it returns empty again.
+      writeFileSync(pathA, "{not-json", { mode: 0o600 });
+      expect(() => storeA.list(agent)).toThrow();
+      rmSync(pathA);
+      expect(storeA.list(agent)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
