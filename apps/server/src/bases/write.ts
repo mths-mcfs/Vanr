@@ -74,7 +74,18 @@ import {
 } from "./links";
 import { groupable, validateFilter, validateSorts } from "./query";
 
-const { dbDatabases, dbTables, dbRows, dbViews, knowledgePages, files, members, agents, sectors } = schema;
+const {
+  dbDatabases,
+  dbTables,
+  dbRows,
+  dbViews,
+  domainEvents,
+  knowledgePages,
+  files,
+  members,
+  agents,
+  sectors,
+} = schema;
 
 /** Up to how many rows the recalculation runs inside the request (beyond that it goes to the background). */
 const INLINE_RECALC = 2_000;
@@ -682,23 +693,31 @@ async function rowEvents(
 ) {
   if (!rows.length) return;
   const sectorId = await sectorOf(tx, table);
-  for (const { row, props } of rows)
-    await insertDomainEvent(tx, {
-      workspaceId: table.workspaceId,
-      sectorId,
-      type,
-      subjectKind: "base_row",
-      subjectId: row.id,
-      actor,
-      payload: {
-        databaseId: table.databaseId,
-        tableId: table.id,
-        version: row.version,
-        ...(props ? { props } : {}),
-        ...(processRunId ? { processRunId } : {}),
-      },
-      dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
-    });
+  const values = rows.map(({ row, props }) => ({
+    id: newId("evt"),
+    workspaceId: table.workspaceId,
+    sectorId,
+    type,
+    subjectKind: "base_row",
+    subjectId: row.id,
+    payload: {
+      databaseId: table.databaseId,
+      tableId: table.id,
+      version: row.version,
+      ...(props ? { props } : {}),
+      ...(processRunId ? { processRunId } : {}),
+    },
+    actor,
+    untrusted: false,
+    source: null,
+    dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
+  }));
+  for (let i = 0; i < values.length; i += BATCH) {
+    await tx
+      .insert(domainEvents)
+      .values(values.slice(i, i + BATCH))
+      .onConflictDoNothing();
+  }
 }
 
 function checkBody(body: string | undefined | null) {
@@ -991,6 +1010,31 @@ async function insertRowsTx(
   return inserted;
 }
 
+async function finishRowWrites(
+  deps: AppDeps,
+  table: TableRow,
+  actor: ActorRef,
+  touched: RowRow[],
+  gone: string[],
+): Promise<RowRow[]> {
+  publishRows(deps, table.workspaceId, table, { rowIds: touched.map((r) => r.id), deleted: gone, by: actor });
+  await indexRows(deps, touched);
+  await settleLinks(deps, true);
+  const current = touched.length
+    ? await deps.db
+        .select()
+        .from(dbRows)
+        .where(
+          inArray(
+            dbRows.id,
+            touched.map((r) => r.id),
+          ),
+        )
+    : [];
+  const byId = new Map(current.map((r) => [r.id, r]));
+  return touched.map((r) => byId.get(r.id) ?? r);
+}
+
 /**
  * Several row writes of the same source in one transaction, with the source locked before the rows: the undo
  * and redo of the agent's writes and the grid's bulk write. Returns the rows written, in order.
@@ -1032,22 +1076,7 @@ export async function rewriteRows(
       },
     });
   });
-  publishRows(deps, table.workspaceId, table, { rowIds: touched.map((r) => r.id), deleted: gone, by: actor });
-  await indexRows(deps, touched);
-  await settleLinks(deps, true);
-  const current = touched.length
-    ? await deps.db
-        .select()
-        .from(dbRows)
-        .where(
-          inArray(
-            dbRows.id,
-            touched.map((r) => r.id),
-          ),
-        )
-    : [];
-  const byId = new Map(current.map((r) => [r.id, r]));
-  return touched.map((r) => byId.get(r.id) ?? r);
+  return finishRowWrites(deps, table, actor, touched, gone);
 }
 
 // ---------- the grid's bulk write ----------
@@ -1067,6 +1096,165 @@ export interface BulkOp {
 }
 
 const badBulk = (message: string, params?: Record<string, unknown>) => bad("base.bad_bulk", message, params);
+
+function parseBulkOp(
+  defsById: ReadonlyMap<string, PropDef>,
+  op: BulkOp,
+): { ok: true; write: Record<string, unknown>; skipped: number } | { ok: false; errors: PropError[] } {
+  const write: Record<string, unknown> = { ...op.props };
+  let skipped = 0;
+  for (const [propId, text] of Object.entries(op.text ?? {})) {
+    const def = defsById.get(propId);
+    if (!def) return { ok: false, errors: [{ propId, code: "unknown_prop" }] };
+    if (COMPUTED_TYPES.has(def.type)) {
+      skipped++;
+      continue;
+    }
+    if (!text.trim()) {
+      write[propId] = null;
+      continue;
+    }
+    const value = parsePropText(def, text);
+    const ok = value === undefined ? null : applyProps([def], {}, { [def.id]: value });
+    if (ok?.ok && ok.props[def.id] !== undefined) write[propId] = ok.props[def.id];
+    else skipped++;
+  }
+  return { ok: true, write, skipped };
+}
+
+/** Validates a batch of create ops with batched reference and relation lookups, preserving per-row error order. */
+async function validateCreateBatch(
+  tx: Tx,
+  table: TableRow,
+  ops: readonly BulkOp[],
+): Promise<{ propsList: Props[]; skipped: number }> {
+  const defsById = new Map(table.defs.map((d) => [d.id, d]));
+  type Prep = { ok: true; write: Record<string, unknown>; props: Props } | { ok: false; errors: PropError[] };
+  const prepped: Prep[] = [];
+  let skipped = 0;
+  for (const op of ops) {
+    const parsed = parseBulkOp(defsById, op);
+    if (!parsed.ok) {
+      prepped.push(parsed);
+      break;
+    }
+    skipped += parsed.skipped;
+    const applied = applyProps(table.defs, {}, parsed.write);
+    if (!applied.ok) {
+      prepped.push({ ok: false, errors: applied.errors });
+      break;
+    }
+    prepped.push({ ok: true, write: parsed.write, props: applied.props });
+  }
+
+  const people = new Set<string>();
+  const bots = new Set<string>();
+  const fileIds = new Set<string>();
+  const relIdsByTable = new Map<string, Set<string>>();
+  for (const item of prepped) {
+    if (!item.ok) break;
+    for (const [id, v] of Object.entries(item.write)) {
+      const def = defsById.get(id);
+      if (!def || v == null) continue;
+      if (def.type === "person") {
+        for (const a of v as ActorRef[]) (a.type === "person" ? people : bots).add(a.id);
+      } else if (def.type === "file") {
+        for (const f of v as string[]) fileIds.add(f);
+      } else if (def.type === "relation" && def.relation && Array.isArray(v)) {
+        let ids = relIdsByTable.get(def.relation.tableId);
+        if (!ids) {
+          ids = new Set();
+          relIdsByTable.set(def.relation.tableId, ids);
+        }
+        for (const x of v) if (typeof x === "string") ids.add(x);
+      }
+    }
+  }
+
+  const REF_CHUNK = 10_000;
+  const collectIds = async (
+    ids: ReadonlySet<string>,
+    fetch: (chunk: string[]) => Promise<{ id: string }[]>,
+  ) => {
+    const found = new Set<string>();
+    const list = [...ids];
+    for (let i = 0; i < list.length; i += REF_CHUNK) {
+      for (const r of await fetch(list.slice(i, i + REF_CHUNK))) found.add(r.id);
+    }
+    return found;
+  };
+  const okPeople = await collectIds(people, (chunk) =>
+    tx
+      .select({ id: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, table.workspaceId), inArray(members.userId, chunk))),
+  );
+  const okBots = await collectIds(bots, (chunk) =>
+    tx
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.workspaceId, table.workspaceId), inArray(agents.id, chunk))),
+  );
+  const okFiles = await collectIds(fileIds, (chunk) =>
+    tx
+      .select({ id: files.id })
+      .from(files)
+      .where(
+        and(eq(files.workspaceId, table.workspaceId), inArray(files.id, chunk), isNull(files.deletedAt)),
+      ),
+  );
+  const okRelByTable = new Map<string, Set<string>>();
+  for (const [targetTableId, ids] of relIdsByTable) {
+    if (!ids.size) continue;
+    okRelByTable.set(
+      targetTableId,
+      await collectIds(ids, (chunk) =>
+        tx
+          .select({ id: dbRows.id })
+          .from(dbRows)
+          .where(
+            and(
+              eq(dbRows.workspaceId, table.workspaceId),
+              eq(dbRows.tableId, targetTableId),
+              inArray(dbRows.id, chunk),
+            ),
+          ),
+      ),
+    );
+  }
+
+  const propsList: Props[] = [];
+  for (const item of prepped) {
+    if (!item.ok) throw bad("base.invalid_props", "Invalid property values", { errors: item.errors });
+    const refErrors: PropError[] = [];
+    for (const [id, v] of Object.entries(item.write)) {
+      const def = defsById.get(id);
+      if (!def || v == null) continue;
+      if (
+        def.type === "person" &&
+        (v as ActorRef[]).some((a) => !(a.type === "person" ? okPeople : okBots).has(a.id))
+      ) {
+        refErrors.push({ propId: id, code: "invalid" });
+      }
+      if (def.type === "file" && (v as string[]).some((f) => !okFiles.has(f))) {
+        refErrors.push({ propId: id, code: "invalid" });
+      }
+    }
+    for (const [id, v] of Object.entries(item.write)) {
+      const def = defsById.get(id);
+      if (def?.type !== "relation" || !def.relation || v == null) continue;
+      const fresh = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+      if (!fresh.length) continue;
+      const okSet = okRelByTable.get(def.relation.tableId);
+      if (new Set(fresh).size !== fresh.length || fresh.some((x) => !okSet?.has(x))) {
+        refErrors.push({ propId: id, code: "invalid" });
+      }
+    }
+    if (refErrors.length) throw bad("base.invalid_props", "Invalid property values", { errors: refErrors });
+    propsList.push(item.props);
+  }
+  return { propsList, skipped };
+}
 
 /**
  * Writes a bulk of the grid in one transaction: all goes in, or nothing does (an old version of one row
@@ -1089,37 +1277,93 @@ export async function bulkRows(
   const ids = ops.flatMap((op) => (op.rowId ? [op.rowId] : []));
   if (new Set(ids).size !== ids.length) throw badBulk("The same row twice in one bulk write");
   const creates = ops.length - ids.length;
+
+  // Fast path strictly for simple create-only bulks: batches row inserts and per-row domain events in one tx.
+  if (ops.length > 0 && ids.length === 0) {
+    const w: WriteCtx = { actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
+    const { created, skipped } = await writeTx(deps.db, async (tx) => {
+      const fresh = await lockTable(tx, table.id);
+      if ((await rowTotal(tx, fresh.id)) + creates > MAX_ROWS)
+        throw conflict("base.too_many_rows", "This database would pass the row limit", { max: MAX_ROWS });
+      const { propsList, skipped } = await validateCreateBatch(tx, fresh, ops);
+      const [last] = await tx
+        .select({ p: dbRows.position })
+        .from(dbRows)
+        .where(eq(dbRows.tableId, fresh.id))
+        .orderBy(sql`${C(dbRows.position)} desc`)
+        .limit(1);
+      const keys = keysBetween(last?.p ?? null, null, propsList.length);
+      const plan = planFormulas(fresh.defs);
+      const inserted: RowRow[] = [];
+      for (let i = 0; i < propsList.length; i += BATCH) {
+        const slice = propsList.slice(i, i + BATCH);
+        const linked = await loadLinked(
+          tx,
+          fresh,
+          slice.map((props) => ({ props })),
+        );
+        const chunk = slice.map((props, j) => {
+          const id = newId("dbr");
+          return {
+            id,
+            workspaceId: fresh.workspaceId,
+            tableId: fresh.id,
+            position: keys[i + j] as string,
+            props,
+            computed: computeRow(
+              fresh,
+              { id, props, createdAt: w.at, createdBy: w.actor, editedAt: w.at, editedBy: w.actor },
+              { now: w.at.getTime(), names: w.names, linked, plan },
+            ),
+            body: null,
+            calcVersion: fresh.calcVersion,
+            createdBy: w.actor,
+            editedBy: w.actor,
+            createdAt: w.at,
+            editedAt: w.at,
+          };
+        });
+        const returned = (await tx.insert(dbRows).values(chunk).returning()) as RowRow[];
+        const byId = new Map(returned.map((r) => [r.id, r]));
+        for (const item of chunk) {
+          const row = byId.get(item.id);
+          if (row) inserted.push(row);
+        }
+      }
+      await noteChanged(
+        tx,
+        fresh,
+        inserted.map((r) => r.id),
+      );
+      await rowEvents(
+        tx,
+        fresh,
+        "base.row_created",
+        inserted.map((row) => ({ row })),
+        w.actor,
+        w.processRunId,
+      );
+      return { created: inserted, skipped };
+    });
+    const rows = await finishRowWrites(deps, table, actor, created, []);
+    return { rows, skipped };
+  }
+
   let skipped = 0;
   const rows = await rewriteRows(deps, table, actor, async ({ tx, table: fresh, update, create }) => {
     if (creates && (await rowTotal(tx, fresh.id)) + creates > MAX_ROWS)
       throw conflict("base.too_many_rows", "This database would pass the row limit", { max: MAX_ROWS });
+    const defsById = new Map(fresh.defs.map((d) => [d.id, d]));
     for (const op of ops) {
-      const write: Record<string, unknown> = { ...op.props };
-      for (const [propId, text] of Object.entries(op.text ?? {})) {
-        const def = fresh.defs.find((d) => d.id === propId);
-        if (!def)
-          throw bad("base.invalid_props", "Invalid property values", {
-            errors: [{ propId, code: "unknown_prop" }],
-          });
-        if (COMPUTED_TYPES.has(def.type)) {
-          skipped++;
-          continue;
-        }
-        if (!text.trim()) {
-          write[propId] = null;
-          continue;
-        }
-        const value = parsePropText(def, text);
-        const ok = value === undefined ? null : applyProps([def], {}, { [def.id]: value });
-        if (ok?.ok && ok.props[def.id] !== undefined) write[propId] = ok.props[def.id];
-        else skipped++;
-      }
+      const parsed = parseBulkOp(defsById, op);
+      if (!parsed.ok) throw bad("base.invalid_props", "Invalid property values", { errors: parsed.errors });
+      skipped += parsed.skipped;
       if (op.rowId)
         await update(op.rowId, {
-          props: write,
+          props: parsed.write,
           ...(op.parentVersion !== undefined ? { parentVersion: op.parentVersion } : {}),
         });
-      else await create({ props: write });
+      else await create({ props: parsed.write });
     }
   });
   return { rows, skipped };

@@ -13,6 +13,7 @@ import { type Filter, rowMatches } from "@vanr/engine/bases/view";
 import { openDb, schema } from "@vanr/engine/db";
 import { propValue } from "@vanr/engine/formula";
 import { fromJson } from "@vanr/engine/formula/values";
+import { newId } from "@vanr/engine/ids";
 import { eq, inArray, sql } from "drizzle-orm";
 import { MAX_ROWS } from "../src/bases/core";
 import { linkLocks } from "../src/bases/links";
@@ -1070,6 +1071,146 @@ describe("bases: the grid's bulk write (a paste, the fill handle, clearing a ran
       });
       expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ sum: 30 });
       expect(await notices()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "create-only bulk write emits one base.row_created domain event per row with sector, version and dedupeKey, and preserves order and rollups",
+    async () => {
+      const { workspaceId: ws, ana } = await team();
+      const sectorId = newId("sec");
+      await server.deps.db.insert(schema.sectors).values({
+        id: sectorId,
+        workspaceId: ws,
+        name: "Ops",
+        slug: `ops-${n}`,
+      });
+      const { projects, task } = await projectsAndTasks(ana.api, ws);
+      const t1 = await task("Design", { hours: 4 });
+      const t2 = await task("Build", { hours: 6 });
+      await server.deps.db
+        .update(schema.dbDatabases)
+        .set({ sectorId })
+        .where(eq(schema.dbDatabases.id, projects.id));
+
+      const out = await ana.api.bulkRows(ws, projects.id, projects.tableId, {
+        ops: [
+          { props: { [projects.titleId]: "Alpha", rel: [t1.id] }, text: { sum: "999" } },
+          { props: { [projects.titleId]: "Beta", rel: [t1.id, t2.id] } },
+          { text: { [projects.titleId]: "Gamma" } },
+        ],
+      });
+      expect(out.skipped).toBe(1);
+      expect(out.rows.map((r) => r.props[projects.titleId])).toEqual(["Alpha", "Beta", "Gamma"]);
+      expect(out.rows.map((r) => r.computed.sum)).toEqual([4, 10, 0]);
+      const q = await ana.api.query(ws, projects.id, projects.tableId, {});
+      expect(q.rows.map((r) => r.id)).toEqual(out.rows.map((r) => r.id));
+
+      const events = await server.deps.db
+        .select()
+        .from(schema.domainEvents)
+        .where(eq(schema.domainEvents.workspaceId, ws));
+      const projectEvents = events.filter(
+        (e) => (e.payload as { tableId?: string }).tableId === projects.tableId,
+      );
+      expect(projectEvents.map((e) => e.type)).toEqual([
+        "base.row_created",
+        "base.row_created",
+        "base.row_created",
+      ]);
+      const bySubject = (a: { subjectId: string | null }, b: { subjectId: string | null }) =>
+        (a.subjectId ?? "").localeCompare(b.subjectId ?? "");
+      expect(
+        projectEvents
+          .map((e) => ({
+            sectorId: e.sectorId,
+            subjectKind: e.subjectKind,
+            subjectId: e.subjectId,
+            dedupeKey: e.dedupeKey,
+            payload: e.payload,
+          }))
+          .sort(bySubject),
+      ).toEqual(
+        out.rows
+          .map((r) => ({
+            sectorId,
+            subjectKind: "base_row",
+            subjectId: r.id,
+            dedupeKey: `base.row_created:${r.id}@${r.version}`,
+            payload: { databaseId: projects.id, tableId: projects.tableId, version: r.version },
+          }))
+          .sort(bySubject),
+      );
+      expect(await notices()).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "create-only bulk write rolls back rows and domain events atomically on invalid prop, person or relation",
+    async () => {
+      const { workspaceId: ws, ana } = await team();
+      const { projects, task } = await projectsAndTasks(ana.api, ws);
+      const t1 = await task("Valid", { hours: 2 });
+      const other = await sheet(ana.api, ws);
+      const wrongTableRow = await ana.api.createRow(ws, other.id, other.tableId, {
+        props: { [other.titleId]: "Wrong" },
+      });
+      const currentTable = (await ana.api.get(ws, projects.id)).tables[0];
+      await ana.api.saveSchema(ws, projects.id, projects.tableId, {
+        parentVersion: currentTable?.schemaVersion ?? 1,
+        defs: [...(currentTable?.defs ?? []), { id: "owner", name: "Owner", type: "person" }],
+      });
+
+      const badCases: Record<string, unknown>[][] = [
+        [
+          { props: { [projects.titleId]: "Good" } },
+          { props: { [projects.titleId]: "BadProp" }, text: { nonexistent: "1" } },
+        ],
+        [
+          { props: { [projects.titleId]: "Good", owner: [{ type: "person", id: ana.user.id }] } },
+          { props: { [projects.titleId]: "BadPerson", owner: [{ type: "person", id: "user_missing" }] } },
+        ],
+        [
+          { props: { [projects.titleId]: "Good", rel: [t1.id] } },
+          { props: { [projects.titleId]: "BadRel", rel: [wrongTableRow.id] } },
+        ],
+      ];
+
+      for (const ops of badCases) {
+        const err = await apiError(ana.api.bulkRows(ws, projects.id, projects.tableId, { ops }));
+        expect([err.status, err.code]).toEqual([400, "base.invalid_props"]);
+      }
+
+      expect((await ana.api.query(ws, projects.id, projects.tableId, {})).total).toBe(0);
+      const events = await server.deps.db
+        .select()
+        .from(schema.domainEvents)
+        .where(eq(schema.domainEvents.workspaceId, ws));
+      const leaked = events.filter(
+        (e) =>
+          e.type === "base.row_created" && (e.payload as { tableId?: string }).tableId === projects.tableId,
+      );
+      expect(leaked).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "create-only bulk write chunks file reference checks past 65,535 parameters and returns 400 base.invalid_props",
+    async () => {
+      const { workspaceId: ws, ana } = await team();
+      const b = await base(ana.api, ws, "ManyFiles", () => [
+        { id: "f", name: "F", type: "file" },
+        { id: "g", name: "G", type: "file" },
+      ]);
+      let seq = 0;
+      const ids = () => Array.from({ length: 100 }, () => String(seq++));
+      const ops = Array.from({ length: 330 }, () => ({ props: { f: ids(), g: ids() } }));
+      const err = await apiError(ana.api.bulkRows(ws, b.id, b.tableId, { ops }));
+      expect([err.status, err.code]).toEqual([400, "base.invalid_props"]);
+      expect((await ana.api.query(ws, b.id, b.tableId, {})).total).toBe(0);
     },
     SERVER_TEST_MS,
   );
