@@ -49,6 +49,55 @@ const tokenize = (text: string): string[] =>
 const fuzzyTolerance = (term: string): number =>
   term.length >= 4 ? Math.min(2, Math.floor(term.length * 0.25)) : 0;
 
+export type PaletteIndex<T extends { id: string; label: string }> = {
+  rank: (query: string) => readonly { item: T; score: number }[];
+};
+
+/** Builds a reusable MiniSearch index over `items` for accent-folded exact, prefix and fuzzy ranking. */
+export function createPaletteIndex<T extends { id: string; label: string }>(
+  items: readonly T[],
+): PaletteIndex<T> {
+  let built: { byId: Map<string, T>; index: MiniSearch<{ id: string; label: string }> } | null = null;
+  const ensure = () => {
+    if (built !== null) return built;
+    const byId = new Map<string, T>();
+    const docs: { id: string; label: string }[] = [];
+    for (const item of items) {
+      byId.set(item.id, item);
+      docs.push({ id: item.id, label: item.label });
+    }
+    const index = new MiniSearch<{ id: string; label: string }>({
+      fields: ["label"],
+      storeFields: ["id"],
+      tokenize,
+      processTerm: foldText,
+    });
+    index.addAll(docs);
+    built = { byId, index };
+    return built;
+  };
+
+  return {
+    rank(query: string) {
+      const trimmed = query.trim();
+      if (trimmed === "") return items.map((item) => ({ item, score: 0 }));
+      if (tokenize(trimmed).length === 0) return [];
+      const { byId, index } = ensure();
+      return index
+        .search(trimmed, {
+          prefix: true,
+          fuzzy: fuzzyTolerance,
+          combineWith: "AND",
+          weights: { prefix: 0.6, fuzzy: 0.25 },
+        })
+        .flatMap((result) => {
+          const item = byId.get(String(result.id));
+          return item === undefined ? [] : [{ item, score: result.score }];
+        });
+    },
+  };
+}
+
 /** Indexes items with MiniSearch and ranks matches by accent-folded exact, prefix and fuzzy relevance. */
 export function rankPaletteItems<T extends { id: string; label: string }>(
   items: readonly T[],
@@ -57,27 +106,7 @@ export function rankPaletteItems<T extends { id: string; label: string }>(
   const trimmed = query.trim();
   if (trimmed === "") return items.map((item) => ({ item, score: 0 }));
   if (tokenize(trimmed).length === 0) return [];
-
-  const byId = new Map(items.map((item) => [item.id, item]));
-  const index = new MiniSearch<{ id: string; label: string }>({
-    fields: ["label"],
-    storeFields: ["id"],
-    tokenize,
-    processTerm: foldText,
-  });
-  index.addAll(items.map(({ id, label }) => ({ id, label })));
-
-  return index
-    .search(trimmed, {
-      prefix: true,
-      fuzzy: fuzzyTolerance,
-      combineWith: "AND",
-      weights: { prefix: 0.6, fuzzy: 0.25 },
-    })
-    .flatMap((result) => {
-      const item = byId.get(String(result.id));
-      return item === undefined ? [] : [{ item, score: result.score }];
-    });
+  return createPaletteIndex(items).rank(trimmed);
 }
 
 type PaletteProps = {
@@ -211,8 +240,10 @@ function Commands({
     return [...channelItems, ...agentItems, ...areaItems, ...actionItems];
   }, [channels, dms, agents, dark, listCollapsed, t, go, workspaceId, change, onToggleList, onOpenShortcuts]);
 
+  const paletteIndex = useMemo(() => createPaletteIndex(allItems), [allItems]);
+
   const groups = useMemo((): readonly Group[] => {
-    const ranked = rankPaletteItems(allItems, typed);
+    const ranked = paletteIndex.rank(typed);
     const byGroup = new Map<GroupId, { items: Item[]; topScore: number }>();
     for (const { item, score } of ranked) {
       const bucket = byGroup.get(item.group);
@@ -235,7 +266,7 @@ function Commands({
       const bucket = byGroup.get(id);
       return bucket === undefined || bucket.items.length === 0 ? [] : [{ id, items: bucket.items }];
     });
-  }, [allItems, typed]);
+  }, [paletteIndex, typed]);
 
   // Always there, always last: what was typed may be something someone wrote.
   const search: Item = {

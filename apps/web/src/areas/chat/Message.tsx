@@ -38,6 +38,7 @@ import {
 import { type KeyboardEvent, memo, useMemo, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
+import { dateTimeFormat } from "../../i18n/format.ts";
 import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
 import {
   ActionReceipt,
@@ -78,8 +79,18 @@ function AuthorMark({ author, name }: { author: Message["author"]; name: string 
   );
 }
 
+const CLOCK_TIME: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+const FULL_TIMESTAMP: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "numeric",
+  second: "numeric",
+};
+
 export function clockTime(iso: string, locale: string) {
-  return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+  return dateTimeFormat(locale, CLOCK_TIME).format(new Date(iso));
 }
 
 function Reactions({ message }: { message: Message }) {
@@ -704,7 +715,7 @@ function MessageItemView({ message, continued, onQuote, onRetry, onOpenThread, p
             <time
               className="chat-message__time"
               dateTime={message.createdAt}
-              title={new Date(message.createdAt).toLocaleString(locale)}
+              title={dateTimeFormat(locale, FULL_TIMESTAMP).format(new Date(message.createdAt))}
             >
               {when}
             </time>

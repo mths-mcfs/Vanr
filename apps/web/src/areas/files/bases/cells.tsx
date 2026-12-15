@@ -6,6 +6,7 @@ import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, BaseLinkedRow, BasePropDef, BaseRelationTarget, BaseRow } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Input } from "@vanr/ui";
 import { useEffect, useState } from "react";
+import { numberFormat } from "../../../i18n/format.ts";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { ActorFace } from "../shared.tsx";
 import {
@@ -189,9 +190,11 @@ export function parseNumber(text: string): number | null | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+const EDITABLE_NUMBER: Intl.NumberFormatOptions = { useGrouping: false, maximumFractionDigits: 20 };
+
 /** A number as the person types it in the interface language: a comma in Portuguese, never grouped. */
 export function formatEditable(n: number, locale: string): string {
-  return new Intl.NumberFormat(locale, { useGrouping: false, maximumFractionDigits: 20 }).format(n);
+  return numberFormat(locale, EDITABLE_NUMBER).format(n);
 }
 
 function NumberCell({

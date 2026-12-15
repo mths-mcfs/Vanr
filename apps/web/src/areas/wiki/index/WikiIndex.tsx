@@ -5,6 +5,7 @@
 // imports notes or a vault, exports the wiki, opens the whiteboards, opens the trash as a sub-view of
 // this screen (`?view=trash`) and the Git sync as a dialog over it (`?view=git`). There is no wiki event: the tree is
 // asked again on open and about once a minute.
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { useApiQuery } from "@vanr/client/react";
 import { can, type WikiPageSummary } from "@vanr/contract";
 import {
@@ -41,11 +42,21 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { type ReactNode, useDeferredValue, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useDeferredValue,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
-import { useMessages } from "../../../i18n/react.tsx";
+import { collator } from "../../../i18n/format.ts";
+import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName, useRole } from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
@@ -53,12 +64,20 @@ import { CreatePageDialog } from "./CreatePage.tsx";
 import { GitSyncDialog } from "./GitSync.tsx";
 import { TrashView } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
-import { treeLines } from "./tree.ts";
+import { type TreeLine, treeLines } from "./tree.ts";
 
 const RECENT = 5;
 /** Deeper folders stop moving right: the indentation has as many steps as the stylesheet. */
 const DEPTH_MAX = 6;
 const ALL_TAGS = "*";
+/** Row heights matching `.vr-row` (3.5rem) and `.vr-row.wiki-tree__folder` (3.125rem). */
+const PAGE_ROW_HEIGHT = 56;
+const FOLDER_ROW_HEIGHT = 50;
+const OVERSCAN = 8;
+const EMPTY_PAGES: readonly WikiPageSummary[] = [];
+
+/** What scrolls the wiki index: the workspace content pane. */
+const scroller = () => document.getElementById("content");
 
 const IndexAddress = z.object({
   /** A [[link]] path: a folder, a slash and a title, each as long as the server takes. */
@@ -81,11 +100,16 @@ export function WikiIndexScreen() {
 function useOwner(workspaceId: string): (page: WikiPageSummary) => string {
   const name = useActorName(workspaceId);
   const sectors = useApiQuery("listSectors", { workspaceId, query: {} });
-  return (page) => {
-    const sector =
-      page.sectorId == null ? undefined : sectors.data?.find((each) => each.id === page.sectorId);
-    return sector?.name ?? name(page.updatedBy);
-  };
+  const sectorNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sector of sectors.data ?? []) map.set(sector.id, sector.name);
+    return map;
+  }, [sectors.data]);
+  return useCallback(
+    (page: WikiPageSummary) =>
+      (page.sectorId == null ? undefined : sectorNames.get(page.sectorId)) ?? name(page.updatedBy),
+    [sectorNames, name],
+  );
 }
 
 /** What sets a page apart, as small quiet marks after its title. */
@@ -107,7 +131,7 @@ function Marks({ page }: { page: WikiPageSummary }) {
   );
 }
 
-function PageRow({
+const PageRow = memo(function PageRow({
   workspaceId,
   page,
   owner,
@@ -133,6 +157,118 @@ function PageRow({
       className={depth === undefined ? undefined : `wiki-tree--d${Math.min(depth, DEPTH_MAX)}`}
       link={<AppLink route="wikiPage" params={{ workspaceId, pageId: page.slug }} />}
     />
+  );
+});
+
+/**
+ * The flattened folder/page tree, virtualized over the workspace scroller. When the scroller has no
+ * measurable height (e.g. Happy DOM tests), every visible folder and page row mounts unchanged.
+ */
+function WikiTree({
+  workspaceId,
+  lines,
+  owner,
+  onToggle,
+}: {
+  workspaceId: string;
+  lines: readonly TreeLine<WikiPageSummary>[];
+  owner: (page: WikiPageSummary) => string;
+  onToggle: (path: string) => void;
+}) {
+  const t = useMessages("wiki");
+  const navRef = useRef<HTMLElement>(null);
+  const [virtual, setVirtual] = useState(() => (scroller()?.clientHeight ?? 0) > 0);
+  const [margin, setMargin] = useState(0);
+
+  const initialBox = scroller();
+  const virtualizer = useVirtualizer({
+    enabled: virtual,
+    count: lines.length,
+    getScrollElement: scroller,
+    getItemKey: (index) => {
+      const line = lines[index];
+      return line === undefined ? index : line.kind === "page" ? line.page.slug : `/${line.path}`;
+    },
+    estimateSize: (index) => (lines[index]?.kind === "folder" ? FOLDER_ROW_HEIGHT : PAGE_ROW_HEIGHT),
+    overscan: OVERSCAN,
+    scrollMargin: margin,
+    initialRect:
+      initialBox !== null && initialBox.clientHeight > 0
+        ? { width: initialBox.clientWidth, height: initialBox.clientHeight }
+        : undefined,
+  });
+
+  useLayoutEffect(() => {
+    const box = scroller();
+    const measurable = (box?.clientHeight ?? 0) > 0;
+    if (measurable !== virtual) {
+      setVirtual(measurable);
+      return;
+    }
+    const list = navRef.current?.querySelector<HTMLElement>(".vr-group") ?? navRef.current;
+    if (!measurable || box === null || list === null) return;
+    const next = list.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    if (Math.abs(next - margin) >= 1) setMargin(next);
+  });
+
+  const renderLine = (line: TreeLine<WikiPageSummary>) =>
+    line.kind === "page" ? (
+      <PageRow
+        key={line.page.slug}
+        workspaceId={workspaceId}
+        page={line.page}
+        owner={owner(line.page)}
+        depth={line.depth}
+      />
+    ) : (
+      <Row
+        key={`/${line.path}`}
+        className={`wiki-tree__folder wiki-tree--d${Math.min(line.depth, DEPTH_MAX)}`}
+        leading={<Icon icon={Folder} />}
+        title={line.name}
+        trailing={
+          <Icon
+            icon={line.open ? ChevronDown : ChevronRight}
+            label={line.open ? t("index.folderOpen") : t("index.folderClosed")}
+          />
+        }
+        onClick={() => onToggle(line.path)}
+      />
+    );
+
+  let children: ReactNode;
+  if (!virtual) {
+    children = lines.map(renderLine);
+  } else {
+    const items = virtualizer.getVirtualItems();
+    const first = items[0];
+    const last = items[items.length - 1];
+    const scrollMargin = virtualizer.options.scrollMargin;
+    const totalSize = virtualizer.getTotalSize();
+    const topPad = first !== undefined ? Math.max(0, first.start - scrollMargin) : totalSize;
+    const bottomPad = last !== undefined ? Math.max(0, totalSize - (last.end - scrollMargin)) : 0;
+    children = (
+      <>
+        {topPad > 0 && (
+          <li key="__top" aria-hidden="true" style={{ height: topPad, pointerEvents: "none" }} />
+        )}
+        {items.map((item) => {
+          const line = lines[item.index];
+          return line === undefined ? null : renderLine(line);
+        })}
+        {bottomPad > 0 && (
+          <li key="__bottom" aria-hidden="true" style={{ height: bottomPad, pointerEvents: "none" }} />
+        )}
+      </>
+    );
+  }
+
+  return (
+    <nav ref={navRef} aria-label={t("index.tree")}>
+      <Group label={t("index.all")} list>
+        {children}
+      </Group>
+    </nav>
   );
 }
 
@@ -186,6 +322,7 @@ function PageList({
 }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
+  const { locale } = useLocale();
   const go = useGo();
   const owner = useOwner(workspaceId);
   const describe = useErrorMessage("wiki");
@@ -217,22 +354,49 @@ function PageList({
   };
   const open = (view: "trash" | "git") => void go("wiki", { workspaceId }, { search: { view } });
 
-  const pages = tree.data ?? [];
+  const pages = tree.data ?? EMPTY_PAGES;
   const filtering = needle !== "" || tag !== null;
-  const base = needle === "" ? pages : (found.data ?? []);
-  const shown = base.filter((page) => tag === null || page.tags.includes(tag));
-  const tags = [...new Set(pages.flatMap((page) => page.tags))].sort((a, b) => a.localeCompare(b));
+  const base = needle === "" ? pages : (found.data ?? EMPTY_PAGES);
+  const shown = useMemo(
+    () => (tag === null ? base : base.filter((page) => page.tags.includes(tag))),
+    [base, tag],
+  );
+  const tags = useMemo(() => {
+    const set = new Set<string>();
+    for (const page of pages) {
+      for (const item of page.tags) set.add(item);
+    }
+    return [...set].sort(collator(locale).compare);
+  }, [pages, locale]);
   // The recent pages are worth a group only when the full list below does not already show them all.
-  const recent =
-    pages.length > RECENT
-      ? [...pages].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, RECENT)
-      : [];
-  const toggle = (path: string) =>
-    setClosed((before) => {
-      const after = new Set(before);
-      if (!after.delete(path)) after.add(path);
-      return after;
-    });
+  const recent = useMemo(() => {
+    if (pages.length <= RECENT) return EMPTY_PAGES;
+    const cmp = collator(locale);
+    const top: WikiPageSummary[] = [];
+    for (const page of pages) {
+      const tail = top[RECENT - 1];
+      if (tail !== undefined && cmp.compare(page.updatedAt, tail.updatedAt) <= 0) continue;
+      let at = top.length;
+      while (at > 0) {
+        const prev = top[at - 1];
+        if (prev === undefined || cmp.compare(page.updatedAt, prev.updatedAt) <= 0) break;
+        at -= 1;
+      }
+      top.splice(at, 0, page);
+      if (top.length > RECENT) top.length = RECENT;
+    }
+    return top;
+  }, [pages, locale]);
+  const lines = useMemo(() => treeLines(shown, closed), [shown, closed]);
+  const toggle = useCallback(
+    (path: string) =>
+      setClosed((before) => {
+        const after = new Set(before);
+        if (!after.delete(path)) after.add(path);
+        return after;
+      }),
+    [],
+  );
 
   const bar = (
     <div className="wiki-index__bar">
@@ -374,7 +538,6 @@ function PageList({
           {t("index.noResults")}
         </p>
       );
-    const lines = treeLines(shown, closed);
     body = (
       <>
         {!filtering && recent.length > 0 && (
@@ -386,35 +549,7 @@ function PageList({
         )}
         {status}
         {lines.length > 0 && (
-          <nav aria-label={t("index.tree")}>
-            <Group label={t("index.all")} list>
-              {lines.map((line) =>
-                line.kind === "page" ? (
-                  <PageRow
-                    key={line.page.slug}
-                    workspaceId={workspaceId}
-                    page={line.page}
-                    owner={owner(line.page)}
-                    depth={line.depth}
-                  />
-                ) : (
-                  <Row
-                    key={`/${line.path}`}
-                    className={`wiki-tree__folder wiki-tree--d${Math.min(line.depth, DEPTH_MAX)}`}
-                    leading={<Icon icon={Folder} />}
-                    title={line.name}
-                    trailing={
-                      <Icon
-                        icon={line.open ? ChevronDown : ChevronRight}
-                        label={line.open ? t("index.folderOpen") : t("index.folderClosed")}
-                      />
-                    }
-                    onClick={() => toggle(line.path)}
-                  />
-                ),
-              )}
-            </Group>
-          </nav>
+          <WikiTree workspaceId={workspaceId} lines={lines} owner={owner} onToggle={toggle} />
         )}
       </>
     );
