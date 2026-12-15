@@ -44,6 +44,7 @@ describe("the command palette", () => {
     });
     return {
       calls: () => calls,
+      resolveNow: () => resolve({ default: CommandPalette }),
       resolve: () => act(async () => resolve({ default: CommandPalette })),
     };
   };
@@ -131,6 +132,36 @@ describe("the command palette", () => {
       await loader.resolve();
       expect(screen.queryByRole("dialog") === null).toBe(true);
       expect(document.activeElement === toggle).toBe(true);
+    } finally {
+      setCommandPaletteLoaderForTest();
+    }
+  });
+
+  test("opened from the drawer and cancelled with Mod+K right after the chunk resolves still restores focus to the drawer toggle", async () => {
+    const loader = deferPaletteLoad();
+    try {
+      await setViewportWidth(390);
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Open navigation" });
+      await app.user.click(toggle);
+      await screen.findByRole("dialog", { name: "Workspace sidebar" });
+
+      await commandK();
+      await screen.findByRole("dialog", { name: "Search or jump to" });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Workspace sidebar" }) === null).toBe(true),
+      );
+
+      // Resolve the chunk and press Mod+K before the Suspense reveal mounts the real combobox.
+      await act(async () => {
+        loader.resolveNow();
+        await Promise.resolve();
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "k", ctrlKey: true });
+      });
+
+      expect(screen.queryByRole("dialog") === null).toBe(true);
+      expect(screen.queryByRole("combobox", { name: "Search or jump to" }) === null).toBe(true);
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
     } finally {
       setCommandPaletteLoaderForTest();
     }

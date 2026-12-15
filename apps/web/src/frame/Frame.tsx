@@ -13,6 +13,7 @@ import {
   lazy,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
   Suspense,
   useCallback,
   useEffect,
@@ -183,6 +184,16 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteMounted, setPaletteMounted] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const paletteOpenRef = useRef(false);
+  const shortcutsOpenRef = useRef(false);
+  const setPaletteOpenState = useCallback((next: boolean) => {
+    paletteOpenRef.current = next;
+    setPaletteOpen(next);
+  }, []);
+  const setShortcutsOpenState = useCallback((next: boolean) => {
+    shortcutsOpenRef.current = next;
+    setShortcutsOpen(next);
+  }, []);
   const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
   const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
   // Where a screen's actions go in the top bar (see TopBar.tsx).
@@ -290,16 +301,16 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     // what opened the first overlay.
     if (!paletteOpen && !drawerOpen && !shortcutsOpen) opener.current = document.activeElement;
     setDrawerOpen(false);
-    setShortcutsOpen(false);
+    setShortcutsOpenState(false);
     if (!paletteOpen) setPaletteMounted(true);
-    setPaletteOpen(!paletteOpen);
-  }, [paletteOpen, drawerOpen, shortcutsOpen]);
+    setPaletteOpenState(!paletteOpen);
+  }, [paletteOpen, drawerOpen, shortcutsOpen, setPaletteOpenState, setShortcutsOpenState]);
   const openShortcuts = useCallback(() => {
     if (!shortcutsOpen && !drawerOpen && !paletteOpen) opener.current = document.activeElement;
     setDrawerOpen(false);
-    setPaletteOpen(false);
-    setShortcutsOpen(true);
-  }, [shortcutsOpen, drawerOpen, paletteOpen]);
+    setPaletteOpenState(false);
+    setShortcutsOpenState(true);
+  }, [shortcutsOpen, drawerOpen, paletteOpen, setPaletteOpenState, setShortcutsOpenState]);
   const goChat = useCallback(() => {
     const joined = channels?.filter((channel) => channel.isMember);
     const channelId = (joined?.find((channel) => channel.isGeneral) ?? joined?.[0])?.id;
@@ -383,7 +394,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
                   // Dismissed (Escape, a press outside): back to what opened it. Closed by going
                   // somewhere: to the content of where the person went. Never left on the page itself.
                   event.preventDefault();
-                  if (paletteOpen) return;
+                  if (paletteOpenRef.current) return;
                   if (drawerLeft.current) focusContent();
                   else focusOpener();
                   drawerLeft.current = false;
@@ -452,17 +463,17 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               fallback={
                 <PendingCommandPalette
                   open={paletteOpen}
-                  onOpenChange={setPaletteOpen}
-                  focusOpener={() => {
-                    if (!shortcutsOpen) focusOpener();
-                  }}
+                  paletteOpenRef={paletteOpenRef}
+                  shortcutsOpenRef={shortcutsOpenRef}
+                  onOpenChange={setPaletteOpenState}
+                  focusOpener={focusOpener}
                 />
               }
             >
               <CommandPalette
                 workspaceId={workspaceId}
                 open={paletteOpen}
-                onOpenChange={setPaletteOpen}
+                onOpenChange={setPaletteOpenState}
                 listCollapsed={listCollapsed}
                 onToggleList={toggleList}
                 onOpenShortcuts={openShortcuts}
@@ -473,9 +484,9 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
           )}
           <ShortcutsDialog
             open={shortcutsOpen}
-            onOpenChange={setShortcutsOpen}
+            onOpenChange={setShortcutsOpenState}
             focusOpener={() => {
-              if (!paletteOpen) focusOpener();
+              if (!paletteOpenRef.current) focusOpener();
             }}
           />
         </div>
@@ -487,31 +498,27 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
 /** Modal placeholder while the first CommandPalette chunk loads: traps focus and allows cancel. */
 function PendingCommandPalette({
   open,
+  paletteOpenRef,
+  shortcutsOpenRef,
   onOpenChange,
   focusOpener,
 }: {
   open: boolean;
+  paletteOpenRef: RefObject<boolean>;
+  shortcutsOpenRef: RefObject<boolean>;
   onOpenChange: (open: boolean) => void;
   focusOpener: () => void;
 }) {
   const t = useMessages("shell");
-  const openRef = useRef(open);
-  openRef.current = open;
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        openRef.current = next;
-        onOpenChange(next);
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         bare
         className="palette"
         title={t("palette.title")}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
-          if (!openRef.current) focusOpener();
+          if (!paletteOpenRef.current && !shortcutsOpenRef.current) focusOpener();
         }}
       >
         <ScreenLoading />
