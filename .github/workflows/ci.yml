@@ -44,8 +44,8 @@ jobs:
       fail-fast: false
       matrix:
         # The shard count is the length of this list.
-        # Six keep each one well under ~70 s with the CI times in scripts/ci/test-timings.json.
-        shard: [1, 2, 3, 4, 5, 6]
+        # Eight keep each shard well balanced with the CI times in scripts/ci/test-timings.json.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,14 +61,22 @@ jobs:
     # production build must keep working. The root test job leaves apps/web out.
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - run: bun test
+      - run: bun test --shard="$SHARD/$SHARDS" --timings=../../scripts/ci/web-test-timings.json
         working-directory: apps/web
-      - run: bun run build
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+      - if: ${{ matrix.shard == 1 }}
+        run: bun run build
         working-directory: apps/web
 
   e2e:
@@ -77,20 +85,44 @@ jobs:
     # are kept as an artifact, whether the run passed or not.
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [en, pt-BR]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - name: Read Playwright version
+        id: playwright-version
+        run: |
+          version=$(python3 -c 'import re; text = open("bun.lock").read(); m = re.search(r"\"@playwright/test\":\s*\[\"@playwright/test@([^\"]+)\"", text); assert m, "Playwright version not found in bun.lock"; print(m.group(1))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
       - name: Install Chromium
+        if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}
         run: bunx playwright install --with-deps --only-shell chromium
         working-directory: apps/web
-      - run: bun run e2e
+      - name: Install Chromium system dependencies
+        if: ${{ steps.playwright-cache.outputs.cache-hit == 'true' }}
+        run: bunx playwright install-deps chromium
         working-directory: apps/web
+      - run: bun run e2e -- --project="$PROJECT" --shard="$SHARD/2"
+        working-directory: apps/web
+        env:
+          PROJECT: ${{ matrix.project }}
+          SHARD: ${{ matrix.shard }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: e2e-playwright-attempt-${{ github.run_attempt }}
+          name: e2e-playwright-attempt-${{ github.run_attempt }}-${{ matrix.project }}-${{ matrix.shard }}
           path: |
             apps/web/playwright-report
             apps/web/test-results
@@ -101,6 +133,10 @@ jobs:
     # The migration against a real Postgres (with pgvector, as in production); PGlite covers the rest.
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [positive, dbos, mutants]
     services:
       postgres:
         image: pgvector/pgvector:0.8.6-pg18@sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a
@@ -111,6 +147,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql:rw,size=6g
           --health-cmd "pg_isready -U postgres -d vanr_test"
           --health-interval 2s
           --health-timeout 5s
@@ -120,9 +157,27 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - name: Tune throwaway Postgres for CI
+        run: |
+          bun - <<'EOF'
+          import { SQL } from "bun";
+          const url = process.env.VANR_TEST_POSTGRES_URL;
+          if (!url) throw new Error("VANR_TEST_POSTGRES_URL is not set");
+          const sql = new SQL(url);
+          try {
+            await sql.unsafe("ALTER SYSTEM SET synchronous_commit = off");
+            await sql.unsafe("ALTER SYSTEM SET full_page_writes = off");
+            await sql.unsafe("SELECT pg_reload_conf()");
+          } finally {
+            await sql.close();
+          }
+          EOF
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # Positive Postgres tests grouped by exact --test-name-pattern filter to avoid repeated
       # process spawns; mutant checks below stay isolated so per-file failure assertions remain exact.
       - name: Positive Postgres tests (pattern Postgres)
+        if: ${{ matrix.group == 'positive' }}
         run: >-
           bun test
           packages/engine/src/db/catalog.test.ts
@@ -133,6 +188,7 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: Positive Postgres tests (pattern real Postgres)
+        if: ${{ matrix.group == 'positive' }}
         run: >-
           bun test
           packages/engine/src/search-pg.test.ts
@@ -140,6 +196,7 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: Positive Postgres tests (unfiltered)
+        if: ${{ matrix.group == 'positive' }}
         run: >-
           bun test
           apps/server/test/production.test.ts
@@ -158,21 +215,18 @@ jobs:
           apps/server/test/routines-postgres.test.ts
           apps/server/test/connectors-postgres.test.ts
           apps/server/test/assignment-routes-postgres.test.ts
-          apps/server/test/assignment-engine-postgres.test.ts
           apps/server/test/agent-tools-postgres.test.ts
           apps/server/test/sector-budget-lock.test.ts
           apps/server/test/domain-events-lock.test.ts
-          apps/server/test/process-runs-lock.test.ts
           apps/server/test/routines-process.test.ts
           apps/server/test/wiki-pgvector.test.ts
           apps/server/test/precedents.test.ts
           apps/server/test/decisions-lock.test.ts
           apps/server/test/desk-runtime-postgres.test.ts
-          apps/server/test/post-bots-wiring.test.ts
-          apps/server/test/post-bots-joined-locks.test.ts
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: Positive Postgres tests (pattern on Postgres)
+        if: ${{ matrix.group == 'positive' }}
         run: >-
           bun test
           apps/server/test/search-postgres.test.ts
@@ -186,11 +240,22 @@ jobs:
           --test-name-pattern "on Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
+      - name: Positive Postgres tests (DBOS)
+        if: ${{ matrix.group == 'dbos' }}
+        run: >-
+          bun test
+          apps/server/test/process-runs-lock.test.ts
+          apps/server/test/post-bots-wiring.test.ts
+          apps/server/test/post-bots-joined-locks.test.ts
+          apps/server/test/assignment-engine-postgres.test.ts
+        env:
+          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # The same forced tests with the locks left out by the test's own double: each must fail on the outcome
       # the lock is for (LOCK_OUTCOME_MISMATCH), or they would pass without the locks too and prove nothing.
       # A failure for any other reason (the wait timed out, a connection closed, an error between tests)
       # proves nothing either, so this step fails then.
       - name: The forced lock tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/concurrency-postgres.test.ts --test-name-pattern forced > forced.log 2>&1
@@ -219,6 +284,7 @@ jobs:
       # outcome the condition is for (LOCK_OUTCOME_MISMATCH), only in tests named "forced", one per label; any other
       # failure (a timeout, a closed connection, an error between tests) proves nothing and fails this step.
       - name: The forced outbox claim test fails without the condition
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/outbox-postgres.test.ts --test-name-pattern forced > forced-outbox.log 2>&1
@@ -254,6 +320,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced runner lock tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/runners-postgres.test.ts --test-name-pattern forced > forced-runners.log 2>&1
@@ -279,6 +346,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced issue lock tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/issues-postgres.test.ts --test-name-pattern forced > forced-issues.log 2>&1
@@ -317,6 +385,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced owner lock tests fail without the lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/workspaces-postgres.test.ts --test-name-pattern forced > forced-owners.log 2>&1
@@ -355,6 +424,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced undo lock tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/control-postgres.test.ts --test-name-pattern forced > forced-undo.log 2>&1
@@ -393,6 +463,7 @@ jobs:
       # PGlite runs one transaction at a time, so only here does a missing lock on the action's row show: the
       # mutant leaves out that one lock in the source and the forced undo-twice test must fail on its outcome.
       - name: The forced undo-twice test fails without the action's lock alone
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test --preload ./apps/server/test/drop-action-lock.ts apps/server/test/control-postgres.test.ts --test-name-pattern "forced: the second undo" > action-lock.log 2>&1
@@ -419,6 +490,7 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced calendar lock test fails without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/calendar-postgres.test.ts --test-name-pattern forced > forced-calendar.log 2>&1
@@ -455,6 +527,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The ordered calendar lock test fails without the family's ordered lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/calendar-postgres.test.ts --test-name-pattern ordered > ordered-calendar.log 2>&1
@@ -491,6 +564,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_ORDERED_LOCKS: "1"
       - name: The forced debate lock tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/debates-postgres.test.ts --test-name-pattern forced > forced-debates.log 2>&1
@@ -529,6 +603,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced routine fire test fails without the lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/routines-postgres.test.ts --test-name-pattern forced > forced-routines.log 2>&1
@@ -565,6 +640,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced connection lock tests fail without the row lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/connectors-postgres.test.ts --test-name-pattern forced > forced-connectors.log 2>&1
@@ -602,6 +678,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The storage race test fails without the row locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/storage-postgres.test.ts --test-name-pattern "on Postgres" 2>&1); then
             echo "$out"
@@ -619,6 +696,7 @@ jobs:
       # deadlock (one side answers base.busy); with no database lock at all, the three view writes must FAIL
       # for the race (the cap passed, the last view taken, one place shared). Nothing else counts.
       - name: The bases lock tests fail without the one order and without the view locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           own=$(VANR_TEST_BASES_LOCKS=own bun test apps/server/test/bases-postgres.test.ts --test-name-pattern "forced interleaving: deleting" 2>&1)
@@ -647,6 +725,7 @@ jobs:
       # dependent row. Each run must FAIL, and only for its own interleaving: every "(fail)" line names that
       # test, one distinct test fails, and the failure is the wait it proves (`Expected: false`).
       - name: The bases links tests fail with the rows locked before the source and with a waiting row lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           check() {
             mode="$1"; label="$2"
@@ -675,6 +754,7 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The wiki lock race test fails without the row lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/wiki.test.ts --test-name-pattern "on Postgres" 2>&1); then
             echo "$out"
@@ -692,6 +772,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_UNLOCKED: "1"
       - name: The wiki links test deadlocks with the old FOR UPDATE row lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/wiki.test.ts --test-name-pattern "on Postgres" 2>&1); then
             echo "$out"
@@ -705,6 +786,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_FOR_UPDATE: "1"
       - name: The wiki attachment test lets a removal through without the membership lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/wiki.test.ts --test-name-pattern "wiki attachments on Postgres" 2>&1); then
             echo "$out"
@@ -718,6 +800,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_MEMBER_UNLOCKED: "1"
       - name: The proposal decision race test fails without the row locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/wiki-annotations-postgres.test.ts --test-name-pattern "forced: two decisions" 2>&1); then
             echo "$out"
@@ -738,6 +821,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED: "1"
       - name: The wiki read tests leak without the snapshot
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           if out=$(bun test apps/server/test/wiki-annotations-postgres.test.ts --test-name-pattern "forced: a .* read held" 2>&1); then
             echo "$out"
@@ -759,6 +843,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_NO_SNAPSHOT: "1"
       - name: The forced assignment answer tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/assignment-routes-postgres.test.ts --test-name-pattern forced > forced-answer.log 2>&1
@@ -795,6 +880,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced assignment work and validation tests fail without the lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/assignment-engine-postgres.test.ts --test-name-pattern forced > forced-work.log 2>&1
@@ -833,6 +919,7 @@ jobs:
       # The runtime's fence on an assignment item's attempts (in memory, so PGlite shows it): without it a late
       # attempt's turn goes into the run a later attempt holds.
       - name: The forced assignment fence test fails without the fence
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/assignment-recovery.test.ts --test-name-pattern forced > forced-fence.log 2>&1
@@ -862,6 +949,7 @@ jobs:
       # The runtime's admission per conversation (in memory, so PGlite shows it): the mutant takes it out of the
       # source, and two messages at once must open two runs and messages steered while the run ends be lost.
       - name: The forced admission tests fail without the conversation's admission
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test --preload ./apps/server/test/drop-admission.ts apps/server/test/runtime-durability.test.ts --test-name-pattern forced > forced-admission.log 2>&1
@@ -900,6 +988,7 @@ jobs:
             exit 1
           fi
       - name: The forced sector budget tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/sector-budget-lock.test.ts --test-name-pattern forced > forced-sectors.log 2>&1
@@ -936,6 +1025,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced domain event tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/domain-events-lock.test.ts --test-name-pattern forced > forced-events.log 2>&1
@@ -972,6 +1062,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced process run tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/process-runs-lock.test.ts --test-name-pattern forced > forced-processes.log 2>&1
@@ -1008,6 +1099,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced process routine test fails without the lock
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/routines-process.test.ts --test-name-pattern forced > forced-routine-process.log 2>&1
@@ -1044,6 +1136,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced decision tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/decisions-lock.test.ts --test-name-pattern forced > forced-decisions.log 2>&1
@@ -1080,6 +1173,7 @@ jobs:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
       - name: The forced joined tests fail without the locks
+        if: ${{ matrix.group == 'mutants' }}
         run: |
           set +e
           bun test apps/server/test/post-bots-joined-locks.test.ts --test-name-pattern forced > forced-joined.log 2>&1
