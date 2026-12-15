@@ -2365,6 +2365,11 @@ describe("a connection doesn't outlive the right that opened it", () => {
         role: "admin",
       });
       const carlaWs = await TestSocket.open(carla.browser, t.workspaceId);
+      const firstSessionId = server.deps.hub.sockets().find((w) => w.data.userId === carla.user.id)
+        ?.data.sessionId;
+      const carla2 = new Browser(server.url);
+      await carla2.signIn(carla.user.email);
+      const carla2Ws = await TestSocket.open(carla2, t.workspaceId);
       const anaWs = await TestSocket.open(t.ana.browser, t.workspaceId);
       try {
         carlaWs.send({ type: "live_view.subscribe", agentId: ivy.id });
@@ -2409,51 +2414,86 @@ describe("a connection doesn't outlive the right that opened it", () => {
         expect(sqls.length).toBeLessThanOrEqual(4);
         expect(sqls.some((s) => /^\s*update\b/i.test(s))).toBe(false);
 
-        // Mid-stream member demotion immediately revokes view, cancels active control, and forwards 0 input.
-        const demotedWaiter = waitIntervention(started.body.id, new AbortController().signal);
+        // Second session of same user: keeps valid first session in control, releases control once first expires.
+        expect(firstSessionId).toBeTruthy();
+        carla2Ws.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await carla2Ws.event("live_view.status");
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 1, y: 0 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_in_control" });
+        expect(
+          (await api(carla2, "POST", `${t.ws}/agents/${ivy.id}/browser/interventions/start`, {})).status,
+        ).toBe(409);
+        const sessionWaiter = waitIntervention(started.body.id, new AbortController().signal);
         await server.deps.db
-          .update(schema.members)
-          .set({ role: "member" })
-          .where(
-            and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, carla.user.id)),
-          );
-        carlaWs.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 1, y: 1 }] });
-        expect((await carlaWs.event("live_view.unavailable")).event).toMatchObject({ reason: "forbidden" });
-        expect(await carlaWs.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
-        expect((await demotedWaiter)?.status).toBe("canceled");
+          .update(schema.sessions)
+          .set({ expiresAt: new Date(0) })
+          .where(eq(schema.sessions.id, firstSessionId as string));
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 1, y: 1 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_in_control" });
+        expect((await sessionWaiter)?.status).toBe("canceled");
         expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
-
-        // Mid-stream personal-plan switch revokes another admin who did not pair the runner.
-        await server.deps.db
-          .update(schema.members)
-          .set({ role: "admin" })
-          .where(
-            and(eq(schema.members.workspaceId, t.workspaceId), eq(schema.members.userId, carla.user.id)),
-          );
-        carlaWs.send({ type: "live_view.subscribe", agentId: ivy.id });
-        await runner.request("live_view.start");
         const planStart = await api(
-          carla.browser,
+          carla2,
           "POST",
           `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
           {},
         );
         expect(planStart.status).toBe(200);
         await runner.request("live_view.start");
+
+        // Personal-plan lock combined with expiry produces `expired` (not `canceled`) and forwards 0 input.
         const planWaiter = waitIntervention(planStart.body.id, new AbortController().signal);
         await server.deps.db
           .update(schema.agents)
           .set({ harnessKind: "claude_code" })
           .where(eq(schema.agents.id, ivy.id));
-        carlaWs.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 2, y: 2 }] });
-        expect((await carlaWs.event("live_view.unavailable")).event).toMatchObject({ reason: "forbidden" });
-        expect(await carlaWs.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
-        expect((await planWaiter)?.status).toBe("canceled");
+        ahead += 20 * 60_000;
+        try {
+          carla2Ws.send({
+            type: "live_view.input",
+            agentId: ivy.id,
+            events: [{ type: "click", x: 2, y: 2 }],
+          });
+          expect((await carla2Ws.event("live_view.unavailable")).event).toMatchObject({
+            reason: "forbidden",
+          });
+          expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
+          expect((await planWaiter)?.status).toBe("expired");
+          expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+        } finally {
+          ahead -= 20 * 60_000;
+        }
+        await server.deps.db
+          .update(schema.agents)
+          .set({ harnessKind: "model" })
+          .where(eq(schema.agents.id, ivy.id));
+
+        // Real PATCH /members/:id demotion removes watcher first; next input still cancels control so Ana gets 200.
+        carla2Ws.frames.length = 0;
+        carla2Ws.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await carla2Ws.event("live_view.status");
+        const demoteStart = await api(
+          carla2,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(demoteStart.status).toBe(200);
+        await runner.request("live_view.start");
+        const demotedWaiter = waitIntervention(demoteStart.body.id, new AbortController().signal);
+        expect(
+          (await api(t.ana.browser, "PATCH", `${t.ws}/members/${carla.user.id}`, { role: "member" })).status,
+        ).toBe(204);
+        expect((await carla2Ws.event("live_view.unavailable")).event).toMatchObject({ reason: "forbidden" });
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 2, y: 3 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
+        expect((await demotedWaiter)?.status).toBe("canceled");
         expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
 
         // Mid-stream intervention expiry immediately runs full expiration (DB, policy, waiter, status) and forwards 0 input.
+        anaWs.frames.length = 0;
         anaWs.send({ type: "live_view.subscribe", agentId: ivy.id });
-        await runner.request("live_view.start");
+        await anaWs.event("live_view.status");
         const expStart = await api(
           t.ana.browser,
           "POST",
@@ -2511,6 +2551,7 @@ describe("a connection doesn't outlive the right that opened it", () => {
         expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
       } finally {
         carlaWs.close();
+        carla2Ws.close();
         anaWs.close();
       }
     },

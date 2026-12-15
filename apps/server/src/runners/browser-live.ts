@@ -262,14 +262,20 @@ export async function liveViewInput(
   role?: Role,
 ) {
   let verifiedStream: Stream | null = null;
-  let revoked = false;
+  const expiredIds = new Set<string>();
   for (const [watchedId, s] of [...streams]) {
     if (!s.watchers.has(ws)) continue;
-    if (await recheckStream(deps, watchedId, s, ws, role)) revoked = true;
+    if (await recheckStream(deps, watchedId, s, ws, role)) expiredIds.add(watchedId);
     else if (watchedId === agentId && streams.get(agentId) === s && s.watchers.has(ws)) verifiedStream = s;
   }
-  if (revoked) await revalidateInterventions(deps);
-  if (!verifiedStream || streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
+  const watching =
+    verifiedStream !== null && streams.get(agentId) === verifiedStream && verifiedStream.watchers.has(ws);
+  if (!watching) expiredIds.add(agentId);
+  if (expiredIds.size > 0) {
+    for (const id of expiredIds) await expireRunnerRequests(deps, id);
+    await revalidateInterventions(deps);
+  }
+  if (!watching || streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
     return send(ws, { type: "error", code: "not_watching", agentId });
   }
   const open = await deps.db
@@ -284,6 +290,8 @@ export async function liveViewInput(
     );
   let now = deps.now();
   if (streams.get(agentId) !== verifiedStream || !verifiedStream.watchers.has(ws)) {
+    await expireRunnerRequests(deps, agentId);
+    await revalidateInterventions(deps);
     return send(ws, { type: "error", code: "not_watching", agentId });
   }
   if (open.some((row) => row.expiresAt.getTime() <= now.getTime())) {
@@ -296,15 +304,14 @@ export async function liveViewInput(
   const active = open.find((row) => row.status === "active" && row.expiresAt.getTime() > now.getTime());
   if (!active) return send(ws, { type: "error", code: "not_in_control", agentId });
   const controlSessionId = interventionSession(deps, active.id);
-  if (active.runnerId !== verifiedStream.runnerId || !controlSessionId) {
-    await revalidateInterventions(deps);
-    return send(ws, { type: "error", code: "not_in_control", agentId });
-  }
   if (
+    active.runnerId !== verifiedStream.runnerId ||
+    !controlSessionId ||
     active.workspaceId !== ws.data.workspaceId ||
     active.controllingUserId !== ws.data.userId ||
     controlSessionId !== ws.data.sessionId
   ) {
+    await revalidateInterventions(deps);
     return send(ws, { type: "error", code: "not_in_control", agentId });
   }
   const nowMs = now.getTime();
