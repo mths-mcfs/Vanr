@@ -366,36 +366,56 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     }
   };
 
-  const deliver = async (message: Message) => {
-    const clientId = message.clientId ?? "";
-    setLocal((current) => current.map((m) => (m.clientId === clientId ? { ...m, local: "pending" } : m)));
-    try {
-      const posted = await client.api.createChannelMessage({
-        workspaceId,
-        channelId,
-        body: {
-          body: message.body,
-          clientId,
-          ...(threadId !== undefined && { threadId }),
-          ...(message.meta.replyTo !== undefined && { replyTo: message.meta.replyTo.messageId }),
-          ...(message.meta.files !== undefined && { attachments: message.meta.files.map((file) => file.id) }),
-          ...(deliveries.current.has(clientId) && { delivery: deliveries.current.get(clientId) }),
-        },
-      });
-      // The echo goes in at once, so the local copy and the server's never show together.
-      upsert([posted]);
-      deliveries.current.delete(clientId);
-      setLocal((current) => current.filter((m) => m.clientId !== clientId));
-      // Posting in a public channel joins it, and every post changes what is unread.
-      void queryClient.invalidateQueries({
-        queryKey: prefixKey(client, { method: "listChannels", args: { workspaceId } }),
-      });
-    } catch (error) {
-      if (isLost(error)) forget();
-      else
-        setLocal((current) => current.map((m) => (m.clientId === clientId ? { ...m, local: "failed" } : m)));
-    }
-  };
+  const deliveryContext = useRef({ client, queryClient, workspaceId, channelId, threadId });
+  deliveryContext.current = { client, queryClient, workspaceId, channelId, threadId };
+
+  const deliver = useCallback(
+    async (message: Message) => {
+      const {
+        client: currentClient,
+        queryClient: currentQueryClient,
+        workspaceId: currentWorkspaceId,
+        channelId: currentChannelId,
+        threadId: currentThreadId,
+      } = deliveryContext.current;
+      const clientId = message.clientId ?? "";
+      setLocal((current) => current.map((m) => (m.clientId === clientId ? { ...m, local: "pending" } : m)));
+      try {
+        const posted = await currentClient.api.createChannelMessage({
+          workspaceId: currentWorkspaceId,
+          channelId: currentChannelId,
+          body: {
+            body: message.body,
+            clientId,
+            ...(currentThreadId !== undefined && { threadId: currentThreadId }),
+            ...(message.meta.replyTo !== undefined && { replyTo: message.meta.replyTo.messageId }),
+            ...(message.meta.files !== undefined && {
+              attachments: message.meta.files.map((file) => file.id),
+            }),
+            ...(deliveries.current.has(clientId) && { delivery: deliveries.current.get(clientId) }),
+          },
+        });
+        // The echo goes in at once, so the local copy and the server's never show together.
+        upsert([posted]);
+        deliveries.current.delete(clientId);
+        setLocal((current) => current.filter((m) => m.clientId !== clientId));
+        // Posting in a public channel joins it, and every post changes what is unread.
+        void currentQueryClient.invalidateQueries({
+          queryKey: prefixKey(currentClient, {
+            method: "listChannels",
+            args: { workspaceId: currentWorkspaceId },
+          }),
+        });
+      } catch (error) {
+        if (isLost(error)) forget();
+        else
+          setLocal((current) =>
+            current.map((m) => (m.clientId === clientId ? { ...m, local: "failed" } : m)),
+          );
+      }
+    },
+    [upsert, forget],
+  );
 
   const send = (outgoing: Outgoing) => {
     const clientId = newClientId();
@@ -427,7 +447,7 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
     void deliver(message);
   };
 
-  const retry = (message: Message) => void deliver(message);
+  const retry = useCallback((message: Message) => void deliver(message), [deliver]);
 
   return { latest, messages, send, retry, canLoadOlder, loadOlder, loadingOlder, olderError, lost };
 }

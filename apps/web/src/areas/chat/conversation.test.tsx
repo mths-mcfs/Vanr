@@ -6,6 +6,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
+import { MessageItem } from "./Message.tsx";
 
 const WS = "workspace_birchwood";
 const at = (minutes: number) => new Date(TEST_NOW.getTime() + minutes * 60_000).toISOString();
@@ -526,4 +527,59 @@ test("an author notice with a code that matches another catalog key shows the se
     }),
   );
   expect(await screen.findByText("Scout can't take this one.")).toBeDefined();
+});
+
+test("streaming run.text_delta updates do not re-render history MessageItems while keeping pin state reactive", async () => {
+  let messageItemRenders = 0;
+  const memoItem = MessageItem as unknown as { type: (...args: unknown[]) => unknown };
+  const originalType = memoItem.type;
+  memoItem.type = function countedMessageItem(...args: unknown[]) {
+    messageItemRenders += 1;
+    return originalType.apply(this, args);
+  };
+
+  try {
+    const server = newServer();
+    server.state.messages = [];
+    for (let i = 1; i <= 100; i += 1) {
+      server.state.messages.push(
+        message({
+          id: `msg_stream_${i}`,
+          body: `History message ${i}`,
+          author: { type: "person", id: i % 2 === 0 ? "usr_jonas" : "usr_ana" },
+          createdAt: at(-200 + i),
+        }),
+      );
+    }
+    server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_stream_memo",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: "usr_ana",
+    });
+
+    const app = await open("/channel/ch_general", "usr_ana", server);
+    await screen.findByText("History message 100");
+    await screen.findByRole("region", { name: "Scout at work" });
+    const firstPinButton = screen.getAllByRole("button", { name: "Pin to the channel" })[0] as HTMLElement;
+    await waitFor(() => expect(firstPinButton.hasAttribute("disabled")).toBe(false));
+
+    messageItemRenders = 0;
+    const base = { runId: "run_stream_memo", agentId: "agt_scout", channelId: "ch_general", threadId: null };
+    for (let seq = 0; seq < 50; seq += 1) {
+      await act(async () => {
+        server.emit(WS, { type: "run.text_delta", ...base, seq, text: `tok${seq} ` }, "ch_general");
+      });
+    }
+
+    expect(messageItemRenders).toBe(0);
+    expect(screen.getByRole("region", { name: "Scout at work" }).textContent).toContain("tok49");
+
+    // Pin toggle still updates aria-pressed cleanly when pins change.
+    await app.user.click(firstPinButton);
+    await waitFor(() => expect(firstPinButton.getAttribute("aria-pressed")).toBe("true"));
+  } finally {
+    memoItem.type = originalType;
+  }
 });

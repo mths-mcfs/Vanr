@@ -494,4 +494,74 @@ describe("bi-engine", () => {
     expect(astral29SheetTag).toBe(`${"a".repeat(29)}𠀀`);
     expect(astral29SheetTag?.includes("\uFFFD")).toBe(false);
   });
+
+  test("sort preserves exact localeCompare parity across empty, numeric, boolean, accented, and natural-order text values", () => {
+    const defs: BasePropDef[] = [
+      { id: "c_text", name: "Text", type: "text" },
+      { id: "c_num", name: "Num", type: "number" },
+      { id: "c_bool", name: "Bool", type: "checkbox" },
+      { id: "c_mix", name: "Mixed", type: "formula" },
+    ];
+    const samples: Array<{
+      text: unknown;
+      num: unknown;
+      bool: unknown;
+      mix: unknown;
+    }> = [
+      { text: "item 10", num: 10, bool: true, mix: "item 10" },
+      { text: null, num: null, bool: null, mix: null },
+      { text: "item 2", num: -5, bool: false, mix: 2 },
+      { text: "", num: 0, bool: true, mix: "" },
+      { text: "Alpha", num: 100.5, bool: false, mix: false },
+      { text: "alpha", num: 2, bool: null, mix: true },
+      { text: "élan", num: 2, bool: true, mix: "item 2" },
+      { text: "elan", num: -5, bool: false, mix: 10 },
+      { text: "Élan", num: 50, bool: true, mix: "Alpha" },
+      { text: "item 1", num: 1, bool: false, mix: "2" },
+      { text: "20", num: null, bool: null, mix: "100" },
+      { text: "100", num: 100, bool: true, mix: "élan" },
+    ];
+    const dataset: BiDataset = {
+      baseId: "base_sort",
+      tableId: "tbl_sort",
+      title: "SortParity",
+      defs,
+      rows: samples.map((sample, index) => ({
+        ...row(`s_${index}`, "tbl_sort", "base_sort", {
+          c_text: sample.text,
+          c_num: sample.num,
+          c_bool: sample.bool,
+        }),
+        computed: { c_mix: sample.mix },
+      })),
+      linked: {},
+      total: samples.length,
+      loaded: samples.length,
+      truncated: false,
+    };
+
+    const referenceCompare = (a: unknown, b: unknown): number => {
+      const aNull = a === null || a === undefined || a === "";
+      const bNull = b === null || b === undefined || b === "";
+      if (aNull && bNull) return 0;
+      if (aNull) return 1;
+      if (bNull) return -1;
+      if (typeof a === "number" && typeof b === "number") return a - b;
+      if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
+      return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+    };
+
+    const unsorted = runBiQuery({ primary: dataset });
+    for (const propId of ["c_text", "c_num", "c_bool", "c_mix"] as const) {
+      const column = leftKeyOf(propId);
+      for (const dir of ["asc", "desc"] as const) {
+        const mult = dir === "desc" ? -1 : 1;
+        const actual = runBiQuery({ primary: dataset, sort: { column, dir } }).rows.map((r) => r[column]);
+        const expected = [...unsorted.rows]
+          .sort((a, b) => referenceCompare(a[column], b[column]) * mult)
+          .map((r) => r[column]);
+        expect(actual).toEqual(expected);
+      }
+    }
+  });
 });

@@ -425,6 +425,8 @@ function matchesFilter(
   }
 }
 
+const BI_TEXT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 function compareValues(a: BiValue | undefined, b: BiValue | undefined): number {
   const aNull = a === null || a === undefined || a === "";
   const bNull = b === null || b === undefined || b === "";
@@ -433,7 +435,7 @@ function compareValues(a: BiValue | undefined, b: BiValue | undefined): number {
   if (bNull) return -1;
   if (typeof a === "number" && typeof b === "number") return a - b;
   if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
-  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+  return BI_TEXT_COLLATOR.compare(String(a), String(b));
 }
 
 function aggKeyOf(agg: BiAggregation, index: number): string {
