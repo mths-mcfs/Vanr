@@ -81,20 +81,59 @@ function unwrapLightDark(css: string, theme: GlassThemeName): string {
   return (theme === "dark" ? match[2] : match[1])?.trim() ?? "";
 }
 
+function activeThemeFor(contextEl: Element | null | undefined, fallback?: GlassThemeName): GlassThemeName {
+  const scoped = contextEl?.closest("[data-theme]")?.getAttribute("data-theme");
+  if (scoped === "dark" || scoped === "light") return scoped;
+  if (typeof document !== "undefined") {
+    const rootTheme = document.documentElement.getAttribute("data-theme");
+    if (rootTheme === "dark" || rootTheme === "light") return rootTheme;
+    if (document.documentElement.classList.contains("dark")) return "dark";
+    if (contextEl?.isConnected) {
+      const scheme = getComputedStyle(contextEl).colorScheme.trim();
+      if (scheme === "dark" || scheme === "light") return scheme;
+    }
+  }
+  if (fallback !== undefined) return fallback;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
+
 /**
  * Resolves any CSS color or custom property (including `--vr-*` tokens using `light-dark(...)`)
- * via `getComputedStyle(probe).backgroundColor` so browsers evaluate `light-dark()` into `rgb(...)`.
+ * via computed styles, avoiding DOM probe mutations when the token already resolves to hex/rgb
+ * or a direct `light-dark(...)` pair.
  */
-export function resolveCssColor(
-  value: string,
-  contextEl?: Element | null,
-  theme: GlassThemeName = "light",
-): string {
+export function resolveCssColor(value: string, contextEl?: Element | null, theme?: GlassThemeName): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
   if (parseCssRgb(trimmed)) return trimmed;
 
   const isVarName = trimmed.startsWith("--");
+  const varMatch = isVarName ? trimmed : trimmed.match(/^var\(\s*(--[\w-]+)\s*\)$/)?.[1];
+
+  if (typeof document !== "undefined") {
+    if (varMatch) {
+      const elRaw = contextEl ? getComputedStyle(contextEl).getPropertyValue(varMatch).trim() : "";
+      const raw =
+        elRaw ||
+        (!contextEl || contextEl.isConnected
+          ? getComputedStyle(document.documentElement).getPropertyValue(varMatch).trim()
+          : "");
+      if (raw) {
+        if (parseCssRgb(raw)) return raw;
+        if (LIGHT_DARK_RE.test(raw)) {
+          const unwrapped = unwrapLightDark(raw, activeThemeFor(contextEl, theme));
+          if (parseCssRgb(unwrapped)) return unwrapped;
+        }
+      }
+    } else if (LIGHT_DARK_RE.test(trimmed)) {
+      const unwrapped = unwrapLightDark(trimmed, activeThemeFor(contextEl, theme));
+      if (parseCssRgb(unwrapped)) return unwrapped;
+    }
+  }
+
   const cssExpr = isVarName ? `var(${trimmed})` : trimmed;
 
   if (typeof document !== "undefined" && document.body) {
@@ -113,26 +152,25 @@ export function resolveCssColor(
 
     if (computed && parseCssRgb(computed)) return computed;
     if (computed && LIGHT_DARK_RE.test(computed)) {
-      const unwrapped = unwrapLightDark(computed, theme);
+      const unwrapped = unwrapLightDark(computed, activeThemeFor(contextEl, theme));
       if (parseCssRgb(unwrapped)) return unwrapped;
     }
 
     // Environments without native `light-dark()` resolution (e.g. Happy DOM): read the custom property
     // and pick the active branch rather than falling back to black.
-    const varMatch = isVarName ? trimmed : trimmed.match(/^var\(\s*(--[\w-]+)\s*\)$/)?.[1];
     if (varMatch) {
       const raw =
         (contextEl ? getComputedStyle(contextEl).getPropertyValue(varMatch).trim() : "") ||
         getComputedStyle(document.documentElement).getPropertyValue(varMatch).trim();
       if (raw) {
-        const unwrapped = unwrapLightDark(raw, theme);
+        const unwrapped = unwrapLightDark(raw, activeThemeFor(contextEl, theme));
         if (parseCssRgb(unwrapped)) return unwrapped;
       }
     }
   }
 
   if (LIGHT_DARK_RE.test(trimmed)) {
-    const unwrapped = unwrapLightDark(trimmed, theme);
+    const unwrapped = unwrapLightDark(trimmed, theme ?? "light");
     if (parseCssRgb(unwrapped)) return unwrapped;
   }
 
