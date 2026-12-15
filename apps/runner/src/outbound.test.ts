@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import vm from "node:vm";
 import { type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
 import { RunnerClient } from "./client";
@@ -1143,6 +1144,38 @@ test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives,
     map: { own: 1 },
     keyed: "k=keyed",
     arrKeyed: ["idx=0"],
+  });
+
+  // Cross-realm boxed primitives (vm.runInNewContext) unbox by internal slot so secrets never leak as indexed chars.
+  const crossMasks: [string, string][] = [["ABCD-SECRET", "[secret:S]"]];
+  const vmStr = vm.runInNewContext("new String('ABCD-SECRET')");
+  const vmNum = vm.runInNewContext("new Number(42)");
+  const vmNegZero = vm.runInNewContext("new Number(-0)");
+  const vmNaN = vm.runInNewContext("new Number(NaN)");
+  const vmBool = vm.runInNewContext("new Boolean(false)");
+  const vmBigInt = vm.runInNewContext("Object(1n)");
+  const spoofTag = { [Symbol.toStringTag]: "String", keep: "ABCD-SECRET" };
+
+  expect(Object.is(toWireFast(vmNegZero), 0)).toBe(true);
+  expect(toWireFast(vmNaN)).toBeNull();
+  expect(toWireFast(vmBigInt)).toBeNull();
+
+  const vmJson = serialize(
+    {
+      type: "result",
+      id: "req_vm_boxed",
+      ok: true,
+      data: { str: vmStr, num: vmNum, bool: vmBool, spoof: spoofTag },
+    },
+    crossMasks,
+  );
+  expect(vmJson).not.toBeNull();
+  expect(vmJson).not.toContain("ABCD-SECRET");
+  expect(JSON.parse(vmJson as string).data).toEqual({
+    str: "[secret:S]",
+    num: 42,
+    bool: false,
+    spoof: { keep: "[secret:S]" },
   });
 });
 

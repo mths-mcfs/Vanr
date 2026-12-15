@@ -8,6 +8,7 @@
 // limit in the schema, and the frame is validated with that schema before it leaves. A frame that still fails
 // becomes the minimal valid frame of its type (built from the ids and the error only, masked the same way), or
 // is not sent, as INVALID says for each type.
+import { types } from "node:util";
 import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
 import { maskSecrets, StreamMasker } from "./secrets";
@@ -717,14 +718,14 @@ function unwrapToWire(value: unknown, key: string): unknown {
     if (t !== "object") return OMIT;
   }
 
-  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) {
-    if (value instanceof Number) {
+  if (types.isBoxedPrimitive(value)) {
+    if (types.isNumberObject(value)) {
       const n = Number(value);
       return Number.isFinite(n) ? (n === 0 ? 0 : n) : null;
     }
-    if (value instanceof String) return String(value);
-    if (value instanceof Boolean) return Boolean.prototype.valueOf.call(value);
-    if (value instanceof BigInt) throw WIRE_ABORT;
+    if (types.isStringObject(value)) return String(value);
+    if (types.isBooleanObject(value)) return Boolean.prototype.valueOf.call(value);
+    if (types.isBigIntObject(value)) throw WIRE_ABORT;
   }
   return value;
 }
