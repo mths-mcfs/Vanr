@@ -358,6 +358,15 @@ describe("cleanHeading", () => {
     ["Heading   ^block-1  ", "Heading"],
     ["Heading ^block-1 ` `", "Heading ^block-1"],
     ["# Hash and > quote and - list", "# Hash and > quote and - list"],
+    ["[a[b]](a\\ `~~z~~`/`==q==`)", "[a[b]](a\\ ~~z~~/==q==)"],
+    ["<x\u00a0a='`~~z~~ ==q==`'>", "<x\u00a0a='~~z~~ ==q=='>"],
+    [`[a[b]](${"(".repeat(32)}x${")".repeat(33)}`, "a[b]"],
+    [`[a[b]](${"(".repeat(33)}x${")".repeat(34)}`, `[a[b]](${"(".repeat(33)}x${")".repeat(34)}`],
+    ["Caf&eacute; &tilde; &#128; &#x9f; &#xfdd0; &#xffff;", "Caf\u00e9 \u02dc \ufffd \ufffd \ufffd \ufffd"],
+    ["_**a****b*_", "a*b"],
+    ["**a****b*", "**a***b"],
+    ["a\v_b_", "a\vb"],
+    ["<dev!ops@example.com> and <abc:foo\u007fbar>", "<dev!ops@example.com> and <abc:foo\u007fbar>"],
   ])("matches CommonMark inline stripping for %s", (input, expected) => {
     expect(cleanHeading(input)).toBe(expected);
   });
@@ -370,6 +379,8 @@ describe("cleanHeading", () => {
       "[[".repeat(25000),
       "[".repeat(40000),
       "[a](".repeat(20000),
+      `${"[a[b]c](".repeat(8000)})`,
+      `${"[\\]".repeat(2000)}${"[a[b]c](d)".repeat(2000)}`,
       "*a ".repeat(8000) + " b*".repeat(8000),
       "_a ".repeat(8000) + " b_".repeat(8000),
       "`".repeat(40000),
