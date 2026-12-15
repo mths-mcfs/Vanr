@@ -122,7 +122,7 @@ export const boardColumns = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    projectId: text("project_id"),
     name: text("name").notNull(),
     stage: text("stage", { enum: ["todo", "in_progress", "reviewing", "done", "canceled"] }).notNull(),
     color: text("color", { enum: PROJECT_TONE_ENUM }).$type<ProjectTone>(),
@@ -132,6 +132,11 @@ export const boardColumns = pgTable(
   },
   (t) => [
     unique("board_columns_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "board_columns_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("cascade"),
     index("board_columns_workspace_idx").on(t.workspaceId, t.position),
     index("board_columns_project_idx").on(t.projectId, t.position),
     check(
@@ -168,7 +173,7 @@ export const issueViews = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    projectId: text("project_id"),
     name: text("name").notNull(),
     filter: jsonb("filter").$type<IssueFilter>().notNull(),
     viewType: text("view_type", { enum: ["list", "board", "calendar", "timeline"] })
@@ -185,6 +190,11 @@ export const issueViews = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    foreignKey({
+      name: "issue_views_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("cascade"),
     index("issue_views_workspace_idx").on(t.workspaceId, t.createdAt),
     index("issue_views_project_idx").on(t.projectId),
     check(
@@ -247,7 +257,7 @@ export const issues = pgTable(
       };
     }>(),
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
-    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    projectId: text("project_id"),
     startDate: text("start_date"),
     dueDate: text("due_date"),
     completedAt: ts("completed_at"),
@@ -256,7 +266,7 @@ export const issues = pgTable(
     source: jsonb("source").$type<{ kind: string; id?: string }>(),
     channelId: text("channel_id"),
     parentId: text("parent_id"),
-    subtaskPosition: doublePrecision("subtask_position").notNull().default(0),
+    subtaskPosition: doublePrecision("subtask_position"),
     delegatedSectorId: text("delegated_sector_id"),
     pullRequests: jsonb("pull_requests").$type<string[]>().notNull().default([]),
     fileIds: jsonb("file_ids").$type<string[]>().notNull().default([]),
@@ -276,6 +286,11 @@ export const issues = pgTable(
     index("issues_column_idx").on(t.columnId),
     index("issues_project_archived_idx").on(t.projectId, t.archivedAt),
     index("issues_parent_subtask_idx").on(t.workspaceId, t.parentId, t.subtaskPosition),
+    foreignKey({
+      name: "issues_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("restrict"),
     foreignKey({
       name: "issues_delegated_sector_tenant_fk",
       columns: [t.workspaceId, t.delegatedSectorId],
@@ -384,6 +399,7 @@ export const issueChecklists = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    unique("issue_checklists_workspace_id_id_uq").on(t.workspaceId, t.id),
     foreignKey({
       name: "issue_checklists_issue_tenant_fk",
       columns: [t.workspaceId, t.issueId],
@@ -398,9 +414,7 @@ export const issueChecklistItems = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    checklistId: text("checklist_id")
-      .notNull()
-      .references(() => issueChecklists.id, { onDelete: "cascade" }),
+    checklistId: text("checklist_id").notNull(),
     title: text("title").notNull(),
     done: boolean("done").notNull().default(false),
     assigneeId: text("assignee_id"),
@@ -409,7 +423,14 @@ export const issueChecklistItems = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("issue_checklist_items_checklist_idx").on(t.checklistId, t.position)],
+  (t) => [
+    foreignKey({
+      name: "issue_checklist_items_checklist_tenant_fk",
+      columns: [t.workspaceId, t.checklistId],
+      foreignColumns: [issueChecklists.workspaceId, issueChecklists.id],
+    }).onDelete("cascade"),
+    index("issue_checklist_items_checklist_idx").on(t.checklistId, t.position),
+  ],
 );
 
 export const issueLinks = pgTable(
@@ -445,13 +466,18 @@ export const workTags = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    projectId: text("project_id"),
     name: text("name").notNull(),
     nameLower: text("name_lower").notNull(),
     color: text("color", { enum: PROJECT_TONE_ENUM }).$type<ProjectTone>().notNull().default("cobalt"),
     createdAt: createdAt(),
   },
   (t) => [
+    foreignKey({
+      name: "work_tags_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("cascade"),
     uniqueIndex("work_tags_workspace_name_uq").on(t.workspaceId, t.nameLower).where(sql`project_id is null`),
     uniqueIndex("work_tags_project_name_uq").on(t.projectId, t.nameLower).where(sql`project_id is not null`),
     index("work_tags_workspace_idx").on(t.workspaceId),
@@ -467,7 +493,7 @@ export const workTemplates = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    projectId: text("project_id"),
     kind: text("kind", { enum: ["project", "task"] })
       .$type<WorkTemplateKind>()
       .notNull(),
@@ -479,6 +505,11 @@ export const workTemplates = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    foreignKey({
+      name: "work_templates_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("cascade"),
     index("work_templates_workspace_kind_idx").on(t.workspaceId, t.kind),
     index("work_templates_project_idx").on(t.projectId).where(sql`project_id is not null`),
     check("work_templates_kind_chk", sql`${t.kind} in ('project', 'task')`),

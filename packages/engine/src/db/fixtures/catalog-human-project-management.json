@@ -341,8 +341,8 @@
       "table": "issues",
       "name": "subtask_position",
       "type": "double precision",
-      "notNull": true,
-      "default": "0",
+      "notNull": false,
+      "default": null,
       "collation": null
     },
     {
@@ -651,9 +651,9 @@
     },
     {
       "table": "board_columns",
-      "name": "board_columns_project_id_projects_id_fk",
+      "name": "board_columns_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "board_columns",
@@ -663,21 +663,21 @@
     },
     {
       "table": "files",
-      "name": "files_project_id_projects_id_fk",
+      "name": "files_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL"
-    },
-    {
-      "table": "issue_checklist_items",
-      "name": "issue_checklist_items_checklist_id_issue_checklists_id_fk",
-      "type": "f",
-      "definition": "FOREIGN KEY (checklist_id) REFERENCES issue_checklists(id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "issue_checklist_items",
       "name": "issue_checklist_items_checklist_id_not_null",
       "type": "n",
       "definition": "NOT NULL checklist_id"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_checklist_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, checklist_id) REFERENCES issue_checklists(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "issue_checklist_items",
@@ -783,6 +783,12 @@
     },
     {
       "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "issue_checklists",
       "name": "issue_checklists_workspace_id_not_null",
       "type": "n",
       "definition": "NOT NULL workspace_id"
@@ -861,9 +867,9 @@
     },
     {
       "table": "issue_views",
-      "name": "issue_views_project_id_projects_id_fk",
+      "name": "issue_views_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "issue_views",
@@ -879,15 +885,9 @@
     },
     {
       "table": "issues",
-      "name": "issues_project_id_projects_id_fk",
+      "name": "issues_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL"
-    },
-    {
-      "table": "issues",
-      "name": "issues_subtask_position_not_null",
-      "type": "n",
-      "definition": "NOT NULL subtask_position"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE RESTRICT"
     },
     {
       "table": "issues",
@@ -1101,9 +1101,9 @@
     },
     {
       "table": "work_tags",
-      "name": "work_tags_project_id_projects_id_fk",
+      "name": "work_tags_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "work_tags",
@@ -1167,9 +1167,9 @@
     },
     {
       "table": "work_templates",
-      "name": "work_templates_project_id_projects_id_fk",
+      "name": "work_templates_project_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL"
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
     },
     {
       "table": "work_templates",
@@ -1225,6 +1225,11 @@
       "table": "issue_checklists",
       "name": "issue_checklists_pkey",
       "definition": "CREATE UNIQUE INDEX issue_checklists_pkey ON public.issue_checklists USING btree (id)"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX issue_checklists_workspace_id_id_uq ON public.issue_checklists USING btree (workspace_id, id)"
     },
     {
       "table": "issue_links",

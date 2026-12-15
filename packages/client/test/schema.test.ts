@@ -184,6 +184,18 @@ describe("contract schemas", () => {
       subtaskPosition: 2,
     };
     expect(s.parse(C.Issue, enrichedIssue)).toEqual(enrichedIssue);
+    expect(s.parse(C.Issue, { ...legacyIssue, subtaskPosition: null })).toEqual({
+      ...legacyIssue,
+      subtaskPosition: null,
+    });
+    expect(C.IssuePatch.check({ subtaskPosition: null }, "$")).toEqual({
+      ok: true,
+      value: { subtaskPosition: null },
+    });
+    expect(C.IssueInput.check({ title: "Sub", subtaskPosition: null }, "$")).toEqual({
+      ok: true,
+      value: { title: "Sub", subtaskPosition: null },
+    });
 
     const legacyDue = {
       assignee: null,

@@ -286,7 +286,7 @@ export interface Issue {
   startDate?: string | null;
   status: IssueStage;
   subIssues: IssueRef[];
-  subtaskPosition?: number;
+  subtaskPosition?: number | null;
   title: string;
   /** The triage's suggestion, while there is one. */
   triage: IssueTriage | null;
@@ -341,7 +341,7 @@ export interface IssueInput {
   projectId?: string | null;
   sessionCapUsd?: number | null;
   startDate?: string | null;
-  subtaskPosition?: number;
+  subtaskPosition?: number | null;
   title: string;
 }
 
@@ -367,7 +367,7 @@ export interface IssuePatch {
   projectId?: string | null;
   sessionCapUsd?: number | null;
   startDate?: string | null;
-  subtaskPosition?: number;
+  subtaskPosition?: number | null;
   title?: string;
   /** Closes the triage's suggestion; what was accepted goes in the other fields of the same request. */
   triage?: "accepted" | "dismissed";
