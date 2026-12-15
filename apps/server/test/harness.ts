@@ -1,6 +1,8 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { decodeLiveFrame, type Me } from "@vanr/contract";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import type { Verifier } from "../src/assignments/verify";
+import type { PasswordHasher } from "../src/auth";
 import { loadConfig } from "../src/config";
 import type { RuntimePort } from "../src/context";
 import type { GuardedConnector } from "../src/integrations/sql-identity";
@@ -39,7 +41,25 @@ export interface TestServerOptions {
   cloud?: ComputerProvider;
   /** The process motor's executors, effect policy, slots or sweep (its sweep timer is off by default). */
   processes?: Parameters<typeof startServer>[0]["processes"];
+  /** Use Better Auth's default scrypt password hasher instead of the fast test hasher. */
+  realPasswordHash?: boolean;
 }
+
+/** Fast salted SHA-256 password hasher for tests (injected via DI only; production always uses scrypt). */
+const fastTestPasswordHasher: PasswordHasher = {
+  async hash(password) {
+    const salt = randomBytes(16).toString("hex");
+    const digest = createHash("sha256").update(salt).update(":").update(password).digest("hex");
+    return `test-sha256:${salt}:${digest}`;
+  },
+  async verify({ hash, password }) {
+    const [scheme, salt, expected] = hash.split(":");
+    if (scheme !== "test-sha256" || !salt || !expected) return false;
+    const actual = createHash("sha256").update(salt).update(":").update(password).digest("hex");
+    if (actual.length !== expected.length) return false;
+    return timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  },
+};
 
 /**
  * Timeout of every test that starts or stops a server: the boot opens and migrates a PGlite (seconds on a
@@ -87,6 +107,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Run
     // The file services' cycle runs only where a test asks for it: the production period (60 s of real time)
     // would fire in the middle of a long file, over whatever rows the earlier tests left.
     fileServicesMs: opts.fileServicesMs ?? FILE_SERVICES_OFF_MS,
+    password: opts.realPasswordHash === true ? undefined : fastTestPasswordHasher,
   });
 }
 

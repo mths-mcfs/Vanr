@@ -15,7 +15,7 @@ let server: RunningServer;
 let clock = new Date();
 const runnerFields = { workspaceId: "module-w", name: "R", pairedByUserId: "u", storeKey: "k" };
 beforeAll(async () => {
-  server = await startTestServer({ now: () => clock });
+  server = await startTestServer({ now: () => clock, realPasswordHash: true });
   await server.deps.db.insert(schema.workspaces).values({ id: "module-w", name: "W" });
 }, SERVER_TEST_MS);
 afterAll(async () => {
@@ -216,7 +216,7 @@ describe("closed sign-up", () => {
   test(
     "the first user gets in (new installation); the second gets 403",
     async () => {
-      const closed = await startTestServer({ env: { SIGNUP_OPEN: "false" } });
+      const closed = await startTestServer({ env: { SIGNUP_OPEN: "false" }, realPasswordHash: true });
       try {
         const cfg = await read(await fetch(`${closed.url}/api/v1/auth/config`));
         expect(cfg).toMatchObject({ signupOpen: false, firstRun: true });
@@ -236,7 +236,7 @@ describe("closed sign-up", () => {
   test(
     "simultaneous sign-ups on a new installation: exactly one gets in",
     async () => {
-      const closed = await startTestServer({ env: { SIGNUP_OPEN: "false" } });
+      const closed = await startTestServer({ env: { SIGNUP_OPEN: "false" }, realPasswordHash: true });
       try {
         const n = 5;
         const barrier = holdReads(closed, n);
@@ -316,7 +316,7 @@ describe("SPA fallback", () => {
       await mkdir(join(dist, "assets"));
       await writeFile(join(dist, "index.html"), "<!doctype html><title>spa</title>");
       await writeFile(join(dist, "assets", "app-123.js"), "console.log(1)");
-      const s = await startTestServer({ env: { WEB_DIST: dist } });
+      const s = await startTestServer({ env: { WEB_DIST: dist }, realPasswordHash: true });
       try {
         for (const path of ["/", "/login", "/workspace/abc/c/def"]) {
           const res = await fetch(`${s.url}${path}`);

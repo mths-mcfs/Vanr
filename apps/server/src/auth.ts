@@ -10,6 +10,11 @@ import { authSubject, localeFromHeader } from "./notify-text";
 
 export type SignupDecision = "allow" | "closed" | "busy";
 
+export interface PasswordHasher {
+  hash: (password: string) => Promise<string>;
+  verify: (data: { hash: string; password: string }) => Promise<boolean>;
+}
+
 export interface AuthDeps {
   db: Db;
   config: Pick<Config, "publicUrl" | "authSecret" | "social" | "authRateLimit">;
@@ -22,6 +27,8 @@ export interface AuthDeps {
   signupAllowed: (email: string, headers: Headers | null) => Promise<SignupDecision>;
   /** A sign-in session was deleted (sign-out, revoked): every live connection it opened closes now. */
   onSessionEnded?: (sessionId: string) => void | Promise<void>;
+  /** Tests: replaces Better Auth's default scrypt hasher via DI only (never from env or Config). */
+  password?: PasswordHasher;
 }
 
 /**
@@ -67,6 +74,7 @@ export function createAuth(deps: AuthDeps) {
       enabled: true,
       minPasswordLength: 8,
       requireEmailVerification: false,
+      ...(deps.password ? { password: deps.password } : {}),
       sendResetPassword: async ({ user, url }, request) => {
         await deps.mailer.send({
           to: user.email,

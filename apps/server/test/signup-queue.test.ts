@@ -168,7 +168,11 @@ describe("closed sign-up queue", () => {
     "the body limit counts what arrives: a chunked body past it, in one piece or many, gets 413; a short Content-Length reads no further",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       const chunkedHead =
         `POST /api/auth/sign-up/email HTTP/1.1\r\nHost: localhost:${server.port}\r\nOrigin: ${server.url}\r\n` +
         "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -200,7 +204,11 @@ describe("closed sign-up queue", () => {
     "a slow body, a mute client and a huge body hold nobody; the sign-ups behind them answer and exactly one gets in",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       const slow = await rawRequest(server, `${signUpHead(server, 1_000)}{`);
       const mute = await rawRequest(server, signUpHead(server, 200));
       const huge = await rawRequest(server, signUpHead(server, 50_000_000));
@@ -234,7 +242,11 @@ describe("closed sign-up queue", () => {
     "a client that gives up while waiting leaves the queue without running",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       const { reached, release, atSection } = holdFirstSection(server);
       try {
         const first = new Browser(server.url).signUp("First", "first@example.com");
@@ -262,7 +274,11 @@ describe("closed sign-up queue", () => {
     "waiting past the deadline answers 503 with Retry-After",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       const { reached, release, atSection } = holdFirstSection(server);
       try {
         const first = new Browser(server.url).signUp("First", "first@example.com");
@@ -288,7 +304,11 @@ describe("closed sign-up queue", () => {
     "a section past its deadline frees the queue for the next one",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       const { release, atSection } = holdFirstSection(server);
       try {
         const first = new Browser(server.url).signUp("Stuck", "stuck@example.com");
@@ -313,7 +333,11 @@ describe("closed sign-up queue", () => {
     "the queue has a maximum size: past it the request answers 503 at once",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: { ...clocks.limits, maxWaiting: 1 } });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: { ...clocks.limits, maxWaiting: 1 },
+        realPasswordHash: true,
+      });
       const { release, atSection } = holdFirstSection(server);
       try {
         const first = new Browser(server.url).signUp("First", "first@example.com");
@@ -341,7 +365,11 @@ describe("closed sign-up queue", () => {
     "with a user in the installation, a rejected sign-up and a sign-in don't wait for a held section",
     async () => {
       const clocks = queueClocks();
-      const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+      const server = await startTestServer({
+        env: CLOSED,
+        signupQueue: clocks.limits,
+        realPasswordHash: true,
+      });
       try {
         expect((await new Browser(server.url).signUp("Owner", "owner@example.com")).status).toBe(200);
         const { release, atSection } = holdFirstSection(server);
@@ -416,6 +444,7 @@ describe("the first user's place", () => {
         const server = await startTestServer({
           env: CLOSED,
           now: () => now,
+          realPasswordHash: true,
           signupQueue: {
             ...clocks.limits,
             every: (_ms, check) => {
@@ -486,7 +515,11 @@ describe("the first user's place", () => {
       `a section still deciding past its deadline loses the place, and when it goes on it creates nobody (${meanwhile})`,
       async () => {
         const clocks = queueClocks();
-        const server = await startTestServer({ env: CLOSED, signupQueue: clocks.limits });
+        const server = await startTestServer({
+          env: CLOSED,
+          signupQueue: clocks.limits,
+          realPasswordHash: true,
+        });
         const sections = trackSections(server);
         // The second count read is the first sign-up's hook (the first is the gate's check before the queue).
         const check = holdCountRead(server, 2);
