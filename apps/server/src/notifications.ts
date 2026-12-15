@@ -581,29 +581,27 @@ async function applyReclassifyPatches(
 ): Promise<{ updated: Row[]; missedIds: string[] }> {
   if (patches.length === 0) return { updated: [], missedIds: [] };
   const rulesJson = JSON.stringify(rules);
-  return db.transaction(async (tx) => {
-    // Hold FOR SHARE on notification_settings through COMMIT so a concurrent saveSettings()
-    // cannot commit newer rules while this batch is running or blocked on a notification row lock.
-    const [ns] = await tx
-      .select({
-        stale: sql<boolean>`coalesce(${schema.notificationSettings.settings} -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb`,
-      })
-      .from(schema.notificationSettings)
-      .where(
-        and(
-          eq(schema.notificationSettings.workspaceId, workspaceId),
-          eq(schema.notificationSettings.userId, userId),
-        ),
-      )
-      .for("share");
-    if (ns?.stale) {
-      return { updated: [], missedIds: patches.map((p) => p.v_id) };
-    }
-    const updated: Row[] = [];
-    const missedIds: string[] = [];
-    for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
-      const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-      const rows = await tx
+  const updated: Row[] = [];
+  const missedIds: string[] = [];
+  for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
+    const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
+    // Commit each chunk so row locks release before the next chunk (avoiding cross-chunk deadlocks
+    // with read-all), while holding FOR SHARE on notification_settings for each chunk's lifetime.
+    const rows = await db.transaction(async (tx) => {
+      const [ns] = await tx
+        .select({
+          stale: sql<boolean>`coalesce(${schema.notificationSettings.settings} -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb`,
+        })
+        .from(schema.notificationSettings)
+        .where(
+          and(
+            eq(schema.notificationSettings.workspaceId, workspaceId),
+            eq(schema.notificationSettings.userId, userId),
+          ),
+        )
+        .for("share");
+      if (ns?.stale) return null;
+      return tx
         .update(notifications)
         .set({
           tab: sql`v.v_tab`,
@@ -636,16 +634,23 @@ async function applyReclassifyPatches(
           ),
         )
         .returning(getTableColumns(notifications));
-      updated.push(...rows);
-      if (rows.length < slice.length) {
-        const hit = new Set(rows.map((r) => r.id));
-        for (const p of slice) {
-          if (!hit.has(p.v_id)) missedIds.push(p.v_id);
-        }
+    });
+    if (rows === null) {
+      for (let j = i; j < patches.length; j++) {
+        const patch = patches[j];
+        if (patch) missedIds.push(patch.v_id);
+      }
+      break;
+    }
+    updated.push(...rows);
+    if (rows.length < slice.length) {
+      const hit = new Set(rows.map((r) => r.id));
+      for (const p of slice) {
+        if (!hit.has(p.v_id)) missedIds.push(p.v_id);
       }
     }
-    return { updated, missedIds };
-  });
+  }
+  return { updated, missedIds };
 }
 
 async function latestSettings(
