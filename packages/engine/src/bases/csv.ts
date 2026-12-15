@@ -33,78 +33,136 @@ export class CsvError extends Error {
   }
 }
 
-function detectDelimiter(text: string): string {
+function detectDelimiterCode(text: string, start: number): number {
   let inQuote = false;
-  const counts: Record<string, number> = { ",": 0, ";": 0, "\t": 0 };
-  for (const c of text.slice(0, 10_000)) {
-    if (c === '"') inQuote = !inQuote;
-    else if (!inQuote && c === "\n") break;
-    else if (!inQuote && c in counts) counts[c] = (counts[c] ?? 0) + 1;
+  let commas = 0;
+  let semis = 0;
+  let tabs = 0;
+  const end = Math.min(text.length, start + 10_000);
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) inQuote = !inQuote;
+    else if (!inQuote) {
+      if (c === 10) break;
+      if (c === 44) commas++;
+      else if (c === 59) semis++;
+      else if (c === 9) tabs++;
+    }
   }
-  const best = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
-  return best && best[1] > 0 ? best[0] : ",";
+  if (semis > commas && semis >= tabs) return 59;
+  if (tabs > commas && tabs > semis) return 9;
+  return 44;
 }
 
 /** CSV text → rows of cells (the first is the header). Empty lines are dropped. */
 export function parseCsv(input: string, limits: CsvLimits = CSV_LIMITS): string[][] {
   if (input.length > limits.maxBytes) throw new CsvError("too_large", { max: limits.maxBytes });
-  const text = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
-  const delim = detectDelimiter(text);
+  const len = input.length;
+  let i = len > 0 && input.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const delimCode = detectDelimiterCode(input, i);
+  const { maxRows, maxCols, maxCell } = limits;
   const rows: string[][] = [];
   let row: string[] = [];
-  let cell = "";
-  let i = 0;
-  let quoted = false;
-  const endCell = () => {
-    if (cell.length > limits.maxCell) throw new CsvError("cell_too_long", { max: limits.maxCell });
-    row.push(cell);
-    if (row.length > limits.maxCols) throw new CsvError("too_many_columns", { max: limits.maxCols });
-    cell = "";
+
+  const pushCell = (cell: string) => {
+    if (cell.length > maxCell) throw new CsvError("cell_too_long", { max: maxCell });
+    row.push(cell.charCodeAt(0) === 39 ? unprotectCell(cell) : cell);
+    if (row.length > maxCols) throw new CsvError("too_many_columns", { max: maxCols });
   };
-  const endRow = () => {
-    endCell();
+
+  const finishRow = (cell: string) => {
+    pushCell(cell);
     if (row.length > 1 || row[0] !== "") rows.push(row);
-    if (rows.length > limits.maxRows + 1) throw new CsvError("too_many_rows", { max: limits.maxRows });
+    if (rows.length > maxRows + 1) throw new CsvError("too_many_rows", { max: maxRows });
     row = [];
   };
-  while (i < text.length) {
-    const c = text[i] as string;
-    if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          cell += '"';
-          i += 2;
+
+  while (i < len) {
+    let cell = "";
+    if (input.charCodeAt(i) === 34) {
+      i++;
+      let start = i;
+      let closed = false;
+      while (i < len) {
+        const q = input.indexOf('"', i);
+        if (q === -1) throw new CsvError("unterminated_quote");
+        if (q + 1 < len && input.charCodeAt(q + 1) === 34) {
+          cell += input.slice(start, q + 1);
+          i = q + 2;
+          start = i;
           continue;
         }
-        quoted = false;
-        i++;
-        continue;
+        cell = cell.length === 0 ? input.slice(start, q) : cell + input.slice(start, q);
+        i = q + 1;
+        closed = true;
+        break;
       }
-      cell += c;
-      i++;
-      continue;
+      if (!closed) throw new CsvError("unterminated_quote");
+      if (i < len) {
+        const next = input.charCodeAt(i);
+        if (next === delimCode) {
+          pushCell(cell);
+          i++;
+          if (i === len) finishRow("");
+          continue;
+        }
+        if (next === 10) {
+          finishRow(cell);
+          i++;
+          continue;
+        }
+        if (next === 13) {
+          finishRow(cell);
+          i += i + 1 < len && input.charCodeAt(i + 1) === 10 ? 2 : 1;
+          continue;
+        }
+        const tailStart = i;
+        while (i < len) {
+          const c = input.charCodeAt(i);
+          if (c === delimCode || c === 10 || c === 13) break;
+          i++;
+        }
+        cell += input.slice(tailStart, i);
+        if (i < len) {
+          const end = input.charCodeAt(i);
+          if (end === delimCode) {
+            pushCell(cell);
+            i++;
+            if (i === len) finishRow("");
+          } else {
+            finishRow(cell);
+            i += end === 13 && i + 1 < len && input.charCodeAt(i + 1) === 10 ? 2 : 1;
+          }
+          continue;
+        }
+      }
+      if (cell !== "" || row.length > 0) finishRow(cell);
+      break;
     }
-    if (c === '"' && cell === "") {
-      quoted = true;
+
+    const start = i;
+    while (i < len) {
+      const c = input.charCodeAt(i);
+      if (c === delimCode || c === 10 || c === 13) break;
       i++;
-    } else if (c === delim) {
-      endCell();
-      i++;
-    } else if (c === "\r" && text[i + 1] === "\n") {
-      endRow();
-      i += 2;
-    } else if (c === "\n" || c === "\r") {
-      endRow();
-      i++;
-    } else {
-      cell += c;
-      i++;
+    }
+    cell = i === start ? "" : input.slice(start, i);
+    if (i < len) {
+      const end = input.charCodeAt(i);
+      if (end === delimCode) {
+        pushCell(cell);
+        i++;
+        if (i === len) finishRow("");
+      } else {
+        finishRow(cell);
+        i += end === 13 && i + 1 < len && input.charCodeAt(i + 1) === 10 ? 2 : 1;
+      }
+    } else if (cell !== "" || row.length > 0) {
+      finishRow(cell);
     }
   }
-  if (quoted) throw new CsvError("unterminated_quote");
-  if (cell !== "" || row.length) endRow();
   if (!rows.length) throw new CsvError("empty");
-  return rows.map(unprotectRow);
+  return rows;
 }
 
 const NUMBER = /^-?\d+([.,]\d+)?([eE][+-]?\d+)?$/;
@@ -135,10 +193,6 @@ export function protectCell(text: string): string {
 /** The inverse of protectCell: removes exactly the `'` it added, nothing else. */
 function unprotectCell(cell: string): string {
   return cell.startsWith("'") && needsMark(cell.slice(1)) ? cell.slice(1) : cell;
-}
-
-function unprotectRow(row: string[]): string[] {
-  return row.map(unprotectCell);
 }
 
 // Quote on `;` and tab too: the reader picks the separator from the first line, so a header with more
@@ -172,22 +226,46 @@ export function inferColumns(
   rows: readonly (readonly string[])[],
   newId: () => string,
 ): InferredColumn[] {
+  const rowCount = rows.length;
   return header.map((raw, col) => {
     const name = raw.trim() || `Column ${col + 1}`;
     if (col === 0) return { name, type: "text" };
-    const values = rows.map((r) => (r[col] ?? "").trim()).filter(Boolean);
-    if (!values.length) return { name, type: "text" };
-    if (values.every((v) => NUMBER.test(v))) return { name, type: "number" };
-    if (values.every(isCheckboxWord)) return { name, type: "checkbox" };
-    if (values.every(isCalendarIso)) return { name, type: "date" };
-    if (values.every((v) => URL_RE.test(v))) return { name, type: "url" };
-    const distinct = [...new Set(values)];
-    if (
-      distinct.length <= 25 &&
-      distinct.every((v) => v.length <= 100 && !v.includes(",")) &&
-      values.length >= distinct.length * 2
-    ) {
-      return { name, type: "select", options: distinct.map((v) => ({ id: newId(), name: v })) };
+    let nonEmpty = 0;
+    let allNum = true;
+    let allCheck = true;
+    let allDate = true;
+    let allUrl = true;
+    let canSelect = true;
+    let distinct: Set<string> | null = new Set<string>();
+    for (let r = 0; r < rowCount; r++) {
+      const rawVal = rows[r]?.[col];
+      if (!rawVal) continue;
+      const v = rawVal.trim();
+      if (!v) continue;
+      nonEmpty++;
+      if (allNum && !NUMBER.test(v)) allNum = false;
+      if (allCheck && !isCheckboxWord(v)) allCheck = false;
+      if (allDate && !isCalendarIso(v)) allDate = false;
+      if (allUrl && !URL_RE.test(v)) allUrl = false;
+      if (canSelect && distinct && !distinct.has(v)) {
+        if (v.length > 100 || v.includes(",") || distinct.size >= 25) {
+          canSelect = false;
+          distinct = null;
+        } else {
+          distinct.add(v);
+        }
+      }
+      if (!(allNum || allCheck || allDate || allUrl || canSelect)) break;
+    }
+    if (nonEmpty === 0) return { name, type: "text" };
+    if (allNum) return { name, type: "number" };
+    if (allCheck) return { name, type: "checkbox" };
+    if (allDate) return { name, type: "date" };
+    if (allUrl) return { name, type: "url" };
+    if (canSelect && distinct && nonEmpty >= distinct.size * 2) {
+      const options: PropOption[] = [];
+      for (const v of distinct) options.push({ id: newId(), name: v });
+      return { name, type: "select", options };
     }
     return { name, type: "text" };
   });
