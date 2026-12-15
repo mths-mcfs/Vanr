@@ -212,8 +212,21 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   );
   useDocumentTitle(p?.title ?? t("index.title"));
 
+  const invalidateAnnotations = useCallback(() => {
+    void queries.invalidateQueries({
+      queryKey: prefixKey(client, {
+        method: "getWikiPageAnnotations",
+        args: { workspaceId, pageId: slug },
+      } as KeyPrefix),
+    });
+  }, [client, queries, slug, workspaceId]);
+
   const onEvent = useCallback(
     (event: LiveEvent) => {
+      if (event.type === "annotations_changed" || event.type === "synced") {
+        invalidateAnnotations();
+        return;
+      }
       if (event.type === "conflict") setConflict(event.version);
       else if (event.type === "published" || event.type === "discarded") {
         setConflict(null);
@@ -232,7 +245,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         );
       void refresh();
     },
-    [openAbout, refresh, t],
+    [invalidateAnnotations, openAbout, refresh, t],
   );
   const live = useLive(workspaceId, slug, p !== undefined, onEvent);
 
@@ -682,283 +695,293 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   return (
     <div
       className="wiki-page"
-      // The text moves aside for the drawer's narrow views; the wide ones (history, promotion) cover it.
       data-drawer={
         view === undefined ? undefined : view === "history" || view === "promotion" ? "wide" : "narrow"
       }
     >
-      <header className="wiki-page__bar">
-        <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
-          <AppLink route="wiki" params={{ workspaceId }}>
-            {t("index.title")}
-          </AppLink>
-          {p.folder !== "" && <span aria-hidden="true"> / </span>}
-          {p.folder !== "" && <span>{p.folder.split("/").join(" / ")}</span>}
-        </nav>
-        <ul className="wiki-page__presence" aria-label={t("live.presence")}>
-          {live.peers.map((peer) => (
-            <li key={peer.clientId} title={peer.name}>
-              {peer.kind === "agent" ? (
-                <AgentSigil agentId={peer.id} name={t("live.agent", { name: peer.name })} size="sm" working />
-              ) : (
-                <Avatar name={peer.name} size="sm" />
-              )}
-            </li>
-          ))}
-        </ul>
-        <span className="wiki-page__status" role="status" data-tone={status.tone}>
-          {status.text}
-        </span>
-        {p.locked && (
-          <span className="wiki-page__flag">
-            <Icon icon={Lock} /> {t("page.locked")}
-          </span>
-        )}
-        {p.restricted && (
-          <span className="wiki-page__flag">
-            <Icon icon={EyeOff} /> {accessSummary(p, t)}
-          </span>
-        )}
-        <span className="wiki-page__actions">
-          {pendingProposals > 0 && (
-            <Button variant="ghost" className="wiki-page__waiting" onClick={() => openAbout("notes")}>
-              {t("proposals.title", { count: pendingProposals })}
-            </Button>
-          )}
-          {canWrite && !editing && (
-            <Button variant="primary" icon={<Icon icon={Pencil} />} onClick={() => setMode("edit")}>
-              {t("page.edit")}
-            </Button>
-          )}
-          {canWrite && editing && (
-            <>
-              {mayPublish && (
-                <Button variant="quiet" onClick={() => setMode(undefined)}>
-                  {t("page.done")}
-                </Button>
-              )}
-              {mayPublish ? (
-                <Button
-                  variant="primary"
-                  icon={<Icon icon={Check} />}
-                  loading={busy.has("publish")}
-                  onClick={() => void publish()}
-                >
-                  {t("draft.publish")}
-                </Button>
-              ) : (
-                <Button variant="primary" onClick={() => setMode(undefined)}>
-                  {t("page.done")}
-                </Button>
-              )}
-            </>
-          )}
-          <Menu>
-            <MenuTrigger asChild>
-              <Button variant="ghost" icon={<Icon icon={MoreHorizontal} />} aria-label={t("page.actions")} />
-            </MenuTrigger>
-            <MenuContent align="end">
-              <MenuItem icon={<Icon icon={Info} />} onSelect={() => openAbout("page")}>
-                {t("side.label")}
-              </MenuItem>
-              <MenuItem icon={<Icon icon={History} />} onSelect={() => openAbout("history")}>
-                {t("page.history")}
-              </MenuItem>
-              {p.accessEditable && !denied && (
-                <MenuItem icon={<Icon icon={Users} />} onSelect={() => openAbout("access")}>
-                  {t("access.open")}
-                </MenuItem>
-              )}
-              {canWrite && dirty && (
-                <MenuItem icon={<Icon icon={Undo2} />} onSelect={() => void discard()}>
-                  {t("draft.discard")}
-                </MenuItem>
-              )}
-              {!denied && (
-                // Pinning stays open on a locked page: any member may pin, as the server allows.
-                <MenuItem
-                  icon={<Icon icon={p.pinned ? PinOff : Pin} />}
-                  onSelect={() =>
-                    void run("pin", async () => {
-                      await api.pinWikiPage({ workspaceId, pageId: slug, body: { pinned: !p.pinned } });
-                    })
-                  }
-                >
-                  {p.pinned ? t("page.unpin") : t("page.pin")}
-                </MenuItem>
-              )}
-              {admin && !denied && (
-                <MenuItem
-                  icon={<Icon icon={p.locked ? LockOpen : Lock} />}
-                  onSelect={() =>
-                    void run("lock", async () => {
-                      await api.lockWikiPage({ workspaceId, pageId: slug, body: { locked: !p.locked } });
-                    })
-                  }
-                >
-                  {p.locked ? t("page.unlock") : t("page.lock")}
-                </MenuItem>
-              )}
-              {canWrite && (
-                <MenuItem
-                  icon={<Icon icon={UserRoundCheck} />}
-                  onSelect={() =>
-                    void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
-                  }
-                >
-                  {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
-                </MenuItem>
-              )}
-              {mayDelete && (
-                <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setDeleting(true)}>
-                  {t("page.delete")}
-                </MenuItem>
-              )}
-            </MenuContent>
-          </Menu>
-        </span>
-      </header>
-      <Screen width="narrow" className="wiki-page__column">
-        <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
-          {failure !== null && (
-            <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
-              {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
-            </Callout>
-          )}
-          {conflict !== null && (
-            <Callout
-              tone="warning"
-              role="alert"
-              title={t("draft.conflictTitle")}
-              actions={
-                <>
-                  <Button size="sm" variant="quiet" onClick={() => openAbout("history")}>
-                    {t("draft.seeHistory")}
-                  </Button>
-                  {canWrite && live.status === "synced" && (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="quiet"
-                        loading={busy.has("discard")}
-                        onClick={() => void discard()}
-                      >
-                        {t("draft.discardMine")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        loading={busy.has("publish")}
-                        onClick={() => void publish(true)}
-                      >
-                        {t("draft.publishOver", { version: conflict })}
-                      </Button>
-                    </>
-                  )}
-                </>
-              }
-            >
-              {t("draft.conflictBody", { version: conflict })}
-            </Callout>
-          )}
-          {live.status === "denied" && (
-            <p className="wiki-doc__note" role="note">
-              {t("draft.readOnlyBody")}
-            </p>
-          )}
-          {showProvenance && (
-            <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
-              {provenanceQuery.isPending ? (
-                <span>{common("state.loading")}</span>
-              ) : provenanceQuery.isError ? (
-                <span>{t("provenance.failed")}</span>
-              ) : provenanceCounts !== null ? (
-                <>
-                  <span className="wiki-provenance__count wiki-provenance__count--person">
-                    {t("provenance.humanCount", { count: provenanceCounts.human })}
-                  </span>
-                  <span className="wiki-provenance__count wiki-provenance__count--agent">
-                    {t("provenance.agentCount", { count: provenanceCounts.agent })}
-                  </span>
-                  {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
-                </>
-              ) : null}
-            </section>
-          )}
-          {canWrite && editing ? (
-            <>
-              {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
-              <h1 className="vr-visually-hidden">{p.title}</h1>
-              <input
-                className="wiki-doc__title"
-                aria-label={t("page.title")}
-                value={title ?? p.title}
-                maxLength={TITLE_MAX}
-                onChange={(event) => setTitle(event.target.value)}
-                onBlur={() => {
-                  const next = (title ?? p.title).trim();
-                  if (next !== "" && next !== p.title) void rename(next);
-                  else setTitle(null);
-                }}
-                onKeyDown={(event) => {
-                  // The Enter that ends an input method's composition only picks the text.
-                  if (event.nativeEvent.isComposing) return;
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    editor.current?.focus();
-                  } else if (event.key === "Escape") setTitle(null);
-                }}
-              />
-            </>
-          ) : (
-            <h1 className="wiki-doc__title">{p.title}</h1>
-          )}
-          {source !== null && source.kind === "static" && p.body.trim() === "" ? (
-            <p className="wiki-doc__empty">{t("page.empty")}</p>
-          ) : (
-            source !== null && (
-              <Editor
-                // A new published text, while the live document is away, is a new read-only document.
-                key={source.kind}
-                ref={editor}
-                source={source}
-                editable={editable}
-                label={t("page.editor", { title: p.title })}
-                pages={pages}
-                hooks={hooks}
-                proposed={proposed}
-                provenance={provenanceOverlay}
-                renderChange={(change, edited) => (
-                  <ProposedChangeCard
-                    workspaceId={workspaceId}
-                    review={review}
-                    change={change}
-                    edited={edited}
-                    editable={canWrite}
+      <div className="wiki-page__main">
+        <header className="wiki-page__bar">
+          <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
+            <AppLink route="wiki" params={{ workspaceId }}>
+              {t("index.title")}
+            </AppLink>
+            {p.folder !== "" && <span aria-hidden="true"> / </span>}
+            {p.folder !== "" && <span>{p.folder.split("/").join(" / ")}</span>}
+          </nav>
+          <ul className="wiki-page__presence" aria-label={t("live.presence")}>
+            {live.peers.map((peer) => (
+              <li key={peer.clientId} title={peer.name}>
+                {peer.kind === "agent" ? (
+                  <AgentSigil
+                    agentId={peer.id}
+                    name={t("live.agent", { name: peer.name })}
+                    size="sm"
+                    working
                   />
+                ) : (
+                  <Avatar name={peer.name} size="sm" />
                 )}
-                onPick={onPick}
-                onReady={onEditorReady}
-              />
-            )
+              </li>
+            ))}
+          </ul>
+          <span className="wiki-page__status" role="status" data-tone={status.tone}>
+            {status.text}
+          </span>
+          {p.locked && (
+            <span className="wiki-page__flag">
+              <Icon icon={Lock} /> {t("page.locked")}
+            </span>
           )}
-          {picked !== null && pickedAt !== null && (
-            // The selection's one tool, on the raised surface by the passage.
-            <div className="wiki-selection" style={pickedAt}>
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<Icon icon={MessageSquarePlus} />}
-                // The passage stays selected while the button is pressed.
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={comment}
-              >
-                {t("comments.onSelection")}
+          {p.restricted && (
+            <span className="wiki-page__flag">
+              <Icon icon={EyeOff} /> {accessSummary(p, t)}
+            </span>
+          )}
+          <span className="wiki-page__actions">
+            {pendingProposals > 0 && (
+              <Button variant="ghost" className="wiki-page__waiting" onClick={() => openAbout("notes")}>
+                {t("proposals.title", { count: pendingProposals })}
               </Button>
-            </div>
-          )}
-        </article>
-      </Screen>
+            )}
+            {canWrite && !editing && (
+              <Button variant="primary" icon={<Icon icon={Pencil} />} onClick={() => setMode("edit")}>
+                {t("page.edit")}
+              </Button>
+            )}
+            {canWrite && editing && (
+              <>
+                {mayPublish && (
+                  <Button variant="quiet" onClick={() => setMode(undefined)}>
+                    {t("page.done")}
+                  </Button>
+                )}
+                {mayPublish ? (
+                  <Button
+                    variant="primary"
+                    icon={<Icon icon={Check} />}
+                    loading={busy.has("publish")}
+                    onClick={() => void publish()}
+                  >
+                    {t("draft.publish")}
+                  </Button>
+                ) : (
+                  <Button variant="primary" onClick={() => setMode(undefined)}>
+                    {t("page.done")}
+                  </Button>
+                )}
+              </>
+            )}
+            <Menu>
+              <MenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  icon={<Icon icon={MoreHorizontal} />}
+                  aria-label={t("page.actions")}
+                />
+              </MenuTrigger>
+              <MenuContent align="end">
+                <MenuItem icon={<Icon icon={Info} />} onSelect={() => openAbout("page")}>
+                  {t("side.label")}
+                </MenuItem>
+                <MenuItem icon={<Icon icon={History} />} onSelect={() => openAbout("history")}>
+                  {t("page.history")}
+                </MenuItem>
+                {p.accessEditable && !denied && (
+                  <MenuItem icon={<Icon icon={Users} />} onSelect={() => openAbout("access")}>
+                    {t("access.open")}
+                  </MenuItem>
+                )}
+                {canWrite && dirty && (
+                  <MenuItem icon={<Icon icon={Undo2} />} onSelect={() => void discard()}>
+                    {t("draft.discard")}
+                  </MenuItem>
+                )}
+                {!denied && (
+                  // Pinning stays open on a locked page: any member may pin, as the server allows.
+                  <MenuItem
+                    icon={<Icon icon={p.pinned ? PinOff : Pin} />}
+                    onSelect={() =>
+                      void run("pin", async () => {
+                        await api.pinWikiPage({ workspaceId, pageId: slug, body: { pinned: !p.pinned } });
+                      })
+                    }
+                  >
+                    {p.pinned ? t("page.unpin") : t("page.pin")}
+                  </MenuItem>
+                )}
+                {admin && !denied && (
+                  <MenuItem
+                    icon={<Icon icon={p.locked ? LockOpen : Lock} />}
+                    onSelect={() =>
+                      void run("lock", async () => {
+                        await api.lockWikiPage({ workspaceId, pageId: slug, body: { locked: !p.locked } });
+                      })
+                    }
+                  >
+                    {p.locked ? t("page.unlock") : t("page.lock")}
+                  </MenuItem>
+                )}
+                {canWrite && (
+                  <MenuItem
+                    icon={<Icon icon={UserRoundCheck} />}
+                    onSelect={() =>
+                      void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
+                    }
+                  >
+                    {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
+                  </MenuItem>
+                )}
+                {mayDelete && (
+                  <MenuItem tone="danger" icon={<Icon icon={Trash2} />} onSelect={() => setDeleting(true)}>
+                    {t("page.delete")}
+                  </MenuItem>
+                )}
+              </MenuContent>
+            </Menu>
+          </span>
+        </header>
+        <Screen width="narrow" className="wiki-page__column">
+          <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
+            {failure !== null && (
+              <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
+                {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
+              </Callout>
+            )}
+            {conflict !== null && (
+              <Callout
+                tone="warning"
+                role="alert"
+                title={t("draft.conflictTitle")}
+                actions={
+                  <>
+                    <Button size="sm" variant="quiet" onClick={() => openAbout("history")}>
+                      {t("draft.seeHistory")}
+                    </Button>
+                    {canWrite && live.status === "synced" && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="quiet"
+                          loading={busy.has("discard")}
+                          onClick={() => void discard()}
+                        >
+                          {t("draft.discardMine")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={busy.has("publish")}
+                          onClick={() => void publish(true)}
+                        >
+                          {t("draft.publishOver", { version: conflict })}
+                        </Button>
+                      </>
+                    )}
+                  </>
+                }
+              >
+                {t("draft.conflictBody", { version: conflict })}
+              </Callout>
+            )}
+            {live.status === "denied" && (
+              <p className="wiki-doc__note" role="note">
+                {t("draft.readOnlyBody")}
+              </p>
+            )}
+            {showProvenance && (
+              <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
+                {provenanceQuery.isPending ? (
+                  <span>{common("state.loading")}</span>
+                ) : provenanceQuery.isError ? (
+                  <span>{t("provenance.failed")}</span>
+                ) : provenanceCounts !== null ? (
+                  <>
+                    <span className="wiki-provenance__count wiki-provenance__count--person">
+                      {t("provenance.humanCount", { count: provenanceCounts.human })}
+                    </span>
+                    <span className="wiki-provenance__count wiki-provenance__count--agent">
+                      {t("provenance.agentCount", { count: provenanceCounts.agent })}
+                    </span>
+                    {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
+                  </>
+                ) : null}
+              </section>
+            )}
+            {canWrite && editing ? (
+              <>
+                {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
+                <h1 className="vr-visually-hidden">{p.title}</h1>
+                <input
+                  className="wiki-doc__title"
+                  aria-label={t("page.title")}
+                  value={title ?? p.title}
+                  maxLength={TITLE_MAX}
+                  onChange={(event) => setTitle(event.target.value)}
+                  onBlur={() => {
+                    const next = (title ?? p.title).trim();
+                    if (next !== "" && next !== p.title) void rename(next);
+                    else setTitle(null);
+                  }}
+                  onKeyDown={(event) => {
+                    // The Enter that ends an input method's composition only picks the text.
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      editor.current?.focus();
+                    } else if (event.key === "Escape") setTitle(null);
+                  }}
+                />
+              </>
+            ) : (
+              <h1 className="wiki-doc__title">{p.title}</h1>
+            )}
+            {source !== null && source.kind === "static" && p.body.trim() === "" ? (
+              <p className="wiki-doc__empty">{t("page.empty")}</p>
+            ) : (
+              source !== null && (
+                <Editor
+                  // A new published text, while the live document is away, is a new read-only document.
+                  key={source.kind}
+                  ref={editor}
+                  source={source}
+                  editable={editable}
+                  label={t("page.editor", { title: p.title })}
+                  pages={pages}
+                  hooks={hooks}
+                  proposed={proposed}
+                  provenance={provenanceOverlay}
+                  renderChange={(change, edited) => (
+                    <ProposedChangeCard
+                      workspaceId={workspaceId}
+                      review={review}
+                      change={change}
+                      edited={edited}
+                      editable={canWrite}
+                    />
+                  )}
+                  onPick={onPick}
+                  onReady={onEditorReady}
+                />
+              )
+            )}
+            {picked !== null && pickedAt !== null && (
+              // The selection's one tool, on the raised surface by the passage.
+              <div className="wiki-selection" style={pickedAt}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<Icon icon={MessageSquarePlus} />}
+                  // The passage stays selected while the button is pressed.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={comment}
+                >
+                  {t("comments.onSelection")}
+                </Button>
+              </div>
+            )}
+          </article>
+        </Screen>
+      </div>
       {view !== undefined && (
         <AboutDrawer
           view={view}

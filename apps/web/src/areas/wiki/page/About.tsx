@@ -5,9 +5,9 @@
 // The drawer is not modal: the text stays in reach, to select a passage or follow a proposal beside it.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
-import { Button, Drawer, DrawerContent, Group, Icon, Row, SwitchRow } from "@vanr/ui";
+import { Button, Group, Icon, Row, SwitchRow } from "@vanr/ui";
 import { ArrowLeft, X } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useId, useRef } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { ActorFace, useActorName } from "../shared.tsx";
@@ -28,6 +28,13 @@ export type AboutView = (typeof ABOUT_VIEWS)[number];
 
 /** Where Escape belongs to what is being typed. */
 const FIELD = "input, textarea, [contenteditable='true']";
+const OPEN_POPUP = [
+  '[role="listbox"]:not([hidden]):not([data-state="closed"])',
+  '[role="menu"]:not([hidden]):not([data-state="closed"])',
+  '[role="alertdialog"]:not([hidden]):not([data-state="closed"])',
+  "dialog[open]",
+].join(", ");
+const OPEN_DIALOG = '[role="dialog"]:not([hidden]):not([data-state="closed"])';
 
 export function AboutDrawer({
   view,
@@ -48,45 +55,60 @@ export function AboutDrawer({
 }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || holdOpen) return;
+      if (event.target instanceof Element && event.target.closest(FIELD) !== null) return;
+      if (document.querySelector(OPEN_POPUP) !== null) return;
+      for (const dialog of document.querySelectorAll(OPEN_DIALOG)) {
+        if (dialog === panelRef.current) continue;
+        if (dialog.getAttribute("aria-modal") === "true" || !panelRef.current?.contains(event.target as Node))
+          return;
+      }
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [holdOpen, onClose]);
+
   return (
-    <Drawer open modal={false} onOpenChange={(open) => !open && !holdOpen && onClose()}>
-      <DrawerContent
-        side="right"
-        variant="floating"
-        title={title}
-        className="wiki-about"
-        data-view={view}
-        // A press on the page (a passage picked, a proposal accepted by its text) leaves the drawer open.
-        onInteractOutside={(event) => event.preventDefault()}
-        // Escape in a field (a tag being typed, the text) is the field's: it goes back, the drawer stays.
-        onEscapeKeyDown={(event) => {
-          if (event.target instanceof Element && event.target.closest(FIELD) !== null) event.preventDefault();
-        }}
-      >
-        <header className="wiki-about__head">
-          {view !== "page" && (
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Icon icon={ArrowLeft} />}
-              aria-label={t("about.back")}
-              disabled={holdOpen}
-              onClick={onBack}
-            />
-          )}
-          <h2 className="wiki-about__title">{title}</h2>
+    <div
+      ref={panelRef}
+      role="dialog"
+      aria-labelledby={titleId}
+      tabIndex={-1}
+      className="wiki-about"
+      data-view={view}
+    >
+      <header className="wiki-about__head">
+        {view !== "page" && (
           <Button
             size="sm"
             variant="ghost"
-            icon={<Icon icon={X} />}
-            aria-label={common("action.close")}
+            icon={<Icon icon={ArrowLeft} />}
+            aria-label={t("about.back")}
             disabled={holdOpen}
-            onClick={onClose}
+            onClick={onBack}
           />
-        </header>
-        <div className="wiki-about__body">{children}</div>
-      </DrawerContent>
-    </Drawer>
+        )}
+        <h2 id={titleId} className="wiki-about__title">
+          {title}
+        </h2>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Icon icon={X} />}
+          aria-label={common("action.close")}
+          disabled={holdOpen}
+          onClick={onClose}
+        />
+      </header>
+      <div className="wiki-about__body">{children}</div>
+    </div>
   );
 }
 

@@ -133,8 +133,10 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await expect(first).toBeHidden();
   await expect(status("official")).toBeVisible();
 
-  // The draft takes a change that contradicts the official page and publishes it: nothing checks a draft.
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}?mode=edit`);
+  // The draft takes a change that contradicts the official page and publishes it with the panel open.
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}?mode=edit&about=page`);
+  await expect(status("draft")).toBeVisible();
+  const aboutPanel = page.getByRole("dialog", { name: t("wiki", "side.label") });
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: DRAFT_TITLE }) });
   // The page shows a read-only copy until its live document is ready: keys typed before then are lost.
   await expect(editor).toHaveAttribute("contenteditable", "true");
@@ -142,12 +144,14 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" Loyal customers get a discount of up to 25%.");
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toBeVisible();
-  await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
+  const publishButton = page.getByRole("button", { name: t("wiki", "draft.publish") });
+  const [publishBox, panelBox] = [await publishButton.boundingBox(), await aboutPanel.boundingBox()];
+  if (publishBox === null || panelBox === null) throw new Error("publish button or panel is not on screen");
+  expect(publishBox.x + publishBox.width).toBeLessThanOrEqual(panelBox.x);
+  await publishButton.click();
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 2 }) }),
   ).toBeVisible();
-  // The drawer stays shut while editing: open, it lies over the page's own actions.
-  await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}?about=page`);
   await expect(status("draft")).toBeVisible();
 
   // Making it official runs the check, which names the official page it contradicts and blocks the promotion.
@@ -277,4 +281,97 @@ test("a Base row that breaks a watched premise challenges the official page and 
   ).toBeVisible();
   await expect(outcome.getByText(t("decisions", "preset.update_page"))).toBeVisible();
   await expect(answer).toHaveCount(0);
+});
+
+test("publishing stays clickable beside the wide history panel at 820x900 and 1280x800, and annotations sync live to a read-only viewer", async ({
+  page,
+  browser,
+  locale,
+  server,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  test.setTimeout(60_000);
+  const owner = await seedUser({ workspace: "Harbour Press" });
+  const reader = await seedUser({ joins: { by: owner, role: "member" } });
+  const ownerApi = await apiAs(owner);
+  const readerApi = await apiAs(reader);
+  const title = "Shift handoff";
+  const created = await ok<{ slug: string }>(
+    await ownerApi.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages`, {
+      data: { title, body: "Check the boiler." },
+    }),
+    "create page",
+  );
+  await signIn(owner);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`/workspace/${owner.workspace.id}/wiki/${created.slug}?mode=edit&about=history`);
+  const history = page.getByRole("dialog", { name: t("wiki", "history.title", { title }) });
+  const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+  await expect(history).toBeVisible();
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+
+  const publishWithWidePanel = async (width: number, height: number, addition: string, version: number) => {
+    await page.setViewportSize({ width, height });
+    await expect(history).toBeVisible();
+    await editor.click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type(addition);
+    const publishButton = page.getByRole("button", { name: t("wiki", "draft.publish"), exact: true });
+    await expect(publishButton).toBeVisible();
+    const [publishBox, historyBox] = [await publishButton.boundingBox(), await history.boundingBox()];
+    if (publishBox === null || historyBox === null) throw new Error("publish or history is not on screen");
+    expect(publishBox.x + publishBox.width).toBeLessThanOrEqual(historyBox.x);
+    await publishButton.click();
+    await expect(
+      page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version }) }),
+    ).toBeVisible();
+  };
+
+  await publishWithWidePanel(1280, 800, " Check the valves.", 2);
+  await publishWithWidePanel(820, 900, " Log the temperature.", 3);
+
+  // Lock the page so the second session connects strictly read-only, then prove live comment sync.
+  await ok(
+    await ownerApi.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${created.slug}/lock`, {
+      data: { locked: true },
+    }),
+    "lock page",
+  );
+  const readerContext = await browser.newContext({
+    baseURL: server.url,
+    locale,
+    storageState: await readerApi.storageState(),
+  });
+  try {
+    const readerPage = await readerContext.newPage();
+    await readerPage.goto(`/workspace/${owner.workspace.id}/wiki/${created.slug}?about=notes`);
+    await expect(
+      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 3 }) }),
+    ).toBeVisible();
+    const readerNotes = readerPage.getByRole("dialog", { name: t("wiki", "about.notes") });
+    await expect(readerNotes.getByText(t("wiki", "comments.empty"))).toBeVisible();
+
+    const comment = await ok<{ id: string }>(
+      await ownerApi.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${created.slug}/comments`, {
+        data: { body: "Boiler gauge needs calibration." },
+      }),
+      "create comment",
+    );
+    await expect(readerNotes.getByText("Boiler gauge needs calibration.")).toBeVisible();
+
+    await ok(
+      await ownerApi.put(
+        `/api/v1/workspaces/${owner.workspace.id}/wiki/annotations/${comment.id}/resolution`,
+        { data: {} },
+      ),
+      "resolve comment",
+    );
+    await expect(readerNotes.getByText(t("wiki", "comments.resolvedBy", { who: owner.name }))).toBeVisible();
+  } finally {
+    await readerContext.close();
+  }
 });

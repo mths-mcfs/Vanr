@@ -117,6 +117,11 @@ export interface WikiLive {
   pageSaved(row: WikiRow): void;
   /** The page went to the trash or was deleted: closes the session without publishing. */
   pageClosed(row: Pick<WikiRow, "workspaceId" | "slug">): void;
+  /** A page's comments or proposals changed after commit: notifies connected readers of its room. */
+  annotationsChanged(
+    row: Pick<WikiRow, "workspaceId" | "slug">,
+    detail: { action: string; annotationId?: string },
+  ): void;
   /**
    * The page's access changed (lock, unlock): its connections are checked again now; a member on a locked
    * page is closed (it reconnects read only) and a read-only one on an unlocked page reconnects to write.
@@ -1422,6 +1427,13 @@ export function createWikiCollab(
         clearTimeout(s.idle);
       }
       hocuspocus.closeConnections(name);
+    },
+    annotationsChanged(row, detail) {
+      broadcast(docName(row.workspaceId, row.slug), {
+        type: "annotations_changed",
+        action: detail.action,
+        ...(detail.annotationId !== undefined ? { annotationId: detail.annotationId } : {}),
+      });
     },
     async recheckPage(row) {
       const name = docName(row.workspaceId, row.slug);

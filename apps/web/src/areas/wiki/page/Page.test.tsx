@@ -270,7 +270,17 @@ describe("a wiki page", () => {
     const tags = (await screen.findByRole("textbox", { name: "Add to Tags" })) as HTMLInputElement;
     await app.user.type(tags, "do-not-save{Escape}{Tab}");
     expect(tags.value).toBe("");
+    expect(screen.getByRole("dialog", { name: "Properties" })).toBeDefined();
     expect(app.server.calls.some((call) => call.method === "updateWikiPageMeta")).toBe(false);
+  });
+
+  test("the about panel renders inline inside the page layout and closes on Escape outside fields", async () => {
+    const app = await renderApp({ path: `${PAGE}?about=page`, signedInAs: "usr_ana" });
+    const panel = await screen.findByRole("dialog", { name: "About this page" });
+    expect(panel.closest(".wiki-page")).not.toBeNull();
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+    expect(screen.queryByRole("dialog", { name: "About this page" }) === null).toBe(true);
   });
 
   test("a page linked twice shows once among the links out", async () => {
