@@ -78,6 +78,7 @@ import {
   HELLO_JOBS_MAX,
   type Masks,
   neutralHello,
+  prepare,
   serialize,
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
@@ -94,10 +95,15 @@ type Sent = { ws: WebSocket; run: () => void };
  * What was written is still the frame the hook belongs to: a result over the size limit goes out as a
  * `too_large` error instead, and the success it replaced never reached the server.
  */
-function carried(frame: RunnerFrame, json: string): boolean {
+function carried(frame: RunnerFrame, out: RunnerFrame): boolean {
   if (frame.type !== "result") return true;
-  const out = JSON.parse(json) as { ok?: unknown };
-  return out.ok === frame.ok;
+  return out.type === "result" && out.ok === frame.ok;
+}
+
+function mergeMasks(masks: Masks, all: Masks | null): Masks {
+  if (!all?.length) return masks;
+  if (!masks.length) return all;
+  return [...masks, ...all];
 }
 
 export interface RunnerClientOptions {
@@ -440,9 +446,9 @@ export class RunnerClient {
         return true;
       }
     }
-    const json = serialize(frame, [...masks, ...(all ?? [])]);
-    const written = this.write(json, frame);
-    if (written && sent?.ws === this.ws && json !== null && carried(frame, json)) sent.run();
+    const prepared = prepare(frame, mergeMasks(masks, all));
+    const written = this.write(prepared?.json ?? null, frame);
+    if (written && sent?.ws === this.ws && prepared !== null && carried(frame, prepared.frame)) sent.run();
     return written;
   }
 
@@ -749,7 +755,7 @@ export class RunnerClient {
       return;
     }
     // The pieces of one text (a command's output, a harness turn's text) go through one flow each.
-    const flows = new Flows(() => [...masks, ...(this.allMasks() ?? [])]);
+    const flows = new Flows(() => mergeMasks(masks, this.allMasks()));
     const piece = (key: string, text: string) => flows.push(key, text);
     const flushOutputStream = (key: "stdout" | "stderr") => {
       const tail = flows.end(key);
