@@ -5,7 +5,7 @@ import { can, type MemoryReviewResolution } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   type Author,
   changeMemory,
@@ -17,11 +17,12 @@ import {
   supersedeMemory,
 } from "./agent-memory";
 import { agentInWorkspace, requireActiveAgent } from "./agents";
-import { canReadChannel } from "./channels";
+import { canReadChannel, readableChannelsSql } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "./http";
 
-const { memoryReviews, memories, runs } = schema;
+const { agents, channels, memoryReviews, memories, runs } = schema;
+const ID_CHUNK = 10_000;
 export type MemoryReviewRow = typeof memoryReviews.$inferSelect;
 export type NewMemoryReview = Omit<
   typeof memoryReviews.$inferInsert,
@@ -102,8 +103,97 @@ export async function reviewsFor(
     )
     .orderBy(desc(memoryReviews.createdAt))
     .limit(300);
+  if (rows.length === 0) return [];
+
+  const managesAgents = can(me.role, "manage_agents");
+  const ownedAgents = new Set<string>();
+  if (!managesAgents) {
+    const agentIds = [
+      ...new Set(
+        rows.filter((r) => r.workspaceId === me.workspaceId && r.scope === "agent").map((r) => r.agentId),
+      ),
+    ];
+    for (let i = 0; i < agentIds.length; i += ID_CHUNK) {
+      const found = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.workspaceId, me.workspaceId),
+            eq(agents.ownerUserId, me.userId),
+            inArray(agents.id, agentIds.slice(i, i + ID_CHUNK)),
+          ),
+        );
+      for (const a of found) ownedAgents.add(a.id);
+    }
+  }
+
+  const needsChannelCheck = (row: MemoryReviewRow): boolean => {
+    if (row.workspaceId !== me.workspaceId || !isReviewScope(row.scope) || row.scope === "person")
+      return false;
+    if (row.scope === "workspace") return managesAgents;
+    return managesAgents || ownedAgents.has(row.agentId);
+  };
+
+  const runIds = new Set<string>();
+  for (const row of rows) {
+    if (!needsChannelCheck(row) || row.channelId) continue;
+    const runId = row.runId ?? row.origin?.runId ?? null;
+    if (runId) runIds.add(runId);
+  }
+  const channelByRun = new Map<string, string>();
+  const uniqueRunIds = [...runIds];
+  for (let i = 0; i < uniqueRunIds.length; i += ID_CHUNK) {
+    const found = await db
+      .select({
+        id: runs.id,
+        channelId: sql<string | null>`coalesce(${runs.channelId}, ${runs.sourceChannelId})`,
+      })
+      .from(runs)
+      .where(inArray(runs.id, uniqueRunIds.slice(i, i + ID_CHUNK)));
+    for (const r of found) {
+      if (r.channelId) channelByRun.set(r.id, r.channelId);
+    }
+  }
+
+  const effectiveChannel = (row: MemoryReviewRow): string | null => {
+    if (row.channelId) return row.channelId;
+    const runId = row.runId ?? row.origin?.runId ?? null;
+    return runId ? (channelByRun.get(runId) ?? null) : null;
+  };
+
+  const channelIds = new Set<string>();
+  for (const row of rows) {
+    if (!needsChannelCheck(row)) continue;
+    const channelId = effectiveChannel(row);
+    if (channelId) channelIds.add(channelId);
+  }
+  const readableChannels = new Set<string>();
+  const uniqueChannelIds = [...channelIds];
+  for (let i = 0; i < uniqueChannelIds.length; i += ID_CHUNK) {
+    const found = await db
+      .select({ id: channels.id })
+      .from(channels)
+      .where(
+        and(
+          inArray(channels.id, uniqueChannelIds.slice(i, i + ID_CHUNK)),
+          sql`${channels.id} in ${readableChannelsSql(me)}`,
+        ),
+      );
+    for (const ch of found) readableChannels.add(ch.id);
+  }
+
   const out: MemoryReviewRow[] = [];
-  for (const r of rows) if (await canDecideReview(db, me, r)) out.push(r);
+  for (const row of rows) {
+    if (row.workspaceId !== me.workspaceId || !isReviewScope(row.scope)) continue;
+    if (row.scope === "person") {
+      if (row.ownerUserId === me.userId) out.push(row);
+      continue;
+    }
+    if (!needsChannelCheck(row)) continue;
+    const channelId = effectiveChannel(row);
+    if (!channelId || readableChannels.has(channelId)) out.push(row);
+  }
   return out;
 }
 
