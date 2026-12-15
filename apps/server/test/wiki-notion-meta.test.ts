@@ -8,11 +8,12 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { pgCode } from "../src/db-errors";
 import type { RunningServer } from "../src/server";
-import { wikiSlug } from "../src/wiki";
+import { listPageSummaries, pageLock, wikiSlug } from "../src/wiki";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
+import { connect, until } from "./wiki-live";
 
-const { knowledgePages, wikiPageDocs, wikiPageFavorites } = schema;
+const { channelMemberships, knowledgePages, wikiPageDocs, wikiPageFavorites } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -547,5 +548,183 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       .where(eq(wikiPageFavorites.workspaceId, workspaceId));
     expect(favRows).toHaveLength(1);
     expect(favRows[0]?.userId).toBe(beto.user.id);
+  });
+
+  test("apply-template serializes through the live collab queue against concurrent WebSocket edits (S1)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const tmpl = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Live Template", body: "Template body", icon: "⚡", isTemplate: true },
+    });
+
+    // Order A: WebSocket edit arrives first (before DB debounce) -> apply-template returns 409 wiki.dirty_draft.
+    const p1 = await ana.api.createWikiPage({ workspaceId, body: {} });
+    const ed1 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p1.slug}`);
+    try {
+      await ed1.synced;
+      await server.deps.wikiLive.settled();
+      const acksBefore1 = ed1.syncStatus.length;
+      await ed1.edit(() => "Beto");
+      await until(() => ed1.syncStatus.length > acksBefore1 && ed1.syncStatus.at(-1) === true);
+      const err = await clientError(
+        ana.api.applyWikiTemplate({
+          workspaceId,
+          pageId: p1.slug,
+          body: { templateId: tmpl.id as string, parentVersion: 1 },
+        }),
+      );
+      expect([err.status, err.rawCode]).toEqual([409, "wiki.dirty_draft"]);
+      expect((await ana.api.getWikiPage({ workspaceId, pageId: p1.slug })).version).toBe(1);
+      expect((await ed1.md()).trim()).toBe("Beto");
+    } finally {
+      ed1.close();
+      await server.deps.wikiLive.settled();
+    }
+
+    // Order B: apply-template holds the page queue while paused in writeTx -> WS edit waits, no conflict.
+    const p2 = await ana.api.createWikiPage({ workspaceId, body: {} });
+    const ed2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p2.slug}`);
+    const origRow = pageLock.row;
+    const hit = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    try {
+      await ed2.synced;
+      await server.deps.wikiLive.settled();
+      let paused = false;
+      pageLock.row = async (tx, id) => {
+        if (!paused && id === p2.id) {
+          paused = true;
+          hit.resolve();
+          await resume.promise;
+        }
+        return origRow(tx, id);
+      };
+      const req = ana.api.applyWikiTemplate({
+        workspaceId,
+        pageId: p2.slug,
+        body: { templateId: tmpl.id as string, parentVersion: 1 },
+      });
+      await hit.promise;
+      const acksBefore2 = ed2.syncStatus.length;
+      await ed2.edit(() => "Concurrent");
+      await Bun.sleep(60);
+      expect(ed2.syncStatus.length).toBe(acksBefore2);
+      resume.resolve();
+      const saved = await req;
+      await until(
+        () => ed2.syncStatus.length > acksBefore2 && ed2.stateless.some((e) => e.type === "published"),
+      );
+      expect([saved.version, saved.body, ed2.stateless.some((e) => e.type === "conflict")]).toEqual([
+        2,
+        "Template body",
+        false,
+      ]);
+    } finally {
+      pageLock.row = origRow;
+      resume.resolve();
+      ed2.close();
+      await server.deps.wikiLive.settled();
+    }
+  });
+
+  test("cover.fileId is filtered by reader ACL, person+agent intersection, and trash state across all reads (A1/S3)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const privCh = await ana.api.createChannel({
+      workspaceId,
+      body: { name: "private-covers", visibility: "private" },
+    });
+    const privFile = await ana.api.createFile({
+      workspaceId,
+      body: { title: "Private Banner", channelId: privCh.id, content: { kind: "document", markdown: "img" } },
+    });
+    const tmpl = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Cover Template", isTemplate: true, cover: { kind: "file", fileId: privFile.id } },
+    });
+    const anaCopy = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Ana Copy Cover", fromTemplateId: tmpl.id },
+    });
+    const betoCopy = await beto.api.createWikiPage({
+      workspaceId,
+      body: { title: "Beto Copy Cover", fromTemplateId: tmpl.id },
+    });
+    expect(anaCopy.cover).toEqual({ kind: "file", fileId: privFile.id });
+    expect(betoCopy.cover).toBeNull();
+
+    const readCovers = async (who: { api: Api }) => [
+      (await who.api.getWikiPage({ workspaceId, pageId: anaCopy.slug })).cover,
+      (await who.api.listWikiPages({ workspaceId })).find((p) => p.id === anaCopy.id)?.cover ?? null,
+      (await who.api.getWikiSearch({ workspaceId, query: { q: "Ana Copy Cover" } })).find(
+        (p) => p.id === anaCopy.id,
+      )?.cover ?? null,
+    ];
+    expect((await beto.api.getWikiPage({ workspaceId, pageId: tmpl.slug })).cover).toBeNull();
+    expect(await readCovers(beto)).toEqual([null, null, null]);
+
+    // Person + agent intersection: both must see the private channel file.
+    const { id: agentId } = await ana.api.getPrincipalAgent({ workspaceId });
+    const coverFor = async (userId: string) =>
+      (await listPageSummaries(server.deps.db, { workspaceId, userId, agentId })).find(
+        (p) => p.id === anaCopy.id,
+      )?.cover ?? null;
+    expect(await coverFor(ana.user.id)).toBeNull();
+    await server.deps.db
+      .insert(channelMemberships)
+      .values({ channelId: privCh.id, memberType: "agent", memberId: agentId });
+    expect(await coverFor(ana.user.id)).toEqual({ kind: "file", fileId: privFile.id });
+    expect(await coverFor(beto.user.id)).toBeNull();
+
+    // Trashing the file hides cover even from Ana across detail, list, and search.
+    await ana.api.deleteFile({ workspaceId, fileId: privFile.id });
+    expect(await readCovers(ana)).toEqual([null, null, null]);
+  });
+
+  test("apply-template enforces policy governor for icon and cover changes on empty official and archived policies (A2/S2)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const policy = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Empty Policy", docKind: "policy", body: "" },
+    });
+    const promoted = await ana.api.promoteWikiPage({
+      workspaceId,
+      pageId: policy.slug,
+      body: { parentVersion: policy.version },
+    });
+    if (promoted.outcome !== "promoted") throw new Error("expected promoted");
+
+    const styleTmpl = await beto.api.createWikiPage({
+      workspaceId,
+      body: {
+        title: "Empty Style Template",
+        body: "",
+        icon: "💡",
+        cover: { kind: "preset", value: "sky" },
+        isTemplate: true,
+      },
+    });
+    const tryApply = (who: { api: Api }, parentVersion: number) =>
+      who.api.applyWikiTemplate({
+        workspaceId,
+        pageId: policy.slug,
+        body: { templateId: styleTmpl.id as string, parentVersion },
+      });
+
+    // Non-governor is rejected on both official and archived empty policies.
+    const officialErr = await clientError(tryApply(beto, promoted.page.version));
+    expect([officialErr.status, officialErr.rawCode]).toEqual([403, "wiki.official.governor"]);
+    const archived = await ana.api.updateWikiPageMeta({
+      workspaceId,
+      pageId: policy.slug,
+      body: { parentVersion: promoted.page.version, docStatus: "archived" },
+    });
+    const archivedErr = await clientError(tryApply(beto, archived.version));
+    expect([archivedErr.status, archivedErr.rawCode]).toEqual([403, "wiki.official.governor"]);
+    const unchanged = await ana.api.getWikiPage({ workspaceId, pageId: policy.slug });
+    expect([unchanged.icon, unchanged.cover]).toEqual([null, null]);
+
+    // Governor can apply the style template.
+    const governed = await tryApply(ana, archived.version);
+    expect([governed.icon, governed.cover]).toEqual(["💡", { kind: "preset", value: "sky" }]);
   });
 });

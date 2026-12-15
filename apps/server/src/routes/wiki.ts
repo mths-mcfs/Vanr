@@ -51,6 +51,7 @@ import {
   normalizeFolder,
   pageBySlug,
   patchPage,
+  projectCover,
   projectForReader,
   propSchemaOf,
   provenanceOf,
@@ -324,6 +325,7 @@ export function registerWiki(app: Hono<AppEnv>) {
         toSummary(row, {
           favorited: proj.favorites.has(row.id),
           parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
+          cover: projectCover(row.cover, proj.visibleCoverFiles),
         }),
       );
     });

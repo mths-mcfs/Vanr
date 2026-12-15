@@ -137,6 +137,12 @@ export interface WikiLive {
     row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "version" | "body">,
     db?: Db,
   ): Promise<{ parentVersion: number; steps: LiveProvenanceStep[] } | null>;
+  /**
+   * Serializes a write that requires a clean live draft (`applyTemplate`) through the page's queue,
+   * rejecting with `409 wiki.dirty_draft` if the session is dirty and reconciling the saved version
+   * into the live document before releasing the queue.
+   */
+  runOnClean(row: Pick<WikiRow, "id" | "workspaceId" | "slug">, fn: () => Promise<WikiRow>): Promise<WikiRow>;
   /** Pages held in memory now (a live document with its session). */
   loaded(): number;
   close(): Promise<void>;
@@ -1492,6 +1498,28 @@ export function createWikiCollab(
     },
     async settled() {
       while (queues.size) await Promise.all([...queues.values()]);
+    },
+    async runOnClean(row, fn) {
+      return serial(row.id, async () => {
+        const name = docName(row.workspaceId, row.slug);
+        const s = sessions.get(name);
+        if (s && !s.closed && s.dirty) {
+          throw new HttpError(
+            409,
+            "wiki.dirty_draft",
+            "Cannot apply a template while the page has unsaved live edits",
+          );
+        }
+        const saved = await fn();
+        await withDocument(saved, async (session, doc) => {
+          await reconcile(session, doc, saved);
+          const savedName = docName(saved.workspaceId, saved.slug);
+          if (session.conflictVersion !== null)
+            broadcast(savedName, { type: "conflict", version: session.conflictVersion });
+          else broadcast(savedName, { type: "published", version: saved.version });
+        }).catch((err) => log.error("wiki.live_save_failed", { err, pageId: saved.id }));
+        return saved;
+      });
     },
     async liveProvenance(row, db) {
       if (stopped) return null;

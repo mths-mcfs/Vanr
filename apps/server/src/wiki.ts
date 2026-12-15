@@ -25,7 +25,7 @@ import {
   type LiveProvenanceStep,
   type RevisionSnapshot,
 } from "@vanr/engine/wiki/provenance";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation, pgCode, pgConstraint } from "./db-errors";
@@ -303,6 +303,14 @@ export function excerptFromPrefix(prefix: string): string | null {
  */
 export type Reader = WikiViewer | { workspaceId: string; system: true };
 const readerWhere = (r: Reader) => ("system" in r ? undefined : readablePagesSql(r));
+function readerFilesWhere(r: Reader): SQL | undefined {
+  if ("system" in r) return undefined;
+  const parts: SQL[] = [];
+  if (r.userId) parts.push(visibleFilesSql({ type: "person", id: r.userId }, r.workspaceId));
+  if (r.agentId) parts.push(visibleFilesSql({ type: "agent", id: r.agentId }, r.workspaceId));
+  if (parts.length === 0) return isNull(files.channelId);
+  return parts.length === 1 ? parts[0] : and(...parts);
+}
 export const viewerOf = (me: WorkspaceMember): WikiViewer => ({
   workspaceId: me.workspaceId,
   userId: me.userId,
@@ -314,23 +322,36 @@ export const canEditPage = (row: WikiRow, me: WorkspaceMember | null) =>
 export interface ReaderProjection {
   favorites: Set<string>;
   readableParents: Set<string>;
+  visibleCoverFiles: Set<string>;
+}
+
+/** Projects a cover for a reader: presets pass through; Drive files pass only if active and visible. */
+export function projectCover(
+  cover: WikiCover | null,
+  visibleCoverFiles?: ReadonlySet<string>,
+): WikiCover | null {
+  if (!cover) return null;
+  if (cover.kind === "preset") return cover;
+  return visibleCoverFiles?.has(cover.fileId) ? cover : null;
 }
 
 /**
  * Batch reader projection for list, search and detail views: resolves which pages the current user
- * favorited and which referenced `parentId` rows are active and readable by this reader (so trashed or
- * unreadable parents project as `null` without leaking existence).
+ * favorited, which referenced `parentId` rows are active and readable, and which Drive `cover.fileId`
+ * values are active and visible to this reader (preserving person+agent intersection).
  */
 export async function projectForReader(
   db: Db | Tx,
   reader: Reader,
-  rows: readonly { id: string; parentId: string | null }[],
+  rows: readonly { id: string; parentId: string | null; cover: WikiCover | null }[],
 ): Promise<ReaderProjection> {
   const favorites = new Set<string>();
   const readableParents = new Set<string>();
-  if (rows.length === 0) return { favorites, readableParents };
+  const visibleCoverFiles = new Set<string>();
+  if (rows.length === 0) return { favorites, readableParents, visibleCoverFiles };
   const pageIds = rows.map((r) => r.id);
   const parentIds = [...new Set(rows.flatMap((r) => (r.parentId ? [r.parentId] : [])))];
+  const coverFileIds = [...new Set(rows.flatMap((r) => (r.cover?.kind === "file" ? [r.cover.fileId] : [])))];
   const userId = "system" in reader ? undefined : reader.userId;
 
   const favTask = async () => {
@@ -370,13 +391,33 @@ export async function projectForReader(
     }
   };
 
-  await Promise.all([favTask(), parentTask()]);
-  return { favorites, readableParents };
+  const coverTask = async () => {
+    if (coverFileIds.length === 0) return;
+    const filesWhere = readerFilesWhere(reader);
+    for (let i = 0; i < coverFileIds.length; i += 10_000) {
+      const chunk = coverFileIds.slice(i, i + 10_000);
+      const fileRows = await db
+        .select({ id: files.id })
+        .from(files)
+        .where(
+          and(
+            eq(files.workspaceId, reader.workspaceId),
+            inArray(files.id, chunk),
+            isNull(files.deletedAt),
+            filesWhere,
+          ),
+        );
+      for (const r of fileRows) visibleCoverFiles.add(r.id);
+    }
+  };
+
+  await Promise.all([favTask(), parentTask(), coverTask()]);
+  return { favorites, readableParents, visibleCoverFiles };
 }
 
 export function toSummary(
   row: WikiRow,
-  projection?: { favorited?: boolean; parentId?: string | null },
+  projection?: { favorited?: boolean; parentId?: string | null; cover?: WikiCover | null },
 ): WikiPageSummary {
   return {
     id: row.id,
@@ -401,7 +442,7 @@ export function toSummary(
     parentId: projection ? (projection.parentId ?? null) : null,
     sortOrder: row.sortOrder ?? null,
     icon: row.icon ?? null,
-    cover: row.cover ?? null,
+    cover: projection ? (projection.cover ?? null) : projectCover(row.cover),
     isTemplate: row.isTemplate,
     favorited: projection?.favorited ?? false,
   };
@@ -592,7 +633,7 @@ export async function listPageSummaries(
       parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
       sortOrder: row.sortOrder ?? null,
       icon: row.icon ?? null,
-      cover: row.cover ?? null,
+      cover: projectCover(row.cover, proj.visibleCoverFiles),
       isTemplate: row.isTemplate,
       favorited: proj.favorites.has(row.id),
     }));
@@ -999,6 +1040,7 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
     ...toSummary(row, {
       favorited: projection.favorites.has(row.id),
       parentId: row.parentId && projection.readableParents.has(row.parentId) ? row.parentId : null,
+      cover: projectCover(row.cover, projection.visibleCoverFiles),
     }),
     body: row.body,
     authors,
@@ -2090,7 +2132,7 @@ export async function applyTemplate(
   if (input.templateId === row.id)
     throw new HttpError(400, "wiki.template.invalid", "Cannot apply a page as its own template");
   const at = deps.now();
-  const updated = await writeTx(deps.db, async (tx) => {
+  const write = async (tx: Tx): Promise<WikiRow> => {
     await requireWriter(tx, row.workspaceId, who);
     const fetchTarget = () => pageLock.row(tx, row.id);
     const fetchTemplate = async () => {
@@ -2123,7 +2165,7 @@ export async function applyTemplate(
       .from(wikiPageDocs)
       .where(eq(wikiPageDocs.pageId, target.id))
       .for("share");
-    if (draft?.dirty || (await deps.wikiLive?.liveProvenance?.(target, tx)))
+    if (draft?.dirty)
       throw new HttpError(
         409,
         "wiki.dirty_draft",
@@ -2144,6 +2186,16 @@ export async function applyTemplate(
 
     checkLinks(tmpl.body);
     const inheritedCover = await resolveInheritedCover(tx, target.workspaceId, who, tmpl.cover);
+    const nextIcon = tmpl.icon ?? target.icon;
+    const nextCover = inheritedCover ?? target.cover;
+    const metaChanged =
+      nextIcon !== target.icon || JSON.stringify(nextCover) !== JSON.stringify(target.cover);
+    if (
+      (tmpl.body !== target.body || metaChanged) &&
+      governedText(target) &&
+      !(await governs(tx, target.workspaceId, who, target.sectorId))
+    )
+      throw governorOnly(target.sectorId);
     const saved = await writeVersion(
       tx,
       target.id,
@@ -2152,14 +2204,15 @@ export async function applyTemplate(
         author: who,
         canBypassLock: can(me.role, "configure"),
         body: tmpl.body,
-        icon: tmpl.icon ?? target.icon,
-        cover: inheritedCover ?? target.cover,
+        icon: nextIcon,
+        cover: nextCover,
         note: `applied template "${tmpl.title}"`,
       },
       at,
     );
     return saved.row;
-  });
-  await afterWrite(deps, updated, "api");
+  };
+  const updated = await deps.wikiLive.runOnClean(row, () => writeTx(deps.db, write));
+  await afterWrite(deps, updated, "live");
   return updated;
 }
