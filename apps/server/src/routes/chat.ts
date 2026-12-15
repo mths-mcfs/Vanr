@@ -56,6 +56,7 @@ const { channels, channelMemberships, members, users, messages, emojiReactions, 
 
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 export const MAX_BODY = 20_000;
+const ID_CHUNK = 10_000;
 const topic = z.string().trim().max(250);
 const channelNameInput = z
   .string()
@@ -71,27 +72,29 @@ const memberTarget = z.union([
 async function unreadByChannel(db: Db, userId: string, channelIds: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (channelIds.length === 0) return out;
-  const rows = await db
-    .select({ channelId: messages.channelId, n: count() })
-    .from(messages)
-    .innerJoin(
-      channelMemberships,
-      and(
-        eq(channelMemberships.channelId, messages.channelId),
-        eq(channelMemberships.memberType, "person"),
-        eq(channelMemberships.memberId, userId),
-      ),
-    )
-    .where(
-      and(
-        inArray(messages.channelId, channelIds),
-        isNull(messages.threadId),
-        or(ne(messages.authorKind, "person"), ne(messages.authorId, userId)),
-        or(isNull(channelMemberships.lastReadAt), gt(messages.createdAt, channelMemberships.lastReadAt)),
-      ),
-    )
-    .groupBy(messages.channelId);
-  for (const r of rows) out.set(r.channelId, r.n);
+  for (let i = 0; i < channelIds.length; i += ID_CHUNK) {
+    const rows = await db
+      .select({ channelId: messages.channelId, n: count() })
+      .from(messages)
+      .innerJoin(
+        channelMemberships,
+        and(
+          eq(channelMemberships.channelId, messages.channelId),
+          eq(channelMemberships.memberType, "person"),
+          eq(channelMemberships.memberId, userId),
+        ),
+      )
+      .where(
+        and(
+          inArray(messages.channelId, channelIds.slice(i, i + ID_CHUNK)),
+          isNull(messages.threadId),
+          or(ne(messages.authorKind, "person"), ne(messages.authorId, userId)),
+          or(isNull(channelMemberships.lastReadAt), gt(messages.createdAt, channelMemberships.lastReadAt)),
+        ),
+      )
+      .groupBy(messages.channelId);
+    for (const r of rows) out.set(r.channelId, r.n);
+  }
   return out;
 }
 
@@ -250,23 +253,60 @@ async function reactionsOf(db: Db, messageId: string): Promise<ReactionCount[]> 
   return (await reactionsFor(db, [messageId])).get(messageId) ?? [];
 }
 
-async function dmPartner(db: Db, channelId: string, userId: string): Promise<DirectMessage["with"]> {
-  const rows = await db
-    .select({ type: channelMemberships.memberType, id: channelMemberships.memberId, name: users.name })
-    .from(channelMemberships)
-    .leftJoin(
-      users,
-      and(eq(channelMemberships.memberType, "person"), eq(users.id, channelMemberships.memberId)),
-    )
-    .where(eq(channelMemberships.channelId, channelId));
-  // A DM with oneself has a single row.
-  const other = rows.find((r) => !(r.type === "person" && r.id === userId)) ?? rows[0];
-  if (!other) return { type: "person", id: userId, name: "" };
-  if (other.type === "agent") {
-    const info = await agentNames(db, [other.id]);
-    return { type: "agent", id: other.id, name: info.get(other.id)?.name ?? "" };
+async function dmPartners(
+  db: Db,
+  channelIds: string[],
+  userId: string,
+): Promise<Map<string, DirectMessage["with"]>> {
+  const out = new Map<string, DirectMessage["with"]>();
+  if (channelIds.length === 0) return out;
+  const byChannel = new Map<string, { type: "person" | "agent"; id: string; name: string | null }[]>();
+  for (let i = 0; i < channelIds.length; i += ID_CHUNK) {
+    const rows = await db
+      .select({
+        channelId: channelMemberships.channelId,
+        type: channelMemberships.memberType,
+        id: channelMemberships.memberId,
+        name: users.name,
+      })
+      .from(channelMemberships)
+      .leftJoin(
+        users,
+        and(eq(channelMemberships.memberType, "person"), eq(users.id, channelMemberships.memberId)),
+      )
+      .where(inArray(channelMemberships.channelId, channelIds.slice(i, i + ID_CHUNK)));
+    for (const r of rows) {
+      let list = byChannel.get(r.channelId);
+      if (!list) {
+        list = [];
+        byChannel.set(r.channelId, list);
+      }
+      list.push(r);
+    }
   }
-  return { type: "person", id: other.id, name: other.name ?? "" };
+  const picked = new Map<string, { type: "person" | "agent"; id: string; name: string | null } | undefined>();
+  const agentIds = new Set<string>();
+  for (const channelId of channelIds) {
+    const list = byChannel.get(channelId) ?? [];
+    // A DM with oneself has a single row.
+    const other = list.find((r) => !(r.type === "person" && r.id === userId)) ?? list[0];
+    picked.set(channelId, other);
+    if (other?.type === "agent") agentIds.add(other.id);
+  }
+  const agentInfo = new Map<string, { name: string; handle: string }>();
+  const uniqueAgents = [...agentIds];
+  for (let i = 0; i < uniqueAgents.length; i += ID_CHUNK) {
+    const chunk = await agentNames(db, uniqueAgents.slice(i, i + ID_CHUNK));
+    for (const [id, info] of chunk) agentInfo.set(id, info);
+  }
+  for (const channelId of channelIds) {
+    const other = picked.get(channelId);
+    if (!other) out.set(channelId, { type: "person", id: userId, name: "" });
+    else if (other.type === "agent")
+      out.set(channelId, { type: "agent", id: other.id, name: agentInfo.get(other.id)?.name ?? "" });
+    else out.set(channelId, { type: "person", id: other.id, name: other.name ?? "" });
+  }
+  return out;
 }
 
 /** The workspace's owners only (archived channels are theirs to see and bring back). */
@@ -794,19 +834,14 @@ export function registerChat(app: Hono<AppEnv>) {
       )
       .where(and(eq(channels.workspaceId, me.workspaceId), eq(channels.kind, "dm")))
       .orderBy(asc(channels.createdAt));
-    const unread = await unreadByChannel(
-      db,
-      me.userId,
-      rows.map((r) => r.id),
-    );
-    const dms: DirectMessage[] = [];
-    for (const r of rows) {
-      dms.push({
-        channelId: r.id,
-        with: await dmPartner(db, r.id, me.userId),
-        unread: unread.get(r.id) ?? 0,
-      });
-    }
+    const channelIds = rows.map((r) => r.id);
+    const unread = await unreadByChannel(db, me.userId, channelIds);
+    const partners = await dmPartners(db, channelIds, me.userId);
+    const dms: DirectMessage[] = rows.map((r) => ({
+      channelId: r.id,
+      with: partners.get(r.id) ?? { type: "person", id: me.userId, name: "" },
+      unread: unread.get(r.id) ?? 0,
+    }));
     return c.json({ dms });
   });
 

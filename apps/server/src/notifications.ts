@@ -33,6 +33,7 @@ const MENTION_KINDS: readonly NotificationKind[] = ["mention", "dm"];
 const MAX_ACTORS = 5;
 /** The messages a grouped notice already counted (`once`), kept in its source apart from the latest one. */
 const MAX_COUNTED = 50;
+const ID_CHUNK = 10_000;
 const countedOf = (source: Record<string, unknown>): string[] =>
   Array.isArray(source.counted) ? source.counted.filter((id): id is string => typeof id === "string") : [];
 
@@ -511,7 +512,7 @@ export async function reclassify(
       ),
     )
     .limit(5000);
-  const changed: Row[] = [];
+  const groups = new Map<string, { tab: Row["tab"]; ruleId: string | null; ids: string[] }>();
   for (const row of rows) {
     const c = classify(
       {
@@ -525,12 +526,24 @@ export async function reclassify(
       settings.rules,
     );
     if (c.tab === row.tab && c.ruleId === row.ruleId) continue;
-    const [updated] = await deps.db
-      .update(notifications)
-      .set({ tab: c.tab, ruleId: c.ruleId })
-      .where(eq(notifications.id, row.id))
-      .returning();
-    if (updated) changed.push(updated);
+    const key = c.ruleId === null ? `${c.tab}\0` : `${c.tab}\x01${c.ruleId}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { tab: c.tab, ruleId: c.ruleId, ids: [] };
+      groups.set(key, group);
+    }
+    group.ids.push(row.id);
+  }
+  const changed: Row[] = [];
+  for (const group of groups.values()) {
+    for (let i = 0; i < group.ids.length; i += ID_CHUNK) {
+      const updated = await deps.db
+        .update(notifications)
+        .set({ tab: group.tab, ruleId: group.ruleId })
+        .where(inArray(notifications.id, group.ids.slice(i, i + ID_CHUNK)))
+        .returning();
+      changed.push(...updated);
+    }
   }
   await publishNotifications(deps, changed);
   return changed.length;

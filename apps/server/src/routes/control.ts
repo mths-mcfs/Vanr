@@ -60,6 +60,7 @@ const rememberedEntry = (at: Date, name: string, label: string) =>
 const {
   agents,
   approvals,
+  channels,
   members,
   proposals,
   questions,
@@ -69,6 +70,8 @@ const {
   runs,
   workspaces,
 } = schema;
+
+const ID_CHUNK = 10_000;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -162,6 +165,29 @@ async function sectorsOfMember(db: Db, me: WorkspaceMember): Promise<Set<string>
   return new Set(rows.map((r) => r.sectorId));
 }
 
+async function readableChannelSet(
+  db: Db,
+  me: WorkspaceMember,
+  channelIds: Iterable<string>,
+): Promise<Set<string>> {
+  const unique = [...new Set(channelIds)];
+  const out = new Set<string>();
+  if (unique.length === 0) return out;
+  for (let i = 0; i < unique.length; i += ID_CHUNK) {
+    const found = await db
+      .select({ id: channels.id })
+      .from(channels)
+      .where(
+        and(
+          inArray(channels.id, unique.slice(i, i + ID_CHUNK)),
+          sql`${channels.id} in ${readableChannelsSql(me)}`,
+        ),
+      );
+    for (const r of found) out.add(r.id);
+  }
+  return out;
+}
+
 /**
  * Whoever doesn't decide only sees approvals of conversations they can read. One asked outside any conversation for a
  * sector is the sector's: its members and leads and workspace admins see it, not the whole workspace.
@@ -172,8 +198,18 @@ async function visibleApprovals(
   rows: { sectorId: string | null }[],
   list: Approval[],
 ): Promise<Approval[]> {
-  const readable = new Map<string, boolean>();
-  const mySectors = can(me.role, "configure") ? null : await sectorsOfMember(db, me);
+  const channelIds = new Set<string>();
+  let needsSectors = false;
+  for (const [i, a] of list.entries()) {
+    if (a.ownerUserId === me.userId || a.decidable) continue;
+    if (!a.channelId) {
+      if ((rows[i]?.sectorId ?? null) !== null) needsSectors = true;
+      continue;
+    }
+    channelIds.add(a.channelId);
+  }
+  const mySectors = needsSectors && !can(me.role, "configure") ? await sectorsOfMember(db, me) : null;
+  const readable = await readableChannelSet(db, me, channelIds);
   const out: Approval[] = [];
   for (const [i, a] of list.entries()) {
     if (a.ownerUserId === me.userId || a.decidable) {
@@ -185,16 +221,7 @@ async function visibleApprovals(
       if (sectorId === null || mySectors === null || mySectors.has(sectorId)) out.push(a);
       continue;
     }
-    let ok = readable.get(a.channelId);
-    if (ok === undefined) {
-      ok = await canReadChannel(db, {
-        workspaceId: me.workspaceId,
-        userId: me.userId,
-        channelId: a.channelId,
-      });
-      readable.set(a.channelId, ok);
-    }
-    if (ok) out.push(a);
+    if (readable.has(a.channelId)) out.push(a);
   }
   return out;
 }
@@ -210,20 +237,19 @@ async function visibleProposals(
   at: Date,
 ): Promise<Proposal[]> {
   const views = await proposalsView(db, me, rows, at);
-  const readable = new Map<string, boolean>();
+  const channelIds = new Set<string>();
+  for (const [i, p] of views.entries()) {
+    const channelId = rows[i]?.channelId;
+    if (!channelId || p.decidable || p.canUndo || p.decidedBy === me.userId) continue;
+    channelIds.add(channelId);
+  }
+  const readable = await readableChannelSet(db, me, channelIds);
   const out: Proposal[] = [];
   for (const [i, p] of views.entries()) {
     const channelId = rows[i]?.channelId;
-    if (!channelId || p.decidable || p.canUndo || p.decidedBy === me.userId) {
+    if (!channelId || p.decidable || p.canUndo || p.decidedBy === me.userId || readable.has(channelId)) {
       out.push(p);
-      continue;
     }
-    let ok = readable.get(channelId);
-    if (ok === undefined) {
-      ok = await canReadChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
-      readable.set(channelId, ok);
-    }
-    if (ok) out.push(p);
   }
   return out;
 }
