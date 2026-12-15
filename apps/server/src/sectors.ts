@@ -35,7 +35,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { slugify } from "@vanr/engine/text";
 import { type BudgetScope, periodKey } from "@vanr/engine/usage";
-import { and, asc, eq, inArray, isNull, ne, type SQL } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lt, ne, type SQL, sql } from "drizzle-orm";
 import type { WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
 import { conflict, forbidden, HttpError, notFound } from "./http";
@@ -47,7 +47,8 @@ import {
 } from "./integrations/access";
 import { estimateMicros, sectorMonth } from "./usage-ledger";
 
-const { sectors, sectorMembers, sectorGrants } = schema;
+const { sectors, sectorMembers, sectorGrants, usageLines, usageReservations, usageReservationScopes } =
+  schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -711,29 +712,103 @@ export async function sectorUses(
 
 // ---- Budget port ----
 
-/**
- * The sector's month: spend and holds read in one statement (one snapshot, so a settle in between never shows the
- * same money as neither), compared in whole micros the way `reserve` compares them.
- */
-export function sectorBudget(db: Db): SectorBudgetPort {
-  const month = async (workspaceId: string, sectorId: string, at: Date) => {
-    const sector = await sectorIn(db, workspaceId, sectorId);
-    if (!sector) throw sectorNotFound();
-    const { spent, reserved } = await sectorMonth(db, sector.id, at);
-    const limit = sector.budgetPerMonthUsd === null ? null : Math.round(sector.budgetPerMonthUsd * 1_000_000);
-    const status: SectorBudgetStatus = {
+export interface BatchSectorBudgetPort extends SectorBudgetPort {
+  statuses?(input: {
+    workspaceId: string;
+    sectorIds: readonly string[];
+    at: Date;
+  }): Promise<Map<string, SectorBudgetStatus>>;
+}
+
+const toBudgetStatus = (
+  sector: Pick<SectorRow, "id" | "status" | "archivedAt" | "budgetPerMonthUsd">,
+  spent: number,
+  reserved: number,
+  period: string,
+): { status: SectorBudgetStatus; used: number; limit: number | null } => {
+  const limit = sector.budgetPerMonthUsd === null ? null : Math.round(sector.budgetPerMonthUsd * 1_000_000);
+  return {
+    status: {
       limitUsd: sector.budgetPerMonthUsd,
       paused: sectorStopped(sector),
-      period: periodKey({ period: "month" }, at),
+      period,
       remainingUsd: limit === null ? null : Math.max(0, limit - spent - reserved) / 1_000_000,
       reservedUsd: reserved / 1_000_000,
       sectorId: sector.id,
       spentUsd: spent / 1_000_000,
-    };
-    return { status, used: spent + reserved, limit };
+    },
+    used: spent + reserved,
+    limit,
+  };
+};
+
+/**
+ * The sector's month: spend and holds read in one statement (one snapshot, so a settle in between never shows the
+ * same money as neither), compared in whole micros the way `reserve` compares them.
+ */
+export function sectorBudget(db: Db): BatchSectorBudgetPort {
+  const month = async (workspaceId: string, sectorId: string, at: Date) => {
+    const sector = await sectorIn(db, workspaceId, sectorId);
+    if (!sector) throw sectorNotFound();
+    const { spent, reserved } = await sectorMonth(db, sector.id, at);
+    return toBudgetStatus(sector, spent, reserved, periodKey({ period: "month" }, at));
   };
   return {
     status: async ({ workspaceId, sectorId, at }) => (await month(workspaceId, sectorId, at)).status,
+    async statuses({ workspaceId, sectorIds, at }): Promise<Map<string, SectorBudgetStatus>> {
+      const ids = [...new Set(sectorIds)];
+      if (ids.length === 0) return new Map();
+      const start = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1));
+      const end = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1));
+      const scopes = ids.map((id) => `sector:${id}`);
+      const spent = db
+        .select({
+          sectorId: usageLines.sectorId,
+          total: sql<number | string | null>`sum(${usageLines.costMicros})`.as("spent_micros"),
+        })
+        .from(usageLines)
+        .where(and(inArray(usageLines.sectorId, ids), gte(usageLines.at, start), lt(usageLines.at, end)))
+        .groupBy(usageLines.sectorId)
+        .as("spent");
+      const reserved = db
+        .select({
+          scope: usageReservationScopes.scope,
+          total: sql<number | string | null>`sum(${usageReservations.estimateMicros})`.as("reserved_micros"),
+        })
+        .from(usageReservationScopes)
+        .innerJoin(usageReservations, eq(usageReservations.id, usageReservationScopes.reservationId))
+        .where(
+          and(
+            inArray(usageReservationScopes.scope, scopes),
+            eq(usageReservations.status, "open"),
+            gt(usageReservations.expiresAt, at),
+          ),
+        )
+        .groupBy(usageReservationScopes.scope)
+        .as("reserved");
+      const rows = await db
+        .select({
+          id: sectors.id,
+          status: sectors.status,
+          archivedAt: sectors.archivedAt,
+          budgetPerMonthUsd: sectors.budgetPerMonthUsd,
+          spent: spent.total,
+          reserved: reserved.total,
+        })
+        .from(sectors)
+        .leftJoin(spent, eq(spent.sectorId, sectors.id))
+        .leftJoin(reserved, eq(reserved.scope, sql`'sector:' || ${sectors.id}`))
+        .where(and(eq(sectors.workspaceId, workspaceId), inArray(sectors.id, ids)));
+      const period = periodKey({ period: "month" }, at);
+      const out = new Map<string, SectorBudgetStatus>();
+      for (const sector of rows) {
+        out.set(
+          sector.id,
+          toBudgetStatus(sector, Number(sector.spent ?? 0), Number(sector.reserved ?? 0), period).status,
+        );
+      }
+      return out;
+    },
     async check({ workspaceId, sectorId, estimateUsd, at }): Promise<SectorBudgetCheck> {
       if (!Number.isFinite(estimateUsd) || estimateUsd < 0)
         throw new RangeError(`estimateUsd must be a finite number of at least 0 (got ${estimateUsd})`);
