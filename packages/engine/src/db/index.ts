@@ -35,6 +35,33 @@ function once(fn: () => Promise<void>): () => Promise<void> {
   };
 }
 
+let memorySnapshot: Promise<Blob | File> | null = null;
+
+async function buildMemorySnapshot(): Promise<Blob | File> {
+  const seed = new PGlite({ extensions: { pg_trgm } });
+  try {
+    await migratePglite(drizzlePglite({ client: seed, schema }), { migrationsFolder: MIGRATIONS_DIR });
+    return await seed.dumpDataDir("none");
+  } finally {
+    try {
+      if (!seed.closed) await seed.close();
+    } catch {
+      // Seed cleanup failed; keep the seed outcome.
+    }
+  }
+}
+
+function getMemorySnapshot(): Promise<Blob | File> {
+  if (!memorySnapshot) {
+    const pending = buildMemorySnapshot().catch((e) => {
+      if (memorySnapshot === pending) memorySnapshot = null;
+      throw e;
+    });
+    memorySnapshot = pending;
+  }
+  return memorySnapshot;
+}
+
 /**
  * Opens the database and applies the migrations: a real Postgres when there is a URL, otherwise
  * PGlite (Postgres compiled to WASM) in a directory or in memory, for development and tests.
@@ -58,9 +85,17 @@ export async function openDb(target: DbTarget): Promise<OpenDb> {
   const release = target.dataDir ? lockDataDir(target.dataDir) : () => {};
   let client: PGlite | null = null;
   try {
-    client = target.dataDir ? new PGlite(target.dataDir, { extensions }) : new PGlite({ extensions });
+    if (target.dataDir === null) {
+      const loadDataDir = await getMemorySnapshot();
+      client = new PGlite({ extensions, loadDataDir, relaxedDurability: true });
+      await client.waitReady;
+    } else {
+      client = target.dataDir ? new PGlite(target.dataDir, { extensions }) : new PGlite({ extensions });
+    }
     const db = drizzlePglite({ client, schema });
-    await migratePglite(db, { migrationsFolder: MIGRATIONS_DIR });
+    if (target.dataDir !== null) {
+      await migratePglite(db, { migrationsFolder: MIGRATIONS_DIR });
+    }
     const opened = client;
     const close = once(async () => {
       try {
