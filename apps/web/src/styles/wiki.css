@@ -248,8 +248,11 @@
 
   .wiki-page__actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: var(--vr-space-2);
+    max-width: 100%;
     margin-inline-start: auto;
   }
 

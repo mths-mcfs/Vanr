@@ -31,12 +31,16 @@ function Composer({
   label,
   submit,
   busy,
+  value,
+  onChange,
   onSubmit,
   onCancel,
 }: {
   label: string;
   submit: string;
   busy: boolean;
+  value?: string;
+  onChange?: (next: string) => void;
   /**
    * Sends the text; `sent` empties the field, so a failed send keeps what was written. The field can't
    * be changed while its text is on the way, so nothing typed then is lost when the form closes.
@@ -45,7 +49,9 @@ function Composer({
   onCancel?: () => void;
 }) {
   const t = useMessages("wiki");
-  const [body, setBody] = useState("");
+  const [localBody, setLocalBody] = useState("");
+  const body = value ?? localBody;
+  const setBody = onChange ?? setLocalBody;
   // This form's text is the one on its way (`busy` is the page's, shared by every form).
   const [sending, setSending] = useState(false);
   useEffect(() => {
@@ -256,9 +262,26 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
   const reopen = useApiMutation("reopenWikiAnnotation", { invalidates: () => refetch, ...settled });
   const remove = useApiMutation("deleteWikiAnnotation", { invalidates: () => refetch, ...settled });
   const [replying, setReplying] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Readonly<Record<string, string>>>({});
+  const setReplyDraft = (threadId: string, next: string) =>
+    setReplyDrafts((prev) => {
+      if (next === "") {
+        if (!(threadId in prev)) return prev;
+        const { [threadId]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [threadId]: next };
+    });
 
   const comments = notes.data?.comments ?? [];
   const threads = comments.filter((each) => each.parentId === null);
+  const threadIds = new Set(threads.map((each) => each.id));
+  const lostDrafts =
+    notes.data === undefined
+      ? []
+      : Object.entries(replyDrafts).filter(
+          ([threadId, text]) => text.trim() !== "" && !threadIds.has(threadId),
+        );
   const repliesOf = (root: WikiComment) => comments.filter((each) => each.parentId === root.id);
   const proposals = notes.data?.proposals ?? [];
   const pending = proposals.filter((proposal) => proposal.status === "pending");
@@ -349,6 +372,39 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
             {describe(failure)}
           </Callout>
         )}
+        {lostDrafts.map(([threadId, text]) => (
+          <Callout
+            key={threadId}
+            tone="warning"
+            role="status"
+            title={t("comments.deletedDraftTitle")}
+            actions={
+              <>
+                <Button
+                  size="sm"
+                  variant="quiet"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(text).catch(() => undefined);
+                  }}
+                >
+                  {t("comments.copyDraft")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setReplyDraft(threadId, "");
+                    setReplying((open) => (open === threadId ? null : open));
+                  }}
+                >
+                  {t("comments.discardDraft")}
+                </Button>
+              </>
+            }
+          >
+            <p className="wiki-notes__body">{text}</p>
+          </Callout>
+        ))}
         {draft !== null && (
           <div className="wiki-notes__thread" key={`${draft.position ?? ""}:${draft.quote}`}>
             <blockquote className="wiki-notes__quote">{draft.quote}</blockquote>
@@ -456,7 +512,12 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
                     label={t("comments.replyTo", { who: name(thread.author) })}
                     submit={t("comments.send")}
                     busy={comment.isPending}
-                    onCancel={() => setReplying(null)}
+                    value={replyDrafts[thread.id] ?? ""}
+                    onChange={(next) => setReplyDraft(thread.id, next)}
+                    onCancel={() => {
+                      setReplying(null);
+                      setReplyDraft(thread.id, "");
+                    }}
                     onSubmit={(body, sent) =>
                       comment.mutate(
                         { workspaceId, pageId: page.slug, body: { body, parentId: thread.id } },

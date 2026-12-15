@@ -7,7 +7,7 @@ import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Button, Group, Icon, Row, SwitchRow } from "@vanr/ui";
 import { ArrowLeft, X } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useLayoutEffect, useRef } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { ActorFace, useActorName } from "../shared.tsx";
@@ -35,11 +35,14 @@ const OPEN_POPUP = [
   "dialog[open]",
 ].join(", ");
 const OPEN_DIALOG = '[role="dialog"]:not([hidden]):not([data-state="closed"])';
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function AboutDrawer({
   view,
   title,
   holdOpen,
+  returnFocusTo,
   onBack,
   onClose,
   children,
@@ -49,6 +52,8 @@ export function AboutDrawer({
   title: string;
   /** A save under way that must finish here (who reads the page): the drawer does not close meanwhile. */
   holdOpen: boolean;
+  /** Fallback focus target when the element that opened the panel (e.g. a menu item) unmounted. */
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onBack: () => void;
   onClose: () => void;
   children: ReactNode;
@@ -56,7 +61,63 @@ export function AboutDrawer({
   const t = useMessages("wiki");
   const common = useMessages("common");
   const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<Element | null>(null);
+  const fallbackRef = useRef(returnFocusTo);
+  fallbackRef.current = returnFocusTo;
   const titleId = useId();
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (panel === null) return;
+    if (!panel.contains(document.activeElement)) {
+      openerRef.current = document.activeElement;
+    }
+    const focusPanel = () => {
+      const target = panel.querySelector<HTMLElement>(FOCUSABLE) ?? closeRef.current ?? panel;
+      target.focus();
+    };
+    focusPanel();
+    const timer = setTimeout(() => {
+      const active = document.activeElement;
+      if (
+        panel.isConnected &&
+        (active === null || active === document.body || active === document.documentElement)
+      ) {
+        focusPanel();
+      }
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      const active = document.activeElement;
+      if (
+        !(
+          active === null ||
+          active === document.body ||
+          active === document.documentElement ||
+          panel.contains(active)
+        )
+      )
+        return;
+      const opener = openerRef.current;
+      const fallback = fallbackRef.current?.current ?? null;
+      const validOpener =
+        opener instanceof HTMLElement &&
+        opener.isConnected &&
+        opener !== document.body &&
+        opener !== document.documentElement &&
+        opener.closest('[role="menu"]') === null;
+      const restore = validOpener
+        ? opener
+        : fallback instanceof HTMLElement && fallback.isConnected
+          ? fallback
+          : null;
+      if (restore === null) return;
+      queueMicrotask(() => {
+        if (!panel.isConnected && restore.isConnected) restore.focus();
+      });
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -99,6 +160,7 @@ export function AboutDrawer({
           {title}
         </h2>
         <Button
+          ref={closeRef}
           size="sm"
           variant="ghost"
           icon={<Icon icon={X} />}

@@ -298,13 +298,41 @@ test("publishing stays clickable beside the wide history panel at 820x900 and 12
   const reader = await seedUser({ joins: { by: owner, role: "member" } });
   const ownerApi = await apiAs(owner);
   const readerApi = await apiAs(reader);
-  const title = "Shift handoff";
-  const created = await ok<{ slug: string }>(
-    await ownerApi.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages`, {
-      data: { title, body: "Check the boiler." },
+  const title = "Shift discount cap";
+  const created = await createPolicy(ownerApi, owner, title, "The maximum discount is 10%.");
+  const promoted = await ok<{ outcome: string }>(
+    await ownerApi.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${created.slug}/promote`, {
+      data: { parentVersion: created.version },
     }),
-    "create page",
+    "promote target policy",
   );
+  expect(promoted.outcome).toBe("promoted");
+  const conflictingDraft = await createPolicy(
+    ownerApi,
+    owner,
+    "Summer discount draft",
+    "The maximum discount is 20%.",
+  );
+  const proposed = await ok<{ outcome: string }>(
+    await ownerApi.post(
+      `/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${conflictingDraft.slug}/promote`,
+      {
+        data: {
+          parentVersion: conflictingDraft.version,
+          resolution: "propose",
+          proposals: [
+            {
+              slug: created.slug,
+              note: "Raise cap for summer",
+              edits: [{ oldStr: "10%", newStr: "20%" }],
+            },
+          ],
+        },
+      },
+    ),
+    "propose change on target policy",
+  );
+  expect(proposed.outcome).toBe("proposed");
   await signIn(owner);
 
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -317,22 +345,34 @@ test("publishing stays clickable beside the wide history panel at 820x900 and 12
   const publishWithWidePanel = async (width: number, height: number, addition: string, version: number) => {
     await page.setViewportSize({ width, height });
     await expect(history).toBeVisible();
-    await editor.click();
-    await page.keyboard.press("Control+End");
+    await editor.locator("p").first().click();
+    await page.keyboard.press("End");
     await page.keyboard.type(addition);
+    const proposalsButton = page.getByRole("button", { name: t("wiki", "proposals.title", { count: 1 }) });
     const publishButton = page.getByRole("button", { name: t("wiki", "draft.publish"), exact: true });
+    const actionsButton = page.getByRole("button", { name: t("wiki", "page.actions") });
+    await expect(proposalsButton).toBeVisible();
     await expect(publishButton).toBeVisible();
-    const [publishBox, historyBox] = [await publishButton.boundingBox(), await history.boundingBox()];
-    if (publishBox === null || historyBox === null) throw new Error("publish or history is not on screen");
+    await expect(actionsButton).toBeVisible();
+    const [proposalsBox, publishBox, actionsBox, historyBox] = await Promise.all([
+      proposalsButton.boundingBox(),
+      publishButton.boundingBox(),
+      actionsButton.boundingBox(),
+      history.boundingBox(),
+    ]);
+    if (proposalsBox === null || publishBox === null || actionsBox === null || historyBox === null)
+      throw new Error("toolbar actions or history panel are not on screen");
+    expect(proposalsBox.x + proposalsBox.width).toBeLessThanOrEqual(historyBox.x);
     expect(publishBox.x + publishBox.width).toBeLessThanOrEqual(historyBox.x);
+    expect(actionsBox.x + actionsBox.width).toBeLessThanOrEqual(historyBox.x);
     await publishButton.click();
     await expect(
       page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version }) }),
     ).toBeVisible();
   };
 
-  await publishWithWidePanel(1280, 800, " Check the valves.", 2);
-  await publishWithWidePanel(820, 900, " Log the temperature.", 3);
+  await publishWithWidePanel(1280, 800, " Applies to all orders.", 3);
+  await publishWithWidePanel(820, 900, " Reviewed weekly.", 4);
 
   // Lock the page so the second session connects strictly read-only, then prove live comment sync.
   await ok(
@@ -350,7 +390,7 @@ test("publishing stays clickable beside the wide history panel at 820x900 and 12
     const readerPage = await readerContext.newPage();
     await readerPage.goto(`/workspace/${owner.workspace.id}/wiki/${created.slug}?about=notes`);
     await expect(
-      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 3 }) }),
+      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 4 }) }),
     ).toBeVisible();
     const readerNotes = readerPage.getByRole("dialog", { name: t("wiki", "about.notes") });
     await expect(readerNotes.getByText(t("wiki", "comments.empty"))).toBeVisible();

@@ -548,7 +548,7 @@ export function registerChat(app: Hono<AppEnv>) {
 
   const removeMember = async (c: Ctx, type: "person" | "agent", id: string) => {
     const me = requireMember(c);
-    const { db, hub, now } = c.get("deps");
+    const { db, hub, now, wikiLive } = c.get("deps");
     const channelId = param(c, "channelId");
     const { channel } = await readableChannel(db, {
       workspaceId: me.workspaceId,
@@ -572,8 +572,10 @@ export function registerChat(app: Hono<AppEnv>) {
       throw conflict("channel.general", "Everyone stays in #general");
     }
     const removed = await removeChannelMember(db, { channelId: channel.id, member: { type, id }, at: now() });
-    if (removed && type === "person" && channel.visibility === "private")
+    if (removed && type === "person" && channel.visibility === "private") {
       hub.dropUser(me.workspaceId, id, channel.id);
+      await wikiLive.recheckUser(me.workspaceId, id);
+    }
     // A debate of the channel whose round waited on them goes on without them. Also when they were already out (a
     // retry after this failed): it touches only the rounds still waiting on someone who can't read the debate.
     if (type === "person")

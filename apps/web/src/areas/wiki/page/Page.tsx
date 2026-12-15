@@ -153,6 +153,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const openAbout = useCallback((view: AboutView | undefined) => goTo({ about: view }), [goTo]);
   const setMode = (mode: Address["mode"]) => goTo({ mode });
   const sheet = useRef<HTMLElement>(null);
+  const pageRef = useRef<HTMLDivElement>(null);
+  const actionsButtonRef = useRef<HTMLButtonElement>(null);
+  const menuOpenedPanelRef = useRef(false);
+  const [overlayPanel, setOverlayPanel] = useState(false);
   /** Where the selection's tool stands, by the passage, in the reading column. */
   const [pickedAt, setPickedAt] = useState<{ top: number; left: number } | null>(null);
   const onPick = useCallback((next: Picked | null) => {
@@ -212,19 +216,55 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   );
   useDocumentTitle(p?.title ?? t("index.title"));
 
-  const invalidateAnnotations = useCallback(() => {
-    void queries.invalidateQueries({
-      queryKey: prefixKey(client, {
-        method: "getWikiPageAnnotations",
-        args: { workspaceId, pageId: slug },
-      } as KeyPrefix),
-    });
+  const invalidateAnnotations = useCallback(async () => {
+    const queryKey = prefixKey(client, {
+      method: "getWikiPageAnnotations",
+      args: { workspaceId, pageId: slug },
+    } as KeyPrefix);
+    const pendingInitial = queries
+      .getQueryCache()
+      .findAll({ queryKey })
+      .filter((q) => q.state.fetchStatus === "fetching" && (q.state.data === undefined || !q.isActive()));
+    if (pendingInitial.length > 0) {
+      await Promise.all(
+        pendingInitial.map((q) =>
+          queries.cancelQueries({ queryKey: q.queryKey, exact: true }, { revert: true }),
+        ),
+      );
+    }
+    await queries.invalidateQueries({ queryKey });
   }, [client, queries, slug, workspaceId]);
+
+  const hasPage = p !== undefined;
+  useEffect(() => {
+    if (!hasPage) return;
+    const el = pageRef.current;
+    if (el === null) return;
+    const thresholdPx = () => {
+      const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      return (Number.isFinite(rootPx) && rootPx > 0 ? rootPx : 16) * 40;
+    };
+    const update = (width: number) => {
+      if (width > 0) {
+        setOverlayPanel(width < thresholdPx());
+      } else if (typeof window.matchMedia === "function") {
+        setOverlayPanel(window.matchMedia("(max-width: 39.999rem)").matches);
+      }
+    };
+    update(el.clientWidth);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? el.clientWidth;
+      update(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasPage]);
 
   const onEvent = useCallback(
     (event: LiveEvent) => {
       if (event.type === "annotations_changed" || event.type === "synced") {
-        invalidateAnnotations();
+        void invalidateAnnotations();
         return;
       }
       if (event.type === "conflict") setConflict(event.version);
@@ -694,12 +734,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
 
   return (
     <div
+      ref={pageRef}
       className="wiki-page"
       data-drawer={
         view === undefined ? undefined : view === "history" || view === "promotion" ? "wide" : "narrow"
       }
     >
-      <div className="wiki-page__main">
+      <div className="wiki-page__main" inert={view !== undefined && overlayPanel}>
         <header className="wiki-page__bar">
           <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
             <AppLink route="wiki" params={{ workspaceId }}>
@@ -774,20 +815,47 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             <Menu>
               <MenuTrigger asChild>
                 <Button
+                  ref={actionsButtonRef}
                   variant="ghost"
                   icon={<Icon icon={MoreHorizontal} />}
                   aria-label={t("page.actions")}
                 />
               </MenuTrigger>
-              <MenuContent align="end">
-                <MenuItem icon={<Icon icon={Info} />} onSelect={() => openAbout("page")}>
+              <MenuContent
+                align="end"
+                onCloseAutoFocus={(event) => {
+                  if (menuOpenedPanelRef.current) {
+                    menuOpenedPanelRef.current = false;
+                    event.preventDefault();
+                  }
+                }}
+              >
+                <MenuItem
+                  icon={<Icon icon={Info} />}
+                  onSelect={() => {
+                    menuOpenedPanelRef.current = true;
+                    openAbout("page");
+                  }}
+                >
                   {t("side.label")}
                 </MenuItem>
-                <MenuItem icon={<Icon icon={History} />} onSelect={() => openAbout("history")}>
+                <MenuItem
+                  icon={<Icon icon={History} />}
+                  onSelect={() => {
+                    menuOpenedPanelRef.current = true;
+                    openAbout("history");
+                  }}
+                >
                   {t("page.history")}
                 </MenuItem>
                 {p.accessEditable && !denied && (
-                  <MenuItem icon={<Icon icon={Users} />} onSelect={() => openAbout("access")}>
+                  <MenuItem
+                    icon={<Icon icon={Users} />}
+                    onSelect={() => {
+                      menuOpenedPanelRef.current = true;
+                      openAbout("access");
+                    }}
+                  >
                     {t("access.open")}
                   </MenuItem>
                 )}
@@ -987,6 +1055,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           view={view}
           title={aboutTitle(view)}
           holdOpen={restricting}
+          returnFocusTo={actionsButtonRef}
           onBack={() => openAbout("page")}
           onClose={() => openAbout(undefined)}
         >

@@ -780,4 +780,45 @@ describe("live annotation notifications (#111)", () => {
     ro.close();
     outsider.close();
   });
+
+  test("removing a person from a private channel closes their live wiki socket immediately before annotations_changed can reach them", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const createdCh = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "private-wiki-room",
+      visibility: "private",
+    });
+    expect(createdCh.status).toBe(201);
+    const { id: channelId } = (await createdCh.json()) as { id: string };
+    const added = await ana.browser.json(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members`,
+      "POST",
+      { userId: beto.user.id },
+    );
+    expect(added.status).toBe(204);
+
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Private channel notes",
+      body: "Channel-only doc.",
+    });
+    const scoped = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "channel",
+      channelId,
+    });
+    const b = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+    await b.synced;
+
+    const removed = await ana.browser.fetch(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+      { method: "DELETE" },
+    );
+    expect(removed.status).toBe(204);
+    await until(() => b.closeCodes.includes(4403));
+
+    await ana.api.wiki.createWikiPageComment(workspaceId, scoped.slug, {
+      body: "After eviction",
+    });
+    await Bun.sleep(100);
+    expect(b.stateless.filter((e) => e.type === "annotations_changed")).toEqual([]);
+    b.close();
+  });
 });
