@@ -1253,4 +1253,72 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       { source_id: "pub-embed", ordinal: 0, embed_state: "done" },
     ]);
   });
+
+  test.each(["cloud", "local"] as const)(
+    "S1: embedPending (%s) batched write-back and concurrent upsertMany never deadlock (40P01) when trigger pauses on z",
+    async (mode) => {
+      const db = await realPostgres();
+      const embedder =
+        mode === "local"
+          ? fakeEmbedder({ model: "local-s1", isLocal: true })
+          : fakeEmbedder({ model: "voyage-4" });
+      const access = {
+        ...worldAccess(world),
+        ...(mode === "cloud"
+          ? { publicChannelSql: (col: ReturnType<typeof sql>) => sql`${col} = 'pub'` }
+          : {}),
+      };
+      const index = new PgSearchIndex(db, { access, embedder });
+      expect(await index.vectorOn()).toBe(true);
+
+      // Seed background done rows so the planner chooses the source_uq index (visiting 'a' before 'z')
+      // while 'z' has a smaller search_chunks.id than 'a'.
+      const bgEntries = Array.from({ length: 400 }, (_, i) => ({
+        source: { kind: "wiki" as const, id: `bg-${String(i).padStart(4, "0")}` },
+        chunks: [chunk({ text: `background item ${i}`, scope: { kind: "channel", channelId: "priv" } })],
+      }));
+      await index.upsertMany(bgEntries);
+      if (mode === "local") {
+        await db.execute(sql`update search_chunks set embed_state = 'none' where source_kind = 'wiki'`);
+      }
+
+      const srcZ: SourceRef = { kind: "db_row", id: "z" };
+      const srcA: SourceRef = { kind: "db_row", id: "a" };
+      await index.upsert(srcZ, [chunk({ text: "before_text_z", scope: { kind: "workspace" } })]);
+      await index.upsert(srcA, [chunk({ text: "before_text_a", scope: { kind: "workspace" } })]);
+      await db.execute(sql`analyze search_chunks`);
+
+      // Pause inside embedPending's batched UPDATE when marking 'z' done to force overlap with upsertMany.
+      await db.execute(sql`
+        create or replace function test_pause_z_embed() returns trigger as $$
+        begin
+          if new.source_id = 'z' and new.embed_state = 'done' then
+            perform pg_sleep(0.35);
+          end if;
+          return new;
+        end;
+        $$ language plpgsql`);
+      await db.execute(sql`
+        create trigger trg_test_pause_z_embed
+        before update on search_chunks
+        for each row execute function test_pause_z_embed()`);
+
+      await Promise.all([db.execute(sql`select 1`), db.execute(sql`select 1`)]);
+      const embedPromise = index.embedPending(64);
+      await Bun.sleep(80);
+      const upsertPromise = index.upsertMany([
+        { source: srcA, chunks: [chunk({ text: "after_text_a", scope: { kind: "workspace" } })] },
+        { source: srcZ, chunks: [chunk({ text: "after_text_z", scope: { kind: "workspace" } })] },
+      ]);
+      const results = await Promise.allSettled([embedPromise, upsertPromise]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+
+      const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+      expect(await index.search(viewer, "before_text_a")).toEqual([]);
+      expect(await index.search(viewer, "before_text_z")).toEqual([]);
+      expect((await index.search(viewer, "after_text_a")).map((h) => h.source.id)).toEqual(["a"]);
+      expect((await index.search(viewer, "after_text_z")).map((h) => h.source.id)).toEqual(["z"]);
+    },
+    15_000,
+  );
 });

@@ -239,6 +239,27 @@ function sourceWhere(sources: readonly SourceRef[]): SQL {
 }
 
 /**
+ * Acquires transaction-scoped advisory locks for deduplicated source keys in strictly ascending
+ * `hashtextextended(key, 0)` order so concurrent `upsert`, `upsertMany`, `remove`, and `embedPending`
+ * write-backs never deadlock.
+ */
+async function lockSourceKeys(tx: Db, rawKeys: readonly string[]): Promise<void> {
+  const keys = [...new Set(rawKeys)];
+  if (!keys.length) return;
+  if (keys.length === 1) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${keys[0]!}, 0))`);
+    return;
+  }
+  await tx.execute(sql`
+    with locked as materialized (
+      select distinct hashtextextended(k, 0) as h
+      from unnest(${textArray(keys)}) as k
+      order by h asc
+    )
+    select pg_advisory_xact_lock(h) from locked`);
+}
+
+/**
  * The query's tsquery: each word (stemmed or exact) and each phrase (exact), all of them (`all`) or any
  * (`any`, for a natural-language question), and no exclusion.
  */
@@ -405,21 +426,12 @@ export class PgSearchIndex implements SearchIndex {
 
     const run = async (tx: Db) => {
       // Coordinate complete replacements, even when sources have no rows yet, in strictly ascending
-      // advisory hash order so concurrent batches `[A, B]` and `[B, A]` or single `upsert`/`remove`
-      // never deadlock.
-      if (preparedSources.length === 1) {
-        const only = preparedSources[0]!;
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${only.key}, 0))`);
-      } else {
-        const lockKeys = preparedSources.map((s) => s.key);
-        await tx.execute(sql`
-          with locked as materialized (
-            select distinct hashtextextended(k, 0) as h
-            from unnest(${textArray(lockKeys)}) as k
-            order by h asc
-          )
-          select pg_advisory_xact_lock(h) from locked`);
-      }
+      // advisory hash order so concurrent batches `[A, B]` and `[B, A]`, single `upsert`/`remove`,
+      // and `embedPending` write-backs never deadlock.
+      await lockSourceKeys(
+        tx,
+        preparedSources.map((s) => s.key),
+      );
       // A replay of sources the index already holds as they are writes nothing: the rows, their ids
       // and their vectors stay.
       const current = rowsOf(
@@ -476,8 +488,14 @@ export class PgSearchIndex implements SearchIndex {
       }
       if (existingChanged.length) {
         await tx.execute(sql`
+          with doomed as materialized (
+            select id from search_chunks
+            where ${sourceWhere(existingChanged.map((s) => s.source))}
+            order by id asc
+            for update
+          )
           delete from search_chunks
-          where ${sourceWhere(existingChanged.map((s) => s.source))}`);
+          where id in (select id from doomed)`);
       }
       const toInsert: {
         source: SourceRef;
@@ -821,7 +839,7 @@ export class PgSearchIndex implements SearchIndex {
               where c.id in (${claimIds}) and c.embed_state = 'working' and not (${cloudEligibleSql})
               returning c.id
             )
-            select c.id, c.title, c.text, c.text_hash, c.scope_kind, c.channel_id
+            select c.id, c.source_kind, c.source_id, c.title, c.text, c.text_hash, c.scope_kind, c.channel_id
             from search_chunks c
             where c.id in (${claimIds}) and c.embed_state = 'working' and ${cloudEligibleSql}`),
         );
@@ -842,7 +860,7 @@ export class PgSearchIndex implements SearchIndex {
         if (!eligible.length) continue;
         const loaded = rowsOf(
           await this.db.execute(sql`
-            select id, title, text, text_hash, scope_kind, channel_id from search_chunks
+            select id, source_kind, source_id, title, text, text_hash, scope_kind, channel_id from search_chunks
             where id in (${sql.join(
               eligible.map((r) => sql`${r.id}`),
               sql`, `,
@@ -895,6 +913,7 @@ export class PgSearchIndex implements SearchIndex {
       });
       const withVec: {
         id: number;
+        sourceKey: string;
         textHash: string;
         scopeKind: string;
         channelId: string | null;
@@ -905,6 +924,7 @@ export class PgSearchIndex implements SearchIndex {
         if (!v) continue;
         withVec.push({
           id: Number(r.id),
+          sourceKey: `${r.source_kind}:${r.source_id}`,
           textHash: String(r.text_hash),
           scopeKind: String(r.scope_kind),
           channelId: r.channel_id ? String(r.channel_id) : null,
@@ -912,40 +932,58 @@ export class PgSearchIndex implements SearchIndex {
         });
       }
       if (!withVec.length) continue;
+      withVec.sort((a, b) => a.id - b.id);
 
       if (cloudEligibleSql) {
         for (let i = 0; i < withVec.length; i += INSERT_BATCH) {
           const slice = withVec.slice(i, i + INSERT_BATCH);
+          const sliceIds = sql.join(
+            slice.map((w) => sql`${w.id}`),
+            sql`, `,
+          );
           const values = sql.join(
             slice.map((w) => sql`(${w.id}::bigint, ${w.textHash}::text, ${w.vec}::halfvec)`),
             sql`, `,
           );
-          const done = rowsOf(
-            await this.db.execute(sql`
-              update search_chunks c
-              set embedding = v.vec,
-                  embedding_model = ${activeKey},
-                  embed_state = 'done',
-                  embed_claimed_at = null
-              from (values ${values}) as v(id, text_hash, vec)
-              where c.id = v.id and c.text_hash = v.text_hash and c.embed_state = 'working'
-                and ${cloudEligibleSql}
-              returning c.id`),
-          );
-          n += done.length;
-          if (done.length < slice.length) {
-            const doneIds = new Set(done.map((r) => Number(r.id)));
-            const missedIds = slice.filter((w) => !doneIds.has(w.id)).map((w) => w.id);
-            if (missedIds.length) {
-              await this.db.execute(sql`
+          n += await this.db.transaction(async (tx) => {
+            await lockSourceKeys(
+              tx,
+              slice.map((w) => w.sourceKey),
+            );
+            const done = rowsOf(
+              await tx.execute(sql`
+                with locked as materialized (
+                  select id from search_chunks
+                  where id in (${sliceIds})
+                  order by id asc
+                  for update
+                )
                 update search_chunks c
-                set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
-                where c.id in (${sql.join(
-                  missedIds.map((id) => sql`${id}`),
-                  sql`, `,
-                )}) and c.embed_state = 'working' and not (${cloudEligibleSql})`);
+                set embedding = v.vec,
+                    embedding_model = ${activeKey},
+                    embed_state = 'done',
+                    embed_claimed_at = null
+                from (values ${values}) as v(id, text_hash, vec)
+                join locked l on l.id = v.id
+                where c.id = l.id and c.text_hash = v.text_hash and c.embed_state = 'working'
+                  and ${cloudEligibleSql}
+                returning c.id`),
+            );
+            if (done.length < slice.length) {
+              const doneIds = new Set(done.map((r) => Number(r.id)));
+              const missedIds = slice.filter((w) => !doneIds.has(w.id)).map((w) => w.id);
+              if (missedIds.length) {
+                await tx.execute(sql`
+                  update search_chunks c
+                  set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
+                  where c.id in (${sql.join(
+                    missedIds.map((id) => sql`${id}`),
+                    sql`, `,
+                  )}) and c.embed_state = 'working' and not (${cloudEligibleSql})`);
+              }
             }
-          }
+            return done.length;
+          });
         }
         continue;
       }
@@ -956,33 +994,64 @@ export class PgSearchIndex implements SearchIndex {
         const toClear = withVec.filter((_, i) => !stillAllowed[i]);
         toWrite = withVec.filter((_, i) => stillAllowed[i]);
         if (toClear.length) {
-          await this.db.execute(sql`
-            update search_chunks
-            set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
-            where id in (${sql.join(
-              toClear.map((w) => sql`${w.id}`),
-              sql`, `,
-            )}) and embed_state = 'working'`);
+          const clearIds = sql.join(
+            toClear.map((w) => sql`${w.id}`),
+            sql`, `,
+          );
+          await this.db.transaction(async (tx) => {
+            await lockSourceKeys(
+              tx,
+              toClear.map((w) => w.sourceKey),
+            );
+            await tx.execute(sql`
+              with locked as materialized (
+                select id from search_chunks
+                where id in (${clearIds})
+                order by id asc
+                for update
+              )
+              update search_chunks c
+              set embed_state = 'none', embed_claimed_at = null, embedding = null, embedding_model = null
+              from locked l
+              where c.id = l.id and c.embed_state = 'working'`);
+          });
         }
       }
       for (let i = 0; i < toWrite.length; i += INSERT_BATCH) {
         const slice = toWrite.slice(i, i + INSERT_BATCH);
+        const sliceIds = sql.join(
+          slice.map((w) => sql`${w.id}`),
+          sql`, `,
+        );
         const values = sql.join(
           slice.map((w) => sql`(${w.id}::bigint, ${w.textHash}::text, ${w.vec}::halfvec)`),
           sql`, `,
         );
-        const done = rowsOf(
-          await this.db.execute(sql`
-            update search_chunks c
-            set embedding = v.vec,
-                embedding_model = ${activeKey},
-                embed_state = 'done',
-                embed_claimed_at = null
-            from (values ${values}) as v(id, text_hash, vec)
-            where c.id = v.id and c.text_hash = v.text_hash and c.embed_state = 'working'
-            returning c.id`),
-        );
-        n += done.length;
+        n += await this.db.transaction(async (tx) => {
+          await lockSourceKeys(
+            tx,
+            slice.map((w) => w.sourceKey),
+          );
+          const done = rowsOf(
+            await tx.execute(sql`
+              with locked as materialized (
+                select id from search_chunks
+                where id in (${sliceIds})
+                order by id asc
+                for update
+              )
+              update search_chunks c
+              set embedding = v.vec,
+                  embedding_model = ${activeKey},
+                  embed_state = 'done',
+                  embed_claimed_at = null
+              from (values ${values}) as v(id, text_hash, vec)
+              join locked l on l.id = v.id
+              where c.id = l.id and c.text_hash = v.text_hash and c.embed_state = 'working'
+              returning c.id`),
+          );
+          return done.length;
+        });
       }
     }
     return n;
