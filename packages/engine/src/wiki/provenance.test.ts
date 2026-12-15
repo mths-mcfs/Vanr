@@ -502,7 +502,7 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     );
   });
 
-  test("matches Milkdown headless remark/ProseMirror 1-to-1 across all 25 vault fixture notes", async () => {
+  test("matches Milkdown headless remark/ProseMirror 1-to-1 across all 25 vault fixture notes and container boundaries", async () => {
     const presets = new Set([...commonmarkPreset.commonmark, ...gfmPreset.gfm]);
     const parsing = new Set([
       ...commonmarkPreset.schema,
@@ -531,12 +531,12 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       runSync: (tree: unknown) => tree,
     } as never);
 
-    for (const note of VAULT_NOTES) {
-      const actual = splitMarkdownBlocks(note.text);
-      const norm = note.text.replace(/\r\n?/g, "\n");
+    const assertMatchesMilkdown = (md: string) => {
+      const actual = splitMarkdownBlocks(md);
+      const norm = md.replace(/\r\n?/g, "\n");
       if (norm.trim() === "") {
         expect(actual).toEqual([]);
-        continue;
+        return actual;
       }
       const lineCount = norm.split(/(?<=\n)/).length;
       const tree = remark.runSync(remark.parse(norm), norm) as {
@@ -545,7 +545,7 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       const children = tree.children ?? [];
       const pmDoc = parseFromTree(tree as never);
       expect(pmDoc).not.toBeNull();
-      if (!pmDoc) continue;
+      if (!pmDoc) return actual;
       expect(pmDoc.childCount).toBe(children.length);
       expect(actual).toHaveLength(children.length);
 
@@ -571,6 +571,73 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
           textHash: provenanceBlockHash(text),
         });
       }
+      return actual;
+    };
+
+    for (const note of VAULT_NOTES) {
+      assertMatchesMilkdown(note.text);
     }
+
+    // S1: table inside blockquote closes when line exits blockquote; link def stays separate and resolves ref.
+    const tableExitBlocks = assertMatchesMilkdown(
+      "> A | B\n> --- | ---\n> a | b\n[ref]: /url\n\nVeja [*texto*][ref].",
+    );
+    expect(tableExitBlocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["blockquote", 1, 3],
+      ["paragraph", 4, 4],
+      ["paragraph", 6, 6],
+    ]);
+    expect(tableExitBlocks[2]?.textHash).toBe(provenanceBlockHash("Veja [*texto*][ref]."));
+
+    // S1: ordered list starting with 2. after a blockquote does not lazily continue the blockquote.
+    const listAfterBqBlocks = assertMatchesMilkdown("> A\n2. B");
+    expect(listAfterBqBlocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["blockquote", 1, 1],
+      ["list", 2, 2],
+    ]);
+  });
+
+  test("stays linear on adversarial emphasis and link reference definition inputs", () => {
+    // Warm up once before measuring linear-time bounds.
+    splitMarkdownBlocks("*a ".repeat(64) + " b*".repeat(64));
+    splitMarkdownBlocks("[r]: /url\n".repeat(64));
+
+    const starInput = "*a ".repeat(8000) + " b*".repeat(8000);
+    const tStar = performance.now();
+    const starBlocks = splitMarkdownBlocks(starInput);
+    const starMs = performance.now() - tStar;
+    expect(starBlocks).toHaveLength(1);
+    expect(starMs).toBeLessThan(50);
+
+    const underInput = "_a ".repeat(8000) + " b_".repeat(8000);
+    const tUnder = performance.now();
+    const underBlocks = splitMarkdownBlocks(underInput);
+    const underMs = performance.now() - tUnder;
+    expect(underBlocks).toHaveLength(1);
+    expect(underMs).toBeLessThan(50);
+
+    const refInput = "[r]: /url\n".repeat(8000);
+    const tRef = performance.now();
+    const refBlocks = splitMarkdownBlocks(refInput);
+    const refMs = performance.now() - tRef;
+    expect(refBlocks).toHaveLength(8000);
+    expect(refMs).toBeLessThan(50);
+  });
+
+  test("preserves Object.prototype entity names without throwing and handles deeply nested blockquotes without stack overflow", () => {
+    const entityBlocks = splitMarkdownBlocks("&constructor; &toString; &valueOf;");
+    expect(entityBlocks).toHaveLength(1);
+    expect(entityBlocks[0]?.textHash).toBe(provenanceBlockHash("&constructor; &toString; &valueOf;"));
+
+    const deepBlocks = splitMarkdownBlocks(">".repeat(32000));
+    expect(deepBlocks).toEqual([
+      {
+        blockIndex: 0,
+        blockType: "blockquote",
+        startLine: 1,
+        endLine: 1,
+        textHash: provenanceBlockHash(""),
+      },
+    ]);
   });
 });
