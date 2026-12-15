@@ -147,7 +147,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --tmpfs /var/lib/postgresql:rw,size=2g
+          --tmpfs /var/lib/postgresql:rw,size=6g
           --health-cmd "pg_isready -U postgres -d vanr_test"
           --health-interval 2s
           --health-timeout 5s
