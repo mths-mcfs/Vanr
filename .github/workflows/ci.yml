@@ -120,20 +120,70 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - run: bun test packages/engine/src/db/catalog.test.ts packages/engine/src/sqlconn.test.ts --test-name-pattern Postgres
+      # Positive Postgres tests grouped by exact --test-name-pattern filter to avoid repeated
+      # process spawns; mutant checks below stay isolated so per-file failure assertions remain exact.
+      - name: Positive Postgres tests (pattern Postgres)
+        run: >-
+          bun test
+          packages/engine/src/db/catalog.test.ts
+          packages/engine/src/sqlconn.test.ts
+          apps/server/test/sql-guard-identity.test.ts
+          apps/server/test/databases-postgres.test.ts
+          --test-name-pattern Postgres
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # Search with the vector leg (pgvector), each index in a database of its own.
-      - run: bun test packages/engine/src/search-pg.test.ts --test-name-pattern "real Postgres"
+      - name: Positive Postgres tests (pattern real Postgres)
+        run: >-
+          bun test
+          packages/engine/src/search-pg.test.ts
+          --test-name-pattern "real Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The server as a single instance (the advisory lock, the undo of a boot that fails after it) and
-      # the usage ledger on Postgres, each test in a database of its own.
-      - run: bun test apps/server/test/production.test.ts apps/server/test/usage-ledger.test.ts
+      - name: Positive Postgres tests (unfiltered)
+        run: >-
+          bun test
+          apps/server/test/production.test.ts
+          apps/server/test/usage-ledger.test.ts
+          apps/server/test/concurrency-postgres.test.ts
+          apps/server/test/messages-postgres.test.ts
+          apps/server/test/chat-postgres.test.ts
+          apps/server/test/ceiling-postgres.test.ts
+          apps/server/test/outbox-postgres.test.ts
+          apps/server/test/runners-postgres.test.ts
+          apps/server/test/issues-postgres.test.ts
+          apps/server/test/workspaces-postgres.test.ts
+          apps/server/test/control-postgres.test.ts
+          apps/server/test/calendar-postgres.test.ts
+          apps/server/test/debates-postgres.test.ts
+          apps/server/test/routines-postgres.test.ts
+          apps/server/test/connectors-postgres.test.ts
+          apps/server/test/assignment-routes-postgres.test.ts
+          apps/server/test/assignment-engine-postgres.test.ts
+          apps/server/test/agent-tools-postgres.test.ts
+          apps/server/test/sector-budget-lock.test.ts
+          apps/server/test/domain-events-lock.test.ts
+          apps/server/test/process-runs-lock.test.ts
+          apps/server/test/routines-process.test.ts
+          apps/server/test/wiki-pgvector.test.ts
+          apps/server/test/precedents.test.ts
+          apps/server/test/decisions-lock.test.ts
+          apps/server/test/desk-runtime-postgres.test.ts
+          apps/server/test/post-bots-wiring.test.ts
+          apps/server/test/post-bots-joined-locks.test.ts
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # One pending invitation per email and every notice counted, with requests on several connections at once.
-      - run: bun test apps/server/test/concurrency-postgres.test.ts
+      - name: Positive Postgres tests (pattern on Postgres)
+        run: >-
+          bun test
+          apps/server/test/search-postgres.test.ts
+          apps/server/test/storage-postgres.test.ts
+          apps/server/test/bases-postgres.test.ts
+          apps/server/test/bases-relations-postgres.test.ts
+          apps/server/test/wiki.test.ts
+          apps/server/test/wiki-annotations-postgres.test.ts
+          apps/server/test/agent-primary.test.ts
+          apps/server/src/ci/evaluator.test.ts
+          --test-name-pattern "on Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # The same forced tests with the locks left out by the test's own double: each must fail on the outcome
@@ -165,25 +215,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # One message per resend, every thread reply counted and one winner per thread state action, with
-      # requests on several connections at once. Each guard is one statement (no lock to take out); the PGlite
-      # run of threads.test.ts fails on the same race without the conditional UPDATE.
-      - run: bun test apps/server/test/messages-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # A whole conversation on Postgres, and N sends of one clientId through the chat route routed once.
-      - run: bun test apps/server/test/chat-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The agent's and the channel's month caps under runs at once: only the reservations that fit go through.
-      - run: bun test apps/server/test/ceiling-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # Each queued send goes out once and is canceled or sent, never both, with passes on several connections at
-      # once. Each guard is one conditional UPDATE (no lock to take out).
-      - run: bun test apps/server/test/outbox-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # The forced claim test with the claim's condition left out by the test's own double: it must fail on the
       # outcome the condition is for (LOCK_OUTCOME_MISMATCH), only in tests named "forced", one per label; any other
       # failure (a timeout, a closed connection, an error between tests) proves nothing and fails this step.
@@ -222,10 +253,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # One runner per pairing code, one open browser intervention per agent and one answer per secret request.
-      - run: bun test apps/server/test/runners-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced runner lock tests fail without the locks
         run: |
           set +e
@@ -251,10 +278,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # Issue numbers one after another, each change of an issue compared with the one before, one consolidation applied once.
-      - run: bun test apps/server/test/issues-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced issue lock tests fail without the locks
         run: |
           set +e
@@ -293,10 +316,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # A workspace's last owner: two owners demoting each other or leaving at once leave one owner.
-      - run: bun test apps/server/test/workspaces-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced owner lock tests fail without the lock
         run: |
           set +e
@@ -335,11 +354,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # Undo against another undo, a person's edit and the send: one result each, nothing a person wrote lost (the
-      # action's row lock and the content's or queued item's row lock in the undo's transaction).
-      - run: bun test apps/server/test/control-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced undo lock tests fail without the locks
         run: |
           set +e
@@ -402,10 +416,6 @@ jobs:
             echo "::error::the forced undo-twice test did not fail on its outcome without the action's lock"
             exit 1
           fi
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # A split and an edit of every part one after the other, and two such edits without a deadlock.
-      - run: bun test apps/server/test/calendar-postgres.test.ts
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced calendar lock test fails without the locks
@@ -480,11 +490,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_ORDERED_LOCKS: "1"
-      # Every answer of a round kept once and an answer that meets the stop finds the queue closed (the debate's row
-      # lock); one routine execution per fire, scheduled time and queued run, with callers on several connections.
-      - run: bun test apps/server/test/debates-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced debate lock tests fail without the locks
         run: |
           set +e
@@ -523,11 +528,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # A routine's fire reads its definition under the routine's row lock: an edit or a pause committed while it
-      # starts is seen; and N "run now" with one key next to N edits leave one execution.
-      - run: bun test apps/server/test/routines-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced routine fire test fails without the lock
         run: |
           set +e
@@ -564,12 +564,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # One refresh exchange per expiring OAuth token, one step-up card per scope set, no secret written onto a
-      # connection revoked during the OAuth callback, from two connections, no access change lost when two saves of
-      # one agent's access cross, and no mix of two saves of one agent's channel rules.
-      - run: bun test apps/server/test/connectors-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced connection lock tests fail without the row lock
         run: |
           set +e
@@ -607,16 +601,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # The server's search with the vector leg the boot turns on (ensureVector) and the embedding tick.
-      - run: bun test apps/server/test/search-postgres.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # A Drive write and a storage destination change from two connections: the change waits for the
-      # write's row lock and is rejected. The second run takes the locks out (a double in the test) and must
-      # fail, so the first one can't pass without them.
-      - run: bun test apps/server/test/storage-postgres.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The storage race test fails without the row locks
         run: |
           if out=$(bun test apps/server/test/storage-postgres.test.ts --test-name-pattern "on Postgres" 2>&1); then
@@ -630,10 +614,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_STORAGE_UNLOCKED: "1"
-      # The bases' locks and the query against the oracle on Postgres (one database for the file).
-      - run: bun test apps/server/test/bases-postgres.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # The same forced interleavings with the one lock order of the bases swapped for a double in the test
       # (VANR_TEST_BASES_LOCKS): each write locks only its own database, and the two deletes must FAIL for the
       # deadlock (one side answers base.busy); with no database lock at all, the three view writes must FAIL
@@ -660,10 +640,6 @@ jobs:
           grep -q 'Expected: "base.last_view"' <<< "$none"
           grep -q 'Expected: 4' <<< "$none"
           grep -q ' 3 fail' <<< "$none"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # Relation and rollup on Postgres: the propagation between linked sources never waits for a lock.
-      - run: bun test apps/server/test/bases-relations-postgres.test.ts --test-name-pattern "on Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       # The forced interleavings of the relations with one of the propagation's locks swapped for a double
@@ -696,23 +672,6 @@ jobs:
           }
           check late "a source another write holds"
           check wait "a dependent row another transaction holds"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The identity check of the functions a connected database's query may call, each case in a database of its own.
-      - run: bun test apps/server/test/sql-guard-identity.test.ts --test-name-pattern Postgres
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # A connected database on a real Postgres through the server's own connector: a read through the tool, a write
-      # rejected, the read-only session and its statement timeout.
-      - run: bun test apps/server/test/databases-postgres.test.ts --test-name-pattern Postgres
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The wiki on a real Postgres: saves on the same parent version; a member's save, move or trash that
-      # comes while a lock holds the page waits for the page's row lock and is rejected; two saves that link
-      # to each other both commit. The next two runs swap the row lock in the test (no lock, then the old FOR
-      # UPDATE) and must fail by the result, so the first run can't pass without the lock it has. The
-      # attachment test (in the first run too) is run again without the membership lock and must fail.
-      - run: bun test apps/server/test/wiki.test.ts --test-name-pattern "on Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The wiki lock race test fails without the row lock
@@ -758,14 +717,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_MEMBER_UNLOCKED: "1"
-      # The wiki's annotations and checks on a real Postgres: two decisions on the same change of a proposal
-      # (the second waits for the first's row lock and is rejected), a decision while the page is saved,
-      # comments at once at the ceiling and two checks of one workspace. The next run swaps the row locks for
-      # unlocked reads and must fail by the result, so the first run can't pass without the locks.
-      # The reads across a restriction: a read held right after its access check answers what was there before.
-      - run: bun test apps/server/test/wiki-annotations-postgres.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The proposal decision race test fails without the row locks
         run: |
           if out=$(bun test apps/server/test/wiki-annotations-postgres.test.ts --test-name-pattern "forced: two decisions" 2>&1); then
@@ -807,11 +758,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_WIKI_NO_SNAPSHOT: "1"
-      # Two people at once on an assignment: answering a submission, opinions, checklist ticks, a suggestion, the
-      # command rules and a hand-over each read and write under a row lock, so nothing is lost or doubled.
-      - run: bun test apps/server/test/assignment-routes-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced assignment answer tests fail without the locks
         run: |
           set +e
@@ -848,11 +794,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # The assignment engine as a DBOS workflow, and two steps on the same work: one turn goes out (the work
-      # row's lock in the step's claim).
-      - run: bun test apps/server/test/assignment-engine-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced assignment work and validation tests fail without the lock
         run: |
           set +e
@@ -958,16 +899,6 @@ jobs:
             echo "::error::$count distinct forced tests failed without the admission, expected $#"
             exit 1
           fi
-      # The agent's assignment and runner tools: reports at once all land in the notes, and requests for a
-      # person in the browser at once make one.
-      - run: bun test apps/server/test/agent-tools-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # A sector's budget: two reservations at once never overspend its month, a delete waits on a reservation in
-      # flight, and both sides of midnight count against the right month.
-      - run: bun test apps/server/test/sector-budget-lock.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced sector budget tests fail without the locks
         run: |
           set +e
@@ -1004,14 +935,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # One Principal Agent per workspace when two hand-overs cross.
-      - run: bun test apps/server/test/agent-primary.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The domain event outbox: two buses claim one due event once, and a producer's own delivery skips a claimed one.
-      - run: bun test apps/server/test/domain-events-lock.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced domain event tests fail without the locks
         run: |
           set +e
@@ -1048,10 +971,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # Process runs: a publish, a pause and a delete each lock the process before a launch reads it.
-      - run: bun test apps/server/test/process-runs-lock.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced process run tests fail without the locks
         run: |
           set +e
@@ -1088,10 +1007,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # Routines that start processes: a fire reads its sector under the sector's row lock and sees a pause that committed.
-      - run: bun test apps/server/test/routines-process.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced process routine test fails without the lock
         run: |
           set +e
@@ -1128,23 +1043,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # Official wiki promotion with pgvector: an unlinked contradicting official page is found by its meaning.
-      - run: bun test apps/server/test/wiki-pgvector.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # Sector and process precedents: bitemporal stores, one live precedent per path, the writer in the caller's transaction.
-      - run: bun test apps/server/test/precedents.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # Business CI's database ports (policies, Base facts, sectors) on Postgres.
-      - run: bun test apps/server/src/ci/evaluator.test.ts --test-name-pattern "on Postgres"
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The decision queue: a second resolution of one item writes nothing and gets 409, and an approval's item decides
-      # under the workspace's and the agent's row locks.
-      - run: bun test apps/server/test/decisions-lock.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced decision tests fail without the locks
         run: |
           set +e
@@ -1181,20 +1079,6 @@ jobs:
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
           VANR_TEST_DROP_LOCKS: "1"
-      # The desk runtime's fenced replies and handoffs on Postgres.
-      - run: bun test apps/server/test/desk-runtime-postgres.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The server wired end to end: the post-bots routes, the motor, the bus and the decision writers on Postgres.
-      - run: bun test apps/server/test/post-bots-wiring.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
-      # The post-bots modules joined: a waiting run's decision resolved twice at once writes one page, one precedent
-      # and one wake, and the run resumes once; role and sector member changes, decisions and reservations at the
-      # sector's cap never deadlock nor overspend; and a sector's pause leaves no run launched after it.
-      - run: bun test apps/server/test/post-bots-joined-locks.test.ts
-        env:
-          VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test
       - name: The forced joined tests fail without the locks
         run: |
           set +e
