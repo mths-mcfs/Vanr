@@ -5,16 +5,16 @@ import type { AppNotification, NotificationSettings } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
-import { notify, reclassify } from "../src/notifications";
+import { countsFor, notify, reclassify } from "../src/notifications";
 import { saveSettings } from "../src/notify-settings";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedChannel } from "./seed";
 
-const clock = new Date("2026-12-01T12:00:00Z");
+let clock = new Date("2026-12-01T12:00:00Z");
 let server: RunningServer;
 const published: { target: string; event: RealtimeEvent }[] = [];
 
@@ -475,6 +475,182 @@ describe("notifications bulk reclassify", () => {
       expect(result).toBe(500);
       // 1 SELECT + 1 chunked bulk UPDATE + 1 countsFor = 3 SQL for 500 rows across 2 rules.
       expect(queries).toBe(3);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "still reclassifies mentions when read-all bumps updated_at between SELECT and UPDATE",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "NotifReadAllRace",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const db = server.deps.db;
+      const ids = [newId("ntf"), newId("ntf"), newId("ntf")];
+      await db.insert(schema.notifications).values(
+        ids.map((id, i) => ({
+          id,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "mention" as const,
+          groupKey: `mention:readall-${++seq}-${i}`,
+          waiting: false,
+          tab: "action_needed" as const,
+          critical: false,
+          reason: "mentioned",
+          ruleId: null,
+          priority: null,
+          actors: [{ type: "person" as const, id: beto.user.id }],
+          source: { channelId: defaultChannelId, messageId: `m_ra_${i}` },
+          latest: { text: `mention ${i}` },
+          createdAt: clock,
+          updatedAt: clock,
+        })),
+      );
+
+      const settings: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_fyi", kind: "mention", tab: "fyi" }],
+      };
+      await saveSettings(db, workspaceId, ana.user.id, settings, clock);
+
+      const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
+        .$client;
+      const orig = client.query.bind(client);
+      let injected = false;
+      const prevClock = clock;
+      client.query = async (...args: unknown[]) => {
+        const sqlText = typeof args[0] === "string" ? args[0] : "";
+        const res = await orig(...args);
+        if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
+          injected = true;
+          client.query = orig;
+          clock = new Date(prevClock.getTime() + 5_000);
+          const resp = await ana.browser.json(
+            `/api/v1/workspaces/${workspaceId}/notifications/read-all`,
+            "POST",
+            {},
+          );
+          expect(resp.status).toBe(200);
+        }
+        return res;
+      };
+
+      let changedCount = -1;
+      try {
+        changedCount = await reclassify(server.deps, workspaceId, ana.user.id, settings);
+      } finally {
+        client.query = orig;
+        clock = prevClock;
+      }
+
+      expect(injected).toBe(true);
+      expect(changedCount).toBe(3);
+
+      const after = await db.select().from(schema.notifications).where(inArray(schema.notifications.id, ids));
+      expect(after).toHaveLength(3);
+      for (const row of after) {
+        expect(row).toMatchObject({ tab: "fyi", ruleId: "rule_fyi" });
+        expect(row.readAt).not.toBeNull();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "still applies rule B when a concurrent earlier rule A updates rule_id between B's SELECT and UPDATE",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "NotifPutRace",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const db = server.deps.db;
+      const ids = [newId("ntf"), newId("ntf"), newId("ntf")];
+      await db.insert(schema.notifications).values(
+        ids.map((id, i) => ({
+          id,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "mention" as const,
+          groupKey: `mention:putrace-${++seq}-${i}`,
+          waiting: false,
+          tab: "action_needed" as const,
+          critical: false,
+          reason: "mentioned",
+          ruleId: null,
+          priority: null,
+          actors: [{ type: "person" as const, id: beto.user.id }],
+          source: { channelId: defaultChannelId, messageId: `m_pr_${i}` },
+          latest: { text: `mention ${i}` },
+          createdAt: clock,
+          updatedAt: clock,
+        })),
+      );
+
+      const settingsA: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_a", kind: "mention", tab: "action_needed" }],
+      };
+      const settingsB: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
+      };
+      // Persisted settings end at B (A saved, then B saved before either reclassify finishes).
+      await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
+      await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
+
+      const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
+        .$client;
+      const orig = client.query.bind(client);
+      let injected = false;
+      client.query = async (...args: unknown[]) => {
+        const sqlText = typeof args[0] === "string" ? args[0] : "";
+        const res = await orig(...args);
+        if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
+          injected = true;
+          client.query = orig;
+          // A's reclassify lands first and writes action_needed/rule_a onto all 3 mentions.
+          expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsA)).toBe(3);
+        }
+        return res;
+      };
+
+      let changedB = -1;
+      try {
+        changedB = await reclassify(server.deps, workspaceId, ana.user.id, settingsB);
+      } finally {
+        client.query = orig;
+      }
+
+      expect(injected).toBe(true);
+      expect(changedB).toBe(3);
+
+      const after = await db.select().from(schema.notifications).where(inArray(schema.notifications.id, ids));
+      expect(after).toHaveLength(3);
+      for (const row of after) {
+        expect(row).toMatchObject({ tab: "fyi", ruleId: "rule_b" });
+      }
+      const counts = await countsFor(db, workspaceId, ana.user.id, clock);
+      expect(counts).toMatchObject({ actionNeeded: 0, badge: 0, fyi: 3 });
     },
     SERVER_TEST_MS,
   );

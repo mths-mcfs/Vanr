@@ -31,7 +31,7 @@ import {
 import type { AppDeps } from "./context";
 import { drainDeliveries, scheduleDeliveries } from "./notify-delivery";
 import { requestEnded, requestStates, waitingKeyOf } from "./notify-requests";
-import { settingsFor } from "./notify-settings";
+import { parseSettings, settingsFor } from "./notify-settings";
 
 const { notifications } = schema;
 type Row = typeof notifications.$inferSelect;
@@ -504,52 +504,45 @@ export async function notificationTick(deps: AppDeps) {
   await drainDeliveries(deps);
 }
 
-/**
- * The person changed their rules: redoes the tab of their notices in the workspace that aren't done. An open
- * request stays in "Action needed" (classify makes sure).
- */
-export async function reclassify(
-  deps: AppDeps,
-  workspaceId: string,
-  userId: string,
-  settings: NotificationSettings,
-) {
-  const rows = await deps.db
-    .select({
-      id: notifications.id,
-      kind: notifications.kind,
-      reason: notifications.reason,
-      priority: notifications.priority,
-      waiting: notifications.waiting,
-      tab: notifications.tab,
-      ruleId: notifications.ruleId,
-      source: notifications.source,
-      actors: notifications.actors,
-      updatedAtText: sql<string>`${notifications.updatedAt}::text`,
-    })
-    .from(notifications)
-    .where(
-      and(
-        eq(notifications.workspaceId, workspaceId),
-        eq(notifications.userId, userId),
-        isNull(notifications.doneAt),
-      ),
-    )
-    .limit(5000);
-  const patches: {
-    v_id: string;
-    v_tab: Row["tab"];
-    v_rule_id: string | null;
-    v_old_tab: Row["tab"];
-    v_old_rule_id: string | null;
-    v_kind: string;
-    v_reason: string;
-    v_priority: Row["priority"];
-    v_waiting: boolean;
-    v_channel_id: string | null;
-    v_actors: Actor[];
-    v_updated_at: string;
-  }[] = [];
+const reclassifyColumns = {
+  id: notifications.id,
+  kind: notifications.kind,
+  reason: notifications.reason,
+  priority: notifications.priority,
+  waiting: notifications.waiting,
+  tab: notifications.tab,
+  ruleId: notifications.ruleId,
+  source: notifications.source,
+  actors: notifications.actors,
+};
+
+interface ReclassifyPatch {
+  v_id: string;
+  v_tab: Row["tab"];
+  v_rule_id: string | null;
+  v_kind: string;
+  v_reason: string;
+  v_priority: Row["priority"];
+  v_waiting: boolean;
+  v_channel_id: string | null;
+  v_actors: Actor[];
+}
+
+function buildReclassifyPatches(
+  rows: {
+    id: string;
+    kind: string;
+    reason: string;
+    priority: Row["priority"];
+    waiting: boolean;
+    tab: Row["tab"];
+    ruleId: string | null;
+    source: Record<string, unknown>;
+    actors: Actor[];
+  }[],
+  rules: NotificationSettings["rules"],
+): ReclassifyPatch[] {
+  const patches: ReclassifyPatch[] = [];
   for (const row of rows) {
     const channelId = typeof row.source.channelId === "string" ? row.source.channelId : null;
     const c = classify(
@@ -561,28 +554,33 @@ export async function reclassify(
         channelId,
         agentId: row.actors.find((a) => a.type === "agent")?.id ?? null,
       },
-      settings.rules,
+      rules,
     );
     if (c.tab === row.tab && c.ruleId === row.ruleId) continue;
     patches.push({
       v_id: row.id,
       v_tab: c.tab,
       v_rule_id: c.ruleId,
-      v_old_tab: row.tab,
-      v_old_rule_id: row.ruleId,
       v_kind: row.kind,
       v_reason: row.reason,
       v_priority: row.priority,
       v_waiting: row.waiting,
       v_channel_id: channelId,
       v_actors: row.actors,
-      v_updated_at: row.updatedAtText,
     });
   }
-  const changed: Row[] = [];
+  return patches;
+}
+
+async function applyReclassifyPatches(
+  db: Db,
+  patches: ReclassifyPatch[],
+): Promise<{ updated: Row[]; missedIds: string[] }> {
+  const updated: Row[] = [];
+  const missedIds: string[] = [];
   for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
     const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-    const updated = await deps.db
+    const rows = await db
       .update(notifications)
       .set({
         tab: sql`v.v_tab`,
@@ -593,34 +591,104 @@ export async function reclassify(
           v_id text,
           v_tab text,
           v_rule_id text,
-          v_old_tab text,
-          v_old_rule_id text,
           v_kind text,
           v_reason text,
           v_priority text,
           v_waiting boolean,
           v_channel_id text,
-          v_actors jsonb,
-          v_updated_at timestamptz
+          v_actors jsonb
         )`,
       )
       .where(
         and(
           sql`${notifications.id} = v.v_id`,
           isNull(notifications.doneAt),
-          sql`${notifications.tab} = v.v_old_tab`,
-          sql`${notifications.ruleId} is not distinct from v.v_old_rule_id`,
           sql`${notifications.kind} = v.v_kind`,
           sql`${notifications.reason} = v.v_reason`,
           sql`${notifications.priority} is not distinct from v.v_priority`,
           sql`${notifications.waiting} = v.v_waiting`,
           sql`(case when jsonb_typeof(${notifications.source} -> 'channelId') = 'string' then ${notifications.source} ->> 'channelId' else null end) is not distinct from v.v_channel_id`,
           sql`${notifications.actors} = v.v_actors`,
-          sql`${notifications.updatedAt} = v.v_updated_at`,
+          sql`(${notifications.tab} <> v.v_tab or ${notifications.ruleId} is distinct from v.v_rule_id)`,
         ),
       )
       .returning(getTableColumns(notifications));
-    changed.push(...updated);
+    updated.push(...rows);
+    if (rows.length < slice.length) {
+      const hit = new Set(rows.map((r) => r.id));
+      for (const p of slice) {
+        if (!hit.has(p.v_id)) missedIds.push(p.v_id);
+      }
+    }
+  }
+  return { updated, missedIds };
+}
+
+async function latestSettings(
+  db: Db,
+  workspaceId: string,
+  userId: string,
+  fallback: NotificationSettings,
+): Promise<NotificationSettings> {
+  const [row] = await db
+    .select({ settings: schema.notificationSettings.settings })
+    .from(schema.notificationSettings)
+    .where(
+      and(
+        eq(schema.notificationSettings.workspaceId, workspaceId),
+        eq(schema.notificationSettings.userId, userId),
+      ),
+    );
+  return row ? parseSettings(row.settings) : fallback;
+}
+
+/**
+ * The person changed their rules: redoes the tab of their notices in the workspace that aren't done. An open
+ * request stays in "Action needed" (classify makes sure).
+ */
+export async function reclassify(
+  deps: AppDeps,
+  workspaceId: string,
+  userId: string,
+  settings: NotificationSettings,
+) {
+  const rows = await deps.db
+    .select(reclassifyColumns)
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.workspaceId, workspaceId),
+        eq(notifications.userId, userId),
+        isNull(notifications.doneAt),
+      ),
+    )
+    .limit(5000);
+  const patches = buildReclassifyPatches(rows, settings.rules);
+  const { updated: changed, missedIds } = await applyReclassifyPatches(deps.db, patches);
+  if (missedIds.length > 0) {
+    const freshRows: typeof rows = [];
+    for (let i = 0; i < missedIds.length; i += RECLASSIFY_CHUNK) {
+      const batch = await deps.db
+        .select(reclassifyColumns)
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, workspaceId),
+            eq(notifications.userId, userId),
+            inArray(notifications.id, missedIds.slice(i, i + RECLASSIFY_CHUNK)),
+            isNull(notifications.doneAt),
+          ),
+        );
+      freshRows.push(...batch);
+    }
+    if (freshRows.length > 0) {
+      const currentSettings = await latestSettings(deps.db, workspaceId, userId, settings);
+      const retryPatches = buildReclassifyPatches(freshRows, currentSettings.rules);
+      if (retryPatches.length > 0) {
+        const retried = await applyReclassifyPatches(deps.db, retryPatches);
+        changed.push(...retried.updated);
+      }
+    }
   }
   await publishNotifications(deps, changed);
   return changed.length;
