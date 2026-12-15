@@ -180,37 +180,29 @@ export function isCalendarIso(text: string): boolean {
 
 const isoDate = z.string().refine(isCalendarIso);
 const actor = z.object({ type: z.enum(["person", "agent"]), id: z.string().min(1).max(100) }).strict();
+const nonEmptyString = z.string().min(1);
+const stringList = z.array(nonEmptyString).max(100);
+const neverSchema: z.ZodType<PropValue> = z.never();
+
+const VALUE_SCHEMAS: Partial<Record<PropType, z.ZodType<PropValue>>> = {
+  text: z.string().max(100_000),
+  number: z.number().finite(),
+  select: nonEmptyString,
+  status: nonEmptyString,
+  multi_select: stringList,
+  date: z.object({ start: isoDate, end: isoDate.optional() }).strict(),
+  checkbox: z.boolean(),
+  person: z.array(actor).max(100),
+  url: z.url({ protocol: /^https?$/ }).max(2048),
+  file: stringList,
+  relation: z
+    .array(z.string().regex(/^dbr_[a-z0-9]{1,64}$/))
+    .max(MAX_RELATED)
+    .refine((ids) => new Set(ids).size === ids.length),
+};
 
 function schemaFor(def: PropDef): z.ZodType<PropValue> {
-  switch (def.type) {
-    case "text":
-      return z.string().max(100_000);
-    case "number":
-      return z.number().finite();
-    case "select":
-    case "status":
-      return z.string().min(1);
-    case "multi_select":
-      return z.array(z.string().min(1)).max(100);
-    case "date":
-      return z.object({ start: isoDate, end: isoDate.optional() }).strict();
-    case "checkbox":
-      return z.boolean();
-    case "person":
-      return z.array(actor).max(100);
-    case "url":
-      return z.url({ protocol: /^https?$/ }).max(2048);
-    case "file":
-      // ids of files in the Drive
-      return z.array(z.string().min(1)).max(100);
-    case "relation":
-      return z
-        .array(z.string().regex(/^dbr_[a-z0-9]{1,64}$/))
-        .max(MAX_RELATED)
-        .refine((ids) => new Set(ids).size === ids.length);
-    default:
-      return z.never();
-  }
+  return VALUE_SCHEMAS[def.type] ?? neverSchema;
 }
 
 /**

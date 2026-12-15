@@ -394,6 +394,76 @@ describe("lists", () => {
     expect(run("sum([1, 2].map(current * 3))")).toBe(9);
   });
 
+  test("unique handles 5,000 runtime items, preserves exact equality semantics, and enforces step limits", () => {
+    const defs: PropDef[] = [
+      {
+        id: "f_big",
+        name: "Big",
+        type: "formula",
+        formula: { expression: 'length(unique(split(repeat("a", 5000), "").map(index % 2500)))' },
+      },
+    ];
+    const bigRes = evaluateRow(planFormulas(defs), defs, row(), { now: NOW });
+    expect(bigRes.computed.f_big).toBe(2500);
+
+    // Nested arrays in order, distinct types, delimiter-like strings, and -0 === 0 keeping first value.
+    expect(run("unique([[1, 2], [2, 1], [1, 2], [1, [2]], [[1], 2]])")).toEqual([
+      [1, 2],
+      [2, 1],
+      [1, [2]],
+      [[1], 2],
+    ]);
+    expect(run('unique([0, false, "", "0", "false", "n0;", "e", "b0", []])')).toEqual([
+      0,
+      false,
+      "",
+      "0",
+      "false",
+      "n0;",
+      "e",
+      "b0",
+      [],
+    ]);
+    const negZeroFirst = run("unique([-0, 0])") as number[];
+    expect(negZeroFirst).toHaveLength(1);
+    expect(Object.is(negZeroFirst[0], -0)).toBe(true);
+    const posZeroFirst = run("unique([0, -0])") as number[];
+    expect(posZeroFirst).toHaveLength(1);
+    expect(Object.is(posZeroFirst[0], 0)).toBe(true);
+
+    // Dates match on start/end ignoring time and keep the first value; ranges with end stay distinct.
+    expect(run('unique([parseDate("2026-10-22"), parseDate("2026-10-22T00:00:00Z")])')).toEqual([
+      { start: "2026-10-22" },
+    ]);
+    expect(run('unique([parseDate("2026-10-22T00:00:00Z"), parseDate("2026-10-22")])')).toEqual([
+      { start: "2026-10-22T00:00:00Z" },
+    ]);
+    expect(
+      run(
+        'unique([parseDate("2026-10-22"), dateRange(parseDate("2026-10-22"), parseDate("2026-10-22"))]).length()',
+      ),
+    ).toBe(2);
+
+    // People match on type/id ignoring name and keep person vs agent with same id distinct.
+    expect(run('unique([prop("Who").first(), prop("By")]).length()')).toBe(1);
+    expect(
+      run('unique(prop("Who")).length()', {
+        p_who: [
+          { type: "person", id: "u1" },
+          { type: "agent", id: "u1" },
+          { type: "person", id: "u1" },
+        ],
+      }),
+    ).toBe(2);
+
+    // Repeated huge text inside nested lists and exponential DAGs still hit too_many_steps.
+    expect(run('let(x, repeat("b", 100000), length(unique(map(split(repeat("a", 9999), ""), [x]))))')).toBe(
+      "#too_many_steps",
+    );
+    const nest = Array.from({ length: 25 }, (_, i) => `let(x${i + 1}, [x${i}, x${i}], `).join("");
+    expect(run(`let(x0, [1], ${nest}unique([x25]).length()${")".repeat(25)})`)).toBe("#too_many_steps");
+  });
+
   test("a list doubling inside a list does not blow up (steps counted)", () => {
     // 2^25 logical items in little memory: flat/format/equal count a step per item
     const nest = Array.from({ length: 25 }, (_, i) => `let(x${i + 1}, [x${i}, x${i}], `).join("");

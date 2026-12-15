@@ -178,3 +178,41 @@ test("date writes reject invalid clocks and offsets on either endpoint", () => {
   }
   expect(applyProps([def], {}, { d: { start: "2026-11-14T23:59:59.123-03:00" } }).ok).toBe(true);
 });
+
+test("duplicate option names keep first-match semantics, per-definition lookup, null clearing, and second normalization", () => {
+  const dupDef: PropDef = {
+    id: "p_dup",
+    name: "Priority",
+    type: "select",
+    options: [
+      { id: "o_first", name: "High" },
+      { id: "o_second", name: "high" },
+    ],
+  };
+  expect(parsePropText(dupDef, "HIGH")).toBe("o_first");
+  expect(normalizeProps([dupDef], { p_dup: "high" })).toEqual({ p_dup: "o_first" });
+  expect(normalizeProps([dupDef], { p_dup: "o_second" })).toEqual({ p_dup: "o_second" });
+  expect(normalizeProps([dupDef], { p_dup: null })).toEqual({});
+  expect(applyProps([dupDef], { p_dup: "o_first" }, { p_dup: null })).toEqual({ ok: true, props: {} });
+
+  // Option validation stays scoped to the definition passed in, never cached globally by prop id.
+  const altDef: PropDef = {
+    id: "p_dup",
+    name: "Priority",
+    type: "select",
+    options: [{ id: "o_only", name: "Only" }],
+  };
+  expect(applyProps([altDef], {}, { p_dup: "o_first" })).toEqual({
+    ok: false,
+    errors: [{ propId: "p_dup", code: "unknown_option" }],
+  });
+  expect(applyProps([altDef], {}, { p_dup: "o_only" })).toEqual({
+    ok: true,
+    props: { p_dup: "o_only" },
+  });
+
+  // Second normalization attempt converts compatible text values and drops invalid ones.
+  const numDef: PropDef = { id: "p_n", name: "Value", type: "number" };
+  expect(normalizeProps([numDef], { p_n: "3,5" as unknown as PropValue })).toEqual({ p_n: 3.5 });
+  expect(normalizeProps([numDef], { p_n: "nope" as unknown as PropValue })).toEqual({});
+});
