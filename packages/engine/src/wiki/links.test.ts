@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   blockIds,
   bodyTags,
+  cleanHeading,
   codeRanges,
   createTargetIndex,
   headings,
@@ -323,4 +324,64 @@ test.each([
 ])("nested emphasis is omitted from heading anchors: %s", (markup, text) => {
   expect(headings(`## ${markup}`)[0]?.text).toBe(text);
   expect(headings(`${markup}\n---\n`)[0]?.text).toBe(text);
+});
+
+describe("cleanHeading", () => {
+  test("preserves ~~ and == inside inline code spans while stripping them outside", () => {
+    expect(cleanHeading("`~~foo~~`")).toBe("~~foo~~");
+    expect(cleanHeading("`==bar==`")).toBe("==bar==");
+    expect(cleanHeading("~~outer~~ and `~~inner~~` and ==outer== and `==inner==`")).toBe(
+      "outer and ~~inner~~ and outer and ==inner==",
+    );
+    expect(cleanHeading("`` `~~nested~~` `` and `` `==nested==` ``")).toBe("`~~nested~~` and `==nested==`");
+    expect(cleanHeading("~~strike **bold**~~ and ==hi *em*==")).toBe("strike bold and hi em");
+    expect(cleanHeading("~~a `b` c~~")).toBe("~~a b c~~");
+    expect(cleanHeading("**`~~code~~`** and _`==code==`_")).toBe("~~code~~ and ==code==");
+  });
+
+  test.each([
+    ["`` `code` ``", "`code`"],
+    ["x ``  `code`  `` y", "x  `code`  y"],
+    ["` a ` and `  a  ` y", "a and  a  y"],
+    ["x ` ` y", "x   y"],
+    ["\\`foo`", "`foo`"],
+    ["\\``bar`", "`bar"],
+    ["foo_bar_baz and a__b__c and a*b*c", "foo_bar_baz and a__b__c and abc"],
+    ["foo*bar**baz*qux** and a**b*c**d", "foobar**bazqux** and ab*cd"],
+    ["**a***b** and *foo _bar* baz_", "a*b** and foo _bar baz_"],
+    ["a—_b_—c and a€_b_€c and a😀_b_😀c", "a—b—c and a€b€c and a😀_b_😀c"],
+    ["[[Folder/Page|Alias]] and ![[img.png|300]] and [link](https://example.com)", "Alias and 300 and link"],
+    ["[a [b *c*](u1) *d*](u2) and ![![x](y)](z)", "a b c d and !"],
+    ["<https://example.com> and <user@example.com>", "https://example.com and user@example.com"],
+    ['<span title="*a*">*b*</span> and <!-- *c* -->', '<span title="*a*">b</span> and <!-- *c* -->'],
+    ["&amp; &mdash; &#65; &#x21; &#0; &constructor; &toString;", "& — A ! \ufffd &constructor; &toString;"],
+    ["Heading   ^block-1  ", "Heading"],
+    ["Heading ^block-1 ` `", "Heading ^block-1"],
+    ["# Hash and > quote and - list", "# Hash and > quote and - list"],
+  ])("matches CommonMark inline stripping for %s", (input, expected) => {
+    expect(cleanHeading(input)).toBe(expected);
+  });
+
+  test("runs in linear time on adversarial delimiter and link inputs", () => {
+    // Warm up JIT once before timing linear-time bounds.
+    cleanHeading("*a ".repeat(64) + " b*".repeat(64));
+
+    const inputs = [
+      "[[".repeat(25000),
+      "[".repeat(40000),
+      "[a](".repeat(20000),
+      "*a ".repeat(8000) + " b*".repeat(8000),
+      "_a ".repeat(8000) + " b_".repeat(8000),
+      "`".repeat(40000),
+      "<!--".repeat(20000),
+      "&".repeat(40000),
+    ];
+    for (const input of inputs) {
+      const t0 = performance.now();
+      const out = cleanHeading(input);
+      const elapsed = performance.now() - t0;
+      expect(out.length).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(100);
+    }
+  });
 });
