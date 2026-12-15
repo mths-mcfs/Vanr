@@ -8,6 +8,7 @@ import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/engine/bases/su
 import {
   cellOf,
   checkFilter,
+  compileFilter,
   countConditions,
   type Filter,
   type FilterCondition,
@@ -18,7 +19,6 @@ import {
   MAX_FILTER_CONDITIONS,
   type RowView,
   resolveDay,
-  rowMatches,
   type Sort,
 } from "@vanr/engine/bases/view";
 import { type Db, schema } from "@vanr/engine/db";
@@ -608,6 +608,8 @@ export async function queryRowsInMemory<R extends InMemoryRow>(
   if (!Number.isSafeInteger(offset) || offset < 0) throw bad("base.bad_cursor", "Invalid cursor");
 
   const searchFolded = q.search?.trim() ? foldCase(q.search.trim()) : null;
+  const matchFilter = q.filter ? compileFilter(q.filter, defs, ctx) : null;
+  const matchWithin = q.within ? compileFilter(q.within, defs, ctx) : null;
   const matched: { row: R; view: RowView }[] = [];
   for (let i = 0; i < rows.length; i++) {
     if (i > 0 && i % IN_MEMORY_ABORT_BATCH === 0) {
@@ -622,8 +624,8 @@ export async function queryRowsInMemory<R extends InMemoryRow>(
       if (typeof title !== "string" || !foldCase(title).includes(searchFolded)) continue;
     }
     const view = toRowView(row);
-    if (q.filter && !rowMatches(q.filter, defs, view, ctx)) continue;
-    if (q.within && !rowMatches(q.within, defs, view, ctx)) continue;
+    if (matchFilter && !matchFilter(view)) continue;
+    if (matchWithin && !matchWithin(view)) continue;
     matched.push({ row, view });
   }
 

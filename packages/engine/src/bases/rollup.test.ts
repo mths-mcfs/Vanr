@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { evaluateRow, planFormulas, propFType } from "../formula";
 import { type FValue, fromJson, T, toJson } from "../formula/values";
 import { applyProps, checkDefs, MAX_RELATED, type PropDef, type Props, ROLLUP_FNS } from "../props";
-import { type LinkedRow, linkedValues, rollupReadable, rollupType, rollupValue } from "./rollup";
+import { exactSum, type LinkedRow, linkedValues, rollupReadable, rollupType, rollupValue } from "./rollup";
 import { cellOf, checkFilter, type Filter, filterKind, rowMatches } from "./view";
 
 const day = (iso: string): FValue => ({ kind: "date", start: Date.parse(`${iso}T00:00:00Z`), time: false });
@@ -306,5 +306,95 @@ describe("rollup", () => {
     expect(checkFilter({ prop: "d", op: "overlaps", value: ["2026-10-01"] }, defs)).toEqual([
       "bad_value:d:overlaps",
     ]);
+  });
+
+  test("exactSum handles mid-sum safe-integer overflow, decimals, extremes, and divisors", () => {
+    // Mid-sum exceeds 2^53 while the final result returns inside safe integers:
+    // 9007 * 1e12 + 199254740993 - 1e12 = 9006199254740993 (float64 loses +1 if partial overflow isn't caught).
+    const overflowVec = [...Array.from({ length: 9007 }, () => 1e12), 199254740993, -1e12];
+    expect(exactSum(overflowVec)).toBe(9006199254740993);
+    expect(rollupValue("sum", overflowVec)).toBe(9006199254740993);
+
+    // Negative mirror of the partial-sum overflow vector.
+    const negOverflowVec = [...Array.from({ length: 9007 }, () => -1e12), -199254740993, 1e12];
+    expect(exactSum(negOverflowVec)).toBe(-9006199254740993);
+
+    // Exact decimal arithmetic, mixed integer->decimal transition, extremes, and division.
+    expect(exactSum([0.1, 0.2])).toBe(0.3);
+    expect(exactSum([10, 20, 0.1, 0.2])).toBe(30.3);
+    expect(exactSum([1e308, 1e308, -1e308])).toBe(1e308);
+    expect(exactSum([1e308, 1e308])).toBe(Infinity);
+    expect(exactSum([5e-324, 5e-324])).toBe(1e-323);
+    expect(exactSum([1], 3)).toBe(1 / 3);
+    expect(exactSum([1], 1_000_000_000_000)).toBe(1e-12);
+    expect(exactSum([])).toBe(0);
+    expect(Object.is(exactSum([-0]), 0)).toBe(true);
+  });
+
+  test("rollupValue handles >100k items without call-stack overflow for min, max, range, and date_range", () => {
+    const n = 120_000;
+    const nums = Array.from({ length: n }, (_, i) => i - 50_000);
+    expect(rollupValue("count", nums)).toBe(n);
+    expect(rollupValue("min", nums)).toBe(-50_000);
+    expect(rollupValue("max", nums)).toBe(69_999);
+    expect(rollupValue("range", nums)).toBe(119_999);
+    expect(rollupValue("sum", nums)).toBe(1_199_940_000);
+    expect(rollupValue("average", nums)).toBe(9_999.5);
+
+    const base = Date.UTC(2026, 0, 1);
+    const dates: FValue[] = Array.from({ length: n }, (_, i) => ({
+      kind: "date",
+      start: base + i * 1_000,
+      time: i === n - 1,
+    }));
+    expect(rollupValue("date_range", dates)).toEqual({
+      kind: "date",
+      start: base,
+      end: base + (n - 1) * 1_000,
+      time: true,
+    });
+  });
+
+  test("linkedValues does not cache stale defs across calls when callers mutate defs in place", () => {
+    const targetDefs: PropDef[] = [
+      { id: "yt", name: "Task", type: "text" },
+      { id: "yh", name: "Hours", type: "number" },
+    ];
+    const table = { id: "dbt_y", titlePropId: "yt", defs: targetDefs };
+    const rows = new Map<string, LinkedRow>([
+      [
+        "dbr_a",
+        {
+          id: "dbr_a",
+          tableId: "dbt_y",
+          props: { yt: "A", yh: 4 },
+          computed: {},
+          createdAt: "2026-10-23T00:00:00Z",
+          editedAt: "2026-10-23T00:00:00Z",
+          createdBy: null,
+          editedBy: null,
+        },
+      ],
+    ]);
+    const defs: PropDef[] = [
+      { id: "rel", name: "Tasks", type: "relation", relation: { tableId: "dbt_y" } },
+      {
+        id: "r",
+        name: "Total",
+        type: "rollup",
+        rollup: { relationPropId: "rel", targetPropId: "yh", fn: "sum" },
+      },
+    ];
+    const linked = { tables: new Map([["dbt_y", table]]), rows };
+    expect(linkedValues(defs, { rel: ["dbr_a"] }, linked).computed).toEqual({ r: 4 });
+
+    // Mutate targetDefs in place to a forbidden rollup type: next call must immediately see bad_rollup.
+    targetDefs[1] = {
+      id: "yh",
+      name: "Hours",
+      type: "rollup",
+      rollup: { relationPropId: "other", targetPropId: "x", fn: "count" },
+    };
+    expect(linkedValues(defs, { rel: ["dbr_a"] }, linked).computed).toEqual({ r: { err: "bad_rollup" } });
   });
 });

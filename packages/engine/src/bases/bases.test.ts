@@ -4,9 +4,14 @@ import { CsvError, inferColumns, matchHeader, parseCsv, protectCell, toCsv, uniq
 import { isPosition, keyBetween, keysBetween, PositionError } from "./position";
 import {
   checkFilter,
+  compileFilter,
   effectiveFilter,
   type Filter,
+  FOLD_LOWER,
+  FOLD_UPPER,
   filterKind,
+  filterRows,
+  foldCase,
   pruneFilter,
   type RowView,
   resolveDay,
@@ -257,6 +262,122 @@ describe("filter (oracle)", () => {
     expect(viewConfigSchema.safeParse({ filters: 1 }).success).toBe(false);
     expect(viewConfigSchema.safeParse({ columns: [{ prop: "x", width: 5 }] }).success).toBe(false);
   });
+
+  test("foldCase matches FOLD_UPPER -> FOLD_LOWER across all 65,536 BMP code units, astral chars, İ, and Σ", () => {
+    const refFold = (s: string) => {
+      let out = "";
+      for (const ch of s) {
+        const idx = FOLD_UPPER.indexOf(ch);
+        out += idx >= 0 ? (FOLD_LOWER[idx] as string) : ch;
+      }
+      return out;
+    };
+    const diffs: number[] = [];
+    for (let cp = 0; cp <= 0xffff; cp++) {
+      const ch = String.fromCharCode(cp);
+      if (foldCase(ch) !== refFold(ch)) diffs.push(cp);
+    }
+    expect(diffs).toEqual([]);
+    // Explicit non-Latin-1 invariants matching Postgres translate(s, FOLD_UPPER, FOLD_LOWER)
+    expect(foldCase("İstanbul")).toBe("İstanbul");
+    expect(foldCase("İstanbul ABC")).toBe("İstanbul abc");
+    expect(foldCase("ΣΟΦΙΑ Hello")).toBe("ΣΟΦΙΑ hello");
+    expect(foldCase("Привет World")).toBe("Привет world");
+    expect(foldCase("😀 Hello À×Ø")).toBe("😀 hello à×ø");
+    expect(foldCase("already lowercase")).toBe("already lowercase");
+  });
+
+  test("compileFilter and filterRows match rowMatches across all operator families", () => {
+    const ctx = { now: NOW, me: { type: "person" as const, id: "u1" } };
+    const rows: RowView[] = [
+      rowOf({
+        t: "Crème Brûlée",
+        n: 5,
+        s: "inProgress",
+        m: ["a"],
+        d: { start: "2026-10-22T09:00:00Z", end: "2026-10-30" },
+        c: true,
+        p: [{ type: "person", id: "u1" }],
+      }),
+      rowOf(
+        {
+          t: "İstanbul Σ",
+          n: 12,
+          s: "done",
+          m: ["a", "b"],
+          d: { start: "2026-10-01" },
+          c: false,
+          p: { type: "agent", id: "u1" },
+        },
+        { f: 24 },
+      ),
+      rowOf({ t: "", n: -3, s: "todo", m: [] }, { f: { err: "division_by_zero" } }),
+      rowOf({}),
+    ];
+    const filters: (Filter | null)[] = [
+      null,
+      { and: [] },
+      { or: [] },
+      { prop: "missing", op: "eq", value: "x" },
+      { prop: "t", op: "eq", value: "Crème Brûlée" },
+      { prop: "t", op: "neq", value: "" },
+      { prop: "t", op: "contains", value: "CRÈME" },
+      { prop: "t", op: "contains", value: "İstanbul" },
+      { prop: "t", op: "not_contains", value: "crème" },
+      { prop: "t", op: "starts_with", value: "crème" },
+      { prop: "t", op: "ends_with", value: "brûlée" },
+      { prop: "t", op: "empty" },
+      { prop: "t", op: "not_empty" },
+      { prop: "n", op: "eq", value: 5 },
+      { prop: "n", op: "neq", value: 5 },
+      { prop: "n", op: "gt", value: 4 },
+      { prop: "n", op: "gte", value: 5 },
+      { prop: "n", op: "lt", value: 5 },
+      { prop: "n", op: "lte", value: 5 },
+      { prop: "s", op: "eq", value: "done" },
+      { prop: "s", op: "neq", value: "done" },
+      { prop: "s", op: "in", value: ["todo", "done"] },
+      { prop: "s", op: "not_in", value: ["todo"] },
+      { prop: "s", op: "group", value: "inProgress" },
+      { prop: "s", op: "group", value: "constructor" },
+      { prop: "m", op: "has", value: "a" },
+      { prop: "m", op: "has_not", value: "a" },
+      { prop: "m", op: "has_any", value: ["b", "a"] },
+      { prop: "m", op: "has_any", value: ["x1", "x2", "x3", "x4", "b"] },
+      { prop: "m", op: "has_all", value: ["a", "b"] },
+      { prop: "m", op: "has_all", value: [] },
+      { prop: "p", op: "has", value: "me" },
+      { prop: "p", op: "has_not", value: { type: "agent", id: "u1" } },
+      { prop: "d", op: "eq", value: { rel: "today" } },
+      { prop: "d", op: "before", value: { rel: "tomorrow" } },
+      { prop: "d", op: "after", value: "2026-10-15" },
+      { prop: "d", op: "on_or_before", value: "2026-10-22" },
+      { prop: "d", op: "on_or_after", value: { rel: "one_week_ago" } },
+      { prop: "d", op: "between", value: ["2026-10-01", "2026-10-22"] },
+      { prop: "d", op: "overlaps", value: ["2026-10-25", "2026-10-26"] },
+      { prop: "ct", op: "eq", value: { rel: "yesterday" } },
+      { prop: "c", op: "eq", value: false },
+      { prop: "f", op: "empty" },
+      { prop: "f", op: "gt", value: 10 },
+      {
+        and: [
+          { prop: "n", op: "gte", value: 5 },
+          {
+            or: [
+              { prop: "s", op: "eq", value: "done" },
+              { prop: "c", op: "eq", value: true },
+            ],
+          },
+        ],
+      },
+    ];
+    for (const f of filters) {
+      const pred = compileFilter(f, DEFS, ctx);
+      const expected = rows.filter((r) => rowMatches(f, DEFS, r, ctx));
+      expect(rows.filter(pred)).toEqual(expected);
+      expect(filterRows(f, DEFS, rows, ctx)).toEqual(expected);
+    }
+  });
 });
 
 describe("CSV", () => {
@@ -368,6 +489,89 @@ describe("CSV", () => {
   test("unique names and header matched by name", () => {
     expect(uniqueNames(["A", "a", "B"], ["b"])).toEqual(["A", "a 2", "B 2"]);
     expect(matchHeader([" value ", "X"], DEFS).map((d) => d?.id ?? null)).toEqual(["n", null]);
+  });
+
+  test("parseCsv edge cases: BOM, CR/LF/CRLF, trailing delimiters, doubled quotes, limits", () => {
+    expect(parseCsv("\uFEFFa,b\r1,2\r\n3,4\n5,6")).toEqual([
+      ["a", "b"],
+      ["1", "2"],
+      ["3", "4"],
+      ["5", "6"],
+    ]);
+    expect(parseCsv("a,b,\n1,2,")).toEqual([
+      ["a", "b", ""],
+      ["1", "2", ""],
+    ]);
+    expect(parseCsv(",")).toEqual([["", ""]]);
+    expect(parseCsv('"""", """a"""')).toEqual([['"', ' """a"""']]);
+    expect(parseCsv('"""a",b\n"",c')).toEqual([
+      ['"a', "b"],
+      ["", "c"],
+    ]);
+    expect(parseCsv('"a"b,c')).toEqual([["ab", "c"]]);
+    expect(() => parseCsv('""')).toThrow("empty");
+    expect(() => parseCsv("\uFEFF")).toThrow("empty");
+    expect(() => parseCsv('"')).toThrow("unterminated_quote");
+    expect(() => parseCsv('"a""')).toThrow("unterminated_quote");
+    expect(() => parseCsv("'=12345", { maxBytes: 100, maxRows: 10, maxCols: 10, maxCell: 6 })).toThrow(
+      "cell_too_long",
+    );
+    expect(() => parseCsv("a,b,c", { maxBytes: 4, maxRows: 10, maxCols: 10, maxCell: 10 })).toThrow(
+      "too_large",
+    );
+  });
+
+  test("inferColumns preserves precedence, 25-option select boundary, and first-seen order", () => {
+    // Precedence: repeated numbers/checkboxes/dates/urls stay their specific type instead of select.
+    let n = 0;
+    const typed = inferColumns(
+      ["Title", "Num", "Chk", "Dat", "Url"],
+      [
+        ["r1", "1", "yes", "2026-01-01", "https://a.com"],
+        ["r2", "1", "yes", "2026-01-01", "https://a.com"],
+        ["r3", "2", "no", "2026-01-02", "https://b.com"],
+        ["r4", "2", "no", "2026-01-02", "https://b.com"],
+      ],
+      () => `o${++n}`,
+    );
+    expect(typed.map((c) => c.type)).toEqual(["text", "number", "checkbox", "date", "url"]);
+
+    // Exactly 25 distinct repeated values -> select in first-seen order; 26 -> text.
+    const rows25: string[][] = [];
+    const rows26: string[][] = [];
+    for (let rep = 0; rep < 2; rep++) {
+      for (let k = 0; k < 25; k++) rows25.push([`r${k}`, `Opt_${24 - k}`]);
+      for (let k = 0; k < 26; k++) rows26.push([`r${k}`, `Opt_${k}`]);
+    }
+    let id = 0;
+    const col25 = inferColumns(["Title", "Tag"], rows25, () => `o${++id}`)[1];
+    expect(col25?.type).toBe("select");
+    expect(col25?.options?.map((o) => o.name)).toEqual(Array.from({ length: 25 }, (_, k) => `Opt_${24 - k}`));
+    expect(inferColumns(["Title", "Tag"], rows26, () => `o${++id}`)[1]?.type).toBe("text");
+
+    // Numeric prefix followed by repeated non-numeric text must retain the numeric values in select options.
+    let mid = 0;
+    const mixed = inferColumns(
+      ["Title", "Mix"],
+      [
+        ["r1", "1"],
+        ["r2", "2"],
+        ["r3", "1"],
+        ["r4", "two"],
+        ["r5", "two"],
+        ["r6", "2"],
+      ],
+      () => `m${++mid}`,
+    )[1];
+    expect(mixed).toEqual({
+      name: "Mix",
+      type: "select",
+      options: [
+        { id: "m1", name: "1" },
+        { id: "m2", name: "2" },
+        { id: "m3", name: "two" },
+      ],
+    });
   });
 });
 

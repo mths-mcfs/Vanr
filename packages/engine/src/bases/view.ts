@@ -327,12 +327,34 @@ export const FOLD_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZÀÁÂÃÄÅÆÇÈÉÊËÌ�
 export const FOLD_LOWER = "abcdefghijklmnopqrstuvwxyzàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþ";
 
 export function foldCase(s: string): string {
-  let out = "";
-  for (const ch of s) {
-    const i = FOLD_UPPER.indexOf(ch);
-    out += i >= 0 ? (FOLD_LOWER[i] as string) : ch;
+  const len = s.length;
+  let hasUpper = false;
+  let hasNonLatin1 = false;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 65) {
+      if (c <= 90) {
+        hasUpper = true;
+      } else if (c >= 192) {
+        if (c >= 256) hasNonLatin1 = true;
+        else if (c <= 222 && c !== 215) hasUpper = true;
+      }
+    }
   }
-  return out;
+  if (!hasUpper) return s;
+  if (!hasNonLatin1) return s.toLowerCase();
+  // Mixed non-Latin-1 + Latin-1 uppercase: fold only FOLD_UPPER -> FOLD_LOWER so Postgres translate() parity holds.
+  let out = "";
+  let start = 0;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if ((c >= 65 && c <= 90) || (c >= 192 && c <= 222 && c !== 215)) {
+      if (i > start) out += s.slice(start, i);
+      out += String.fromCharCode(c + 32);
+      start = i + 1;
+    }
+  }
+  return start < len ? out + s.slice(start) : out;
 }
 
 /** What the oracle needs from the row (the same the SQL query reads). */
@@ -431,6 +453,385 @@ function endDayOf(v: unknown): string | null {
 
 const sameActor = (a: unknown, b: PropActor) =>
   typeof a === "object" && a !== null && (a as PropActor).type === b.type && (a as PropActor).id === b.id;
+
+function makeCellReader(def: PropDef): (row: RowView) => unknown {
+  const id = def.id;
+  switch (def.type) {
+    case "created_time":
+      return (row) => row.createdAt;
+    case "edited_time":
+      return (row) => row.editedAt;
+    case "creator":
+      return (row) => row.createdBy;
+    case "editor":
+      return (row) => row.editedBy;
+    case "formula":
+    case "rollup":
+      return (row) => {
+        const v = row.computed[id];
+        return v && typeof v === "object" && !Array.isArray(v) && "err" in v ? undefined : v;
+      };
+    default:
+      return (row) => row.props[id];
+  }
+}
+
+function compileNode(
+  filter: Filter,
+  defById: ReadonlyMap<string, PropDef>,
+  ctx: { now: number; me?: PropActor },
+): (row: RowView) => boolean {
+  if ("and" in filter) {
+    const parts = filter.and;
+    if (parts.length === 0) return () => true;
+    if (parts.length === 1) return compileNode(parts[0] as Filter, defById, ctx);
+    const preds = parts.map((f) => compileNode(f, defById, ctx));
+    return (row) => {
+      for (let i = 0; i < preds.length; i++) {
+        if (!(preds[i] as (r: RowView) => boolean)(row)) return false;
+      }
+      return true;
+    };
+  }
+  if ("or" in filter) {
+    const parts = filter.or;
+    if (parts.length === 0) return () => true;
+    if (parts.length === 1) return compileNode(parts[0] as Filter, defById, ctx);
+    const preds = parts.map((f) => compileNode(f, defById, ctx));
+    return (row) => {
+      for (let i = 0; i < preds.length; i++) {
+        if ((preds[i] as (r: RowView) => boolean)(row)) return true;
+      }
+      return false;
+    };
+  }
+  const def = defById.get(filter.prop);
+  if (!def) return () => false;
+  const read = makeCellReader(def);
+  const want = filter.value;
+  if (filter.op === "empty") return (row) => isEmpty(read(row));
+  if (filter.op === "not_empty") return (row) => !isEmpty(read(row));
+  switch (filterKind(def)) {
+    case "text": {
+      const w = String(want ?? "");
+      switch (filter.op) {
+        case "eq":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && v === w;
+          };
+        case "neq":
+          return (row) => {
+            const v = read(row);
+            return (typeof v === "string" ? v : "") !== w;
+          };
+        case "contains": {
+          const wf = foldCase(w);
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && foldCase(v).includes(wf);
+          };
+        }
+        case "not_contains": {
+          const wf = foldCase(w);
+          return (row) => {
+            const v = read(row);
+            const s = typeof v === "string" ? v : "";
+            return !foldCase(s).includes(wf);
+          };
+        }
+        case "starts_with": {
+          const wf = foldCase(w);
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && foldCase(v).startsWith(wf);
+          };
+        }
+        case "ends_with": {
+          const wf = foldCase(w);
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && foldCase(v).endsWith(wf);
+          };
+        }
+      }
+      return () => false;
+    }
+    case "number": {
+      const w = Number(want);
+      switch (filter.op) {
+        case "eq":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "number" && v === w;
+          };
+        case "neq":
+          return (row) => {
+            const v = read(row);
+            return typeof v !== "number" || v !== w;
+          };
+        case "gt":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "number" && v > w;
+          };
+        case "gte":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "number" && v >= w;
+          };
+        case "lt":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "number" && v < w;
+          };
+        case "lte":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "number" && v <= w;
+          };
+      }
+      return () => false;
+    }
+    case "option":
+    case "status": {
+      switch (filter.op) {
+        case "eq":
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && v === want;
+          };
+        case "neq":
+          return (row) => {
+            const v = read(row);
+            return (typeof v === "string" ? v : null) !== want;
+          };
+        case "in": {
+          const set = Array.isArray(want) ? new Set(want as string[]) : null;
+          if (!set || set.size === 0) return () => false;
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && set.has(v);
+          };
+        }
+        case "not_in": {
+          const set = Array.isArray(want) ? new Set(want as string[]) : null;
+          if (!set || set.size === 0) return () => true;
+          return (row) => {
+            const v = read(row);
+            return typeof v !== "string" || !set.has(v);
+          };
+        }
+        case "group": {
+          // the group name comes from the filter: only the three own keys, never an inherited one
+          const g =
+            want === "todo" || want === "inProgress" || want === "done" ? (def.groups?.[want] ?? []) : [];
+          if (g.length === 0) return () => false;
+          const set = new Set(g);
+          return (row) => {
+            const v = read(row);
+            return typeof v === "string" && set.has(v);
+          };
+        }
+      }
+      return () => false;
+    }
+    case "multi": {
+      switch (filter.op) {
+        case "has": {
+          const target = String(want);
+          return (row) => {
+            const v = read(row);
+            return Array.isArray(v) && (v as string[]).includes(target);
+          };
+        }
+        case "has_not": {
+          const target = String(want);
+          return (row) => {
+            const v = read(row);
+            return !Array.isArray(v) || !(v as string[]).includes(target);
+          };
+        }
+        case "has_any": {
+          const list = Array.isArray(want) ? (want as string[]) : [];
+          if (list.length === 0) return () => false;
+          if (list.length > 4) {
+            const set = new Set(list);
+            return (row) => {
+              const v = read(row);
+              if (!Array.isArray(v)) return false;
+              for (let i = 0; i < v.length; i++) {
+                if (set.has(v[i] as string)) return true;
+              }
+              return false;
+            };
+          }
+          return (row) => {
+            const v = read(row);
+            if (!Array.isArray(v)) return false;
+            const have = v as string[];
+            for (let i = 0; i < list.length; i++) {
+              if (have.includes(list[i] as string)) return true;
+            }
+            return false;
+          };
+        }
+        case "has_all": {
+          const list = Array.isArray(want) ? (want as string[]) : [];
+          if (list.length === 0) return () => true;
+          return (row) => {
+            const v = read(row);
+            if (!Array.isArray(v)) return false;
+            const have = v as string[];
+            for (let i = 0; i < list.length; i++) {
+              if (!have.includes(list[i] as string)) return false;
+            }
+            return true;
+          };
+        }
+      }
+      return () => false;
+    }
+    case "person": {
+      const who = want === "me" ? ctx.me : (want as PropActor | undefined);
+      if (!who || (filter.op !== "has" && filter.op !== "has_not")) return () => false;
+      const whoType = who.type;
+      const whoId = who.id;
+      const wantHas = filter.op === "has";
+      return (row) => {
+        const v = read(row);
+        let has = false;
+        if (Array.isArray(v)) {
+          for (let i = 0; i < v.length; i++) {
+            const a = v[i];
+            if (
+              typeof a === "object" &&
+              a !== null &&
+              (a as PropActor).type === whoType &&
+              (a as PropActor).id === whoId
+            ) {
+              has = true;
+              break;
+            }
+          }
+        } else if (
+          typeof v === "object" &&
+          v !== null &&
+          (v as PropActor).type === whoType &&
+          (v as PropActor).id === whoId
+        ) {
+          has = true;
+        }
+        return wantHas ? has : !has;
+      };
+    }
+    case "date": {
+      const isTimeCol = def.type === "created_time" || def.type === "edited_time";
+      const readDay = isTimeCol
+        ? (v: unknown): string | null => {
+            if (v === undefined || v === null) return null;
+            const parsed = parseIso(String(v));
+            return parsed ? isoDay(parsed.ms) : null;
+          }
+        : (v: unknown): string | null =>
+            typeof v === "object" && v !== null && "start" in v && typeof v.start === "string"
+              ? dayOfText(v.start)
+              : null;
+      if (filter.op === "between" || filter.op === "overlaps") {
+        const [a, b] = Array.isArray(want) ? want : [];
+        const from = resolveDay(a, ctx.now);
+        const to = resolveDay(b, ctx.now);
+        if (from === null || to === null) return () => false;
+        if (filter.op === "between") {
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d >= from && d <= to;
+          };
+        }
+        return (row) => {
+          const v = read(row);
+          const d = readDay(v);
+          if (d === null || d > to) return false;
+          const end = endDayOf(v) ?? d;
+          return (end > d ? end : d) >= from;
+        };
+      }
+      const w = resolveDay(want, ctx.now);
+      if (w === null) return () => false;
+      switch (filter.op) {
+        case "eq":
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d === w;
+          };
+        case "before":
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d < w;
+          };
+        case "after":
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d > w;
+          };
+        case "on_or_before":
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d <= w;
+          };
+        case "on_or_after":
+          return (row) => {
+            const d = readDay(read(row));
+            return d !== null && d >= w;
+          };
+      }
+      return () => false;
+    }
+    case "checkbox": {
+      if (filter.op !== "eq") return () => false;
+      const expected = want === true;
+      return (row) => (read(row) === true) === expected;
+    }
+    case "file":
+      return () => false;
+  }
+}
+
+/**
+ * Compile a filter once for evaluating a batch of rows against the same schema and context (`now`, `me`).
+ * Pre-resolves property definitions, folded text needles, option sets, actors, and relative dates.
+ * Discard the returned predicate after the batch so schema mutations are never seen as stale.
+ */
+export function compileFilter(
+  filter: Filter | null | undefined,
+  defs: readonly PropDef[],
+  ctx: { now: number; me?: PropActor },
+): (row: RowView) => boolean {
+  if (!filter) return () => true;
+  const defById = new Map<string, PropDef>();
+  for (let i = 0; i < defs.length; i++) {
+    const d = defs[i] as PropDef;
+    if (!defById.has(d.id)) defById.set(d.id, d);
+  }
+  return compileNode(filter, defById, ctx);
+}
+
+/** Filter a batch of rows using a single compiled filter predicate, discarded after evaluation. */
+export function filterRows<R extends RowView>(
+  filter: Filter | null | undefined,
+  defs: readonly PropDef[],
+  rows: readonly R[],
+  ctx: { now: number; me?: PropActor },
+): R[] {
+  if (!filter) return [...rows];
+  const pred = compileFilter(filter, defs, ctx);
+  const out: R[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i] as R;
+    if (pred(row)) out.push(row);
+  }
+  return out;
+}
 
 /** Does the row match the filter? `me` is who is querying (for "person is me"). */
 export function rowMatches(
