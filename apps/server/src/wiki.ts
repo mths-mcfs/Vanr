@@ -28,7 +28,7 @@ import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
 import { forbidden, HttpError, notFound } from "./http";
-import { reindex, unindex } from "./search-index";
+import { reindex, reindexMany, unindex } from "./search-index";
 import { accessView, canReadPage, readablePagesSql, type WikiAccess, type WikiViewer } from "./wiki-access";
 import { logChange } from "./wiki-changes";
 import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./wiki-links";
@@ -964,7 +964,16 @@ export async function createPages(
     for (const input of inputs) out.push(await insertPage(tx, { ...input, workspaceId }, at));
     return out;
   });
-  for (const row of rows) await afterWrite(deps, row, "api");
+  if (rows.length === 1) {
+    await afterWrite(deps, rows[0]!, "api");
+  } else if (rows.length > 1) {
+    await reindexMany(
+      deps,
+      "wiki",
+      rows.map((r) => r.id),
+    );
+    for (const row of rows) deps.wikiLive.pageSaved(row);
+  }
   return rows;
 }
 

@@ -583,6 +583,117 @@ describe("search in SQL: beyond the contract", () => {
       ]),
     ).toEqual(["fa"]);
   });
+
+  test("upsertMany batches >500 total chunks across sources, deduplicates keys (last wins), skips unchanged, and removes emptied sources", async () => {
+    const db = await pglite();
+    const index = new PgSearchIndex(db, { access: worldAccess(world), embedder: fakeEmbedder() });
+
+    // 60 sources * 12 chunks = 720 chunks (> INSERT_BATCH = 500) plus a duplicate entry for s0.
+    const entries = [
+      {
+        source: { kind: "wiki" as const, id: "s0" },
+        chunks: [chunk({ ordinal: 0, text: "stale_duplicate_payload" })],
+      },
+      ...Array.from({ length: 60 }, (_, s) => ({
+        source: {
+          kind: (s % 3 === 0 ? "wiki" : s % 3 === 1 ? "file" : "message") as SourceRef["kind"],
+          id: `s${s}`,
+        },
+        chunks: Array.from({ length: 12 }, (_, ordinal) =>
+          chunk({
+            ordinal,
+            text: `batchsource${s} chunkmarker${s}x${ordinal}`,
+            scope: { kind: "workspace" },
+          }),
+        ),
+      })),
+    ];
+
+    await index.upsertMany(entries);
+    const total = z
+      .array(z.object({ c: z.number() }))
+      .parse(
+        ((await db.execute(sql`select count(*)::int as c from search_chunks`)) as { rows?: unknown }).rows,
+      );
+    expect(total[0]?.c).toBe(720);
+
+    const u1: Viewer = { workspaceId: "o", userId: "u1" };
+    // Earlier duplicate entry for s0 was superseded by the last entry.
+    expect(await index.search(u1, "stale_duplicate_payload")).toEqual([]);
+    expect((await index.search(u1, "chunkmarker0x11")).map((h) => h.source.id)).toEqual(["s0"]);
+    expect((await index.search(u1, "chunkmarker59x11")).map((h) => h.source.id)).toEqual(["s59"]);
+
+    const idsFor = async (sourceId: string) =>
+      z
+        .array(z.object({ id: z.string() }))
+        .parse(
+          (
+            (await db.execute(
+              sql`select id::text as id from search_chunks where source_id = ${sourceId} order by ordinal`,
+            )) as { rows?: unknown }
+          ).rows,
+        )
+        .map((r) => r.id);
+
+    const s1Before = await idsFor("s1");
+    const s2Before = await idsFor("s2");
+
+    // Re-upserting s1 unchanged + s2 modified + s3 emptied in one batch leaves s1 row IDs intact.
+    await index.upsertMany([
+      entries[2]!, // s1 unchanged
+      {
+        source: { kind: "message", id: "s2" },
+        chunks: [chunk({ ordinal: 0, text: "s2_replaced_payload", scope: { kind: "workspace" } })],
+      },
+      { source: { kind: "wiki", id: "s3" }, chunks: [] },
+    ]);
+
+    expect(await idsFor("s1")).toEqual(s1Before);
+    expect(await idsFor("s2")).not.toEqual(s2Before);
+    expect(await idsFor("s3")).toEqual([]);
+    expect((await index.search(u1, "s2_replaced_payload")).map((h) => h.source.id)).toEqual(["s2"]);
+    expect(await index.search(u1, "chunkmarker3x0")).toEqual([]);
+  });
+
+  test("upsertMany [A, B] and [B, A] produce identical indexed state and lock keys deterministically", async () => {
+    const db = await pglite();
+    const index = new PgSearchIndex(db, { access: worldAccess(world) });
+    const a = {
+      source: { kind: "wiki" as const, id: "doc-a" },
+      chunks: [chunk({ title: "Alpha", text: "alpha parity token", scope: { kind: "workspace" } })],
+    };
+    const b = {
+      source: { kind: "wiki" as const, id: "doc-b" },
+      chunks: [chunk({ title: "Beta", text: "beta parity token", scope: { kind: "workspace" } })],
+    };
+
+    await index.upsertMany([a, b]);
+    const snapshot = async () =>
+      z
+        .array(z.object({ source_id: z.string(), title: z.string(), text: z.string() }))
+        .parse(
+          (
+            (await db.execute(
+              sql`select source_id, title, text from search_chunks order by source_id, ordinal`,
+            )) as { rows?: unknown }
+          ).rows,
+        );
+    const first = await snapshot();
+
+    // Reverse order replay produces identical rows without rewriting.
+    await index.upsertMany([b, a]);
+    expect(await snapshot()).toEqual(first);
+
+    // Reverse order overwrite with new text converges cleanly.
+    await index.upsertMany([
+      { ...b, chunks: [chunk({ title: "Beta2", text: "beta updated", scope: { kind: "workspace" } })] },
+      { ...a, chunks: [chunk({ title: "Alpha2", text: "alpha updated", scope: { kind: "workspace" } })] },
+    ]);
+    expect(await snapshot()).toEqual([
+      { source_id: "doc-a", title: "Alpha2", text: "alpha updated" },
+      { source_id: "doc-b", title: "Beta2", text: "beta updated" },
+    ]);
+  });
 });
 
 describe.skipIf(!url)("search on a real Postgres", () => {
@@ -1065,6 +1176,81 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect(rows).toEqual([
       { ordinal: 0, embed_state: "done", embedding_model: "voyage:voyage-4", has_vec: true },
       { ordinal: 1, embed_state: "pending", embedding_model: null, has_vec: false },
+    ]);
+  });
+
+  test("upsertMany concurrent [A,B] vs [B,A] never deadlocks, preserves per-source vectors, and batches embedPending/reconcileEmbeddings", async () => {
+    const db = await realPostgres();
+    const embedder = fakeEmbedder({ model: "voyage-4" });
+    const access = {
+      ...worldAccess(world),
+      publicChannelSql: (col: ReturnType<typeof sql>) => sql`${col} = 'pub'`,
+    };
+    const index = new PgSearchIndex(db, { access, embedder });
+    const srcA: SourceRef = { kind: "wiki", id: "lock-a" };
+    const srcB: SourceRef = { kind: "wiki", id: "lock-b" };
+    const mk = (id: string, text: string) => ({
+      source: { kind: "wiki" as const, id },
+      chunks: [chunk({ ordinal: 0, text }), chunk({ ordinal: 1, text: `${text} tail` })],
+    });
+
+    await index.upsertMany([mk("lock-a", "seed a"), mk("lock-b", "seed b")]);
+    expect(await index.embedPending()).toBe(4);
+
+    // Concurrent opposing batch orders [A, B] vs [B, A] and single upserts must never deadlock.
+    await Promise.all([db.execute(sql`select 1`), db.execute(sql`select 1`), db.execute(sql`select 1`)]);
+    const settled = await Promise.allSettled([
+      index.upsertMany([mk("lock-a", "wave1 a"), mk("lock-b", "wave1 b")]),
+      index.upsertMany([mk("lock-b", "wave2 b"), mk("lock-a", "wave2 a")]),
+      index.upsert(srcA, mk("lock-a", "wave3 a").chunks),
+      index.upsert(srcB, mk("lock-b", "wave3 b").chunks),
+    ]);
+    expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled", "fulfilled"]);
+
+    // Cloud reconcileEmbeddings with publicChannelSql ignores clean private/DM chunks in SQL.
+    await index.upsertMany([
+      {
+        source: { kind: "message", id: "priv-clean" },
+        chunks: [chunk({ text: "private clean", scope: { kind: "channel", channelId: "priv" } })],
+      },
+      {
+        source: { kind: "message", id: "pub-embed" },
+        chunks: [chunk({ text: "public embed", scope: { kind: "channel", channelId: "pub" } })],
+      },
+    ]);
+    expect(await index.embedPending()).toBe(5);
+    expect(await index.reconcileEmbeddings()).toBe(0);
+
+    // Unchanged source keeps done vector; edited chunk re-queues while sibling chunk keeps done vector.
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "lock-a" },
+        chunks: [chunk({ ordinal: 0, text: "steady_zero" }), chunk({ ordinal: 1, text: "changing_one" })],
+      },
+      {
+        source: { kind: "message", id: "pub-embed" },
+        chunks: [chunk({ text: "public embed", scope: { kind: "channel", channelId: "pub" } })],
+      },
+    ]);
+    expect(await index.embedPending()).toBe(2);
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "lock-a" },
+        chunks: [chunk({ ordinal: 0, text: "steady_zero" }), chunk({ ordinal: 1, text: "edited_one" })],
+      },
+      {
+        source: { kind: "message", id: "pub-embed" },
+        chunks: [chunk({ text: "public embed", scope: { kind: "channel", channelId: "pub" } })],
+      },
+    ]);
+    const states = (await db.execute(
+      sql`select source_id, ordinal, embed_state from search_chunks
+          where source_id in ('lock-a', 'pub-embed') order by source_id, ordinal`,
+    )) as unknown as { source_id: string; ordinal: number; embed_state: string }[];
+    expect(states).toEqual([
+      { source_id: "lock-a", ordinal: 0, embed_state: "done" },
+      { source_id: "lock-a", ordinal: 1, embed_state: "pending" },
+      { source_id: "pub-embed", ordinal: 0, embed_state: "done" },
     ]);
   });
 });
