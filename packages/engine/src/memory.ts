@@ -257,22 +257,22 @@ const REPLACEMENT_MARKER_FIXED_ASCII_RE =
   /\b(?:instead of|rather than|(?:switched|migrated|moved|changed) to|no longer [a-z]+|now (?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em vez de|ao inves de|(?:trocou|mudou|migrou) para|nao [a-z]+ mais|agora (?:usa|e|abre|fecha|prefere|apenas|somente))\b/;
 
 const EN_SHIFT_FROM_RE = /(?<![\p{L}\p{N}_])(?:switched|migrated|moved|changed)\s+from(\s+)/giu;
-const EN_TO_TAIL_RE = /(\s+)to(?![\p{L}\p{N}_])/giu;
+const EN_TO_TAIL_RE = /(?<!\s)(\s+)to(?![\p{L}\p{N}_])/giu;
 const PT_SHIFT_DE_RE = /(?<![\p{L}\p{N}_])(?:trocou|mudou|migrou)\s+de(\s+)/giu;
-const PT_PARA_TAIL_RE = /(\s+)para(?![\p{L}\p{N}_])/giu;
+const PT_PARA_TAIL_RE = /(?<!\s)(\s+)para(?![\p{L}\p{N}_])/giu;
 const EN_REPLACED_RE = /(?<![\p{L}\p{N}_])replaced(\s+)/giu;
-const EN_WITH_TAIL_RE = /(\s+)with(?![\p{L}\p{N}_])/giu;
+const EN_WITH_TAIL_RE = /(?<!\s)(\s+)with(?![\p{L}\p{N}_])/giu;
 const PT_SUBSTITUIU_RE = /(?<![\p{L}\p{N}_])substituiu(\s+)/giu;
-const PT_POR_TAIL_RE = /(\s+)por(?![\p{L}\p{N}_])/giu;
+const PT_POR_TAIL_RE = /(?<!\s)(\s+)por(?![\p{L}\p{N}_])/giu;
 
 const EN_SHIFT_FROM_ASCII_RE = /\b(?:switched|migrated|moved|changed)\s+from(\s+)/gi;
-const EN_TO_TAIL_ASCII_RE = /(\s+)to\b/gi;
+const EN_TO_TAIL_ASCII_RE = /(?<!\s)(\s+)to\b/gi;
 const PT_SHIFT_DE_ASCII_RE = /\b(?:trocou|mudou|migrou)\s+de(\s+)/gi;
-const PT_PARA_TAIL_ASCII_RE = /(\s+)para\b/gi;
+const PT_PARA_TAIL_ASCII_RE = /(?<!\s)(\s+)para\b/gi;
 const EN_REPLACED_ASCII_RE = /\breplaced(\s+)/gi;
-const EN_WITH_TAIL_ASCII_RE = /(\s+)with\b/gi;
+const EN_WITH_TAIL_ASCII_RE = /(?<!\s)(\s+)with\b/gi;
 const PT_SUBSTITUIU_ASCII_RE = /\bsubstituiu(\s+)/gi;
-const PT_POR_TAIL_ASCII_RE = /(\s+)por\b/gi;
+const PT_POR_TAIL_ASCII_RE = /(?<!\s)(\s+)por\b/gi;
 
 function isLineTerminator(code: number): boolean {
   return code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;

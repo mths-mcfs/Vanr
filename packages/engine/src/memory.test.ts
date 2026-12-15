@@ -291,5 +291,20 @@ describe("normalization and contradiction detection", () => {
     expect(detectMemoryContradiction({ text: `${prefix}alpha` }, { text: `${prefix}beta` }).contradicts).toBe(
       true,
     );
+
+    // Long whitespace runs without a closing marker stay linear and do not break valid matches.
+    const longSpaces = `Acme replaced Stripe${" ".repeat(16_000)}yesterday`;
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: longSpaces },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: `Acme replaced Stripe${" ".repeat(1_000)}\n  with Adyen` },
+      ).contradicts,
+    ).toBe(true);
   });
 });
