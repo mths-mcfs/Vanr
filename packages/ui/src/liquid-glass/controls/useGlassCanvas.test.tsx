@@ -151,5 +151,17 @@ describe("useGlassCanvas reactive invalidation in Choice controls", () => {
       root!.render(<Harness tick={25} checked="indeterminate" swOn={true} invalid={true} disabled={false} />);
     });
     expect(invalidateCount).toBe(5);
+
+    // Inline root style token changes invalidate controls even when parent re-renders with identical props.
+    document.documentElement.style.setProperty("--vr-line-control", "#0000ff");
+    await flushMicrotasks();
+    expect(invalidateCount).toBe(7);
+
+    // Subsequent stable parent re-renders still produce 0 extra invalidations.
+    await act(async () => {
+      root!.render(<Harness tick={26} checked="indeterminate" swOn={true} invalid={true} disabled={false} />);
+    });
+    expect(invalidateCount).toBe(7);
+    document.documentElement.style.removeProperty("--vr-line-control");
   });
 });

@@ -16,6 +16,8 @@
 // COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { parseColorSchemeMode } from "./controls/tokens.ts";
+
 export type Rgb = [number, number, number];
 export type Rgba = [number, number, number, number];
 
@@ -1104,24 +1106,21 @@ void main() {
 }
 `;
 
-// Max channel difference between two pictures of the surroundings at a glance (mip level 2 ≈ 1/4 size),
-// written into a 1×1 texel and read back asynchronously through a WebGL2 PBO so Vulkan never stalls.
+// Max channel difference across every texel of the compared mip (mip 2 ≈ 1/4 size), written into
+// a 1×1 texel and read back asynchronously through a WebGL2 PBO so Vulkan never stalls.
 const GLANCE_DIFF = `#version 300 es
 precision highp float;
 uniform sampler2D uWas, uNext;
-uniform vec2 uGrid;
+uniform int uLod;
 out vec4 o;
 void main() {
+  ivec2 sz = textureSize(uNext, uLod);
   float m = 0.0;
-  int gx = int(uGrid.x);
-  int gy = int(uGrid.y);
-  for (int y = 0; y < 32; y++) {
-    if (y >= gy) break;
-    float v = (float(y) + 0.5) / uGrid.y;
-    for (int x = 0; x < 32; x++) {
-      if (x >= gx) break;
-      vec2 uv = vec2((float(x) + 0.5) / uGrid.x, v);
-      vec4 d = abs(textureLod(uWas, uv, 2.0) - textureLod(uNext, uv, 2.0));
+  for (int y = 0; y < 256; y++) {
+    if (y >= sz.y) break;
+    for (int x = 0; x < 256; x++) {
+      if (x >= sz.x) break;
+      vec4 d = abs(texelFetch(uWas, ivec2(x, y), uLod) - texelFetch(uNext, ivec2(x, y), uLod));
       m = max(m, max(max(d.r, d.g), max(d.b, d.a)));
     }
   }
@@ -2134,12 +2133,11 @@ function createEngine(): GlassEngine | null {
   // where the picture was taken (the canvas's box then, CSS px) and how far past it it reaches.
   const around = layer();
   if (!around.ctx) return null;
-  /** Staging texture used when a new surroundings capture arrives mid-fade so we can diff against `a.next`. */
-  const aroundPic: Picture = { tex: null, w: 0, h: 0 };
   type GlanceProbe = {
     pbo: WebGLBuffer;
     sync: WebGLSync;
     redirect: boolean;
+    staged: Picture | null;
     now: number;
     over: number;
     even: boolean;
@@ -2241,7 +2239,7 @@ function createEngine(): GlassEngine | null {
     return (mixer = { program: mixing, at: gl.getUniformLocation(mixing, "uMix"), fbo, sure: false });
   };
   let glanceDiff:
-    | { program: WebGLProgram; grid: WebGLUniformLocation | null; fbo: WebGLFramebuffer; tex: WebGLTexture }
+    | { program: WebGLProgram; lod: WebGLUniformLocation | null; fbo: WebGLFramebuffer; tex: WebGLTexture }
     | null
     | undefined;
   const glanceByte = new Uint8Array(4);
@@ -2277,12 +2275,13 @@ function createEngine(): GlassEngine | null {
     gl.uniform1i(gl.getUniformLocation(prog, "uWas"), 4);
     gl.uniform1i(gl.getUniformLocation(prog, "uNext"), 5);
     gl.useProgram(program);
-    return (glanceDiff = { program: prog, grid: gl.getUniformLocation(prog, "uGrid"), fbo, tex });
+    return (glanceDiff = { program: prog, lod: gl.getUniformLocation(prog, "uLod"), fbo, tex });
   };
   const dropProbe = (a: Mirrored) => {
     if (!a.probe) return;
     gl.deleteSync(a.probe.sync);
     gl.deleteBuffer(a.probe.pbo);
+    if (a.probe.staged?.tex) gl.deleteTexture(a.probe.staged.tex);
     a.probe = null;
   };
   const startGlanceProbe = (
@@ -2295,6 +2294,11 @@ function createEngine(): GlassEngine | null {
   ) => {
     const gd = glanceDiffOf();
     if (!gd) return false;
+    const lod = Math.min(2, Math.floor(Math.log2(Math.max(a.w, a.h))));
+    const mw = Math.max(1, a.w >> lod);
+    const mh = Math.max(1, a.h >> lod);
+    // Preserve the fade if the compared mip exceeds full-coverage loop bounds.
+    if (mw > 256 || mh > 256 || mw * mh > 16384) return false;
     dropProbe(a);
     const pbo = gl.createBuffer();
     if (!pbo) return false;
@@ -2307,9 +2311,7 @@ function createEngine(): GlassEngine | null {
     gl.bindFramebuffer(gl.FRAMEBUFFER, gd.fbo);
     gl.viewport(0, 0, 1, 1);
     gl.useProgram(gd.program);
-    const gx = Math.min(32, Math.max(1, Math.round(a.w * GLANCE)));
-    const gy = Math.min(32, Math.max(1, Math.round(a.h * GLANCE)));
-    gl.uniform2f(gd.grid, gx, gy);
+    gl.uniform1i(gd.lod, lod);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
@@ -2324,6 +2326,20 @@ function createEngine(): GlassEngine | null {
     a.probe = { pbo, sync, ...info };
     return true;
   };
+  const applyRedirect = (
+    a: Mirrored,
+    staged: Picture,
+    info: Pick<GlanceProbe, "now" | "over" | "even" | "dx" | "dy">,
+  ) => {
+    [a.pic, a.was] = [a.was, a.pic];
+    if (a.next.tex) gl.deleteTexture(a.next.tex);
+    a.next = staged;
+    a.since = info.now;
+    a.over = info.over;
+    a.even = info.even;
+    a.dx = info.dx;
+    a.dy = info.dy;
+  };
   const pollGlanceProbe = (a: Mirrored): boolean => {
     const p = a.probe;
     if (!p) return false;
@@ -2336,19 +2352,18 @@ function createEngine(): GlassEngine | null {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       diff = glanceByte[0]!;
     }
-    dropProbe(a);
     if (p.redirect) {
-      if (diff > GLANCE_APART) {
-        [a.pic, a.was] = [a.was, a.pic];
-        a.since = p.now;
-        a.over = p.over;
-        a.even = p.even;
-        a.dx = p.dx;
-        a.dy = p.dy;
+      const staged = p.staged;
+      p.staged = null;
+      dropProbe(a);
+      if (diff > GLANCE_APART && staged?.tex) {
+        applyRedirect(a, staged, p);
         return true;
       }
+      if (staged?.tex) gl.deleteTexture(staged.tex);
       return false;
     }
+    dropProbe(a);
     if (diff <= GLANCE_APART) {
       settle(a);
       return true;
@@ -2526,10 +2541,12 @@ function createEngine(): GlassEngine | null {
   const resolved = new Map<string, Rgba>();
   let frameResolved: Map<string, Rgba> | null = null;
   const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
-  const bodyIsDark = () => {
-    const scheme = getComputedStyle(document.body).colorScheme.trim();
-    if (scheme === "dark") return true;
-    if (scheme === "light") return false;
+  const bodyIsDark = (): boolean | null => {
+    const mode = parseColorSchemeMode(getComputedStyle(document.body).colorScheme);
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    if (mode === "both") return darkScheme.matches;
+    if (mode === "unknown") return null;
     const bodyTheme = document.body.getAttribute("data-theme");
     if (bodyTheme === "dark") return true;
     if (bodyTheme === "light") return false;
@@ -2544,7 +2561,9 @@ function createEngine(): GlassEngine | null {
     if (direct) return direct;
     const ld = LIGHT_DARK_EXPR_RE.exec(expr.trim());
     if (!ld) return null;
-    return parseAbsoluteRgba((bodyIsDark() ? ld[2] : ld[1]) ?? "");
+    const dark = bodyIsDark();
+    if (dark === null) return null;
+    return parseAbsoluteRgba((dark ? ld[2] : ld[1]) ?? "");
   };
   const resolveColor = (css: string): Rgba => {
     if (!probe) return [1, 1, 1, 1];
@@ -3522,7 +3541,7 @@ function createEngine(): GlassEngine | null {
               a.dx = dx;
               a.dy = dy;
             }
-            pendingProbe = { redirect, now, over, even: !!f.live, dx, dy };
+            pendingProbe = { redirect, staged: null, now, over, even: !!f.live, dx, dy };
           } else if (!same) {
             a.since = 0;
           }
@@ -3553,7 +3572,7 @@ function createEngine(): GlassEngine | null {
         fresh = false;
         const t = (now - a.since) / a.over;
         share = t >= 1 ? 1 : a.even ? t : 0.5 - 0.5 * Math.cos(Math.PI * t);
-        if (t < 1) turning.add(v);
+        if (t < 1 || a.probe) turning.add(v);
       }
       set(
         "uAroundBox",
@@ -3814,25 +3833,21 @@ function createEngine(): GlassEngine | null {
         startGlanceProbe(picture, picture.was.tex, picture.next.tex, devW, devH, pendingProbe);
       }
     } else if (picture && pendingProbe?.redirect && picture.next.tex) {
+      const staged: Picture = { tex: null, w: 0, h: 0 };
       gl.activeTexture(gl.TEXTURE5);
-      upload(aroundPic, around.canvas, true);
-      if (aroundPic.tex) {
-        startGlanceProbe(picture, picture.next.tex, aroundPic.tex, devW, devH, pendingProbe);
-        const swapTex = picture.next.tex;
-        const swapW = picture.next.w;
-        const swapH = picture.next.h;
-        picture.next.tex = aroundPic.tex;
-        picture.next.w = aroundPic.w;
-        picture.next.h = aroundPic.h;
-        aroundPic.tex = swapTex;
-        aroundPic.w = swapW;
-        aroundPic.h = swapH;
+      upload(staged, around.canvas, true);
+      if (
+        staged.tex &&
+        !startGlanceProbe(picture, picture.next.tex, staged.tex, devW, devH, { ...pendingProbe, staged })
+      ) {
+        applyRedirect(picture, staged, pendingProbe);
+        share = 0;
       }
     } else if (picture) {
       gl.activeTexture(picture.since ? gl.TEXTURE5 : gl.TEXTURE2);
       upload(picture.since ? picture.next : picture.pic, around.canvas, true);
     }
-    if (seen?.since) {
+    if (seen?.since && !seen.probe?.redirect) {
       if (share >= 1) settle(seen);
       else mix(seen, share, devW, devH);
     }

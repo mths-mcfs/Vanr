@@ -76,4 +76,27 @@ describe("resolveCssColor dynamic safety without DOM probe thrashing", () => {
     document.documentElement.classList.add("dark");
     expect(resolveCssColor("--vr-accent", el)).toBe("#ddeeff");
   });
+
+  test("honors 'dark only' and 'light only' computed colorScheme tokens", () => {
+    document.documentElement.style.setProperty("--vr-accent", "light-dark(#1e201b, #ededed)");
+    const el = document.createElement("div");
+    document.body.append(el);
+    const orig = globalThis.getComputedStyle;
+    let fakeScheme = "dark only";
+    globalThis.getComputedStyle = ((target: Element, pseudo?: string | null) =>
+      new Proxy(orig(target, pseudo), {
+        get: (obj, prop) => {
+          if (prop === "colorScheme") return fakeScheme;
+          const v = Reflect.get(obj, prop);
+          return typeof v === "function" ? v.bind(obj) : v;
+        },
+      })) as typeof getComputedStyle;
+    try {
+      expect(resolveCssColor("--vr-accent", el, "light")).toBe("#ededed");
+      fakeScheme = "light only";
+      expect(resolveCssColor("--vr-accent", el, "dark")).toBe("#1e201b");
+    } finally {
+      globalThis.getComputedStyle = orig;
+    }
+  });
 });

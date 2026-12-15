@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { parseColorSchemeMode } from "./controls/tokens.ts";
 import {
   COHESION,
   type CohesionCandidate,
@@ -184,5 +185,20 @@ describe("parseAbsoluteRgba", () => {
     expect(parseAbsoluteRgba("color-mix(in srgb, red, blue)")).toBeNull();
     expect(parseAbsoluteRgba("rgb(255, 0, 0 / 0.5)")).toBeNull();
     expect(parseAbsoluteRgba("")).toBeNull();
+  });
+});
+
+describe("parseColorSchemeMode", () => {
+  test("recognizes single schemes with or without 'only', dual schemes, empty, and unknown values", () => {
+    expect(parseColorSchemeMode("dark")).toBe("dark");
+    expect(parseColorSchemeMode("dark only")).toBe("dark");
+    expect(parseColorSchemeMode("only dark")).toBe("dark");
+    expect(parseColorSchemeMode("light")).toBe("light");
+    expect(parseColorSchemeMode("light only")).toBe("light");
+    expect(parseColorSchemeMode("only light")).toBe("light");
+    expect(parseColorSchemeMode("light dark")).toBe("both");
+    expect(parseColorSchemeMode("dark light")).toBe("both");
+    expect(parseColorSchemeMode("")).toBe("empty");
+    expect(parseColorSchemeMode("normal")).toBe("unknown");
   });
 });

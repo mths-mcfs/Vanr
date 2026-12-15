@@ -9,6 +9,24 @@ import { useGlassEnabled } from "../index.ts";
 import type { GlassViewHandle, GlassViewSpec, GlassViewStats } from "./runtime.ts";
 
 let webgl2Probe: { getContext: typeof HTMLCanvasElement.prototype.getContext; ok: boolean } | null = null;
+const rootStyleListeners = new Set<() => void>();
+let rootStyleObserver: MutationObserver | null = null;
+
+function subscribeRootStyle(listener: () => void): () => void {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
+  rootStyleListeners.add(listener);
+  if (!rootStyleObserver) {
+    rootStyleObserver = new MutationObserver(() => rootStyleListeners.forEach((fn) => fn()));
+    rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+  }
+  return () => {
+    rootStyleListeners.delete(listener);
+    if (rootStyleListeners.size === 0) {
+      rootStyleObserver?.disconnect();
+      rootStyleObserver = null;
+    }
+  };
+}
 
 function supportsWebGL2(): boolean {
   if (typeof document === "undefined") return false;
@@ -53,6 +71,9 @@ export function useGlassCanvas(spec: UseGlassCanvasSpec) {
     const canvas = canvasRef.current;
     if (!canvas || effectiveDisabled || !supportsWebGL2()) return;
     let disposed = false;
+    const unsubscribeRootStyle = subscribeRootStyle(() => {
+      handle.current?.invalidate();
+    });
     // The renderer loads lazily: it is the control's own chunk, fetched when one is on the page.
     import("./runtime.ts")
       .then(({ getGlassRuntime }) => getGlassRuntime())
@@ -65,6 +86,7 @@ export function useGlassCanvas(spec: UseGlassCanvasSpec) {
       .catch(() => {});
     return () => {
       disposed = true;
+      unsubscribeRootStyle();
       handle.current?.dispose();
       handle.current = null;
     };

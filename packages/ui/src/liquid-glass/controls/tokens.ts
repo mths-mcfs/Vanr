@@ -81,17 +81,39 @@ function unwrapLightDark(css: string, theme: GlassThemeName): string {
   return (theme === "dark" ? match[2] : match[1])?.trim() ?? "";
 }
 
-function activeThemeFor(contextEl: Element | null | undefined, fallback?: GlassThemeName): GlassThemeName {
-  const scoped = contextEl?.closest("[data-theme]")?.getAttribute("data-theme");
-  if (scoped === "dark" || scoped === "light") return scoped;
+export function parseColorSchemeMode(raw: string): "light" | "dark" | "both" | "empty" | "unknown" {
+  const s = raw.trim().toLowerCase();
+  if (!s) return "empty";
+  const t = s.split(/\s+/).filter((w) => w !== "only");
+  if (t.length === 1 && (t[0] === "dark" || t[0] === "light")) return t[0];
+  if (t.length === 2 && ((t[0] === "light" && t[1] === "dark") || (t[0] === "dark" && t[1] === "light")))
+    return "both";
+  return "unknown";
+}
+
+function activeThemeFor(
+  contextEl: Element | null | undefined,
+  fallback?: GlassThemeName,
+): GlassThemeName | null {
+  const scopedEl = contextEl?.closest("[data-theme]") ?? null;
+  const scoped = scopedEl?.getAttribute("data-theme");
+  if (scopedEl && typeof document !== "undefined" && scopedEl !== document.documentElement) {
+    if (scoped === "dark" || scoped === "light") return scoped;
+  }
   if (typeof document !== "undefined") {
+    const mode = parseColorSchemeMode(
+      getComputedStyle(contextEl?.isConnected ? contextEl : document.documentElement).colorScheme ?? "",
+    );
+    if (mode === "dark" || mode === "light") return mode;
+    if (mode === "unknown") return null;
+    if (mode === "both") {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function")
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      return fallback ?? "light";
+    }
     const rootTheme = document.documentElement.getAttribute("data-theme");
     if (rootTheme === "dark" || rootTheme === "light") return rootTheme;
     if (document.documentElement.classList.contains("dark")) return "dark";
-    if (contextEl?.isConnected) {
-      const scheme = getComputedStyle(contextEl).colorScheme.trim();
-      if (scheme === "dark" || scheme === "light") return scheme;
-    }
   }
   if (fallback !== undefined) return fallback;
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -113,6 +135,14 @@ export function resolveCssColor(value: string, contextEl?: Element | null, theme
   const isVarName = trimmed.startsWith("--");
   const varMatch = isVarName ? trimmed : trimmed.match(/^var\(\s*(--[\w-]+)\s*\)$/)?.[1];
 
+  const resolveLightDarkFast = (expr: string): string => {
+    if (!LIGHT_DARK_RE.test(expr)) return "";
+    const active = activeThemeFor(contextEl, theme);
+    if (active === null) return "";
+    const unwrapped = unwrapLightDark(expr, active);
+    return parseCssRgb(unwrapped) ? unwrapped : "";
+  };
+
   if (typeof document !== "undefined") {
     if (varMatch) {
       const elRaw = contextEl ? getComputedStyle(contextEl).getPropertyValue(varMatch).trim() : "";
@@ -123,14 +153,12 @@ export function resolveCssColor(value: string, contextEl?: Element | null, theme
           : "");
       if (raw) {
         if (parseCssRgb(raw)) return raw;
-        if (LIGHT_DARK_RE.test(raw)) {
-          const unwrapped = unwrapLightDark(raw, activeThemeFor(contextEl, theme));
-          if (parseCssRgb(unwrapped)) return unwrapped;
-        }
+        const fast = resolveLightDarkFast(raw);
+        if (fast) return fast;
       }
-    } else if (LIGHT_DARK_RE.test(trimmed)) {
-      const unwrapped = unwrapLightDark(trimmed, activeThemeFor(contextEl, theme));
-      if (parseCssRgb(unwrapped)) return unwrapped;
+    } else {
+      const fast = resolveLightDarkFast(trimmed);
+      if (fast) return fast;
     }
   }
 
@@ -152,7 +180,7 @@ export function resolveCssColor(value: string, contextEl?: Element | null, theme
 
     if (computed && parseCssRgb(computed)) return computed;
     if (computed && LIGHT_DARK_RE.test(computed)) {
-      const unwrapped = unwrapLightDark(computed, activeThemeFor(contextEl, theme));
+      const unwrapped = unwrapLightDark(computed, activeThemeFor(contextEl, theme) ?? theme ?? "light");
       if (parseCssRgb(unwrapped)) return unwrapped;
     }
 
@@ -163,7 +191,7 @@ export function resolveCssColor(value: string, contextEl?: Element | null, theme
         (contextEl ? getComputedStyle(contextEl).getPropertyValue(varMatch).trim() : "") ||
         getComputedStyle(document.documentElement).getPropertyValue(varMatch).trim();
       if (raw) {
-        const unwrapped = unwrapLightDark(raw, activeThemeFor(contextEl, theme));
+        const unwrapped = unwrapLightDark(raw, activeThemeFor(contextEl, theme) ?? theme ?? "light");
         if (parseCssRgb(unwrapped)) return unwrapped;
       }
     }
