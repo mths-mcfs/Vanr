@@ -57,6 +57,25 @@ interface StoreFile {
   entries: StoredEntry[];
 }
 
+interface CachedStoreFile {
+  dev: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  birthtimeNs: bigint;
+  size: bigint;
+  file: StoreFile;
+}
+
+const STORE_CACHE_MAX = 256;
+
+function cloneStoreFile(file: StoreFile): StoreFile {
+  return {
+    v: file.v,
+    entries: file.entries.map((e) => (e.browser ? { ...e, browser: structuredClone(e.browser) } : { ...e })),
+  };
+}
+
 /** A value sealed with the store key (an entry, or the private key of an open request). */
 const sealedValue = z.object({ iv: z.string(), ct: z.string() });
 
@@ -277,6 +296,8 @@ export class SecretStore {
   private readonly toRemove = new Map<string, OwnFile>();
   /** What was logged once about a file. */
   private readonly noted = new Set<string>();
+  /** Parsed `store.json` cache keyed by path and validated by file identity and stat timestamps. */
+  private readonly storeCache = new Map<string, CachedStoreFile>();
 
   constructor(
     private readonly home: string,
@@ -304,6 +325,8 @@ export class SecretStore {
 
   lock(): void {
     this.key = null;
+    this.storeCache.clear();
+    clearMaskCache();
   }
 
   private requireKey(): CryptoKey {
@@ -345,15 +368,74 @@ export class SecretStore {
 
   private read(agent: Principal): StoreFile {
     const path = this.storePath(agent);
-    if (!existsSync(path)) return { v: 1, entries: [] };
-    const parsed = storeFile.safeParse(JSON.parse(readFileSync(path, "utf8")));
-    if (!parsed.success) throw new RunnerError("internal", `${path} is not a valid secret store`);
-    return parsed.data;
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(path, { bigint: true });
+    } catch (err) {
+      this.storeCache.delete(path);
+      if (errno(err) === "ENOENT" || errno(err) === "ENOTDIR") return { v: 1, entries: [] };
+      throw err;
+    }
+    const cached = this.storeCache.get(path);
+    if (
+      cached &&
+      st.isFile() &&
+      cached.dev === st.dev &&
+      cached.ino === st.ino &&
+      cached.mtimeNs === st.mtimeNs &&
+      cached.ctimeNs === st.ctimeNs &&
+      cached.birthtimeNs === st.birthtimeNs &&
+      cached.size === st.size
+    ) {
+      return cloneStoreFile(cached.file);
+    }
+    let fd: number;
+    try {
+      fd = openSync(path, constants.O_RDONLY);
+    } catch (err) {
+      this.storeCache.delete(path);
+      if (errno(err) === "ENOENT" || errno(err) === "ENOTDIR") return { v: 1, entries: [] };
+      throw err;
+    }
+    try {
+      const fst = fstatSync(fd, { bigint: true });
+      const parsed = storeFile.safeParse(JSON.parse(readFileSync(fd, "utf8")));
+      if (!parsed.success) throw new RunnerError("internal", `${path} is not a valid secret store`);
+      if (fst.isFile()) {
+        if (!this.storeCache.has(path) && this.storeCache.size >= STORE_CACHE_MAX) {
+          const oldest = this.storeCache.keys().next().value;
+          if (oldest !== undefined) this.storeCache.delete(oldest);
+        }
+        this.storeCache.set(path, {
+          dev: fst.dev,
+          ino: fst.ino,
+          mtimeNs: fst.mtimeNs,
+          ctimeNs: fst.ctimeNs,
+          birthtimeNs: fst.birthtimeNs,
+          size: fst.size,
+          file: parsed.data,
+        });
+      } else {
+        this.storeCache.delete(path);
+      }
+      return cloneStoreFile(parsed.data);
+    } catch (err) {
+      this.storeCache.delete(path);
+      throw err;
+    } finally {
+      closeSync(fd);
+    }
   }
 
   private write(agent: Principal, file: StoreFile) {
-    ensureDir(this.dirOf(agent));
-    writePrivate(this.storePath(agent), `${JSON.stringify(file)}\n`);
+    const path = this.storePath(agent);
+    this.storeCache.delete(path);
+    try {
+      ensureDir(this.dirOf(agent));
+      writePrivate(path, `${JSON.stringify(file)}\n`);
+    } finally {
+      this.storeCache.delete(path);
+    }
   }
 
   private aad(agent: Principal, name: string, browser?: SecretBrowserBinding | null) {
@@ -934,6 +1016,160 @@ export interface MaskedSpanSegment {
   readonly maskedEnd: number;
 }
 
+interface CompiledMasks extends PreparedMasks {
+  readonly maxLen: number;
+  readonly regex: RegExp | null;
+  readonly formByText: ReadonlyMap<string, PreparedForm>;
+  readonly labelByText: ReadonlyMap<string, PreparedLabel>;
+}
+
+interface MaskCacheEntry {
+  readonly text: CompiledMasks;
+  bytes: CompiledMasks | null;
+}
+
+const EMPTY_COMPILED: CompiledMasks = {
+  forms: [],
+  labels: [],
+  maxLen: 0,
+  regex: null,
+  formByText: new Map(),
+  labelByText: new Map(),
+};
+
+const EMPTY_ENTRY: MaskCacheEntry = { text: EMPTY_COMPILED, bytes: EMPTY_COMPILED };
+const MASK_CACHE_MAX = 64;
+const maskCache = new Map<string, MaskCacheEntry>();
+let lastRawMaskInput: string[] | null = null;
+let lastMaskEntry: MaskCacheEntry | null = null;
+
+function clearMaskCache(): void {
+  maskCache.clear();
+  lastRawMaskInput = null;
+  lastMaskEntry = null;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\/\r\n\u2028\u2029\0]/g, (ch) => {
+    switch (ch) {
+      case "\0":
+        return "\\x00";
+      case "\n":
+        return "\\n";
+      case "\r":
+        return "\\r";
+      case "\u2028":
+        return "\\u2028";
+      case "\u2029":
+        return "\\u2029";
+      default:
+        return `\\${ch}`;
+    }
+  });
+}
+
+function compileMasks(prepared: PreparedMasks): CompiledMasks {
+  const { forms, labels } = prepared;
+  if (!forms.length) return EMPTY_COMPILED;
+  const formByText = new Map<string, PreparedForm>();
+  const labelByText = new Map<string, PreparedLabel>();
+  const patterns: string[] = [];
+  let maxLen = 0;
+
+  for (const f of forms) {
+    if (!formByText.has(f.form)) {
+      formByText.set(f.form, f);
+      patterns.push(f.form);
+      if (f.form.length > maxLen) maxLen = f.form.length;
+    }
+  }
+  for (const l of labels) {
+    if (!formByText.has(l.form) && !labelByText.has(l.form)) {
+      labelByText.set(l.form, l);
+      patterns.push(l.form);
+      if (l.form.length > maxLen) maxLen = l.form.length;
+    }
+  }
+  patterns.sort((a, b) => b.length - a.length);
+  const regex = new RegExp(patterns.map(escapeRegExp).join("|"), "g");
+  return { forms, labels, maxLen, regex, formByText, labelByText };
+}
+
+function getMaskEntry(masks: readonly [string, string][]): MaskCacheEntry {
+  const len = masks.length;
+  if (len === 0) return EMPTY_ENTRY;
+
+  if (lastRawMaskInput !== null && lastMaskEntry !== null && lastRawMaskInput.length === len * 2) {
+    let same = true;
+    for (let i = 0; i < len; i++) {
+      const pair = masks[i];
+      if (!pair || pair[0] !== lastRawMaskInput[i * 2] || pair[1] !== lastRawMaskInput[i * 2 + 1]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return lastMaskEntry;
+  }
+
+  // Deduplicate identical [value, label] pairs in arrival order without sorting,
+  // preserving first-seen label tie-breaking when two pairs share a secret.
+  const deduped: [string, string][] = [];
+  const seenPairs = new Set<string>();
+  let sig = "";
+  for (const [value, label] of masks) {
+    if (!value.length) continue;
+    const key = `${value.length}:${value}${label.length}:${label};`;
+    if (seenPairs.has(key)) continue;
+    seenPairs.add(key);
+    deduped.push([value, label]);
+    sig += key;
+  }
+
+  let entry: MaskCacheEntry;
+  if (!deduped.length) {
+    entry = EMPTY_ENTRY;
+  } else {
+    const cached = maskCache.get(sig);
+    if (cached) {
+      maskCache.delete(sig);
+      maskCache.set(sig, cached);
+      entry = cached;
+    } else {
+      const compiled = compileMasks(prepare(deduped));
+      entry = { text: compiled, bytes: null };
+      if (maskCache.size >= MASK_CACHE_MAX) {
+        const oldest = maskCache.keys().next().value;
+        if (oldest !== undefined) maskCache.delete(oldest);
+      }
+      maskCache.set(sig, entry);
+    }
+  }
+
+  const snapshot = new Array<string>(len * 2);
+  for (let i = 0; i < len; i++) {
+    const pair = masks[i];
+    if (!pair) continue;
+    snapshot[i * 2] = pair[0];
+    snapshot[i * 2 + 1] = pair[1];
+  }
+  lastRawMaskInput = snapshot;
+  lastMaskEntry = entry;
+  return entry;
+}
+
+function compiledTextMasks(masks: readonly [string, string][]): CompiledMasks {
+  return getMaskEntry(masks).text;
+}
+
+function compiledByteForms(masks: readonly [string, string][]): CompiledMasks {
+  const entry = getMaskEntry(masks);
+  if (!entry.text.forms.length) return EMPTY_COMPILED;
+  if (entry.bytes === null) {
+    entry.bytes = compileMasks(buildByteForms(entry.text));
+  }
+  return entry.bytes;
+}
+
 /**
  * One pass over `text`: at each position, the longest secret that starts there is replaced by its label and
  * the scan goes on after it (leftmost match, no overlap). Not `final`: the scan stops at the first position
@@ -941,79 +1177,160 @@ export interface MaskedSpanSegment {
  */
 function scan(
   text: string,
-  masks: readonly PreparedForm[],
+  compiled: CompiledMasks,
   final: boolean,
-  labels: readonly PreparedLabel[] = [],
   segments?: MaskedSpanSegment[],
-): { out: string; rest: string } {
+): { out: string; rest: string; changed: boolean } {
+  const { forms, labels, maxLen, regex, formByText, labelByText } = compiled;
+  if (!regex || !text.length) {
+    if (segments && text.length) {
+      segments.push({
+        kind: "plain",
+        rawStart: 0,
+        rawEnd: text.length,
+        maskedStart: 0,
+        maskedEnd: text.length,
+      });
+    }
+    return { out: text, rest: "", changed: false };
+  }
+
   let out = "";
   let plain = 0;
-  let i = 0;
+  let pos = 0;
+  let held = false;
   const flushPlain = (end: number) => {
     if (end <= plain) return;
     const maskedStart = out.length;
     out += text.slice(plain, end);
     segments?.push({ kind: "plain", rawStart: plain, rawEnd: end, maskedStart, maskedEnd: out.length });
   };
-  while (i < text.length) {
-    let match: PreparedForm | null = null;
-    let open = false;
-    for (const m of masks) {
-      const v = m.form;
-      if (text.startsWith(v, i)) {
-        if (!match || v.length > match.form.length) match = m;
-      } else if (!final && text.length - i < v.length && v.startsWith(text.slice(i))) open = true;
-    }
-    // A longer secret could still match here: wait for the next piece before deciding.
-    if (open) break;
-    if (labels.length) {
-      let labelMatch: PreparedLabel | null = null;
-      let labelOpen = false;
-      for (const l of labels) {
-        const lf = l.form;
-        if (text.startsWith(lf, i)) {
-          if (!labelMatch || lf.length > labelMatch.form.length) labelMatch = l;
-        } else if (!final && text.length - i < lf.length && lf.startsWith(text.slice(i))) labelOpen = true;
+  const emitSecret = (start: number, end: number, replacement: string) => {
+    flushPlain(start);
+    const maskedStart = out.length;
+    out += replacement;
+    segments?.push({ kind: "secret", rawStart: start, rawEnd: end, maskedStart, maskedEnd: out.length });
+    plain = end;
+  };
+
+  // Before `safeEnd`, `text.length - pos >= maxLen`, so no form or label can still be an incomplete prefix.
+  const safeEnd = final ? text.length : Math.max(0, text.length - maxLen + 1);
+
+  if (safeEnd > 0) {
+    regex.lastIndex = 0;
+    while (pos < safeEnd) {
+      const m = regex.exec(text);
+      if (!m || m.index >= safeEnd) {
+        pos = safeEnd;
+        break;
       }
-      if (labelOpen) break;
-      if (labelMatch && (!match || labelMatch.form.length > match.form.length)) {
-        const end = i + labelMatch.form.length;
-        const verdict = checkLabelPreservation(text, i, end, labelMatch.credId, masks, final);
-        if (verdict === "hold") break;
+      const at = m.index;
+      const hit = m[0];
+      const form = formByText.get(hit);
+      if (form) {
+        pos = at + hit.length;
+        emitSecret(at, pos, form.label);
+        regex.lastIndex = pos;
+        continue;
+      }
+      const label = labelByText.get(hit);
+      if (label) {
+        const end = at + hit.length;
+        const verdict = checkLabelPreservation(text, at, end, label.credId, forms, final);
+        if (verdict === "hold") {
+          pos = at;
+          held = true;
+          break;
+        }
         if (verdict === "ok") {
-          flushPlain(i);
-          const maskedStart = out.length;
-          out += labelMatch.form;
-          segments?.push({ kind: "secret", rawStart: i, rawEnd: end, maskedStart, maskedEnd: out.length });
-          i = end;
-          plain = i;
+          pos = end;
+          emitSecret(at, end, label.form);
+          regex.lastIndex = pos;
           continue;
         }
+        let fallbackForm: PreparedForm | null = null;
+        for (const f of forms) {
+          if (text.startsWith(f.form, at) && (!fallbackForm || f.form.length > fallbackForm.form.length)) {
+            fallbackForm = f;
+          }
+        }
+        if (fallbackForm) {
+          pos = at + fallbackForm.form.length;
+          emitSecret(at, pos, fallbackForm.label);
+        } else {
+          pos = at + 1;
+        }
+        regex.lastIndex = pos;
+        continue;
       }
+      pos = at + 1;
+      regex.lastIndex = pos;
     }
-    if (match) {
-      flushPlain(i);
-      const maskedStart = out.length;
-      out += match.label;
-      segments?.push({
-        kind: "secret",
-        rawStart: i,
-        rawEnd: i + match.form.length,
-        maskedStart,
-        maskedEnd: out.length,
-      });
-      i += match.form.length;
-      plain = i;
-    } else i++;
   }
-  flushPlain(i);
-  return { out, rest: text.slice(i) };
+
+  if (!held && pos < text.length) {
+    let i = pos;
+    while (i < text.length) {
+      let match: PreparedForm | null = null;
+      let open = false;
+      for (const m of forms) {
+        const v = m.form;
+        if (text.startsWith(v, i)) {
+          if (!match || v.length > match.form.length) match = m;
+        } else if (!final && text.length - i < v.length && v.startsWith(text.slice(i))) open = true;
+      }
+      // A longer secret could still match here: wait for the next piece before deciding.
+      if (open) break;
+      if (labels.length) {
+        let labelMatch: PreparedLabel | null = null;
+        let labelOpen = false;
+        for (const l of labels) {
+          const lf = l.form;
+          if (text.startsWith(lf, i)) {
+            if (!labelMatch || lf.length > labelMatch.form.length) labelMatch = l;
+          } else if (!final && text.length - i < lf.length && lf.startsWith(text.slice(i))) labelOpen = true;
+        }
+        if (labelOpen) break;
+        if (labelMatch && (!match || labelMatch.form.length > match.form.length)) {
+          const end = i + labelMatch.form.length;
+          const verdict = checkLabelPreservation(text, i, end, labelMatch.credId, forms, final);
+          if (verdict === "hold") break;
+          if (verdict === "ok") {
+            emitSecret(i, end, labelMatch.form);
+            i = end;
+            continue;
+          }
+        }
+      }
+      if (match) {
+        const end = i + match.form.length;
+        emitSecret(i, end, match.label);
+        i = end;
+      } else i++;
+    }
+    pos = i;
+  }
+
+  if (plain === 0 && pos === text.length) {
+    if (segments && text.length) {
+      segments.push({
+        kind: "plain",
+        rawStart: 0,
+        rawEnd: text.length,
+        maskedStart: 0,
+        maskedEnd: text.length,
+      });
+    }
+    return { out: text, rest: "", changed: false };
+  }
+  flushPlain(pos);
+  return { out, rest: pos < text.length ? text.slice(pos) : "", changed: true };
 }
 
 /** Replaces each secret (in all its forms) with its label: leftmost match first, the longest one there, no overlap. */
 export function maskSecrets(text: string, masks: [string, string][]): string {
-  const prepared = prepare(masks);
-  return prepared.forms.length ? scan(text, prepared.forms, true, prepared.labels).out : text;
+  const prepared = compiledTextMasks(masks);
+  return prepared.forms.length ? scan(text, prepared, true).out : text;
 }
 
 /** Masks secrets and returns exact raw-to-masked span mappings so callers can reject edits touching masked spans. */
@@ -1021,7 +1338,7 @@ export function maskSecretsWithSpans(
   text: string,
   masks: [string, string][],
 ): { masked: string; segments: MaskedSpanSegment[] } {
-  const prepared = prepare(masks);
+  const prepared = compiledTextMasks(masks);
   if (!prepared.forms.length) {
     return {
       masked: text,
@@ -1031,7 +1348,7 @@ export function maskSecretsWithSpans(
     };
   }
   const segments: MaskedSpanSegment[] = [];
-  const { out } = scan(text, prepared.forms, true, prepared.labels, segments);
+  const { out } = scan(text, prepared, true, segments);
   return { masked: out, segments };
 }
 
@@ -1043,7 +1360,7 @@ export function maskSecretsWithSpans(
 export class StreamMasker {
   private held = "";
   private source: [string, string][] | null = null;
-  private prepared: PreparedMasks = { forms: [], labels: [] };
+  private prepared: CompiledMasks = EMPTY_COMPILED;
 
   /**
    * `masks`: the list, or a function that gives the current one. With a function the list is read again at
@@ -1052,7 +1369,7 @@ export class StreamMasker {
    */
   constructor(private readonly masks: [string, string][] | (() => [string, string][])) {}
 
-  private current(): PreparedMasks {
+  private current(): CompiledMasks {
     const list = typeof this.masks === "function" ? this.masks() : this.masks;
     const same =
       list === this.source ||
@@ -1060,7 +1377,7 @@ export class StreamMasker {
         list.length === this.source.length &&
         list.every((m, i) => m === this.source?.[i]));
     if (!same) {
-      const next = prepare(list);
+      const next = compiledTextMasks(list);
       this.prepared = next;
       this.source = list;
     }
@@ -1068,26 +1385,28 @@ export class StreamMasker {
   }
 
   push(chunk: string): string {
-    const { forms, labels } = this.current();
-    if (!forms.length) {
+    const prepared = this.current();
+    if (!prepared.forms.length) {
       const out = this.held + chunk;
       this.held = "";
       return out;
     }
-    const { out, rest } = scan(this.held + chunk, forms, false, labels);
+    const { out, rest } = scan(this.held + chunk, prepared, false);
     this.held = rest;
     return out;
   }
 
   end(): string {
-    const { forms, labels } = this.current();
-    const rest = forms.length ? scan(this.held, forms, true, labels).out : this.held;
+    const prepared = this.current();
+    const rest = prepared.forms.length ? scan(this.held, prepared, true).out : this.held;
     this.held = "";
     return rest;
   }
 }
 
-const latin1 = (b: Uint8Array) => Buffer.from(b).toString("latin1");
+const asBuffer = (b: Uint8Array) =>
+  Buffer.isBuffer(b) ? b : Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+const latin1 = (b: Uint8Array) => asBuffer(b).toString("latin1");
 const utf16be = (s: string) => Buffer.from(s, "utf16le").swap16();
 
 type ByteEncoding = "utf8" | "utf16le" | "utf16be" | "latin1";
@@ -1250,8 +1569,7 @@ function safeBytePlaceholder(
  * legacy file). Every emitted byte replacement is validated against all byte forms across all encodings, and
  * unambiguous single-credential same-encoding self-referential labels are returned for double-pass idempotency.
  */
-function byteForms(masks: readonly [string, string][]): PreparedMasks {
-  const prepared = prepare(masks);
+function buildByteForms(prepared: PreparedMasks): PreparedMasks {
   if (!prepared.forms.length) return { forms: [], labels: [] };
 
   const credsByLabel = new Map<string, Set<string>>();
@@ -1418,16 +1736,15 @@ function byteForms(masks: readonly [string, string][]): PreparedMasks {
 
 /** `maskSecrets` over bytes: each byte form of a secret becomes the bytes of its label in that encoding. */
 export function maskBytes(data: Uint8Array, masks: [string, string][]): Buffer {
-  const { forms, labels } = byteForms(masks);
-  if (!forms.length) return Buffer.from(data);
-  return Buffer.from(scan(latin1(data), forms, true, labels).out, "latin1");
+  const compiled = compiledByteForms(masks);
+  if (!compiled.forms.length) return Buffer.from(data);
+  const { out, changed } = scan(latin1(data), compiled, true);
+  return changed ? Buffer.from(out, "latin1") : Buffer.from(data);
 }
 
 /** Maximum encoded byte length of any configured secret form (used for bounded read lookahead). */
 export function maxSecretFormBytes(masks: [string, string][]): number {
-  const { forms, labels } = byteForms(masks);
-  if (!forms.length && !labels.length) return 0;
-  return Math.max(0, ...forms.map((f) => f.form.length), ...labels.map((l) => l.form.length));
+  return compiledByteForms(masks).maxLen;
 }
 
 /**
@@ -1442,23 +1759,24 @@ export function maskBytesPrefix(
   max: number,
   sourceTruncated = false,
 ): { bytes: Buffer; truncated: boolean } {
-  const { forms, labels } = byteForms(masks);
-  const text = latin1(data);
-  if (!forms.length)
+  const view = asBuffer(data);
+  const compiled = compiledByteForms(masks);
+  if (!compiled.forms.length)
     return {
-      bytes: Buffer.from(text.slice(0, max), "latin1"),
-      truncated: sourceTruncated || text.length > max,
+      bytes: Buffer.from(view.subarray(0, max)),
+      truncated: sourceTruncated || view.byteLength > max,
     };
-  const longest = Math.max(...forms.map((f) => f.form.length), ...labels.map((l) => l.form.length));
-  for (let end = Math.min(text.length, max + longest); ; end = Math.min(text.length, end * 2)) {
-    if (end >= text.length) {
-      const { out, rest } = scan(text, forms, !sourceTruncated, labels);
+  const longest = compiled.maxLen;
+  for (let end = Math.min(view.byteLength, max + longest); ; end = Math.min(view.byteLength, end * 2)) {
+    const chunk = view.toString("latin1", 0, end);
+    if (end >= view.byteLength) {
+      const { out, rest } = scan(chunk, compiled, !sourceTruncated);
       return {
         bytes: Buffer.from(out.slice(0, max), "latin1"),
         truncated: sourceTruncated || rest.length > 0 || out.length > max,
       };
     }
-    const { out } = scan(text.slice(0, end), forms, false, labels);
+    const { out } = scan(chunk, compiled, false);
     if (out.length >= max) return { bytes: Buffer.from(out.slice(0, max), "latin1"), truncated: true };
   }
 }
