@@ -8,7 +8,7 @@
 import { Outlet, useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
-import { AgentLookProvider, Banner, Button, Drawer, DrawerContent } from "@vanr/ui";
+import { AgentLookProvider, Banner, Button, Dialog, DialogContent, Drawer, DrawerContent } from "@vanr/ui";
 import {
   lazy,
   type MouseEvent,
@@ -51,9 +51,14 @@ import { TopBar, TopBarSlotsContext } from "./TopBar.tsx";
 import { type NavCount, useWaitingDecisions } from "./waiting.ts";
 
 const FloatingRunPanel = lazy(() => import("./FloatingRunPanel.tsx"));
-const CommandPalette = lazy(() =>
-  import("./CommandPalette.tsx").then((module) => ({ default: module.CommandPalette })),
-);
+const defaultCommandPaletteLoader = () =>
+  import("./CommandPalette.tsx").then((module) => ({ default: module.CommandPalette }));
+let CommandPalette = lazy(defaultCommandPaletteLoader);
+
+/** Replaces the lazy CommandPalette loader so tests can hold the chunk pending. */
+export function setCommandPaletteLoaderForTest(loader = defaultCommandPaletteLoader) {
+  CommandPalette = lazy(loader);
+}
 
 /** How long the frame's own answers are reused before asking again. */
 const AGENTS_FRESH_MS = 30_000;
@@ -443,7 +448,17 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
             </div>
           </div>
           {paletteMounted && (
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                <PendingCommandPalette
+                  open={paletteOpen}
+                  onOpenChange={setPaletteOpen}
+                  focusOpener={() => {
+                    if (!shortcutsOpen) focusOpener();
+                  }}
+                />
+              }
+            >
               <CommandPalette
                 workspaceId={workspaceId}
                 open={paletteOpen}
@@ -466,5 +481,41 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
         </div>
       </TopBarSlotsContext.Provider>
     </FrameLayoutContext.Provider>
+  );
+}
+
+/** Modal placeholder while the first CommandPalette chunk loads: traps focus and allows cancel. */
+function PendingCommandPalette({
+  open,
+  onOpenChange,
+  focusOpener,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  focusOpener: () => void;
+}) {
+  const t = useMessages("shell");
+  const openRef = useRef(open);
+  openRef.current = open;
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        openRef.current = next;
+        onOpenChange(next);
+      }}
+    >
+      <DialogContent
+        bare
+        className="palette"
+        title={t("palette.title")}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (!openRef.current) focusOpener();
+        }}
+      >
+        <ScreenLoading />
+      </DialogContent>
+    </Dialog>
   );
 }
