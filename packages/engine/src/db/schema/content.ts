@@ -33,6 +33,7 @@ import { dbDatabases } from "./bases";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Props } from "./json";
 import { sectors } from "./sectors";
+import { projects } from "./work";
 import { workspaces } from "./workspaces";
 
 export interface Actor {
@@ -86,6 +87,7 @@ export const files = pgTable(
     updatedBy: jsonb("updated_by").$type<Actor>().notNull(),
     channelId: text("channel_id"),
     threadId: text("thread_id"),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     /** In the trash: hidden from lists and deleted for good at `expungeAt`. */
@@ -95,6 +97,7 @@ export const files = pgTable(
   },
   (t) => [
     index("files_workspace_idx").on(t.workspaceId, t.updatedAt),
+    index("files_project_idx").on(t.workspaceId, t.projectId).where(sql`project_id is not null`),
     index("files_purge_idx").on(t.expungeAt).where(sql`deleted_at is not null`),
   ],
 );
@@ -161,6 +164,7 @@ export const uploadSessions = pgTable(
     parentVersion: integer("parent_version"),
     channelId: text("channel_id"),
     threadId: text("thread_id"),
+    projectId: text("project_id"),
     title: text("title"),
     note: text("note"),
     fileName: text("file_name").notNull(),

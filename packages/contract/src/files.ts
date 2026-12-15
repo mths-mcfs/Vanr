@@ -47,6 +47,7 @@ export interface File {
   /** Drive listing: the current version has a thumbnail. */
   hasThumb?: boolean;
   kind: FileKind;
+  projectId?: string | null;
   threadId: string | null;
   title: string;
   updatedAt: string;

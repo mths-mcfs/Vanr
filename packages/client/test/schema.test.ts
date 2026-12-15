@@ -138,6 +138,93 @@ describe("contract schemas", () => {
     });
     expect(listReply.schema.check([{ ...legacy, scopes: ["unknown"] }], "$").ok).toBe(false);
   });
+
+  test("project-management contract extensions accept legacy payloads and preserve new fields", () => {
+    const legacyIssue = {
+      id: "iss_1",
+      assignee: null,
+      blockedBy: [],
+      blocks: [],
+      boardPosition: 0,
+      channelId: null,
+      columnId: "col_1",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      createdBy: { id: "u1", type: "person" as const },
+      criteria: [],
+      debates: [],
+      delegate: null,
+      delegation: null,
+      description: "",
+      dueDate: "2026-12-10",
+      fields: {},
+      files: [],
+      labels: [],
+      number: 1,
+      parent: null,
+      priority: "high" as const,
+      pullRequests: [],
+      session: null,
+      sessionCapUsd: null,
+      source: null,
+      status: "todo" as const,
+      subIssues: [],
+      title: "Ship",
+      triage: null,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      work: null,
+    };
+    expect(s.parse(C.Issue, legacyIssue)).toEqual(legacyIssue);
+    const enrichedIssue = {
+      ...legacyIssue,
+      archivedAt: null,
+      completedAt: null,
+      delegatedSectorId: "sec_1",
+      projectId: "prj_1",
+      startDate: "2026-12-02",
+      subtaskPosition: 2,
+    };
+    expect(s.parse(C.Issue, enrichedIssue)).toEqual(enrichedIssue);
+
+    const legacyDue = {
+      assignee: null,
+      date: "2026-12-10",
+      delegate: null,
+      issueId: "iss_1",
+      number: 1,
+      title: "Ship",
+    };
+    const enrichedDue = {
+      ...legacyDue,
+      priority: "high" as const,
+      projectId: "prj_1",
+      startDate: "2026-12-02",
+    };
+    const range = {
+      busy: [],
+      dueItems: [legacyDue, enrichedDue],
+      eventRoutines: [],
+      events: [],
+      proposals: [],
+      routines: [],
+      sessions: [],
+    };
+    expect(s.parse(C.CalendarRange, range).dueItems).toEqual([legacyDue, enrichedDue]);
+
+    const comment = {
+      id: "iac_1",
+      attachments: [],
+      author: { id: "u1", type: "person" as const },
+      auto: false,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      event: null,
+      kind: "comment" as const,
+      pageRefs: [{ pageId: "pg_1", slug: "spec", title: "Spec" }],
+      text: "Check spec",
+      textKey: null,
+      textVars: null,
+    };
+    expect(s.parse(C.IssueActivity, comment)).toEqual(comment);
+  });
 });
 
 describe("keys from outside", () => {

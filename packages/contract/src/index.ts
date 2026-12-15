@@ -161,6 +161,7 @@ export type {
   BusinessCiVerdict,
 } from "./business-ci.ts";
 export type {
+  CalendarDueItem,
   CalendarEvent,
   CalendarEventChange,
   CalendarEventInput,
@@ -299,7 +300,13 @@ export {
   DESK_PLATFORMS,
   DESK_PROVIDERS,
 } from "./desk.ts";
-export type { DomainEvent, DomainEventInput, DomainEventStatus } from "./events.ts";
+export type {
+  DomainEvent,
+  DomainEventInput,
+  DomainEventStatus,
+  ProjectEventPayload,
+  ProjectEventType,
+} from "./events.ts";
 export type {
   ExtractStatus,
   File,
@@ -387,6 +394,7 @@ export type {
   IssueFilterOp,
   IssueFilterRule,
   IssueInput,
+  IssuePageRef,
   IssuePatch,
   IssuePriority,
   IssueRef,
@@ -401,6 +409,7 @@ export type {
   IssueView,
   IssueViewInput,
   IssueViewPatch,
+  IssueViewSort,
 } from "./issues.ts";
 export type { LiveFrameHeader } from "./live-frame.ts";
 export { decodeLiveFrame, encodeLiveFrame } from "./live-frame.ts";
@@ -466,6 +475,45 @@ export type {
   ProcessVersion,
   ProcessWait,
 } from "./processes.ts";
+export type {
+  BulkUpdateIssuesInput,
+  BulkUpdateIssuesResult,
+  IssueChecklist,
+  IssueChecklistInput,
+  IssueChecklistItem,
+  IssueChecklistItemInput,
+  IssueChecklistItemPatch,
+  IssueChecklistPatch,
+  IssueLink,
+  IssueLinkInput,
+  IssueLinkKind,
+  IssueLinkMeta,
+  MyWorkResponse,
+  Project,
+  ProjectInput,
+  ProjectMember,
+  ProjectMemberInput,
+  ProjectMemberPatch,
+  ProjectMemberRole,
+  ProjectPatch,
+  ProjectStatus,
+  ProjectTone,
+  ProjectViewType,
+  ProjectVisibility,
+  WorkTag,
+  WorkTagInput,
+  WorkTemplate,
+  WorkTemplateApplyInput,
+  WorkTemplateApplyResult,
+  WorkTemplateChecklist,
+  WorkTemplateInput,
+  WorkTemplateKind,
+  WorkTemplatePatch,
+  WorkTemplatePayload,
+  WorkTemplateStatus,
+  WorkTemplateTask,
+} from "./projects.ts";
+export { PROJECT_TONES } from "./projects.ts";
 export type {
   DescribeRuleBody,
   ParseRuleBody,

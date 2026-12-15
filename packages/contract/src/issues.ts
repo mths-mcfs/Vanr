@@ -1,6 +1,7 @@
 // Issues, board columns and activity.
 
 import type { ActorRef } from "./common.ts";
+import type { ProjectTone, ProjectViewType } from "./projects.ts";
 
 export type IssueStage = "canceled" | "done" | "in_progress" | "reviewing" | "todo";
 
@@ -174,29 +175,49 @@ export interface IssueFilter {
   rules: (IssueFilter | IssueFilterRule)[];
 }
 
+export interface IssueViewSort {
+  dir: "asc" | "desc";
+  key: string;
+}
+
 export interface IssueView {
   id: string;
+  columns?: string[] | null;
   createdAt: string;
   createdBy: string;
   filter: IssueFilter;
+  groupBy?: string | null;
   name: string;
+  projectId?: string | null;
   /** Seen by the whole workspace; otherwise only by its author. */
   shared: boolean;
+  sortBy?: IssueViewSort[] | null;
   updatedAt: string;
+  viewType?: ProjectViewType | null;
 }
 
 /** Body of `createIssueView`. */
 export interface IssueViewInput {
+  columns?: string[] | null;
   filter: IssueFilter;
+  groupBy?: string | null;
   name: string;
+  projectId?: string | null;
   shared?: boolean;
+  sortBy?: IssueViewSort[] | null;
+  viewType?: ProjectViewType | null;
 }
 
 /** Body of `updateIssueView`. */
 export interface IssueViewPatch {
+  columns?: string[] | null;
   filter?: IssueFilter;
+  groupBy?: string | null;
   name?: string;
+  projectId?: string | null;
   shared?: boolean;
+  sortBy?: IssueViewSort[] | null;
+  viewType?: ProjectViewType | null;
 }
 
 /** Body of `checkIssueCriteria`, `triageIssue` and `askIssueAgent`'s agent. */
@@ -221,8 +242,15 @@ export interface IssueRef {
   title: string;
 }
 
+export interface IssuePageRef {
+  pageId: string;
+  slug?: string;
+  title: string;
+}
+
 export interface Issue {
   id: string;
+  archivedAt?: string | null;
   /** Always a person. */
   assignee: ActorRef | null;
   blockedBy: IssueRef[];
@@ -230,12 +258,14 @@ export interface Issue {
   boardPosition: number;
   channelId: string | null;
   columnId: string;
+  completedAt?: string | null;
   createdAt: string;
   createdBy: ActorRef;
   criteria: IssueCriterion[];
   debates: { id: string; title: string }[];
   /** The agent that works on it. */
   delegate: ActorRef | null;
+  delegatedSectorId?: string | null;
   delegation: DelegationLimit | null;
   description: string;
   dueDate: string | null;
@@ -246,14 +276,17 @@ export interface Issue {
   number: number;
   parent: { id: string; number: number; title: string } | null;
   priority: IssuePriority;
+  projectId?: string | null;
   pullRequests: string[];
   /** The agent's latest session (its state, without content; the activities come from `listIssueSessions`). */
   session: IssueSession | null;
   /** Spending cap of each agent session on this issue (US$); `null` = only the agent's monthly budget. */
   sessionCapUsd: number | null;
   source: { id?: string; kind: "agent" | "debate" | "manual" | "message" } | null;
+  startDate?: string | null;
   status: IssueStage;
   subIssues: IssueRef[];
+  subtaskPosition?: number;
   title: string;
   /** The triage's suggestion, while there is one. */
   triage: IssueTriage | null;
@@ -266,8 +299,10 @@ export interface IssueColumn {
   id: string;
   /** An issue that enters this column is delegated to this agent. */
   agentId: string | null;
+  color?: ProjectTone | null;
   name: string;
   position: number;
+  projectId?: string | null;
   stage: IssueStage;
 }
 
@@ -279,6 +314,7 @@ export interface IssueActivity {
   createdAt: string;
   event: string | null;
   kind: "comment" | "event";
+  pageRefs?: IssuePageRef[];
   text: string;
   textKey: string | null;
   textVars: Record<string, string | number> | null;
@@ -292,15 +328,20 @@ export interface IssueInput {
   columnId?: string;
   criteria?: string[];
   delegate?: ActorRef | null;
+  delegatedSectorId?: string | null;
   delegation?: DelegationLimit | null;
   description?: string;
   dueDate?: string | null;
   /** Typed fields (id → value). */
   fields?: Record<string, IssueFieldValue | null>;
+  fileIds?: string[];
   labels?: string[];
   parentId?: string | null;
   priority?: IssuePriority;
+  projectId?: string | null;
   sessionCapUsd?: number | null;
+  startDate?: string | null;
+  subtaskPosition?: number;
   title: string;
 }
 
@@ -308,19 +349,25 @@ export interface IssueInput {
 export interface IssuePatch {
   /** Right under this issue of the column (`null` = on top); the server works out the position. */
   after?: string | null;
+  archived?: boolean;
   assignee?: ActorRef | null;
   boardPosition?: number;
   columnId?: string;
   delegate?: ActorRef | null;
+  delegatedSectorId?: string | null;
   delegation?: DelegationLimit | null;
   description?: string;
   dueDate?: string | null;
   /** Only the fields sent change; `null` clears one. */
   fields?: Record<string, IssueFieldValue | null>;
+  fileIds?: string[];
   labels?: string[];
   parentId?: string | null;
   priority?: IssuePriority;
+  projectId?: string | null;
   sessionCapUsd?: number | null;
+  startDate?: string | null;
+  subtaskPosition?: number;
   title?: string;
   /** Closes the triage's suggestion; what was accepted goes in the other fields of the same request. */
   triage?: "accepted" | "dismissed";
@@ -329,12 +376,14 @@ export interface IssuePatch {
 /** Body of `createIssueComment`. */
 export interface IssueCommentInput {
   attachedFileIds?: string[];
+  pageRefs?: IssuePageRef[];
   text: string;
 }
 
 /** Body of `createIssueColumn`. */
 export interface IssueColumnInput {
   afterId?: string;
+  color?: ProjectTone | null;
   name: string;
   stage: IssueStage;
 }
@@ -342,6 +391,8 @@ export interface IssueColumnInput {
 /** Body of `updateIssueColumn`. */
 export interface IssueColumnPatch {
   agentId?: string | null;
+  color?: ProjectTone | null;
   index?: number;
   name?: string;
+  stage?: IssueStage;
 }

@@ -1,6 +1,19 @@
 // Workspace work: issues with a board, routines, calendar and notifications.
 
-import type { IssueFilter, RecurrenceRule } from "@vanr/contract";
+import type {
+  IssueFilter,
+  IssueLinkKind,
+  IssueLinkMeta,
+  IssuePageRef,
+  IssueViewSort,
+  ProjectMemberRole,
+  ProjectTone,
+  ProjectViewType,
+  ProjectVisibility,
+  RecurrenceRule,
+  WorkTemplateKind,
+  WorkTemplatePayload,
+} from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -11,8 +24,10 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   serial,
   text,
+  unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
@@ -20,27 +35,110 @@ import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Actor } from "./content";
 import { sectors } from "./sectors";
-import { workspaces } from "./workspaces";
+import { members, workspaces } from "./workspaces";
 
 const workspace = () =>
   text("workspace_id")
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" });
 
-// ---- Issues ----
+// ---- Projects & Issues ----
+
+const PROJECT_TONE_ENUM = ["teal", "cobalt", "amber", "rose", "violet", "moss", "clay", "ink"] as const;
+
+export const projects = pgTable(
+  "projects",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    sectorId: text("sector_id"),
+    name: text("name").notNull(),
+    description: text("description"),
+    color: text("color", { enum: PROJECT_TONE_ENUM }).$type<ProjectTone>().notNull().default("cobalt"),
+    icon: text("icon"),
+    visibility: text("visibility", { enum: ["workspace", "sector", "private"] })
+      .$type<ProjectVisibility>()
+      .notNull()
+      .default("workspace"),
+    position: doublePrecision("position").notNull().default(0),
+    defaultView: text("default_view", { enum: ["list", "board", "calendar", "timeline"] })
+      .$type<ProjectViewType>()
+      .notNull()
+      .default("list"),
+    archivedAt: ts("archived_at"),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("projects_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "projects_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
+    index("projects_workspace_position_idx").on(t.workspaceId, t.position),
+    index("projects_workspace_sector_idx").on(t.workspaceId, t.sectorId),
+    check(
+      "projects_color_chk",
+      sql`${t.color} in ('teal', 'cobalt', 'amber', 'rose', 'violet', 'moss', 'clay', 'ink')`,
+    ),
+    check("projects_visibility_chk", sql`${t.visibility} in ('workspace', 'sector', 'private')`),
+    check("projects_default_view_chk", sql`${t.defaultView} in ('list', 'board', 'calendar', 'timeline')`),
+  ],
+);
+
+export const projectMembers = pgTable(
+  "project_members",
+  {
+    workspaceId: workspace(),
+    projectId: text("project_id").notNull(),
+    userId: text("user_id").notNull(),
+    role: text("role", { enum: ["manager", "editor", "viewer"] })
+      .$type<ProjectMemberRole>()
+      .notNull()
+      .default("editor"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.projectId, t.userId] }),
+    foreignKey({
+      name: "project_members_project_tenant_fk",
+      columns: [t.workspaceId, t.projectId],
+      foreignColumns: [projects.workspaceId, projects.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "project_members_member_fk",
+      columns: [t.workspaceId, t.userId],
+      foreignColumns: [members.workspaceId, members.userId],
+    }).onDelete("cascade"),
+    index("project_members_user_idx").on(t.workspaceId, t.userId),
+    check("project_members_role_chk", sql`${t.role} in ('manager', 'editor', 'viewer')`),
+  ],
+);
 
 export const boardColumns = pgTable(
   "board_columns",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     stage: text("stage", { enum: ["todo", "in_progress", "reviewing", "done", "canceled"] }).notNull(),
+    color: text("color", { enum: PROJECT_TONE_ENUM }).$type<ProjectTone>(),
     position: integer("position").notNull(),
     /** The column's agent: an issue that enters it is delegated to the agent and its session starts. */
     agentId: text("agent_id").references(() => agents.id, { onDelete: "set null" }),
   },
-  (t) => [index("board_columns_workspace_idx").on(t.workspaceId, t.position)],
+  (t) => [
+    unique("board_columns_workspace_id_id_uq").on(t.workspaceId, t.id),
+    index("board_columns_workspace_idx").on(t.workspaceId, t.position),
+    index("board_columns_project_idx").on(t.projectId, t.position),
+    check(
+      "board_columns_color_chk",
+      sql`${t.color} is null or ${t.color} in ('teal', 'cobalt', 'amber', 'rose', 'violet', 'moss', 'clay', 'ink')`,
+    ),
+  ],
 );
 
 /** A typed field of the workspace's issues; each issue's value is in `issues.fields`. */
@@ -70,8 +168,15 @@ export const issueViews = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     filter: jsonb("filter").$type<IssueFilter>().notNull(),
+    viewType: text("view_type", { enum: ["list", "board", "calendar", "timeline"] })
+      .$type<ProjectViewType>()
+      .default("list"),
+    groupBy: text("group_by"),
+    sortBy: jsonb("sort_by").$type<IssueViewSort[]>(),
+    columns: jsonb("columns").$type<string[]>(),
     shared: boolean("shared").notNull().default(false),
     createdBy: text("created_by")
       .notNull()
@@ -79,7 +184,14 @@ export const issueViews = pgTable(
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index("issue_views_workspace_idx").on(t.workspaceId, t.createdAt)],
+  (t) => [
+    index("issue_views_workspace_idx").on(t.workspaceId, t.createdAt),
+    index("issue_views_project_idx").on(t.projectId),
+    check(
+      "issue_views_view_type_chk",
+      sql`${t.viewType} is null or ${t.viewType} in ('list', 'board', 'calendar', 'timeline')`,
+    ),
+  ],
 );
 
 export const issues = pgTable(
@@ -135,11 +247,17 @@ export const issues = pgTable(
       };
     }>(),
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    startDate: text("start_date"),
     dueDate: text("due_date"),
+    completedAt: ts("completed_at"),
+    archivedAt: ts("archived_at"),
     labels: jsonb("labels").$type<string[]>().notNull().default([]),
     source: jsonb("source").$type<{ kind: string; id?: string }>(),
     channelId: text("channel_id"),
     parentId: text("parent_id"),
+    subtaskPosition: doublePrecision("subtask_position").notNull().default(0),
+    delegatedSectorId: text("delegated_sector_id"),
     pullRequests: jsonb("pull_requests").$type<string[]>().notNull().default([]),
     fileIds: jsonb("file_ids").$type<string[]>().notNull().default([]),
     /** Legacy summary of the agent's work, never written: the state lives in `issue_sessions`. */
@@ -154,7 +272,15 @@ export const issues = pgTable(
   },
   (t) => [
     uniqueIndex("issues_number_uq").on(t.workspaceId, t.number),
+    unique("issues_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("issues_column_idx").on(t.columnId),
+    index("issues_project_archived_idx").on(t.projectId, t.archivedAt),
+    index("issues_parent_subtask_idx").on(t.workspaceId, t.parentId, t.subtaskPosition),
+    foreignKey({
+      name: "issues_delegated_sector_tenant_fk",
+      columns: [t.workspaceId, t.delegatedSectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
   ],
 );
 
@@ -173,6 +299,7 @@ export const issueTimeline = pgTable(
     author: jsonb("author").$type<Actor>().notNull(),
     auto: boolean("auto").notNull().default(false),
     attachments: jsonb("attachments").$type<string[]>().notNull().default([]),
+    pageRefs: jsonb("page_refs").$type<IssuePageRef[]>().notNull().default([]),
     createdAt: createdAt(),
     /** Write order: events from the same edit land in the same millisecond. */
     seq: serial("seq").notNull(),
@@ -242,6 +369,119 @@ export const issueBlocks = pgTable(
   (t) => [
     uniqueIndex("issue_blocks_pair_uq").on(t.blockerId, t.blockedId),
     index("issue_blocks_blocked_idx").on(t.blockedId),
+  ],
+);
+
+export const issueChecklists = pgTable(
+  "issue_checklists",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    issueId: text("issue_id").notNull(),
+    title: text("title").notNull(),
+    position: doublePrecision("position").notNull().default(0),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "issue_checklists_issue_tenant_fk",
+      columns: [t.workspaceId, t.issueId],
+      foreignColumns: [issues.workspaceId, issues.id],
+    }).onDelete("cascade"),
+    index("issue_checklists_issue_idx").on(t.issueId, t.position),
+  ],
+);
+
+export const issueChecklistItems = pgTable(
+  "issue_checklist_items",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    checklistId: text("checklist_id")
+      .notNull()
+      .references(() => issueChecklists.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    done: boolean("done").notNull().default(false),
+    assigneeId: text("assignee_id"),
+    dueDate: text("due_date"),
+    position: doublePrecision("position").notNull().default(0),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index("issue_checklist_items_checklist_idx").on(t.checklistId, t.position)],
+);
+
+export const issueLinks = pgTable(
+  "issue_links",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    issueId: text("issue_id").notNull(),
+    targetKind: text("target_kind", { enum: ["wiki_page", "base_row", "base", "url"] })
+      .$type<IssueLinkKind>()
+      .notNull(),
+    targetId: text("target_id"),
+    targetMeta: jsonb("target_meta").$type<IssueLinkMeta>(),
+    label: text("label"),
+    url: text("url"),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "issue_links_issue_tenant_fk",
+      columns: [t.workspaceId, t.issueId],
+      foreignColumns: [issues.workspaceId, issues.id],
+    }).onDelete("cascade"),
+    index("issue_links_issue_idx").on(t.issueId),
+    index("issue_links_target_idx").on(t.workspaceId, t.targetKind, t.targetId),
+    check("issue_links_target_kind_chk", sql`${t.targetKind} in ('wiki_page', 'base_row', 'base', 'url')`),
+  ],
+);
+
+export const workTags = pgTable(
+  "work_tags",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    nameLower: text("name_lower").notNull(),
+    color: text("color", { enum: PROJECT_TONE_ENUM }).$type<ProjectTone>().notNull().default("cobalt"),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("work_tags_workspace_name_uq").on(t.workspaceId, t.nameLower).where(sql`project_id is null`),
+    uniqueIndex("work_tags_project_name_uq").on(t.projectId, t.nameLower).where(sql`project_id is not null`),
+    index("work_tags_workspace_idx").on(t.workspaceId),
+    check(
+      "work_tags_color_chk",
+      sql`${t.color} in ('teal', 'cobalt', 'amber', 'rose', 'violet', 'moss', 'clay', 'ink')`,
+    ),
+  ],
+);
+
+export const workTemplates = pgTable(
+  "work_templates",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+    kind: text("kind", { enum: ["project", "task"] })
+      .$type<WorkTemplateKind>()
+      .notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    payload: jsonb("payload").$type<WorkTemplatePayload>().notNull(),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index("work_templates_workspace_kind_idx").on(t.workspaceId, t.kind),
+    index("work_templates_project_idx").on(t.projectId).where(sql`project_id is not null`),
+    check("work_templates_kind_chk", sql`${t.kind} in ('project', 'task')`),
   ],
 );
 
