@@ -2348,6 +2348,217 @@ describe("a connection doesn't outlive the right that opened it", () => {
   );
 
   test(
+    "live_view.input stays within 4 SQLs with zero UPDATEs on valid control, while immediate demotion, plan lock, runner revocation, and expiry stop input",
+    async () => {
+      const t = await team();
+      const ivy = await agent(t, t.ana.user.id, "ivy_live");
+      const paired = await pairOverHttp(t, t.ana);
+      const runner = await online(paired, { browser: true });
+      await lend(ivy.id, paired.runnerId);
+
+      // Admin takes control of Ana's runner and sends valid input: <= 4 SQLs and 0 UPDATEs.
+      const carla = await signedIn(server, "Carla", email("carla"));
+      await joinWorkspace(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: carla.user.id,
+        name: "Carla",
+        role: "admin",
+      });
+      const carlaWs = await TestSocket.open(carla.browser, t.workspaceId);
+      const firstSessionId = server.deps.hub.sockets().find((w) => w.data.userId === carla.user.id)
+        ?.data.sessionId;
+      const carla2 = new Browser(server.url);
+      await carla2.signIn(carla.user.email);
+      const carla2Ws = await TestSocket.open(carla2, t.workspaceId);
+      const anaWs = await TestSocket.open(t.ana.browser, t.workspaceId);
+      try {
+        carlaWs.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await runner.request("live_view.start");
+        const started = await api(
+          carla.browser,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(started.status).toBe(200);
+        await runner.request("live_view.start");
+
+        const client = (
+          server.deps.db as unknown as {
+            $client: { query: (...a: unknown[]) => unknown; exec: (...a: unknown[]) => unknown };
+          }
+        ).$client;
+        const origQuery = client.query.bind(client);
+        const origExec = client.exec.bind(client);
+        const sqls: string[] = [];
+        let capture = false;
+        client.query = (...args: unknown[]) => {
+          if (capture && typeof args[0] === "string") sqls.push(args[0]);
+          return origQuery(...args);
+        };
+        client.exec = (...args: unknown[]) => {
+          if (capture && typeof args[0] === "string") sqls.push(args[0]);
+          return origExec(...args);
+        };
+        try {
+          capture = true;
+          carlaWs.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "move", x: 5, y: 6 }] });
+          expect((await runner.request("live_view.input")).args).toEqual({
+            events: [{ type: "move", x: 5, y: 6 }],
+          });
+          capture = false;
+        } finally {
+          client.query = origQuery;
+          client.exec = origExec;
+        }
+        expect(sqls.length).toBeLessThanOrEqual(4);
+        expect(sqls.some((s) => /^\s*update\b/i.test(s))).toBe(false);
+
+        // Second session of same user: keeps valid first session in control, releases control once first expires.
+        expect(firstSessionId).toBeTruthy();
+        carla2Ws.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await carla2Ws.event("live_view.status");
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 1, y: 0 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_in_control" });
+        expect(
+          (await api(carla2, "POST", `${t.ws}/agents/${ivy.id}/browser/interventions/start`, {})).status,
+        ).toBe(409);
+        const sessionWaiter = waitIntervention(started.body.id, new AbortController().signal);
+        await server.deps.db
+          .update(schema.sessions)
+          .set({ expiresAt: new Date(0) })
+          .where(eq(schema.sessions.id, firstSessionId as string));
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 1, y: 1 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_in_control" });
+        expect((await sessionWaiter)?.status).toBe("canceled");
+        expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+        const planStart = await api(
+          carla2,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(planStart.status).toBe(200);
+        await runner.request("live_view.start");
+
+        // Personal-plan lock combined with expiry produces `expired` (not `canceled`) and forwards 0 input.
+        const planWaiter = waitIntervention(planStart.body.id, new AbortController().signal);
+        await server.deps.db
+          .update(schema.agents)
+          .set({ harnessKind: "claude_code" })
+          .where(eq(schema.agents.id, ivy.id));
+        ahead += 20 * 60_000;
+        try {
+          carla2Ws.send({
+            type: "live_view.input",
+            agentId: ivy.id,
+            events: [{ type: "click", x: 2, y: 2 }],
+          });
+          expect((await carla2Ws.event("live_view.unavailable")).event).toMatchObject({
+            reason: "forbidden",
+          });
+          expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
+          expect((await planWaiter)?.status).toBe("expired");
+          expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+        } finally {
+          ahead -= 20 * 60_000;
+        }
+        await server.deps.db
+          .update(schema.agents)
+          .set({ harnessKind: "model" })
+          .where(eq(schema.agents.id, ivy.id));
+
+        // Real PATCH /members/:id demotion removes watcher first; next input still cancels control so Ana gets 200.
+        carla2Ws.frames.length = 0;
+        carla2Ws.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await carla2Ws.event("live_view.status");
+        const demoteStart = await api(
+          carla2,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(demoteStart.status).toBe(200);
+        await runner.request("live_view.start");
+        const demotedWaiter = waitIntervention(demoteStart.body.id, new AbortController().signal);
+        expect(
+          (await api(t.ana.browser, "PATCH", `${t.ws}/members/${carla.user.id}`, { role: "member" })).status,
+        ).toBe(204);
+        expect((await carla2Ws.event("live_view.unavailable")).event).toMatchObject({ reason: "forbidden" });
+        carla2Ws.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 2, y: 3 }] });
+        expect(await carla2Ws.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
+        expect((await demotedWaiter)?.status).toBe("canceled");
+        expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+
+        // Mid-stream intervention expiry immediately runs full expiration (DB, policy, waiter, status) and forwards 0 input.
+        anaWs.frames.length = 0;
+        anaWs.send({ type: "live_view.subscribe", agentId: ivy.id });
+        await anaWs.event("live_view.status");
+        const expStart = await api(
+          t.ana.browser,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(expStart.status).toBe(200);
+        await runner.request("live_view.start");
+        const expiryWaiter = waitIntervention(expStart.body.id, new AbortController().signal);
+        runner.frames.length = 0;
+        anaWs.frames.length = 0;
+        ahead += 20 * 60_000;
+        try {
+          anaWs.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 3, y: 3 }] });
+          expect(await anaWs.next((f) => f.type === "error")).toMatchObject({ code: "not_in_control" });
+          expect((await expiryWaiter)?.status).toBe("expired");
+          expect((await runner.request("browser.policy")).args).toMatchObject({
+            policy: { driver: "agent" },
+          });
+          expect((await runner.request("live_view.start")).args).toMatchObject({
+            fps: 1,
+            policy: { driver: "agent" },
+          });
+          expect(
+            await anaWs.next(
+              (f) =>
+                isEvent(f, "browser_intervention.updated") &&
+                (f.event.intervention as { status?: string } | undefined)?.status === "expired",
+            ),
+          ).toMatchObject({
+            event: { intervention: { id: expStart.body.id, status: "expired" } },
+          });
+          expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+        } finally {
+          ahead -= 20 * 60_000;
+        }
+
+        // Mid-stream runner browser revocation ends the stream and blocks input.
+        const revStart = await api(
+          t.ana.browser,
+          "POST",
+          `${t.ws}/agents/${ivy.id}/browser/interventions/start`,
+          {},
+        );
+        expect(revStart.status).toBe(200);
+        await runner.request("live_view.start");
+        runner.frames.length = 0;
+        await server.deps.db
+          .update(schema.runners)
+          .set({ revokedAt: new Date() })
+          .where(eq(schema.runners.id, paired.runnerId));
+        anaWs.send({ type: "live_view.input", agentId: ivy.id, events: [{ type: "click", x: 4, y: 4 }] });
+        expect((await anaWs.event("live_view.ended")).event).toMatchObject({ agentId: ivy.id });
+        expect(await anaWs.next((f) => f.type === "error")).toMatchObject({ code: "not_watching" });
+        expect(runner.frames.some((f) => f.type === "request" && f.op === "live_view.input")).toBe(false);
+      } finally {
+        carlaWs.close();
+        carla2Ws.close();
+        anaWs.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "a runner moved, reduced, removed or replaced mid-request: what was pending stops and its late frames count for nothing",
     async () => {
       const t = await team();
