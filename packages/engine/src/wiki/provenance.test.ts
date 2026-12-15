@@ -1,5 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import {
+  Editor,
+  config as milkdownConfig,
+  init as milkdownInit,
+  parser as milkdownParser,
+  schema as milkdownSchema,
+  remarkCtx,
+  schemaCtx,
+} from "@milkdown/kit/core";
+import { Clock, Container, Ctx } from "@milkdown/kit/ctx";
+import * as commonmarkPreset from "@milkdown/kit/preset/commonmark";
+import * as gfmPreset from "@milkdown/kit/preset/gfm";
+import { ParserState } from "@milkdown/kit/transformer";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "./milkdown.ts";
 import { deriveWikiProvenance, provenanceBlockHash, splitMarkdownBlocks } from "./provenance.ts";
+import { extractProseBlockText, proseNodeBlockType } from "./provenance-hash.ts";
+import { VAULT_NOTES } from "./vault-fixture.ts";
 
 const HUMAN = { type: "person" as const, id: "usr_ana" };
 const AGENT = { type: "agent" as const, id: "agt_scout", actingFor: "usr_ana" };
@@ -279,6 +295,349 @@ describe("deriveWikiProvenance", () => {
       { type: "paragraph", start: 10, end: 12 },
       { type: "paragraph", start: 14, end: 14 },
       { type: "paragraph", start: 16, end: 16 },
+    ]);
+  });
+});
+
+describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
+  test("handles setext heading vs thematic break precedence and link reference definitions as blocks", () => {
+    const md = [
+      "Multi-line",
+      "Setext Title",
+      "---",
+      "",
+      "Para before spaced break",
+      "- - -",
+      "",
+      '[ref]: https://example.com "Title"',
+      "---",
+      "",
+      "[ref2]: https://example.com",
+      "===",
+      "",
+      "Use [full][ref], [ref][], [ref], [*bold*][ref], and [*bold*][undef].",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => [b.blockIndex, b.blockType, b.startLine, b.endLine])).toEqual([
+      [0, "heading", 1, 3],
+      [1, "paragraph", 5, 5],
+      [2, "thematic_break", 6, 6],
+      [3, "paragraph", 8, 8],
+      [4, "thematic_break", 9, 9],
+      [5, "paragraph", 11, 11],
+      [6, "paragraph", 12, 12],
+      [7, "paragraph", 14, 14],
+    ]);
+    expect(blocks[0]?.textHash).toBe(provenanceBlockHash("Multi-line Setext Title"));
+    expect(blocks[3]?.textHash).toBe(provenanceBlockHash('[ref]: https://example.com "Title"'));
+    expect(blocks[5]?.textHash).toBe(provenanceBlockHash("[ref2]: https://example.com"));
+    expect(blocks[6]?.textHash).toBe(provenanceBlockHash("==="));
+    expect(blocks[7]?.textHash).toBe(
+      provenanceBlockHash("Use [full][ref], [ref][], [ref], [*bold*][ref], and [bold][undef]."),
+    );
+  });
+
+  test("suppresses lazy blockquote continuation after fences, headings, indented code, and blank quote lines", () => {
+    const md = [
+      "> Quoted line",
+      "lazy continuation",
+      "",
+      "> # Heading in quote",
+      "after heading",
+      "",
+      "> ```",
+      "> code",
+      "> ```",
+      "after fence",
+      "",
+      ">     indented code",
+      "after indented",
+      "",
+      "> quote",
+      ">",
+      "after blank quote line",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["blockquote", 1, 2],
+      ["blockquote", 4, 4],
+      ["paragraph", 5, 5],
+      ["blockquote", 7, 9],
+      ["paragraph", 10, 10],
+      ["blockquote", 12, 12],
+      ["paragraph", 13, 13],
+      ["blockquote", 15, 16],
+      ["paragraph", 17, 17],
+    ]);
+  });
+
+  test("separates list delimiters and honors multi-digit list content indentation", () => {
+    const md = [
+      "- dash",
+      "* star",
+      "+ plus",
+      "1. dot",
+      "2) paren",
+      "",
+      "10. Tenth item",
+      "  ## Two-space heading outside 10.",
+      "",
+      "10. Nested tenth",
+      "    ## Four-space heading inside 10.",
+      "",
+      "Paragraph",
+      "2. does not interrupt paragraph",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["list", 1, 1],
+      ["list", 2, 2],
+      ["list", 3, 3],
+      ["list", 4, 4],
+      ["list", 5, 5],
+      ["list", 7, 7],
+      ["heading", 8, 8],
+      ["list", 10, 11],
+      ["paragraph", 13, 14],
+    ]);
+  });
+
+  test("handles GFM tables with escaped pipes, wikilink aliases, and code spans", () => {
+    const md = [
+      "| Name | Link | Code |",
+      "| :--- | :---: | ---: |",
+      "| a \\| b | [[Target\\|Alias]] | `x \\| y` |",
+      "| c | [[Page|Label]] | **bold** |",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({
+      blockIndex: 0,
+      blockType: "table",
+      startLine: 1,
+      endLine: 4,
+      textHash: provenanceBlockHash("Name Link Code a | b Alias x | y c [[Page Label]] bold"),
+    });
+  });
+
+  test("strips GFM task checkboxes and handles GFM footnote definitions and inline references", () => {
+    const md = [
+      "- [x] Done",
+      "- [X] Upper",
+      "- [ ] Open",
+      "- [x]",
+      "  - [ ] Nested",
+      "",
+      "See[^1] and [^missing].",
+      "",
+      "[^1]: Footnote body.",
+      "",
+      "    Second footnote paragraph.",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["list", 1, 5],
+      ["paragraph", 7, 7],
+      ["paragraph", 9, 11],
+    ]);
+    expect(blocks[0]?.textHash).toBe(provenanceBlockHash("Done Upper Open [x] Nested"));
+    expect(blocks[1]?.textHash).toBe(provenanceBlockHash("See and [^missing]."));
+    expect(blocks[2]?.textHash).toBe(provenanceBlockHash("Footnote body. Second footnote paragraph."));
+  });
+
+  test("handles HTML blocks 1..7, lone <br />, isBlockRaw, inline HTML, autolinks, wikiLinks, and CommonMark 6.2 emphasis", () => {
+    const md = [
+      "<pre>\npre text\n</pre>",
+      "",
+      "<!-- html comment -->",
+      "",
+      '<div class="box">\nhello\n</div>',
+      "",
+      "<br />",
+      "",
+      "$$",
+      "a + b = c",
+      "$$",
+      "",
+      "%%",
+      "multi-line comment",
+      "%%",
+      "",
+      'hello <span class="a"\n  id="b">raw</span>',
+      "",
+      "Visit <https://example.com> or <user@example.com> and <kbd>Ctrl</kbd>+<kbd>K</kbd>.",
+      "",
+      "Links [[Target|Alias]] ![[Embed|300]] \\[[escaped]] and ***a* b** foo_bar_baz *foo _bar* baz_ ~~del~~ ~one~.",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks.map((b) => b.blockType)).toEqual([
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+    ]);
+    expect(blocks[0]?.textHash).toBe(provenanceBlockHash(""));
+    expect(blocks[1]?.textHash).toBe(provenanceBlockHash(""));
+    expect(blocks[2]?.textHash).toBe(provenanceBlockHash(""));
+    expect(blocks[3]?.textHash).toBe(provenanceBlockHash("<br />"));
+    expect(blocks[4]?.textHash).toBe(provenanceBlockHash("$$ a + b = c $$"));
+    expect(blocks[5]?.textHash).toBe(provenanceBlockHash("%% multi-line comment %%"));
+    expect(blocks[6]?.textHash).toBe(provenanceBlockHash('hello <span class="a" id="b">raw</span>'));
+    expect(blocks[7]?.textHash).toBe(
+      provenanceBlockHash("Visit https://example.com or user@example.com and Ctrl+K."),
+    );
+    expect(blocks[8]?.textHash).toBe(
+      provenanceBlockHash("Links Alias 300 \\[[escaped]] and a b foo_bar_baz foo _bar baz_ del one."),
+    );
+  });
+
+  test("matches Milkdown headless remark/ProseMirror 1-to-1 across all 25 vault fixture notes and container boundaries", async () => {
+    const presets = new Set([...commonmarkPreset.commonmark, ...gfmPreset.gfm]);
+    const parsing = new Set([
+      ...commonmarkPreset.schema,
+      ...gfmPreset.schema,
+      ...commonmarkPreset.remarkInlineLinkPlugin,
+      ...commonmarkPreset.remarkPreserveEmptyLinePlugin,
+      ...commonmarkPreset.remarkHtmlTransformer,
+      ...commonmarkPreset.remarkLineBreak,
+      ...commonmarkPreset.remarkMarker,
+      ...commonmarkPreset.remarkAddOrderInListPlugin,
+      ...gfmPreset.remarkGFMPlugin,
+    ]);
+    const ctx = new Ctx(new Container(), new Clock());
+    const plugins = [
+      milkdownSchema,
+      milkdownParser,
+      milkdownInit(Editor.make()),
+      milkdownConfig(configureWikiMarkdown),
+      ...wikiMarkdownPlugins.filter((p) => !presets.has(p) || parsing.has(p)),
+    ];
+    const runners = plugins.map((p) => p(ctx));
+    await Promise.all(runners.map((run) => run()));
+    const remark = ctx.get(remarkCtx);
+    const parseFromTree = ParserState.create(ctx.get(schemaCtx), {
+      parse: (tree: unknown) => tree,
+      runSync: (tree: unknown) => tree,
+    } as never);
+
+    const assertMatchesMilkdown = (md: string) => {
+      const actual = splitMarkdownBlocks(md);
+      const norm = md.replace(/\r\n?/g, "\n");
+      if (norm.trim() === "") {
+        expect(actual).toEqual([]);
+        return actual;
+      }
+      const lineCount = norm.split(/(?<=\n)/).length;
+      const tree = remark.runSync(remark.parse(norm), norm) as {
+        children?: { position?: { start?: { line?: number }; end?: { line?: number } } }[];
+      };
+      const children = tree.children ?? [];
+      const pmDoc = parseFromTree(tree as never);
+      expect(pmDoc).not.toBeNull();
+      if (!pmDoc) return actual;
+      expect(pmDoc.childCount).toBe(children.length);
+      expect(actual).toHaveLength(children.length);
+
+      let prevEndLine = 0;
+      for (let i = 0; i < children.length; i++) {
+        const astNode = children[i];
+        const pmNode = pmDoc.child(i);
+        const s = astNode?.position?.start?.line;
+        const e = astNode?.position?.end?.line;
+        const startLine =
+          typeof s === "number"
+            ? Math.max(1, Math.min(s, lineCount))
+            : Math.max(1, Math.min(prevEndLine + 1, lineCount));
+        const endLine = typeof e === "number" ? Math.max(startLine, Math.min(e, lineCount)) : startLine;
+        prevEndLine = endLine;
+        const blockType = proseNodeBlockType(pmNode.type.name);
+        const text = blockType === "thematic_break" ? "" : extractProseBlockText(pmNode);
+        expect(actual[i]).toEqual({
+          blockIndex: i,
+          blockType,
+          startLine,
+          endLine,
+          textHash: provenanceBlockHash(text),
+        });
+      }
+      return actual;
+    };
+
+    for (const note of VAULT_NOTES) {
+      assertMatchesMilkdown(note.text);
+    }
+
+    // S1: table inside blockquote closes when line exits blockquote; link def stays separate and resolves ref.
+    const tableExitBlocks = assertMatchesMilkdown(
+      "> A | B\n> --- | ---\n> a | b\n[ref]: /url\n\nVeja [*texto*][ref].",
+    );
+    expect(tableExitBlocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["blockquote", 1, 3],
+      ["paragraph", 4, 4],
+      ["paragraph", 6, 6],
+    ]);
+    expect(tableExitBlocks[2]?.textHash).toBe(provenanceBlockHash("Veja [*texto*][ref]."));
+
+    // S1: ordered list starting with 2. after a blockquote does not lazily continue the blockquote.
+    const listAfterBqBlocks = assertMatchesMilkdown("> A\n2. B");
+    expect(listAfterBqBlocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["blockquote", 1, 1],
+      ["list", 2, 2],
+    ]);
+  });
+
+  test("stays linear on adversarial emphasis and link reference definition inputs", () => {
+    // Warm up once before measuring linear-time bounds.
+    splitMarkdownBlocks("*a ".repeat(64) + " b*".repeat(64));
+    splitMarkdownBlocks("[r]: /url\n".repeat(64));
+
+    const starInput = "*a ".repeat(8000) + " b*".repeat(8000);
+    const tStar = performance.now();
+    const starBlocks = splitMarkdownBlocks(starInput);
+    const starMs = performance.now() - tStar;
+    expect(starBlocks).toHaveLength(1);
+    expect(starMs).toBeLessThan(50);
+
+    const underInput = "_a ".repeat(8000) + " b_".repeat(8000);
+    const tUnder = performance.now();
+    const underBlocks = splitMarkdownBlocks(underInput);
+    const underMs = performance.now() - tUnder;
+    expect(underBlocks).toHaveLength(1);
+    expect(underMs).toBeLessThan(50);
+
+    const refInput = "[r]: /url\n".repeat(8000);
+    const tRef = performance.now();
+    const refBlocks = splitMarkdownBlocks(refInput);
+    const refMs = performance.now() - tRef;
+    expect(refBlocks).toHaveLength(8000);
+    expect(refMs).toBeLessThan(50);
+  });
+
+  test("preserves Object.prototype entity names without throwing and handles deeply nested blockquotes without stack overflow", () => {
+    const entityBlocks = splitMarkdownBlocks("&constructor; &toString; &valueOf;");
+    expect(entityBlocks).toHaveLength(1);
+    expect(entityBlocks[0]?.textHash).toBe(provenanceBlockHash("&constructor; &toString; &valueOf;"));
+
+    const deepBlocks = splitMarkdownBlocks(">".repeat(32000));
+    expect(deepBlocks).toEqual([
+      {
+        blockIndex: 0,
+        blockType: "blockquote",
+        startLine: 1,
+        endLine: 1,
+        textHash: provenanceBlockHash(""),
+      },
     ]);
   });
 });
