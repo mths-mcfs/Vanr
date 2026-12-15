@@ -23,7 +23,7 @@ import {
   Textarea,
 } from "@vanr/ui";
 import { X } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { forgetChannelQueries } from "../../realtime/react.tsx";
@@ -518,38 +518,49 @@ export function usePinToggle(applies: boolean) {
   const { workspaceId, channelId } = useConversation();
   const outcome = useOutcome();
   const t = useMessages("chat");
-  const args = { workspaceId, channelId };
+  const args = useMemo(() => ({ workspaceId, channelId }), [workspaceId, channelId]);
   const pins = useApiQuery("listChannelPinnedMessages", args, {
     refetchInterval: PANEL_REFRESH_MS,
     enabled: applies,
   });
-  const stale = () => [{ method: "listChannelPinnedMessages" as const, args }];
+  const stale = useCallback(() => [{ method: "listChannelPinnedMessages" as const, args }], [args]);
   const pin = useApiMutation("updateChannelPinnedMessage", { invalidates: stale });
   const unpin = useApiMutation("deleteChannelPinnedMessage", { invalidates: stale });
   const queryClient = useQueryClient();
   const client = useVanrClient();
-  const pinned = new Set((pins.data ?? []).map((each) => each.messageId));
-  return {
-    // Until the pins are known a toggle can't tell pinning from unpinning, so it waits.
-    ready: pins.data !== undefined,
-    isPinned: (messageId: string) => pinned.has(messageId),
-    toggle: (messageId: string) =>
-      (pinned.has(messageId) ? unpin : pin).mutate(
+  const pinned = useMemo(() => new Set((pins.data ?? []).map((each) => each.messageId)), [pins.data]);
+  const ready = pins.data !== undefined;
+  const latest = useRef({ outcome, t, refetch: pins.refetch, pin: pin.mutate, unpin: unpin.mutate });
+  latest.current = { outcome, t, refetch: pins.refetch, pin: pin.mutate, unpin: unpin.mutate };
+  const isPinned = useCallback((messageId: string) => pinned.has(messageId), [pinned]);
+  const toggle = useCallback(
+    (messageId: string) => {
+      const wasPinned = pinned.has(messageId);
+      const { pin: pinMutate, unpin: unpinMutate } = latest.current;
+      (wasPinned ? unpinMutate : pinMutate)(
         { ...args, messageId },
         {
-          onSuccess: () => outcome.done(pinned.has(messageId) ? t("pins.removed") : t("pins.added")),
+          onSuccess: () => {
+            const { outcome: currentOutcome, t: currentT } = latest.current;
+            currentOutcome.done(wasPinned ? currentT("pins.removed") : currentT("pins.added"));
+          },
           onError: (error) => {
+            const { outcome: currentOutcome, t: currentT, refetch } = latest.current;
             // Someone else unpinned it first: it is no longer pinned, which is what was asked.
-            if (pinned.has(messageId) && error.status === 404) {
+            if (wasPinned && error.status === 404) {
               queryClient.setQueryData<MessagePin[]>(
                 queryKey(client, "listChannelPinnedMessages", args),
                 (now) => now?.filter((each) => each.messageId !== messageId),
               );
-              void pins.refetch();
-              outcome.done(t("pins.removed"));
-            } else outcome.failed(error);
+              void refetch();
+              currentOutcome.done(currentT("pins.removed"));
+            } else currentOutcome.failed(error);
           },
         },
-      ),
-  };
+      );
+    },
+    [args, client, pinned, queryClient],
+  );
+  // Until the pins are known a toggle can't tell pinning from unpinning, so it waits.
+  return useMemo(() => ({ ready, isPinned, toggle }), [ready, isPinned, toggle]);
 }

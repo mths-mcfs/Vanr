@@ -1570,4 +1570,166 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect([resA.status, resB.status].sort((a, b) => a - b)).toEqual([200, 409]);
     expect(fileRecord.versions.map((v) => v.version)).toEqual([1, 2]);
   });
+
+  test("offline pan/zoom does not suppress sending the pending offline edit or tombstone on collab reconnect", async () => {
+    const server = newServer();
+    const initialElements = [
+      {
+        id: "base_rect",
+        type: "rectangle",
+        x: 10,
+        y: 10,
+        width: 80,
+        height: 40,
+        version: 1,
+        versionNonce: 11,
+        isDeleted: false,
+      },
+    ];
+    const v1Json = JSON.stringify({
+      type: "excalidraw",
+      version: 2,
+      source: "vanr",
+      elements: initialElements,
+      appState: { gridSize: 20, theme: "light" },
+      files: {},
+    });
+    server.files.files.push({
+      id: "fil_offline_pan_reconnect",
+      workspaceId: "workspace_birchwood",
+      channelId: null,
+      threadId: null,
+      title: "offline-pan.excalidraw",
+      kind: "file" as const,
+      createdAt: "2026-11-10T10:00:00Z",
+      createdBy: { id: "usr_ana", type: "person" as const },
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          createdAt: "2026-11-10T10:00:00Z",
+          author: { id: "usr_ana", type: "person" as const },
+          note: null,
+          content: {
+            kind: "file" as const,
+            name: "offline-pan.excalidraw",
+            size: v1Json.length,
+            contentType: "application/json",
+            detectedType: "application/json",
+            text: v1Json,
+            hasPreview: false,
+            hasThumb: false,
+            extract: "none" as const,
+            extractError: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+
+    let sockState = 0;
+    const sentMessages: string[] = [];
+    let sockRef: SocketLike | null = null;
+    const makeOfflineThenOnlineSocket = (): SocketLike => {
+      const sock: SocketLike = {
+        get readyState() {
+          return sockState;
+        },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data: string) {
+          sentMessages.push(data);
+        },
+        close() {
+          sockState = 3;
+        },
+      };
+      sockRef = sock;
+      return sock;
+    };
+
+    const app = await renderApp({
+      path: "/workspace/workspace_birchwood/files?file=fil_offline_pan_reconnect",
+      signedInAs: "usr_ana",
+      server,
+      whiteboardSocket: makeOfflineThenOnlineSocket,
+    });
+    const board = await screen.findByTestId("mock-excalidraw");
+    expect(board.getAttribute("data-element-ids")).toBe("base_rect");
+
+    // 1. Edit offline: add rect_2 and delete base_rect (leaving a tombstone).
+    let xReads = 0;
+    const offlineElements = [
+      {
+        ...initialElements[0],
+        version: 2,
+        versionNonce: 12,
+        isDeleted: true,
+      },
+      {
+        id: "offline_rect",
+        type: "rectangle",
+        get x() {
+          xReads += 1;
+          return 40;
+        },
+        y: 50,
+        width: 100,
+        height: 60,
+        version: 1,
+        versionNonce: 99,
+        isDeleted: false,
+      },
+    ];
+    await act(async () => {
+      latestProps()?.onChange?.(offlineElements, { scrollX: 0, scrollY: 0, zoom: { value: 1 } }, {});
+    });
+    expect(screen.getByText("Unsaved changes")).toBeDefined();
+    expect(sentMessages).toHaveLength(0);
+    const readsAfterEdit = xReads;
+    expect(readsAfterEdit).toBeGreaterThan(0);
+
+    // 2. 60 offline pan/zoom events with unchanged elements/files must skip re-serialization.
+    await act(async () => {
+      for (let i = 1; i <= 60; i += 1) {
+        latestProps()?.onChange?.(
+          offlineElements,
+          { scrollX: i * 10, scrollY: i * 5, zoom: { value: 1 + i * 0.01 } },
+          {},
+        );
+      }
+    });
+    expect(xReads).toBe(readsAfterEdit);
+    expect(sentMessages).toHaveLength(0);
+
+    // 3. Collab reconnects -> pending offline edit + tombstone MUST be transmitted once.
+    await act(async () => {
+      sockState = 1;
+      sockRef?.onopen?.({});
+      sockRef?.onmessage?.({
+        data: JSON.stringify({ type: "welcome", baseVersion: 1, scene: null, peers: [] }),
+      });
+    });
+    await waitFor(() => expect(sentMessages).toHaveLength(1));
+    const parsedSent = JSON.parse(sentMessages[0] as string) as { type: string; scene: string };
+    expect(parsedSent.type).toBe("scene");
+    const sentDoc = parseExcalidraw(parsedSent.scene);
+    expect(sentDoc.ok).toBe(true);
+    if (sentDoc.ok) {
+      const byId = new Map(sentDoc.document.elements.map((el) => [el.id, el]));
+      expect(byId.get("offline_rect")?.isDeleted).toBe(false);
+      expect(byId.get("base_rect")?.isDeleted).toBe(true);
+    }
+
+    // 4. Subsequent online pan/zoom does not re-send or re-serialize.
+    await act(async () => {
+      latestProps()?.onChange?.(offlineElements, { scrollX: 999, scrollY: 888, zoom: { value: 1.5 } }, {});
+    });
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(sentMessages).toHaveLength(1);
+    expect(xReads).toBe(readsAfterEdit);
+    app.unmount();
+  });
 });
