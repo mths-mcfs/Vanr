@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import vm from "node:vm";
 import { type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
 import { RunnerClient } from "./client";
@@ -12,7 +13,9 @@ import {
   maskDeep,
   NO_NEUTRAL,
   PROTOCOL_KEYS,
+  prepare,
   serialize,
+  toWireFast,
 } from "./outbound";
 import { maskSecrets, secretTextForms } from "./secrets";
 import { seeded } from "./testing/random";
@@ -129,9 +132,14 @@ function client(knowing: Knowing = "known") {
     log: () => {},
     opts: { log: () => {} },
   });
-  const send = Reflect.get(c, "send") as (frame: RunnerFrame, masks: [string, string][]) => boolean;
+  const send = Reflect.get(c, "send") as (
+    frame: RunnerFrame,
+    masks: [string, string][],
+    onSent?: () => void,
+  ) => boolean;
   return {
-    send: (frame: RunnerFrame) => send.call(c, frame, []),
+    send: (frame: RunnerFrame, masks: [string, string][] = [], onSent?: () => void) =>
+      send.call(c, frame, masks, onSent),
     sent,
     held: () => (c.heldFrames as unknown[]).length,
   };
@@ -997,4 +1005,246 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
   expect(wireBoundary).not.toContain("cred1");
   expect(wireBoundary).not.toContain("cred2");
   expect(wireBoundary).not.toContain("]tail");
+});
+
+test("toWireFast accepts shared DAG references, rejects true cycles at any depth, and handles 100k nesting", () => {
+  // Shared object and array references (DAG) are allowed and masked in every occurrence.
+  const sharedObj = { label: `token=${SECRET}`, n: 10n };
+  const sharedArr = [1, SECRET];
+  const dagJson = serialize(
+    {
+      type: "result",
+      id: "req_dag",
+      ok: true,
+      data: { first: sharedObj, second: sharedObj, list: [sharedObj, sharedArr, sharedArr] },
+    },
+    MASKS,
+  );
+  expect(dagJson).not.toBeNull();
+  expect(leaks(dagJson as string)).toBe(false);
+  expect(JSON.parse(dagJson as string)).toEqual({
+    type: "result",
+    id: "req_dag",
+    ok: true,
+    data: {
+      first: { label: "token=[secret:S]", n: "10" },
+      second: { label: "token=[secret:S]", n: "10" },
+      list: [{ label: "token=[secret:S]", n: "10" }, [1, "[secret:S]"], [1, "[secret:S]"]],
+    },
+  });
+
+  // Shared DAG reference past depth 512 succeeds in the iterative stack without false cycle detection.
+  const deepLeaf = { k: "v" };
+  let deepDag: unknown = [deepLeaf, deepLeaf];
+  for (let i = 0; i < 600; i++) deepDag = [deepDag];
+  let cursor = toWireFast(deepDag);
+  expect(cursor).not.toBeNull();
+  for (let i = 0; i < 600; i++) cursor = (cursor as unknown[])[0];
+  expect(cursor).toEqual([{ k: "v" }, { k: "v" }]);
+
+  // True cycles at shallow depth and past depth 512 (back to root or back to depth > 512) return null.
+  const shallowCycle: Record<string, unknown> = { a: {} };
+  (shallowCycle.a as Record<string, unknown>).back = shallowCycle;
+  expect(toWireFast(shallowCycle)).toBeNull();
+
+  const deepRootCycle: unknown[] = [];
+  let node: unknown[] = deepRootCycle;
+  for (let i = 0; i < 600; i++) {
+    const next: unknown[] = [];
+    node.push(next);
+    node = next;
+  }
+  node.push(deepRootCycle);
+  expect(toWireFast(deepRootCycle)).toBeNull();
+  const deepCycleWire = JSON.parse(
+    serialize({ type: "result", id: "req_cyc", ok: true, data: deepRootCycle }, MASKS) as string,
+  );
+  expect(deepCycleWire).toMatchObject({
+    type: "result",
+    id: "req_cyc",
+    ok: false,
+    error: { code: "internal" },
+  });
+
+  const deepInnerCycle: unknown[] = [];
+  let inner: unknown[] = deepInnerCycle;
+  let midAnchor: unknown[] = deepInnerCycle;
+  for (let i = 0; i < 600; i++) {
+    const next: unknown[] = [];
+    inner.push(next);
+    inner = next;
+    if (i === 550) midAnchor = inner;
+  }
+  inner.push(midAnchor);
+  expect(toWireFast(deepInnerCycle)).toBeNull();
+
+  // 100,000-deep array never overflows the call stack and is cut cleanly at DEPTH_MAX.
+  let veryDeep: unknown = SECRET;
+  for (let i = 0; i < 100_000; i++) veryDeep = [veryDeep];
+  const deepJson = serialize({ type: "result", id: "req_100k", ok: true, data: veryDeep }, MASKS);
+  expect(deepJson).not.toBeNull();
+  expect(leaks(deepJson as string)).toBe(false);
+  const parsedDeep = JSON.parse(deepJson as string);
+  expect(parsedDeep).toMatchObject({ type: "result", id: "req_100k", ok: true });
+  expect(deepJson).toContain("[too deep]");
+});
+
+test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives, Set/Map, and toJSON keys", () => {
+  // Shallow sparse array: holes become null and populated values are normalized and masked.
+  const sparse: unknown[] = [];
+  sparse[2] = "kept";
+  sparse[4] = SECRET;
+  sparse[5] = undefined;
+  sparse[6] = () => 1;
+  sparse[7] = Symbol("s");
+  const sparseWire = JSON.parse(
+    serialize({ type: "result", id: "req_sparse", ok: true, data: sparse }, MASKS) as string,
+  );
+  expect(sparseWire.data).toEqual([null, null, "kept", null, "[secret:S]", null, null, null]);
+
+  // Sparse array nested past depth 512 converts holes to null in the iterative path.
+  const deepSparseLeaf: unknown[] = [];
+  deepSparseLeaf[3] = 7;
+  let deepSparse: unknown = deepSparseLeaf;
+  for (let i = 0; i < 600; i++) deepSparse = [deepSparse];
+  let cursor = toWireFast(deepSparse);
+  for (let i = 0; i < 600; i++) cursor = (cursor as unknown[])[0];
+  expect(cursor).toEqual([null, null, null, 7]);
+
+  // Boxed primitives, -0 normalization, Map/Set, toJSON(key), and unserializable boxed BigInt.
+  expect(Object.is(toWireFast(-0), 0)).toBe(true);
+  expect(Object.is(toWireFast(new Number(-0)), 0)).toBe(true);
+  expect(toWireFast(new Number(Number.NaN))).toBeNull();
+  expect(toWireFast(new Number(Number.POSITIVE_INFINITY))).toBeNull();
+  expect(toWireFast(Object(10n))).toBeNull();
+  const boxedJson = serialize(
+    {
+      type: "result",
+      id: "req_boxed",
+      ok: true,
+      data: {
+        num: new Number(42),
+        str: new String(SECRET),
+        bool: new Boolean(false),
+        set: new Set([1, 2]),
+        map: Object.assign(new Map([["a", "b"]]), { own: 1 }),
+        keyed: { toJSON: (k: string) => `k=${k}` },
+        arrKeyed: [{ toJSON: (k: string) => `idx=${k}` }],
+      },
+    },
+    MASKS,
+  );
+  expect(boxedJson).not.toBeNull();
+  expect(leaks(boxedJson as string)).toBe(false);
+  expect(JSON.parse(boxedJson as string).data).toEqual({
+    num: 42,
+    str: "[secret:S]",
+    bool: false,
+    set: {},
+    map: { own: 1 },
+    keyed: "k=keyed",
+    arrKeyed: ["idx=0"],
+  });
+
+  // Cross-realm boxed primitives (vm.runInNewContext) unbox by internal slot so secrets never leak as indexed chars.
+  const crossMasks: [string, string][] = [["ABCD-SECRET", "[secret:S]"]];
+  const vmStr = vm.runInNewContext("new String('ABCD-SECRET')");
+  const vmNum = vm.runInNewContext("new Number(42)");
+  const vmNegZero = vm.runInNewContext("new Number(-0)");
+  const vmNaN = vm.runInNewContext("new Number(NaN)");
+  const vmBool = vm.runInNewContext("new Boolean(false)");
+  const vmBigInt = vm.runInNewContext("Object(1n)");
+  const spoofTag = { [Symbol.toStringTag]: "String", keep: "ABCD-SECRET" };
+
+  expect(Object.is(toWireFast(vmNegZero), 0)).toBe(true);
+  expect(toWireFast(vmNaN)).toBeNull();
+  expect(toWireFast(vmBigInt)).toBeNull();
+
+  const vmJson = serialize(
+    {
+      type: "result",
+      id: "req_vm_boxed",
+      ok: true,
+      data: { str: vmStr, num: vmNum, bool: vmBool, spoof: spoofTag },
+    },
+    crossMasks,
+  );
+  expect(vmJson).not.toBeNull();
+  expect(vmJson).not.toContain("ABCD-SECRET");
+  expect(JSON.parse(vmJson as string).data).toEqual({
+    str: "[secret:S]",
+    num: 42,
+    bool: false,
+    spoof: { keep: "[secret:S]" },
+  });
+});
+
+test("post-fit too_large result suppresses onSent hook without re-parsing serialized frames", () => {
+  const fired: string[] = [];
+
+  // Oversized ok:true result is replaced by too_large (ok:false) by fit(): onSent must not fire.
+  const oversizedFrame: RunnerFrame = {
+    type: "result",
+    id: "req_big",
+    ok: true,
+    data: { payload: "x".repeat(FRAME_BYTES_MAX + 1024) },
+  };
+  const preparedBig = prepare(oversizedFrame, MASKS);
+  expect(preparedBig?.frame).toMatchObject({
+    type: "result",
+    id: "req_big",
+    ok: false,
+    error: { code: "too_large" },
+  });
+
+  const c1 = client("known");
+  c1.send(oversizedFrame, [], () => fired.push("big"));
+  expect(c1.sent.length).toBe(1);
+  expect(JSON.parse(c1.sent[0] as string)).toMatchObject({
+    type: "result",
+    id: "req_big",
+    ok: false,
+    error: { code: "too_large" },
+  });
+  expect(fired).toEqual([]);
+
+  // Cyclic ok:true result falls back to internal error (ok:false): onSent must not fire.
+  const cycle: Record<string, unknown> = {};
+  cycle.self = cycle;
+  const c2 = client("known");
+  c2.send({ type: "result", id: "req_cycle", ok: true, data: cycle }, [], () => fired.push("cycle"));
+  expect(c2.sent.length).toBe(1);
+  expect(JSON.parse(c2.sent[0] as string)).toMatchObject({
+    type: "result",
+    id: "req_cycle",
+    ok: false,
+    error: { code: "internal" },
+  });
+  expect(fired).toEqual([]);
+
+  // Normal ok:true result fits on the wire: onSent fires once, both when caller masks are empty and when allMasks is empty.
+  const c3 = client("known");
+  c3.send({ type: "result", id: "req_ok_known", ok: true, data: { text: SECRET } }, [], () =>
+    fired.push("ok_known"),
+  );
+  expect(leaks(c3.sent[0] as string)).toBe(false);
+  expect(JSON.parse(c3.sent[0] as string)).toMatchObject({
+    type: "result",
+    id: "req_ok_known",
+    ok: true,
+    data: { text: "[secret:S]" },
+  });
+
+  const c4 = client("empty");
+  c4.send({ type: "result", id: "req_ok_caller", ok: true, data: { text: SECRET } }, MASKS, () =>
+    fired.push("ok_caller"),
+  );
+  expect(leaks(c4.sent[0] as string)).toBe(false);
+  expect(JSON.parse(c4.sent[0] as string)).toMatchObject({
+    type: "result",
+    id: "req_ok_caller",
+    ok: true,
+    data: { text: "[secret:S]" },
+  });
+  expect(fired).toEqual(["ok_known", "ok_caller"]);
 });

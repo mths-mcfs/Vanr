@@ -8,6 +8,7 @@
 // limit in the schema, and the frame is validated with that schema before it leaves. A frame that still fails
 // becomes the minimal valid frame of its type (built from the ids and the error only, masked the same way), or
 // is not sent, as INVALID says for each type.
+import { types } from "node:util";
 import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
 import { maskSecrets, StreamMasker } from "./secrets";
@@ -86,6 +87,17 @@ function maxOf(schema: z.ZodType): number | null {
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 
+const maskText = (text: string, masks: Masks): string =>
+  masks.length === 0 ? text : maskSecrets(text, masks);
+
+function setProp(out: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  } else {
+    out[key] = value;
+  }
+}
+
 // ---- the walk ----
 
 const DEPTH_MAX = 64;
@@ -96,99 +108,203 @@ const TOO_DEEP = "[too deep]";
  * recursion: below `DEPTH_MAX` levels a value becomes a marker (a CLI can send a list nested 100,000 times).
  */
 export function maskDeep(value: unknown, masks: Masks, keepKeys = false): unknown {
-  const root: { v: unknown } = { v: value };
-  const stack: { from: unknown; set: (v: unknown) => void; depth: number }[] = [
-    { from: value, set: (v) => (root.v = v), depth: 0 },
+  if (typeof value === "string") return maskText(value, masks);
+  if (value === null || typeof value !== "object") return value;
+  const rootOut: unknown[] | Record<string, unknown> = Array.isArray(value) ? new Array(value.length) : {};
+  const stack: { src: object; dst: unknown[] | Record<string, unknown>; depth: number }[] = [
+    { src: value, dst: rootOut, depth: 0 },
   ];
-  while (stack.length) {
-    const { from, set, depth } = stack.pop() as (typeof stack)[number];
-    if (typeof from === "string") set(maskSecrets(from, masks));
-    else if (from === null || typeof from !== "object") set(from);
-    else if (depth >= DEPTH_MAX) set(TOO_DEEP);
-    else if (Array.isArray(from)) {
-      const out: unknown[] = new Array(from.length);
-      set(out);
-      from.forEach((item, i) => {
-        stack.push({ from: item, set: (v) => (out[i] = v), depth: depth + 1 });
-      });
+  while (stack.length > 0) {
+    const { src, dst, depth } = stack.pop() as (typeof stack)[number];
+    const nextDepth = depth + 1;
+    if (Array.isArray(src)) {
+      const out = dst as unknown[];
+      for (let i = 0; i < src.length; i++) {
+        if (!(i in src)) continue;
+        const item = src[i];
+        if (typeof item === "string") out[i] = maskText(item, masks);
+        else if (item === null || typeof item !== "object") out[i] = item;
+        else if (nextDepth >= DEPTH_MAX) out[i] = TOO_DEEP;
+        else {
+          const child: unknown[] | Record<string, unknown> = Array.isArray(item)
+            ? new Array(item.length)
+            : {};
+          out[i] = child;
+          stack.push({ src: item, dst: child, depth: nextDepth });
+        }
+      }
     } else {
-      const out: Record<string, unknown> = {};
-      set(out);
-      for (const [k, item] of Object.entries(from)) {
-        const key = keepKeys ? k : maskSecrets(k, masks);
-        stack.push({ from: item, set: (v) => (out[key] = v), depth: depth + 1 });
+      const rec = src as Record<string, unknown>;
+      const out = dst as Record<string, unknown>;
+      const keys = Object.keys(rec);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i] as string;
+        const key = keepKeys ? k : maskText(k, masks);
+        const item = rec[k];
+        if (typeof item === "string") setProp(out, key, maskText(item, masks));
+        else if (item === null || typeof item !== "object") setProp(out, key, item);
+        else if (nextDepth >= DEPTH_MAX) setProp(out, key, TOO_DEEP);
+        else {
+          const child: unknown[] | Record<string, unknown> = Array.isArray(item)
+            ? new Array(item.length)
+            : {};
+          setProp(out, key, child);
+          stack.push({ src: item, dst: child, depth: nextDepth });
+        }
       }
     }
   }
-  return root.v;
-}
-
-interface Walk {
-  type: string;
-  masks: Masks;
+  return rootOut;
 }
 
 const join = (path: string, key: string) => (path ? `${path}.${key}` : key);
 
-/** The value shaped by its schema: masked by default, exempt per (a) and (b), cut to the schema's limits. */
-function walk(schema: z.ZodType, value: unknown, path: string, w: Walk): unknown {
-  const d = defOf(schema);
-  if (WRAPPERS.has(d.type) && d.innerType)
-    return value === undefined || value === null ? value : walk(d.innerType, value, path, w);
+type CompiledNode =
+  | { kind: "wrapped"; inner: CompiledNode }
+  | { kind: "closed"; values: Set<unknown> }
+  | { kind: "string"; exempt: boolean; max: number | null }
+  | { kind: "object"; shape: Map<string, CompiledNode> }
+  | { kind: "array"; element: CompiledNode; max: number | null }
+  | { kind: "discriminated"; key: string; byValue: Map<unknown, CompiledNode> }
+  | { kind: "union"; options: { schema: z.ZodType; node: CompiledNode }[] }
+  | { kind: "primitive" }
+  | { kind: "free"; keepKeys: boolean };
+
+/** Precompiles a Zod schema into a static walker tree so per-frame walks skip `_zod.def` reflection. */
+function compileNode(schema: z.ZodType, path: string, frameType: string): CompiledNode {
+  let unwrapped = schema;
+  let d = defOf(unwrapped);
+  let isWrapped = false;
+  while (WRAPPERS.has(d.type) && d.innerType) {
+    isWrapped = true;
+    unwrapped = d.innerType;
+    d = defOf(unwrapped);
+  }
+  const inner = compileUnwrapped(unwrapped, d, path, frameType);
+  return isWrapped ? { kind: "wrapped", inner } : inner;
+}
+
+function compileUnwrapped(schema: z.ZodType, d: Def, path: string, frameType: string): CompiledNode {
   const set = closedSet(schema);
-  if (set) return set.includes(value) ? value : maskDeep(value, w.masks);
+  if (set) return { kind: "closed", values: new Set(set) };
   switch (d.type) {
-    case "string": {
-      if (typeof value !== "string") return maskDeep(value, w.masks);
-      if (`${w.type}:${path}` in EXEMPT_IDS) return value;
-      const max = maxOf(schema);
-      const masked = maskSecrets(value, w.masks);
-      return max === null ? masked : masked.slice(0, max);
-    }
+    case "string":
+      return {
+        kind: "string",
+        exempt: `${frameType}:${path}` in EXEMPT_IDS,
+        max: maxOf(schema),
+      };
     case "object": {
-      if (!isRecord(value)) return maskDeep(value, w.masks);
-      const shape = d.shape ?? {};
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) {
-        const field = Object.hasOwn(shape, k) ? shape[k] : undefined;
-        if (field) out[k] = walk(field, v, join(path, k), w);
-        else out[maskSecrets(k, w.masks)] = maskDeep(v, w.masks);
+      const shape = new Map<string, CompiledNode>();
+      for (const [k, v] of Object.entries(d.shape ?? {})) {
+        shape.set(k, compileNode(v, join(path, k), frameType));
       }
-      return out;
+      return { kind: "object", shape };
     }
-    case "array": {
-      if (!Array.isArray(value) || !d.element) return maskDeep(value, w.masks);
-      const max = maxOf(schema);
-      const items = max === null ? value : value.slice(0, max);
-      const element = d.element;
-      return items.map((item) => walk(element, item, `${path}[]`, w));
-    }
+    case "array":
+      if (!d.element) return { kind: "free", keepKeys: false };
+      return {
+        kind: "array",
+        element: compileNode(d.element, `${path}[]`, frameType),
+        max: maxOf(schema),
+      };
     case "union": {
       const options = d.options ?? [];
       const key = d.discriminator;
-      const option =
-        key !== undefined && isRecord(value)
-          ? options.find((o) => valuesAt(o, key).includes(value[key]))
-          : options.find((o) => o.safeParse(value).success);
-      return option ? walk(option, value, path, w) : maskDeep(value, w.masks);
+      if (key !== undefined) {
+        const byValue = new Map<unknown, CompiledNode>();
+        for (const o of options) {
+          const vals = valuesAt(o, key);
+          if (key === "type" && path === "") {
+            for (const v of vals) {
+              if (!byValue.has(v)) {
+                byValue.set(v, compileNode(o, path, typeof v === "string" ? v : frameType));
+              }
+            }
+          } else {
+            const compiled = compileNode(o, path, frameType);
+            for (const v of vals) {
+              if (!byValue.has(v)) byValue.set(v, compiled);
+            }
+          }
+        }
+        return { kind: "discriminated", key, byValue };
+      }
+      return {
+        kind: "union",
+        options: options.map((o) => ({ schema: o, node: compileNode(o, path, frameType) })),
+      };
     }
     case "number":
     case "boolean":
     case "bigint":
     case "null":
     case "undefined":
-      // A number is not text and stays; anything else in its place is masked like a free value.
-      if (typeof value === "string") return maskSecrets(value, w.masks);
-      return value !== null && typeof value === "object" ? maskDeep(value, w.masks) : value;
+      return { kind: "primitive" };
     default:
-      return maskDeep(value, w.masks, PROTOCOL_KEYS.has(`${w.type}:${path}`));
+      return { kind: "free", keepKeys: PROTOCOL_KEYS.has(`${frameType}:${path}`) };
+  }
+}
+
+const COMPILED_FRAME = compileNode(runnerFrame, "", "");
+
+/** The value shaped by its compiled schema: masked by default, exempt per (a) and (b), cut to limits. */
+function walkCompiled(node: CompiledNode, value: unknown, masks: Masks): unknown {
+  switch (node.kind) {
+    case "wrapped":
+      return value === undefined || value === null ? value : walkCompiled(node.inner, value, masks);
+    case "closed":
+      return node.values.has(value) ? value : maskDeep(value, masks);
+    case "string": {
+      if (typeof value !== "string") return maskDeep(value, masks);
+      if (node.exempt) return value;
+      const masked = maskText(value, masks);
+      return node.max === null || masked.length <= node.max ? masked : masked.slice(0, node.max);
+    }
+    case "object": {
+      if (!isRecord(value)) return maskDeep(value, masks);
+      const out: Record<string, unknown> = {};
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i] as string;
+        const field = node.shape.get(k);
+        if (field !== undefined) out[k] = walkCompiled(field, value[k], masks);
+        else setProp(out, maskText(k, masks), maskDeep(value[k], masks));
+      }
+      return out;
+    }
+    case "array": {
+      if (!Array.isArray(value)) return maskDeep(value, masks);
+      const len = node.max !== null && value.length > node.max ? node.max : value.length;
+      const out = new Array(len);
+      const element = node.element;
+      for (let i = 0; i < len; i++) out[i] = walkCompiled(element, value[i], masks);
+      return out;
+    }
+    case "discriminated": {
+      if (!isRecord(value)) return maskDeep(value, masks);
+      const option = node.byValue.get(value[node.key]);
+      return option !== undefined ? walkCompiled(option, value, masks) : maskDeep(value, masks);
+    }
+    case "union": {
+      for (let i = 0; i < node.options.length; i++) {
+        const opt = node.options[i] as (typeof node.options)[number];
+        if (opt.schema.safeParse(value).success) return walkCompiled(opt.node, value, masks);
+      }
+      return maskDeep(value, masks);
+    }
+    case "primitive":
+      // A number is not text and stays; anything else in its place is masked like a free value.
+      if (typeof value === "string") return maskText(value, masks);
+      return value !== null && typeof value === "object" ? maskDeep(value, masks) : value;
+    case "free":
+      return maskDeep(value, masks, node.keepKeys);
   }
 }
 
 /** The frame with every string masked (but the exemptions) and cut; not validated yet. */
 function shapeFrame(frame: unknown, masks: Masks): unknown {
-  const type = isRecord(frame) && typeof frame.type === "string" ? frame.type : "";
-  return walk(runnerFrame, frame, "", { type, masks });
+  return walkCompiled(COMPILED_FRAME, frame, masks);
 }
 
 // ---- the exemptions, listed (for the tests and the review) ----
@@ -212,7 +328,7 @@ export function framePaths(): Map<string, Map<string, "masked" | "closed" | "id"
     else if (d.type === "union") for (const o of d.options ?? []) visit(type, o, path, into);
     else if (!["number", "boolean", "bigint", "null", "undefined"].includes(d.type)) into.set(path, "free");
   };
-  for (const option of frameOptions()) {
+  for (const option of FRAME_OPTIONS) {
     const type = String(valuesAt(option, "type")[0]);
     const into = out.get(type) ?? new Map();
     visit(type, option, "", into);
@@ -221,8 +337,8 @@ export function framePaths(): Map<string, Map<string, "masked" | "closed" | "id"
   return out;
 }
 
-/** Each object schema of a frame (the two `result` frames apart). */
-function frameOptions(): z.ZodType[] {
+/** Each object schema of a frame (the two `result` frames apart), cached once. */
+const FRAME_OPTIONS: z.ZodType[] = (() => {
   const out: z.ZodType[] = [];
   const add = (s: z.ZodType) => {
     const d = defOf(s);
@@ -231,12 +347,32 @@ function frameOptions(): z.ZodType[] {
   };
   add(runnerFrame);
   return out;
-}
+})();
+
+const OPTION_BY_TYPE = (() => {
+  const out = new Map<unknown, z.ZodType | Map<unknown, z.ZodType>>();
+  for (const o of FRAME_OPTIONS) {
+    const okVals = valuesAt(o, "ok");
+    for (const t of valuesAt(o, "type")) {
+      if (okVals.length > 0) {
+        let byOk = out.get(t);
+        if (!(byOk instanceof Map)) {
+          byOk = new Map<unknown, z.ZodType>();
+          out.set(t, byOk);
+        }
+        for (const ok of okVals) byOk.set(ok, o);
+      } else {
+        out.set(t, o);
+      }
+    }
+  }
+  return out;
+})();
 
 /** The most jobs a `hello` carries (the rest goes as `job.done` after the welcome). */
 export const HELLO_JOBS_MAX = (() => {
-  const hello = frameOptions().find((o) => valuesAt(o, "type").includes("hello"));
-  const jobs = hello && defOf(hello).shape?.jobs;
+  const hello = OPTION_BY_TYPE.get("hello");
+  const jobs = hello && !(hello instanceof Map) ? defOf(hello).shape?.jobs : undefined;
   return (jobs && maxOf(jobs)) ?? 200;
 })();
 
@@ -422,11 +558,8 @@ function minimal(type: string, frame: unknown, why: string): unknown {
 
 /** The frame's own schema (the option of the union its `type`, and `ok`, choose). */
 function optionOf(frame: unknown): z.ZodType | undefined {
-  return frameOptions().find(
-    (o) =>
-      valuesAt(o, "type").includes(field(frame, "type")) &&
-      (valuesAt(o, "ok").length === 0 || valuesAt(o, "ok").includes(field(frame, "ok"))),
-  );
+  const entry = OPTION_BY_TYPE.get(field(frame, "type"));
+  return entry instanceof Map ? entry.get(field(frame, "ok")) : entry;
 }
 
 type Fix =
@@ -561,15 +694,160 @@ function validated(shaped: unknown): RunnerFrame | null {
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * The value as `JSON.stringify` would put it on the wire, read back: what is validated is what goes. An
- * `undefined` field goes away, `NaN` and `Infinity` become null, a Date its text, a Map `{}`, a BigInt its
- * digits (JSON throws on it). `null` when it cannot be serialized at all (a cycle).
- */
-function toWire(value: unknown): unknown {
+const OMIT = Symbol("wire-omit");
+const WIRE_ABORT = Symbol("wire-abort");
+const TO_WIRE_RECURSION_MAX = 512;
+
+function unwrapToWire(value: unknown, key: string): unknown {
+  if (value === null) return null;
+  let t = typeof value;
+  if (t === "string" || t === "boolean") return value;
+  if (t === "number") return Number.isFinite(value as number) ? ((value as number) === 0 ? 0 : value) : null;
+  if (t === "bigint") return (value as bigint).toString();
+  if (t !== "object") return OMIT;
+
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === "function") {
+    value = toJSON.call(value, key);
+    if (value === null) return null;
+    t = typeof value;
+    if (t === "string" || t === "boolean") return value;
+    if (t === "number")
+      return Number.isFinite(value as number) ? ((value as number) === 0 ? 0 : value) : null;
+    if (t === "bigint") return (value as bigint).toString();
+    if (t !== "object") return OMIT;
+  }
+
+  if (types.isBoxedPrimitive(value)) {
+    if (types.isNumberObject(value)) {
+      const n = Number(value);
+      return Number.isFinite(n) ? (n === 0 ? 0 : n) : null;
+    }
+    if (types.isStringObject(value)) return String(value);
+    if (types.isBooleanObject(value)) return Boolean.prototype.valueOf.call(value);
+    if (types.isBigIntObject(value)) throw WIRE_ABORT;
+  }
+  return value;
+}
+
+type WireIterFrame =
+  | { kind: "array"; src: unknown[]; out: unknown[]; idx: number; len: number }
+  | {
+      kind: "object";
+      src: Record<string, unknown>;
+      out: Record<string, unknown>;
+      keys: string[];
+      idx: number;
+    };
+
+function makeWireIterFrame(obj: object): WireIterFrame {
+  if (Array.isArray(obj)) {
+    return { kind: "array", src: obj, out: new Array(obj.length), idx: 0, len: obj.length };
+  }
+  const rec = obj as Record<string, unknown>;
+  return { kind: "object", src: rec, out: {}, keys: Object.keys(rec), idx: 0 };
+}
+
+function toWireIterative(rootObj: object, ancestors: Set<object>): unknown {
+  const rootFrame = makeWireIterFrame(rootObj);
+  ancestors.add(rootObj);
+  const stack: WireIterFrame[] = [rootFrame];
   try {
-    const json = JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
-    return json === undefined ? null : JSON.parse(json);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1] as WireIterFrame;
+      if (top.kind === "array") {
+        if (top.idx >= top.len) {
+          ancestors.delete(top.src);
+          stack.pop();
+          continue;
+        }
+        const i = top.idx++;
+        if (!(i in top.src)) {
+          top.out[i] = null;
+          continue;
+        }
+        const norm = unwrapToWire(top.src[i], String(i));
+        if (norm === OMIT) {
+          top.out[i] = null;
+        } else if (norm === null || typeof norm !== "object") {
+          top.out[i] = norm;
+        } else {
+          if (ancestors.has(norm)) throw WIRE_ABORT;
+          ancestors.add(norm);
+          const child = makeWireIterFrame(norm);
+          top.out[i] = child.out;
+          stack.push(child);
+        }
+      } else {
+        if (top.idx >= top.keys.length) {
+          ancestors.delete(top.src);
+          stack.pop();
+          continue;
+        }
+        const k = top.keys[top.idx++] as string;
+        const norm = unwrapToWire(top.src[k], k);
+        if (norm === OMIT) continue;
+        if (norm === null || typeof norm !== "object") {
+          setProp(top.out, k, norm);
+        } else {
+          if (ancestors.has(norm)) throw WIRE_ABORT;
+          ancestors.add(norm);
+          const child = makeWireIterFrame(norm);
+          setProp(top.out, k, child.out);
+          stack.push(child);
+        }
+      }
+    }
+  } finally {
+    for (let i = stack.length - 1; i >= 0; i--) ancestors.delete((stack[i] as WireIterFrame).src);
+  }
+  return rootFrame.out;
+}
+
+function toWireRec(value: unknown, key: string, ancestors: Set<object>, depth: number): unknown {
+  const norm = unwrapToWire(value, key);
+  if (norm === null || typeof norm !== "object") return norm;
+  if (ancestors.has(norm)) throw WIRE_ABORT;
+  if (depth >= TO_WIRE_RECURSION_MAX) return toWireIterative(norm, ancestors);
+  ancestors.add(norm);
+  try {
+    if (Array.isArray(norm)) {
+      const len = norm.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        if (!(i in norm)) {
+          out[i] = null;
+          continue;
+        }
+        const item = toWireRec(norm[i], String(i), ancestors, depth + 1);
+        out[i] = item === OMIT ? null : item;
+      }
+      return out;
+    }
+    const rec = norm as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i] as string;
+      const item = toWireRec(rec[k], k, ancestors, depth + 1);
+      if (item !== OMIT) setProp(out, k, item);
+    }
+    return out;
+  } finally {
+    ancestors.delete(norm);
+  }
+}
+
+/**
+ * In-memory normalizer matching `JSON.stringify(value, bigintReplacer)` + `JSON.parse`: calls `.toJSON(key)`,
+ * normalizes `-0` to `0`, `NaN`/`Infinity` to `null`, `bigint` to string, omits `undefined`/functions/symbols
+ * in objects (converting them and sparse array holes to `null` in arrays), unwraps boxed primitives, accepts
+ * shared DAG references while rejecting true cycles (`null`), and switches to an iterative stack past depth 512.
+ */
+export function toWireFast(value: unknown): unknown {
+  try {
+    const out = toWireRec(value, "", new Set<object>(), 0);
+    return out === OMIT ? null : out;
   } catch {
     return null;
   }
@@ -581,7 +859,7 @@ function toWire(value: unknown): unknown {
  * `null`: it is not sent).
  */
 export function assemble(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
-  const wire = toWire(frame);
+  const wire = toWireFast(frame);
   const shaped = wire === null ? null : shapeFrame(wire, masks);
   const parsed = runnerFrame.safeParse(shaped);
   if (parsed.success) return parsed.data;
@@ -596,7 +874,7 @@ export function assemble(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
     if (repaired) return repaired;
   }
   const fallback = minimal(frame.type, frame, why);
-  return fallback ? validated(shapeFrame(toWire(fallback), masks)) : null;
+  return fallback ? validated(shapeFrame(toWireFast(fallback), masks)) : null;
 }
 
 /** A job snapshot as it goes to the server (in `job.done`, `hello` and `job.status`), masked and valid. */
@@ -668,17 +946,33 @@ function fit(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
   return parsed.success && bytes(parsed.data) <= FRAME_BYTES_MAX ? parsed.data : null;
 }
 
+const fitsFrameBytes = (json: string) =>
+  json.length * 3 <= FRAME_BYTES_MAX || Buffer.byteLength(json) <= FRAME_BYTES_MAX;
+
+export interface SerializedFrame {
+  frame: RunnerFrame;
+  json: string;
+}
+
+/**
+ * The one way a frame becomes what goes on the socket: assembled (masked, cut, valid), serialized, and made
+ * to fit the socket's size limit. Returns both the post-`fit` frame and its JSON string, or `null`.
+ */
+export function prepare(frame: RunnerFrame, masks: Masks): SerializedFrame | null {
+  const out = assemble(frame, masks);
+  if (!out) return null;
+  const json = JSON.stringify(out);
+  if (fitsFrameBytes(json)) return { frame: out, json };
+  const fitted = fit(out, masks);
+  return fitted ? { frame: fitted, json: JSON.stringify(fitted) } : null;
+}
+
 /**
  * The one way a frame becomes what goes on the socket: assembled (masked, cut, valid), serialized, and made
  * to fit the socket's size limit. `null`: nothing goes.
  */
 export function serialize(frame: RunnerFrame, masks: Masks): string | null {
-  const out = assemble(frame, masks);
-  if (!out) return null;
-  const json = JSON.stringify(out);
-  if (Buffer.byteLength(json) <= FRAME_BYTES_MAX) return json;
-  const fitted = fit(out, masks);
-  return fitted ? JSON.stringify(fitted) : null;
+  return prepare(frame, masks)?.json ?? null;
 }
 
 // ---- flows ----
