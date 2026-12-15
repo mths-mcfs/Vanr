@@ -143,6 +143,38 @@ export function equal(a: FValue, b: FValue, e: Evaluator): boolean {
   return false;
 }
 
+/** Prefix-free canonical key matching `equal()`, charging nodes and text length before materializing keys. */
+function uniqueKey(v: FValue, e: Evaluator): string | null {
+  e.tick();
+  if (v === null) return "e";
+  if (typeof v === "boolean") return v ? "b1" : "b0";
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return null;
+    return `n${v === 0 ? 0 : v};`;
+  }
+  if (typeof v === "string") {
+    e.tick(Math.floor(v.length / FORMULA_LIMITS.textPerStep));
+    return `s${v.length}:${v}`;
+  }
+  if (Array.isArray(v)) {
+    const parts: string[] = [];
+    for (const item of v) {
+      const k = uniqueKey(item, e);
+      if (k === null) return null;
+      parts.push(k);
+    }
+    return `a${v.length}:${parts.join("")}`;
+  }
+  if (isDate(v)) {
+    if (Number.isNaN(v.start) || (v.end !== undefined && Number.isNaN(v.end))) return null;
+    const start = v.start === 0 ? 0 : v.start;
+    const end = v.end === undefined ? "" : String(v.end === 0 ? 0 : v.end);
+    return `d${start},${end};`;
+  }
+  e.tick(Math.floor(v.id.length / FORMULA_LIMITS.textPerStep));
+  return `p${v.type === "agent" ? "a" : "p"}${v.id.length}:${v.id}`;
+}
+
 const KIND_ORDER = ["number", "text", "boolean", "date", "person", "list", "empty"];
 
 /** Total order used by sort and the comparison operators: number, text, date, boolean. */
@@ -936,8 +968,18 @@ const EAGER: Record<string, FnSpec> = {
     list(l as FValue, e, at).some((x) => equal(x, v as FValue, e)),
   ),
   unique: eager([{ params: [L], ret: (ts) => firstType(ts) }], ([l], e, at) => {
+    const seen = new Set<string>();
     const out: FValue[] = [];
-    for (const x of list(l as FValue, e, at)) if (!out.some((y) => equal(x, y, e))) out.push(x);
+    for (const x of list(l as FValue, e, at)) {
+      const key = uniqueKey(x, e);
+      if (key === null) {
+        out.push(x);
+        continue;
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(x);
+    }
     return out;
   }),
   flat: eager(

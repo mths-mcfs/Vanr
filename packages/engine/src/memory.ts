@@ -116,15 +116,32 @@ export function numberLines(text: string, range?: readonly [number, number]): st
   return out.join("\n");
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: testing pure-ASCII range 0x00-0x7f
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const ASCII_NON_SPACE_WS_RE = /[\t\n\r\f\v]/;
+const ASCII_UPPER_RE = /[A-Z]/;
+
+function normalizeMemoryTextInternal(text: string, ascii: boolean): string {
+  const trimmed = (ascii ? text : text.normalize("NFKC")).trim();
+  const collapsed = ascii
+    ? trimmed.indexOf("  ") !== -1 || ASCII_NON_SPACE_WS_RE.test(trimmed)
+      ? trimmed.replace(/\s+/g, " ")
+      : trimmed
+    : trimmed.replace(/\s{2,}|[^\S ]/g, " ");
+  let end = collapsed.length;
+  while (end > 0) {
+    const ch = collapsed[end - 1];
+    if (ch === " " || ch === "." || ch === "!" || ch === "?") end--;
+    else break;
+  }
+  const sliced = end === collapsed.length ? collapsed : collapsed.slice(0, end);
+  if (ascii) return ASCII_UPPER_RE.test(sliced) ? sliced.toLocaleLowerCase() : sliced;
+  return sliced.toLocaleLowerCase();
+}
+
 /** Normalized text for deterministic duplicate detection and contradiction comparison. */
 export function normalizeMemoryText(text: string): string {
-  return text
-    .normalize("NFKC")
-    .trim()
-    .replace(/\s+/g, " ")
-    .replace(/[\s.!?]+$/g, "")
-    .trim()
-    .toLocaleLowerCase();
+  return normalizeMemoryTextInternal(text, !NON_ASCII_RE.test(text));
 }
 
 /** Normalized subject (`about` or path stem) for matching memories on the same topic. */
@@ -143,8 +160,14 @@ export function normalizeMemorySubject(subject: string | null | undefined): stri
 const NEGATION_PATTERN =
   /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|avoid|disabled|disallowed|forbidden|off|false|não|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)(?![\p{L}\p{N}_])/iu;
 
+const NEGATION_ASCII_PATTERN =
+  /\b(?:not|never|no longer|don't|doesn't|didn't|won't|can't|cannot|shouldn't|mustn't|avoid|disabled|disallowed|forbidden|off|false|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem)\b/;
+
 const AFFIRMATION_OPPOSITE_PATTERN =
   /(?<![\p{L}\p{N}_])(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])(?![\p{L}\p{N}_])/iu;
+
+const AFFIRMATION_OPPOSITE_ASCII_PATTERN =
+  /\b(?:always|enabled|allowed|on|true|sempre|ativad[oa]|habilitad[oa]|permitid[oa])\b/;
 
 const NEGATION_STRIP =
   /(?<![\p{L}\p{N}_])(?:not|never|no\s+longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|always|avoid|não|nao|nunca|jamais|sempre|evitar|evite)(?![\p{L}\p{N}_])/giu;
@@ -207,14 +230,121 @@ const STOP_WORDS = new Set([
  * boundaries instead of ASCII `\b` so accented Portuguese separators like `é` and `às` match reliably.
  * Multi-valued verbs (`uses`, `supports`, `runs on`) are excluded so compatible facts never trigger conflicts.
  */
-const PREDICATE_VALUE_RE =
-  /^(.+?)\s*(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens\s+at|closes\s+at|prefers?|lives\s+in|works\s+at|costs?|defaults?\s+to|set\s+to|orders?\s+.+?\s+on|é|era|abre\s+às|abre\s+as|fecha\s+às|fecha\s+as|prefere|mora\s+em|trabalha\s+em|fica\s+em|custa|definid[oa]\s+como)(?![\p{L}\p{N}_]))\s+(.+)$/iu;
+const PREDICATE_SEP_RE =
+  /(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|orders?|é|era|abre às|abre as|fecha às|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)(?![\p{L}\p{N}_])) /giu;
 
-const EXCLUSIVITY_OR_REPLACEMENT_RE =
-  /(?<![\p{L}\p{N}_])(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu)(?![\p{L}\p{N}_])/iu;
+const PREDICATE_SEP_NO_ORDERS_RE =
+  /(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|é|era|abre às|abre as|fecha às|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)(?![\p{L}\p{N}_])) /giu;
 
-const REPLACEMENT_MARKER_RE =
-  /(?<![\p{L}\p{N}_])(?:instead\s+of|rather\s+than|switched\s+(?:from\s+.+?\s+)?to|migrated\s+(?:from\s+.+?\s+)?to|moved\s+(?:from\s+.+?\s+)?to|changed\s+(?:from\s+.+?\s+)?to|replaced\s+.+?\s+with|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em\s+vez\s+de|ao\s+inv[eé]s\s+de|trocou\s+(?:de\s+.+?\s+)?para|mudou\s+(?:de\s+.+?\s+)?para|migrou\s+(?:de\s+.+?\s+)?para|substituiu\s+.+?\s+por|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente))(?![\p{L}\p{N}_])/iu;
+const PREDICATE_SEP_ASCII_RE =
+  /(?::|=|\b(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|orders?|era|abre as|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)\b) /g;
+
+const PREDICATE_SEP_NO_ORDERS_ASCII_RE =
+  /(?::|=|\b(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|era|abre as|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)\b) /g;
+
+const MAX_FIXED_SEP_LEN = 14;
+
+const EXCLUSIVITY_OR_REPLACEMENT_FIXED_RE =
+  /(?<![\p{L}\p{N}_])(?:only|just|solely|exclusively|instead\s+of|rather\s+than|no\s+longer|replaced|(?:switched|migrated|moved|changed)\s+to|apenas|somente|exclusivamente|em\s+vez\s+de|ao\s+inv[eé]s\s+de|n[aã]o\s+mais|(?:trocou|mudou|migrou)\s+para|substituiu)(?![\p{L}\p{N}_])/iu;
+
+const REPLACEMENT_MARKER_FIXED_RE =
+  /(?<![\p{L}\p{N}_])(?:instead\s+of|rather\s+than|(?:switched|migrated|moved|changed)\s+to|no\s+longer\s+\p{L}+|now\s+(?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em\s+vez\s+de|ao\s+inv[eé]s\s+de|(?:trocou|mudou|migrou)\s+para|n[aã]o\s+\p{L}+\s+mais|agora\s+(?:usa|é|e|abre|fecha|prefere|apenas|somente))(?![\p{L}\p{N}_])/iu;
+
+const SIGNAL_ASCII_GATE_RE =
+  /\b(?:not|never|no longer|don't|doesn't|didn't|won't|can't|cannot|shouldn't|mustn't|avoid|disabled|disallowed|forbidden|off|false|nao|nunca|jamais|evitar|evite|desativad[oa]|desabilitad[oa]|proibid[oa]|sem|instead of|rather than|(?:switched|migrated|moved|changed) (?:from|to)|replaced|now (?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em vez de|ao inves de|(?:trocou|mudou|migrou) (?:de|para)|substituiu|nao [a-z]+ mais|agora (?:usa|e|abre|fecha|prefere|apenas|somente))\b/;
+
+const REPLACEMENT_MARKER_FIXED_ASCII_RE =
+  /\b(?:instead of|rather than|(?:switched|migrated|moved|changed) to|no longer [a-z]+|now (?:uses?|is|runs|opens|closes|prefers?|supports?|only)|em vez de|ao inves de|(?:trocou|mudou|migrou) para|nao [a-z]+ mais|agora (?:usa|e|abre|fecha|prefere|apenas|somente))\b/;
+
+const EN_SHIFT_FROM_RE = /(?<![\p{L}\p{N}_])(?:switched|migrated|moved|changed)\s+from(\s+)/giu;
+const EN_TO_TAIL_RE = /(?<!\s)(\s+)to(?![\p{L}\p{N}_])/giu;
+const PT_SHIFT_DE_RE = /(?<![\p{L}\p{N}_])(?:trocou|mudou|migrou)\s+de(\s+)/giu;
+const PT_PARA_TAIL_RE = /(?<!\s)(\s+)para(?![\p{L}\p{N}_])/giu;
+const EN_REPLACED_RE = /(?<![\p{L}\p{N}_])replaced(\s+)/giu;
+const EN_WITH_TAIL_RE = /(?<!\s)(\s+)with(?![\p{L}\p{N}_])/giu;
+const PT_SUBSTITUIU_RE = /(?<![\p{L}\p{N}_])substituiu(\s+)/giu;
+const PT_POR_TAIL_RE = /(?<!\s)(\s+)por(?![\p{L}\p{N}_])/giu;
+
+const EN_SHIFT_FROM_ASCII_RE = /\b(?:switched|migrated|moved|changed)\s+from(\s+)/gi;
+const EN_TO_TAIL_ASCII_RE = /(?<!\s)(\s+)to\b/gi;
+const PT_SHIFT_DE_ASCII_RE = /\b(?:trocou|mudou|migrou)\s+de(\s+)/gi;
+const PT_PARA_TAIL_ASCII_RE = /(?<!\s)(\s+)para\b/gi;
+const EN_REPLACED_ASCII_RE = /\breplaced(\s+)/gi;
+const EN_WITH_TAIL_ASCII_RE = /(?<!\s)(\s+)with\b/gi;
+const PT_SUBSTITUIU_ASCII_RE = /\bsubstituiu(\s+)/gi;
+const PT_POR_TAIL_ASCII_RE = /(?<!\s)(\s+)por\b/gi;
+
+function isLineTerminator(code: number): boolean {
+  return code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+}
+
+function hasLineSpanPair(text: string, headRe: RegExp, tailRe: RegExp): boolean {
+  headRe.lastIndex = 0;
+  let head = headRe.exec(text);
+  if (!head) return false;
+  tailRe.lastIndex = head.index + head[0].length - (head[1]?.length ?? 0);
+  let tail = tailRe.exec(text);
+  if (!tail) return false;
+
+  let ltCursor = 0;
+  let lastLt = -1;
+
+  while (head && tail) {
+    const headEnd = head.index + head[0].length - (head[1]?.length ?? 0);
+    const wsEnd = head.index + head[0].length;
+    const wsStart = tail.index;
+    const tailStart = tail.index + (tail[1]?.length ?? 0);
+
+    if (wsStart < headEnd) {
+      if (tailRe.lastIndex < headEnd) tailRe.lastIndex = headEnd;
+      tail = tailRe.exec(text);
+      continue;
+    }
+
+    if (wsStart === headEnd) {
+      for (let k = headEnd + 1; k <= tailStart - 2; k++) {
+        if (!isLineTerminator(text.charCodeAt(k))) return true;
+      }
+      tail = tailRe.exec(text);
+      continue;
+    }
+
+    while (ltCursor < wsStart) {
+      if (isLineTerminator(text.charCodeAt(ltCursor))) lastLt = ltCursor;
+      ltCursor++;
+    }
+    if (lastLt < wsEnd) return true;
+    head = headRe.exec(text);
+  }
+  return false;
+}
+
+function hasExclusivityOrReplacement(text: string): boolean {
+  return (
+    EXCLUSIVITY_OR_REPLACEMENT_FIXED_RE.test(text) ||
+    hasLineSpanPair(text, EN_SHIFT_FROM_RE, EN_TO_TAIL_RE) ||
+    hasLineSpanPair(text, PT_SHIFT_DE_RE, PT_PARA_TAIL_RE)
+  );
+}
+
+function hasReplacementMarker(raw: string, norm: string, ascii: boolean): boolean {
+  if (ascii) {
+    return (
+      REPLACEMENT_MARKER_FIXED_ASCII_RE.test(norm) ||
+      hasLineSpanPair(raw, EN_SHIFT_FROM_ASCII_RE, EN_TO_TAIL_ASCII_RE) ||
+      hasLineSpanPair(raw, PT_SHIFT_DE_ASCII_RE, PT_PARA_TAIL_ASCII_RE) ||
+      hasLineSpanPair(raw, EN_REPLACED_ASCII_RE, EN_WITH_TAIL_ASCII_RE) ||
+      hasLineSpanPair(raw, PT_SUBSTITUIU_ASCII_RE, PT_POR_TAIL_ASCII_RE)
+    );
+  }
+  return (
+    REPLACEMENT_MARKER_FIXED_RE.test(raw) ||
+    hasLineSpanPair(raw, EN_SHIFT_FROM_RE, EN_TO_TAIL_RE) ||
+    hasLineSpanPair(raw, PT_SHIFT_DE_RE, PT_PARA_TAIL_RE) ||
+    hasLineSpanPair(raw, EN_REPLACED_RE, EN_WITH_TAIL_RE) ||
+    hasLineSpanPair(raw, PT_SUBSTITUIU_RE, PT_POR_TAIL_RE)
+  );
+}
 
 // Require a whitespace or punctuation boundary between an additive connector and the preserved value so
 // identifiers like `E123` vs `123` are never mistaken for Portuguese `e` ("and") + `123`.
@@ -224,7 +354,7 @@ const ADDITIVE_RAW_HEAD_RE =
   /(?<=\S)(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)\s+)$/iu;
 
 function isAdditiveExtension(valueA: string, valueB: string): boolean {
-  if (EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueA) || EXCLUSIVITY_OR_REPLACEMENT_RE.test(valueB)) {
+  if (hasExclusivityOrReplacement(valueA) || hasExclusivityOrReplacement(valueB)) {
     return false;
   }
   const [shorter, longer] = valueA.length <= valueB.length ? [valueA, valueB] : [valueB, valueA];
@@ -240,24 +370,57 @@ function isAdditiveExtension(valueA: string, valueB: string): boolean {
   return false;
 }
 
-function contentTokens(text: string): string[] {
-  const stripped = normalizeMemoryText(text).replace(NEGATION_STRIP, " ");
+function contentTokensFromNormalized(norm: string): string[] {
+  const stripped = norm.replace(NEGATION_STRIP, " ");
   return (stripped.match(/[\p{L}\p{N}_-]+/gu) ?? []).filter((w) => w.length > 1 && !STOP_WORDS.has(w));
 }
 
-function splitPredicateValue(text: string): { predicate: string; value: string } | null {
-  const norm = normalizeMemoryText(text);
-  const match = PREDICATE_VALUE_RE.exec(norm);
-  if (!match?.[1] || !match[2]) return null;
-  const verbSlice = norm.slice(match[1].length, norm.length - match[2].length).trim();
-  const predicate = `${match[1].trim()} ${verbSlice}`.replace(/\s+/g, " ").trim();
-  const value = match[2].trim();
-  if (!predicate || !value) return null;
-  return { predicate, value };
+function splitPredicateValueNormalized(
+  norm: string,
+  ascii: boolean,
+  maxPredLen?: number,
+): { predicate: string; value: string } | null {
+  if (norm.length < 3) return null;
+  if (maxPredLen !== undefined && norm.length <= maxPredLen) return null;
+  const scanTarget =
+    maxPredLen !== undefined && norm.length > maxPredLen + MAX_FIXED_SEP_LEN
+      ? norm.slice(0, maxPredLen + MAX_FIXED_SEP_LEN)
+      : norm;
+  let re = ascii ? PREDICATE_SEP_ASCII_RE : PREDICATE_SEP_RE;
+  const noOrdersRe = ascii ? PREDICATE_SEP_NO_ORDERS_ASCII_RE : PREDICATE_SEP_NO_ORDERS_RE;
+  re.lastIndex = 0;
+  for (let match = re.exec(scanTarget); match !== null; match = re.exec(scanTarget)) {
+    const sepStart = match.index;
+    if (sepStart === 0) continue;
+    if (maxPredLen !== undefined && sepStart >= maxPredLen) return null;
+    const rawSep = match[0].slice(0, -1);
+    let sepEnd = sepStart + rawSep.length;
+    if (rawSep === "order" || rawSep === "orders") {
+      const onIdx = norm.indexOf(" on ", sepEnd + 2);
+      if (onIdx === -1) {
+        const nextIdx = re.lastIndex;
+        re = noOrdersRe;
+        re.lastIndex = nextIdx;
+        continue;
+      }
+      sepEnd = onIdx + 3;
+    }
+    if (maxPredLen !== undefined && sepEnd > maxPredLen) return null;
+    const left = norm.slice(0, sepStart).trim();
+    const verb = norm.slice(sepStart, sepEnd);
+    const value = norm.slice(sepEnd + 1);
+    if (!left || !verb || !value) continue;
+    return { predicate: `${left} ${verb}`, value };
+  }
+  return null;
 }
 
-function hasNegation(text: string): boolean {
-  return NEGATION_PATTERN.test(text);
+function hasNegation(raw: string, norm: string, ascii: boolean): boolean {
+  return ascii ? NEGATION_ASCII_PATTERN.test(norm) : NEGATION_PATTERN.test(raw);
+}
+
+function hasAffirmationOpposite(raw: string, norm: string, ascii: boolean): boolean {
+  return ascii ? AFFIRMATION_OPPOSITE_ASCII_PATTERN.test(norm) : AFFIRMATION_OPPOSITE_PATTERN.test(raw);
 }
 
 function sharedTokenRatio(a: readonly string[], b: readonly string[]): { shared: number; ratio: number } {
@@ -291,8 +454,10 @@ export function detectMemoryContradiction(
   existing: ContradictionCandidate,
   candidate: ContradictionCandidate,
 ): ContradictionMatch {
-  const normA = normalizeMemoryText(existing.text);
-  const normB = normalizeMemoryText(candidate.text);
+  const asciiA = !NON_ASCII_RE.test(existing.text);
+  const asciiB = !NON_ASCII_RE.test(candidate.text);
+  const normA = normalizeMemoryTextInternal(existing.text, asciiA);
+  const normB = normalizeMemoryTextInternal(candidate.text, asciiB);
   if (!normA || !normB || normA === normB) return { contradicts: false, detail: "" };
 
   const aboutA = normalizeMemorySubject(existing.about);
@@ -303,8 +468,17 @@ export function detectMemoryContradiction(
   const samePath = pathA !== null && pathB !== null && pathA === pathB;
   const sameSubject = sameAbout || samePath;
 
-  const predA = splitPredicateValue(existing.text);
-  const predB = splitPredicateValue(candidate.text);
+  const aShorter = normA.length <= normB.length;
+  const predShort = aShorter
+    ? splitPredicateValueNormalized(normA, asciiA)
+    : splitPredicateValueNormalized(normB, asciiB);
+  const predLong = predShort
+    ? aShorter
+      ? splitPredicateValueNormalized(normB, asciiB, predShort.predicate.length)
+      : splitPredicateValueNormalized(normA, asciiA, predShort.predicate.length)
+    : null;
+  const predA = aShorter ? predShort : predLong;
+  const predB = aShorter ? predLong : predShort;
 
   // 1. Same single-valued declarative predicate/key with an incompatible replacement value.
   if (
@@ -321,24 +495,39 @@ export function detectMemoryContradiction(
   }
 
   // 2. Polarity opposition (negation vs affirmation) on matching subject or strongly overlapping statement.
-  const negA = hasNegation(existing.text);
-  const negB = hasNegation(candidate.text);
-  const tokensA = contentTokens(existing.text);
-  const tokensB = contentTokens(candidate.text);
+  const maybeSignalA = !asciiA || SIGNAL_ASCII_GATE_RE.test(normA);
+  const maybeSignalB = !asciiB || SIGNAL_ASCII_GATE_RE.test(normB);
+  if (!maybeSignalA && !maybeSignalB) {
+    return { contradicts: false, detail: "" };
+  }
+
+  const negA = maybeSignalA && hasNegation(existing.text, normA, asciiA);
+  const negB = maybeSignalB && hasNegation(candidate.text, normB, asciiB);
+  const opposingPolarity =
+    negA !== negB ||
+    (negB && hasAffirmationOpposite(existing.text, normA, asciiA)) ||
+    (negA && hasAffirmationOpposite(candidate.text, normB, asciiB));
+  const hasReplacement = opposingPolarity
+    ? false
+    : (maybeSignalB && hasReplacementMarker(candidate.text, normB, asciiB)) ||
+      (maybeSignalA && hasReplacementMarker(existing.text, normA, asciiA));
+
+  if (!opposingPolarity && !hasReplacement) {
+    return { contradicts: false, detail: "" };
+  }
+
+  const tokensA = contentTokensFromNormalized(normA);
+  const tokensB = contentTokensFromNormalized(normB);
   const { shared, ratio } = sharedTokenRatio(tokensA, tokensB);
   const subjectTokens = new Set([
-    ...(sameAbout && aboutA ? contentTokens(aboutA) : []),
-    ...(samePath && pathA ? contentTokens(pathA) : []),
+    ...(sameAbout && aboutA ? contentTokensFromNormalized(aboutA) : []),
+    ...(samePath && pathA ? contentTokensFromNormalized(pathA) : []),
   ]);
   const setB = new Set(tokensB);
   let nonSubjectShared = 0;
   for (const token of new Set(tokensA)) {
     if (setB.has(token) && !subjectTokens.has(token)) nonSubjectShared++;
   }
-  const opposingPolarity =
-    negA !== negB ||
-    (AFFIRMATION_OPPOSITE_PATTERN.test(existing.text) && negB) ||
-    (AFFIRMATION_OPPOSITE_PATTERN.test(candidate.text) && negA);
 
   if (opposingPolarity) {
     const matchesSameSubject = sameSubject && nonSubjectShared >= 1 && ratio >= 0.35;
@@ -356,7 +545,12 @@ export function detectMemoryContradiction(
   }
 
   // 3. Explicit replacement / supersession markers (EN + PT-BR) referencing an overlapping fact.
-  if (REPLACEMENT_MARKER_RE.test(candidate.text) || REPLACEMENT_MARKER_RE.test(existing.text)) {
+  if (
+    hasReplacement ||
+    (opposingPolarity &&
+      ((maybeSignalB && hasReplacementMarker(candidate.text, normB, asciiB)) ||
+        (maybeSignalA && hasReplacementMarker(existing.text, normA, asciiA))))
+  ) {
     const matchesSameSubject = sameSubject && nonSubjectShared >= 1;
     const matchesOverlap = shared >= 2 && ratio >= 0.25;
     if (matchesSameSubject || matchesOverlap) {

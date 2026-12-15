@@ -225,4 +225,86 @@ describe("normalization and contradiction detection", () => {
       ).contradicts,
     ).toBe(false);
   });
+
+  test("preserves predicate, separator, newline, Unicode, and linear-time edge cases", () => {
+    const bang = `${"!".repeat(16_000)}x`;
+    expect(normalizeMemoryText(bang)).toBe(bang);
+    expect(normalizeMemoryText("!".repeat(16_000))).toBe("");
+
+    expect(
+      detectMemoryContradiction({ text: "A orders tea on Monday" }, { text: "A orders tea on Tuesday" }),
+    ).toEqual({ contradicts: true, detail: 'conflicting value for "a orders tea on"' });
+    expect(
+      detectMemoryContradiction({ text: "A orders 3 on 4 on Mon" }, { text: "A orders 3 on 5 on Tue" }),
+    ).toEqual({ contradicts: true, detail: 'conflicting value for "a orders 3 on"' });
+    expect(
+      detectMemoryContradiction({ text: "A orders x is y on Mon" }, { text: "A orders x is y on Tue" }),
+    ).toEqual({ contradicts: true, detail: 'conflicting value for "a orders x is y on"' });
+    expect(detectMemoryContradiction({ text: "A orders x is y" }, { text: "A orders x is z" })).toEqual({
+      contradicts: true,
+      detail: 'conflicting value for "a orders x is"',
+    });
+
+    // Mandatory space after `:` / `=` and Unicode word boundaries.
+    expect(detectMemoryContradiction({ text: "X:1" }, { text: "X:2" }).contradicts).toBe(false);
+    expect(detectMemoryContradiction({ text: "X=1" }, { text: "X=2" }).contradicts).toBe(false);
+    expect(detectMemoryContradiction({ text: "caféis ótimo" }, { text: "caféis péssimo" }).contradicts).toBe(
+      false,
+    );
+    expect(detectMemoryContradiction({ text: "😀: alpha" }, { text: "😀: beta" })).toEqual({
+      contradicts: true,
+      detail: 'conflicting value for "😀 :"',
+    });
+
+    // Replacement markers inspect raw text (`.` does not cross newlines), unlike normalized predicates.
+    expect(
+      detectMemoryContradiction({ text: "a switched from x\ny to z" }, { text: "a switched from x\ny to y" })
+        .contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "acme uses stripe" },
+        { about: "acme", text: "acme switched\nfrom stripe\nto adyen" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "acme uses stripe" },
+        { about: "acme", text: "acme replaced   with adyen stripe" },
+      ).contradicts,
+    ).toBe(true);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "acme uses stripe" },
+        { about: "acme", text: "acme replaced  with adyen stripe" },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "acme uses stripe" },
+        { about: "acme", text: "acme replaced \n with adyen stripe" },
+      ).contradicts,
+    ).toBe(false);
+
+    // Long inputs are not truncated: a conflict after >18 KB still matches.
+    const prefix = `a ${"orders x ".repeat(2_000)}is `;
+    expect(detectMemoryContradiction({ text: `${prefix}alpha` }, { text: `${prefix}beta` }).contradicts).toBe(
+      true,
+    );
+
+    // Long whitespace runs without a closing marker stay linear and do not break valid matches.
+    const longSpaces = `Acme replaced Stripe${" ".repeat(16_000)}yesterday`;
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: longSpaces },
+      ).contradicts,
+    ).toBe(false);
+    expect(
+      detectMemoryContradiction(
+        { about: "acme", text: "Acme uses Stripe for billing." },
+        { about: "acme", text: `Acme replaced Stripe${" ".repeat(1_000)}\n  with Adyen` },
+      ).contradicts,
+    ).toBe(true);
+  });
 });
