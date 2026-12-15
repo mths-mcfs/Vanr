@@ -573,21 +573,21 @@ function buildReclassifyPatches(
 }
 
 async function applyReclassifyPatches(
-  db: Db,
+  deps: AppDeps,
   workspaceId: string,
   userId: string,
   rules: NotificationSettings["rules"],
   patches: ReclassifyPatch[],
-): Promise<{ updated: Row[]; missedIds: string[] }> {
-  if (patches.length === 0) return { updated: [], missedIds: [] };
+): Promise<{ count: number; missedIds: string[] }> {
+  if (patches.length === 0) return { count: 0, missedIds: [] };
   const rulesJson = JSON.stringify(rules);
-  const updated: Row[] = [];
+  let count = 0;
   const missedIds: string[] = [];
   for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
     const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
     // Commit each chunk so row locks release before the next chunk (avoiding cross-chunk deadlocks
     // with read-all), while holding FOR SHARE on notification_settings for each chunk's lifetime.
-    const rows = await db.transaction(async (tx) => {
+    const rows = await deps.db.transaction(async (tx) => {
       const [ns] = await tx
         .select({
           stale: sql<boolean>`coalesce(${schema.notificationSettings.settings} -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb`,
@@ -642,7 +642,12 @@ async function applyReclassifyPatches(
       }
       break;
     }
-    updated.push(...rows);
+    if (rows.length > 0) {
+      // Publish immediately after each chunk commits so chunk 1 events never trail behind a
+      // later rule change or read-all that runs between chunks.
+      await publishNotifications(deps, rows);
+      count += rows.length;
+    }
     if (rows.length < slice.length) {
       const hit = new Set(rows.map((r) => r.id));
       for (const p of slice) {
@@ -650,7 +655,7 @@ async function applyReclassifyPatches(
       }
     }
   }
-  return { updated, missedIds };
+  return { count, missedIds };
 }
 
 async function latestSettings(
@@ -693,16 +698,11 @@ export async function reclassify(
     )
     .limit(5000);
   const patches = buildReclassifyPatches(rows, settings.rules);
-  const { updated: changed, missedIds } = await applyReclassifyPatches(
-    deps.db,
-    workspaceId,
-    userId,
-    settings.rules,
-    patches,
-  );
-  if (missedIds.length > 0) {
+  const first = await applyReclassifyPatches(deps, workspaceId, userId, settings.rules, patches);
+  let changed = first.count;
+  if (first.missedIds.length > 0) {
     const freshRows: typeof rows = [];
-    for (let i = 0; i < missedIds.length; i += RECLASSIFY_CHUNK) {
+    for (let i = 0; i < first.missedIds.length; i += RECLASSIFY_CHUNK) {
       const batch = await deps.db
         .select(reclassifyColumns)
         .from(notifications)
@@ -710,7 +710,7 @@ export async function reclassify(
           and(
             eq(notifications.workspaceId, workspaceId),
             eq(notifications.userId, userId),
-            inArray(notifications.id, missedIds.slice(i, i + RECLASSIFY_CHUNK)),
+            inArray(notifications.id, first.missedIds.slice(i, i + RECLASSIFY_CHUNK)),
             isNull(notifications.doneAt),
           ),
         );
@@ -721,18 +721,17 @@ export async function reclassify(
       const retryPatches = buildReclassifyPatches(freshRows, currentSettings.rules);
       if (retryPatches.length > 0) {
         const retried = await applyReclassifyPatches(
-          deps.db,
+          deps,
           workspaceId,
           userId,
           currentSettings.rules,
           retryPatches,
         );
-        changed.push(...retried.updated);
+        changed += retried.count;
       }
     }
   }
-  await publishNotifications(deps, changed);
-  return changed.length;
+  return changed;
 }
 
 const RETENTION_DAYS = 90;

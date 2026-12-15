@@ -774,6 +774,106 @@ describe("notifications bulk reclassify", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "publishes each 1,000-row chunk on commit so chunk 1 events never trail behind a rule switch before chunk 2",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "NotifChunkPublish",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const db = server.deps.db;
+      const total = 1_001;
+      const ids = Array.from({ length: total }, () => newId("ntf"));
+      for (let i = 0; i < total; i += 250) {
+        const slice = ids.slice(i, i + 250);
+        await db.insert(schema.notifications).values(
+          slice.map((id, offset) => ({
+            id,
+            workspaceId,
+            userId: ana.user.id,
+            kind: "mention" as const,
+            groupKey: `mention:chunkpub-${++seq}-${i + offset}`,
+            waiting: false,
+            tab: "action_needed" as const,
+            critical: false,
+            reason: "mentioned",
+            ruleId: null,
+            priority: null,
+            actors: [{ type: "person" as const, id: beto.user.id }],
+            source: { channelId: defaultChannelId, messageId: `m_cp_${i + offset}` },
+            latest: { text: `chunk pub ${i + offset}` },
+            createdAt: clock,
+            updatedAt: clock,
+          })),
+        );
+      }
+
+      const settingsA: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_a", kind: "mention", tab: "action_needed" }],
+      };
+      const settingsB: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
+      };
+      await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
+
+      // Pause A right before chunk 2 starts (after chunk 1 has committed and published), let B
+      // save and reclassify all 1,001 mentions to fyi/rule_b, then resume A.
+      const client = (
+        db as unknown as {
+          $client: {
+            transaction: <R>(cb: (tx: unknown) => Promise<R>) => Promise<R>;
+          };
+        }
+      ).$client;
+      const origTx = client.transaction.bind(client);
+      let txCount = 0;
+      let switched = false;
+      client.transaction = async (cb) => {
+        txCount++;
+        if (txCount === 2 && !switched) {
+          switched = true;
+          client.transaction = origTx;
+          await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
+          expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsB)).toBe(total);
+        }
+        return origTx(cb);
+      };
+
+      published.length = 0;
+      try {
+        await reclassify(server.deps, workspaceId, ana.user.id, settingsA);
+      } finally {
+        client.transaction = origTx;
+      }
+
+      expect(switched).toBe(true);
+      const lastShownById = new Map<string, AppNotification>();
+      for (const p of published) {
+        if (p.event.type !== "notification.shown") continue;
+        const n = p.event.notification as AppNotification;
+        lastShownById.set(n.id, n);
+      }
+      expect(lastShownById.size).toBe(total);
+      for (const id of ids) {
+        expect(lastShownById.get(id)).toMatchObject({ tab: "fyi", ruleId: "rule_b" });
+      }
+      const counts = await countsFor(db, workspaceId, ana.user.id, clock);
+      expect(counts).toMatchObject({ actionNeeded: 0, badge: 0, fyi: total });
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
@@ -924,8 +1024,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
     async () => {
       const dbUrl = await testDatabaseUrl("notif_reclassify_chunks");
       const pgServer = await startTestServer({ env: { DATABASE_URL: dbUrl } });
-      const locker = postgres(dbUrl, { max: 3, onnotice: () => {} });
+      const locker = postgres(dbUrl, { max: 4, onnotice: () => {} });
       let held1: Awaited<ReturnType<typeof locker.reserve>> | null = null;
+      let heldMid: Awaited<ReturnType<typeof locker.reserve>> | null = null;
       let held2: Awaited<ReturnType<typeof locker.reserve>> | null = null;
       try {
         const ana = await signedIn(pgServer, "Ana", "ana@notif-pg-chunks.test");
@@ -973,21 +1074,54 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         }
 
         const firstId = ids[0] ?? "";
+        const secondId = ids[1] ?? "";
         const lastId = ids[total - 1] ?? "";
         expect(firstId).not.toBe("");
+        expect(secondId).not.toBe("");
         expect(lastId).not.toBe("");
 
-        // Lock #1 (chunk 1) and #1,001 (chunk 2) on separate connections before PUT starts.
-        held1 = await locker.reserve();
-        await held1`begin`;
-        await held1`select id from notifications where id = ${firstId} for update`;
+        const lockRow = async (id: string) => {
+          const conn = await locker.reserve();
+          const [pidRow] = await conn<{ pid: number }[]>`select pg_backend_pid() as pid`;
+          const pid = pidRow?.pid ?? 0;
+          expect(pid).toBeGreaterThan(0);
+          await conn`begin`;
+          await conn`select id from notifications where id = ${id} for update`;
+          return { conn, pid };
+        };
 
-        held2 = await locker.reserve();
-        const [pidRow] = await held2<{ pid: number }[]>`select pg_backend_pid() as pid`;
-        const held2Pid = pidRow?.pid ?? 0;
-        expect(held2Pid).toBeGreaterThan(0);
-        await held2`begin`;
-        await held2`select id from notifications where id = ${lastId} for update`;
+        const waitBlockedBy = async (blockerPid: number | null, pattern: string) => {
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline) {
+            const rows =
+              blockerPid !== null
+                ? await locker`
+                    select 1
+                    from pg_stat_activity
+                    where datname = current_database()
+                      and ${blockerPid} = any(pg_blocking_pids(pid))
+                      and query ilike ${pattern}
+                  `
+                : await locker`
+                    select 1
+                    from pg_stat_activity
+                    where datname = current_database()
+                      and cardinality(pg_blocking_pids(pid)) > 0
+                      and query ilike ${pattern}
+                  `;
+            if (rows.length > 0) return;
+            await Bun.sleep(25);
+          }
+          throw new Error(`Timed out waiting for ${pattern} to block`);
+        };
+
+        // Lock #1 (chunk 1), #2 (chunk 1 gate), and #1,001 (chunk 2) on separate connections before PUT starts.
+        const l1 = await lockRow(firstId);
+        held1 = l1.conn;
+        const lMid = await lockRow(secondId);
+        heldMid = lMid.conn;
+        const l2 = await lockRow(lastId);
+        held2 = l2.conn;
 
         const settingsPath = `/api/v1/workspaces/${workspaceId}/notifications/settings`;
         const settingsFyi: NotificationSettings = {
@@ -997,9 +1131,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
 
         // Start PUT: SELECT reads #1..#1,000 into chunk 1 and #1,001 into chunk 2, then chunk 1 blocks on #1.
         const putPromise = ana.browser.json(settingsPath, "PUT", settingsFyi);
-        await waitForLockWait(locker, '%update "notifications"%');
+        await waitBlockedBy(l1.pid, '%update "notifications"%');
 
-        // Move #1 after #1,001 in heap scan order (same effect as /save after SELECT) and release #1.
+        // Move #1 after #1,001 in heap scan order (same effect as /save after SELECT) and release #1;
+        // chunk 1 advances and blocks on heldMid (#2) before chunk 2 starts.
         await held1`
           update notifications
           set saved_at = now(), updated_at = now() + interval '1 second'
@@ -1008,34 +1143,24 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         await held1`commit`;
         held1.release();
         held1 = null;
+        await waitBlockedBy(lMid.pid, '%update "notifications"%');
 
-        // Wait until chunk 1 has finished and chunk 2 is specifically blocked on held2 (#1,001).
-        const waitBlockedByHeld2 = async (pattern: string) => {
-          const deadline = Date.now() + 10_000;
-          while (Date.now() < deadline) {
-            const rows = await locker`
-              select 1
-              from pg_stat_activity
-              where datname = current_database()
-                and ${held2Pid} = any(pg_blocking_pids(pid))
-                and query ilike ${pattern}
-            `;
-            if (rows.length > 0) return;
-            await Bun.sleep(25);
-          }
-          throw new Error(`Timed out waiting for ${pattern} to block on held2`);
-        };
-        await waitBlockedByHeld2('%update "notifications"%');
-
-        // Run read-all between chunk 1 and chunk 2: it hits #1,001 first (blocking on held2), then #1.
+        // Start read-all BEFORE chunk 2 starts: it hits #1,001 first and blocks directly on held2.
         const readAllPromise = ana.browser.json(
           `/api/v1/workspaces/${workspaceId}/notifications/read-all`,
           "POST",
           {},
         );
-        await waitBlockedByHeld2("%read_at%");
+        await waitBlockedBy(l2.pid, "%read_at%");
 
-        // Release #1,001: because chunk 1 already committed and released #1, neither route deadlocks.
+        // Release #2 so chunk 1 commits (releasing #1) and chunk 2 queues behind read-all on #1,001.
+        await heldMid`rollback`;
+        heldMid.release();
+        heldMid = null;
+        await waitBlockedBy(null, '%update "notifications"%');
+
+        // Release #1,001: read-all acquires #1,001 then #1 (already released by chunk 1) and commits,
+        // then chunk 2 updates #1,001 with zero 40P01 deadlock.
         await held2`rollback`;
         held2.release();
         held2 = null;
@@ -1062,6 +1187,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         if (held1) {
           await held1`rollback`.catch(() => {});
           held1.release();
+        }
+        if (heldMid) {
+          await heldMid`rollback`.catch(() => {});
+          heldMid.release();
         }
         if (held2) {
           await held2`rollback`.catch(() => {});
