@@ -31,7 +31,6 @@ import {
   type BoundedDirEntry,
   type BoundedDirHandle,
   BoundedDirUnavailableError,
-  openBoundedDir,
   openBoundedDirSync,
 } from "./dir-stream";
 import {
@@ -73,6 +72,9 @@ const GREP_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const GREP_DEFAULT_MATCHES = 100;
 const GREP_MAX_MATCHES = 500;
 const GREP_LINE_MAX_CHARS = 500;
+const GREP_SYNC_LINE_MAX_CHARS = 2_048;
+const GREP_NFA_CHECK_WORK_BUDGET = 8_192;
+const GREP_SYNC_NFA_WORK_LIMIT = 65_536;
 const BASH_STDOUT_MAX = 64 * 1024;
 const BASH_STDERR_MAX = 32 * 1024;
 const BASH_KILL_GRACE_MS = 250;
@@ -123,15 +125,20 @@ const BashArgs = z.object({
   timeoutSeconds: z.number().int().min(1).max(60).optional(),
 });
 
-const looksBinary = (buf: Buffer): boolean => {
-  if (buf.includes(0)) return true;
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Validates that `buf` contains no NUL bytes and is valid UTF-8, returning the decoded string
+ * in a single pass (preserving leading BOM like `Buffer.prototype.toString("utf8")`), or `null` if binary.
+ */
+function decodeUtf8OrNull(buf: Buffer): string | null {
+  if (buf.includes(0)) return null;
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(buf);
-    return false;
+    return UTF8_FATAL_DECODER.decode(buf);
   } catch {
-    return true;
+    return null;
   }
-};
+}
 
 /**
  * Strips up to 3 trailing bytes that form an incomplete multi-byte UTF-8 sequence when a buffer
@@ -701,8 +708,9 @@ export class RunnerCodeHost {
     return { targetPath: resolved, root: this.#agentRoot, isScratch: false };
   }
 
-  #checkReadPathPolicy(resolvedPath: string): CallReply | null {
-    if (this.#secretFileSet().has(resolvedPath)) {
+  #checkReadPathPolicy(resolvedPath: string, secrets?: ReadonlySet<string>): CallReply | null {
+    const secretFiles = secrets ?? this.#secretFileSet();
+    if (secretFiles.has(resolvedPath)) {
       return denyError("not_allowed", "Secret files are not readable by agents");
     }
     const verdict = this.#judgeCanonicalPath(resolvedPath);
@@ -759,13 +767,20 @@ export class RunnerCodeHost {
     opts: { skipNodeModules: boolean; maxEntries: number },
     callSignal: AbortSignal,
   ): Promise<{ files: { full: string; root: string; safeRel: string }[]; truncated: boolean }> {
-    const secrets = this.#secretFileSet();
+    let secrets = this.#secretFileSet();
+    let yielded = false;
+    const hasMasks = masks.length > 0;
     const out: { full: string; root: string; safeRel: string }[] = [];
     const visitedDirs = new Set<string>();
     const queue: string[] = [baseDir];
     let seen = 0;
     let truncated = false;
     let lastYield = performance.now();
+
+    const finalize = (isTruncated: boolean) => ({
+      files: yielded && secrets.size > 0 ? out.filter((f) => !secrets.has(f.full)) : out,
+      truncated: isTruncated,
+    });
 
     const rootOpened = openDirectorySafe(root, baseDir, ".");
     try {
@@ -780,6 +795,8 @@ export class RunnerCodeHost {
         await yieldMacrotask();
         lastYield = performance.now();
         this.#assertLive(callSignal);
+        secrets = this.#secretFileSet();
+        yielded = true;
       }
 
       const dir = queue.shift() as string;
@@ -793,7 +810,7 @@ export class RunnerCodeHost {
       try {
         let dirStream: BoundedDirHandle;
         try {
-          dirStream = await openBoundedDir(openedDir.anchor);
+          dirStream = openBoundedDirSync(openedDir.anchor);
         } catch (err) {
           if (err instanceof BoundedDirUnavailableError) throw err;
           continue;
@@ -812,11 +829,13 @@ export class RunnerCodeHost {
                 await yieldMacrotask();
                 lastYield = performance.now();
                 this.#assertLive(callSignal);
+                secrets = this.#secretFileSet();
+                yielded = true;
               }
             }
             let e: BoundedDirEntry | null;
             try {
-              e = await dirStream.read();
+              e = dirStream.readSync();
             } catch {
               break;
             }
@@ -826,7 +845,7 @@ export class RunnerCodeHost {
             // Enforce enumeration bound BEFORE materializing, masking, or sorting wide directories.
             if (seen > opts.maxEntries) {
               truncated = true;
-              return { files: out, truncated };
+              return finalize(truncated);
             }
 
             const name = e.name;
@@ -836,8 +855,7 @@ export class RunnerCodeHost {
 
             const full = join(dir, name);
             if (!inside(full, root)) continue;
-            if (secrets.has(full)) continue;
-            if (this.#checkReadPathPolicy(full)) continue;
+            if (this.#checkReadPathPolicy(full, secrets)) continue;
 
             const childAnchor = join(openedDir.anchor, name);
             let st: ReturnType<typeof lstatSync>;
@@ -851,14 +869,19 @@ export class RunnerCodeHost {
               const key = `${st.dev}:${st.ino}`;
               if (visitedDirs.has(key)) continue;
               visitedDirs.add(key);
-              subdirs.push({ full, maskedName: maskSecrets(name, masks) });
+              subdirs.push({ full, maskedName: hasMasks ? maskSecrets(name, masks) : name });
             } else if (st.isFile() && st.nlink === 1n) {
-              const safeRel = maskSecrets(toPosix(relative(baseDir, full)), masks);
+              const rel = toPosix(relative(baseDir, full));
+              const safeRel = hasMasks ? maskSecrets(rel, masks) : rel;
               out.push({ full, root, safeRel });
             }
           }
         } finally {
-          await dirStream.close().catch(() => {});
+          try {
+            dirStream.closeSync();
+          } catch {
+            // ignore close error
+          }
         }
         this.#assertLive(callSignal);
         // Sort only the bounded collected subdirectories strictly by their masked visible name.
@@ -868,7 +891,7 @@ export class RunnerCodeHost {
         closeSync(openedDir.fd);
       }
     }
-    return { files: out, truncated };
+    return finalize(truncated);
   }
 
   async #read(rawArgs: unknown, callSignal: AbortSignal): Promise<CallReply> {
@@ -898,8 +921,9 @@ export class RunnerCodeHost {
       );
       const sourceTruncated = hitCap || opened.stat.size > BigInt(rawRead.byteLength);
       const inspectBytes = sourceTruncated ? trimTrailingIncompleteUtf8(rawRead) : rawRead;
+      const decodedInspect = decodeUtf8OrNull(inspectBytes);
 
-      if (looksBinary(inspectBytes)) {
+      if (decodedInspect === null) {
         if (!isScratch) this.#readExternal = true;
         return {
           ok: true,
@@ -918,13 +942,29 @@ export class RunnerCodeHost {
 
       // Preserve masking state across truncated source reads AND trim the masked byte slice to a
       // complete UTF-8 character boundary BEFORE decoding so valid UTF-8 never yields `U+FFFD`.
-      const maskedAll = maskBytesPrefix(inspectBytes, masks, this.#maxReadSourceBytes, sourceTruncated);
-      const cleanMaskedBytes =
-        maskedAll.truncated || sourceTruncated
-          ? trimTrailingIncompleteUtf8(maskedAll.bytes)
-          : maskedAll.bytes;
-      const trimmedBoundary = cleanMaskedBytes.byteLength < maskedAll.bytes.byteLength;
-      const fullText = cleanMaskedBytes.toString("utf8");
+      let fullText: string;
+      let maskedTruncated = false;
+      let trimmedBoundary = false;
+      if (masks.length === 0) {
+        if (inspectBytes.byteLength <= this.#maxReadSourceBytes) {
+          fullText = decodedInspect;
+        } else {
+          const sliced = inspectBytes.subarray(0, this.#maxReadSourceBytes);
+          const clean = trimTrailingIncompleteUtf8(sliced);
+          maskedTruncated = true;
+          trimmedBoundary = clean.byteLength < sliced.byteLength;
+          fullText = UTF8_FATAL_DECODER.decode(clean);
+        }
+      } else {
+        const maskedAll = maskBytesPrefix(inspectBytes, masks, this.#maxReadSourceBytes, sourceTruncated);
+        const cleanMaskedBytes =
+          maskedAll.truncated || sourceTruncated
+            ? trimTrailingIncompleteUtf8(maskedAll.bytes)
+            : maskedAll.bytes;
+        maskedTruncated = maskedAll.truncated;
+        trimmedBoundary = cleanMaskedBytes.byteLength < maskedAll.bytes.byteLength;
+        fullText = cleanMaskedBytes.toString("utf8");
+      }
       const allLines = fullText.split("\n");
       const startLine = args.startLine ?? 1;
       const maxLines = args.maxLines ?? READ_DEFAULT_LINES;
@@ -944,8 +984,7 @@ export class RunnerCodeHost {
           startLine,
           endLine: slice.length === 0 ? startLine - 1 : startLine + slice.length - 1,
           size: Number(opened.stat.size),
-          truncated:
-            sourceTruncated || maskedAll.truncated || trimmedBoundary || linesTruncated || bounded.cut,
+          truncated: sourceTruncated || maskedTruncated || trimmedBoundary || linesTruncated || bounded.cut,
         },
       };
     } finally {
@@ -980,20 +1019,28 @@ export class RunnerCodeHost {
       callSignal,
     );
 
-    const allMatched: string[] = [];
+    let secrets = this.#secretFileSet();
+    let yielded = false;
+    const matchedFiles: { full: string; safeRel: string }[] = [];
     let lastYield = performance.now();
     for (let i = 0; i < walked.files.length; i++) {
       if (i % 64 === 0 && performance.now() - lastYield >= HOST_YIELD_MS) {
         await yieldMacrotask();
         lastYield = performance.now();
         this.#assertLive(callSignal);
+        secrets = this.#secretFileSet();
+        yielded = true;
       }
-      const safeRel = (walked.files[i] as { safeRel: string }).safeRel;
-      if (!matcher(safeRel)) continue;
-      allMatched.push(safeRel);
+      const f = walked.files[i] as { full: string; safeRel: string };
+      if (secrets.has(f.full)) continue;
+      if (!matcher(f.safeRel)) continue;
+      matchedFiles.push(f);
     }
 
-    // Sort and truncate strictly on masked names so secret-bearing raw names never affect order or cutoff.
+    // Re-filter against latest secret files if we yielded, then sort and truncate strictly on masked names.
+    const allMatched = (
+      yielded && secrets.size > 0 ? matchedFiles.filter((f) => !secrets.has(f.full)) : matchedFiles
+    ).map((f) => f.safeRel);
     allMatched.sort(compareStrings);
     const truncated = walked.truncated || allMatched.length > maxResults;
     const matches = allMatched.slice(0, maxResults);
@@ -1023,11 +1070,11 @@ export class RunnerCodeHost {
     if (refused) return refused;
 
     const checkLive = () => this.#assertLive(callSignal);
-    let matchLineAsync: (line: string) => Promise<boolean>;
+    let regexMatcher: ReturnType<typeof compileSafeRegexMatcher> | null = null;
+    let literalNeedle = "";
     if (args.regex) {
       try {
-        const matcher = compileSafeRegexMatcher(args.pattern, args.caseSensitive);
-        matchLineAsync = (line) => matcher.testAsync(line, checkLive);
+        regexMatcher = compileSafeRegexMatcher(args.pattern, args.caseSensitive);
       } catch (err) {
         return toolError(
           "invalid-args",
@@ -1035,8 +1082,7 @@ export class RunnerCodeHost {
         );
       }
     } else {
-      const needle = args.caseSensitive ? args.pattern : args.pattern.toLowerCase();
-      matchLineAsync = async (line) => (args.caseSensitive ? line : line.toLowerCase()).includes(needle);
+      literalNeedle = args.caseSensitive ? args.pattern : args.pattern.toLowerCase();
     }
 
     const targetStat = lstatSync(targetPath, { throwIfNoEntry: false });
@@ -1088,6 +1134,7 @@ export class RunnerCodeHost {
 
     const matches: { path: string; line: number; text: string }[] = [];
     let filesSearched = 0;
+    let nfaWork = 0;
 
     for (const file of candidates) {
       this.#assertLive(callSignal);
@@ -1121,19 +1168,64 @@ export class RunnerCodeHost {
         closeSync(opened.fd);
       }
 
-      if (looksBinary(fileBytes)) continue;
+      const rawText = decodeUtf8OrNull(fileBytes);
+      if (rawText === null) continue;
       filesSearched++;
-      // Mask BEFORE matching so `grep` can NEVER be used as an oracle to discover secret characters.
-      const masked = maskBytesPrefix(fileBytes, masks, GREP_MAX_FILE_BYTES, false).bytes.toString("utf8");
+      // Mask BEFORE any prefilter or matching so `grep` can NEVER be used as an oracle to discover secret characters.
+      const masked =
+        masks.length > 0
+          ? maskBytesPrefix(fileBytes, masks, GREP_MAX_FILE_BYTES, false).bytes.toString("utf8")
+          : rawText;
+
+      // Whole-file prefilter on masked content before splitting into lines.
+      if (regexMatcher !== null) {
+        if (!regexMatcher.mayMatchText(masked)) continue;
+      } else if (args.caseSensitive) {
+        if (!masked.includes(literalNeedle)) continue;
+      } else if (!masked.toLowerCase().includes(literalNeedle)) {
+        continue;
+      }
+
       const lines = masked.split("\n");
       for (let i = 0; i < lines.length; i++) {
-        if (i % 64 === 0 && performance.now() - lastYield >= HOST_YIELD_MS) {
-          await yieldMacrotask();
-          lastYield = performance.now();
+        if (i % 64 === 0) {
           this.#assertLive(callSignal);
+          if (performance.now() - lastYield >= HOST_YIELD_MS) {
+            await yieldMacrotask();
+            lastYield = performance.now();
+            this.#assertLive(callSignal);
+          }
         }
         const line = lines[i] ?? "";
-        if (!(await matchLineAsync(line))) continue;
+        let matched: boolean;
+        if (regexMatcher !== null) {
+          if (!regexMatcher.mayMatchText(line)) continue;
+          const lineWork = (line.length + 1) * regexMatcher.stateCount;
+          if (line.length > GREP_SYNC_LINE_MAX_CHARS || lineWork > GREP_SYNC_NFA_WORK_LIMIT) {
+            this.#assertLive(callSignal);
+            if (performance.now() - lastYield >= HOST_YIELD_MS) {
+              await yieldMacrotask();
+              lastYield = performance.now();
+              this.#assertLive(callSignal);
+            }
+            matched = await regexMatcher.testAsync(line, checkLive);
+          } else {
+            nfaWork += lineWork;
+            if (nfaWork >= GREP_NFA_CHECK_WORK_BUDGET) {
+              nfaWork = 0;
+              this.#assertLive(callSignal);
+              if (performance.now() - lastYield >= HOST_YIELD_MS) {
+                await yieldMacrotask();
+                lastYield = performance.now();
+                this.#assertLive(callSignal);
+              }
+            }
+            matched = regexMatcher.test(line);
+          }
+        } else {
+          matched = (args.caseSensitive ? line : line.toLowerCase()).includes(literalNeedle);
+        }
+        if (!matched) continue;
         if (matches.length >= maxMatches) {
           truncated = true;
           break;
@@ -1357,8 +1449,8 @@ export class RunnerCodeHost {
       closeSync(opened.fd);
     }
 
-    if (looksBinary(rawBytes)) return toolError("bad_request", `${args.path} is a binary file`);
-    const raw = rawBytes.toString("utf8");
+    const raw = decodeUtf8OrNull(rawBytes);
+    if (raw === null) return toolError("bad_request", `${args.path} is a binary file`);
 
     const masks = await this.#allMasks();
     // Recheck per-call cancellation and deadline immediately after awaiting masks.
