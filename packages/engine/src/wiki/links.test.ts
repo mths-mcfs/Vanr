@@ -1,5 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { blockIds, bodyTags, headings, parseWikiLinks, resolveTarget, rewriteLinks, slugify } from "./links";
+import {
+  blockIds,
+  bodyTags,
+  codeRanges,
+  createTargetIndex,
+  headings,
+  type LinkPage,
+  parseWikiLinks,
+  resolveTarget,
+  rewriteLinks,
+  slugify,
+} from "./links";
 import { VAULT_NOTES } from "./vault-fixture";
 
 describe("parseWikiLinks", () => {
@@ -108,6 +119,93 @@ describe("resolveTarget", () => {
     expect(resolveTarget("Plan", pages)?.slug).toBe("plan");
     expect(resolveTarget("Plan", [pages[0] as (typeof pages)[0]])?.slug).toBe("plan-restricted");
   });
+
+  test("createTargetIndex matches resolveTarget across all stages, ties and edge cases", () => {
+    const pages: (LinkPage & { id: string })[] = [
+      // Restricted earlier stage must still beat public later stage.
+      { id: "r-slug", slug: "stage-key", title: "Other 1", folder: "deep/a", restricted: true },
+      { id: "p-title", slug: "other-title", title: "Stage-Key", folder: "", restricted: false },
+      { id: "r-title", slug: "r-title-slug", title: "Title-Key", folder: "deep/b", restricted: true },
+      { id: "p-ft", slug: "p-ft-slug", title: "Key", folder: "Dir", restricted: false },
+      { id: "r-ft", slug: "r-ft-slug", title: "Item", folder: "A/B", restricted: true },
+      {
+        id: "p-alias",
+        slug: "p-alias-slug",
+        title: "Alias Owner",
+        folder: "",
+        aliases: ["A/B/Item", "Dup", "dup"],
+      },
+      {
+        id: "r-alias",
+        slug: "r-alias-slug",
+        title: "Restricted Alias",
+        folder: "x",
+        aliases: ["Alias-Key"],
+        restricted: true,
+      },
+      { id: "p-fa", slug: "p-fa-slug", title: "Folder Alias", folder: "F", aliases: ["Alias-Key", "Sub"] },
+      // Ties within title stage: public > restricted, then folder.length, then lexical slug, then input order.
+      { id: "tie-restricted", slug: "a-tie", title: "Tie", folder: "", restricted: true },
+      { id: "tie-long-folder", slug: "a-tie-2", title: "Tie", folder: "longer", restricted: false },
+      { id: "tie-slug-b", slug: "b-tie", title: "Tie", folder: "aa", restricted: false },
+      { id: "tie-slug-a", slug: "a-tie-3", title: "Tie", folder: "bb", restricted: false },
+      // Exact tie on restricted + folder.length + slug: first entry in input list wins.
+      { id: "dup-first", slug: "same-slug", title: "Same", folder: "x", restricted: false },
+      { id: "dup-second", slug: "same-slug", title: "Same", folder: "y", restricted: false },
+      // Stage 6 slugify fallback & uppercase slug non-match & prototype keys.
+      { id: "slugify-hit", slug: "reunion-notes", title: "Unrelated", folder: "z", aliases: null },
+      { id: "upper-slug", slug: "UpperSlug", title: "Different", folder: "" },
+      { id: "proto-key", slug: "tostring", title: "constructor", folder: "proto", aliases: ["__proto__"] },
+    ];
+
+    const queries = [
+      "stage-key",
+      "STAGE-KEY.md",
+      "title-key",
+      "Dir/Key",
+      "A/B/Item",
+      "alias-key",
+      "F/Alias-Key",
+      "F/Sub.md",
+      "Dup",
+      "Tie",
+      "same-slug",
+      "Same",
+      "Réunion Notes!",
+      "upperslug",
+      "toString",
+      "constructor",
+      "__proto__",
+      "proto/constructor",
+      "proto/__proto__",
+      "   ",
+      ".md",
+      "missing-target",
+    ];
+
+    let seed = 42;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+
+    for (let trial = 0; trial < 25; trial++) {
+      const list = trial === 0 ? pages : [...pages].sort(() => rand() - 0.5);
+      const index = createTargetIndex(list);
+      for (const q of queries) {
+        expect(index.resolve(q)).toBe(resolveTarget(q, list));
+      }
+    }
+
+    // Explicit stage-order assertions: restricted slug beats public title; restricted folder/title beats public alias.
+    const index = createTargetIndex(pages);
+    expect(index.resolve("stage-key")?.id).toBe("r-slug");
+    expect(index.resolve("A/B/Item")?.id).toBe("r-ft");
+    expect(index.resolve("Tie")?.id).toBe("tie-slug-a");
+    expect(index.resolve("same-slug")?.id).toBe("dup-first");
+    expect(index.resolve("upperslug")).toBeUndefined();
+    expect(index.resolve("Réunion Notes!")?.id).toBe("slugify-hit");
+  });
 });
 
 describe("blocks, headings and tags", () => {
@@ -183,6 +281,34 @@ test("comments can surround fences without exposing links, headings or tags", ()
     expect(headings(source).map((heading) => heading.text)).toEqual(["Visible"]);
     expect(bodyTags(source)).toEqual(["visible"]);
   }
+});
+
+test("overlapping comment enclosing tilde fence hides trailing links, block ids, headings and tags", () => {
+  const hiddenOnly = "%%\n~~~\ncode\n~~~\n[[private]]\n%%";
+  expect(parseWikiLinks(hiddenOnly)).toEqual([]);
+  // codeRanges still keeps the enclosed fence entry for callers that filter fences by opening marker.
+  expect(codeRanges(hiddenOnly).length).toBe(2);
+
+  const mixed = [
+    "%%",
+    "~~~",
+    "code",
+    "~~~",
+    "[[private]]",
+    "hidden line ^secret-id",
+    "## Secret Heading",
+    "#secret-tag",
+    "%%",
+    "",
+    "[[public]]",
+    "visible line ^public-id",
+    "## Public Heading",
+    "#public-tag",
+  ].join("\n");
+  expect(parseWikiLinks(mixed).map((l) => l.target)).toEqual(["public"]);
+  expect(blockIds(mixed)).toEqual(["public-id"]);
+  expect(headings(mixed).map((h) => h.text)).toEqual(["Public Heading"]);
+  expect(bodyTags(mixed)).toEqual(["public-tag"]);
 });
 
 test.each([

@@ -106,10 +106,36 @@ export function codeRanges(md: string): [number, number][] {
   return ranges.sort((a, b) => a[0] - b[0]);
 }
 
-function inside(ranges: [number, number][], at: number): boolean {
-  for (const [a, b] of ranges) {
-    if (at < a) return false;
-    if (at < b) return true;
+declare const mergedRangeBrand: unique symbol;
+type MergedRanges = readonly [number, number][] & { readonly [mergedRangeBrand]: true };
+
+function mergedCodeRanges(md: string): MergedRanges {
+  const ranges = codeRanges(md);
+  let write = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const cur = ranges[i];
+    if (!cur || cur[0] >= cur[1]) continue;
+    const prev = write > 0 ? ranges[write - 1] : undefined;
+    if (prev && cur[0] <= prev[1]) {
+      if (cur[1] > prev[1]) prev[1] = cur[1];
+    } else {
+      ranges[write++] = cur;
+    }
+  }
+  ranges.length = write;
+  return ranges as unknown as MergedRanges;
+}
+
+function inside(ranges: MergedRanges, at: number): boolean {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const range = ranges[mid];
+    if (!range) break;
+    if (at < range[0]) hi = mid - 1;
+    else if (at >= range[1]) lo = mid + 1;
+    else return true;
   }
   return false;
 }
@@ -126,7 +152,7 @@ export function parseLinkInner(inner: string): Pick<WikiLinkRef, "target" | "anc
 
 /** Every link and embed outside code, in the order they appear. */
 export function parseWikiLinks(md: string): WikiLinkRef[] {
-  const skip = codeRanges(md);
+  const skip = mergedCodeRanges(md);
   const out: WikiLinkRef[] = [];
   let range = 0;
   for (let i = 0; i < md.length; ) {
@@ -156,7 +182,7 @@ export function parseWikiLinks(md: string): WikiLinkRef[] {
 
 /** Block ids: `text ^id` at the end of a line, or `^id` alone on a line (after a table). */
 export function blockIds(md: string): string[] {
-  const skip = codeRanges(md);
+  const skip = mergedCodeRanges(md);
   const out: string[] = [];
   for (const m of md.matchAll(/(?:^|[ \t])\^([A-Za-z0-9-]+)[ \t]*$/gm)) {
     if (inside(skip, m.index ?? 0)) continue;
@@ -167,7 +193,7 @@ export function blockIds(md: string): string[] {
 
 /** ATX and setext headings outside code, with the (0-based) line where they start. */
 export function headings(md: string): Heading[] {
-  const skip = codeRanges(md);
+  const skip = mergedCodeRanges(md);
   const lines = md.split("\n");
   const out: Heading[] = [];
   let offset = 0;
@@ -223,7 +249,7 @@ export function cleanHeading(text: string): string {
  * one letter (Obsidian does not accept a tag made only of digits). Headings (`# `) are not tags.
  */
 export function bodyTags(md: string): string[] {
-  const skip = codeRanges(md);
+  const skip = mergedCodeRanges(md);
   const out = new Set<string>();
   for (const m of md.matchAll(/(^|[ \t(])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gmu)) {
     const at = (m.index ?? 0) + (m[1] ?? "").length;
@@ -287,6 +313,58 @@ export interface LinkPage {
 
 const bySlug = (a: LinkPage, b: LinkPage) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
 
+const compareLinkPage = (a: LinkPage, b: LinkPage): number =>
+  Number(!!a.restricted) - Number(!!b.restricted) || a.folder.length - b.folder.length || bySlug(a, b);
+
+export interface TargetIndex<T extends LinkPage> {
+  resolve(target: string): T | undefined;
+}
+
+function setBest<T extends LinkPage>(map: Map<string, T>, key: string, page: T): void {
+  const prev = map.get(key);
+  if (!prev || compareLinkPage(page, prev) < 0) map.set(key, page);
+}
+
+/**
+ * Builds an index for repeated `resolveTarget` lookups over one readable candidate list.
+ * Create a fresh index per viewer and per candidate snapshot; never share across users or renames.
+ */
+export function createTargetIndex<T extends LinkPage>(pages: readonly T[]): TargetIndex<T> {
+  const byExactSlug = new Map<string, T>();
+  const byTitle = new Map<string, T>();
+  const byFolderTitle = new Map<string, T>();
+  const byAlias = new Map<string, T>();
+  const byFolderAlias = new Map<string, T>();
+
+  for (const p of pages) {
+    setBest(byExactSlug, p.slug, p);
+    setBest(byTitle, p.title.toLowerCase(), p);
+    if (p.folder) setBest(byFolderTitle, `${p.folder}/${p.title}`.toLowerCase(), p);
+    if (p.aliases) {
+      for (const a of p.aliases) {
+        setBest(byAlias, a.toLowerCase(), p);
+        if (p.folder) setBest(byFolderAlias, `${p.folder}/${a}`.toLowerCase(), p);
+      }
+    }
+  }
+
+  return {
+    resolve(target: string): T | undefined {
+      const raw = stripMd(target);
+      const t = raw.toLowerCase();
+      if (!t) return undefined;
+      return (
+        byExactSlug.get(t) ??
+        byTitle.get(t) ??
+        byFolderTitle.get(t) ??
+        byAlias.get(t) ??
+        byFolderAlias.get(t) ??
+        byExactSlug.get(slugify(raw))
+      );
+    },
+  };
+}
+
 /**
  * Resolves a link target: slug, title, folder/title, other title, folder/other title and slug of the text,
  * in that order (an old title kept as an alias also answers under the page's folder).
@@ -306,15 +384,11 @@ export function resolveTarget<T extends LinkPage>(target: string, pages: readonl
     (p) => p.slug === slugify(raw),
   ];
   for (const ok of tries) {
-    const hit = pages
-      .filter(ok)
-      .sort(
-        (a, b) =>
-          Number(!!a.restricted) - Number(!!b.restricted) ||
-          a.folder.length - b.folder.length ||
-          bySlug(a, b),
-      )[0];
-    if (hit) return hit;
+    let best: T | undefined;
+    for (const p of pages) {
+      if (ok(p) && (!best || compareLinkPage(p, best) < 0)) best = p;
+    }
+    if (best) return best;
   }
   return undefined;
 }
