@@ -16,6 +16,8 @@
 // COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
+import { parseColorSchemeMode } from "./controls/tokens.ts";
+
 export type Rgb = [number, number, number];
 export type Rgba = [number, number, number, number];
 
@@ -661,6 +663,120 @@ export const COHESION = {
   lightFade: 1,
 };
 
+export type CohesionCandidate = {
+  host: Element;
+  x: number;
+  y: number;
+  hx: number;
+  hy: number;
+  rest: number;
+};
+
+export type CohesionMatch<T extends CohesionCandidate> = {
+  b: T;
+  gap: number;
+  k: number;
+  join: number;
+};
+
+const COHESION_LAYER_SELECTOR = '[role="dialog"], [role="alertdialog"], [data-glass-host]';
+
+/**
+ * Finds each candidate's melting neighbours in pool order, sorted nearest first.
+ * Precomputes each host's stacking layer once and skips DOM `contains()` checks
+ * for pairs outside cohesion reach while keeping tie-breaking identical.
+ */
+export function selectCohesionNeighbors<T extends CohesionCandidate>(
+  pool: readonly T[],
+): CohesionMatch<T>[][] {
+  const n = pool.length;
+  const result: CohesionMatch<T>[][] = new Array(n);
+  if (n === 0) return result;
+  const layers: (Element | null)[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    layers[i] = pool[i]!.host.parentElement?.closest(COHESION_LAYER_SELECTOR) ?? null;
+  }
+  const lightShare = clamp(COHESION.light);
+  for (let i = 0; i < n; i++) {
+    const a = pool[i]!;
+    const layerA = layers[i]!;
+    const found: CohesionMatch<T>[] = [];
+    for (let j = 0; j < n; j++) {
+      if (i === j || layers[j] !== layerA) continue;
+      const b = pool[j]!;
+      const soft = cohesionSoftness(Math.min(a.rest, b.rest));
+      if (soft <= 0.05) continue;
+      const gapX = Math.abs(b.x - a.x) - a.hx - b.hx;
+      if (gapX >= soft) continue;
+      const gapY = Math.abs(b.y - a.y) - a.hy - b.hy;
+      if (gapY >= soft) continue;
+      const gap = Math.max(gapX, gapY);
+      // The bridge eases in as they near each other: none at `soft` apart, all of it at half that.
+      const k = soft * (1 - smooth(0.5, 1, gap / soft));
+      if (k <= 0.05) continue;
+      if (a.host.contains(b.host) || b.host.contains(a.host)) continue;
+      // Joined from the moment the bridge forms (half of `soft` apart), fully once it has some body
+      // (a quarter of `soft` apart); for the light, by as much as COHESION.light lets it run on.
+      found.push({ b, gap, k, join: (1 - smooth(soft / 4, soft / 2, gap)) * lightShare });
+    }
+    found.sort((p, q) => p.gap - q.gap);
+    result[i] = found;
+  }
+  return result;
+}
+
+const HEX_RGBA_RE = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const VAR_EXPR_RE = /^var\(\s*(--[\w-]+)\s*\)$/;
+const LIGHT_DARK_EXPR_RE = /^light-dark\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)$/i;
+const NUM = "(?:\\d+\\.?\\d*|\\.\\d+)";
+const RGB_COMMA_RE = new RegExp(
+  `^rgba?\\(\\s*(${NUM})(%?)\\s*,\\s*(${NUM})(%?)\\s*,\\s*(${NUM})(%?)(?:\\s*,\\s*(${NUM})(%?))?\\s*\\)$`,
+  "i",
+);
+const RGB_SPACE_RE = new RegExp(
+  `^rgba?\\(\\s*(${NUM})(%?)\\s+(${NUM})(%?)\\s+(${NUM})(%?)(?:\\s*/\\s*(${NUM})(%?))?\\s*\\)$`,
+  "i",
+);
+
+/** Parses hex, rgb/rgba, and basic named keywords into 0..1 RGBA without touching the DOM. */
+export function parseAbsoluteRgba(css: string): Rgba | null {
+  const s = css.trim().toLowerCase();
+  if (!s) return null;
+  if (s === "transparent") return [0, 0, 0, 0];
+  if (s === "black") return [0, 0, 0, 1];
+  if (s === "white") return [1, 1, 1, 1];
+  const hm = HEX_RGBA_RE.exec(s);
+  if (hm) {
+    const h = hm[1]!;
+    if (h.length === 3 || h.length === 4) {
+      const r = Number.parseInt(h[0]! + h[0]!, 16);
+      const g = Number.parseInt(h[1]! + h[1]!, 16);
+      const b = Number.parseInt(h[2]! + h[2]!, 16);
+      const a = h.length === 4 ? Number.parseInt(h[3]! + h[3]!, 16) : 255;
+      return [r / 255, g / 255, b / 255, a / 255];
+    }
+    const r = Number.parseInt(h.slice(0, 2), 16);
+    const g = Number.parseInt(h.slice(2, 4), 16);
+    const b = Number.parseInt(h.slice(4, 6), 16);
+    const a = h.length === 8 ? Number.parseInt(h.slice(6, 8), 16) : 255;
+    return [r / 255, g / 255, b / 255, a / 255];
+  }
+  const rm = RGB_COMMA_RE.exec(s) ?? RGB_SPACE_RE.exec(s);
+  if (!rm) return null;
+  const ch = (raw: string | undefined, pct: string | undefined) => {
+    const n = Number.parseFloat(raw ?? "0");
+    if (Number.isNaN(n)) return 0;
+    return Math.round(clamp(pct === "%" ? (n / 100) * 255 : n, 0, 255)) / 255;
+  };
+  const alpha =
+    rm[7] === undefined
+      ? 1
+      : Math.round(
+          clamp(rm[8] === "%" ? Number.parseFloat(rm[7]) / 100 : Number.parseFloat(rm[7]), 0, 1) * 255,
+        ) / 255;
+  return [ch(rm[1], rm[2]), ch(rm[3], rm[4]), ch(rm[5], rm[6]), alpha];
+}
+
 /** The bridge's softness between glass of this height (px) and glass as tall or taller (COHESION); 0 while it is off. */
 export function cohesionSoftness(height: number) {
   if (!COHESION.on) return 0;
@@ -987,6 +1103,28 @@ out vec4 o;
 void main() {
   vec2 st = gl_FragCoord.xy / vec2(textureSize(uNext, 0)) + uMix.xy;
   o = mix(textureLod(uWas, st, 0.0), texelFetch(uNext, ivec2(gl_FragCoord.xy), 0), uMix.z);
+}
+`;
+
+// Max channel difference across every texel of the compared mip (mip 2 ≈ 1/4 size), written into
+// a 1×1 texel and read back asynchronously through a WebGL2 PBO so Vulkan never stalls.
+const GLANCE_DIFF = `#version 300 es
+precision highp float;
+uniform sampler2D uWas, uNext;
+uniform int uLod;
+out vec4 o;
+void main() {
+  ivec2 sz = textureSize(uNext, uLod);
+  float m = 0.0;
+  for (int y = 0; y < 256; y++) {
+    if (y >= sz.y) break;
+    for (int x = 0; x < 256; x++) {
+      if (x >= sz.x) break;
+      vec4 d = abs(texelFetch(uWas, ivec2(x, y), uLod) - texelFetch(uNext, ivec2(x, y), uLod));
+      m = max(m, max(max(d.r, d.g), max(d.b, d.a)));
+    }
+  }
+  o = vec4(m, 0.0, 0.0, 1.0);
 }
 `;
 
@@ -1995,14 +2133,25 @@ function createEngine(): GlassEngine | null {
   // where the picture was taken (the canvas's box then, CSS px) and how far past it it reaches.
   const around = layer();
   if (!around.ctx) return null;
+  type GlanceProbe = {
+    pbo: WebGLBuffer;
+    sync: WebGLSync;
+    redirect: boolean;
+    staged: Picture | null;
+    now: number;
+    over: number;
+    even: boolean;
+    dx: number;
+    dy: number;
+  };
   /**
    * `busy`: a picture is due (or was taken) while something on the page moved or was lit: it is taken once all is still.
    * `pic` is the picture the glass reads. While the rim goes over to a new one (MIRROR.fade) it is
    * two pictures mixed: `was`, what it held when that began, and `next`, the new one. `since`:
    * when it began (0 = it is not under way), `over`: how long it takes (ms), `even`: at an even
    * pace (`live` glass, whose pictures follow one another) and not as a breath, `dx`, `dy`:
-   * where `was` lies from the new picture, in its widths and heights. `glance`: the last picture
-   * taken, very small, to tell whether the next one shows anything new.
+   * where `was` lies from the new picture, in its widths and heights. `glance`: CPU fallback glance
+   * when GPU diff is unavailable; `probe`: async GPU diff PBO + fence when available.
    */
   type Mirrored = {
     pic: Picture;
@@ -2014,6 +2163,7 @@ function createEngine(): GlassEngine | null {
     dx: number;
     dy: number;
     glance: Uint8ClampedArray | null;
+    probe: GlanceProbe | null;
     w: number;
     h: number;
     at: number;
@@ -2088,8 +2238,141 @@ function createEngine(): GlassEngine | null {
     gl.useProgram(program);
     return (mixer = { program: mixing, at: gl.getUniformLocation(mixing, "uMix"), fbo, sure: false });
   };
+  let glanceDiff:
+    | { program: WebGLProgram; lod: WebGLUniformLocation | null; fbo: WebGLFramebuffer; tex: WebGLTexture }
+    | null
+    | undefined;
+  const glanceByte = new Uint8Array(4);
+  const glanceDiffOf = () => {
+    if (glanceDiff !== undefined) return glanceDiff;
+    glanceDiff = null;
+    if (softwareGl) return null;
+    const shader = compile(gl.FRAGMENT_SHADER, GLANCE_DIFF);
+    const prog = gl.createProgram();
+    const fbo = gl.createFramebuffer();
+    const tex = gl.createTexture();
+    if (!shader || !prog || !fbo || !tex) return null;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, shader);
+    gl.bindAttribLocation(prog, attr, "a");
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    filters(false);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!ok) {
+      gl.deleteTexture(tex);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteProgram(prog);
+      return null;
+    }
+    gl.useProgram(prog);
+    gl.uniform1i(gl.getUniformLocation(prog, "uWas"), 4);
+    gl.uniform1i(gl.getUniformLocation(prog, "uNext"), 5);
+    gl.useProgram(program);
+    return (glanceDiff = { program: prog, lod: gl.getUniformLocation(prog, "uLod"), fbo, tex });
+  };
+  const dropProbe = (a: Mirrored) => {
+    if (!a.probe) return;
+    gl.deleteSync(a.probe.sync);
+    gl.deleteBuffer(a.probe.pbo);
+    if (a.probe.staged?.tex) gl.deleteTexture(a.probe.staged.tex);
+    a.probe = null;
+  };
+  const startGlanceProbe = (
+    a: Mirrored,
+    wasTex: WebGLTexture,
+    nextTex: WebGLTexture,
+    devW: number,
+    devH: number,
+    info: Omit<GlanceProbe, "pbo" | "sync">,
+  ) => {
+    const gd = glanceDiffOf();
+    if (!gd) return false;
+    const lod = Math.min(2, Math.floor(Math.log2(Math.max(a.w, a.h))));
+    const mw = Math.max(1, a.w >> lod);
+    const mh = Math.max(1, a.h >> lod);
+    // Preserve the fade if the compared mip exceeds full-coverage loop bounds.
+    if (mw > 256 || mh > 256 || mw * mh > 16384) return false;
+    dropProbe(a);
+    const pbo = gl.createBuffer();
+    if (!pbo) return false;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, wasTex);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, nextTex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gd.fbo);
+    gl.viewport(0, 0, 1, 1);
+    gl.useProgram(gd.program);
+    gl.uniform1i(gd.lod, lod);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(program);
+    gl.viewport(0, 0, devW, devH);
+    if (!sync) {
+      gl.deleteBuffer(pbo);
+      return false;
+    }
+    a.probe = { pbo, sync, ...info };
+    return true;
+  };
+  const applyRedirect = (
+    a: Mirrored,
+    staged: Picture,
+    info: Pick<GlanceProbe, "now" | "over" | "even" | "dx" | "dy">,
+  ) => {
+    [a.pic, a.was] = [a.was, a.pic];
+    if (a.next.tex) gl.deleteTexture(a.next.tex);
+    a.next = staged;
+    a.since = info.now;
+    a.over = info.over;
+    a.even = info.even;
+    a.dx = info.dx;
+    a.dy = info.dy;
+  };
+  const pollGlanceProbe = (a: Mirrored): boolean => {
+    const p = a.probe;
+    if (!p) return false;
+    const status = gl.clientWaitSync(p.sync, 0, 0);
+    if (status === gl.TIMEOUT_EXPIRED) return false;
+    let diff = GLANCE_APART + 1;
+    if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, p.pbo);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, glanceByte);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      diff = glanceByte[0]!;
+    }
+    if (p.redirect) {
+      const staged = p.staged;
+      p.staged = null;
+      dropProbe(a);
+      if (diff > GLANCE_APART && staged?.tex) {
+        applyRedirect(a, staged, p);
+        return true;
+      }
+      if (staged?.tex) gl.deleteTexture(staged.tex);
+      return false;
+    }
+    dropProbe(a);
+    if (diff <= GLANCE_APART) {
+      settle(a);
+      return true;
+    }
+    return false;
+  };
   /** A fade that has run its time: the new picture is the one the glass reads. */
   const settle = (a: Mirrored) => {
+    dropProbe(a);
     [a.pic, a.next] = [a.next, a.pic];
     a.since = 0;
   };
@@ -2256,10 +2539,46 @@ function createEngine(): GlassEngine | null {
   const ABSOLUTE =
     /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^()]*\)|black|white|transparent)$/i;
   const resolved = new Map<string, Rgba>();
+  let frameResolved: Map<string, Rgba> | null = null;
+  const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
+  const bodyIsDark = (): boolean | null => {
+    const mode = parseColorSchemeMode(getComputedStyle(document.body).colorScheme);
+    if (mode === "dark") return true;
+    if (mode === "light") return false;
+    if (mode === "both") return darkScheme.matches;
+    if (mode === "unknown") return null;
+    const bodyTheme = document.body.getAttribute("data-theme");
+    if (bodyTheme === "dark") return true;
+    if (bodyTheme === "light") return false;
+    const rootTheme = document.documentElement.getAttribute("data-theme");
+    if (rootTheme === "dark") return true;
+    if (rootTheme === "light") return false;
+    if (document.documentElement.classList.contains("dark")) return true;
+    return darkScheme.matches;
+  };
+  const parseDirectOrLightDark = (expr: string): Rgba | null => {
+    const direct = parseAbsoluteRgba(expr);
+    if (direct) return direct;
+    const ld = LIGHT_DARK_EXPR_RE.exec(expr.trim());
+    if (!ld) return null;
+    const dark = bodyIsDark();
+    if (dark === null) return null;
+    return parseAbsoluteRgba((dark ? ld[2] : ld[1]) ?? "");
+  };
   const resolveColor = (css: string): Rgba => {
     if (!probe) return [1, 1, 1, 1];
+    const direct = parseDirectOrLightDark(css);
+    if (direct) return direct;
+    const varMatch = VAR_EXPR_RE.exec(css.trim())?.[1];
+    if (varMatch) {
+      const raw = getComputedStyle(document.body).getPropertyValue(varMatch).trim();
+      if (raw) {
+        const fast = parseDirectOrLightDark(raw);
+        if (fast) return fast;
+      }
+    }
     const fixed = ABSOLUTE.test(css) && !/currentcolor/i.test(css);
-    const known = fixed ? resolved.get(css) : undefined;
+    const known = fixed ? resolved.get(css) : frameResolved?.get(css);
     if (known) return [known[0], known[1], known[2], known[3]];
     const span = document.createElement("span");
     span.style.color = css;
@@ -2267,15 +2586,21 @@ function createEngine(): GlassEngine | null {
     document.body.appendChild(span);
     const computed = getComputedStyle(span).color;
     span.remove();
-    probe.clearRect(0, 0, 1, 1);
-    probe.fillStyle = computed;
-    probe.fillRect(0, 0, 1, 1);
-    const [r = 0, g = 0, b = 0, a = 0] = probe.getImageData(0, 0, 1, 1).data;
+    let out = parseAbsoluteRgba(computed);
+    if (!out) {
+      probe.clearRect(0, 0, 1, 1);
+      probe.fillStyle = computed;
+      probe.fillRect(0, 0, 1, 1);
+      const [r = 0, g = 0, b = 0, a = 0] = probe.getImageData(0, 0, 1, 1).data;
+      out = [r / 255, g / 255, b / 255, a / 255];
+    }
     if (fixed) {
       if (resolved.size > 400) resolved.clear();
-      resolved.set(css, [r / 255, g / 255, b / 255, a / 255]);
+      resolved.set(css, out);
+    } else if (frameResolved) {
+      frameResolved.set(css, out);
     }
-    return [r / 255, g / 255, b / 255, a / 255];
+    return [out[0], out[1], out[2], out[3]];
   };
 
   // Cursor light: shared, fades in on the first mouse move, out when the pointer leaves.
@@ -2842,25 +3167,10 @@ function createEngine(): GlassEngine | null {
     const changed = new Set<GlassView>();
     const regrouped = new Set<GlassView>();
     const melted = new Set<GlassView>();
-    const layerOf = (el: Element) =>
-      el.parentElement?.closest('[role="dialog"], [role="alertdialog"], [data-glass-host]') ?? null;
-    for (const a of pool) {
-      const layerA = layerOf(a.host);
-      const found: { b: Melt; gap: number; k: number; join: number }[] = [];
-      for (const b of pool) {
-        if (b === a || a.host.contains(b.host) || b.host.contains(a.host)) continue;
-        if (layerA !== layerOf(b.host)) continue;
-        const soft = cohesionSoftness(Math.min(a.rest, b.rest));
-        if (soft <= 0) continue;
-        const gap = Math.max(Math.abs(b.x - a.x) - a.hx - b.hx, Math.abs(b.y - a.y) - a.hy - b.hy);
-        // The bridge eases in as they near each other: none at `soft` apart, all of it at half that.
-        const k = soft * (1 - smooth(0.5, 1, gap / soft));
-        // Joined from the moment the bridge forms (half of `soft` apart), fully once it has some body
-        // (a quarter of `soft` apart); for the light, by as much as COHESION.light lets it run on.
-        if (k > 0.05)
-          found.push({ b, gap, k, join: (1 - smooth(soft / 4, soft / 2, gap)) * clamp(COHESION.light) });
-      }
-      found.sort((p, q) => p.gap - q.gap);
+    const matches = selectCohesionNeighbors(pool);
+    for (let i = 0; i < pool.length; i++) {
+      const a = pool[i]!;
+      const found = matches[i]!;
       const values: number[] = [];
       const hosts: Element[] = [];
       for (const { b, k, join } of found.slice(0, NEAR)) {
@@ -3131,6 +3441,7 @@ function createEngine(): GlassEngine | null {
     let picture: Mirrored | undefined;
     /** That picture shows something new: the rim goes over to it from this frame on (MIRROR.fade). */
     let begun = false;
+    let pendingProbe: Omit<GlanceProbe, "pbo" | "sync"> | null = null;
     /** The surroundings this view has, and how much of the new picture is in them on this frame (-1 = all of it, as ever). */
     let seen: Mirrored | undefined;
     let share = -1;
@@ -3139,7 +3450,10 @@ function createEngine(): GlassEngine | null {
       if (!a) {
         // What mixes two pictures is made with the first picture, as the glass comes in, and
         // not on the frame a neighbour first changes colour.
-        if (MIRROR.fade > 0) mixerOf();
+        if (MIRROR.fade > 0) {
+          mixerOf();
+          glanceDiffOf();
+        }
         mirrored.set(
           v,
           (a = {
@@ -3152,6 +3466,7 @@ function createEngine(): GlassEngine | null {
             dx: 0,
             dy: 0,
             glance: null,
+            probe: null,
             w: 0,
             h: 0,
             at: 0,
@@ -3165,6 +3480,7 @@ function createEngine(): GlassEngine | null {
         );
       }
       seen = a;
+      if (pollGlanceProbe(a)) fresh = false;
       const taken = a;
       const reach = clamp(
         f.height * MIRROR.reach,
@@ -3211,16 +3527,37 @@ function createEngine(): GlassEngine | null {
         if (a.since && now - a.since >= a.over) settle(a);
         const over = Math.max(0, f.live ? Math.min(MIRROR.fade, AROUND_EVERY) : MIRROR.fade);
         const same = a.pic.tex !== null && a.w === aw && a.h === ah && a.reach === reach;
-        const glanced = over > 0 ? glanceOf(around.canvas) : null;
-        if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
-          begun = true;
-          a.since = now;
-          a.over = over;
-          a.even = !!f.live;
-          a.dx = ((m.left - a.left) * AROUND_SCALE) / aw;
-          a.dy = (-(m.top - a.top) * AROUND_SCALE) / ah;
-        } else if (!same) a.since = 0;
-        a.glance = glanced;
+        const dx = ((m.left - a.left) * AROUND_SCALE) / aw;
+        const dy = (-(m.top - a.top) * AROUND_SCALE) / ah;
+        if (over > 0 && glanceDiffOf()) {
+          dropProbe(a);
+          if (same && mixerOf()) {
+            const redirect = a.since > 0;
+            if (!redirect) {
+              begun = true;
+              a.since = now;
+              a.over = over;
+              a.even = !!f.live;
+              a.dx = dx;
+              a.dy = dy;
+            }
+            pendingProbe = { redirect, staged: null, now, over, even: !!f.live, dx, dy };
+          } else if (!same) {
+            a.since = 0;
+          }
+          a.glance = null;
+        } else {
+          const glanced = over > 0 ? glanceOf(around.canvas) : null;
+          if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
+            begun = true;
+            a.since = now;
+            a.over = over;
+            a.even = !!f.live;
+            a.dx = dx;
+            a.dy = dy;
+          } else if (!same) a.since = 0;
+          a.glance = glanced;
+        }
         a.w = aw;
         a.h = ah;
         a.at = now;
@@ -3235,7 +3572,7 @@ function createEngine(): GlassEngine | null {
         fresh = false;
         const t = (now - a.since) / a.over;
         share = t >= 1 ? 1 : a.even ? t : 0.5 - 0.5 * Math.cos(Math.PI * t);
-        if (t < 1) turning.add(v);
+        if (t < 1 || a.probe) turning.add(v);
       }
       set(
         "uAroundBox",
@@ -3492,11 +3829,25 @@ function createEngine(): GlassEngine | null {
       [picture.pic, picture.was] = [picture.was, picture.pic];
       gl.activeTexture(gl.TEXTURE5);
       upload(picture.next, around.canvas, true);
+      if (pendingProbe && picture.was.tex && picture.next.tex) {
+        startGlanceProbe(picture, picture.was.tex, picture.next.tex, devW, devH, pendingProbe);
+      }
+    } else if (picture && pendingProbe?.redirect && picture.next.tex) {
+      const staged: Picture = { tex: null, w: 0, h: 0 };
+      gl.activeTexture(gl.TEXTURE5);
+      upload(staged, around.canvas, true);
+      if (
+        staged.tex &&
+        !startGlanceProbe(picture, picture.next.tex, staged.tex, devW, devH, { ...pendingProbe, staged })
+      ) {
+        applyRedirect(picture, staged, pendingProbe);
+        share = 0;
+      }
     } else if (picture) {
       gl.activeTexture(picture.since ? gl.TEXTURE5 : gl.TEXTURE2);
       upload(picture.since ? picture.next : picture.pic, around.canvas, true);
     }
-    if (seen?.since) {
+    if (seen?.since && !seen.probe?.redirect) {
       if (share >= 1) settle(seen);
       else mix(seen, share, devW, devH);
     }
@@ -3593,6 +3944,14 @@ function createEngine(): GlassEngine | null {
   const frame = (now: number) => {
     raf = 0;
     if (dead) return;
+    frameResolved = new Map();
+    try {
+      runFrame(now);
+    } finally {
+      frameResolved = null;
+    }
+  };
+  const runFrame = (now: number) => {
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
     last = now;
     const still = softwareGl || isReducedMotion(reduced);
@@ -4050,7 +4409,7 @@ function createEngine(): GlassEngine | null {
     attributeFilter: ["data-theme"],
     subtree: true,
   });
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", invalidateAll);
+  darkScheme.addEventListener("change", invalidateAll);
   // A radial bend scales with the viewport.
   window.addEventListener("resize", invalidateAll, { passive: true });
   glCanvas.addEventListener("webglcontextlost", () => {
@@ -4099,6 +4458,7 @@ function createEngine(): GlassEngine | null {
       }
       const a = mirrored.get(v);
       if (a) {
+        dropProbe(a);
         mirrored.delete(v);
         turning.delete(v);
         clearTimeout(a.timer);

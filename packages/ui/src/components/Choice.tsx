@@ -133,6 +133,7 @@ export function Checkbox({
     unit,
     cursorLight: true,
     disabled: Boolean(disabled),
+    deps: [state, invalid, className],
     step(dt, reduced) {
       const s = sim.current;
       const target = active ? 1 : 0;
@@ -324,6 +325,7 @@ export function SwitchControl({
     unit,
     cursorLight: true,
     disabled: Boolean(disabled),
+    deps: [on, invalid, className],
     step(dt, reduced) {
       const s = sim.current;
       const target = on ? 1 : 0;

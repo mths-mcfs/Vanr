@@ -8,24 +8,51 @@ import { useCallback, useEffect, useRef } from "react";
 import { useGlassEnabled } from "../index.ts";
 import type { GlassViewHandle, GlassViewSpec, GlassViewStats } from "./runtime.ts";
 
-let webgl2Available: boolean | null = null;
+let webgl2Probe: { getContext: typeof HTMLCanvasElement.prototype.getContext; ok: boolean } | null = null;
+const rootStyleListeners = new Set<() => void>();
+let rootStyleObserver: MutationObserver | null = null;
+
+function subscribeRootStyle(listener: () => void): () => void {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
+  rootStyleListeners.add(listener);
+  if (!rootStyleObserver) {
+    rootStyleObserver = new MutationObserver(() => rootStyleListeners.forEach((fn) => fn()));
+    rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+  }
+  return () => {
+    rootStyleListeners.delete(listener);
+    if (rootStyleListeners.size === 0) {
+      rootStyleObserver?.disconnect();
+      rootStyleObserver = null;
+    }
+  };
+}
 
 function supportsWebGL2(): boolean {
   if (typeof document === "undefined") return false;
-  if (webgl2Available !== null) return webgl2Available;
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  if (webgl2Probe && webgl2Probe.getContext === getContext) return webgl2Probe.ok;
+  let ok = false;
   try {
     const probe = document.createElement("canvas");
     const gl = probe.getContext("webgl2");
-    webgl2Available = gl !== null;
+    ok = gl !== null;
     gl?.getExtension("WEBGL_lose_context")?.loseContext();
   } catch {
-    webgl2Available = false;
+    ok = false;
   }
-  return webgl2Available;
+  webgl2Probe = { getContext, ok };
+  return ok;
 }
 
 export type UseGlassCanvasSpec = GlassViewSpec & {
   disabled?: boolean;
+  /**
+   * Reactive values read by `step`/`draw` that should trigger a repaint when they change
+   * (for example checked, indeterminate, or invalid state). Omitting `deps` repaints on
+   * every render so callers that do not declare dependencies stay safe.
+   */
+  deps?: readonly unknown[];
 };
 
 /**
@@ -44,6 +71,9 @@ export function useGlassCanvas(spec: UseGlassCanvasSpec) {
     const canvas = canvasRef.current;
     if (!canvas || effectiveDisabled || !supportsWebGL2()) return;
     let disposed = false;
+    const unsubscribeRootStyle = subscribeRootStyle(() => {
+      handle.current?.invalidate();
+    });
     // The renderer loads lazily: it is the control's own chunk, fetched when one is on the page.
     import("./runtime.ts")
       .then(({ getGlassRuntime }) => getGlassRuntime())
@@ -56,15 +86,38 @@ export function useGlassCanvas(spec: UseGlassCanvasSpec) {
       .catch(() => {});
     return () => {
       disposed = true;
+      unsubscribeRootStyle();
       handle.current?.dispose();
       handle.current = null;
     };
   }, [effectiveDisabled]);
 
-  // Any React render (new props, theme, size) repaints once.
+  const deps = spec.deps;
+  const depsVersion = useRef(0);
+  const prevDeps = useRef<readonly unknown[] | undefined>(undefined);
+  if (
+    !deps ||
+    !prevDeps.current ||
+    prevDeps.current.length !== deps.length ||
+    deps.some((d, i) => !Object.is(d, prevDeps.current![i]))
+  ) {
+    depsVersion.current += 1;
+    prevDeps.current = deps;
+  }
+
+  // Repaint when dimensions, options, or caller-declared reactive inputs change.
   useEffect(() => {
     handle.current?.invalidate();
-  });
+  }, [
+    spec.width,
+    spec.height,
+    spec.unit,
+    spec.fgUnderLens,
+    spec.cursorLight,
+    spec.alwaysRender,
+    effectiveDisabled,
+    depsVersion.current,
+  ]);
 
   const invalidate = useCallback(() => handle.current?.invalidate(), []);
   /** Running totals of GPU passes for this canvas (zero until the renderer is up). */
