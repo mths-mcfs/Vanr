@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { chunkText, parseQuery, snippetFor } from "./search-query";
+import { fold } from "./text";
 
 describe("kind operators", () => {
   test("English words pick the source kind with is: and type:", () => {
@@ -317,5 +318,79 @@ describe("smart Markdown and code chunking", () => {
     const snipText = `a${"😀".repeat(40)} target ${"🚀".repeat(40)}`;
     const snip = snippetFor(snipText, parseQuery("target"), 21);
     expect(hasLoneSurrogate(snip)).toBe(false);
+  });
+});
+
+describe("fold and snippetFor ASCII fast path + Unicode parity", () => {
+  const refFold = (s: string) =>
+    s
+      .normalize("NFD")
+      .replace(/\p{Diacritic}/gu, "")
+      .toLowerCase();
+
+  test("fold matches NFD + diacritic stripping across all ASCII code points and mixed Unicode strings", () => {
+    for (let c = 0; c < 128; c++) {
+      const ch = String.fromCharCode(c);
+      expect(fold(ch)).toBe(refFold(ch));
+    }
+    const samples = [
+      "",
+      "plain ascii",
+      "MixedCase ASCII 123!",
+      "code `inline` and x^2",
+      "Ação Rápida",
+      "cafe\u0301",
+      "😀 Café 🚀",
+      `${"Long ASCII ".repeat(20)}End`,
+      `${"Long `code` ^caret^ ".repeat(10)}End`,
+      `${"Texto português com acentuação ".repeat(10)}Fim`,
+    ];
+    for (const s of samples) {
+      expect(fold(s)).toBe(refFold(s));
+    }
+  });
+
+  test("snippetFor maps indices accurately across ASCII, backticks/carets, accented text, and surrogate pairs", () => {
+    const hasLoneSurrogate = (s: string) => {
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Pure ASCII text longer than snippet size.
+    const asciiText = `${"alpha beta gamma delta ".repeat(20)}TargetMatch ${"omega ".repeat(20)}`;
+    const asciiSnip = snippetFor(asciiText, parseQuery("targetmatch"), 80);
+    expect(asciiSnip).toContain("TargetMatch");
+    expect(asciiSnip.startsWith("…")).toBe(true);
+    expect(asciiSnip.endsWith("…")).toBe(true);
+
+    // ASCII text with many backticks and carets (which fold to length 0).
+    const codeText = `${"```code^2``` ".repeat(40)}TargetCode ${"trailing ".repeat(20)}`;
+    const codeSnip = snippetFor(codeText, parseQuery("targetcode"), 80);
+    expect(codeSnip).toContain("TargetCode");
+
+    // Precomposed and decomposed accented text (NFD changes code-unit length for combining marks).
+    const accentedText = `${"Ação rápida e cafe\u0301 com revisão ".repeat(15)}Orçamento ${"final ".repeat(20)}`;
+    const accentedSnip = snippetFor(accentedText, parseQuery("orcamento"), 80);
+    expect(accentedSnip).toContain("Orçamento");
+
+    // Characters whose NFD decomposition expands code-unit length (Arabic alef madda آ -> ا + combining madda).
+    const expandingText = `${"آ ".repeat(150)}NeedleWord ${"after ".repeat(30)}`;
+    const expandingSnip = snippetFor(expandingText, parseQuery("needleword"), 80);
+    expect(expandingSnip).toContain("NeedleWord");
+
+    // Surrogate pairs mixed with accented text around match and slice boundaries.
+    const emojiAccented = `${"🚀 Ação 😀 cafe\u0301 ".repeat(25)}Encontrado ${"🎉 fim ".repeat(25)}`;
+    const emojiSnip = snippetFor(emojiAccented, parseQuery("encontrado"), 61);
+    expect(emojiSnip).toContain("Encontrado");
+    expect(hasLoneSurrogate(emojiSnip)).toBe(false);
   });
 });
