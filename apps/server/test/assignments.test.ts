@@ -578,6 +578,267 @@ describe("who sees and does what", () => {
   );
 
   test(
+    "GET /assignments matches GET /assignments/:id across owner, admin, member and departed private-channel participant",
+    async () => {
+      const t = await team();
+      const base = `${ws(t.workspaceId)}/assignments`;
+      const runner = await claudeRunner(t.ana, t.workspaceId);
+      try {
+        // Agent inherits Ana's runner; only owners permitted to use that runner inherit it.
+        await server.deps.db
+          .update(schema.agents)
+          .set({ environmentId: runner.runnerId })
+          .where(eq(schema.agents.id, t.agentId));
+
+        const priv = await seedChannel(server, t.workspaceId, {
+          name: `listpriv${n}`,
+          visibility: "private",
+          members: [t.ana, t.beto],
+        });
+        await server.deps.db
+          .insert(schema.channelMemberships)
+          .values({ channelId: priv, memberType: "agent", memberId: t.agentId });
+
+        // a1 (t.assignmentId in #general): owned by Ana, Beto decides, Caio requests join, pending items + spend + jobs.
+        await call(t.ana, "PATCH", `${t.path}/participants/${t.beto.user.id}`, { role: "decide" });
+        await call(t.caio, "POST", `${t.path}/join-requests`);
+        await server.deps.db.insert(assignmentDecisions).values([
+          {
+            id: newId("adec"),
+            assignmentId: t.assignmentId,
+            question: "Which deploy target?",
+            options: ["staging", "prod"],
+            status: "pending",
+            blocking: true,
+          },
+          {
+            id: newId("adec"),
+            assignmentId: t.assignmentId,
+            question: "Provisional?",
+            options: ["yes", "no"],
+            status: "provisional",
+            blocking: false,
+          },
+        ]);
+        await server.deps.db.insert(assignmentReviews).values({
+          id: newId("arev"),
+          assignmentId: t.assignmentId,
+          title: "PR review",
+          summary: "Check diff",
+          status: "pending",
+        });
+        await server.deps.db.insert(assignmentCommands).values({
+          id: newId("acmd"),
+          assignmentId: t.assignmentId,
+          command: "bun test",
+          tool: "shell",
+          state: "pending",
+        });
+        await server.deps.db.insert(schema.assignmentSubmissions).values({
+          id: newId("asub"),
+          assignmentId: t.assignmentId,
+          note: "Ready",
+          checklist: [],
+          status: "pending",
+        });
+        await server.deps.db.insert(assignmentPlanItems).values({
+          assignmentId: t.assignmentId,
+          id: "p1",
+          ord: 0,
+          title: "Blocked item",
+          status: "blocked_on_you",
+          createdBy: { type: "person", id: t.ana.user.id },
+          updatedBy: { type: "person", id: t.ana.user.id },
+        });
+        await server.deps.db.insert(runnerJobs).values([
+          {
+            id: newId("job"),
+            workspaceId: t.workspaceId,
+            runnerId: runner.runnerId,
+            agentId: t.agentId,
+            assignmentId: t.assignmentId,
+            executor: "claude_code",
+            title: "Finished job",
+            prompt: "x",
+            status: "done",
+            startedAt: new Date(Date.now() - 120_000),
+            endedAt: new Date(Date.now() - 60_000),
+            lastSignalAt: new Date(Date.now() - 55_000),
+            usage: {
+              model: "claude-sonnet-4-6",
+              inputTokens: 1000,
+              cachedTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 250,
+              costUsd: 0,
+            },
+          },
+          {
+            id: newId("job"),
+            workspaceId: t.workspaceId,
+            runnerId: runner.runnerId,
+            agentId: t.agentId,
+            assignmentId: t.assignmentId,
+            executor: "claude_code",
+            title: "Unmeasured job",
+            prompt: "y",
+            status: "failed",
+            startedAt: new Date(Date.now() - 40_000),
+            endedAt: new Date(Date.now() - 10_000),
+            usage: null,
+          },
+        ]);
+        await server.deps.db.insert(schema.assignmentWork).values({
+          id: newId("awk"),
+          assignmentId: t.assignmentId,
+          itemId: "p1",
+          n: 1,
+          kind: "task",
+        });
+        await server.deps.db.insert(schema.budgetCounters).values({
+          scope: `assignment:${t.assignmentId}`,
+          period: "total",
+          workspaceId: t.workspaceId,
+          spentMicros: 456_789,
+        });
+        const [ev] = await server.deps.db
+          .insert(schema.assignmentEvents)
+          .values({
+            assignmentId: t.assignmentId,
+            kind: "started",
+            actor: { type: "person", id: t.ana.user.id },
+          })
+          .returning({ seq: schema.assignmentEvents.seq });
+        if (ev) {
+          await server.deps.db
+            .insert(schema.assignmentSeen)
+            .values({ assignmentId: t.assignmentId, userId: t.ana.user.id, seq: ev.seq });
+        }
+
+        // a2 (private): owned by Ana, Beto decides, then Beto leaves private channel -> Beto must lose access.
+        const a2 = (
+          await call(t.ana, "POST", base, {
+            agentId: t.agentId,
+            channelId: priv,
+            goal: "Secret channel task",
+          })
+        ).body;
+        await call(t.ana, "PATCH", `${base}/${a2.id}/participants/${t.beto.user.id}`, { role: "decide" });
+
+        // a3 (private): owned by Beto, explicit runner not set -> does NOT inherit Ana's runner; survives channel leave.
+        const a3 = (
+          await call(t.beto, "POST", base, {
+            agentId: t.agentId,
+            channelId: priv,
+            goal: "Beto owned private task",
+          })
+        ).body;
+
+        // a4 (#general): paused at ceiling ONLY -> waitingFor is true ONLY for owner (Ana), not decide (Beto) or admin (Dora).
+        const a4 = (
+          await call(t.ana, "POST", base, {
+            agentId: t.agentId,
+            channelId: t.general,
+            goal: "Paused at budget ceiling",
+          })
+        ).body;
+        await call(t.ana, "PATCH", `${base}/${a4.id}/participants/${t.beto.user.id}`, { role: "decide" });
+        await server.deps.db
+          .update(assignments)
+          .set({ status: "paused", ceiling: "usd" })
+          .where(eq(assignments.id, a4.id));
+
+        // a5 (#general): closed assignment.
+        const a5 = (
+          await call(t.ana, "POST", base, {
+            agentId: t.agentId,
+            channelId: t.general,
+            goal: "Already closed item",
+          })
+        ).body;
+        await server.deps.db
+          .update(assignments)
+          .set({ status: "done", outcome: "done", closedAt: new Date() })
+          .where(eq(assignments.id, a5.id));
+
+        // Beto leaves priv: loses a2 (participant), keeps a3 (owner passes before channel check).
+        await server.deps.db
+          .delete(schema.channelMemberships)
+          .where(
+            and(
+              eq(schema.channelMemberships.channelId, priv),
+              eq(schema.channelMemberships.memberId, t.beto.user.id),
+            ),
+          );
+
+        for (const viewer of [t.ana, t.dora, t.beto, t.caio]) {
+          const list = await call(viewer, "GET", `${base}?limit=50`);
+          expect(list.status).toBe(200);
+          for (const item of list.body.assignments as { id: string }[]) {
+            const single = await call(viewer, "GET", `${base}/${item.id}`);
+            expect(single.status).toBe(200);
+            expect(item).toEqual(single.body);
+          }
+        }
+
+        const anaList = (await call(t.ana, "GET", `${base}?limit=50`)).body;
+        const doraList = (await call(t.dora, "GET", `${base}?limit=50`)).body;
+        const betoList = (await call(t.beto, "GET", `${base}?limit=50`)).body;
+        const caioList = (await call(t.caio, "GET", `${base}?limit=50`)).body;
+
+        // Visibility: Beto lost a2 on leaving priv, but kept a3 because owner passes before channel read.
+        const idsOf = (body: { assignments: { id: string }[] }) => body.assignments.map((a) => a.id);
+        expect(idsOf(betoList)).not.toContain(a2.id);
+        expect(idsOf(betoList)).toContain(a3.id);
+        expect(idsOf(doraList)).not.toContain(a2.id);
+        expect(idsOf(doraList)).not.toContain(a3.id);
+        expect(idsOf(anaList)).toContain(a2.id);
+
+        // Runner inheritance: Ana's a1 inherits Ana's runner; Beto's a3 cannot inherit Ana's runner.
+        const betoA3 = betoList.assignments.find((a: { id: string }) => a.id === a3.id);
+        expect(betoA3.role).toBe("owner");
+        expect(betoA3.runner).toBeNull();
+        const anaA1 = anaList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
+        expect(anaA1.runner?.id).toBe(runner.runnerId);
+
+        // Permissions: view_usage (dollars/jobTokens) and configure (joinRequests).
+        const betoA1 = betoList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
+        const doraA1 = doraList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
+        const caioA1 = caioList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
+        expect(anaA1.usage).toMatchObject({ dollars: 0.4568, jobTokens: 1250, steps: 1, unmeasuredJobs: 1 });
+        expect(doraA1.usage).toMatchObject({ dollars: 0.4568, jobTokens: 1250, steps: 1, unmeasuredJobs: 1 });
+        expect(betoA1.usage).toMatchObject({ dollars: null, jobTokens: null, steps: 1, unmeasuredJobs: 1 });
+        expect(anaA1.pending.joinRequests).toBe(1);
+        expect(doraA1.pending.joinRequests).toBe(1);
+        expect(betoA1.pending.joinRequests).toBe(0);
+        expect(caioA1.pending.joinRequests).toBe(0);
+        expect(caioA1.pendingJoin).toBe(true);
+        expect(anaA1.pendingQuestion).toBe("Which deploy target?");
+
+        // Paused ceiling waits ONLY on owner (Ana), not on decide participant (Beto) or admin (Dora).
+        const anaBlocked = (await call(t.ana, "GET", `${base}?status=blocked_on_you`)).body;
+        const betoBlocked = (await call(t.beto, "GET", `${base}?status=blocked_on_you`)).body;
+        const doraBlocked = (await call(t.dora, "GET", `${base}?status=blocked_on_you`)).body;
+        expect(idsOf(anaBlocked)).toContain(a4.id);
+        expect(idsOf(betoBlocked)).not.toContain(a4.id);
+        expect(idsOf(doraBlocked)).not.toContain(a4.id);
+        // Admin Dora still waits on a1 because of Caio's pending join request.
+        expect(idsOf(doraBlocked)).toEqual([t.assignmentId]);
+
+        // Counts are computed on visible set BEFORE text/status/limit, AFTER channelId filter.
+        const filtered = (await call(t.ana, "GET", `${base}?status=closed&q=closed&limit=1`)).body;
+        expect(idsOf(filtered)).toEqual([a5.id]);
+        expect(filtered.counts).toEqual(anaList.counts);
+        const byChannel = (await call(t.ana, "GET", `${base}?channelId=${t.general}`)).body;
+        expect(byChannel.counts).toEqual({ active: 2, blockedOnYou: 2, closed: 1 });
+      } finally {
+        await runner.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "create checks the workspace: another workspace's agent, channel or runner is a 404; the agent must be in the channel",
     async () => {
       const t = await team();

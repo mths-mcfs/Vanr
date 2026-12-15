@@ -36,9 +36,9 @@ import {
   assignmentInWorkspace,
   assignmentOfThread,
   isClosed,
+  listAssignments,
   moveAssignment,
   nameMap,
-  OPEN_STATUSES,
   personSays,
   publishAssignment,
   requireOpen,
@@ -50,8 +50,6 @@ import {
   toReview,
   toSubmission,
   viewAssignment,
-  visibleAssignments,
-  waitingFor,
 } from "../assignments/core";
 import {
   cancelJobs,
@@ -232,27 +230,7 @@ export function registerAssignments(app: Hono<AppEnv>) {
         limit: z.coerce.number().int().min(1).max(200).default(50),
       }),
     );
-    const all = await visibleAssignments(deps, me, { channelId: q.channelId, agentId: q.agentId });
-    const waiting = new Set<string>();
-    for (const r of all) if (await waitingFor(deps.db, me, r)) waiting.add(r.id);
-    const text = q.q?.trim().toLowerCase();
-    const filtered = all.filter((r) => {
-      if (q.status === "open" && isClosed(r)) return false;
-      if (q.status === "closed" && !isClosed(r)) return false;
-      if (q.status === "blocked_on_you" && !waiting.has(r.id)) return false;
-      if (text && !`${r.title}\n${r.goal}`.toLowerCase().includes(text)) return false;
-      return true;
-    });
-    const out = [];
-    for (const r of filtered.slice(0, q.limit)) out.push(await toAssignment(deps, r, me));
-    return c.json({
-      assignments: out,
-      counts: {
-        active: all.filter((r) => (OPEN_STATUSES as readonly string[]).includes(r.status)).length,
-        blockedOnYou: waiting.size,
-        closed: all.filter(isClosed).length,
-      },
-    });
+    return c.json(await listAssignments(deps, me, q));
   });
 
   app.get(`${WORKSPACE}/assignments/eligible-agents`, async (c) => {
