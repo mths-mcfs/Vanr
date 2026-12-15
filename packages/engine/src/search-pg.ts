@@ -86,6 +86,8 @@ const LEG_LIMIT = 150;
 const RRF_K = 60;
 /** Vector work stuck for longer than this goes back to the queue (a process that died). */
 const EMBED_STALE_MS = 10 * 60_000;
+/** Max rows per multi-row INSERT (500 * 27 params = 13,500, well below Postgres's 65,535 bind limit). */
+const INSERT_BATCH = 500;
 
 // biome-ignore lint/suspicious/noExplicitAny: the row shape is the one of the SELECT right below
 type Row = Record<string, any>;
@@ -183,6 +185,26 @@ const rowFacts = (r: Row, activeModel: string | null) =>
   });
 
 const hashText = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 32);
+
+function prepareChunk(raw: ChunkInput, embed: boolean, activeKey: string | null) {
+  const c = { ...raw, title: storable(raw.title), text: storable(raw.text) };
+  const hash = hashText(`${c.title}\n${c.text}`);
+  const facts = chunkFacts({
+    ...c,
+    hash,
+    authorId: c.authorId ?? null,
+    page: c.page ?? null,
+    has: c.facets?.has ?? [],
+    is: c.facets?.is ?? [],
+    mentions: c.facets?.mentions ?? [],
+    untrusted: c.untrusted ?? null,
+    createdAt: new Date(c.createdAt ?? c.updatedAt),
+    updatedAt: new Date(c.updatedAt),
+    embed,
+    embedModel: embed ? activeKey : null,
+  });
+  return { c, hash, embed, facts };
+}
 
 /** Postgres text cannot hold NUL: a stored value never has one, so text loses it before it is stored. */
 const NUL = "\u0000";
@@ -283,17 +305,28 @@ export class PgSearchIndex implements SearchIndex {
     return !!this.opts.embedder && (await this.ensureVector());
   }
 
-  private async canEmbed(scopeKind: string, channelId: string | null): Promise<boolean> {
+  private async canEmbed(
+    scopeKind: string,
+    channelId: string | null,
+    isPublicChannel: (channelId: string) => Promise<boolean> = (id) => this.opts.access.isPublicChannel(id),
+  ): Promise<boolean> {
     const embedder = this.opts.embedder;
     if (!embedder) return false;
     if (embedder.isLocal) return true;
     if (scopeKind === "workspace") return true;
-    if (scopeKind === "channel" && channelId) return this.opts.access.isPublicChannel(channelId);
+    if (scopeKind === "channel" && channelId) return isPublicChannel(channelId);
     return false;
   }
 
-  private async eligible(c: ChunkInput): Promise<boolean> {
-    return this.canEmbed(c.scope.kind, c.scope.kind === "channel" ? c.scope.channelId : null);
+  private async eligible(
+    c: ChunkInput,
+    isPublicChannel?: (channelId: string) => Promise<boolean>,
+  ): Promise<boolean> {
+    return this.canEmbed(
+      c.scope.kind,
+      c.scope.kind === "channel" ? c.scope.channelId : null,
+      isPublicChannel,
+    );
   }
 
   async upsert(source: SourceRef, chunks: readonly ChunkInput[]): Promise<void> {
@@ -302,27 +335,17 @@ export class PgSearchIndex implements SearchIndex {
     const adoptLegacyVoyage = Boolean(
       vector && this.opts.embedder && !this.opts.embedder.isLocal && this.opts.embedder.model === "voyage-4",
     );
+    const channelPublic = new Map<string, Promise<boolean>>();
+    const isPublicChannel = (channelId: string) => {
+      let pending = channelPublic.get(channelId);
+      if (!pending) {
+        pending = this.opts.access.isPublicChannel(channelId);
+        channelPublic.set(channelId, pending);
+      }
+      return pending;
+    };
     const prepared = await Promise.all(
-      chunks.map(async (raw) => {
-        const c = { ...raw, title: storable(raw.title), text: storable(raw.text) };
-        const hash = hashText(`${c.title}\n${c.text}`);
-        const embed = await this.eligible(c);
-        const facts = chunkFacts({
-          ...c,
-          hash,
-          authorId: c.authorId ?? null,
-          page: c.page ?? null,
-          has: c.facets?.has ?? [],
-          is: c.facets?.is ?? [],
-          mentions: c.facets?.mentions ?? [],
-          untrusted: c.untrusted ?? null,
-          createdAt: new Date(c.createdAt ?? c.updatedAt),
-          updatedAt: new Date(c.updatedAt),
-          embed,
-          embedModel: embed ? activeKey : null,
-        });
-        return { c, hash, embed, facts };
-      }),
+      chunks.map(async (raw) => prepareChunk(raw, await this.eligible(raw, isPublicChannel), activeKey)),
     );
     await this.db.transaction(async (tx) => {
       // Coordinate complete replacements, even when the source has no rows yet.
@@ -359,27 +382,105 @@ export class PgSearchIndex implements SearchIndex {
       await tx.execute(
         sql`delete from search_chunks where source_kind = ${source.kind} and source_id = ${source.id}`,
       );
-      for (const { c, hash, embed } of prepared) {
-        const titleFold = fold(c.title);
-        const titleWords = words(c.title).join(" ");
-        const textWords = words(c.text).join(" ");
-        const kept = embed && vector ? keep.get(hash) : undefined;
-        const state = !embed ? "none" : kept ? "done" : "pending";
-        const created = new Date(c.createdAt ?? c.updatedAt);
-        await tx.execute(sql`
-          insert into search_chunks (workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
-            scope_kind, channel_id, principals, author_id, page, has, is_facets, mentions, untrusted, created_at, updated_at,
-            embed_state, text_hash${vector ? sql`, embedding, embedding_model` : sql``})
-          values (${c.workspaceId}, ${source.kind}, ${source.id}, ${c.ordinal}, ${c.title}, ${titleFold}, ${c.text},
+      for (let i = 0; i < prepared.length; i += INSERT_BATCH) {
+        const values = prepared.slice(i, i + INSERT_BATCH).map(({ c, hash, embed }) => {
+          const titleFold = fold(c.title);
+          const titleWords = words(c.title).join(" ");
+          const textWords = words(c.text).join(" ");
+          const kept = embed && vector ? keep.get(hash) : undefined;
+          const state = !embed ? "none" : kept ? "done" : "pending";
+          const created = new Date(c.createdAt ?? c.updatedAt);
+          return sql`(${c.workspaceId}, ${source.kind}, ${source.id}, ${c.ordinal}, ${c.title}, ${titleFold}, ${c.text},
             setweight(to_tsvector('simple', ${titleWords}), 'A') || to_tsvector('simple', ${textWords})
               || setweight(to_tsvector('portuguese', ${titleWords}), 'B') || setweight(to_tsvector('portuguese', ${textWords}), 'C'),
             ${c.url}, ${c.scope.kind}, ${c.scope.kind === "channel" ? c.scope.channelId : null},
             ${textArray(c.scope.kind === "private" ? c.scope.principals : c.scope.kind === "channel" ? (c.scope.also ?? []) : [])}, ${c.authorId ?? null}, ${c.page ?? null},
             ${textArray(c.facets?.has ?? [])}, ${textArray(c.facets?.is ?? [])}, ${textArray(c.facets?.mentions ?? [])},
             ${c.untrusted ?? null}, ${created.toISOString()}, ${new Date(c.updatedAt).toISOString()}, ${state}, ${hash}
-            ${vector ? sql`, ${kept ?? null}::halfvec, ${kept ? activeKey : null}` : sql``})`);
+            ${vector ? sql`, ${kept ?? null}::halfvec, ${kept ? activeKey : null}` : sql``})`;
+        });
+        await tx.execute(sql`
+          insert into search_chunks (workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
+            scope_kind, channel_id, principals, author_id, page, has, is_facets, mentions, untrusted, created_at, updated_at,
+            embed_state, text_hash${vector ? sql`, embedding, embedding_model` : sql``})
+          values ${sql.join(values, sql`, `)}`);
       }
     });
+  }
+
+  /**
+   * Returns the IDs from `sources` whose stored `search_chunks` do not match `chunks` (exact same facts
+   * comparison as `upsert`, batched over the page in O(1) queries).
+   */
+  async staleSources(
+    kind: SourceKind,
+    sources: readonly { id: string; chunks: readonly ChunkInput[] }[],
+  ): Promise<string[]> {
+    if (!sources.length) return [];
+    const vector = await this.vectorOn();
+    const embedder = this.opts.embedder;
+    const activeKey = vector && embedder ? embedderStorageKey(embedder) : null;
+    const publicChannels = new Set<string>();
+    if (embedder && !embedder.isLocal) {
+      const channelIds = [
+        ...new Set(
+          sources.flatMap((s) =>
+            s.chunks.flatMap((c) => (c.scope.kind === "channel" ? [c.scope.channelId] : [])),
+          ),
+        ),
+      ];
+      if (channelIds.length) {
+        if (this.opts.access.publicChannelSql) {
+          const rows = rowsOf(
+            await this.db.execute(sql`
+              select cid as id
+              from unnest(${textArray(channelIds)}) as cid
+              where ${this.opts.access.publicChannelSql(sql`cid`)}`),
+          );
+          for (const r of rows) publicChannels.add(String(r.id));
+        } else {
+          await Promise.all(
+            channelIds.map(async (cid) => {
+              if (await this.opts.access.isPublicChannel(cid)) publicChannels.add(cid);
+            }),
+          );
+        }
+      }
+    }
+    const isEligible = (c: ChunkInput): boolean => {
+      if (!embedder) return false;
+      if (embedder.isLocal) return true;
+      if (c.scope.kind === "workspace") return true;
+      if (c.scope.kind === "channel") return publicChannels.has(c.scope.channelId);
+      return false;
+    };
+    const ids = sources.map((s) => s.id);
+    const current = rowsOf(
+      await this.db.execute(sql`
+        select source_id, workspace_id, ordinal, title, text_hash, url, scope_kind, channel_id, principals,
+          author_id, page, has, is_facets, mentions, untrusted, created_at, updated_at, embed_state
+          ${vector ? sql`, embedding_model` : sql``}
+        from search_chunks
+        where source_kind = ${kind} and source_id = any(${textArray(ids)})
+        order by source_id, ordinal`),
+    );
+    const storedById = new Map<string, string[]>();
+    for (const r of current) {
+      const id = String(r.source_id);
+      const facts = rowFacts(r, activeKey);
+      const list = storedById.get(id);
+      if (list) list.push(facts);
+      else storedById.set(id, [facts]);
+    }
+    const stale: string[] = [];
+    for (const { id, chunks } of sources) {
+      const wanted = chunks.map((raw) => prepareChunk(raw, isEligible(raw), activeKey).facts).sort();
+      const stored = (storedById.get(id) ?? []).sort();
+      if (wanted.length !== stored.length || !wanted.every((f, i) => f === stored[i])) {
+        stale.push(id);
+      }
+    }
+    return stale;
   }
 
   async remove(source: SourceRef): Promise<void> {
