@@ -2,7 +2,7 @@
 // trash (P0-09), the zip vault (P0-10) and the search through seam 5.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPropDef } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import type { Viewer } from "@vanr/engine/search";
 import { resolveTarget } from "@vanr/engine/wiki/links";
 import { VAULT_ATTACHMENTS, VAULT_NOTES } from "@vanr/engine/wiki/vault-fixture";
@@ -14,7 +14,21 @@ import { HttpError } from "../src/http";
 import { postMessage } from "../src/messages";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
-import { MAX_BODY, memberLock, pageBySlug, pageLock, purgeWikiTrash, savePage } from "../src/wiki";
+import {
+  EXCERPT_PREFIX_LEN,
+  excerptFromPrefix,
+  excerptOf,
+  listPageNodes,
+  listPageSummaries,
+  MAX_BODY,
+  memberLock,
+  pageBySlug,
+  pageLock,
+  purgeWikiTrash,
+  requireDeleter,
+  savePage,
+  wikiRead,
+} from "../src/wiki";
 import { MAX_LINKS } from "../src/wiki-links";
 import { wikiMarkdown } from "../src/wiki-md";
 import { exportVault, VAULT_LIMITS } from "../src/wiki-vault";
@@ -1993,4 +2007,438 @@ describe("links that resolve through folders and alternate titles, and the renam
     });
     expect((await a.getWikiPagePanel(workspaceId, source.slug)).outgoing[0]?.page?.slug).toBe(alias.slug);
   });
+});
+
+function countSql<T>(db: Db, fn: () => Promise<T>): Promise<{ result: T; queries: number }> {
+  const client = (
+    db as unknown as {
+      $client: {
+        query: (...args: unknown[]) => unknown;
+        transaction: (
+          cb: (tx: { query: (...args: unknown[]) => unknown }) => Promise<unknown>,
+        ) => Promise<unknown>;
+      };
+    }
+  ).$client;
+  const origQuery = client.query.bind(client);
+  const origTx = client.transaction.bind(client);
+  let queries = 0;
+  client.query = ((...args: unknown[]) => {
+    queries++;
+    return origQuery(...args);
+  }) as typeof client.query;
+  client.transaction = ((cb) =>
+    origTx((tx) => {
+      const origTxQuery = tx.query.bind(tx);
+      tx.query = ((...args: unknown[]) => {
+        queries++;
+        return origTxQuery(...args);
+      }) as typeof tx.query;
+      return cb(tx);
+    })) as typeof client.transaction;
+  return fn().then(
+    (result) => {
+      client.query = origQuery;
+      client.transaction = origTx;
+      return { result, queries };
+    },
+    (err) => {
+      client.query = origQuery;
+      client.transaction = origTx;
+      throw err;
+    },
+  );
+}
+
+describe("wiki read-path projections and batching (W3A-12)", () => {
+  test(
+    "excerptFromPrefix and listPageSummaries match excerptOf byte-for-byte on unclosed fences, comments, long aliases, and boundary lengths",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const cases: { title: string; body: string; expectFallback: boolean }[] = [
+        {
+          title: "Unclosed fence",
+          body: `Intro before fence\n\`\`\`ts\n${"const x = 1;\n".repeat(200)}\`\`\`\nAfter code block`,
+          expectFallback: true,
+        },
+        {
+          title: "Unclosed comment",
+          body: `Lead %%${"hidden comment ".repeat(180)}%% visible tail`,
+          expectFallback: true,
+        },
+        {
+          title: "Long link alias across boundary",
+          body: `Start [[TargetPage|${"a".repeat(EXCERPT_PREFIX_LEN + 200)}]] end`,
+          expectFallback: true,
+        },
+        {
+          title: "Embed heading across boundary",
+          body: `Start ![[EmbedTarget#${"h".repeat(EXCERPT_PREFIX_LEN + 100)}]] tail`,
+          expectFallback: true,
+        },
+        {
+          title: "Markup-heavy prefix under 160 chars",
+          body: `${"#".repeat(EXCERPT_PREFIX_LEN - 20)} short text ${"more text ".repeat(40)}`,
+          expectFallback: true,
+        },
+        {
+          title: "Exact 160 chars plus trailing spaces past boundary (no ellipsis)",
+          body: `${" ".repeat(EXCERPT_PREFIX_LEN - 160)}${"a".repeat(160)}${" ".repeat(50)}`,
+          expectFallback: true,
+        },
+        {
+          title: "Exact 160 chars plus one letter past boundary (with ellipsis)",
+          body: `${" ".repeat(EXCERPT_PREFIX_LEN - 160)}${"a".repeat(160)}${" ".repeat(49)}z`,
+          expectFallback: true,
+        },
+        {
+          title: "Normal long prose (fast path, no fallback)",
+          body: `${"Plain documentation sentence without unclosed blocks. ".repeat(60)}`,
+          expectFallback: false,
+        },
+        {
+          title: "Trailing backticks at boundary after 200 plain chars",
+          body: `${"word ".repeat(50)}${" ".repeat(EXCERPT_PREFIX_LEN - 251)}\`\`\`code\`\`\``,
+          expectFallback: false,
+        },
+        {
+          title: "Astral emoji body under 2048 code points",
+          body: `${"🚀".repeat(1200)} tail`,
+          expectFallback: false,
+        },
+      ];
+
+      for (const c of cases) {
+        if ([...c.body].length > EXCERPT_PREFIX_LEN) {
+          const prefix = [...c.body].slice(0, EXCERPT_PREFIX_LEN + 1).join("");
+          const fast = excerptFromPrefix(prefix);
+          if (c.expectFallback) {
+            expect(fast).toBeNull();
+          } else {
+            expect(fast).toBe(excerptOf(c.body));
+          }
+        }
+        await ana.api.wiki.createWikiPage(workspaceId, { title: c.title, body: c.body });
+      }
+
+      // Track snapshot transactions: prefix read + fallback full-body read MUST share one snapshot.
+      const origSnapshot = wikiRead.snapshot;
+      let snapshots = 0;
+      wikiRead.snapshot = ((db, fn) => {
+        snapshots++;
+        return origSnapshot(db, fn);
+      }) as typeof wikiRead.snapshot;
+      let summaries: Awaited<ReturnType<typeof listPageSummaries>>;
+      try {
+        summaries = await listPageSummaries(server.deps.db, { workspaceId, userId: ana.user.id });
+      } finally {
+        wikiRead.snapshot = origSnapshot;
+      }
+      expect(snapshots).toBe(1);
+
+      const byTitle = new Map(summaries.map((s) => [s.title, s.excerpt]));
+      for (const c of cases) {
+        expect(byTitle.get(c.title)).toBe(excerptOf(c.body));
+      }
+
+      // Deterministic fuzz across boundary-crossing tokens.
+      const tokens = [
+        "```",
+        "``",
+        "`",
+        "%%",
+        "%",
+        "[[",
+        "![[",
+        "![",
+        "[",
+        "!",
+        "]]",
+        "]",
+        "|",
+        "#",
+        "alpha ",
+        "beta ",
+        "   ",
+        "🚀",
+      ];
+      let seed = 0x51a7c3d1;
+      const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      for (let t = 0; t < 200; t++) {
+        let body = "";
+        while (body.length < EXCERPT_PREFIX_LEN + 200) {
+          body += tokens[next() % tokens.length];
+        }
+        const prefix = [...body].slice(0, EXCERPT_PREFIX_LEN + 1).join("");
+        const fast = excerptFromPrefix(prefix);
+        const resolved = fast ?? excerptOf(body);
+        expect(resolved).toBe(excerptOf(body));
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "GET /wiki/graph projects nodes and executes O(1) SQL queries",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const p1 = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Root",
+        body: "Links to [[Mid]]",
+      });
+      const p2 = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Mid",
+        body: "Links to [[Leaf]]",
+      });
+      const p3 = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Leaf",
+        body: "End",
+      });
+
+      const local = await ana.api.wiki.getWikiGraph(workspaceId, { pageId: p1.slug, depth: 1 });
+      expect(local.nodes.map((n) => n.slug).sort()).toEqual([p1.slug, p2.slug].sort());
+      expect(local.edges).toEqual([{ from: p1.slug, to: p2.slug }]);
+
+      const deeper = await ana.api.wiki.getWikiGraph(workspaceId, { pageId: p1.slug, depth: 2 });
+      expect(deeper.nodes.map((n) => n.slug).sort()).toEqual([p1.slug, p2.slug, p3.slug].sort());
+
+      const { result: nodes, queries } = await countSql(server.deps.db, () =>
+        listPageNodes(server.deps.db, { workspaceId, userId: ana.user.id }),
+      );
+      expect(nodes).toHaveLength(3);
+      expect(queries).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "GET /wiki/trash batches canPurge in O(1) SQL and matches requireDeleter across drafts, locks, and sectors",
+    async () => {
+      const { workspaceId, ana, beto } = await team();
+      const now = new Date();
+
+      // Two sectors: Beto is lead of secLead, member of secMember.
+      const secLead = "sec_trash_lead";
+      const secMember = "sec_trash_member";
+      await server.deps.db.insert(schema.sectors).values([
+        {
+          id: secLead,
+          workspaceId,
+          name: "Lead Sector",
+          slug: "lead-sector",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: secMember,
+          workspaceId,
+          name: "Member Sector",
+          slug: "member-sector",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      await server.deps.db.insert(schema.sectorMembers).values([
+        { workspaceId, sectorId: secLead, userId: beto.user.id, role: "lead", createdAt: now },
+        { workspaceId, sectorId: secMember, userId: beto.user.id, role: "member", createdAt: now },
+      ]);
+
+      const fixtures: {
+        id: string;
+        slug: string;
+        title: string;
+        creatorId: string;
+        locked: boolean;
+        docStatus: "draft" | "official" | "archived";
+        sectorId: string | null;
+      }[] = [
+        {
+          id: "wiki_tr_ana_draft",
+          slug: "tr-ana-draft",
+          title: "Ana Draft",
+          creatorId: ana.user.id,
+          locked: false,
+          docStatus: "draft",
+          sectorId: null,
+        },
+        {
+          id: "wiki_tr_beto_draft",
+          slug: "tr-beto-draft",
+          title: "Beto Draft",
+          creatorId: beto.user.id,
+          locked: false,
+          docStatus: "draft",
+          sectorId: null,
+        },
+        {
+          id: "wiki_tr_beto_locked",
+          slug: "tr-beto-locked",
+          title: "Beto Locked Draft",
+          creatorId: beto.user.id,
+          locked: true,
+          docStatus: "draft",
+          sectorId: null,
+        },
+        {
+          id: "wiki_tr_ws_official",
+          slug: "tr-ws-official",
+          title: "Workspace Official",
+          creatorId: beto.user.id,
+          locked: false,
+          docStatus: "official",
+          sectorId: null,
+        },
+        {
+          id: "wiki_tr_lead_official",
+          slug: "tr-lead-official",
+          title: "Lead Sector Official",
+          creatorId: ana.user.id,
+          locked: false,
+          docStatus: "official",
+          sectorId: secLead,
+        },
+        {
+          id: "wiki_tr_lead_archived",
+          slug: "tr-lead-archived",
+          title: "Lead Sector Archived",
+          creatorId: ana.user.id,
+          locked: false,
+          docStatus: "archived",
+          sectorId: secLead,
+        },
+        {
+          id: "wiki_tr_lead_locked_official",
+          slug: "tr-lead-locked-official",
+          title: "Lead Sector Locked Official",
+          creatorId: ana.user.id,
+          locked: true,
+          docStatus: "official",
+          sectorId: secLead,
+        },
+        {
+          id: "wiki_tr_member_official",
+          slug: "tr-member-official",
+          title: "Member Sector Official",
+          creatorId: beto.user.id,
+          locked: false,
+          docStatus: "official",
+          sectorId: secMember,
+        },
+      ];
+      // Add 24 extra trashed pages so N=32 proves O(1) SQL count.
+      for (let i = 0; i < 24; i++) {
+        fixtures.push({
+          id: `wiki_tr_extra_${i}`,
+          slug: `tr-extra-${i}`,
+          title: `Extra ${i}`,
+          creatorId: i % 2 === 0 ? ana.user.id : beto.user.id,
+          locked: false,
+          docStatus: "draft",
+          sectorId: null,
+        });
+      }
+
+      await server.deps.db.insert(schema.knowledgePages).values(
+        fixtures.map((f) => ({
+          id: f.id,
+          workspaceId,
+          slug: f.slug,
+          title: f.title,
+          folder: "",
+          tags: [],
+          aliases: [],
+          props: {},
+          body: "trashed body",
+          version: 1,
+          locked: f.locked,
+          docStatus: f.docStatus,
+          sectorId: f.sectorId,
+          updatedBy: { type: "person" as const, id: f.creatorId },
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: now,
+          deletedBy: { type: "person" as const, id: ana.user.id },
+          expungeAt: new Date(now.getTime() + 30 * DAY),
+        })),
+      );
+      await server.deps.db.insert(schema.pageRevisions).values(
+        fixtures.map((f) => ({
+          pageId: f.id,
+          version: 1,
+          title: f.title,
+          body: "trashed body",
+          props: {},
+          author: { type: "person" as const, id: f.creatorId },
+          note: null,
+          createdAt: now,
+        })),
+      );
+
+      // Check parity against requireDeleter() for every row, for both admin (Ana) and member (Beto).
+      const rows = await server.deps.db
+        .select()
+        .from(schema.knowledgePages)
+        .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+      const rowBySlug = new Map(rows.map((r) => [r.slug, r]));
+
+      const { result: anaTrash, queries: anaQueries } = await countSql(server.deps.db, () =>
+        ana.api.wiki.getWikiTrash(workspaceId),
+      );
+      const { result: betoTrash, queries: betoQueries } = await countSql(server.deps.db, () =>
+        beto.api.wiki.getWikiTrash(workspaceId),
+      );
+
+      expect(anaTrash).toHaveLength(fixtures.length);
+      expect(betoTrash).toHaveLength(fixtures.length);
+
+      // O(1) SQL regardless of N=32 trashed pages (includes auth/member middleware queries).
+      expect(anaQueries).toBeGreaterThanOrEqual(1);
+      expect(anaQueries).toBeLessThanOrEqual(8);
+      expect(betoQueries).toBeGreaterThanOrEqual(3);
+      expect(betoQueries).toBeLessThanOrEqual(10);
+
+      for (const item of anaTrash) {
+        const row = rowBySlug.get(item.slug);
+        if (!row) throw new Error(`missing row ${item.slug}`);
+        const expected = await requireDeleter(server.deps.db, row, {
+          workspaceId,
+          userId: ana.user.id,
+          role: "owner",
+          handle: "ana",
+        }).then(
+          () => true,
+          () => false,
+        );
+        expect(item.canPurge).toBe(expected);
+      }
+
+      const betoBySlug = new Map(betoTrash.map((p) => [p.slug, p.canPurge]));
+      for (const item of betoTrash) {
+        const row = rowBySlug.get(item.slug);
+        if (!row) throw new Error(`missing row ${item.slug}`);
+        const expected = await requireDeleter(server.deps.db, row, {
+          workspaceId,
+          userId: beto.user.id,
+          role: "member",
+          handle: "beto",
+        }).then(
+          () => true,
+          () => false,
+        );
+        expect(item.canPurge).toBe(expected);
+      }
+      expect(betoBySlug.get("tr-ana-draft")).toBe(false);
+      expect(betoBySlug.get("tr-beto-draft")).toBe(true);
+      expect(betoBySlug.get("tr-beto-locked")).toBe(false);
+      expect(betoBySlug.get("tr-ws-official")).toBe(false);
+      expect(betoBySlug.get("tr-lead-official")).toBe(true);
+      expect(betoBySlug.get("tr-lead-archived")).toBe(true);
+      expect(betoBySlug.get("tr-lead-locked-official")).toBe(false);
+      expect(betoBySlug.get("tr-member-official")).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
 });

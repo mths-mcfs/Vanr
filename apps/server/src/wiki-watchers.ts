@@ -14,7 +14,7 @@ import { CHART_AGGS } from "@vanr/engine/bases/summary";
 import { filterSchema } from "@vanr/engine/bases/view";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { tableIn } from "./bases/core";
 import { aggregateRows } from "./bases/query";
@@ -22,7 +22,7 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { forbidden, HttpError, notFound } from "./http";
 import { log } from "./logger";
 import { memberLock, pageBySlug, snapshot, type Tx, viewerOf, type WikiRow, writeTx } from "./wiki";
-import { canReadPage, type WikiViewer } from "./wiki-access";
+import { canReadPage, readablePagesSql, type WikiViewer } from "./wiki-access";
 import { governs, requireSector } from "./wiki-official";
 
 const { knowledgeWatchers, knowledgePages, dbDatabases, dbTables, sectorMembers } = schema;
@@ -327,8 +327,9 @@ export async function listWatchers(
   me: WorkspaceMember,
   filter: { pageSlug?: string; databaseId?: string } = {},
 ): Promise<WatcherRow[]> {
+  const viewer = viewerOf(me);
   return snapshot(deps.db, async (tx) => {
-    const page = filter.pageSlug ? await pageBySlug(tx, viewerOf(me), filter.pageSlug) : null;
+    const page = filter.pageSlug ? await pageBySlug(tx, viewer, filter.pageSlug) : null;
     const rows = await tx
       .select()
       .from(knowledgeWatchers)
@@ -341,9 +342,94 @@ export async function listWatchers(
       )
       .orderBy(asc(knowledgeWatchers.createdAt), asc(knowledgeWatchers.id))
       .limit(500);
-    const out: WatcherRow[] = [];
-    for (const r of rows) if (await readsWatcher(tx, viewerOf(me), r)) out.push(r);
-    return out;
+    if (rows.length === 0) return [];
+
+    // Resolve any linked-view source table -> database mapping in one batch.
+    const tableIds = new Set<string>();
+    for (const r of rows) {
+      const tableId = r.query.tableId;
+      if (typeof tableId === "string" && tableId) tableIds.add(tableId);
+    }
+    const tableDbById = new Map<string, string>();
+    if (tableIds.size > 0) {
+      const tables = await tx
+        .select({ id: dbTables.id, databaseId: dbTables.databaseId })
+        .from(dbTables)
+        .where(and(eq(dbTables.workspaceId, viewer.workspaceId), inArray(dbTables.id, [...tableIds])));
+      for (const t of tables) tableDbById.set(t.id, t.databaseId);
+    }
+
+    // Fetch all referenced databases (watcher base + linked-view source base) in one batch.
+    const databaseIds = new Set<string>();
+    for (const r of rows) {
+      databaseIds.add(r.databaseId);
+      const tableId = r.query.tableId;
+      if (typeof tableId === "string" && tableId) {
+        const sourceDbId = tableDbById.get(tableId);
+        if (sourceDbId && sourceDbId !== r.databaseId) databaseIds.add(sourceDbId);
+      }
+    }
+    const basePageById = new Map<string, string | null>();
+    if (databaseIds.size > 0) {
+      const bases = await tx
+        .select({ id: dbDatabases.id, pageId: dbDatabases.pageId })
+        .from(dbDatabases)
+        .where(
+          and(eq(dbDatabases.workspaceId, viewer.workspaceId), inArray(dbDatabases.id, [...databaseIds])),
+        );
+      for (const b of bases) basePageById.set(b.id, b.pageId);
+    }
+
+    // Collect up to three page IDs per watcher (watcher.pageId, base.pageId, linked source base.pageId)
+    // and validate workspace, non-deleted status, and readablePagesSql in one batch inside this snapshot.
+    const pageIds = new Set<string>();
+    for (const r of rows) {
+      if (r.pageId) pageIds.add(r.pageId);
+      const basePageId = basePageById.get(r.databaseId);
+      if (basePageId) pageIds.add(basePageId);
+      const tableId = r.query.tableId;
+      if (typeof tableId === "string" && tableId) {
+        const sourceDbId = tableDbById.get(tableId);
+        if (sourceDbId && sourceDbId !== r.databaseId) {
+          const sourcePageId = basePageById.get(sourceDbId);
+          if (sourcePageId) pageIds.add(sourcePageId);
+        }
+      }
+    }
+    const readablePageIds = new Set<string>();
+    if (pageIds.size > 0) {
+      const readablePages = await tx
+        .select({ id: knowledgePages.id })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, viewer.workspaceId),
+            isNull(knowledgePages.deletedAt),
+            inArray(knowledgePages.id, [...pageIds]),
+            readablePagesSql(viewer),
+          ),
+        );
+      for (const p of readablePages) readablePageIds.add(p.id);
+    }
+
+    return rows.filter((r) => {
+      if (!basePageById.has(r.databaseId)) return false;
+      const basePageId = basePageById.get(r.databaseId);
+      if (basePageId && !readablePageIds.has(basePageId)) return false;
+
+      const tableId = r.query.tableId;
+      if (typeof tableId === "string" && tableId) {
+        const sourceDbId = tableDbById.get(tableId);
+        if (sourceDbId && sourceDbId !== r.databaseId) {
+          if (!basePageById.has(sourceDbId)) return false;
+          const sourcePageId = basePageById.get(sourceDbId);
+          if (sourcePageId && !readablePageIds.has(sourcePageId)) return false;
+        }
+      }
+
+      if (r.pageId && !readablePageIds.has(r.pageId)) return false;
+      return true;
+    });
   });
 }
 
