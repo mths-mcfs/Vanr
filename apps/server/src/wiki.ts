@@ -23,7 +23,7 @@ import {
   type LiveProvenanceStep,
   type RevisionSnapshot,
 } from "@vanr/engine/wiki/provenance";
-import { and, asc, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";
@@ -70,6 +70,7 @@ function checkTitle(title: string) {
     throw new HttpError(400, "wiki.title_chars", "A page title can't have [ ] | # or ^");
 }
 const EXCERPT = 160;
+export const EXCERPT_PREFIX_LEN = 2048;
 const TRASH_DAYS = 30;
 const MAX_ALT_TITLES = 20;
 
@@ -140,6 +141,68 @@ export function excerptOf(body: string): string {
     .replace(/\s+/g, " ")
     .trim();
   return plain.length > EXCERPT ? `${plain.slice(0, EXCERPT - 1)}…` : plain;
+}
+
+/**
+ * Computes the exact `excerptOf(fullBody)` from a strict prefix of `fullBody`, or returns `null` when
+ * the suffix past the prefix could still alter the first `EXCERPT` normalized characters or the `…`
+ * truncation decision (e.g. an unclosed code fence, `%%` comment, `[[target|alias` cut at the boundary,
+ * or fewer than `EXCERPT + 1` stable normalized characters).
+ */
+export function excerptFromPrefix(prefix: string): string | null {
+  const afterFences = prefix.replace(/```[\s\S]*?```/g, " ");
+  const fenceIdx = afterFences.indexOf("```");
+  const s1 = fenceIdx >= 0 ? afterFences.slice(0, fenceIdx) : afterFences.replace(/`{1,2}$/, "");
+
+  const afterComments = s1.replace(/%%[\s\S]*?%%/g, " ");
+  const commentIdx = afterComments.indexOf("%%");
+  const s2 =
+    commentIdx >= 0
+      ? afterComments.slice(0, commentIdx)
+      : afterComments.endsWith("%")
+        ? afterComments.slice(0, -1)
+        : afterComments;
+
+  const len = s2.length;
+  const stop = new Int32Array(len + 1).fill(len);
+  for (let i = len - 1; i >= 0; i--) stop[i] = s2[i] === "]" ? i : (stop[i + 1] as number);
+  let out = "";
+  let last = 0;
+  let cutPos = len;
+  for (let i = 0; i < len; i++) {
+    const ch = s2[i];
+    if (ch === "!" && i + 2 >= len && (i + 1 === len || s2[i + 1] === "[")) {
+      cutPos = i;
+      break;
+    }
+    if (ch === "[" && i + 1 === len) {
+      cutPos = i;
+      break;
+    }
+    const bang = ch === "!" && s2.startsWith("[[", i + 1);
+    if (!bang && !s2.startsWith("[[", i)) continue;
+    const from = i + (bang ? 3 : 2);
+    const k = stop[from] as number;
+    const first = s2[from];
+    if (from < len && (k === from || first === "|" || first === "#")) continue;
+    if (k >= len - 1) {
+      cutPos = i;
+      break;
+    }
+    if (s2[k + 1] !== "]") continue;
+    const inner = s2.slice(from, k);
+    const cut = inner.search(/[|#]/);
+    out += s2.slice(last, i) + (cut < 0 ? inner : inner.slice(0, cut));
+    last = k + 2;
+    i = k + 1;
+  }
+  const safeOut = out + s2.slice(last, cutPos);
+
+  const plain = safeOut
+    .replace(/[#>*_`~[\]()!-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > EXCERPT ? `${plain.slice(0, EXCERPT - 1)}…` : null;
 }
 
 /**
@@ -219,6 +282,144 @@ export async function allPages(db: Db, reader: Reader, opts?: { limit?: number }
     )
     .orderBy(asc(knowledgePages.folder), asc(knowledgePages.title));
   return opts?.limit !== undefined ? query.limit(opts.limit) : query;
+}
+
+export interface WikiPageNode {
+  slug: string;
+  title: string;
+  folder: string;
+}
+
+/** Light page rows for the graph: slug, title and folder only, without loading page bodies. */
+export async function listPageNodes(db: Db, reader: Reader): Promise<WikiPageNode[]> {
+  return db
+    .select({
+      slug: knowledgePages.slug,
+      title: knowledgePages.title,
+      folder: knowledgePages.folder,
+    })
+    .from(knowledgePages)
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, reader.workspaceId),
+        isNull(knowledgePages.deletedAt),
+        readerWhere(reader),
+      ),
+    )
+    .orderBy(asc(knowledgePages.folder), asc(knowledgePages.title));
+}
+
+function hasMoreThanCodePoints(s: string, limit: number): boolean {
+  if (s.length <= limit) return false;
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+    if (count > limit) return true;
+  }
+  return false;
+}
+
+/**
+ * Page summaries for `GET /wiki/pages`, reading only a prefix of each body and falling back to full
+ * bodies inside the same REPEATABLE READ snapshot only for rows whose prefix cannot guarantee the
+ * exact `excerptOf(body)` output.
+ */
+export async function listPageSummaries(
+  db: Db,
+  reader: Reader,
+  opts?: { limit?: number },
+): Promise<WikiPageSummary[]> {
+  return snapshot(db, async (tx) => {
+    const query = tx
+      .select({
+        id: knowledgePages.id,
+        slug: knowledgePages.slug,
+        title: knowledgePages.title,
+        folder: knowledgePages.folder,
+        tags: knowledgePages.tags,
+        bodyPrefix: sql<string>`left(${knowledgePages.body}, ${EXCERPT_PREFIX_LEN + 1})`,
+        sourceType: knowledgePages.sourceType,
+        pinned: knowledgePages.pinned,
+        locked: knowledgePages.locked,
+        version: knowledgePages.version,
+        updatedAt: knowledgePages.updatedAt,
+        updatedBy: knowledgePages.updatedBy,
+        props: knowledgePages.props,
+        aliases: knowledgePages.aliases,
+        restricted: sql<boolean>`${knowledgePages.access} is not null`,
+        agentEdits: knowledgePages.agentEdits,
+        docKind: knowledgePages.docKind,
+        docStatus: knowledgePages.docStatus,
+        sectorId: knowledgePages.sectorId,
+      })
+      .from(knowledgePages)
+      .where(
+        and(
+          eq(knowledgePages.workspaceId, reader.workspaceId),
+          isNull(knowledgePages.deletedAt),
+          readerWhere(reader),
+        ),
+      )
+      .orderBy(asc(knowledgePages.folder), asc(knowledgePages.title));
+    const rows = opts?.limit !== undefined ? await query.limit(opts.limit) : await query;
+
+    const excerpts = new Map<string, string>();
+    const needFull: string[] = [];
+    for (const row of rows) {
+      if (!hasMoreThanCodePoints(row.bodyPrefix, EXCERPT_PREFIX_LEN)) {
+        excerpts.set(row.id, excerptOf(row.bodyPrefix));
+      } else {
+        const fast = excerptFromPrefix(row.bodyPrefix);
+        if (fast !== null) excerpts.set(row.id, fast);
+        else needFull.push(row.id);
+      }
+    }
+
+    if (needFull.length > 0) {
+      for (let i = 0; i < needFull.length; i += 10_000) {
+        const chunk = needFull.slice(i, i + 10_000);
+        const fullRows = await tx
+          .select({ id: knowledgePages.id, body: knowledgePages.body })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.workspaceId, reader.workspaceId),
+              isNull(knowledgePages.deletedAt),
+              inArray(knowledgePages.id, chunk),
+              readerWhere(reader),
+            ),
+          );
+        for (const r of fullRows) excerpts.set(r.id, excerptOf(r.body));
+      }
+    }
+
+    return rows.map((row) => ({
+      id: row.id,
+      slug: row.slug,
+      title: row.title,
+      folder: row.folder,
+      tags: row.tags,
+      excerpt: excerpts.get(row.id) ?? "",
+      sourceType: row.sourceType ?? null,
+      pinned: row.pinned,
+      locked: row.locked,
+      version: row.version,
+      updatedAt: row.updatedAt.toISOString(),
+      updatedBy: row.updatedBy,
+      props: row.props,
+      altTitles: row.aliases,
+      restricted: Boolean(row.restricted),
+      agentEdits: row.agentEdits,
+      docKind: row.docKind,
+      docStatus: row.docStatus,
+      sectorId: row.sectorId,
+    }));
+  });
 }
 
 export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> {

@@ -34,11 +34,13 @@ import {
 } from "../http";
 import { unindex } from "../search-index";
 import {
+  type Author,
   accessManagerOnly,
   adminOnly,
-  allPages,
   createPages,
   historyOf,
+  listPageNodes,
+  listPageSummaries,
   MAX_BODY,
   memberOnly,
   normalizeFolder,
@@ -48,7 +50,6 @@ import {
   provenanceOf,
   purgePage,
   rejectNul,
-  requireDeleter,
   restrictedSlug,
   savePage,
   savePropSchema,
@@ -103,7 +104,7 @@ import {
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { workspaceOutOfBudget } from "../workspace-spend";
 
-const { knowledgePages, pageRevisions, wikiPageViews } = schema;
+const { knowledgePages, pageRevisions, sectorMembers, wikiPageViews } = schema;
 const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const title = z.string().trim().min(1).max(200);
 const tags = z.array(z.string().max(60)).max(40);
@@ -256,8 +257,8 @@ export function registerWiki(app: Hono<AppEnv>) {
 
   app.get(`${WORKSPACE}/wiki/pages`, async (c) => {
     const me = requireMember(c);
-    const pages = await allPages(c.get("deps").db, viewerOf(me));
-    return c.json({ pages: pages.map(toSummary) });
+    const pages = await listPageSummaries(c.get("deps").db, viewerOf(me));
+    return c.json({ pages });
   });
 
   app.get(`${WORKSPACE}/wiki/search`, async (c) => {
@@ -645,7 +646,18 @@ export function registerWiki(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const rows = await deps.db
-      .select()
+      .select({
+        id: knowledgePages.id,
+        slug: knowledgePages.slug,
+        title: knowledgePages.title,
+        folder: knowledgePages.folder,
+        locked: knowledgePages.locked,
+        docStatus: knowledgePages.docStatus,
+        sectorId: knowledgePages.sectorId,
+        deletedAt: knowledgePages.deletedAt,
+        deletedBy: knowledgePages.deletedBy,
+        expungeAt: knowledgePages.expungeAt,
+      })
       .from(knowledgePages)
       .where(
         and(
@@ -656,14 +668,58 @@ export function registerWiki(app: Hono<AppEnv>) {
       )
       .orderBy(desc(knowledgePages.deletedAt))
       .limit(500);
-    const out: WikiTrashedPage[] = [];
-    for (const r of rows) {
-      const canPurge = await requireDeleter(deps.db, r, me).then(
-        () => true,
-        () => false,
-      );
+    const admin = isAdmin(me);
+    let creators: Map<string, Author> | undefined;
+    let leadSectors: Set<string> | undefined;
+    if (!admin && rows.length > 0) {
+      const draftIds: string[] = [];
+      const sectorIds = new Set<string>();
+      for (const r of rows) {
+        if (r.locked) continue;
+        if (r.docStatus !== "draft") {
+          if (r.sectorId) sectorIds.add(r.sectorId);
+        } else {
+          draftIds.push(r.id);
+        }
+      }
+      const [revRows, sectorRows] = await Promise.all([
+        draftIds.length > 0
+          ? deps.db
+              .select({ pageId: pageRevisions.pageId, author: pageRevisions.author })
+              .from(pageRevisions)
+              .where(and(inArray(pageRevisions.pageId, draftIds), eq(pageRevisions.version, 1)))
+          : [],
+        sectorIds.size > 0
+          ? deps.db
+              .select({ sectorId: sectorMembers.sectorId })
+              .from(sectorMembers)
+              .where(
+                and(
+                  eq(sectorMembers.workspaceId, me.workspaceId),
+                  eq(sectorMembers.userId, me.userId),
+                  eq(sectorMembers.role, "lead"),
+                  inArray(sectorMembers.sectorId, [...sectorIds]),
+                ),
+              )
+          : [],
+      ]);
+      creators = new Map(revRows.map((r) => [r.pageId, r.author]));
+      leadSectors = new Set(sectorRows.map((s) => s.sectorId));
+    }
+    const out: WikiTrashedPage[] = rows.map((r) => {
+      let canPurge: boolean;
+      if (admin) {
+        canPurge = true;
+      } else if (r.locked) {
+        canPurge = false;
+      } else if (r.docStatus !== "draft") {
+        canPurge = !!r.sectorId && !!leadSectors?.has(r.sectorId);
+      } else {
+        const first = creators?.get(r.id);
+        canPurge = first?.type === "person" && first.id === me.userId;
+      }
       const deletedAt = r.deletedAt ?? deps.now();
-      out.push({
+      return {
         slug: r.slug,
         title: r.title,
         folder: r.folder,
@@ -671,8 +727,8 @@ export function registerWiki(app: Hono<AppEnv>) {
         deletedBy: r.deletedBy ?? null,
         expungeAt: (r.expungeAt ?? deletedAt).toISOString(),
         canPurge,
-      });
-    }
+      };
+    });
     return c.json({ pages: out });
   });
 
@@ -840,7 +896,7 @@ export function registerWiki(app: Hono<AppEnv>) {
     );
     // The pages and the links between them in one snapshot, each link where it leads for the person.
     const { pages, all } = await snapshot(db, async (tx) => ({
-      pages: await allPages(tx, viewerOf(me)),
+      pages: await listPageNodes(tx, viewerOf(me)),
       all: await viewerEdges(tx, viewerOf(me)),
     }));
     const readable = new Set(pages.map((p) => p.slug));
@@ -849,25 +905,26 @@ export function registerWiki(app: Hono<AppEnv>) {
     if (q.pageId) {
       if (!readable.has(q.pageId)) throw notFound("Page not found");
       const near = new Set([q.pageId]);
-      let frontier = [q.pageId];
-      for (let d = 0; d < q.depth && frontier.length; d++) {
-        const next: string[] = [];
-        for (const e of edges)
-          for (const [a, b] of [
-            [e.from, e.to],
-            [e.to, e.from],
-          ] as const)
-            if (frontier.includes(a) && !near.has(b)) {
-              near.add(b);
-              next.push(b);
-            }
+      let frontier = new Set([q.pageId]);
+      for (let d = 0; d < q.depth && frontier.size > 0; d++) {
+        const next = new Set<string>();
+        for (const e of edges) {
+          if (frontier.has(e.from) && !near.has(e.to)) {
+            near.add(e.to);
+            next.add(e.to);
+          }
+          if (frontier.has(e.to) && !near.has(e.from)) {
+            near.add(e.from);
+            next.add(e.from);
+          }
+        }
         frontier = next;
       }
       nodes = pages.filter((p) => near.has(p.slug));
       edges = edges.filter((e) => near.has(e.from) && near.has(e.to));
     }
     const out: WikiGraph = {
-      nodes: nodes.map((p) => ({ slug: p.slug, title: p.title, folder: p.folder })),
+      nodes,
       edges,
       center: q.pageId ?? null,
     };
