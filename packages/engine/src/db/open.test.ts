@@ -1,7 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { sql } from "drizzle-orm";
 import { openDb, schema } from "./index";
 
 /** Starting PGlite on disk takes several seconds. */
@@ -93,6 +95,75 @@ test(
     const onDisk = await openDb({ kind: "pglite", dataDir: dataDir() });
     await onDisk.close();
     await onDisk.close();
+  },
+  SLOW,
+);
+
+test(
+  "concurrent in-memory opens are isolated and expose pg_trgm",
+  async () => {
+    const [first, second] = await Promise.all([
+      openDb({ kind: "pglite", dataDir: null }),
+      openDb({ kind: "pglite", dataDir: null }),
+    ]);
+    try {
+      await first.db.insert(schema.users).values(user);
+      expect((await first.db.select().from(schema.users)).map((u) => u.id)).toEqual(["u1"]);
+      expect(await second.db.select().from(schema.users)).toEqual([]);
+
+      await second.db.insert(schema.users).values({ id: "u2", name: "Grace", email: "grace@example.com" });
+      expect((await first.db.select().from(schema.users)).map((u) => u.id)).toEqual(["u1"]);
+      expect((await second.db.select().from(schema.users)).map((u) => u.id)).toEqual(["u2"]);
+
+      for (const [opened, expectedName] of [
+        [first, "ada"],
+        [second, "grace"],
+      ] as const) {
+        const [row] = await opened.db
+          .select({ score: sql<number>`similarity(${schema.users.name}, ${expectedName})` })
+          .from(schema.users);
+        expect(row?.score).toBe(1);
+      }
+    } finally {
+      await first.close();
+      await first.close();
+      await second.close();
+      await second.close();
+    }
+
+    const third = await openDb({ kind: "pglite", dataDir: null });
+    try {
+      expect(await third.db.select().from(schema.users)).toEqual([]);
+    } finally {
+      await third.close();
+    }
+  },
+  SLOW,
+);
+
+test(
+  "a failed in-memory snapshot clears the cache so the next open retries",
+  async () => {
+    const specifier = "./index.ts?seed-retry";
+    const fresh = (await import(specifier)) as typeof import("./index");
+    const spy = spyOn(PGlite.prototype, "dumpDataDir").mockRejectedValueOnce(new Error("seed dump failed"));
+    try {
+      const results = await Promise.allSettled([
+        fresh.openDb({ kind: "pglite", dataDir: null }),
+        fresh.openDb({ kind: "pglite", dataDir: null }),
+      ]);
+      expect(results.every((r) => r.status === "rejected")).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      const retried = await fresh.openDb({ kind: "pglite", dataDir: null });
+      try {
+        expect(await retried.db.select().from(schema.users)).toEqual([]);
+      } finally {
+        await retried.close();
+      }
+    } finally {
+      spy.mockRestore();
+    }
   },
   SLOW,
 );
