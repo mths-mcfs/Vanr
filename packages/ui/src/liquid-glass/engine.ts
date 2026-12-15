@@ -2673,6 +2673,7 @@ export function createGlassEngine(): GlassEngine | null {
     const canvas = job.v.ctx.canvas ?? job.v.canvas;
     return canvas.width === job.devW && canvas.height === job.devH;
   };
+  let flushingBlits: BlitJob[] | null = null;
   const flushBlits = () => {
     if (!blits.length) return;
     const jobs = blits.splice(0);
@@ -2681,14 +2682,17 @@ export function createGlassEngine(): GlassEngine | null {
     shelfH = 0;
     batchCleared = false;
     if (dead) return;
-    const blitted: BlitJob[] = [];
-    for (const job of jobs) {
-      if (!canBlit(job)) continue;
-      blitTile(job);
-      blitted.push(job);
-    }
-    for (const job of blitted) {
-      if (!job.cancelled && views.has(job.v)) job.v.drawn?.();
+    const prev = flushingBlits;
+    flushingBlits = jobs;
+    try {
+      for (const job of jobs) {
+        if (dead) return;
+        if (!canBlit(job)) continue;
+        blitTile(job);
+        job.v.drawn?.();
+      }
+    } finally {
+      flushingBlits = prev;
     }
   };
   const clearBatchBuffer = () => {
@@ -4739,6 +4743,11 @@ export function createGlassEngine(): GlassEngine | null {
       views.delete(v);
       for (const job of blits) {
         if (job.v === v) job.cancelled = true;
+      }
+      if (flushingBlits) {
+        for (const job of flushingBlits) {
+          if (job.v === v) job.cancelled = true;
+        }
       }
       lights.delete(v);
       flashes.delete(v);

@@ -1041,6 +1041,76 @@ describe("tiled WebGL-to-2D batch blit", () => {
       h2.cleanup();
     }
   });
+
+  test("skips remaining pending blits and drawn callbacks when an earlier lens drawn() removes, resizes, or loses context", () => {
+    // Case 1: A.drawn() removes B in the same batch -> B gets zero clearRect/drawImage/drawn.
+    const h1 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h1.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h1.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      const origDrawnA = a.drawn;
+      a.drawn = () => {
+        origDrawnA?.();
+        h1.engine.remove(b);
+      };
+      h1.engine.add(a);
+      h1.engine.add(b);
+      h1.stepFrame();
+
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "A").length).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "A").length).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "clearRect" && e.view === "B")).toEqual([]);
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "B")).toEqual([]);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "B")).toEqual([]);
+    } finally {
+      h1.cleanup();
+    }
+
+    // Case 2: A.drawn() resizes B's destination canvas to 240x120 -> B gets zero clearRect/drawImage/drawn.
+    const h2 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h2.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h2.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      const origDrawnA = a.drawn;
+      a.drawn = () => {
+        origDrawnA?.();
+        b.canvas.width = 240;
+        b.canvas.height = 120;
+      };
+      h2.engine.add(a);
+      h2.engine.add(b);
+      h2.stepFrame();
+
+      expect(h2.events.filter((e) => e.kind === "drawImage" && e.view === "A").length).toBe(1);
+      expect(h2.events.filter((e) => e.kind === "drawn" && e.view === "A").length).toBe(1);
+      expect(h2.events.filter((e) => e.kind === "clearRect" && e.view === "B")).toEqual([]);
+      expect(h2.events.filter((e) => e.kind === "drawImage" && e.view === "B")).toEqual([]);
+      expect(h2.events.filter((e) => e.kind === "drawn" && e.view === "B")).toEqual([]);
+    } finally {
+      h2.cleanup();
+    }
+
+    // Case 3: A.drawn() triggers webglcontextlost -> B gets zero drawImage/drawn.
+    const h3 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h3.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h3.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      const origDrawnA = a.drawn;
+      a.drawn = () => {
+        origDrawnA?.();
+        h3.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      };
+      h3.engine.add(a);
+      h3.engine.add(b);
+      h3.stepFrame();
+
+      expect(h3.events.filter((e) => e.kind === "drawImage" && e.view === "A").length).toBe(1);
+      expect(h3.events.filter((e) => e.kind === "drawImage" && e.view === "B")).toEqual([]);
+      expect(h3.events.filter((e) => e.kind === "drawn" && e.view === "B")).toEqual([]);
+    } finally {
+      h3.cleanup();
+    }
+  });
 });
 
 describe("coalesced 64x1 glanceProbe batch readback", () => {
