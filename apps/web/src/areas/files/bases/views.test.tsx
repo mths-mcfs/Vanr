@@ -755,3 +755,134 @@ describe("as visões em português", () => {
     ).toBeDefined();
   });
 });
+
+describe("virtualized list and gallery", () => {
+  function mockLayout({ height, width }: { height: number; width: number }) {
+    const props = ["clientHeight", "offsetHeight", "clientWidth"] as const;
+    const saved = props.map((name) => Object.getOwnPropertyDescriptor(HTMLElement.prototype, name));
+    const current = { height, width };
+    for (const name of ["clientHeight", "offsetHeight"] as const) {
+      Object.defineProperty(HTMLElement.prototype, name, {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (this.id === "content") return current.height;
+          if (this.classList.contains("bases__item")) return 56;
+          if (this.classList.contains("bases__card")) return 108;
+          if (this.classList.contains("bases__group-head")) return 36;
+          return 0;
+        },
+      });
+    }
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.id === "content" || this.classList.contains("bases__gallery")) return current.width;
+        return 0;
+      },
+    });
+    return {
+      setWidth(next: number) {
+        current.width = next;
+      },
+      restore() {
+        for (const [index, name] of props.entries()) {
+          const prev = saved[index];
+          if (prev === undefined) Reflect.deleteProperty(HTMLElement.prototype, name);
+          else Object.defineProperty(HTMLElement.prototype, name, prev);
+        }
+      },
+    };
+  }
+
+  const scrollContent = async (top: number) => {
+    const page = document.getElementById("content") as HTMLElement;
+    await act(async () => {
+      page.scrollTop = top;
+      page.dispatchEvent(new Event("scroll"));
+    });
+  };
+
+  test("falls back to full DOM mount in ListView and GalleryView when scroller clientHeight is 0", async () => {
+    const rows = Array.from({ length: 38 }, (_, n) => ({
+      name: `Item ${n}`,
+      status: n % 2 === 0 ? "todo" : "done",
+      hours: n + 1,
+    }));
+    const listView = await openView("list", {}, { rows });
+    const list = await screen.findByRole("list", { name: "Mine" });
+    expect(list.querySelectorAll("li.bases__item")).toHaveLength(40);
+    expect(within(list).getByRole("button", { name: "Item 37" })).toBeDefined();
+    listView.app.unmount();
+
+    await openView("gallery", { groupBy: { prop: "status" } }, { rows });
+    await screen.findByRole("heading", { name: "To do 20" });
+    expect(document.querySelectorAll("li.bases__card")).toHaveLength(40);
+    expect(screen.getByRole("heading", { name: "Done 20" })).toBeDefined();
+  });
+
+  test("ListView virtualizes ungrouped and grouped rows when scroller has height and mounts bottom items on scroll", async () => {
+    const layout = mockLayout({ height: 600, width: 1000 });
+    try {
+      const rows = Array.from({ length: 178 }, (_, n) => ({
+        name: `Row ${n}`,
+        status: n < 89 ? "todo" : "done",
+        hours: n + 1,
+      }));
+      const ungrouped = await openView("list", {}, { rows });
+      const list = await screen.findByRole("list", { name: "Mine" });
+      const mountedCount = () => list.querySelectorAll("li.bases__item").length;
+      expect(mountedCount()).toBeLessThan(40);
+      expect(within(list).queryByRole("button", { name: "Row 177" }) === null).toBe(true);
+      expect(Number.parseInt(list.style.paddingBottom, 10)).toBeGreaterThan(0);
+
+      await scrollContent(180 * 56);
+      await waitFor(() => expect(within(list).queryByRole("button", { name: "Row 177" })).not.toBeNull());
+      expect(within(list).queryByRole("button", { name: "Wash" }) === null).toBe(true);
+      expect(Number.parseInt(list.style.paddingTop, 10)).toBeGreaterThan(0);
+      expect(mountedCount()).toBeLessThan(40);
+      ungrouped.app.unmount();
+
+      await openView("list", { groupBy: { prop: "status" } }, { rows });
+      await screen.findByRole("heading", { name: "To do 90" });
+      expect(document.querySelectorAll("li.bases__item").length).toBeLessThan(40);
+      expect(screen.queryByRole("heading", { name: "Done 90" }) === null).toBe(true);
+
+      await scrollContent(95 * 56);
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Done 90" })).not.toBeNull());
+      expect(document.querySelectorAll("li.bases__item").length).toBeLessThan(40);
+    } finally {
+      layout.restore();
+    }
+  });
+
+  test("GalleryView virtualizes grouped cards using responsive column count and adapts on resize", async () => {
+    const layout = mockLayout({ height: 600, width: 1000 });
+    try {
+      const rows = Array.from({ length: 178 }, (_, n) => ({
+        name: `Card ${n}`,
+        status: n < 89 ? "todo" : "done",
+        hours: n + 1,
+      }));
+      await openView("gallery", { groupBy: { prop: "status" } }, { rows });
+      await screen.findByRole("heading", { name: "To do 90" });
+      const gallery = () => document.querySelector<HTMLElement>(".bases__gallery");
+      // 1000px width with 14rem (224px) cards and 0.75rem (12px) gap fits 4 columns.
+      expect(gallery()?.style.gridTemplateColumns).toBe("repeat(4, minmax(0, 1fr))");
+      expect(document.querySelectorAll("li.bases__card").length).toBeLessThan(80);
+      expect(screen.queryByRole("heading", { name: "Done 90" }) === null).toBe(true);
+
+      // Narrowing to 500px changes grid to 2 columns and shifts rows further down.
+      layout.setWidth(500);
+      await act(async () => {
+        window.dispatchEvent(new Event("resize"));
+      });
+      await waitFor(() => expect(gallery()?.style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))"));
+
+      await scrollContent(50 * 120);
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Done 90" })).not.toBeNull());
+      expect(document.querySelectorAll("li.bases__card").length).toBeLessThan(60);
+    } finally {
+      layout.restore();
+    }
+  });
+});

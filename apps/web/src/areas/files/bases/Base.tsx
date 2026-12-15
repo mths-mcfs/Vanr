@@ -8,6 +8,7 @@ import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/clie
 import type {
   Base as BaseData,
   BasePropDef,
+  BaseRow,
   BaseTable,
   BaseView,
   BaseViewConfig,
@@ -50,7 +51,17 @@ import {
   UnfoldHorizontal,
   Upload,
 } from "lucide-react";
-import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
@@ -61,7 +72,7 @@ import { TITLE_MAX, useActorName, useRefetch } from "../shared.tsx";
 import { MoreMenu, ScreenBar } from "./bar.tsx";
 import { downloadBlob, downloadText, PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
 import { FormView } from "./FormView.tsx";
-import { type CellContext, chartOf, flatFilter, isDated, viewName } from "./model.ts";
+import { type CellContext, chartOf, flatFilter, isDated, type Move, viewName } from "./model.ts";
 import { PropertyDialog } from "./PropertyDialog.tsx";
 import { RowPanel } from "./Row.tsx";
 import { type Panel, panelsOf, useFilterSummary, ViewPanel } from "./toolbar.tsx";
@@ -172,12 +183,19 @@ function Loaded({
     setChecking(id);
   };
   if (checking !== null && checking !== saved.id) check(null);
-  const view: BaseView =
-    checking === saved.id
-      ? { ...saved, name: viewName(saved, (type) => t(`view.type.${type}`)), type: "table", config: {} }
-      : saved;
+  const view = useMemo<BaseView>(
+    () =>
+      checking === saved.id
+        ? { ...saved, name: viewName(saved, (type) => t(`view.type.${type}`)), type: "table", config: {} }
+        : saved,
+    [checking, saved, t],
+  );
   const ownData = OWN_DATA.has(view.type);
   const saveRow = useSaveRow(workspaceId, base.id);
+  const saveRowRef = useRef(saveRow);
+  useLayoutEffect(() => {
+    saveRowRef.current = saveRow;
+  });
   const [panel, setPanel] = useState<Panel | null>(null);
   const [editing, setEditing] = useState<BasePropDef | "new" | null>(null);
   // These views need no rows here, only one for the formula of a property to be tried on.
@@ -212,8 +230,11 @@ function Loaded({
     method,
     args: { workspaceId, tableId: table.id },
   }));
-  const open = (next: BaseAddress) =>
-    void go("base", { workspaceId, baseId: base.id }, { search: { view: next.view, row: next.row } });
+  const open = useCallback(
+    (next: BaseAddress) =>
+      void go("base", { workspaceId, baseId: base.id }, { search: { view: next.view, row: next.row } }),
+    [go, workspaceId, base.id],
+  );
 
   // The address says which view is open, also for the one a base opens with: another view is then
   // another place, with a tab of its own.
@@ -235,8 +256,14 @@ function Loaded({
     () => Object.assign({}, ...(rows.data?.pages ?? []).map((page) => page.linked ?? {})),
     [rows.data],
   );
-  const fileTitles = new Map((files.data ?? []).map((file) => [file.id, file.title]));
-  const context: CellContext = { names, locale, files: (id) => fileTitles.get(id) ?? id, linked };
+  const fileTitles = useMemo(
+    () => new Map((files.data ?? []).map((file) => [file.id, file.title])),
+    [files.data],
+  );
+  const context = useMemo<CellContext>(
+    () => ({ names, locale, files: (id) => fileTitles.get(id) ?? id, linked }),
+    [names, locale, fileTitles, linked],
+  );
   const conditions =
     flatFilter(view.config.filter).conditions.length + (view.config.quickFilters?.length ?? 0);
   const filtered = conditions > 0 || search !== "";
@@ -285,10 +312,10 @@ function Loaded({
       },
     );
   };
-  const edit = (next: BasePropDef | "new" | null) => {
+  const edit = useCallback((next: BasePropDef | "new" | null) => {
     opening.current += 1;
     setEditing(next);
-  };
+  }, []);
   /** The property as it is now, when someone changed or deleted it since the dialog opened; else null. */
   const changedSince = (snapshot: BasePropDef) => {
     const current = table.defs.find((each) => each.id === snapshot.id);
@@ -311,13 +338,17 @@ function Loaded({
       if (view.type !== "table") open({ view: view.id, row: row.id });
     },
   });
-  const addRow = (props?: Record<string, unknown>) =>
-    newRow.mutate({
-      workspaceId,
-      baseId: base.id,
-      tableId: table.id,
-      body: props === undefined ? {} : { props },
-    });
+  const createRow = newRow.mutate;
+  const addRow = useCallback(
+    (props?: Record<string, unknown>) =>
+      createRow({
+        workspaceId,
+        baseId: base.id,
+        tableId: table.id,
+        body: props === undefined ? {} : { props },
+      }),
+    [createRow, workspaceId, base.id, table.id],
+  );
 
   const rename = useApiMutation("updateBase", {
     invalidates: () => [
@@ -393,23 +424,55 @@ function Loaded({
     });
   };
 
+  const onOpen = useCallback((row: BaseRow) => open({ view: view.id, row: row.id }), [open, view.id]);
+  const onSave = useCallback(
+    (row: BaseRow, propId: string, value: unknown) =>
+      void saveRowRef.current(row, { props: { [propId]: value } }),
+    [],
+  );
+  const onMove = useCallback(
+    (row: BaseRow, { position, ...patch }: Move) => void saveRowRef.current(row, patch, { position }),
+    [],
+  );
+
   const first = rows.data?.pages[0];
-  const viewProps: ViewProps = {
-    workspaceId,
-    table,
-    view,
-    rows: all,
-    total: Math.max(first?.total ?? 0, all.length),
-    counts: first !== undefined && first.total > all.length ? first.groups : undefined,
-    context,
-    relationTargets: base.relationTargets,
-    onOpen: (row) => open({ view: view.id, row: row.id }),
-    onSave: (row, propId, value) => void saveRow(row, { props: { [propId]: value } }),
-    onMove: (row, { position, ...patch }) => void saveRow(row, patch, { position }),
-    onNewRow: addRow,
-    onEditProperty: edit,
-    name: viewName(view, (type) => t(`view.type.${type}`)),
-  };
+  const total = Math.max(first?.total ?? 0, all.length);
+  const counts = first !== undefined && first.total > all.length ? first.groups : undefined;
+  const viewTitle = useMemo(() => viewName(view, (type) => t(`view.type.${type}`)), [view, t]);
+  const viewProps = useMemo<ViewProps>(
+    () => ({
+      workspaceId,
+      table,
+      view,
+      rows: all,
+      total,
+      counts,
+      context,
+      relationTargets: base.relationTargets,
+      onOpen,
+      onSave,
+      onMove,
+      onNewRow: addRow,
+      onEditProperty: edit,
+      name: viewTitle,
+    }),
+    [
+      workspaceId,
+      table,
+      view,
+      all,
+      total,
+      counts,
+      context,
+      base.relationTargets,
+      onOpen,
+      onSave,
+      onMove,
+      addRow,
+      edit,
+      viewTitle,
+    ],
+  );
   const failure = [
     rename,
     remove,

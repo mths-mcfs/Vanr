@@ -4,15 +4,19 @@
 // says where a card goes in its column, and only the column changes.
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, type DragMoveEvent, useDraggable, useDroppable } from "@dnd-kit/react";
-import type { BasePropDef } from "@vanr/contract";
+import type { BasePropDef, BaseRow } from "@vanr/contract";
 import { Button, Icon } from "@vanr/ui";
 import { GripVertical, Plus } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent,
+  memo,
   type ReactNode,
+  useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -66,7 +70,32 @@ const columnId = (group: Group) => `column:${groupId(group)}`;
 /** Cards of a group that can't be set by moving stay in their column. */
 const ANY_COLUMN = "card";
 
-function Column({
+type ColumnMidpoints = { mids: number[]; monotonic: boolean };
+type MidpointCache = {
+  places: Places;
+  rows: readonly BaseRow[];
+  draggedId: string;
+  columns: Map<number, ColumnMidpoints>;
+};
+
+function countAbove(entry: ColumnMidpoints, y: number): number {
+  const { mids, monotonic } = entry;
+  if (!monotonic) {
+    let count = 0;
+    for (const mid of mids) if (mid < y) count += 1;
+    return count;
+  }
+  let lo = 0;
+  let hi = mids.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((mids[mid] as number) < y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const Column = memo(function Column({
   id,
   accept,
   color,
@@ -85,22 +114,46 @@ function Column({
       {children}
     </section>
   );
-}
+});
 
-function BoardCard({
+const BoardCard = memo(function BoardCard({
   id,
-  type,
-  fixed,
+  row,
+  group,
+  every,
+  def,
+  cardProps,
+  shown,
+  across,
+  within,
   held,
-  children,
+  help,
+  onMove,
+  onToggle,
+  onStep,
+  onLeave,
 }: {
   id: string;
-  type: string;
-  fixed: boolean;
+  row: BaseRow;
+  group: Group;
+  every: readonly Group[];
+  def: BasePropDef;
+  cardProps: Pick<ViewProps, "table" | "context" | "onOpen">;
+  shown: readonly BasePropDef[];
+  across: boolean;
+  within: boolean;
   held: boolean;
-  children: ReactNode;
+  help: string;
+  onMove: ViewProps["onMove"];
+  onToggle: (id: string) => void;
+  onStep: (id: string, event: KeyboardEvent) => void;
+  onLeave: (id: string) => void;
 }) {
+  const t = useMessages("files");
+  const fixed = !across && !within;
+  const type = across ? ANY_COLUMN : columnId(group);
   const { ref } = useDraggable({ id, type, disabled: fixed });
+  const title = titleOf(cardProps.table, row) || t("row.untitled");
   return (
     <li
       ref={ref}
@@ -109,17 +162,52 @@ function BoardCard({
       data-movable={fixed ? undefined : ""}
       data-held={held ? "" : undefined}
     >
-      {children}
+      <Card props={cardProps} row={row} shown={shown} />
+      {(across || within) && (
+        <button
+          type="button"
+          className="bases__grip"
+          data-grip=""
+          aria-label={t("board.grip", { title })}
+          aria-describedby={help}
+          aria-pressed={held}
+          // Only the keyboard (and what acts for it) picks a card up here; the pointer drags it.
+          onClick={(event) => event.detail === 0 && onToggle(id)}
+          onKeyDown={(event) => onStep(id, event)}
+          onBlur={() => onLeave(id)}
+        >
+          <Icon icon={GripVertical} size="sm" />
+        </button>
+      )}
+      {across && (
+        <select
+          className="bases__select bases__card-move"
+          aria-label={t("board.move", { title })}
+          value={group.key ?? ""}
+          onChange={(event) => {
+            const key = event.target.value === "" ? null : event.target.value;
+            const value = valueForGroup(def, key, rawCell(def, row));
+            if (value !== undefined && groupKeyOf(def, row) !== key)
+              onMove(row, { props: { [def.id]: value } });
+          }}
+        >
+          {every.map((each) => (
+            <option key={each.key ?? "none"} value={each.key ?? ""}>
+              {each.label}
+            </option>
+          ))}
+        </select>
+      )}
     </li>
   );
-}
+});
 
-export default function BoardView(props: ViewProps) {
+export default memo(function BoardView(props: ViewProps) {
   const t = useMessages("files");
   const { def, groups, every } = useGroups(props);
   if (def === undefined) return <p className="page__muted">{t("board.needsGroup")}</p>;
   return <Board {...props} def={def} groups={groups} every={every} />;
-}
+});
 
 function Board({
   def,
@@ -132,12 +220,21 @@ function Board({
   const board = useRef<HTMLElement>(null);
   const across = groupable(def);
   const within = (props.view.config.sorts ?? []).length === 0;
-  const groups = within
-    ? unordered.map((group) => ({ ...group, rows: group.rows.toSorted(byPosition) }))
-    : unordered;
-  const saved: Places = groups.map((group) => group.rows.map((row) => row.id));
+  const groups = useMemo(
+    () =>
+      within ? unordered.map((group) => ({ ...group, rows: group.rows.toSorted(byPosition) })) : unordered,
+    [within, unordered],
+  );
+  const saved = useMemo<Places>(() => groups.map((group) => group.rows.map((row) => row.id)), [groups]);
+  const savedColumnById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [col, ids] of saved.entries()) {
+      for (const id of ids) map.set(id, col);
+    }
+    return map;
+  }, [saved]);
   // Where the cards are while one is being moved, by the pointer or by the keyboard.
-  const columns = groups.map(columnId).join("\n");
+  const columns = useMemo(() => groups.map(columnId).join("\n"), [groups]);
   const [moved, setMoved] = useState<{ columns: string; places: Places } | null>(null);
   const setMoving = (places: Places | null) => setMoved(places && { columns, places });
   const [held, setHeld] = useState<string | null>(null);
@@ -145,14 +242,23 @@ function Board({
   // Columns that came, went or changed order while a card moved make its places another board's: the saved
   // ones show.
   const places = moved?.columns === columns ? moved.places : saved;
-  const rows = new Map(props.rows.map((row) => [row.id, row]));
+  const rows = useMemo(() => new Map(props.rows.map((row) => [row.id, row])), [props.rows]);
   if (held !== null && !rows.has(held)) {
     setHeld(null);
     setMoving(null);
   }
-  const shown = others(props)
-    .filter((each) => each.id !== def.id)
-    .slice(0, 3);
+  const { table, view } = props;
+  const shown = useMemo(
+    () =>
+      others({ table, view })
+        .filter((each) => each.id !== def.id)
+        .slice(0, 3),
+    [table, view, def.id],
+  );
+  const cardProps = useMemo(
+    () => ({ table: props.table, context: props.context, onOpen: props.onOpen }),
+    [props.table, props.context, props.onOpen],
+  );
 
   const nameOf = (id: string) => {
     const row = rows.get(id);
@@ -233,22 +339,95 @@ function Board({
       if (held === id) putBack(id);
     });
   };
+  const keyboardActions = useRef({ toggle, step, leave });
+  useLayoutEffect(() => {
+    keyboardActions.current = { toggle, step, leave };
+  });
+  const onToggle = useCallback((id: string) => keyboardActions.current.toggle(id), []);
+  const onStep = useCallback(
+    (id: string, event: KeyboardEvent) => keyboardActions.current.step(id, event),
+    [],
+  );
+  const onLeave = useCallback((id: string) => keyboardActions.current.leave(id), []);
 
   // ---------- Pointer ----------
+
+  const midpointCache = useRef<MidpointCache | null>(null);
+  useLayoutEffect(() => {
+    if (midpointCache.current?.places !== places || midpointCache.current?.rows !== props.rows) {
+      midpointCache.current = null;
+    }
+  }, [places, props.rows]);
+  useEffect(() => {
+    const invalidate = () => {
+      midpointCache.current = null;
+    };
+    const boardEl = board.current;
+    const contentEl = document.getElementById("content");
+    window.addEventListener("scroll", invalidate, { capture: true, passive: true });
+    document.addEventListener("scroll", invalidate, { capture: true, passive: true });
+    window.addEventListener("resize", invalidate, { passive: true });
+    boardEl?.addEventListener("scroll", invalidate, { passive: true });
+    contentEl?.addEventListener("scroll", invalidate, { passive: true });
+    const observer =
+      boardEl !== null && typeof ResizeObserver !== "undefined" ? new ResizeObserver(invalidate) : null;
+    observer?.observe(boardEl as Element);
+    return () => {
+      window.removeEventListener("scroll", invalidate, { capture: true });
+      document.removeEventListener("scroll", invalidate, { capture: true });
+      window.removeEventListener("resize", invalidate);
+      boardEl?.removeEventListener("scroll", invalidate);
+      contentEl?.removeEventListener("scroll", invalidate);
+      observer?.disconnect();
+    };
+  }, []);
 
   // The place under the pointer: a column that takes the card, and how many of its other cards have their
   // middle above. Anywhere else there is none, and the card is where it was.
   const under = (id: string, { x, y }: { x: number; y: number }) => {
-    const hit = document.elementsFromPoint(x, y).find((each) => each.parentElement === board.current);
-    const column = hit === undefined ? -1 : [...(board.current?.children ?? [])].indexOf(hit);
-    const home = saved.findIndex((ids) => ids.includes(id));
+    const boardEl = board.current;
+    const hit = document.elementsFromPoint(x, y).find((each) => each.parentElement === boardEl);
+    let column = -1;
+    if (hit !== undefined && boardEl !== null) {
+      const { children } = boardEl;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i] === hit) {
+          column = i;
+          break;
+        }
+      }
+    }
+    const home = savedColumnById.get(id) ?? -1;
     if (column < 0 || (column !== home && !across) || (column === home && !within)) return saved;
-    const above = (places[column] ?? []).filter((each) => {
-      if (each === id) return false;
-      const box = board.current?.querySelector(`[data-card="${CSS.escape(each)}"]`)?.getBoundingClientRect();
-      return box !== undefined && box.top + box.height / 2 < y;
-    });
-    return placeCard(places, id, column, above.length);
+    let cache = midpointCache.current;
+    if (cache === null || cache.places !== places || cache.rows !== props.rows || cache.draggedId !== id) {
+      cache = { places, rows: props.rows, draggedId: id, columns: new Map() };
+      midpointCache.current = cache;
+    }
+    let entry = cache.columns.get(column);
+    if (entry === undefined) {
+      const colEl = boardEl?.children[column];
+      const byId = new Map<string, HTMLElement>();
+      if (colEl !== undefined) {
+        for (const el of colEl.querySelectorAll<HTMLElement>("[data-card]")) {
+          const cardId = el.dataset.card;
+          if (cardId !== undefined) byId.set(cardId, el);
+        }
+      }
+      const mids: number[] = [];
+      let monotonic = true;
+      for (const each of places[column] ?? []) {
+        if (each === id) continue;
+        const box = byId.get(each)?.getBoundingClientRect();
+        if (box === undefined) continue;
+        const mid = box.top + box.height / 2;
+        if (mids.length > 0 && mid < (mids[mids.length - 1] as number)) monotonic = false;
+        mids.push(mid);
+      }
+      entry = { mids, monotonic };
+      cache.columns.set(column, entry);
+    }
+    return placeCard(places, id, column, countAbove(entry, y));
   };
   const follow = ({ source }: DragMoveEvent["operation"], at: { x: number; y: number }) => {
     if (typeof source?.id !== "string") return null;
@@ -260,52 +439,25 @@ function Board({
   const card = (id: string, group: Group) => {
     const row = rows.get(id);
     if (row === undefined) return null;
-    const title = nameOf(id);
     return (
       <BoardCard
         key={id}
         id={id}
-        type={across ? ANY_COLUMN : columnId(group)}
-        fixed={!across && !within}
+        row={row}
+        group={group}
+        every={every}
+        def={def}
+        cardProps={cardProps}
+        shown={shown}
+        across={across}
+        within={within}
         held={held === id}
-      >
-        <Card props={props} row={row} shown={shown} />
-        {(across || within) && (
-          <button
-            type="button"
-            className="bases__grip"
-            data-grip=""
-            aria-label={t("board.grip", { title })}
-            aria-describedby={help}
-            aria-pressed={held === id}
-            // Only the keyboard (and what acts for it) picks a card up here; the pointer drags it.
-            onClick={(event) => event.detail === 0 && toggle(id)}
-            onKeyDown={(event) => step(id, event)}
-            onBlur={() => leave(id)}
-          >
-            <Icon icon={GripVertical} size="sm" />
-          </button>
-        )}
-        {across && (
-          <select
-            className="bases__select bases__card-move"
-            aria-label={t("board.move", { title })}
-            value={group.key ?? ""}
-            onChange={(event) => {
-              const key = event.target.value === "" ? null : event.target.value;
-              const value = valueForGroup(def, key, rawCell(def, row));
-              if (value !== undefined && groupKeyOf(def, row) !== key)
-                props.onMove(row, { props: { [def.id]: value } });
-            }}
-          >
-            {every.map((each) => (
-              <option key={each.key ?? "none"} value={each.key ?? ""}>
-                {each.label}
-              </option>
-            ))}
-          </select>
-        )}
-      </BoardCard>
+        help={help}
+        onMove={props.onMove}
+        onToggle={onToggle}
+        onStep={onStep}
+        onLeave={onLeave}
+      />
     );
   };
 
@@ -321,11 +473,16 @@ function Board({
       <DragDropProvider
         sensors={SENSORS}
         plugins={PLUGINS}
-        onDragStart={() => setMoving(saved)}
+        onDragStart={() => {
+          midpointCache.current = null;
+          setMoving(saved);
+        }}
         onDragMove={({ operation, to }) => void follow(operation, to ?? operation.position.current)}
         onDragOver={({ operation }) => void follow(operation, operation.position.current)}
         onDragEnd={({ operation, canceled }) => {
+          midpointCache.current = null;
           const last = canceled ? null : follow(operation, operation.position.current);
+          midpointCache.current = null;
           if (last === null) setMoving(null);
           else putDown(last.id, last.next);
         }}
