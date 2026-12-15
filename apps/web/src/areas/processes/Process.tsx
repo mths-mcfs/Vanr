@@ -27,14 +27,13 @@ import {
   Tile,
 } from "@vanr/ui";
 import { ChevronLeft, Ellipsis, Workflow } from "lucide-react";
-import { type ReactElement, useMemo, useState } from "react";
+import { lazy, type ReactElement, Suspense, useMemo, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { type BrokenCode, CodeMode } from "./CodeMode.tsx";
+import type { BrokenCode } from "./CodeMode.tsx";
 import { DocumentMode, StepView } from "./DocumentMode.tsx";
-import { FlowMode } from "./FlowMode.tsx";
 import { PublishDialog, StartRunDialog } from "./Lifecycle.tsx";
 import { RunsPanel } from "./Runs.tsx";
 import { SimulatePanel } from "./Simulate.tsx";
@@ -57,6 +56,9 @@ import {
   sameSpec,
 } from "./spec.ts";
 import { VersionsPanel } from "./Versions.tsx";
+
+const CodeMode = lazy(() => import("./CodeMode.tsx").then((module) => ({ default: module.CodeMode })));
+const FlowMode = lazy(() => import("./FlowMode.tsx").then((module) => ({ default: module.FlowMode })));
 
 export const MODES = ["document", "flow", "code"] as const;
 export type Mode = (typeof MODES)[number];
@@ -620,22 +622,26 @@ function ProcessEditor({
         />
       )}
       {mode === "flow" && (
-        <FlowMode
-          spec={spec}
-          readOnly={!changeable}
-          onChange={edit}
-          onOpenStep={(id) => visit(at({ step: id }))}
-        />
+        <Suspense fallback={<ScreenLoading />}>
+          <FlowMode
+            spec={spec}
+            readOnly={!changeable}
+            onChange={edit}
+            onOpenStep={(id) => visit(at({ step: id }))}
+          />
+        </Suspense>
       )}
       {mode === "code" && (
-        <CodeMode
-          key={codeKey}
-          spec={spec}
-          broken={broken}
-          readOnly={!changeable}
-          onChange={edit}
-          onBlocked={setBroken}
-        />
+        <Suspense fallback={<ScreenLoading />}>
+          <CodeMode
+            key={codeKey}
+            spec={spec}
+            broken={broken}
+            readOnly={!changeable}
+            onChange={edit}
+            onBlocked={setBroken}
+          />
+        </Suspense>
       )}
 
       <Life workspaceId={workspaceId} process={process} link={link} />

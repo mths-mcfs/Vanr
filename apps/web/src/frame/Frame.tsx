@@ -37,7 +37,6 @@ import {
 import { useSession } from "../session/react.tsx";
 import { rememberWorkspace } from "../session/session.ts";
 import { Column } from "./Column.tsx";
-import { CommandPalette } from "./CommandPalette.tsx";
 import {
   DOCKED_SIDEBAR_QUERY,
   FrameLayoutContext,
@@ -52,6 +51,9 @@ import { TopBar, TopBarSlotsContext } from "./TopBar.tsx";
 import { type NavCount, useWaitingDecisions } from "./waiting.ts";
 
 const FloatingRunPanel = lazy(() => import("./FloatingRunPanel.tsx"));
+const CommandPalette = lazy(() =>
+  import("./CommandPalette.tsx").then((module) => ({ default: module.CommandPalette })),
+);
 
 /** How long the frame's own answers are reused before asking again. */
 const AGENTS_FRESH_MS = 30_000;
@@ -174,6 +176,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteMounted, setPaletteMounted] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
   const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
@@ -283,6 +286,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     if (!paletteOpen && !drawerOpen && !shortcutsOpen) opener.current = document.activeElement;
     setDrawerOpen(false);
     setShortcutsOpen(false);
+    if (!paletteOpen) setPaletteMounted(true);
     setPaletteOpen(!paletteOpen);
   }, [paletteOpen, drawerOpen, shortcutsOpen]);
   const openShortcuts = useCallback(() => {
@@ -438,16 +442,20 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               )}
             </div>
           </div>
-          <CommandPalette
-            workspaceId={workspaceId}
-            open={paletteOpen}
-            onOpenChange={setPaletteOpen}
-            listCollapsed={listCollapsed}
-            onToggleList={toggleList}
-            onOpenShortcuts={openShortcuts}
-            focusContent={focusContent}
-            focusOpener={focusOpener}
-          />
+          {paletteMounted && (
+            <Suspense fallback={null}>
+              <CommandPalette
+                workspaceId={workspaceId}
+                open={paletteOpen}
+                onOpenChange={setPaletteOpen}
+                listCollapsed={listCollapsed}
+                onToggleList={toggleList}
+                onOpenShortcuts={openShortcuts}
+                focusContent={focusContent}
+                focusOpener={focusOpener}
+              />
+            </Suspense>
+          )}
           <ShortcutsDialog
             open={shortcutsOpen}
             onOpenChange={setShortcutsOpen}

@@ -109,6 +109,13 @@ function codeView(): EditorView {
   if (view === null) throw new Error("the code view is not open");
   return view;
 }
+/** Switches to the code view and waits for the lazy CodeMirror editor to mount. */
+async function openCode(app: App) {
+  await app.user.click(mode("Code"));
+  await waitFor(() => {
+    codeView();
+  });
+}
 const code = () => codeView().state.doc.toString();
 const setCode = (text: string) =>
   act(() => {
@@ -138,7 +145,7 @@ describe("the process editor's three views", () => {
     expect(card?.textContent).toContain("Check it");
     expect(card?.style.transform).toBe("translate(0px,0px)");
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const text = code();
     expect(JSON.parse(text).steps[0].title).toBe("Check it");
     expect(JSON.parse(text).steps[1].context).toEqual({ steps: ["check"] });
@@ -176,7 +183,7 @@ describe("the process editor's three views", () => {
 
   test("broken code keeps the person in the code view and never wipes the spec", async () => {
     const { app } = await openEditor();
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const good = code();
     await setCode(good.replace('"Check the invoice",', '"Check the invoice"'));
     await screen.findByText(/This is not a process yet/);
@@ -243,7 +250,7 @@ describe("a step's model", () => {
     expect(model).toHaveProperty("value", "");
     await app.user.selectOptions(model, "Claude Opus 5.5");
     await back(app);
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0].model).toEqual({ effort: "medium", model: "claude-opus-5-5" });
 
     await app.user.click(mode("Document"));
@@ -252,7 +259,7 @@ describe("a step's model", () => {
       "The sector's model",
     );
     await back(app);
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0].model).toEqual({ effort: "medium" });
   });
 
@@ -274,7 +281,7 @@ describe("a step's model", () => {
     );
     expect(check.queryByText("agt_scout") === null).toBe(true);
     await back(app);
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0].config).toEqual({
       instructions: "Match the invoice to the order.",
       agentId: "agt_scout",
@@ -318,7 +325,7 @@ describe("the canvas's Undo", () => {
     await waitFor(() => expect(card("agent_task-1")).toBeDefined());
     expect(await screen.findByText("Ready to publish")).toBeDefined();
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const spec = JSON.parse(code());
     expect(spec.entry).toBe("agent_task-1");
     expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
@@ -383,7 +390,7 @@ describe("the canvas's Undo", () => {
     await app.user.click(handle("agent_task-2", "target-left"));
     expect(await screen.findByText("Ready to publish")).toBeDefined();
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const spec = JSON.parse(code());
     expect(spec.entry).toBe("agent_task-1");
     expect(spec.edges).toEqual([{ from: "agent_task-1", to: "agent_task-2" }]);
@@ -449,7 +456,7 @@ describe("the canvas's Undo", () => {
     await app.user.click(handle("agent_task-3", "target-left"));
     expect(await screen.findByText("Ready to publish")).toBeDefined();
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const spec = JSON.parse(code());
     expect(spec.entry).toBe("agent_task-2");
     expect(spec.edges).toEqual([{ from: "agent_task-2", to: "agent_task-3" }]);
@@ -503,7 +510,7 @@ describe("the canvas's Undo", () => {
     await app.user.click(handle("agent_task-3", "target-left"));
     expect(await screen.findByText("Ready to publish")).toBeDefined();
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const spec = JSON.parse(code());
     expect(spec.entry).toBe("agent_task-2");
     expect(spec.edges).toEqual([{ from: "agent_task-2", to: "agent_task-3" }]);
@@ -664,7 +671,7 @@ describe("the dry run", () => {
 describe("what the editor never loses or overwrites", () => {
   test("broken code survives a look at a sub-view; the editor is blocked only while the code is broken", async () => {
     const { app } = await openEditor();
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const broken = code().replace('"Check the invoice",', '"Check the invoice"');
     await setCode(broken);
     await screen.findByText(/This is not a process yet/);
@@ -774,7 +781,7 @@ describe("what the editor never loses or overwrites", () => {
 
   test("opening a version over code that is not a process yet asks first, and keeps the code", async () => {
     const { app } = await openEditor();
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const broken = code().replace('"Check the invoice",', '"Check the invoice"');
     await setCode(broken);
     await screen.findByText(/This is not a process yet/);
@@ -1024,7 +1031,7 @@ async function expectLocked(app: App, name = "Pay supplier invoices") {
   expect(screen.queryByRole("toolbar", { name: "Edit steps" }) === null).toBe(true);
   expect(document.querySelector(".work-graph--editable") === null).toBe(true);
 
-  await app.user.click(mode("Code"));
+  await openCode(app);
   expect(codeView().contentDOM.getAttribute("contenteditable")).toBe("false");
   await setCode(code().replace('"Check the invoice",', '"Check the invoice"'));
   expect(screen.queryByText("Fix the code before leaving it") === null).toBe(true);
@@ -1070,7 +1077,7 @@ describe("the dry run's answers", () => {
       const invoices = fake.processes[0];
       if (invoices !== undefined) fake.processes[0] = { ...invoices, draftSpec: invoiceSpec() };
     });
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const edited = JSON.parse(code());
     edited.steps[1].id = "sign";
     edited.steps[1].title = "Sign it";
@@ -1116,7 +1123,7 @@ describe("worker tools and parallel fan-out configuration", () => {
     await app.user.type(check.getByRole("spinbutton", { name: "Max turns" }), "5");
     await back(app);
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0].config).toEqual({
       instructions: "Match the invoice to the order.",
       tools: ["search_wiki", "query_base"],
@@ -1132,7 +1139,7 @@ describe("worker tools and parallel fan-out configuration", () => {
     await app.user.clear(again.getByRole("spinbutton", { name: "Max turns" }));
     await back(app);
 
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0].config).toEqual({
       instructions: "Match the invoice to the order.",
     });
@@ -1160,7 +1167,7 @@ describe("worker tools and parallel fan-out configuration", () => {
     await app.user.selectOptions(step.getByRole("combobox", { name: /^Model/ }), "Claude Opus 5.5");
 
     await back(app, "Onboard a client");
-    await app.user.click(mode("Code"));
+    await openCode(app);
     expect(JSON.parse(code()).steps[0]).toMatchObject({
       kind: "fan_out",
       model: { model: "claude-opus-5-5" },
@@ -1193,7 +1200,7 @@ describe("worker tools and parallel fan-out configuration", () => {
     await app.user.selectOptions(editing.getByRole("combobox", { name: "Mode" }), "orchestrate");
     expect(editing.queryByRole("textbox", { name: "Items path" }) === null).toBe(true);
     await back(app, "Onboard a client");
-    await app.user.click(mode("Code"));
+    await openCode(app);
     const orchestrateConfig = JSON.parse(code()).steps[0].config;
     expect(orchestrateConfig.mode).toBe("orchestrate");
     expect("itemsPath" in orchestrateConfig).toBe(false);

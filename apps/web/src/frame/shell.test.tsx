@@ -5,6 +5,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
 import { APPEARANCE, readAppearance } from "../app/theme.tsx";
 import { memoryStore, STORAGE_KEYS } from "../platform/storage.ts";
+import * as commandPaletteModule from "./CommandPalette.tsx";
 import { foldText, rankPaletteItems } from "./CommandPalette.tsx";
 
 const WS = "workspace_birchwood";
@@ -30,6 +31,41 @@ describe("the command palette", () => {
     await commandK();
     return field();
   };
+
+  test("does not mount before the first Mod+K open, then mounts lazily and restores focus on close", async () => {
+    const Original = commandPaletteModule.CommandPalette;
+    const mounted = spyOn(commandPaletteModule, "CommandPalette");
+    try {
+      const app = await open();
+      const toggle = await screen.findByRole("button", { name: "Hide navigation" });
+      expect(mounted).not.toHaveBeenCalled();
+
+      await visit(app, "/wiki");
+      await screen.findByRole("heading", { level: 1, name: "Wiki" });
+      act(() => toggle.focus());
+      expect(mounted).not.toHaveBeenCalled();
+
+      await commandK();
+      const input = await field();
+      expect(mounted).toHaveBeenCalled();
+      expect(document.activeElement === input).toBe(true);
+
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+      await waitFor(() => expect(document.activeElement === toggle).toBe(true));
+
+      await commandK();
+      await field();
+      await app.user.keyboard("PRÍNT");
+      await app.user.keyboard("{Enter}");
+      await waitFor(() => expect(app.address()).toBe(`${HOME}/channel/ch_print`));
+      await waitFor(() => expect(document.activeElement?.id).toBe("content"));
+    } finally {
+      // React.lazy caches the resolved component function; keep delegating to Original after restore.
+      mounted.mockRestore();
+      mounted.mockImplementation(Original);
+    }
+  });
 
   test("Ctrl+K opens and closes it; it finds channels, agents and areas, without accents or case", async () => {
     const app = await open();
