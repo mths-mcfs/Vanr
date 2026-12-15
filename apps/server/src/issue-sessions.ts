@@ -19,7 +19,7 @@ import type { BudgetScope } from "@vanr/engine/usage";
 import { activitiesFromSteps, type StoredStep } from "@vanr/engine/work-state";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { AgentRow } from "./agents";
-import { canReadChannel, channelInWorkspace, openDm } from "./channels";
+import { channelInWorkspace, openDm, readableChannelsSql } from "./channels";
 import type { AppDeps } from "./context";
 import { conflict, forbidden, notFound } from "./http";
 import {
@@ -38,7 +38,8 @@ import { postMessage } from "./messages";
 import { readableRuns } from "./run-access";
 import { requireCanTalk } from "./runners/plans";
 
-const { boardColumns, budgetCounters, issueSessions, issues, messageDispatches, runs, runEvents } = schema;
+const { boardColumns, budgetCounters, channels, issueSessions, issues, messageDispatches, runs, runEvents } =
+  schema;
 export type SessionRow = typeof issueSessions.$inferSelect;
 type StoredState = SessionRow["state"];
 
@@ -664,43 +665,98 @@ export async function latestSessions(
   return out;
 }
 
-/** The activities of the session's run, for whoever reads its conversation; `null` for the others. */
-async function activitiesFor(
-  deps: AppDeps,
-  viewer: IssueViewer,
-  s: IssueSession,
-): Promise<IssueSession["activities"]> {
+/** Attaches run activities across all sessions in batched queries; `null` when viewer cannot read them. */
+async function attachActivities(deps: AppDeps, viewer: IssueViewer, list: IssueSession[]): Promise<void> {
   // What the agent did shows only to whoever asked for the session, and only while they read its conversation and
   // the run itself (the shared run rule). Anyone who reads the issue still sees the session's state.
-  if (!s.channelId || s.requestedBy !== viewer.userId) return null;
-  const readable = await canReadChannel(deps.db, { ...viewer, channelId: s.channelId });
-  if (!readable) return null;
-  if (!s.runId) return [];
-  const [run] = await deps.db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(and(eq(runs.id, s.runId), readableRuns(deps.db, viewer)));
-  if (!run) return null;
-  const steps = await deps.db
-    .select()
-    .from(runEvents)
-    .where(eq(runEvents.runId, s.runId))
-    .orderBy(asc(runEvents.seq));
-  const stored: StoredStep[] = steps.map((x) => ({
-    seq: x.seq,
-    kind: x.kind,
-    at: x.createdAt.toISOString(),
-    data: x.data as StoredStep["data"],
-  }));
-  return activitiesFromSteps(s.runId, stored, s.state === "error").map((a) => ({
-    kind: a.kind,
-    runId: a.runId,
-    seq: a.seq,
-    at: a.at,
-    ...(a.text !== undefined ? { text: a.text } : {}),
-    ...(a.tool !== undefined ? { tool: a.tool } : {}),
-    ...(a.ok !== undefined ? { ok: a.ok } : {}),
-  }));
+  const candidateChannelIds = [
+    ...new Set(list.flatMap((s) => (s.channelId && s.requestedBy === viewer.userId ? [s.channelId] : []))),
+  ];
+  const readableChannelIds = new Set(
+    candidateChannelIds.length === 0
+      ? []
+      : (
+          await deps.db
+            .select({ id: channels.id })
+            .from(channels)
+            .where(
+              and(
+                inArray(channels.id, candidateChannelIds),
+                sql`${channels.id} in ${readableChannelsSql(viewer)}`,
+              ),
+            )
+        ).map((c) => c.id),
+  );
+  const candidateRunIds = [
+    ...new Set(
+      list.flatMap((s) =>
+        s.channelId && s.requestedBy === viewer.userId && readableChannelIds.has(s.channelId) && s.runId
+          ? [s.runId]
+          : [],
+      ),
+    ),
+  ];
+  const readableRunIds = new Set(
+    candidateRunIds.length === 0
+      ? []
+      : (
+          await deps.db
+            .select({ id: runs.id })
+            .from(runs)
+            .where(and(inArray(runs.id, candidateRunIds), readableRuns(deps.db, viewer)))
+        ).map((r) => r.id),
+  );
+  const eventsByRun = new Map<string, StoredStep[]>();
+  if (readableRunIds.size > 0) {
+    const steps = await deps.db
+      .select({
+        runId: runEvents.runId,
+        seq: runEvents.seq,
+        kind: runEvents.kind,
+        createdAt: runEvents.createdAt,
+        data: runEvents.data,
+      })
+      .from(runEvents)
+      .where(inArray(runEvents.runId, [...readableRunIds]))
+      .orderBy(asc(runEvents.runId), asc(runEvents.seq));
+    for (const x of steps) {
+      let stepsForRun = eventsByRun.get(x.runId);
+      if (!stepsForRun) {
+        stepsForRun = [];
+        eventsByRun.set(x.runId, stepsForRun);
+      }
+      stepsForRun.push({
+        seq: x.seq,
+        kind: x.kind,
+        at: x.createdAt.toISOString(),
+        data: x.data as StoredStep["data"],
+      });
+    }
+  }
+  for (const s of list) {
+    if (!s.channelId || s.requestedBy !== viewer.userId || !readableChannelIds.has(s.channelId)) {
+      s.activities = null;
+      continue;
+    }
+    if (!s.runId) {
+      s.activities = [];
+      continue;
+    }
+    if (!readableRunIds.has(s.runId)) {
+      s.activities = null;
+      continue;
+    }
+    const stored = eventsByRun.get(s.runId) ?? [];
+    s.activities = activitiesFromSteps(s.runId, stored, s.state === "error").map((a) => ({
+      kind: a.kind,
+      runId: a.runId,
+      seq: a.seq,
+      at: a.at,
+      ...(a.text !== undefined ? { text: a.text } : {}),
+      ...(a.tool !== undefined ? { tool: a.tool } : {}),
+      ...(a.ok !== undefined ? { ok: a.ok } : {}),
+    }));
+  }
 }
 
 /** The sessions of an issue the person sees, newest first, with the activities they may see. */
@@ -721,7 +777,7 @@ export async function sessionsOfIssue(
     new Map([[issue.id, { number: issue.number, title: issue.title }]]),
     seesSessionSpend(viewer),
   );
-  for (const s of list) s.activities = await activitiesFor(deps, viewer, s);
+  await attachActivities(deps, viewer, list);
   return list;
 }
 
