@@ -100,6 +100,8 @@ export async function roleOf(
   return p?.role ?? "view";
 }
 
+const QUERY_CHUNK = 10_000;
+
 async function rolesOf(
   db: Db,
   me: { workspaceId: string; userId: string },
@@ -116,48 +118,50 @@ async function rolesOf(
   });
   if (!nonOwned.length) return roles;
   const channelIds = [...new Set(nonOwned.map((r) => r.channelId))];
-  const memberCh = db
-    .select({ id: channelMemberships.channelId })
-    .from(channelMemberships)
-    .where(
-      and(
-        inArray(channelMemberships.channelId, channelIds),
-        eq(channelMemberships.memberType, "person"),
-        eq(channelMemberships.memberId, me.userId),
-      ),
-    );
-  const readable = new Set(
-    (
-      await db
-        .select({ id: channels.id })
-        .from(channels)
-        .where(
-          and(
-            eq(channels.workspaceId, me.workspaceId),
-            inArray(channels.id, channelIds),
-            or(
-              and(eq(channels.kind, "channel"), eq(channels.visibility, "public")),
-              inArray(channels.id, memberCh),
-            ),
+  const readable = new Set<string>();
+  for (let i = 0; i < channelIds.length; i += QUERY_CHUNK) {
+    const chunk = channelIds.slice(i, i + QUERY_CHUNK);
+    const memberCh = db
+      .select({ id: channelMemberships.channelId })
+      .from(channelMemberships)
+      .where(
+        and(
+          inArray(channelMemberships.channelId, chunk),
+          eq(channelMemberships.memberType, "person"),
+          eq(channelMemberships.memberId, me.userId),
+        ),
+      );
+    const found = await db
+      .select({ id: channels.id })
+      .from(channels)
+      .where(
+        and(
+          eq(channels.workspaceId, me.workspaceId),
+          inArray(channels.id, chunk),
+          or(
+            and(eq(channels.kind, "channel"), eq(channels.visibility, "public")),
+            inArray(channels.id, memberCh),
           ),
-        )
-    ).map((c) => c.id),
-  );
+        ),
+      );
+    for (const c of found) readable.add(c.id);
+  }
   const visible = nonOwned.filter((r) => readable.has(r.channelId));
   if (!visible.length) return roles;
-  const parts = await db
-    .select({ assignmentId: assignmentParticipants.assignmentId, role: assignmentParticipants.role })
-    .from(assignmentParticipants)
-    .where(
-      and(
-        inArray(
-          assignmentParticipants.assignmentId,
-          visible.map((r) => r.id),
+  const visibleIds = visible.map((r) => r.id);
+  const partMap = new Map<string, AssignmentRole>();
+  for (let i = 0; i < visibleIds.length; i += QUERY_CHUNK) {
+    const parts = await db
+      .select({ assignmentId: assignmentParticipants.assignmentId, role: assignmentParticipants.role })
+      .from(assignmentParticipants)
+      .where(
+        and(
+          inArray(assignmentParticipants.assignmentId, visibleIds.slice(i, i + QUERY_CHUNK)),
+          eq(assignmentParticipants.userId, me.userId),
         ),
-        eq(assignmentParticipants.userId, me.userId),
-      ),
-    );
-  const partMap = new Map(parts.map((p) => [p.assignmentId, p.role]));
+      );
+    for (const p of parts) partMap.set(p.assignmentId, p.role);
+  }
   for (const r of visible) roles.set(r.id, partMap.get(r.id) ?? "view");
   return roles;
 }
@@ -637,18 +641,29 @@ export async function visibleAssignments(
   return (await fetchVisible(deps.db, me, opts)).rows;
 }
 
-async function loadSharedBatch(db: Db, ids: string[], userId: string) {
-  const decisionStats = new Map<
-    string,
-    { decisions: number; provisional: number; blockingQuestion: string | null }
-  >();
-  const pendingOther = new Map<
-    string,
-    { reviews: number; commands: number; submissions: number; steps: number }
-  >();
-  const joinStats = new Map<string, { pending: number; myPending: boolean }>();
-  const planMap = new Map<string, PlanItemRow[]>();
-  if (!ids.length) return { decisionStats, pendingOther, joinStats, planMap };
+type SharedBatch = {
+  decisionStats: Map<string, { decisions: number; provisional: number; blockingQuestion: string | null }>;
+  pendingOther: Map<string, { reviews: number; commands: number; submissions: number; steps: number }>;
+  joinStats: Map<string, { pending: number; myPending: boolean }>;
+  planMap: Map<string, PlanItemRow[]>;
+};
+
+async function loadSharedBatch(db: Db, ids: string[], userId: string): Promise<SharedBatch> {
+  const out: SharedBatch = {
+    decisionStats: new Map(),
+    pendingOther: new Map(),
+    joinStats: new Map(),
+    planMap: new Map(),
+  };
+  const uniqueIds = ids.length > QUERY_CHUNK ? [...new Set(ids)] : ids;
+  for (let i = 0; i < uniqueIds.length; i += QUERY_CHUNK) {
+    await loadSharedChunk(db, uniqueIds.slice(i, i + QUERY_CHUNK), userId, out);
+  }
+  return out;
+}
+
+async function loadSharedChunk(db: Db, ids: string[], userId: string, out: SharedBatch) {
+  const { decisionStats, pendingOther, joinStats, planMap } = out;
   const [decRows, otherRows, joinRows, planRows] = await Promise.all([
     db
       .select({
@@ -748,7 +763,6 @@ async function loadSharedBatch(db: Db, ids: string[], userId: string) {
     if (list) list.push(item);
     else planMap.set(item.assignmentId, [item]);
   }
-  return { decisionStats, pendingOther, joinStats, planMap };
 }
 
 async function enrichAssignments(

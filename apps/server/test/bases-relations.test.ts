@@ -1196,6 +1196,24 @@ describe("bases: the grid's bulk write (a paste, the fill handle, clearing a ran
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "create-only bulk write chunks file reference checks past 65,535 parameters and returns 400 base.invalid_props",
+    async () => {
+      const { workspaceId: ws, ana } = await team();
+      const b = await base(ana.api, ws, "ManyFiles", () => [
+        { id: "f", name: "F", type: "file" },
+        { id: "g", name: "G", type: "file" },
+      ]);
+      let seq = 0;
+      const ids = () => Array.from({ length: 100 }, () => String(seq++));
+      const ops = Array.from({ length: 330 }, () => ({ props: { f: ids(), g: ids() } }));
+      const err = await apiError(ana.api.bulkRows(ws, b.id, b.tableId, { ops }));
+      expect([err.status, err.code]).toEqual([400, "base.invalid_props"]);
+      expect((await ana.api.query(ws, b.id, b.tableId, {})).total).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("bases: who can call the new routes", () => {

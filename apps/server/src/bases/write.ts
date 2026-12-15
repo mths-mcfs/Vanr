@@ -1171,61 +1171,56 @@ async function validateCreateBatch(
     }
   }
 
-  const okPeople = people.size
-    ? new Set(
-        (
-          await tx
-            .select({ id: members.userId })
-            .from(members)
-            .where(and(eq(members.workspaceId, table.workspaceId), inArray(members.userId, [...people])))
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
-  const okBots = bots.size
-    ? new Set(
-        (
-          await tx
-            .select({ id: agents.id })
-            .from(agents)
-            .where(and(eq(agents.workspaceId, table.workspaceId), inArray(agents.id, [...bots])))
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
-  const okFiles = fileIds.size
-    ? new Set(
-        (
-          await tx
-            .select({ id: files.id })
-            .from(files)
-            .where(
-              and(
-                eq(files.workspaceId, table.workspaceId),
-                inArray(files.id, [...fileIds]),
-                isNull(files.deletedAt),
-              ),
-            )
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
+  const REF_CHUNK = 10_000;
+  const collectIds = async (
+    ids: ReadonlySet<string>,
+    fetch: (chunk: string[]) => Promise<{ id: string }[]>,
+  ) => {
+    const found = new Set<string>();
+    const list = [...ids];
+    for (let i = 0; i < list.length; i += REF_CHUNK) {
+      for (const r of await fetch(list.slice(i, i + REF_CHUNK))) found.add(r.id);
+    }
+    return found;
+  };
+  const okPeople = await collectIds(people, (chunk) =>
+    tx
+      .select({ id: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, table.workspaceId), inArray(members.userId, chunk))),
+  );
+  const okBots = await collectIds(bots, (chunk) =>
+    tx
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.workspaceId, table.workspaceId), inArray(agents.id, chunk))),
+  );
+  const okFiles = await collectIds(fileIds, (chunk) =>
+    tx
+      .select({ id: files.id })
+      .from(files)
+      .where(
+        and(eq(files.workspaceId, table.workspaceId), inArray(files.id, chunk), isNull(files.deletedAt)),
+      ),
+  );
   const okRelByTable = new Map<string, Set<string>>();
   for (const [targetTableId, ids] of relIdsByTable) {
     if (!ids.size) continue;
-    const found = new Set<string>();
-    const list = [...ids];
-    for (let i = 0; i < list.length; i += BATCH) {
-      const part = await tx
-        .select({ id: dbRows.id })
-        .from(dbRows)
-        .where(
-          and(
-            eq(dbRows.workspaceId, table.workspaceId),
-            eq(dbRows.tableId, targetTableId),
-            inArray(dbRows.id, list.slice(i, i + BATCH)),
+    okRelByTable.set(
+      targetTableId,
+      await collectIds(ids, (chunk) =>
+        tx
+          .select({ id: dbRows.id })
+          .from(dbRows)
+          .where(
+            and(
+              eq(dbRows.workspaceId, table.workspaceId),
+              eq(dbRows.tableId, targetTableId),
+              inArray(dbRows.id, chunk),
+            ),
           ),
-        );
-      for (const r of part) found.add(r.id);
-    }
-    okRelByTable.set(targetTableId, found);
+      ),
+    );
   }
 
   const propsList: Props[] = [];

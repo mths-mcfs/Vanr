@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, like } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 import { createAssignment } from "../src/assignments/engine";
 import { jobIdOf, workIdOf } from "../src/assignments/keys";
 import {
@@ -834,6 +834,32 @@ describe("who sees and does what", () => {
       } finally {
         await runner.close();
       }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "GET /assignments chunks queries cleanly past Postgres 65,535-parameter limit (>= 16,383 open assignments)",
+    async () => {
+      const t = await team();
+      const totalExtra = 16_383;
+      await server.deps.db.execute(sql`
+        insert into assignments (id, workspace_id, agent_id, channel_id, owner_id, title, goal, thread_id, status)
+        select 'asg_bulk_' || n, ${t.workspaceId}, ${t.agentId}, ${t.general}, ${t.ana.user.id},
+               'Title', 'Goal', 'msg_bulk_' || n, 'proposed'
+          from generate_series(1, ${totalExtra}::int) n`);
+      await server.deps.db.insert(assignmentDecisions).values({
+        id: newId("adec"),
+        assignmentId: `asg_bulk_${totalExtra}`,
+        question: "Second-chunk blocker?",
+        options: ["yes", "no"],
+        status: "pending",
+        blocking: true,
+      });
+      const res = await call(t.ana, "GET", `${ws(t.workspaceId)}/assignments?limit=1`);
+      expect(res.status).toBe(200);
+      expect(res.body.assignments).toHaveLength(1);
+      expect(res.body.counts).toEqual({ active: totalExtra + 1, blockedOnYou: 1, closed: 0 });
     },
     SERVER_TEST_MS,
   );
