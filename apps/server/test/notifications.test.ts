@@ -7,7 +7,8 @@ import { newId } from "@vanr/engine/ids";
 import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
 import { eq } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
-import { reclassify } from "../src/notifications";
+import { notify, reclassify } from "../src/notifications";
+import { saveSettings } from "../src/notify-settings";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -216,8 +217,8 @@ describe("notifications bulk reclassify", () => {
 
       // 30 visible toFyi + 1 snoozed toFyi + 20 toActionRule = 51 changed rows.
       expect(changedCount).toBe(51);
-      // 1 SELECT + 2 bulk UPDATEs (one per distinct (tab, ruleId) group) + 1 countsFor = 4 SQL.
-      expect(queries).toBe(4);
+      // 1 SELECT + 1 guarded bulk UPDATE (all groups in one chunk) + 1 countsFor = 3 SQL.
+      expect(queries).toBe(3);
 
       const shown = published.filter((p) => p.event.type === "notification.shown");
       const hidden = published.filter((p) => p.event.type === "notification.hidden");
@@ -257,6 +258,223 @@ describe("notifications bulk reclassify", () => {
       expect(second.result).toBe(0);
       expect(second.queries).toBe(1);
       expect(published).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "does not overwrite a concurrent routine_report -> routine_alert upgrade with stale classification (even with frozen clock)",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "NotifRace",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const db = server.deps.db;
+      const routineKey = `routine:rtn_${newId("r")}`;
+
+      // Seed [mention, routine_report, mention] all initially in action_needed (no rule).
+      const m1Id = newId("ntf");
+      const routineId = newId("ntf");
+      const m2Id = newId("ntf");
+      await db.insert(schema.notifications).values([
+        {
+          id: m1Id,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "mention",
+          groupKey: `mention:race-1-${++seq}`,
+          waiting: false,
+          tab: "action_needed",
+          critical: false,
+          reason: "mentioned",
+          ruleId: null,
+          priority: null,
+          actors: [{ type: "person", id: beto.user.id }],
+          source: { channelId: defaultChannelId, messageId: "m_race_1", label: "#general" },
+          latest: { text: "first mention" },
+          createdAt: clock,
+          updatedAt: clock,
+        },
+        {
+          id: routineId,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "routine_report",
+          groupKey: routineKey,
+          waiting: false,
+          tab: "action_needed",
+          critical: false,
+          reason: "routine_report",
+          ruleId: null,
+          priority: "action_needed",
+          actors: [],
+          source: { channelId: defaultChannelId, label: "Daily report" },
+          latest: { title: "Daily report ok" },
+          createdAt: clock,
+          updatedAt: clock,
+        },
+        {
+          id: m2Id,
+          workspaceId,
+          userId: ana.user.id,
+          kind: "mention",
+          groupKey: `mention:race-2-${++seq}`,
+          waiting: false,
+          tab: "action_needed",
+          critical: false,
+          reason: "mentioned",
+          ruleId: null,
+          priority: null,
+          actors: [{ type: "person", id: beto.user.id }],
+          source: { channelId: defaultChannelId, messageId: "m_race_2", label: "#general" },
+          latest: { text: "second mention" },
+          createdAt: clock,
+          updatedAt: clock,
+        },
+      ]);
+
+      // New settings put mentions and routine_report into FYI, while routine_alert stays in action_needed.
+      const nextSettings: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [
+          { id: "rule_mention", kind: "mention", tab: "fyi" },
+          { id: "rule_report", kind: "routine_report", tab: "fyi" },
+          { id: "rule_alert", kind: "routine_alert", tab: "action_needed" },
+        ],
+      };
+      await saveSettings(db, workspaceId, ana.user.id, nextSettings, clock);
+
+      // Intercept right after reclassify()'s initial SELECT and before its batched UPDATE to inject a
+      // concurrent notify() upgrading routine_report -> routine_alert on the exact same frozen clock.
+      const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
+        .$client;
+      const orig = client.query.bind(client);
+      let injected = false;
+      client.query = async (...args: unknown[]) => {
+        const sqlText = typeof args[0] === "string" ? args[0] : "";
+        const res = await orig(...args);
+        if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
+          injected = true;
+          client.query = orig;
+          await notify(server.deps, {
+            workspaceId,
+            userId: ana.user.id,
+            kind: "routine_alert",
+            priority: "action_needed",
+            groupKey: routineKey,
+            source: { channelId: defaultChannelId, label: "Daily report" },
+            latest: { title: "Daily report failed" },
+          });
+        }
+        return res;
+      };
+
+      published.length = 0;
+      let changedCount = -1;
+      try {
+        changedCount = await reclassify(server.deps, workspaceId, ana.user.id, nextSettings);
+      } finally {
+        client.query = orig;
+      }
+
+      expect(injected).toBe(true);
+      // Only the two mentions should be updated by reclassify(); the upgraded routine_alert must be skipped.
+      expect(changedCount).toBe(2);
+
+      const [routineAfter] = await db
+        .select()
+        .from(schema.notifications)
+        .where(eq(schema.notifications.id, routineId));
+      expect(routineAfter).toMatchObject({
+        kind: "routine_alert",
+        tab: "action_needed",
+        ruleId: "rule_alert",
+      });
+
+      const [m1After] = await db.select().from(schema.notifications).where(eq(schema.notifications.id, m1Id));
+      const [m2After] = await db.select().from(schema.notifications).where(eq(schema.notifications.id, m2Id));
+      expect(m1After).toMatchObject({ tab: "fyi", ruleId: "rule_mention" });
+      expect(m2After).toMatchObject({ tab: "fyi", ruleId: "rule_mention" });
+
+      // Ensure routine_alert was NEVER published with stale fyi/rule_report classification.
+      const routineEvents = published
+        .filter((p) => p.event.type === "notification.shown")
+        .map((p) => p.event.notification as AppNotification)
+        .filter((n) => n.id === routineId);
+      expect(routineEvents).toHaveLength(1);
+      expect(routineEvents[0]).toMatchObject({
+        kind: "routine_alert",
+        tab: "action_needed",
+        ruleId: "rule_alert",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "reclassifies 500 notifications across multiple rules in O(1) SQL queries",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const beto = await signedIn(server, "Beto", email("beto"));
+      const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
+        name: "Notif500",
+        context: "",
+        user: ana.user,
+      });
+      await joinWorkspace(server.deps.db, {
+        workspaceId,
+        userId: beto.user.id,
+        name: "Beto",
+        role: "member",
+      });
+      const chB = await seedChannel(server, workspaceId, {
+        name: `bulk-${++seq}`,
+        visibility: "public",
+        members: [ana, beto],
+      });
+
+      const rows: (typeof schema.notifications.$inferInsert)[] = Array.from({ length: 500 }, (_, i) => ({
+        id: newId("ntf"),
+        workspaceId,
+        userId: ana.user.id,
+        kind: i % 2 === 0 ? ("mention" as const) : ("reaction" as const),
+        groupKey: `bulk:${i}`,
+        waiting: false,
+        tab: i % 2 === 0 ? ("action_needed" as const) : ("fyi" as const),
+        critical: false,
+        reason: i % 2 === 0 ? "mentioned" : "reacted",
+        ruleId: null,
+        priority: null,
+        actors: [{ type: "person" as const, id: beto.user.id }],
+        source: { channelId: i % 2 === 0 ? defaultChannelId : chB, messageId: `m_500_${i}` },
+        latest: { text: `msg ${i}` },
+      }));
+      await server.deps.db.insert(schema.notifications).values(rows);
+
+      const settings: NotificationSettings = {
+        ...DEFAULT_SETTINGS,
+        rules: [
+          { id: "r_fyi", channelId: defaultChannelId, tab: "fyi" },
+          { id: "r_act", channelId: chB, tab: "action_needed" },
+        ],
+      };
+
+      published.length = 0;
+      const { result, queries } = await countSql(() =>
+        reclassify(server.deps, workspaceId, ana.user.id, settings),
+      );
+      expect(result).toBe(500);
+      // 1 SELECT + 1 chunked bulk UPDATE + 1 countsFor = 3 SQL for 500 rows across 2 rules.
+      expect(queries).toBe(3);
     },
     SERVER_TEST_MS,
   );
