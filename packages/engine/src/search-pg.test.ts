@@ -463,6 +463,126 @@ describe("search in SQL: beyond the contract", () => {
     expect(hits).toHaveLength(48);
     expect(seenCounts).toEqual([32]);
   });
+
+  test("upsert deduplicates in-flight isPublicChannel calls per channel and batches multi-row chunk inserts", async () => {
+    const db = await pglite();
+    const publicChannels = new Set(["pub"]);
+    const baseAccess = worldAccess({
+      publicChannels,
+      members: new Map([["pub", new Set(["user:u1"])]]),
+      workspaceMembers: new Set(["user:u1"]),
+    });
+    const callsByChannel = new Map<string, number>();
+    const index = new PgSearchIndex(db, {
+      access: {
+        ...baseAccess,
+        async isPublicChannel(channelId) {
+          callsByChannel.set(channelId, (callsByChannel.get(channelId) ?? 0) + 1);
+          await Promise.resolve();
+          return baseAccess.isPublicChannel(channelId);
+        },
+      },
+      embedder: fakeEmbedder(),
+    });
+    const source: SourceRef = { kind: "file", id: "batched-doc" };
+    const chunks: ChunkInput[] = Array.from({ length: 550 }, (_, ordinal) =>
+      chunk({
+        ordinal,
+        text: `batched section ${ordinal} marker_${ordinal}`,
+        page: ordinal % 2 === 0 ? ordinal + 1 : undefined,
+        authorId: ordinal % 3 === 0 ? "user:u1" : undefined,
+        scope: { kind: "channel", channelId: "pub" },
+      }),
+    );
+
+    await index.upsert(source, chunks);
+    expect(callsByChannel.get("pub")).toBe(1);
+
+    const rows = z
+      .array(z.object({ ordinal: z.number(), page: z.number().nullable(), embed_state: z.string() }))
+      .parse(
+        (
+          (await db.execute(
+            sql`select ordinal, page, embed_state from search_chunks where source_id = 'batched-doc' order by ordinal`,
+          )) as { rows?: unknown }
+        ).rows,
+      );
+    expect(rows).toHaveLength(550);
+    expect(rows[0]).toEqual({ ordinal: 0, page: 1, embed_state: "pending" });
+    expect(rows[1]).toEqual({ ordinal: 1, page: null, embed_state: "pending" });
+    expect(rows[549]).toEqual({ ordinal: 549, page: null, embed_state: "pending" });
+    expect(
+      (await index.search({ workspaceId: "o", userId: "u1" }, "marker_549")).map((h) => h.ordinal),
+    ).toEqual([549]);
+
+    // Channel visibility is NOT cached across separate upsert() invocations.
+    publicChannels.delete("pub");
+    await index.upsert(source, chunks);
+    expect(callsByChannel.get("pub")).toBe(2);
+    const states = z
+      .array(z.object({ embed_state: z.string() }))
+      .parse(
+        (
+          (await db.execute(
+            sql`select distinct embed_state from search_chunks where source_id = 'batched-doc'`,
+          )) as { rows?: unknown }
+        ).rows,
+      );
+    expect(states).toEqual([{ embed_state: "none" }]);
+
+    // Empty replacement deletes every batched chunk cleanly.
+    await index.upsert(source, []);
+    const remaining = z
+      .array(z.object({ c: z.number() }))
+      .parse(
+        (
+          (await db.execute(
+            sql`select count(*)::int as c from search_chunks where source_id = 'batched-doc'`,
+          )) as { rows?: unknown }
+        ).rows,
+      );
+    expect(remaining[0]?.c).toBe(0);
+  });
+
+  test("staleSources proves full chunk equality and detects text, page, scope, missing, and channel privacy changes", async () => {
+    const db = await pglite();
+    const publicChannels = new Set(["pub"]);
+    const access = worldAccess({
+      publicChannels,
+      members: new Map([["pub", new Set(["user:u1"])]]),
+      workspaceMembers: new Set(["user:u1"]),
+    });
+    const index = new PgSearchIndex(db, { access, embedder: fakeEmbedder() });
+    const a = [chunk({ title: "A", text: "alpha", page: 1 })];
+    const b = [chunk({ title: "B", text: "beta", scope: { kind: "workspace" } })];
+    await index.upsert({ kind: "file", id: "fa" }, a);
+    await index.upsert({ kind: "file", id: "fb" }, b);
+
+    expect(
+      await index.staleSources("file", [
+        { id: "fa", chunks: a },
+        { id: "fb", chunks: b },
+      ]),
+    ).toEqual([]);
+
+    // Content or page change marks only that source stale; missing source is stale.
+    expect(
+      await index.staleSources("file", [
+        { id: "fa", chunks: [chunk({ title: "A", text: "alpha edited", page: 1 })] },
+        { id: "fb", chunks: b },
+        { id: "fc", chunks: [chunk({ title: "C", text: "missing" })] },
+      ]),
+    ).toEqual(["fa", "fc"]);
+
+    // Channel turning private marks only the channel-scoped source stale under cloud embedder.
+    publicChannels.delete("pub");
+    expect(
+      await index.staleSources("file", [
+        { id: "fa", chunks: a },
+        { id: "fb", chunks: b },
+      ]),
+    ).toEqual(["fa"]);
+  });
 });
 
 describe.skipIf(!url)("search on a real Postgres", () => {
@@ -915,5 +1035,36 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       sql`select embed_state, (embedding is not null) as has_vec from search_chunks where source_id = 'race-b'`,
     )) as unknown as { embed_state: string; has_vec: boolean }[];
     expect(rowB).toEqual({ embed_state: "none", has_vec: false });
+  });
+
+  test("batched upsert preserves unchanged vectors by hash/model while re-queuing changed chunks", async () => {
+    const db = await realPostgres();
+    const embedder = fakeEmbedder({ model: "voyage-4" });
+    const index = new PgSearchIndex(db, { access: worldAccess(world), embedder });
+    const source: SourceRef = { kind: "file", id: "vec-batch" };
+    await index.upsert(source, [
+      chunk({ ordinal: 0, text: "steady vector chunk zero" }),
+      chunk({ ordinal: 1, text: "original vector chunk one" }),
+    ]);
+    expect(await index.embedPending()).toBe(2);
+
+    // Update only ordinal 1: ordinal 0 keeps its done vector in the batched insert, ordinal 1 goes pending.
+    await index.upsert(source, [
+      chunk({ ordinal: 0, text: "steady vector chunk zero" }),
+      chunk({ ordinal: 1, text: "modified vector chunk one" }),
+    ]);
+    const rows = (await db.execute(
+      sql`select ordinal, embed_state, embedding_model, (embedding is not null) as has_vec
+          from search_chunks where source_id = 'vec-batch' order by ordinal`,
+    )) as unknown as {
+      ordinal: number;
+      embed_state: string;
+      embedding_model: string | null;
+      has_vec: boolean;
+    }[];
+    expect(rows).toEqual([
+      { ordinal: 0, embed_state: "done", embedding_model: "voyage:voyage-4", has_vec: true },
+      { ordinal: 1, embed_state: "pending", embedding_model: null, has_vec: false },
+    ]);
   });
 });

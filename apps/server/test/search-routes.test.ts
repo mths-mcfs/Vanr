@@ -8,9 +8,9 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ASK_LIMIT } from "../src/search-ask";
-import { backfillSearch, reindex } from "../src/search-index";
+import { backfillSearch, createSearchIndex, reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { Browser, body, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "./seed";
@@ -254,6 +254,137 @@ describe("search: every kind the index accepts", () => {
     await backfillSearch(server.deps);
     await backfillSearch(server.deps);
     expect(await chunks()).toEqual(before);
+  });
+
+  test("backfillSearch reindexes when only file_versions.pages changes without touching files.updated_at", async () => {
+    const { workspaceId, ana } = await team();
+    const fileId = newId("file");
+    const fixedTime = new Date("2026-01-15T10:00:00Z");
+    const actor = { type: "person" as const, id: ana.user.id };
+    await server.deps.db.insert(schema.files).values({
+      id: fileId,
+      workspaceId,
+      title: "Extracted handbook",
+      kind: "file",
+      version: 1,
+      createdBy: actor,
+      updatedBy: actor,
+      createdAt: fixedTime,
+      updatedAt: fixedTime,
+    });
+    await server.deps.db.insert(schema.fileVersions).values({
+      fileId,
+      version: 1,
+      blobKey: `blobs/${fileId}`,
+      fileName: "handbook.pdf",
+      contentType: "application/pdf",
+      size: 512,
+      pages: [{ page: 1, markdown: "initial extracted cobalt phrase" }],
+      author: actor,
+    });
+    await reindex(server.deps, { kind: "file", id: fileId });
+    expect(await ids(ana, workspaceId, "cobalt")).toEqual([`file:${fileId}`]);
+
+    // Mimic drive-extract.ts updating file_versions.pages without modifying files.updated_at or version.
+    await server.deps.db
+      .update(schema.fileVersions)
+      .set({ pages: [{ page: 1, markdown: "fresh extracted saffron phrase" }] })
+      .where(and(eq(schema.fileVersions.fileId, fileId), eq(schema.fileVersions.version, 1)));
+    const [fileRow] = await server.deps.db
+      .select({ updatedAt: schema.files.updatedAt, version: schema.files.version })
+      .from(schema.files)
+      .where(eq(schema.files.id, fileId));
+    expect(fileRow?.updatedAt.getTime()).toBe(fixedTime.getTime());
+    expect(fileRow?.version).toBe(1);
+
+    await backfillSearch(server.deps);
+    expect(await ids(ana, workspaceId, "saffron")).toEqual([`file:${fileId}`]);
+    expect(await ids(ana, workspaceId, "cobalt")).toEqual([]);
+  });
+
+  test("backfillSearch reflects channel privacy flips in embed_state, preserves local mode, and skips unchanged pages", async () => {
+    const { workspaceId, ana } = await team();
+    const room = await seedChannel(server, workspaceId, { name: "boardroom", members: [ana] });
+    const fileId = newId("file");
+    const actor = { type: "person" as const, id: ana.user.id };
+    await server.deps.db.insert(schema.files).values({
+      id: fileId,
+      workspaceId,
+      title: "Board deck",
+      kind: "document",
+      version: 1,
+      channelId: room,
+      createdBy: actor,
+      updatedBy: actor,
+    });
+    await server.deps.db.insert(schema.fileVersions).values({
+      fileId,
+      version: 1,
+      content: { kind: "document", markdown: "quarterly boardroom strategy" },
+      author: actor,
+    });
+
+    const cloudSearch = createSearchIndex({
+      ...server.deps,
+      config: { ...server.deps.config, search: { ...server.deps.config.search, embedder: { kind: "fake" } } },
+    });
+    const cloudDeps = { db: server.deps.db, search: cloudSearch };
+    await reindex(cloudDeps, { kind: "file", id: fileId });
+
+    const chunkState = async () =>
+      server.deps.db
+        .select({ id: schema.searchChunks.id, embedState: schema.searchChunks.embedState })
+        .from(schema.searchChunks)
+        .where(eq(schema.searchChunks.sourceId, fileId));
+
+    const initial = await chunkState();
+    expect(initial.map((r) => r.embedState)).toEqual(["pending"]);
+
+    // First backfill syncs any earlier tests' files (indexed with embedder off) to cloud mode without touching fileId.
+    await backfillSearch(cloudDeps, 2);
+    expect(await chunkState()).toEqual(initial);
+
+    // Subsequent unchanged pass skips reindexing completely across pages (same chunk ids, zero upsert calls).
+    const upsertSpy = spyOn(cloudSearch, "withDb");
+    try {
+      await backfillSearch(cloudDeps, 2);
+      expect(await chunkState()).toEqual(initial);
+      expect(upsertSpy).not.toHaveBeenCalled();
+    } finally {
+      upsertSpy.mockRestore();
+    }
+
+    // Channel flips public -> private directly in DB: cloud backfill clears embed_state to none.
+    await server.deps.db
+      .update(schema.channels)
+      .set({ visibility: "private" })
+      .where(eq(schema.channels.id, room));
+    await backfillSearch(cloudDeps, 2);
+    expect((await chunkState()).map((r) => r.embedState)).toEqual(["none"]);
+
+    // Under local embedding mode, private-channel files remain eligible (pending).
+    const localSearch = createSearchIndex({
+      ...server.deps,
+      config: {
+        ...server.deps.config,
+        search: {
+          ...server.deps.config.search,
+          embedder: { kind: "local", url: "http://127.0.0.1:11434", model: "local-bge" },
+        },
+      },
+    });
+    await backfillSearch({ db: server.deps.db, search: localSearch }, 2);
+    expect((await chunkState()).map((r) => r.embedState)).toEqual(["pending"]);
+
+    // Flipping back to public under cloud mode re-queues embed_state to pending.
+    await backfillSearch(cloudDeps, 2);
+    expect((await chunkState()).map((r) => r.embedState)).toEqual(["none"]);
+    await server.deps.db
+      .update(schema.channels)
+      .set({ visibility: "public" })
+      .where(eq(schema.channels.id, room));
+    await backfillSearch(cloudDeps, 2);
+    expect((await chunkState()).map((r) => r.embedState)).toEqual(["pending"]);
   });
 });
 

@@ -545,6 +545,32 @@ export function fileParts(version: typeof fileVersions.$inferSelect): TextPart[]
   }
 }
 
+/** Builds the expected search chunks for a file row and its current version. */
+function fileChunks(
+  row: typeof files.$inferSelect,
+  v: typeof fileVersions.$inferSelect | null,
+): ChunkInput[] {
+  if (row.deletedAt || !v) return [];
+  const parts = fileParts(v);
+  const has: HasFacet[] = [];
+  if (row.kind === "file") has.push("file");
+  if (v.contentType?.startsWith("image/")) has.push("image");
+  for (const p of parts) has.push(...textFacets(p.text));
+  return chunksOf(
+    {
+      workspaceId: row.workspaceId,
+      title: row.title,
+      scope: row.channelId ? { kind: "channel", channelId: row.channelId } : { kind: "workspace" },
+      url: `/workspace/${row.workspaceId}/drive?file=${row.id}`,
+      authorId: actorKey(row.createdBy),
+      updatedAt: row.updatedAt.toISOString(),
+      createdAt: row.createdAt.toISOString(),
+      facets: { has: unique(has), is: row.createdBy.type === "agent" ? ["agent"] : [] },
+    },
+    parts,
+  );
+}
+
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** Reads the locked source and returns its chunks (empty: it leaves the search). */
@@ -618,25 +644,7 @@ async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<Ch
         .select()
         .from(fileVersions)
         .where(and(eq(fileVersions.fileId, row.id), eq(fileVersions.version, row.version)));
-      if (!v) return [];
-      const parts = fileParts(v);
-      const has: HasFacet[] = [];
-      if (row.kind === "file") has.push("file");
-      if (v.contentType?.startsWith("image/")) has.push("image");
-      for (const p of parts) has.push(...textFacets(p.text));
-      return chunksOf(
-        {
-          workspaceId: row.workspaceId,
-          title: row.title,
-          scope: row.channelId ? { kind: "channel", channelId: row.channelId } : { kind: "workspace" },
-          url: `/workspace/${row.workspaceId}/drive?file=${row.id}`,
-          authorId: actorKey(row.createdBy),
-          updatedAt: row.updatedAt.toISOString(),
-          createdAt: row.createdAt.toISOString(),
-          facets: { has: unique(has), is: row.createdBy.type === "agent" ? ["agent"] : [] },
-        },
-        parts,
-      );
+      return fileChunks(row, v ?? null);
     }
     case "issue": {
       const [row] = await tx.select().from(issues).where(eq(issues.id, ref.id)).for("share");
@@ -784,17 +792,30 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
   let after = "";
   for (;;) {
     const rows = await deps.db
-      .select({ id: files.id })
+      .select({ file: files, version: fileVersions })
       .from(files)
+      .leftJoin(fileVersions, and(eq(fileVersions.fileId, files.id), eq(fileVersions.version, files.version)))
       .where(and(isNull(files.deletedAt), sql`${files.id} > ${after}`))
       .orderBy(files.id)
       .limit(batch);
     if (!rows.length) break;
-    for (const { id } of rows) {
+    const candidates = rows.map(({ file, version }) => ({
+      id: file.id,
+      chunks: fileChunks(file, version),
+    }));
+    let stale: string[];
+    try {
+      stale = await deps.search.staleSources("file", candidates);
+    } catch {
+      stale = candidates.map((c) => c.id);
+    }
+    for (const id of stale) {
       await reindex(deps, { kind: "file", id });
-      after = id;
       n++;
     }
+    const last = rows.at(-1);
+    if (last) after = last.file.id;
+    if (rows.length < batch) break;
   }
   const query = sql`select t.id from db_rows t
     where not exists (select 1 from search_chunks c where c.source_kind = 'db_row' and c.source_id = t.id)
