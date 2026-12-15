@@ -18,7 +18,7 @@ let customer = "";
 let server: RunningServer;
 beforeAll(async () => {
   if (!TEST_POSTGRES_URL) return;
-  customer = await testDatabaseUrl("vanr_customer");
+  customer = await testDatabaseUrl("vanr_customer", { empty: true });
   const admin = postgres(customer, { max: 1, onnotice: () => {} });
   try {
     await admin.unsafe(`

@@ -60,7 +60,11 @@ async function withDatabase(kind: "PGlite" | "Postgres", setup: string, fn: (run
     }
     return;
   }
-  const db = postgres(await testDatabaseUrl("vanr_identity"), { max: 1, onnotice: () => {}, prepare: false });
+  const db = postgres(await testDatabaseUrl("vanr_identity", { empty: true }), {
+    max: 1,
+    onnotice: () => {},
+    prepare: false,
+  });
   try {
     await db.unsafe(FIXTURES + setup);
     await fn(async (sql, p = policy, raw, before) => {

@@ -98,8 +98,38 @@ export function pgliteConnector(pg: PGlite): SqlConnector {
   });
 }
 
+let memorySnapshot: Promise<Blob | File> | null = null;
+
+async function buildMemorySnapshot(): Promise<Blob | File> {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const seed = new PGlite();
+  try {
+    await seed.waitReady;
+    return await seed.dumpDataDir("none");
+  } finally {
+    try {
+      if (!seed.closed) await seed.close();
+    } catch {
+      // Seed cleanup failed; keep the seed outcome.
+    }
+  }
+}
+
+function getMemorySnapshot(): Promise<Blob | File> {
+  if (!memorySnapshot) {
+    const pending = buildMemorySnapshot().catch((e) => {
+      if (memorySnapshot === pending) memorySnapshot = null;
+      throw e;
+    });
+    memorySnapshot = pending;
+  }
+  return memorySnapshot;
+}
+
 /** In-memory Postgres for tests that need a "customer database". */
 export async function memoryPostgres(): Promise<PGlite> {
-  const { PGlite } = await import("@electric-sql/pglite");
-  return new PGlite();
+  const [{ PGlite }, loadDataDir] = await Promise.all([import("@electric-sql/pglite"), getMemorySnapshot()]);
+  const pg = new PGlite({ loadDataDir, relaxedDurability: true });
+  await pg.waitReady;
+  return pg;
 }

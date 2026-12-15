@@ -9,7 +9,7 @@ import { count } from "drizzle-orm";
 import { createApp } from "./app";
 import { createEngine } from "./assignments/motor";
 import type { Verifier } from "./assignments/verify";
-import { createAuth, type SignupDecision } from "./auth";
+import { createAuth, type PasswordHasher, type SignupDecision } from "./auth";
 import { resumeRecalcs, stopRecalcs } from "./bases/write";
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
@@ -115,6 +115,8 @@ interface StartOptions {
   tickEveryMs?: number;
   /** Tests: the process motor's executors, effect policy, slots or sweep in place of the server's. */
   processes?: Partial<ProcessMotorOptions>;
+  /** Tests: replaces Better Auth's default scrypt hasher via DI only (never from env or Config). */
+  password?: PasswordHasher;
 }
 
 /** The boot's steps that touch the outside: the instance lock, the database and the VAPID keys. */
@@ -378,6 +380,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     mailer,
     trustedOrigins: origins,
     signupAllowed,
+    password: opts.password,
     // A signed-out or revoked session closes at once every socket it opened (the browser's real time and the
     // live wiki) and the interventions it held. This is the one place Better Auth's session end reaches.
     onSessionEnded: async (sessionId) => {
