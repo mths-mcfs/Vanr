@@ -365,8 +365,11 @@ describe("cleanHeading", () => {
     ["Caf&eacute; &tilde; &#128; &#x9f; &#xfdd0; &#xffff;", "Caf\u00e9 \u02dc \ufffd \ufffd \ufffd \ufffd"],
     ["_**a****b*_", "a*b"],
     ["**a****b*", "**a***b"],
+    ["_a**b*******c***_", "ab**c"],
     ["a\v_b_", "a\vb"],
     ["<dev!ops@example.com> and <abc:foo\u007fbar>", "<dev!ops@example.com> and <abc:foo\u007fbar>"],
+    ['[a[b]](<[c[d]](u "title")> "bad)', '[a[b]](<c[d]> "bad)'],
+    ["[a[b]](<[c[d]](u 'title')> 'bad)", "[a[b]](<c[d]> 'bad)"],
   ])("matches CommonMark inline stripping for %s", (input, expected) => {
     expect(cleanHeading(input)).toBe(expected);
   });
@@ -380,6 +383,7 @@ describe("cleanHeading", () => {
       "[".repeat(40000),
       "[a](".repeat(20000),
       `${"[a[b]c](".repeat(8000)})`,
+      '[a[b]]("'.repeat(8000),
       `${"[\\]".repeat(2000)}${"[a[b]c](d)".repeat(2000)}`,
       "*a ".repeat(8000) + " b*".repeat(8000),
       "_a ".repeat(8000) + " b_".repeat(8000),

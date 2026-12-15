@@ -402,8 +402,30 @@ function classifyFlankChar(s: string, index: number): { ws: boolean; punct: bool
   return { ws: UNICODE_WS_RE.test(ch), punct: UNICODE_PUNCT_RE.test(ch) };
 }
 
-type ScanLimitKey = "gt" | "comment" | "pi" | "cdata" | "semi" | "rparen" | "dquote" | "squote";
+type ScanLimitKey = "gt" | "comment" | "pi" | "cdata" | "semi";
 type ScanLimits = Record<ScanLimitKey, number>;
+
+interface TailLastIndex {
+  rparen: number;
+  gt: number;
+  dquote: number;
+  squote: number;
+}
+
+function hasCharAtOrAfter(
+  s: string,
+  ch: string,
+  from: number,
+  cache: TailLastIndex,
+  key: keyof TailLastIndex,
+): boolean {
+  let last = cache[key];
+  if (last === -2) {
+    last = s.lastIndexOf(ch);
+    cache[key] = last;
+  }
+  return last >= from;
+}
 
 function findCached(s: string, needle: string, from: number, limits: ScanLimits, key: ScanLimitKey): number {
   const cur = limits[key];
@@ -521,14 +543,14 @@ function isEscapedAsciiPunct(s: string, pos: number): boolean {
   return next < 128 && ASCII_PUNCT[next] === 1;
 }
 
-function matchInlineLinkTail(s: string, start: number, limits: ScanLimits): number {
-  if (findCached(s, ")", start, limits, "rparen") < 0) return -1;
+function matchInlineLinkTail(s: string, start: number, tailLast: TailLastIndex): number {
+  if (!hasCharAtOrAfter(s, ")", start, tailLast, "rparen")) return -1;
   const n = s.length;
   let pos = skipLinkWs(s, start);
   if (pos < n && s.charCodeAt(pos) === 41) return pos + 1;
 
   if (s.charCodeAt(pos) === 60) {
-    if (findCached(s, ">", pos + 1, limits, "gt") < 0) return -1;
+    if (!hasCharAtOrAfter(s, ">", pos + 1, tailLast, "gt")) return -1;
     for (pos++; pos < n; pos++) {
       const c = s.charCodeAt(pos);
       if (c === 92 && isEscapedAsciiPunct(s, pos)) pos++;
@@ -562,8 +584,8 @@ function matchInlineLinkTail(s: string, start: number, limits: ScanLimits): numb
 
   const q = s.charCodeAt(pos);
   if (q !== 34 && q !== 39 && q !== 40) return -1;
-  if (q === 34 && findCached(s, '"', pos + 1, limits, "dquote") < 0) return -1;
-  if (q === 39 && findCached(s, "'", pos + 1, limits, "squote") < 0) return -1;
+  if (q === 34 && !hasCharAtOrAfter(s, '"', pos + 1, tailLast, "dquote")) return -1;
+  if (q === 39 && !hasCharAtOrAfter(s, "'", pos + 1, tailLast, "squote")) return -1;
   const closeCh = q === 40 ? 41 : q;
   let closed = false;
   for (pos++; pos < n; pos++) {
@@ -605,9 +627,16 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
 
   const prev = new Int32Array(count);
   const next = new Int32Array(count);
+  // Tracks all unfinalized delimiters (including closing-only runs) for inner resolution when an outer pair matches.
+  const remPrev = new Int32Array(count);
+  const remNext = new Int32Array(count);
   for (let i = 0; i < count; i++) {
-    prev[i] = i - 1;
-    next[i] = i + 1 < count ? i + 1 : -1;
+    const p = i - 1;
+    const nx = i + 1 < count ? i + 1 : -1;
+    prev[i] = p;
+    next[i] = nx;
+    remPrev[i] = p;
+    remNext[i] = nx;
   }
 
   const unlink = (idx: number) => {
@@ -615,6 +644,13 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
     const nx = next[idx] as number;
     if (p >= 0) next[p] = nx;
     if (nx >= 0) prev[nx] = p;
+  };
+
+  const unlinkRem = (idx: number) => {
+    const p = remPrev[idx] as number;
+    const nx = remNext[idx] as number;
+    if (p >= 0) remNext[p] = nx;
+    if (nx >= 0) remPrev[nx] = p;
   };
 
   const openersBottom = new Int32Array(12).fill(-1);
@@ -667,11 +703,11 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
     opener.remLen -= useDelims;
     closer.remLen -= useDelims;
 
-    // Resolve remaining inner delimiters if any were partially consumed before splicing them out.
-    const firstInner = next[openerIdx] as number;
-    if (firstInner >= 0 && firstInner !== closerIdx && (next[firstInner] as number) !== closerIdx) {
+    // Resolve remaining inner delimiters (including closing-only runs) if any were shrunk before splicing them out.
+    const firstInner = remNext[openerIdx] as number;
+    if (firstInner >= 0 && firstInner !== closerIdx && (remNext[firstInner] as number) !== closerIdx) {
       let hasShrunk = false;
-      for (let cur = firstInner; cur >= 0 && cur !== closerIdx; cur = next[cur] as number) {
+      for (let cur = firstInner; cur >= 0 && cur !== closerIdx; cur = remNext[cur] as number) {
         const innerTok = tokens[delimIndices[bottomDelimIdx + cur] as number];
         if (typeof innerTok === "object" && innerTok.kind === "delim" && innerTok.shrunk) {
           hasShrunk = true;
@@ -680,7 +716,7 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       }
       if (hasShrunk) {
         const innerDelims: number[] = [];
-        for (let cur = firstInner; cur >= 0 && cur !== closerIdx; cur = next[cur] as number) {
+        for (let cur = firstInner; cur >= 0 && cur !== closerIdx; cur = remNext[cur] as number) {
           const tokIdx = delimIndices[bottomDelimIdx + cur] as number;
           const innerTok = tokens[tokIdx];
           if (typeof innerTok === "object" && innerTok.kind === "delim" && innerTok.remLen > 0) {
@@ -694,9 +730,12 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
 
     next[openerIdx] = closerIdx;
     prev[closerIdx] = openerIdx;
+    remNext[openerIdx] = closerIdx;
+    remPrev[closerIdx] = openerIdx;
 
     if (opener.remLen === 0) {
       unlink(openerIdx);
+      unlinkRem(openerIdx);
     } else {
       opener.shrunk = true;
       const clamp = prev[openerIdx] as number;
@@ -707,6 +746,7 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
     if (closer.remLen === 0) {
       const nextCloser = next[closerIdx] as number;
       unlink(closerIdx);
+      unlinkRem(closerIdx);
       closerIdx = nextCloser;
     } else {
       closer.shrunk = true;
@@ -794,16 +834,8 @@ function stripCommonMarkInline(s: string): string {
   const delimIndices: number[] = [];
   const brackets: BracketEntry[] = [];
   let minActiveBracket = 0;
-  const limits: ScanLimits = {
-    gt: -1,
-    comment: -1,
-    pi: -1,
-    cdata: -1,
-    semi: -1,
-    rparen: -1,
-    dquote: -1,
-    squote: -1,
-  };
+  const limits: ScanLimits = { gt: -1, comment: -1, pi: -1, cdata: -1, semi: -1 };
+  const tailLast: TailLastIndex = { rparen: -2, gt: -2, dquote: -2, squote: -2 };
   let tickRuns: Map<number, number[]> | null = null;
   let tickCursors: Map<number, number> | null = null;
 
@@ -909,7 +941,7 @@ function stripCommonMarkInline(s: string): string {
       const opener = brackets.pop();
       if (brackets.length < minActiveBracket) minActiveBracket = brackets.length;
       const tailEnd =
-        opener?.active && s.charCodeAt(pos + 1) === 40 ? matchInlineLinkTail(s, pos + 2, limits) : -1;
+        opener?.active && s.charCodeAt(pos + 1) === 40 ? matchInlineLinkTail(s, pos + 2, tailLast) : -1;
       if (tailEnd < 0 || !opener) {
         tokens.push("]");
         pos++;
