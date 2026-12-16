@@ -196,6 +196,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const liveEditorReadyRef = useRef(false);
   const liveSyncedRef = useRef(false);
   const editableRef = useRef(false);
+  const editorEditableRef = useRef(false);
   const canApplyTemplateRef = useRef(false);
   const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
   const ownVersionRef = useRef(0);
@@ -351,6 +352,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
+        // A1: revoke editability synchronously in the same tick as 4409/4403 before React flushes effects.
+        mayWrite.current = false;
+        editableRef.current = false;
+        editorEditableRef.current = false;
+        editor.current?.lockEditing();
         setConflict(null);
         setDeleting(false);
         setConfirmingDirectEdits(false);
@@ -519,13 +525,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const createSubpage = useCallback(
     async (subpageTitle: string): Promise<{ slug: string; title: string } | null> => {
       const current = page.data;
-      if (current === undefined || !mayWrite.current) return null;
+      const parentId = current?.id?.trim() ?? "";
+      // A5 & A1: require a verified parent id and active write access; never create an open root page.
+      if (current === undefined || parentId === "" || !mayWrite.current || !editorEditableRef.current) {
+        return null;
+      }
       try {
         const created = await api.createWikiPage({
           workspaceId,
           body: {
             title: subpageTitle,
-            ...(current.id !== undefined && { parentId: current.id, inheritParentAccess: true }),
+            parentId,
+            inheritParentAccess: true,
             ...(current.folder !== "" && { folder: current.folder }),
           },
         });
@@ -538,6 +549,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [api, page.data, refresh, workspaceId],
   );
+  const canEditNow = useCallback(() => mayWrite.current && editorEditableRef.current, []);
   const hooks = useMemo(
     () => ({
       resolve,
@@ -770,6 +782,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     !denied && (admin || (!p.locked && !live.readOnly && (pageGoverned ? governs : createdIt)));
   const canEditMeta = canWrite && (docKindOf(p) !== "policy" || !pageGoverned || governs);
   const editable = canWrite && editing && source?.kind === "live";
+  editorEditableRef.current = editable;
   if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
   const toggleWide = () => {
     setWide((current) => {
@@ -1460,6 +1473,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     resolveMentions={resolveMentions}
                     openAddress={(next) => void goToAddress(next)}
                     onCreateSubpage={createSubpage}
+                    allowCreateSubpage={Boolean(p.id?.trim())}
+                    canEditNow={canEditNow}
                     proposed={proposed}
                     commentHighlights={commentHighlights}
                     provenance={provenanceOverlay}

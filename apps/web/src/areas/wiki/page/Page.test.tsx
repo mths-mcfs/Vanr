@@ -1482,6 +1482,131 @@ describe("a wiki page", () => {
     }
   });
 
+  test("A1: collab close 4409 synchronously blocks menu subpage creation and Yjs writes in the same tick", async () => {
+    const server = newServer();
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Locked Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Locked Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Locked Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Locked Spec”" });
+
+      const ws = FakeCollabSocket.instances[0];
+      expect(ws).toBeDefined();
+      const sentAfterLock: Uint8Array[] = [];
+      if (ws !== undefined) {
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          sentAfterLock.push(bytes);
+          origSend(data);
+        };
+      }
+
+      // Fire 4409 and click the still-mounted option in the EXACT same synchronous tick before React re-renders.
+      act(() => {
+        ws?.serverClose(4409, "page_locked");
+        fireEvent.mouseDown(option);
+        fireEvent.keyDown(editorEl, { key: "Enter" });
+      });
+
+      await waitFor(() => expect(screen.queryByRole("option", { name: /Locked Spec/ })).toBeNull());
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+      expect(sentAfterLock).toEqual([]);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("A5: missing parent page id blocks quick subpage creation instead of creating an open root page", async () => {
+    const server = newServer();
+    const baseDetail = (
+      server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }
+    ).detail.bind(server.wiki);
+    (server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }).detail = (
+      ...args: unknown[]
+    ) => {
+      const result = { ...baseDetail(...args) };
+      delete result.id;
+      return result;
+    };
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Orphan Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Orphan Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Orphan Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(screen.queryByRole("option", { name: /Create subpage/ })).toBeNull();
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
   describe("automatic table of contents (PageToc)", () => {
     const withViewport = (narrow: boolean) => {
       const original = window.matchMedia;

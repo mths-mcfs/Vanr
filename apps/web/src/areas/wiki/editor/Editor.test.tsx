@@ -6,12 +6,7 @@ import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
-import type {
-  WikiComment,
-  WikiMentionCandidate,
-  WikiMentionRef,
-  WikiResolvedMention,
-} from "@vanr/contract";
+import type { WikiComment, WikiMentionCandidate, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
 import { anchorAt, locate } from "@vanr/engine/wiki/anchor";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { createRef } from "react";
@@ -3667,6 +3662,353 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       fireEvent.keyDown(document, { key: "Escape" });
       expect(within(ed.container).queryByRole("tooltip", { name: "Page preview" })).toBeNull();
 
+      expect(writes).toEqual([]);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A4: Enter during @ debounce or pending search never inserts stale items or prematurely creates a subpage", async () => {
+    const pending = new Map<string, Array<(items: WikiMentionCandidate[]) => void>>();
+    const searchMentions = mock(
+      (q: string) =>
+        new Promise<WikiMentionCandidate[]>((resolve) => {
+          const list = pending.get(q) ?? [];
+          list.push(resolve);
+          pending.set(q, list);
+        }),
+    );
+    const onCreateSubpage = mock(async (title: string) => ({ slug: title.toLowerCase(), title }));
+
+    const ed = await openMentionEditor("Hello \n", { searchMentions, onCreateSubpage });
+    try {
+      // 1) Type `@a` and resolve with Ana.
+      await act(async () => {
+        ed.ref.current?.selectRange(7, 7);
+        ed.ref.current?.insertText("@a");
+      });
+      await waitFor(() => expect(pending.get("a")?.length).toBe(1));
+      await act(async () => {
+        pending.get("a")?.[0]?.([
+          {
+            kind: "person",
+            id: "usr_ana",
+            label: "Ana",
+            subtitle: "@ana",
+            href: "/workspace/w/dm/person/usr_ana",
+          },
+        ]);
+      });
+      expect(await within(ed.container).findByRole("option", { name: /Ana/ })).toBeDefined();
+
+      // 2) Type `l` (`@al`) and immediately press Enter while debouncing/pending -> must NOT insert Ana or create subpage.
+      await act(async () => {
+        ed.ref.current?.insertText("l");
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+      expect(markdownOf(ed.mine)).not.toContain("@(vanr:person:usr_ana)");
+      expect(onCreateSubpage).not.toHaveBeenCalled();
+
+      // Even after the debounce fires and `searchMentions("al")` is still in flight, Enter must NOT select or create.
+      await waitFor(() => expect(pending.get("al")?.length).toBe(1));
+      expect(within(ed.container).queryByRole("option", { name: /Create subpage/ })).toBeNull();
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+      expect(markdownOf(ed.mine)).not.toContain("@(vanr:person:usr_ana)");
+      expect(onCreateSubpage).not.toHaveBeenCalled();
+
+      // Once `al` resolves with Alan, Enter inserts Alan cleanly.
+      await act(async () => {
+        pending.get("al")?.[0]?.([
+          {
+            kind: "person",
+            id: "usr_alan",
+            label: "Alan",
+            subtitle: "@alan",
+            href: "/workspace/w/dm/person/usr_alan",
+          },
+        ]);
+      });
+      expect(await within(ed.container).findByRole("option", { name: /Alan/ })).toBeDefined();
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+      expect(markdownOf(ed.mine)).toContain("@(vanr:person:usr_alan)");
+      expect(onCreateSubpage).not.toHaveBeenCalled();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S2: remote Y.Doc edits shifting or overwriting the trigger during async createSubpage replace only the tracked span or cancel", async () => {
+    let resolveFirst: ((page: { slug: string; title: string } | null) => void) | null = null;
+    const onCreateSubpage = mock(
+      (_title: string) =>
+        new Promise<{ slug: string; title: string } | null>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const searchMentions = mock(async () => []);
+
+    // Case 1: remote peer prepends "B. @Child care. " -> tracked span shifts and replaces only original A. @Child.
+    const edShift = await openMentionEditor("A.\n", { searchMentions, onCreateSubpage });
+    try {
+      await act(async () => {
+        edShift.ref.current?.selectRange(3, 3);
+        edShift.ref.current?.insertText(" @Child");
+      });
+      const createOpt = await within(edShift.container).findByRole("option", {
+        name: "Create subpage “Child”",
+      });
+      await act(async () => {
+        fireEvent.mouseDown(createOpt);
+      });
+      expect(onCreateSubpage).toHaveBeenCalledTimes(1);
+
+      // Remote peer inserts "B. @Child care. " at the start of paragraph 0 via synced `theirs` Y.Doc.
+      await act(async () => {
+        typeAtBlock(edShift.theirs, 0, "B. @Child care. ");
+      });
+      expect(markdownOf(edShift.mine)).toContain("B. @Child care. A. @Child");
+
+      await act(async () => {
+        resolveFirst?.({ slug: "child", title: "Child" });
+      });
+      await waitFor(() => expect(markdownOf(edShift.mine)).toContain("B. @Child care. A. [[Child]]"));
+      expect(markdownOf(edShift.theirs)).toBe(markdownOf(edShift.mine));
+    } finally {
+      edShift.unmount();
+    }
+
+    // Case 2: remote peer overwrites the trigger span -> insertion is cancelled with zero local Yjs writes.
+    let resolveSecond: ((page: { slug: string; title: string } | null) => void) | null = null;
+    const onCreateSecond = mock(
+      (_title: string) =>
+        new Promise<{ slug: string; title: string } | null>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    const edCancel = await openMentionEditor("A.\n", {
+      searchMentions,
+      onCreateSubpage: onCreateSecond,
+    });
+    try {
+      await act(async () => {
+        edCancel.ref.current?.selectRange(3, 3);
+        edCancel.ref.current?.insertText(" @Child");
+      });
+      const createOpt = await within(edCancel.container).findByRole("option", {
+        name: "Create subpage “Child”",
+      });
+      await act(async () => {
+        fireEvent.mouseDown(createOpt);
+      });
+
+      // Remote peer deletes/overwrites the paragraph containing @Child.
+      await act(async () => {
+        typeAtBlock(edCancel.theirs, 0, "Rewritten remotely.", true);
+      });
+      const localWrites: Uint8Array[] = [];
+      edCancel.mine.on("update", (u: Uint8Array, origin: unknown) => {
+        if (origin !== "wire") localWrites.push(u);
+      });
+
+      await act(async () => {
+        resolveSecond?.({ slug: "child", title: "Child" });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(localWrites).toEqual([]);
+      expect(markdownOf(edCancel.mine).trim()).toBe("Rewritten remotely.");
+    } finally {
+      edCancel.unmount();
+    }
+  });
+
+  test("S3: typing plain text directly after `@foo` inlineCode does not trigger the @ menu", async () => {
+    const searchMentions = mock(
+      async (): Promise<WikiMentionCandidate[]> => [
+        {
+          kind: "person",
+          id: "usr_foo",
+          label: "FooBar",
+          subtitle: "@foo",
+          href: "/workspace/w/dm/person/usr_foo",
+        },
+      ],
+    );
+    const ed = await openMentionEditor("`@foo` tail\n", { searchMentions });
+    try {
+      // Place cursor right after `@foo` (outside inlineCode, before " tail") and type "bar".
+      await act(async () => {
+        ed.ref.current?.selectRange(6, 6);
+        ed.ref.current?.insertText("bar");
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
+      expect(searchMentions).not.toHaveBeenCalled();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S4: exiting and re-entering edit mode while createSubpage is in flight cancels stale link insertion", async () => {
+    let finishCreate: ((page: { slug: string; title: string } | null) => void) | null = null;
+    const onCreateSubpage = mock(
+      (_title: string) =>
+        new Promise<{ slug: string; title: string } | null>((resolve) => {
+          finishCreate = resolve;
+        }),
+    );
+
+    const ed = await openMentionEditor("See \n", { onCreateSubpage });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(5, 5);
+        ed.ref.current?.insertText("[[Later");
+      });
+      const createOpt = await within(ed.container).findByRole("option", {
+        name: "Create subpage “Later”",
+      });
+      await act(async () => {
+        fireEvent.mouseDown(createOpt);
+      });
+      expect(onCreateSubpage).toHaveBeenCalledTimes(1);
+
+      // Exit editing, then re-enter editing before the create request finishes.
+      await ed.setEditable(false);
+      await ed.setEditable(true);
+
+      const writes: Uint8Array[] = [];
+      ed.mine.on("update", (u: Uint8Array) => writes.push(u));
+      await act(async () => {
+        finishCreate?.({ slug: "later", title: "Later" });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writes).toEqual([]);
+      expect(markdownOf(ed.mine)).not.toContain("[[Later]]");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A2: selecting an entity from @ always resolves through POST /wiki/mentions/resolve instead of trusting search", async () => {
+    const searchMentions = mock(
+      async (): Promise<WikiMentionCandidate[]> => [
+        {
+          kind: "person",
+          id: "usr_revoked",
+          label: "Revoked Name",
+          subtitle: "@revoked",
+          href: "/workspace/w/dm/person/usr_revoked",
+        },
+      ],
+    );
+    // Server ACL omits / denies usr_revoked on resolve.
+    const resolveMentions = mock(async (): Promise<WikiResolvedMention[]> => []);
+
+    const ed = await openMentionEditor("Ask \n", { searchMentions, resolveMentions });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(5, 5);
+        ed.ref.current?.insertText("@Revoked");
+      });
+      const opt = await within(ed.container).findByRole("option", { name: /Revoked Name/ });
+      await act(async () => {
+        fireEvent.mouseDown(opt);
+      });
+
+      await waitFor(() =>
+        expect(resolveMentions).toHaveBeenCalledWith([{ kind: "person", id: "usr_revoked" }]),
+      );
+      const chip = ed.text.querySelector('[data-mention-id="usr_revoked"] [data-restricted="true"]');
+      expect(chip?.textContent).toBe("Restricted item");
+      expect(within(ed.text).queryByRole("link", { name: /Revoked Name/ })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A3: removing the last occurrence of a mention evicts its cache so re-inserting re-checks ACL", async () => {
+    let allowed = true;
+    const resolveMentions = mock(
+      async (refs: readonly WikiMentionRef[]): Promise<WikiResolvedMention[]> =>
+        refs.map((ref) =>
+          allowed
+            ? {
+                kind: ref.kind,
+                id: ref.id,
+                accessible: true,
+                label: "Alice",
+                subtitle: "@alice",
+                href: "/workspace/w/dm/person/usr_alice",
+              }
+            : { kind: ref.kind, id: ref.id, accessible: false, label: null, subtitle: null, href: null },
+        ),
+    );
+
+    const ed = await openMentionEditor("Ping @(vanr:person:usr_alice).\n", { resolveMentions });
+    try {
+      expect(await within(ed.text).findByRole("link", { name: "@Alice" })).toBeDefined();
+      expect(resolveMentions).toHaveBeenCalledTimes(1);
+
+      // Remove the only occurrence of usr_alice from the document.
+      await act(async () => {
+        ed.ref.current?.setMarkdown("Cleared.\n");
+      });
+      await waitFor(() => expect(within(ed.text).queryByRole("link", { name: "@Alice" })).toBeNull());
+
+      // Access is revoked, then the same mention ID is re-inserted.
+      allowed = false;
+      await act(async () => {
+        ed.ref.current?.setMarkdown("Again @(vanr:person:usr_alice).\n");
+      });
+      await waitFor(() => expect(resolveMentions).toHaveBeenCalledTimes(2));
+      const redacted = ed.text.querySelector('[data-mention-id="usr_alice"] [data-restricted="true"]');
+      expect(redacted?.textContent).toBe("Restricted item");
+      expect(within(ed.text).queryByRole("link", { name: "@Alice" })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S5: network failure in resolveMentions is not cached as ACL restriction and retries on recovery", async () => {
+    let fail = true;
+    const resolveMentions = mock(async (refs: readonly WikiMentionRef[]): Promise<WikiResolvedMention[]> => {
+      if (fail) throw new Error("network down");
+      return refs.map((ref) => ({
+        kind: ref.kind,
+        id: ref.id,
+        accessible: true,
+        label: "Ana Costa",
+        subtitle: "@ana",
+        href: "/workspace/w/dm/person/usr_ana",
+      }));
+    });
+
+    const { mine } = shared("Ping @(vanr:person:usr_ana).\n");
+    const writes: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => writes.push(u));
+
+    const ed = await openMentionEditor("Ping @(vanr:person:usr_ana).\n", {
+      doc: mine,
+      resolveMentions,
+    });
+    try {
+      await waitFor(() => expect(resolveMentions).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(
+          ed.text.querySelector('[data-mention-id="usr_ana"] [data-restricted="true"]')?.textContent,
+        ).toBe("Restricted item"),
+      );
+
+      // Network recovers -> online event retries failed refs without writing to Yjs.
+      fail = false;
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => expect(resolveMentions).toHaveBeenCalledTimes(2));
+      expect(await within(ed.text).findByRole("link", { name: "@Ana Costa" })).toBeDefined();
       expect(writes).toEqual([]);
     } finally {
       ed.unmount();

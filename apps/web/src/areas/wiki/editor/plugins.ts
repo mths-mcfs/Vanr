@@ -146,9 +146,85 @@ function placeOf($from: ResolvedPos): SlashPlace {
   return "text";
 }
 
-function hasInlineCodeMark(view: EditorView, $from: ResolvedPos): boolean {
-  const marks = view.state.storedMarks ?? $from.marks();
-  return marks.some((mark) => mark.type.name === "inlineCode");
+export type PendingSubpageRange = {
+  id: number;
+  from: number;
+  to: number;
+  expectedText: string;
+  valid: boolean;
+};
+
+export const pendingSubpageKey = new PluginKey<PendingSubpageRange | null>("wiki-pending-subpage");
+
+/**
+ * Tracks the trigger `[from, to]` span of an in-flight subpage creation across local and remote
+ * Yjs transactions. Pure metadata state (never emits Yjs updates). If any step overlaps the
+ * interior of the span or the mapped text no longer matches `expectedText`, marks `valid: false`
+ * so the late response cancels insertion instead of replacing shifted or unrelated text (S2).
+ */
+export const pendingSubpagePlugin = () =>
+  $prose(
+    () =>
+      new Plugin<PendingSubpageRange | null>({
+        key: pendingSubpageKey,
+        state: {
+          init: () => null,
+          apply: (tr, value) => {
+            const meta: unknown = tr.getMeta(pendingSubpageKey);
+            if (meta !== undefined) {
+              return meta === null ? null : (meta as PendingSubpageRange);
+            }
+            if (value === null || !value.valid || !tr.docChanged) return value;
+
+            let curFrom = value.from;
+            let curTo = value.to;
+            for (const step of tr.steps) {
+              const map = step.getMap();
+              let overlapped = false;
+              map.forEach((oldStart, oldEnd) => {
+                if (
+                  (oldStart < curTo && oldEnd > curFrom) ||
+                  (oldStart === oldEnd && oldStart > curFrom && oldStart < curTo)
+                ) {
+                  overlapped = true;
+                }
+              });
+              if (overlapped) return { ...value, valid: false };
+              const nextFrom = map.mapResult(curFrom, 1);
+              const nextTo = map.mapResult(curTo, -1);
+              if (nextFrom.deleted || nextTo.deleted) return { ...value, valid: false };
+              curFrom = nextFrom.pos;
+              curTo = nextTo.pos;
+            }
+
+            if (
+              curFrom < 0 ||
+              curTo > tr.doc.content.size ||
+              curTo < curFrom ||
+              curTo - curFrom !== value.expectedText.length ||
+              tr.doc.textBetween(curFrom, curTo, undefined, "￼") !== value.expectedText
+            ) {
+              return { ...value, from: curFrom, to: curTo, valid: false };
+            }
+            return { ...value, from: curFrom, to: curTo };
+          },
+        },
+      }),
+  );
+
+function rangeHasInlineCode(view: EditorView, from: number, to: number): boolean {
+  const cursorMarks = view.state.storedMarks ?? view.state.doc.resolve(to).marks();
+  if (cursorMarks.some((mark) => mark.type.name === "inlineCode")) return true;
+  let found = false;
+  view.state.doc.nodesBetween(from, to, (node) => {
+    if (found) return false;
+    if (node.marks.some((mark) => mark.type.name === "inlineCode")) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
 }
 
 function currentTrigger(view: EditorView): Trigger | null {
@@ -183,13 +259,14 @@ function currentTrigger(view: EditorView): Trigger | null {
       place,
     };
   }
-  if (!hasInlineCodeMark(view, $from)) {
-    const mention = MENTION.exec(before);
-    if (mention) {
-      const query = mention[1] ?? "";
+  const mention = MENTION.exec(before);
+  if (mention) {
+    const query = mention[1] ?? "";
+    const mentionFrom = $from.pos - (query.length + 1);
+    if (!rangeHasInlineCode(view, mentionFrom, $from.pos)) {
       return {
         kind: "mention",
-        from: $from.pos - (query.length + 1),
+        from: mentionFrom,
         to: $from.pos,
         query,
         embed: false,
