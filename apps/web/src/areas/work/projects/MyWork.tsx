@@ -22,7 +22,7 @@ import {
 } from "@vanr/contract";
 import { Button, EmptyState, Group, Input, Screen, Select, SelectItem } from "@vanr/ui";
 import { Check } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
@@ -208,6 +208,8 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     },
     [isAdminLive, privateWriteAccess, projectsById, projectsFresh, sessionLive],
   );
+  const canEditIssueRef = useRef(canEditIssue);
+  canEditIssueRef.current = canEditIssue;
 
   // S5: after a denied write (403/404), revalidate session, rows, and affected project permissions immediately.
   const invalidateOnDenied = useCallback(
@@ -325,6 +327,17 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
           outcome.failed(new Error(t("myWork.noDoneStatus")), t("myWork.noDoneStatus"));
           return;
         }
+        // S5: re-verify live session and per-project write access after awaiting status/column fetches.
+        const sessionState = queryClient.getQueryState(sessionHandle.options.queryKey);
+        const sessionStillLive =
+          sessionState !== undefined &&
+          sessionState.status === "success" &&
+          sessionState.fetchStatus === "idle" &&
+          sessionState.data !== null &&
+          sessionState.data !== undefined;
+        if (!sessionStillLive || !canEditIssueRef.current(issue)) {
+          return;
+        }
         await updateIssue.mutateAsync({
           workspaceId,
           issueId: issue.id,
@@ -352,6 +365,8 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
       invalidateOnDenied,
       outcome,
       projectsById,
+      queryClient,
+      sessionHandle,
       t,
       updateIssue,
       workspaceId,

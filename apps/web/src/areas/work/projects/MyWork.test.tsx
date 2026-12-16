@@ -1218,4 +1218,53 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       expect(server.calls.filter((call) => call.method === "getMe").length).toBeGreaterThan(getMeCallsBefore);
     });
   });
+
+  test("S5 (Round 3): completeTask aborts without calling updateIssue if getMe starts revalidating or fails 500 while awaiting statuses", async () => {
+    for (const mode of ["pending", "error"] as const) {
+      const server = newServer();
+      seedMyWorkIssues(server, "usr_ana");
+
+      // Hold listProjects so project statuses are not in cache, and hold listProjectStatuses.
+      const heldProjects = server.hold("listProjects");
+      const heldStatuses = server.hold("listProjectStatuses");
+
+      const app = await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
+      await screen.findByRole("heading", { level: 1, name: "My Work" });
+
+      const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+      const otherBtn = await screen.findByRole("button", { name: "Complete #42 Proof cover bleed" });
+      await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+      // Click Complete while session is live -> awaits listProjectStatuses.
+      await app.user.click(completeBtn);
+      await waitFor(() =>
+        expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
+      );
+
+      // Invalidate session while status fetch is in flight.
+      let heldMe: ReturnType<typeof server.hold> | undefined;
+      if (mode === "pending") {
+        heldMe = server.hold("getMe");
+        void app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+      } else {
+        server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
+        await act(async () => {
+          await app.runtime.queryClient.invalidateQueries({
+            queryKey: app.runtime.session.options.queryKey,
+          });
+        });
+      }
+
+      // Other row controls are disabled; now release listProjectStatuses and verify ZERO updateIssue calls.
+      await waitFor(() => expect(otherBtn.hasAttribute("disabled")).toBe(true));
+      heldStatuses.release();
+      await waitFor(() => expect(completeBtn.getAttribute("aria-busy")).not.toBe("true"));
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+
+      heldMe?.release();
+      heldProjects.release();
+      server.unforce("getMe");
+      app.unmount();
+    }
+  }, 15_000);
 });
