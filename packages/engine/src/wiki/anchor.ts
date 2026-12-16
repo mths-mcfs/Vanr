@@ -110,7 +110,8 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   let best: { at: number; before: number; after: number } | null = null;
   let tied = false;
   let seen = 0;
-  for (let at = text.indexOf(quote); at !== -1 && seen < LOCATE_CANDIDATES; seen++) {
+  let at = text.indexOf(quote);
+  for (; at !== -1 && seen < LOCATE_CANDIDATES; seen++) {
     if (stats) stats.checked++;
     const before = tailMatch(text, at, prefix);
     const after = headMatch(text, at + quote.length, suffix);
@@ -135,13 +136,14 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
     }
     at = text.indexOf(quote, at + 1);
   }
+  const truncated = at !== -1;
   if (!best) return null;
   const kept =
     best.before + best.after >= MIN_CONTEXT_SHARE * (prefix.length + suffix.length) ||
     (best.before === prefix.length && best.before >= MIN_SIDE) ||
     (best.after === suffix.length && best.after >= MIN_SIDE);
   if (!kept) return null;
-  if (requireUnique && tied) return null;
+  if (requireUnique && (tied || truncated)) return null;
   return best.at;
 }
 

@@ -25,7 +25,7 @@ import {
   turnBlockInto,
   validateLinkUrl,
 } from "./blockOps.ts";
-import type { CommentHighlights } from "./comments-plugin.ts";
+import { type CommentHighlights, commentHighlightsKey, commentHighlightsPlugin } from "./comments-plugin.ts";
 import { Editor, type EditorHandle, type Picked, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
@@ -2106,5 +2106,274 @@ describe("inline comment highlights and heading updates", () => {
       [3, "Third"],
     ]);
     view.unmount();
+  });
+
+  test("S1/A2: never migrates highlight across formatting mismatch on Yjs peer edit and drops highlight when inline atoms are inserted or altered", async () => {
+    // (a) Left has **valve**, Right has plain valve. Replacing Right's valve with pump via a peer Y.Doc
+    // must leave zero highlights (never jump to Left's **valve**).
+    const bodyFormatting =
+      "## Left\n\nCheck the **valve** before closing.\n\n## Right\n\nCheck the valve before closing.\n";
+    const { mine, theirs } = shared(bodyFormatting);
+    const rightValve = bodyFormatting.lastIndexOf("valve");
+    const commentsFormatting: WikiComment[] = [
+      makeComment("ann_right", anchorAt(bodyFormatting, rightValve, "valve".length), "open"),
+    ];
+    const sourceFormatting = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+    const view1 = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            source={sourceFormatting}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyFormatting)}
+            commentHighlights={{ body: bodyFormatting, comments: commentsFormatting, activeId: null }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text1 = await within(view1.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text1.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+    expect(
+      text1.querySelector('[data-annotation-id="ann_right"]')?.closest("p")?.querySelector("strong"),
+    ).toBeNull();
+
+    // Second Y.Doc peer replaces Right's "valve" with "pump" while keeping Left's "**valve**".
+    const peerHost = document.createElement("div");
+    document.body.appendChild(peerHost);
+    const peerEditor = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, peerHost);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(collab)
+      .create();
+    try {
+      await act(async () => {
+        peerEditor.action((ctx) => {
+          const service = ctx.get(collabServiceCtx);
+          service.bindDoc(theirs);
+          service.connect();
+          const view = ctx.get(editorViewCtx);
+          let targetPos: number | null = null;
+          view.state.doc.descendants((node, pos) => {
+            if (
+              node.isText &&
+              node.text?.includes("valve") &&
+              !node.marks.some((m) => m.type.name === "strong")
+            ) {
+              targetPos = pos + node.text.indexOf("valve");
+            }
+          });
+          if (targetPos === null) throw new Error("expected plain valve in peer doc");
+          view.dispatch(view.state.tr.insertText("pump", targetPos, targetPos + "valve".length));
+        });
+      });
+      await waitFor(() => expect(text1.textContent).toContain("Check the pump before closing."));
+      expect(text1.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+    } finally {
+      peerEditor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
+      await peerEditor.destroy();
+      peerHost.remove();
+      view1.unmount();
+    }
+
+    // (b1) target -> tar[[Wiki]]get drops highlight instead of matching across wiki_link atom.
+    const bodyAtom = "Check target carefully.\n";
+    const { mine: atomDoc } = shared(bodyAtom);
+    const atomRef = createRef<EditorHandle>();
+    const atomView = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={atomRef}
+            source={{
+              kind: "live",
+              live: { doc: atomDoc, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyAtom)}
+            commentHighlights={{
+              body: bodyAtom,
+              comments: [
+                makeComment("ann_target", anchorAt(bodyAtom, bodyAtom.indexOf("target"), 6), "open"),
+              ],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const atomText = await within(atomView.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(atomText.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+    await act(async () => {
+      atomRef.current?.setMarkdown("Check tar[[Wiki]]get carefully.\n");
+    });
+    await waitFor(() => expect(atomText.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
+    atomView.unmount();
+
+    // (b2) Changing mention usr_1 -> usr_2 drops highlight instead of matching the altered atom.
+    const bodyMention = "Ping @(vanr:person:usr_1) now.\n";
+    const { mine: mentionDoc } = shared(bodyMention);
+    const mentionRef = createRef<EditorHandle>();
+    const phrase = "Ping @(vanr:person:usr_1) now";
+    const mentionView = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={mentionRef}
+            source={{
+              kind: "live",
+              live: { doc: mentionDoc, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyMention)}
+            commentHighlights={{
+              body: bodyMention,
+              comments: [
+                makeComment(
+                  "ann_mention",
+                  anchorAt(bodyMention, bodyMention.indexOf(phrase), phrase.length),
+                  "open",
+                ),
+              ],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const mentionText = await within(mentionView.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(mentionText.querySelectorAll(".wiki-comment-mark").length).toBeGreaterThan(0));
+    await act(async () => {
+      mentionRef.current?.setMarkdown("Ping @(vanr:person:usr_2) now.\n");
+    });
+    await waitFor(() => expect(mentionText.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
+    mentionView.unmount();
+  });
+
+  test("S2/A1: overlapping comments preserve all IDs for scrollToComment and clicking inner range opens the innermost thread", async () => {
+    const body = "Inspect the valve here carefully.\n";
+    const { mine } = shared(body);
+    const outerPhrase = "the valve here";
+    const innerPhrase = "valve";
+    const comments: WikiComment[] = [
+      makeComment("ann_outer", anchorAt(body, body.indexOf(outerPhrase), outerPhrase.length), "open"),
+      makeComment("ann_inner_1", anchorAt(body, body.indexOf(innerPhrase), innerPhrase.length), "open"),
+      makeComment("ann_inner_2", anchorAt(body, body.indexOf(innerPhrase), innerPhrase.length), "open"),
+    ];
+    const selected: string[] = [];
+    const editorRef = createRef<EditorHandle>();
+    const scrolled: string[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this.getAttribute("data-annotation-ids") ?? this.textContent ?? "");
+    };
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{ body, comments, activeId: null }}
+            onSelectComment={(id) => selected.push(id)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    try {
+      const text = await within(view.container).findByRole("textbox", { name: "Text" });
+      await waitFor(() =>
+        expect(text.querySelectorAll(".wiki-comment-mark").length).toBeGreaterThanOrEqual(3),
+      );
+
+      // Both exact-same-span comments and the outer comment scroll cleanly.
+      expect(editorRef.current?.scrollToComment("ann_outer")).toBe(true);
+      expect(editorRef.current?.scrollToComment("ann_inner_1")).toBe(true);
+      expect(editorRef.current?.scrollToComment("ann_inner_2")).toBe(true);
+      expect(scrolled.length).toBe(3);
+
+      // Clicking "valve" opens the innermost (shortest) comment, not the outer span.
+      const valveMark = [...text.querySelectorAll<HTMLElement>(".wiki-comment-mark")].find(
+        (el) => el.textContent === "valve",
+      );
+      expect(valveMark).toBeDefined();
+      expect(valveMark?.getAttribute("data-annotation-ids")).toBe("ann_inner_1 ann_inner_2 ann_outer");
+      fireEvent.click(valveMark as HTMLElement);
+      expect(selected).toEqual(["ann_inner_1"]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+      view.unmount();
+    }
+  });
+
+  test("A3: typing with 500 open comments on a 3000-block document stays fast via tr.mapping", async () => {
+    const body = "word\n\n".repeat(3000);
+    const comments: WikiComment[] = [];
+    for (let i = 0; i < 500; i++) {
+      const offset = (i * 5 + 2) * 6; // "word\n\n" is 6 chars; spread across 3000 blocks
+      comments.push(makeComment(`ann_perf_${i}`, anchorAt(body, offset, 4), "open"));
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        const loaded = view.state.apply(
+          view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content),
+        );
+        const withHighlights = loaded.apply(
+          loaded.tr.setMeta(commentHighlightsKey, { body, comments, activeId: null }),
+        );
+        expect(commentHighlightsKey.getState(withHighlights)?.resolved.size).toBe(500);
+
+        // Warm up once, then measure character insertion in EditorState.apply.
+        const warm = withHighlights.apply(withHighlights.tr.insertText("a", 1));
+        const start = performance.now();
+        const afterType = warm.apply(warm.tr.insertText("b", 2));
+        const elapsed = performance.now() - start;
+
+        expect(commentHighlightsKey.getState(afterType)?.resolved.size).toBe(500);
+        expect(elapsed).toBeLessThan(50);
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
   });
 });

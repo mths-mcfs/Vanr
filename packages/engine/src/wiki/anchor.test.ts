@@ -149,4 +149,16 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     expect(locateTextQuote(text, hostile, uniqueStats)).toBeNull();
     expect(uniqueStats.checked).toBe(LOCATE_CANDIDATES);
   });
+
+  test("S7/A4: locateTextQuote returns null when the candidate cap truncates remaining occurrences, while locate stays unchanged", () => {
+    const text1 = `section 1 done? ${"1 ".repeat(499)}section 1 done?`;
+    const anchor1 = { quote: "1", prefix: "section ", suffix: " done!" };
+    expect(locateTextQuote(text1, anchor1)).toBeNull();
+    expect(locate(text1, anchor1)).toBe(text1.indexOf("1"));
+
+    const text2 = `abcdefghX.${"X ".repeat(499)}abcdefghX.`;
+    const anchor2 = { quote: "X", prefix: "abcdefgh", suffix: "!" };
+    expect(locateTextQuote(text2, anchor2)).toBeNull();
+    expect(locate(text2, anchor2)).toBe(text2.indexOf("X"));
+  });
 });

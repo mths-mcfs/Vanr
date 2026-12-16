@@ -1294,5 +1294,118 @@ describe("a wiki page", () => {
         restoreViewport();
       }
     });
+
+    test("S3/A5: PageToc indexes and scrolls H1–H4 headings without being shifted by H5–H6 headings of the same name", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "##### Details\n\nDeep note.\n\n## Details\n\nSection two.\n\n### Details\n\nSection three.\n";
+      }
+      const scrolledTags: string[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Details"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("S4/A6: headings containing wiki links appear with visible labels, scroll accurately, and update aria-current via IntersectionObserver", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "## [[Details]]\n\nFirst section.\n\n### Open [[press-checklist|more]] info\n\nSecond section.\n";
+      }
+
+      const observed: Element[] = [];
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      const scrolledTags: string[] = [];
+      const originalScroll = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Open more info"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+
+        await waitFor(() => expect(observed).toHaveLength(2));
+        const h2 = observed.find((el) => el.tagName === "H2");
+        const h3 = observed.find((el) => el.tagName === "H3");
+        expect(h2).toBeDefined();
+        expect(h3).toBeDefined();
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: true } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: false } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Details" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: false } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: true } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Open more info" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+      } finally {
+        HTMLElement.prototype.scrollIntoView = originalScroll;
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
   });
 });

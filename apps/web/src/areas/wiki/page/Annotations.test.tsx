@@ -650,4 +650,77 @@ describe("access, comments and proposals", () => {
       HTMLElement.prototype.scrollIntoView = originalScroll;
     }
   });
+
+  test("S5: below 40rem overlay mode, clicking an anchored comment quote closes the overlay before scrolling the passage into view", async () => {
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    const lastVersion = checklist.versions.at(-1);
+    const body = lastVersion?.body ?? "";
+    const rollersAt = body.indexOf("Clean the rollers");
+    checklist.comments = [
+      {
+        id: "ann_narrow_1",
+        agentId: null,
+        anchor: anchorAt(body, rollersAt, "Clean the rollers".length),
+        anchorState: "ok",
+        author: { type: "person", id: "usr_jonas" },
+        body: "Check roller tension.",
+        createdAt: "2026-11-14T10:00:00.000Z",
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(max-width: 39.999rem)" || query === "(max-width: 1199px)",
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+
+    const scrolled: { id: string; inertAtScroll: boolean; dialogOpenAtScroll: boolean }[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      const id = this.getAttribute("data-annotation-id");
+      if (id !== null) {
+        scrolled.push({
+          id,
+          inertAtScroll: document.querySelector(".wiki-page__main")?.hasAttribute("inert") === true,
+          dialogOpenAtScroll: screen.queryByRole("dialog", { name: "Comments and proposals" }) !== null,
+        });
+      }
+    };
+
+    try {
+      const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
+      const panel = await side();
+      await waitFor(() =>
+        expect(document.querySelector(".wiki-page__main")?.hasAttribute("inert")).toBe(true),
+      );
+      const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+      const thread = panel.querySelector<HTMLElement>('li[data-annotation-id="ann_narrow_1"]') as HTMLElement;
+      await app.user.click(within(thread).getByRole("button", { name: "Clean the rollers" }));
+
+      await waitFor(() => expect(app.address()).toBe(PAGE));
+      await waitFor(() => expect(scrolled).toHaveLength(1));
+      expect(scrolled[0]).toEqual({
+        id: "ann_narrow_1",
+        inertAtScroll: false,
+        dialogOpenAtScroll: false,
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });

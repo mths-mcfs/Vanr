@@ -391,12 +391,28 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [openAbout],
   );
-  const handleSelectPanelComment = useCallback((commentId: string) => {
-    setSelectedCommentId(commentId);
-    editor.current?.scrollToComment(commentId);
-  }, []);
+  const overlayPanelRef = useRef(overlayPanel);
+  overlayPanelRef.current = overlayPanel;
+  const pendingScrollCommentRef = useRef<string | null>(null);
+  const handleSelectPanelComment = useCallback(
+    (commentId: string) => {
+      setSelectedCommentId(commentId);
+      if (overlayPanelRef.current) {
+        pendingScrollCommentRef.current = commentId;
+        openAbout(undefined);
+        return;
+      }
+      editor.current?.scrollToComment(commentId);
+    },
+    [openAbout],
+  );
   useEffect(() => {
     if (about !== "notes") setSelectedCommentId(null);
+    if (about === undefined && pendingScrollCommentRef.current !== null) {
+      const targetId = pendingScrollCommentRef.current;
+      pendingScrollCommentRef.current = null;
+      editor.current?.scrollToComment(targetId);
+    }
   }, [about]);
   const provenanceQuery = useApiQuery(
     "getWikiPageProvenance",
@@ -1383,7 +1399,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               contentRef={sheet}
               readyKey={editorReadyCount}
               onSelect={(item) => {
-                editor.current?.scrollToHeading(item.text, item.nth);
+                editor.current?.scrollToTocHeading(item.index);
               }}
             />
           )}

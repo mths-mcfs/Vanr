@@ -11,8 +11,10 @@ import { useMessages } from "../../../i18n/react.tsx";
 export interface TocHeading {
   level: number;
   text: string;
-  /** 0-based occurrence among headings sharing the same normalized text (matches `scrollToHeading`). */
+  /** 0-based occurrence among H1–H4 headings sharing the same normalized text. */
   nth: number;
+  /** 0-based position among all H1–H4 headings in the document (stable DOM/ProseMirror identity). */
+  index: number;
   /** Stable identifier for React keys and active-section tracking. */
   id: string;
 }
@@ -24,14 +26,23 @@ const TOC_MAX_LEVEL = 4;
 export function extractTocHeadingsFromMarkdown(markdown: string): TocHeading[] {
   const seen = new Map<string, number>();
   const items: TocHeading[] = [];
+  let domIndex = 0;
   for (const heading of extractMarkdownHeadings(markdown)) {
     if (heading.level < 1 || heading.level > TOC_MAX_LEVEL) continue;
+    const currentIndex = domIndex;
+    domIndex += 1;
     const text = heading.text.trim();
     if (text === "") continue;
     const norm = text.toLowerCase();
     const nth = seen.get(norm) ?? 0;
     seen.set(norm, nth + 1);
-    items.push({ level: heading.level, text, nth, id: `${heading.level}:${norm}:${nth}` });
+    items.push({
+      level: heading.level,
+      text,
+      nth,
+      index: currentIndex,
+      id: `${heading.level}:${norm}:${nth}`,
+    });
   }
   return items;
 }
@@ -39,7 +50,7 @@ export function extractTocHeadingsFromMarkdown(markdown: string): TocHeading[] {
 export function sameTocHeadings(a: readonly TocHeading[], b: readonly TocHeading[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
-    if (a[i]?.id !== b[i]?.id || a[i]?.text !== b[i]?.text) return false;
+    if (a[i]?.id !== b[i]?.id || a[i]?.text !== b[i]?.text || a[i]?.index !== b[i]?.index) return false;
   }
   return true;
 }
@@ -53,16 +64,9 @@ function matchHeadingElements(
   const prose = container.querySelector(".wiki-prose");
   if (prose === null) return map;
   const elements = prose.querySelectorAll("h1, h2, h3, h4");
-  const byKey = new Map<string, string>();
-  for (const item of headings) byKey.set(`${item.text.toLowerCase()}\0${item.nth}`, item.id);
-  const seen = new Map<string, number>();
-  for (const el of elements) {
-    const text = (el.textContent ?? "").trim().toLowerCase();
-    if (text === "") continue;
-    const nth = seen.get(text) ?? 0;
-    seen.set(text, nth + 1);
-    const id = byKey.get(`${text}\0${nth}`);
-    if (id !== undefined) map.set(el, id);
+  for (const item of headings) {
+    const el = elements[item.index];
+    if (el !== undefined) map.set(el, item.id);
   }
   return map;
 }
