@@ -138,6 +138,8 @@ type Saves = {
    * it wait. A later move among the cards of that column was made on it, and takes it along.
    */
   refused: Map<string, Record<string, unknown>>;
+  /** Confirmed local version transitions per row so pinned drafts advance across this client's own saves. */
+  transitions: Map<string, Map<number, number>>;
 };
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
@@ -151,6 +153,7 @@ function savesOf(client: object): Saves {
       open: { rows: new Map(), tables: new Map() },
       confirmed: new Map(),
       refused: new Map(),
+      transitions: new Map(),
     };
     savesByClient.set(client, saves);
   }
@@ -172,14 +175,45 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   return left;
 }
 
+const MAX_TRANSITIONS = 64;
+
+function recordTransition(
+  transitions: Map<string, Map<number, number>>,
+  key: string,
+  from: number,
+  to: number,
+) {
+  if (to <= from) return;
+  let chain = transitions.get(key);
+  if (chain === undefined) {
+    chain = new Map();
+    transitions.set(key, chain);
+  }
+  chain.set(from, to);
+  if (chain.size > MAX_TRANSITIONS) {
+    const oldest = chain.keys().next().value;
+    if (oldest !== undefined) chain.delete(oldest);
+  }
+}
+
+function resolveLocalChain(chain: Map<number, number> | undefined, originVersion: number): number {
+  if (chain === undefined) return originVersion;
+  let current = originVersion;
+  while (true) {
+    const next = chain.get(current);
+    if (next === undefined || next <= current) return current;
+    current = next;
+  }
+}
+
 /** Explicit outcome of saving a row so callers can keep unsaved drafts and abort navigation on failure. */
-export type SaveRowResult = { ok: true; row: BaseRow; parentVersion: number } | { ok: false; error: unknown };
+export type SaveRowResult = { ok: true; row: BaseRow } | { ok: false; error: unknown; cancelled?: boolean };
 
 export type SaveRowOptions = {
-  /** Resolves the parentVersion right when this queued request sends, after earlier items commit. */
-  resolveParentVersion?: () => number;
-  /** Runs synchronously inside the serialized queue on server commit, before the next item sends. */
-  onCommitted?: (sentParentVersion: number, nextVersion: number) => void;
+  /** Immutable draft origin version; advances only across this client's confirmed transition chain. */
+  pinOrigin?: number;
+  /** Checked in the serialized queue right before sending; returning false cancels without calling the API. */
+  shouldSend?: () => boolean;
 };
 
 /**
@@ -204,7 +238,8 @@ export function useSaveRow(workspaceId: string, baseId: string) {
       move?: { position: string | undefined },
       options?: SaveRowOptions,
     ): Promise<SaveRowResult> => {
-      const { pending, moves, newest, open, confirmed, refused } = savesOf(client);
+      const { pending, moves, newest, open, confirmed, refused, transitions } = savesOf(client);
+      const rowKey = `${workspaceId}:${baseId}:${row.id}`;
       const rowsKey = prefixKey(client, {
         method: "createBaseTableQuery",
         args: { workspaceId, tableId: row.tableId },
@@ -248,6 +283,10 @@ export function useSaveRow(workspaceId: string, baseId: string) {
       };
       const moved = patch.afterId != null || patch.beforeId != null;
       const send = async (): Promise<SaveRowResult> => {
+        if (options?.shouldSend?.() === false) {
+          settle();
+          return { ok: false, error: null, cancelled: true };
+        }
         const current = latest();
         // Only what the card showed when it was moved (the row the board gave): a column the server has
         // since changed, or an edit that isn't a move, stays out.
@@ -260,7 +299,10 @@ export function useSaveRow(workspaceId: string, baseId: string) {
             ? patch
             : { ...patch, props: { ...Object.fromEntries(carried), ...patch.props } };
         try {
-          const parentVersion = options?.resolveParentVersion?.() ?? current.version;
+          const parentVersion =
+            options?.pinOrigin !== undefined
+              ? resolveLocalChain(transitions.get(rowKey), options.pinOrigin)
+              : current.version;
           const saved = await client.api.updateBaseRow({
             workspaceId,
             baseId,
@@ -269,8 +311,8 @@ export function useSaveRow(workspaceId: string, baseId: string) {
           });
           newest.set(row.id, saved);
           confirmed.set(row.id, fresher(saved, confirmed.get(row.id)));
-          options?.onCommitted?.(parentVersion, saved.version);
-          return { ok: true, row: saved, parentVersion };
+          recordTransition(transitions, rowKey, parentVersion, saved.version);
+          return { ok: true, row: saved };
         } catch (error) {
           newest.delete(row.id);
           if (move !== undefined && body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)

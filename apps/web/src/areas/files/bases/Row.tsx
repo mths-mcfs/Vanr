@@ -170,8 +170,7 @@ function RowEditor({
   const draftVersionRef = useRef<number | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
-  const inFlightRef = useRef<Promise<SaveRowResult> | null>(null);
-  const inFlightCountRef = useRef(0);
+  const inFlightRef = useRef<Set<Promise<SaveRowResult>>>(new Set());
   const savingBodyRef = useRef(false);
   const resolvingLeaveRef = useRef(false);
   const flushEpochRef = useRef(0);
@@ -203,7 +202,7 @@ function RowEditor({
     return (
       titleRef.current !== savedTitleRef.current ||
       bodyRef.current !== savedBodyRef.current ||
-      inFlightCountRef.current > 0
+      inFlightRef.current.size > 0
     );
   }, []);
 
@@ -234,6 +233,8 @@ function RowEditor({
     enableBeforeUnload: false,
     withResolver: true,
   });
+  const blockerStatusRef = useRef(blocker.status);
+  blockerStatusRef.current = blocker.status;
 
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -264,28 +265,30 @@ function RowEditor({
 
   const commit = (
     patch: Parameters<typeof save>[1],
-    tracked: { titleSeq?: number; bodySeq?: number } = {},
+    tracked: { titleSeq?: number; bodySeq?: number; epoch?: number; allowWhileBlocked?: boolean } = {},
   ): Promise<SaveRowResult> => {
     const isDraftWrite = tracked.titleSeq !== undefined || tracked.bodySeq !== undefined;
+    const currentSaved = savedRef.current;
+    if (currentSaved === undefined) {
+      return Promise.resolve({ ok: false, error: new Error(t("row.failed")) });
+    }
+    const pinOrigin = isDraftWrite ? (draftVersionRef.current ?? currentSaved.version) : undefined;
+    const writeEpoch = isDraftWrite ? (tracked.epoch ?? flushEpochRef.current) : undefined;
+    const shouldSend =
+      isDraftWrite && writeEpoch !== undefined
+        ? () =>
+            flushEpochRef.current === writeEpoch &&
+            mountedRef.current &&
+            (tracked.allowWhileBlocked === true || blockerStatusRef.current !== "blocked")
+        : undefined;
     const run = (async (): Promise<SaveRowResult> => {
-      const currentSaved = savedRef.current;
-      if (currentSaved === undefined) {
-        return { ok: false, error: new Error(t("row.failed")) };
-      }
       const result = await save(currentSaved, patch, undefined, {
-        ...(isDraftWrite && {
-          resolveParentVersion: () =>
-            draftVersionRef.current ?? savedRef.current?.version ?? currentSaved.version,
-        }),
-        onCommitted: (sentParentVersion, nextVersion) => {
-          if (draftVersionRef.current === sentParentVersion) {
-            draftVersionRef.current = nextVersion;
-          }
-        },
+        ...(pinOrigin !== undefined && { pinOrigin }),
+        ...(shouldSend !== undefined && { shouldSend }),
       });
 
       if (!result.ok) {
-        if (isDraftWrite) setSaveError(result.error);
+        if (isDraftWrite && !result.cancelled) setSaveError(result.error);
         return result;
       }
 
@@ -319,6 +322,8 @@ function RowEditor({
 
       if (!titleTyped.current && !bodyTyped.current) {
         draftVersionRef.current = null;
+      } else if (isDraftWrite) {
+        draftVersionRef.current = result.row.version;
       }
       if (isDraftWrite) setSaveError(null);
       await row.refetch();
@@ -326,22 +331,19 @@ function RowEditor({
     })();
 
     if (isDraftWrite) {
-      inFlightCountRef.current += 1;
-      inFlightRef.current = run;
+      inFlightRef.current.add(run);
       void run.finally(() => {
-        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-        if (inFlightRef.current === run) inFlightRef.current = null;
+        inFlightRef.current.delete(run);
       });
     }
     return run;
   };
 
-  const flush = async (epoch: number): Promise<boolean> => {
-    while (inFlightRef.current !== null) {
-      const pending = inFlightRef.current;
-      const settled = await pending;
+  const flush = async (epoch: number, allowWhileBlocked = false): Promise<boolean> => {
+    while (inFlightRef.current.size > 0) {
+      const settled = await Promise.all(Array.from(inFlightRef.current));
       if (flushEpochRef.current !== epoch || !mountedRef.current) return false;
-      if (!settled.ok) return false;
+      if (settled.some((result) => !result.ok && !result.cancelled)) return false;
     }
     while (flushEpochRef.current === epoch && mountedRef.current && savedRef.current !== undefined) {
       const titleDirty = titleRef.current !== savedTitleRef.current;
@@ -356,6 +358,8 @@ function RowEditor({
       const result = await commit(patch, {
         ...(capturedTitleSeq !== undefined && { titleSeq: capturedTitleSeq }),
         ...(capturedBodySeq !== undefined && { bodySeq: capturedBodySeq }),
+        epoch,
+        allowWhileBlocked,
       });
       if (flushEpochRef.current !== epoch || !mountedRef.current) return false;
       if (!result.ok) return false;
@@ -367,7 +371,7 @@ function RowEditor({
     const currentTitle = titleRef.current;
     if (currentTitle !== savedTitleRef.current) {
       void commit({ props: { [table.titlePropId]: currentTitle } }, { titleSeq: titleEditSeq.current });
-    } else if (inFlightCountRef.current === 0) {
+    } else if (inFlightRef.current.size === 0) {
       titleTyped.current = false;
       if (!bodyTyped.current) draftVersionRef.current = null;
     }
@@ -444,7 +448,7 @@ function RowEditor({
     resolvingLeaveRef.current = true;
     setResolvingLeave(true);
     try {
-      const ok = await flush(epoch);
+      const ok = await flush(epoch, true);
       if (flushEpochRef.current !== epoch) return;
       if (ok) blocker.proceed();
       else blocker.reset();
@@ -529,7 +533,9 @@ function RowEditor({
                   const next = event.target.value;
                   titleEditSeq.current += 1;
                   titleTyped.current = true;
-                  if (draftVersionRef.current === null) draftVersionRef.current = saved.version;
+                  if (draftVersionRef.current === null) {
+                    draftVersionRef.current = savedRef.current?.version ?? saved.version;
+                  }
                   titleRef.current = next;
                   setTitle(next);
                 }}
@@ -591,7 +597,9 @@ function RowEditor({
               const next = event.target.value;
               bodyEditSeq.current += 1;
               bodyTyped.current = true;
-              if (draftVersionRef.current === null) draftVersionRef.current = saved.version;
+              if (draftVersionRef.current === null) {
+                draftVersionRef.current = savedRef.current?.version ?? saved.version;
+              }
               bodyRef.current = next;
               setBody(next);
             }}

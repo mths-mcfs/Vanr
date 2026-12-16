@@ -1112,4 +1112,126 @@ describe("row dirty state and exit guards", () => {
     expect(dry?.props.status).toBe("todo");
     expect(dry?.body).toBe("Dry note");
   });
+
+  test("S7 (grid -> drawer): held grid Status save chains into Save text and Open as a page with parentVersion 2", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const versions = (rowId?: string) =>
+      server.calls
+        .filter((c) => c.method === "updateBaseRow" && c.params.rowId === rowId)
+        .map((c) => c.params.parentVersion);
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const grid = await screen.findByRole("table", { name: "Grid" });
+
+    let held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(grid).getByRole("combobox", { name: "Status of Wash" }), "Doing");
+    await app.user.click(within(grid).getByRole("button", { name: "Open Wash" }));
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Grid note");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    held.release();
+    await waitFor(() => expect(wash?.body).toBe("Grid note"));
+    expect([wash?.props.status, wash?.version, within(panel).queryByRole("alert")]).toEqual([
+      "doing",
+      3,
+      null,
+    ]);
+    expect(versions(wash?.id)).toEqual([1, 2]);
+
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
+    held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(grid).getByRole("combobox", { name: "Status of Dry" }), "Doing");
+    await app.user.click(within(grid).getByRole("button", { name: "Open Dry" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Grid open");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    held.release();
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect([dry?.props.status, dry?.body, dry?.version]).toEqual(["doing", "Grid open", 3]);
+    expect(versions(dry?.id)).toEqual([1, 2]);
+  });
+
+  test("S9a: 409 + held Status + Open as a page + Back + Discard cancels queued note and keeps Jonas v2", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const gridUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+    const app = await renderApp({ path: `${gridUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Ana v1");
+    if (wash) {
+      wash.body = "Jonas v2";
+      wash.version += 1;
+    }
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    await act(() =>
+      app.runtime.queryClient.refetchQueries({ predicate: (q) => q.queryKey.includes("getBaseRow") }),
+    );
+    const held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(panel).getByRole("combobox", { name: "Status of Wash" }), "Doing");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    const guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    held.release();
+    await waitFor(() => expect(wash?.version).toBe(3));
+    expect([wash?.props.status, wash?.body]).toEqual(["doing", "Jonas v2"]);
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(2);
+  });
+
+  test("S9b: held Hours + Open as a page + Back holds queued note until Discard or Save and continue", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const gridUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+    const app = await renderApp({ path: `${gridUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
+
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "A");
+    const washHours = within(panel).getByRole("textbox", { name: "Hours of Wash" });
+    await app.user.clear(washHours);
+    await app.user.type(washHours, "5");
+    let held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    held.release();
+    await waitFor(() => expect(wash?.version).toBe(2));
+    expect([wash?.props.hours, wash?.body]).toEqual([5, ""]);
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(1);
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect(wash?.body).toBe("");
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(1);
+
+    await app.user.click(await screen.findByRole("button", { name: "Open Dry" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "B");
+    const dryHours = within(panel).getByRole("textbox", { name: "Hours of Dry" });
+    await app.user.clear(dryHours);
+    await app.user.type(dryHours, "7");
+    held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    held.release();
+    await waitFor(() => expect(dry?.version).toBe(2));
+    expect(dry?.body).toBe("");
+    await app.user.click(within(guard).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect([dry?.props.hours, dry?.body, dry?.version]).toEqual([7, "B", 3]);
+    expect(
+      server.calls
+        .filter((c) => c.method === "updateBaseRow" && c.params.rowId === dry?.id)
+        .map((c) => c.params.parentVersion),
+    ).toEqual([1, 2]);
+  });
 });
