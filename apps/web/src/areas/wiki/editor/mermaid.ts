@@ -206,6 +206,14 @@ export type DiagramText = {
   outside: string;
 };
 
+export type DiagramLanguagePicker = {
+  createSelect: (onChange: (nextLanguage: string) => void) => {
+    select: HTMLSelectElement;
+    destroy: () => void;
+  };
+  editableListeners: Set<() => void>;
+};
+
 /** Typing settles before the next drawing. */
 const SETTLE_MS = 300;
 
@@ -215,6 +223,9 @@ class Diagram implements NodeView {
   readonly #figure = document.createElement("figure");
   readonly #toggle = document.createElement("button");
   readonly #notice = document.createElement("p");
+  readonly #bar: HTMLDivElement | null = null;
+  readonly #select: HTMLSelectElement | null = null;
+  readonly #destroySelect: (() => void) | null = null;
   readonly #themes = new MutationObserver(() => this.#schedule(0));
   readonly #scheme = matchMedia("(prefers-color-scheme: dark)");
   readonly #repaint = () => this.#schedule(0);
@@ -228,6 +239,7 @@ class Diagram implements NodeView {
     private readonly getPos: () => number | undefined,
     private readonly text: () => DiagramText,
     private readonly draw: typeof drawDiagram,
+    private readonly languagePicker?: DiagramLanguagePicker,
   ) {
     this.dom.className = "wiki-diagram";
     const code = document.createElement("pre");
@@ -244,7 +256,23 @@ class Diagram implements NodeView {
     this.#notice.className = "wiki-diagram__notice";
     this.#notice.setAttribute("role", "note");
     drawn.append(this.#figure, this.#notice, this.#toggle);
-    this.dom.append(code, drawn);
+    if (languagePicker !== undefined) {
+      const bar = document.createElement("div");
+      bar.className = "wiki-diagram__bar";
+      bar.contentEditable = "false";
+      const { select, destroy } = languagePicker.createSelect((nextLanguage) =>
+        this.#onLanguageChange(nextLanguage),
+      );
+      bar.append(select);
+      this.#bar = bar;
+      this.#select = select;
+      this.#destroySelect = destroy;
+      this.dom.append(bar, code, drawn);
+      this.#syncEditable();
+      languagePicker.editableListeners.add(this.#syncEditable);
+    } else {
+      this.dom.append(code, drawn);
+    }
     this.#themes.observe(document.documentElement, {
       attributeFilter: ["data-theme", "data-accent"],
     });
@@ -252,6 +280,29 @@ class Diagram implements NodeView {
     this.#open(false);
     this.#show(null);
     this.#schedule(0);
+  }
+
+  readonly #syncEditable = () => {
+    if (this.#bar === null || this.#select === null) return;
+    const canEdit = this.view.editable;
+    this.#bar.hidden = !canEdit;
+    this.#select.hidden = !canEdit;
+    this.#select.disabled = !canEdit;
+  };
+
+  #onLanguageChange(nextLanguage: string) {
+    if (!this.view.editable) {
+      if (this.#select !== null) this.#select.value = "mermaid";
+      return;
+    }
+    const pos = this.getPos();
+    if (pos === undefined) return;
+    const current = this.view.state.doc.nodeAt(pos);
+    if (current === null || current.type !== this.node.type) return;
+    if (String(current.attrs.language ?? "") === nextLanguage) return;
+    this.view.dispatch(
+      this.view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, language: nextLanguage }),
+    );
   }
 
   #open(open: boolean) {
@@ -297,6 +348,7 @@ class Diagram implements NodeView {
     if (node.type !== this.node.type || node.attrs.language !== this.node.attrs.language) return false;
     const changed = node.textContent !== this.node.textContent;
     this.node = node;
+    this.#syncEditable();
     if (changed) this.#schedule(SETTLE_MS);
     return true;
   }
@@ -314,13 +366,27 @@ class Diagram implements NodeView {
     clearTimeout(this.#timer);
     this.#themes.disconnect();
     this.#scheme.removeEventListener("change", this.#repaint);
+    this.languagePicker?.editableListeners.delete(this.#syncEditable);
+    this.#destroySelect?.();
   }
+}
+
+/** Creates the Mermaid diagram NodeView for a `code_block` with `language === "mermaid"`. */
+export function createDiagramView(
+  node: Node,
+  view: EditorView,
+  getPos: () => number | undefined,
+  text: () => DiagramText,
+  draw = drawDiagram,
+  languagePicker?: DiagramLanguagePicker,
+): NodeView {
+  return new Diagram(node, view, getPos, text, draw, languagePicker);
 }
 
 /** Every code block is the schema's own, but a `mermaid` one, which shows its diagram. */
 export const diagrams = (text: () => DiagramText, draw = drawDiagram) =>
   $view(codeBlockSchema.node, () => (node, view, getPos) => {
-    if (node.attrs.language === "mermaid") return new Diagram(node, view, getPos, text, draw);
+    if (node.attrs.language === "mermaid") return createDiagramView(node, view, getPos, text, draw);
     const dom = document.createElement("pre");
     if (node.attrs.language !== "") dom.dataset.language = node.attrs.language;
     const contentDOM = dom.appendChild(document.createElement("code"));
