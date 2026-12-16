@@ -74,7 +74,7 @@ export function CoverPicker({
       });
       const detectedMime =
         uploaded.content.kind === "file" ? (uploaded.content.detectedType ?? "").toLowerCase() : "";
-      if (!detectedMime.startsWith("image/") || detectedMime === "image/svg+xml") {
+      if (!ALLOWED_COVER_TYPES.has(detectedMime)) {
         setUploadError(new Error(t("cover.invalidType")));
         return;
       }

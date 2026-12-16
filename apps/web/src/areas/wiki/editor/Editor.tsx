@@ -60,8 +60,8 @@ export type EditorHandle = {
    */
   scrollToHeading: (text: string, nth?: number) => boolean;
   focus: () => void;
-  /** Whether the currently mounted editor document serializes to empty Markdown; false before mount. */
-  isEmpty: () => boolean;
+  /** Whether the mounted editor serializes to empty Markdown; null while Milkdown is still mounting. */
+  isEmpty: () => boolean | null;
   /** Replaces the open document with parsed Markdown and focuses it; false when not applied. */
   setMarkdown: (markdown: string, options?: { onlyIfEmpty?: boolean }) => boolean;
   /**
@@ -406,7 +406,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
     },
     isEmpty() {
-      let empty = false;
+      let empty: boolean | null = null;
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
         empty = ctx.get(serializerCtx)(view.state.doc).trim() === "";

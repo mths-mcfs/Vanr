@@ -827,6 +827,133 @@ describe("a wiki page", () => {
     }
   });
 
+  test("pending starter template applies once delayed socket syncs and editor mounts (empty fragment and empty paragraph) and drops silently on readonly", async () => {
+    const cases: { name: string; seed: ((doc: Y.Doc) => void) | null }[] = [
+      { name: "empty-fragment", seed: null },
+      { name: "empty-paragraph", seed: seedBlocks([{ type: "paragraph", text: "" }]) },
+    ];
+    try {
+      for (const item of cases) {
+        FakeCollabSocket.instances = [];
+        FakeCollabSocket.nextScope = "read-write";
+        FakeCollabSocket.failHandshake = false;
+        FakeCollabSocket.autoOpen = false;
+        FakeCollabSocket.seed = item.seed;
+        const server = newServer();
+        server.wiki.pages.push({
+          workspaceId: "workspace_birchwood",
+          id: `pg_${item.name}`,
+          slug: item.name,
+          title: "Untitled",
+          folder: "",
+          tags: [],
+          altTitles: [],
+          props: {},
+          pinned: false,
+          locked: false,
+          deletedAt: null,
+          deletedBy: null,
+          versions: [
+            {
+              version: 1,
+              title: "Untitled",
+              body: "",
+              author: { type: "person", id: "usr_ana" },
+              at: TEST_NOW.toISOString(),
+              note: null,
+            },
+          ],
+        });
+        const app = await renderApp({
+          path: `${WIKI}/${item.name}?mode=edit`,
+          signedInAs: "usr_ana",
+          server,
+          wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+        });
+        const strip = await screen.findByRole("region", { name: "Start with a template" });
+        await app.user.click(within(strip).getByRole("button", { name: "Meeting notes" }));
+
+        const sock = FakeCollabSocket.instances[0];
+        expect(sock).toBeDefined();
+        const sentStarterUpdates: Uint8Array[] = [];
+        if (sock !== undefined) {
+          const origSend = sock.send.bind(sock);
+          sock.send = (data: Uint8Array | ArrayBuffer) => {
+            const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+            if (new TextDecoder().decode(bytes).includes("Agenda")) sentStarterUpdates.push(bytes);
+            origSend(data);
+          };
+          await act(async () => sock.open());
+        }
+
+        await waitFor(() =>
+          expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).toContain("Agenda"),
+        );
+        await waitFor(() => expect(sentStarterUpdates.length).toBeGreaterThan(0));
+        expect(screen.queryByRole("alert")).toBeNull();
+        app.unmount();
+      }
+
+      // Readonly live session discards pending starter silently with no content warning.
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "readonly";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = false;
+      FakeCollabSocket.seed = null;
+      const roServer = newServer();
+      roServer.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_ro_starter",
+        slug: "ro-starter",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const roApp = await renderApp({
+        path: `${WIKI}/ro-starter?mode=edit`,
+        signedInAs: "usr_ana",
+        server: roServer,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      const roStrip = await screen.findByRole("region", { name: "Start with a template" });
+      await roApp.user.click(within(roStrip).getByRole("button", { name: "Meeting notes" }));
+      const roSock = FakeCollabSocket.instances[0];
+      const roSent: Uint8Array[] = [];
+      if (roSock !== undefined) {
+        const origSend = roSock.send.bind(roSock);
+        roSock.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          if (new TextDecoder().decode(bytes).includes("Agenda")) roSent.push(bytes);
+          origSend(data);
+        };
+        await act(async () => roSock.open());
+      }
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Start with a template" })).toBeNull());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(roSent).toHaveLength(0);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
   test("governed policy restricts Notion header/template controls to governors while archived docs remain editable", async () => {
     const server = newServer();
     const blank = (
@@ -903,7 +1030,7 @@ describe("a wiki page", () => {
     expect(server.calls.some((call) => call.method === "uploadFile")).toBe(false);
     expect(salaries?.cover).toEqual({ kind: "preset", value: "sage" });
 
-    // Spoofed image/png that Drive detects as image/svg+xml must be rejected before patching cover.
+    // Spoofed image/jpeg that Drive detects as image/heic must be rejected before patching cover.
     const origFetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const fetch = origFetch(jar);
@@ -911,7 +1038,7 @@ describe("a wiki page", () => {
         const res = await fetch(url, options);
         if (new URL(String(url), "https://vanr.test").pathname.endsWith("/files/files") && res.ok) {
           const data = (await res.json()) as { content: { detectedType: string | null } };
-          data.content.detectedType = "image/svg+xml";
+          data.content.detectedType = "image/heic";
           return Response.json(data, { status: res.status });
         }
         return res;
@@ -922,7 +1049,7 @@ describe("a wiki page", () => {
     await title();
     await app2.user.click(screen.getByRole("button", { name: "Change cover" }));
     fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
-      target: { files: [new File(["<svg/>"], "fake.png", { type: "image/png" })] },
+      target: { files: [new File(["heic-bytes"], "photo.jpg", { type: "image/jpeg" })] },
     });
     const warning = await screen.findByRole("alert");
     await app2.user.click(within(warning).getByRole("button", { name: "Upload image" }));

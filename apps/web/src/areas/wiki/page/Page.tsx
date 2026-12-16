@@ -163,11 +163,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
   const [syncedDirty, setSyncedDirty] = useState(false);
+  const [liveEditorReady, setLiveEditorReady] = useState(false);
   const [wide, setWide] = useState<boolean>(readWidePreference);
   const editor = useRef<EditorHandle>(null);
   const titleRef = useRef<HTMLInputElement>(null);
   const autoFocusedRef = useRef(false);
   const pendingStarterRef = useRef<string | null>(null);
+  const liveEditorReadyRef = useRef(false);
+  const liveSyncedRef = useRef(false);
   const editableRef = useRef(false);
   const canApplyTemplateRef = useRef(false);
   const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
@@ -496,14 +499,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   );
   const tryApplyStarter = useCallback(
     (markdown: string): boolean => {
-      if (!canApplyTemplateRef.current || !editableRef.current) {
+      if (!canApplyTemplateRef.current) {
         pendingStarterRef.current = null;
+        return false;
+      }
+      if (!editableRef.current || !liveSyncedRef.current || !liveEditorReadyRef.current) {
         return false;
       }
       const handle = editor.current;
       if (handle === null) return false;
-      const publishedBody = latestBody.current ?? "";
       const isEmptyDoc = handle.isEmpty();
+      if (isEmptyDoc === null) return false;
+      const publishedBody = latestBody.current ?? "";
       const differsFromPublished = handle.liveDiffers(publishedBody);
       if (publishedBody.trim() !== "" || !isEmptyDoc || differsFromPublished) {
         pendingStarterRef.current = null;
@@ -526,10 +533,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     (readyKind: EditorSource["kind"]) => {
       seekAnchor(readyKind);
       if (readyKind === "live") {
+        liveEditorReadyRef.current = true;
+        setLiveEditorReady(true);
         if (latestBody.current !== undefined) {
           setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
         }
-        if (pendingStarterRef.current !== null) {
+        if (pendingStarterRef.current !== null && liveSyncedRef.current) {
           tryApplyStarter(pendingStarterRef.current);
         }
       }
@@ -541,6 +550,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   useEffect(() => {
     if (kind !== undefined) seekAnchor(kind);
   }, [kind, seekAnchor]);
+  // Reset live-editor readiness whenever the live document source changes or falls back to static.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `source` identity changes on static/live switch or Y.Doc regeneration.
+  useEffect(() => {
+    liveEditorReadyRef.current = false;
+    setLiveEditorReady(false);
+  }, [source]);
   // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
   // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
   useEffect(() => {
@@ -555,16 +570,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
   const canApplyTemplateNow = canEditNotionMetaNow && editing;
   const liveEditableNow = canApplyTemplateNow && source?.kind === "live";
+  const liveSyncedNow = live.status === "synced";
   editableRef.current = liveEditableNow;
   canApplyTemplateRef.current = canApplyTemplateNow;
+  liveSyncedRef.current = liveSyncedNow;
   useEffect(() => {
     if (!canApplyTemplateNow) {
       pendingStarterRef.current = null;
       return;
     }
-    if (!liveEditableNow || pendingStarterRef.current === null) return;
+    if (!liveEditableNow || !liveSyncedNow || !liveEditorReady || pendingStarterRef.current === null) return;
     tryApplyStarter(pendingStarterRef.current);
-  }, [canApplyTemplateNow, liveEditableNow, tryApplyStarter]);
+  }, [canApplyTemplateNow, liveEditableNow, liveEditorReady, liveSyncedNow, tryApplyStarter]);
   const canFocusNewTitle =
     p?.editable === true && live.status !== "denied" && !live.readOnly && !restricting && editing;
   useEffect(() => {
@@ -633,7 +650,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   };
   const applyStarter = (markdown: string) => {
     if (!canEditMeta || !editing) return;
-    if (editable && editor.current !== null) {
+    if (editable && liveSyncedNow && liveEditorReadyRef.current && editor.current !== null) {
       tryApplyStarter(markdown);
       return;
     }
