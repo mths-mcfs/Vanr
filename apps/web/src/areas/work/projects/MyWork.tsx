@@ -246,15 +246,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
       const listProject = projectsState.data.find((project) => project.id === projectId);
       if (listProject === undefined && fetchedProject === undefined) return false;
 
-      const cachedDetailState = queryClient.getQueryState<Project>(
-        queryKey(client, "getProject", { workspaceId, projectId }),
-      );
-      if (cachedDetailState?.status === "error") return false;
-
-      const isPrivateNow =
-        fetchedProject?.visibility === "private" ||
-        listProject?.visibility === "private" ||
-        cachedDetailState?.data?.visibility === "private";
+      const isPrivateNow = fetchedProject?.visibility === "private" || listProject?.visibility === "private";
       if (!isPrivateNow) return true;
 
       const membersState = queryClient.getQueryState<readonly ProjectMember[]>(
@@ -334,12 +326,13 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
   }, [go, workspaceId]);
 
   const patchTask = useCallback(
-    async (issue: Issue, body: IssuePatch) => {
-      if (!canEditIssue(issue) || !canEditIssueNow(issue)) return;
+    async (issue: Issue, body: IssuePatch): Promise<boolean> => {
+      if (!canEditIssue(issue) || !canEditIssueNow(issue)) return false;
       setUpdatingIds((prev) => new Set(prev).add(issue.id));
       try {
         await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body });
         outcome.done(t("issue.saved"));
+        return true;
       } catch (error) {
         if (isApiError(error) && (error.status === 403 || error.status === 404)) {
           invalidateOnDenied(issue);
@@ -533,7 +526,7 @@ function MyWorkRow({
   updating: boolean;
   onComplete: () => void;
   onOpen: () => void;
-  onPatch: (body: IssuePatch) => Promise<void>;
+  onPatch: (body: IssuePatch) => Promise<boolean>;
 }) {
   const t = useMessages("work");
   const savedDue = issue.dueDate ?? "";
@@ -550,9 +543,13 @@ function MyWorkRow({
     if (busy || !canEdit) return;
     const nextDue = dueDraft.trim() === "" ? null : dueDraft.trim();
     if (nextDue === (issue.dueDate ?? null)) return;
-    void onPatch({ dueDate: nextDue }).catch(() => {
-      setDueDraft(issue.dueDate ?? "");
-    });
+    void onPatch({ dueDate: nextDue })
+      .then((saved) => {
+        if (!saved) setDueDraft(issue.dueDate ?? "");
+      })
+      .catch(() => {
+        setDueDraft(issue.dueDate ?? "");
+      });
   };
 
   return (

@@ -1440,4 +1440,36 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       app.unmount();
     }
   }, 15_000);
+
+  test("S5 (Round 5): prior unobserved getProject 500 error never silently blocks due-date edits or completion in My Work", async () => {
+    const server = newServer();
+    seedMyWorkIssues(server, "usr_iris");
+    server.force("getProject", { kind: "error", status: 500, code: "internal" }, 8);
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_iris", server });
+    await screen.findByText("This project could not be loaded");
+
+    // Clear server error and navigate to My Work without re-visiting the project screen.
+    server.unforce("getProject");
+    await act(async () => {
+      await app.runtime.router.navigate({ to: MY_WORK });
+    });
+    await screen.findByRole("heading", { level: 1, name: "My Work" });
+
+    // Due-date edit saves cleanly to the server.
+    const dueInput = (await screen.findByLabelText("Due date for #41 Pay press invoice")) as HTMLInputElement;
+    const nextDue = isoOffset(3);
+    fireEvent.change(dueInput, { target: { value: nextDue } });
+    fireEvent.blur(dueInput);
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === "iss_mw_overdue")?.dueDate).toBe(nextDue),
+    );
+
+    // 1-click completion also succeeds without leaving My Work.
+    const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+    await app.user.click(completeBtn);
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === "iss_mw_overdue")?.status).toBe("done"),
+    );
+  }, 15_000);
 });
