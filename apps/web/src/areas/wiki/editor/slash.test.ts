@@ -142,6 +142,8 @@ describe("the categorized / menu in prose", () => {
     expect(hits("imagem", true)).toEqual(["image"]);
     expect(hits("attachment")).toEqual(["attachment"]);
     expect(hits("anexo", true)).toEqual(["attachment"]);
+    expect(hits("base")).toEqual(["base"]);
+    expect(hits("visao", true)).toEqual(["base"]);
     expect(hits("h2")).toEqual(["h2"]);
     // Description search works too.
     expect(hits("collapsible")).toEqual(["toggle"]);
@@ -484,5 +486,33 @@ describe("the categorized / menu in prose", () => {
     });
 
     expect(picked).toEqual(["image", "attachment"]);
+  });
+
+  test("inserting /base creates a fenced base code block that round-trips idempotently", async () => {
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, "\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const result = editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const parse = ctx.get(parserCtx);
+      const serialize = ctx.get(serializerCtx);
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "base")
+        ?.run(ctx);
+      view.state.doc.check();
+      const md1 = serialize(view.state.doc);
+      const md2 = serialize(parse(md1));
+      return { md1, md2 };
+    });
+
+    expect(result.md1).toBe("```base\n```\n");
+    expect(result.md1).toBe(result.md2);
   });
 });
