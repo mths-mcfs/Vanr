@@ -927,4 +927,110 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 409, code: "issue.too_many_links" });
   });
+
+  test("rejects blank or oversized projectId on createFile and createFileUpload (S8) and enforces persisted upload expiry (S9)", async () => {
+    let nowMs = Date.parse("2026-11-02T09:00:00.000Z");
+    const server = createFakeServer({ now: () => new Date(nowMs) });
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    // S8: blank or >64-char projectId rejected with 400 invalid_request before converting to null
+    for (const badProjectId of ["", "   ", "p".repeat(65)]) {
+      expect(
+        await api
+          .createFile({
+            workspaceId,
+            body: {
+              title: "Blank Project",
+              projectId: badProjectId,
+              content: { kind: "document", markdown: "x" },
+            },
+          })
+          .catch((e) => e),
+      ).toMatchObject({ status: 400, code: "invalid_request" });
+      expect(
+        await api
+          .createFileUpload({
+            workspaceId,
+            body: { fileName: "blank.bin", size: 4, projectId: badProjectId },
+          })
+          .catch((e) => e),
+      ).toMatchObject({ status: 400, code: "invalid_request" });
+    }
+
+    const existing = await api.uploadFile({
+      workspaceId,
+      body: { file: { blob: new Blob(["init"]), fileName: "init.bin" } },
+    });
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "v2.bin", size: 4, fileId: existing.id, projectId: "   " },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S9: expiresAt persists across GET (never renewed on GET) and expires after 25h without parts (404 on GET & complete)
+    const zeroSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "expire-me.bin", size: 0 },
+    });
+    const initialExpires = zeroSess.expiresAt;
+    expect(Date.parse(initialExpires)).toBe(nowMs + 24 * 60 * 60_000);
+
+    // Advance 2h: GET returns the exact persisted expiresAt (does NOT renew)
+    nowMs += 2 * 60 * 60_000;
+    const afterGet = await api.getFileUpload({ workspaceId, uploadId: zeroSess.id });
+    expect(afterGet.expiresAt).toBe(initialExpires);
+
+    // Advance another 23h (25h total without parts): GET, PUT and complete all return 404
+    nowMs += 23 * 60 * 60_000;
+    expect(await api.getFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e)).toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: zeroSess.id,
+          query: { offset: 0 },
+          body: new Blob([]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+    expect(
+      await api.completeFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    // Accepting a part renews expiresAt so completing >24h after creation (but <24h after the part) succeeds
+    const renewedSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "renew.bin", size: 4 },
+    });
+    nowMs += 12 * 60 * 60_000;
+    const afterPart1 = await api.replaceFileUpload({
+      workspaceId,
+      uploadId: renewedSess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2])]),
+    });
+    const renewedExpires = afterPart1.expiresAt;
+    expect(Date.parse(renewedExpires)).toBe(nowMs + 24 * 60 * 60_000);
+
+    // Advance 20h (32h after creation, 20h after part 1): GET keeps renewedExpires, part 2 + complete succeed
+    nowMs += 20 * 60 * 60_000;
+    expect((await api.getFileUpload({ workspaceId, uploadId: renewedSess.id })).expiresAt).toBe(
+      renewedExpires,
+    );
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: renewedSess.id,
+      query: { offset: 2 },
+      body: new Blob([new Uint8Array([3, 4])]),
+    });
+    const completed = await api.completeFileUpload({ workspaceId, uploadId: renewedSess.id });
+    expect(completed.version).toBe(1);
+  });
 });

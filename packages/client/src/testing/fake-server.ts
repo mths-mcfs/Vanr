@@ -91,6 +91,7 @@ export interface FakeState {
     threadId: string | null;
     projectId: string | null;
     status: T.UploadSession["status"];
+    expiresAt: string;
     resultFileId: string | null;
     resultVersion: number | null;
   }[];
@@ -160,6 +161,7 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const COMMENT_FILES_MAX = 10;
 const COMMENT_PAGE_REFS_MAX = 20;
 const MAX_ISSUE_LINKS = 100;
+const UPLOAD_SESSION_MS = 24 * 60 * 60_000;
 
 function isIsoDate(value: string): boolean {
   if (!ISO_DATE_RE.test(value)) return false;
@@ -646,13 +648,30 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       editable: canWrite,
     };
   };
+  const parseOptionalProjectId = (raw: string | undefined): string | null => {
+    if (raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 64) {
+      throw new Fail(400, "invalid_request", "Invalid projectId");
+    }
+    return trimmed;
+  };
+  const activeUploadFor = (m: FakeState["members"][number], uploadId: string | undefined) => {
+    const upload = state.uploads.find(
+      (u) => u.id === uploadId && u.workspaceId === m.workspaceId && u.userId === m.userId,
+    );
+    if (!upload || Date.parse(upload.expiresAt) <= now().getTime()) {
+      throw new Fail(404, "not_found", "Upload not found");
+    }
+    return upload;
+  };
   const toUploadSession = (upload: FakeState["uploads"][number]): T.UploadSession => ({
     id: upload.id,
     offset: upload.received,
     size: upload.size,
     partSize: 8 * 1024 * 1024,
     status: upload.status,
-    expiresAt: new Date(now().getTime() + 86_400_000).toISOString(),
+    expiresAt: upload.expiresAt,
     fileId: upload.resultFileId,
   });
   const linkTargetExists = (link: FakeState["issueLinks"][number]): boolean => {
@@ -2110,7 +2129,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (input.threadId && !input.channelId) {
         throw new Fail(400, "invalid_request", "threadId needs channelId");
       }
-      const projectId = input.projectId?.trim() || null;
+      const projectId = parseOptionalProjectId(input.projectId);
       const channelId = input.channelId?.trim() || null;
       const threadId = input.threadId?.trim() || null;
       if (projectId) requireProjectAction(m, projectId, "edit_task");
@@ -2197,6 +2216,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (!Number.isInteger(input.size) || input.size < 0) {
         throw new Fail(400, "invalid_request", "size must be a non-negative integer");
       }
+      const requestedProjectId = parseOptionalProjectId(input.projectId);
       let sessionProjectId: string | null = null;
       let targetFileId: string | null = null;
       if (input.fileId) {
@@ -2209,8 +2229,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (targetKind !== "file") {
           throw new Fail(400, "file.kind_mismatch", `This file is a ${targetKind}`, { kind: targetKind });
         }
-        const requestedProject = input.projectId?.trim() || null;
-        if (input.projectId !== undefined && requestedProject !== (target.projectId ?? null)) {
+        if (input.projectId !== undefined && requestedProjectId !== (target.projectId ?? null)) {
           throw new Fail(400, "invalid_request", "projectId cannot differ from the target file's project");
         }
         if (target.projectId) requireProjectAction(m, target.projectId, "edit_task");
@@ -2220,7 +2239,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (input.threadId && !input.channelId) {
           throw new Fail(400, "invalid_request", "threadId needs channelId");
         }
-        sessionProjectId = input.projectId?.trim() || null;
+        sessionProjectId = requestedProjectId;
         if (sessionProjectId) requireProjectAction(m, sessionProjectId, "edit_task");
         if (input.channelId && !readsChannel(m, input.channelId)) {
           throw new Fail(404, "not_found", "Channel not found");
@@ -2241,6 +2260,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         threadId: input.threadId ?? null,
         projectId: sessionProjectId,
         status: "open",
+        expiresAt: new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString(),
         resultFileId: null,
         resultVersion: null,
       };
@@ -2249,18 +2269,12 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     },
     getFileUpload: (req) => {
       const m = membership(req.params.workspaceId);
-      const upload = state.uploads.find(
-        (u) => u.id === req.params.uploadId && u.workspaceId === m.workspaceId && u.userId === m.userId,
-      );
-      if (!upload) throw new Fail(404, "not_found", "Upload not found");
+      const upload = activeUploadFor(m, req.params.uploadId);
       return toUploadSession(upload);
     },
     replaceFileUpload: (req) => {
       const m = membership(req.params.workspaceId);
-      const upload = state.uploads.find(
-        (u) => u.id === req.params.uploadId && u.workspaceId === m.workspaceId && u.userId === m.userId,
-      );
-      if (!upload) throw new Fail(404, "not_found", "Upload not found");
+      const upload = activeUploadFor(m, req.params.uploadId);
       if (upload.status !== "open") throw new Fail(409, "upload.closed", "This upload is already finishing");
       const offset = Number(req.query.get("offset") ?? "-1");
       if (offset !== upload.received) {
@@ -2275,14 +2289,12 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
               ? req.body.length
               : 0;
       upload.received = Math.min(upload.size, upload.received + len);
+      upload.expiresAt = new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString();
       return toUploadSession(upload);
     },
     completeFileUpload: (req) => {
       const m = membership(req.params.workspaceId);
-      const upload = state.uploads.find(
-        (u) => u.id === req.params.uploadId && u.workspaceId === m.workspaceId && u.userId === m.userId,
-      );
-      if (!upload) throw new Fail(404, "not_found", "Upload not found");
+      const upload = activeUploadFor(m, req.params.uploadId);
       if (upload.status === "done" && upload.resultFileId) {
         if (!canSeeFile(m, upload.resultFileId)) throw new Fail(404, "not_found", "File not found");
         const done = state.files.find(

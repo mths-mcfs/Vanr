@@ -541,10 +541,11 @@ export class FakeServer {
           (b) => b.workspaceId === scope.workspaceId && b.id === databaseId,
         );
         if (!requestedBase || !canReadBase(scope, requestedBase)) return null;
+        const exposed = new Set(this.bases.exposedTableIds(requestedBase));
         let ownerBase: FakeBase | undefined;
         let row: FakeBase["rows"][number] | undefined;
         for (const candidate of this.bases.bases) {
-          if (candidate.workspaceId !== scope.workspaceId || candidate.linked) continue;
+          if (candidate.workspaceId !== scope.workspaceId || !this.bases.ownsTable(candidate)) continue;
           const hit = candidate.rows.find((r) => r.id === rowId);
           if (hit) {
             ownerBase = candidate;
@@ -554,11 +555,7 @@ export class FakeServer {
         }
         if (!ownerBase || !row || !canReadBase(scope, ownerBase)) return null;
         if (tableId && row.tableId !== tableId) return null;
-        const exposesTable =
-          ownerBase.id === requestedBase.id ||
-          requestedBase.linkedTableId === row.tableId ||
-          requestedBase.views.some((v) => v.tableId === row.tableId);
-        if (!exposesTable) return null;
+        if (!exposed.has(row.tableId)) return null;
         const rawTitle = row.props[ownerBase.table.titlePropId];
         const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "Untitled";
         return { id: row.id, databaseId: requestedBase.id, tableId: row.tableId, title };
@@ -586,10 +583,11 @@ export class FakeServer {
           (b) => b.workspaceId === link.workspaceId && b.id === dbId,
         );
         if (!requestedBase) return false;
+        const exposed = new Set(this.bases.exposedTableIds(requestedBase));
         let ownerBase: FakeBase | undefined;
         let row: FakeBase["rows"][number] | undefined;
         for (const candidate of this.bases.bases) {
-          if (candidate.workspaceId !== link.workspaceId || candidate.linked) continue;
+          if (candidate.workspaceId !== link.workspaceId || !this.bases.ownsTable(candidate)) continue;
           const hit = candidate.rows.find((r) => r.id === link.targetId);
           if (hit) {
             ownerBase = candidate;
@@ -599,11 +597,7 @@ export class FakeServer {
         }
         if (!ownerBase || !row) return false;
         if (link.targetMeta?.tableId && link.targetMeta.tableId !== row.tableId) return false;
-        return (
-          ownerBase.id === requestedBase.id ||
-          requestedBase.linkedTableId === row.tableId ||
-          requestedBase.views.some((v) => v.tableId === row.tableId)
-        );
+        return exposed.has(row.tableId);
       },
     });
     this.assignments = new FakeAssignments({

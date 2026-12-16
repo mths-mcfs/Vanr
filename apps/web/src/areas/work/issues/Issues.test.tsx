@@ -636,4 +636,192 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
     );
     expect(afterDeleteRes.status).toBe(201);
   });
+
+  test("cascades source base deletion to bare linked bases (S6) and resolves multi-source linked views dynamically (S7)", async () => {
+    const server = newServer();
+    const workspaceId = "workspace_birchwood";
+    const jar = { session: server.sessionFor("usr_ana") };
+    const fetch = server.fetch(jar);
+    const { api } = createClient({ baseUrl: "http://vanr.test", fetch });
+
+    // S6: Deleting source A cascade-deletes a bare linked base L (404) and frees both base & base_row link slots.
+    const srcOnly = await api.createBase({ workspaceId, body: { title: "Sole Source" } });
+    const srcOnlyTable = srcOnly.tables[0];
+    if (!srcOnlyTable) throw new Error("Expected table");
+    const srcOnlyRow = await api.createBaseTableRow({
+      workspaceId,
+      baseId: srcOnly.id,
+      tableId: srcOnlyTable.id,
+      body: { props: { [srcOnlyTable.titlePropId]: "Sole Row" } },
+    });
+    const bareLinked = await api.createBase({
+      workspaceId,
+      body: { title: "Bare Linked", linkedTableId: srcOnlyTable.id },
+    });
+
+    const taskS6 = await api.createIssue({
+      workspaceId,
+      body: { title: "S6 cascade task", projectId: "prj_catalogue" },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: taskS6.id,
+      body: { targetKind: "base", targetId: bareLinked.id },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: taskS6.id,
+      body: { targetKind: "base_row", targetId: srcOnlyRow.id, targetMeta: { databaseId: bareLinked.id } },
+    });
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: `https://vanr.dev/s6/${i}` },
+      });
+    }
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s6/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    await api.deleteBase({ workspaceId, baseId: srcOnly.id });
+
+    // bareLinked had no views left -> cascade-deleted (404 on getBase and absent from listBases).
+    await expect(api.getBase({ workspaceId, baseId: bareLinked.id })).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect((await api.listBases({ workspaceId })).some((b) => b.id === bareLinked.id)).toBe(false);
+    expect(await api.listIssueLinks({ workspaceId, issueId: taskS6.id })).toHaveLength(98);
+
+    // Both dead links (base link to bareLinked + base_row link via bareLinked) are pruned -> 2 new URLs succeed, 3rd hits 409.
+    for (const suffix of ["slot1", "slot2"]) {
+      const res = await fetch(`http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${taskS6.id}/links`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: `https://vanr.dev/s6/${suffix}` }),
+      });
+      expect(res.status).toBe(201);
+    }
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s6/slot3" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // S7: Multi-source linked base L with views of both A and B, then remove view of A.
+    const baseA = await api.createBase({ workspaceId, body: { title: "Source A" } });
+    const baseB = await api.createBase({ workspaceId, body: { title: "Source B" } });
+    const tableA = baseA.tables[0];
+    const tableB = baseB.tables[0];
+    if (!tableA || !tableB) throw new Error("Expected tables A and B");
+    const rowA = await api.createBaseTableRow({
+      workspaceId,
+      baseId: baseA.id,
+      tableId: tableA.id,
+      body: { props: { [tableA.titlePropId]: "Alpha Row" } },
+    });
+    const rowB = await api.createBaseTableRow({
+      workspaceId,
+      baseId: baseB.id,
+      tableId: tableB.id,
+      body: { props: { [tableB.titlePropId]: "Beta Row" } },
+    });
+
+    const multiLinked = await api.createBase({
+      workspaceId,
+      body: { title: "Multi Linked", linkedTableId: tableA.id },
+    });
+    const viewA = multiLinked.views[0];
+    if (!viewA) throw new Error("Expected initial view of A");
+    await api.createBaseView({
+      workspaceId,
+      baseId: multiLinked.id,
+      body: { tableId: tableB.id, name: "B Grid", type: "table" },
+    });
+
+    // Both tables and both rows resolve through multiLinked.
+    const multiDetail = await api.getBase({ workspaceId, baseId: multiLinked.id });
+    expect(multiDetail.tables.map((t) => t.id)).toEqual([tableA.id, tableB.id]);
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowA.id })).id).toBe(rowA.id);
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowB.id })).id).toBe(rowB.id);
+
+    const taskS7 = await api.createIssue({
+      workspaceId,
+      body: { title: "S7 multi-view task", projectId: "prj_catalogue" },
+    });
+    const linkA = await api.createIssueLink({
+      workspaceId,
+      issueId: taskS7.id,
+      body: { targetKind: "base_row", targetId: rowA.id, targetMeta: { databaseId: multiLinked.id } },
+    });
+    const linkB = await api.createIssueLink({
+      workspaceId,
+      issueId: taskS7.id,
+      body: { targetKind: "base_row", targetId: rowB.id, targetMeta: { databaseId: multiLinked.id } },
+    });
+    expect(linkA.label).toBe("Alpha Row");
+    expect(linkB.label).toBe("Beta Row");
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "url", url: `https://vanr.dev/s7/${i}` },
+      });
+    }
+
+    // Remove view of A from multiLinked -> A is no longer exposed on multiLinked, while B remains active.
+    await api.deleteBaseView({ workspaceId, baseId: multiLinked.id, viewId: viewA.id });
+    expect((await api.getBase({ workspaceId, baseId: multiLinked.id })).tables.map((t) => t.id)).toEqual([
+      tableB.id,
+    ]);
+    await expect(
+      api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowA.id }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowB.id })).id).toBe(rowB.id);
+
+    const linksAfterDropA = await api.listIssueLinks({ workspaceId, issueId: taskS7.id });
+    expect(linksAfterDropA.some((l) => l.id === linkA.id)).toBe(false);
+    expect(linksAfterDropA.some((l) => l.id === linkB.id)).toBe(true);
+    expect(linksAfterDropA).toHaveLength(99);
+
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "base_row", targetId: rowA.id, targetMeta: { databaseId: multiLinked.id } },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+
+    // The dead linkA (view of A removed) is pruned before the 100-link cap -> 1 new URL succeeds, 2nd hits 409.
+    const prunedRes = await fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${taskS7.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/s7/after-drop-a" }),
+      },
+    );
+    expect(prunedRes.status).toBe(201);
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s7/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Deleting baseB now leaves multiLinked with 0 views -> multiLinked is cascade-deleted (404).
+    await api.deleteBase({ workspaceId, baseId: baseB.id });
+    await expect(api.getBase({ workspaceId, baseId: multiLinked.id })).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+  });
 });

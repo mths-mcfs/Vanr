@@ -337,4 +337,120 @@ describe("a file's preview when things go wrong meanwhile", () => {
     expect(within(open).queryByRole("button", { name: "More for this file" })).toBeNull();
     expect(within(open).queryByTestId("files-new-version")).toBeNull();
   });
+
+  test("demoting an author while a document is open in edit mode keeps the draft read-only and disables Save and Save over (S2)", async () => {
+    const server = newServer();
+    const now = new Date().toISOString();
+    server.work.projects.push({
+      id: "prj_priv_live",
+      workspaceId: "workspace_birchwood",
+      sectorId: null,
+      name: "Live Demotion",
+      description: null,
+      color: "cobalt",
+      icon: null,
+      visibility: "private",
+      position: 100,
+      defaultView: "list",
+      archivedAt: null,
+      createdBy: "usr_ana",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const irisMembership = {
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_priv_live",
+      userId: "usr_iris",
+      role: "editor" as "editor" | "viewer" | "manager",
+      createdAt: now,
+    };
+    server.work.projectMembers.push(
+      {
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_priv_live",
+        userId: "usr_ana",
+        role: "manager",
+        createdAt: now,
+      },
+      irisMembership,
+    );
+    const liveDoc = {
+      workspaceId: "workspace_birchwood",
+      id: "fil_priv_live_doc",
+      title: "Live Draft",
+      kind: "document" as const,
+      channelId: null,
+      threadId: null,
+      projectId: "prj_priv_live",
+      createdBy: { type: "person" as const, id: "usr_iris" },
+      createdAt: now,
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          content: { kind: "document" as const, markdown: "Initial draft" },
+          author: { type: "person" as const, id: "usr_iris" },
+          createdAt: now,
+          note: null,
+        },
+      ],
+    };
+    server.files.files.push(liveDoc);
+
+    const app = await renderApp({ path: `${PATH}?file=fil_priv_live_doc`, signedInAs: "usr_iris", server });
+    const open = await dialog("Live Draft");
+    await waitFor(() => expect(server.openSockets().length).toBe(1));
+
+    await app.user.click(within(open).getByRole("button", { name: "Edit" }));
+    const field = within(open).getByRole("textbox", { name: "Document text" }) as HTMLTextAreaElement;
+    await app.user.type(field, " - unsaved");
+    expect(field.value).toBe("Initial draft - unsaved");
+    expect(field.readOnly).toBe(false);
+
+    // Demote Iris editor -> viewer while edit mode is open and emit project.updated.
+    await act(async () => {
+      irisMembership.role = "viewer";
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_priv_live" });
+    });
+
+    const saveBtn = within(open).getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(true));
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe("Initial draft - unsaved");
+    await app.user.type(field, " blocked");
+    expect(field.value).toBe("Initial draft - unsaved");
+    await app.user.click(saveBtn);
+    expect(server.calls.filter((c) => c.method === "createFileVersion")).toHaveLength(0);
+
+    // Re-promote to trigger a version conflict, then demote again while "Save over" is visible.
+    await act(async () => {
+      irisMembership.role = "editor";
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_priv_live" });
+    });
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+
+    liveDoc.versions.push({
+      version: 2,
+      content: { kind: "document", markdown: "Remote v2" },
+      author: { type: "person", id: "usr_ana" },
+      createdAt: now,
+      note: null,
+    });
+    await app.user.click(saveBtn);
+    const saveOverBtn = (await within(open).findByRole("button", {
+      name: "Save over version 2",
+    })) as HTMLButtonElement;
+    expect(saveOverBtn.disabled).toBe(false);
+    expect(server.calls.filter((c) => c.method === "createFileVersion")).toHaveLength(1);
+
+    await act(async () => {
+      irisMembership.role = "viewer";
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_priv_live" });
+    });
+    await waitFor(() => expect(saveOverBtn.disabled).toBe(true));
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe("Initial draft - unsaved");
+    await app.user.click(saveOverBtn);
+    expect(server.calls.filter((c) => c.method === "createFileVersion")).toHaveLength(1);
+  });
 });
