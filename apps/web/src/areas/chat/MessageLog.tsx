@@ -6,7 +6,17 @@
 import type { Message } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
 import { ArrowDown } from "lucide-react";
-import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
@@ -71,14 +81,22 @@ export function rowsOf(messages: readonly Message[], newFrom: string | null): Ro
   return rows;
 }
 
-export function MessageLog({
+export type PrependAnchor = {
+  firstId: string | undefined;
+  scrollHeight: number;
+  scrollTop: number;
+};
+
+export const MessageLog = memo(function MessageLog({
   messages,
   unreadAtOpen,
   scroller,
   atEnd,
   prepending,
+  prependSnapshot,
   focus,
   label,
+  hasHeader = false,
   renderDay,
   renderMessage,
 }: {
@@ -91,9 +109,13 @@ export function MessageLog({
   atEnd: RefObject<boolean>;
   /** Set while older messages are being added at the start. */
   prepending: RefObject<boolean>;
+  /** Live scroll geometry captured at the exact moment an older-page load started. */
+  prependSnapshot?: RefObject<PrependAnchor | null>;
   /** A message to bring on screen (a recap's source); `at` changes on every request. */
   focus: { id: string; at: number } | null;
   label: string;
+  /** Whether a leading element (such as the older-messages button) sits before the log in `scroller`. */
+  hasHeader?: boolean;
   renderDay: (iso: string) => ReactNode;
   renderMessage: (message: Message, continued: boolean) => ReactNode;
 }) {
@@ -120,32 +142,42 @@ export function MessageLog({
   }, [scroller]);
 
   // What sits before the list in the same scroller (the button for older messages) pushes it down: the log's
-  // place within the scroller's content, whatever element positions them.
+  // place within the scroller's content, whatever element positions them. Only needed for virtualization.
   useLayoutEffect(() => {
+    if (!virtual) return;
     const element = log.current;
     const box = scroller.current;
     if (element === null || box === null) return;
-    const top = element.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
-    if (top !== startMargin) setStartMargin(top);
-  });
+    const measure = () => {
+      const top = element.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+      setStartMargin((current) => (current === top ? current : top));
+    };
+    measure();
+    const before = hasHeader ? element.previousElementSibling : null;
+    if (before === null) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(before);
+    return () => observer.disconnect();
+  }, [scroller, virtual, hasHeader]);
 
-  const toEnd = () => scrollToEnd(scroller.current);
+  const toEnd = useCallback(() => scrollToEnd(scroller.current), [scroller]);
   /** Brings a row on screen: by index in the virtual list, by its element otherwise. */
-  const bring = (index: number, align: "start" | "center") => {
-    if (virtual) list.current?.scrollToIndex(index, { align });
-    else
-      log.current?.querySelector(`[data-row="${rows[index]?.key ?? ""}"]`)?.scrollIntoView({ block: align });
-    syncScrollOwner(scroller.current);
-  };
+  const bring = useCallback(
+    (index: number, align: "start" | "center") => {
+      if (virtual) list.current?.scrollToIndex(index, { align });
+      else
+        log.current
+          ?.querySelector(`[data-row="${rows[index]?.key ?? ""}"]`)
+          ?.scrollIntoView({ block: align });
+      syncScrollOwner(scroller.current);
+    },
+    [virtual, rows, scroller],
+  );
 
   // Detect an older-page prepend even if the parent cleared `prepending` on `loadingOlder` before rows landed.
   const firstId = messages[0]?.id;
   const tailId = messages.at(-1)?.id;
-  const prependAnchor = useRef<{
-    firstId: string | undefined;
-    scrollHeight: number;
-    scrollTop: number;
-  } | null>(null);
+  const prependAnchor = useRef<PrependAnchor | null>(null);
   const lastMetrics = useRef<{
     firstId: string | undefined;
     tailId: string | undefined;
@@ -164,9 +196,11 @@ export function MessageLog({
   const shifting = prepending.current || prepended;
   useLayoutEffect(() => {
     const box = scroller.current;
+    const count = messages.length;
     if (shifting) {
       setScrollPrepending(box, true);
       const anchor =
+        prependSnapshot?.current ??
         prependAnchor.current ??
         (prepended && lastMetrics.current !== null
           ? {
@@ -184,22 +218,27 @@ export function MessageLog({
         }
         syncScrollOwner(box);
         prependAnchor.current = null;
+        if (prependSnapshot !== undefined) prependSnapshot.current = null;
         setScrollPrepending(box, false);
+      } else if (anchor !== null && firstId === anchor.firstId && box !== null) {
+        anchor.scrollHeight = box.scrollHeight;
+        anchor.scrollTop = box.scrollTop;
       }
     } else {
       prependAnchor.current = null;
+      if (prependSnapshot !== undefined) prependSnapshot.current = null;
       setScrollPrepending(box, false);
     }
     if (box !== null) {
       lastMetrics.current = {
         firstId,
         tailId,
-        count: messages.length,
+        count,
         scrollHeight: box.scrollHeight,
         scrollTop: box.scrollTop,
       };
     }
-  });
+  }, [scroller, shifting, prepended, firstId, tailId, messages, virtual, prependSnapshot]);
 
   // The first place: the "New" line near the top of the screen, else the end.
   const placed = useRef(false);
@@ -211,7 +250,7 @@ export function MessageLog({
       atEnd.current = false;
       bring(index, "start");
     } else toEnd();
-  });
+  }, [newFrom, rows, atEnd, bring, toEnd]);
 
   // A message that arrives while the person reads further up is counted, unless it is their own.
   const last = messages.at(-1);
@@ -225,18 +264,19 @@ export function MessageLog({
       atEnd.current = true;
       toEnd();
     } else setUnseen((count) => count + 1);
-  });
+  }, [last, me.userId, scroller, atEnd, toEnd]);
   useEffect(() => {
     const element = scroller.current;
     if (element === null) return;
     const onScroll = () => {
       if (lastMetrics.current !== null) lastMetrics.current.scrollTop = element.scrollTop;
       if (prependAnchor.current !== null) prependAnchor.current.scrollTop = element.scrollTop;
+      if (prependSnapshot?.current != null) prependSnapshot.current.scrollTop = element.scrollTop;
       if (element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX) setUnseen(0);
     };
     element.addEventListener("scroll", onScroll, { passive: true });
     return () => element.removeEventListener("scroll", onScroll);
-  }, [scroller]);
+  }, [scroller, prependSnapshot]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a new request moves the list.
   useEffect(() => {
@@ -303,4 +343,4 @@ export function MessageLog({
       )}
     </div>
   );
-}
+});

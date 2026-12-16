@@ -7,6 +7,7 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  bigserial,
   boolean,
   foreignKey,
   index,
@@ -128,6 +129,24 @@ export const budgetCounters = pgTable(
     spentMicros: micros("spent_micros"),
   },
   (t) => [primaryKey({ columns: [t.scope, t.period] })],
+);
+
+/** Lock-free append-only deltas for `workspace:*` and `sector:*` counters from direct SQL writes to `usage_lines`. */
+export const usageCounterDeltas = pgTable("usage_counter_deltas", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  scope: text("scope").notNull(),
+  period: text("period").notNull(),
+  deltaMicros: bigint("delta_micros", { mode: "number" }).notNull(),
+});
+
+/** Lock-free append-only recheck queue for `runs.id` whose `usage_lines` were deleted or reparented. */
+export const usageRunRecheck = pgTable(
+  "usage_run_recheck",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    runId: text("run_id").notNull(),
+  },
+  (t) => [index("usage_run_recheck_run_id_idx").on(t.runId)],
 );
 
 /**

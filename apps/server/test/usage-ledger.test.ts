@@ -14,7 +14,9 @@ function fresh(open: () => Promise<Db>) {
   return async () => {
     db ??= open();
     const d = await db;
-    await d.execute(sql`truncate usage_lines, usage_reservation_scopes, usage_reservations, budget_counters`);
+    await d.execute(
+      sql`truncate usage_lines, usage_reservation_scopes, usage_reservations, budget_counters, usage_counter_deltas, usage_run_recheck`,
+    );
     await d
       .insert(schema.workspaces)
       .values([
@@ -32,7 +34,7 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
     db ??= open();
     const d = await db;
     await d.execute(
-      sql`truncate runs, usage_lines, usage_reservation_scopes, usage_reservations, budget_counters, sectors, agents cascade`,
+      sql`truncate runs, usage_lines, usage_reservation_scopes, usage_reservations, budget_counters, usage_counter_deltas, usage_run_recheck, sectors, agents cascade`,
     );
     await d
       .insert(schema.workspaces)
@@ -227,10 +229,10 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       // 1) Cross-month suppression via record(..., []).
       await ledger.record(makeCall(0.6, { runId: "run_cross_rec", at: oct }), []);
       const [recRun] = await d
-        .select({ usageLineCount: schema.runs.usageLineCount })
+        .select({ ledgered: schema.runs.ledgered })
         .from(schema.runs)
         .where(eq(schema.runs.id, "run_cross_rec"));
-      expect(recRun?.usageLineCount).toBe(1);
+      expect(recRun?.ledgered).toBe(true);
       expect(await ledger.spent(wsScope, sep)).toBeCloseTo(0.4, 6);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
 
@@ -246,11 +248,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         costMicros: 400_000,
         at: oct,
       });
-      const [sqlRun] = await d
-        .select({ usageLineCount: schema.runs.usageLineCount })
-        .from(schema.runs)
-        .where(eq(schema.runs.id, "run_cross_sql"));
-      expect(sqlRun?.usageLineCount).toBe(1);
       expect(await ledger.spent(wsScope, sep)).toBe(0);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(1.0, 6);
 
@@ -282,16 +279,11 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         costUsd: 0.6,
         createdAt: sep,
       });
-      const [run] = await d
-        .select({ usageLineCount: schema.runs.usageLineCount })
-        .from(schema.runs)
-        .where(eq(schema.runs.id, "run_inserted_later"));
-      expect(run?.usageLineCount).toBe(1);
       expect(await ledger.spent(wsScope, sep)).toBe(0);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
     });
 
-    test("S3 CTE: inserting usage_lines and runs in one writable CTE sets usage_line_count = 1 (never 2)", async () => {
+    test("S3 CTE: inserting usage_lines and runs in one writable CTE suppresses legacy cost and restores on delete", async () => {
       const { db: d, ledger } = await reset();
       await d.execute(sql`
         WITH l AS (
@@ -303,21 +295,11 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         SELECT run_id, 'o1', 'ag1', 'done', 'm', 0.6, '2026-09-30T23:55:00Z'
         FROM l
       `);
-      const [afterInsert] = await d
-        .select({ usageLineCount: schema.runs.usageLineCount })
-        .from(schema.runs)
-        .where(eq(schema.runs.id, "run_cte_sep"));
-      expect(afterInsert?.usageLineCount).toBe(1);
       expect(await ledger.spent(wsScope, sep)).toBe(0);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
 
-      // Deleting that single October line restores usage_line_count = 0 so September's $0.60 legacy cost counts again.
+      // Deleting that single October line restores September's $0.60 legacy cost.
       await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_cte_oct"));
-      const [afterDelete] = await d
-        .select({ usageLineCount: schema.runs.usageLineCount })
-        .from(schema.runs)
-        .where(eq(schema.runs.id, "run_cte_sep"));
-      expect(afterDelete?.usageLineCount).toBe(0);
       const sepCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
       const blocked = await ledger.reserve({
         workspaceId: "o1",
@@ -596,6 +578,9 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
           and(eq(schema.budgetCounters.scope, "workspace:o1"), eq(schema.budgetCounters.period, "2026-10")),
         );
       expect(wsCounter?.spent).toBe(3_000_000);
+      // Steady-state writes via record()/settle() bypass usage_counter_deltas completely.
+      const deltas = await d.select({ id: schema.usageCounterDeltas.id }).from(schema.usageCounterDeltas);
+      expect(deltas).toHaveLength(0);
     });
   });
 }
@@ -639,7 +624,7 @@ if (TEST_POSTGRES_URL) {
       return opened;
     };
 
-    test("S1: concurrent deletion of a run's last two lines decrements usage_line_count to 0", async () => {
+    test("S1: concurrent deletion of a run's last two lines restores legacy run spend via usage_run_recheck", async () => {
       const opened = await openPg("ul_s1");
       try {
         const { db } = opened;
@@ -651,6 +636,7 @@ if (TEST_POSTGRES_URL) {
           status: "done",
           model: "m",
           costUsd: 0.6,
+          ledgered: true,
           createdAt: sep,
         });
         await db.insert(schema.usageLines).values([
@@ -697,12 +683,9 @@ if (TEST_POSTGRES_URL) {
         releaseT1();
         await Promise.all([t1, t2]);
 
-        const [row] = await db
-          .select({ usageLineCount: schema.runs.usageLineCount })
-          .from(schema.runs)
-          .where(eq(schema.runs.id, "r_s1"));
-        expect(row?.usageLineCount).toBe(0);
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
+        expect(await ledger.spent(wsCap, sep)).toBeCloseTo(0.6, 6);
+        expect(await ledger.spent(wsCap, oct)).toBe(0);
         const res = await ledger.reserve({ workspaceId: "o1", scopes: [wsCap], estimateUsd: 0.5, at: sep });
         expect(res).toMatchObject({ ok: false, spentUsd: 0.6, limitUsd: 1 });
       } finally {
@@ -812,7 +795,7 @@ if (TEST_POSTGRES_URL) {
       }
     }, 30_000);
 
-    test("S3: concurrent September delete and October insert on same run_id keeps usage_line_count = 1", async () => {
+    test("S3: concurrent September delete and October insert on same run_id keeps legacy run suppressed", async () => {
       const opened = await openPg("ul_s3");
       try {
         const { db } = opened;
@@ -824,6 +807,7 @@ if (TEST_POSTGRES_URL) {
           status: "done",
           model: "m",
           costUsd: 0.6,
+          ledgered: true,
           createdAt: sep,
         });
         await db.insert(schema.usageLines).values({
@@ -867,11 +851,6 @@ if (TEST_POSTGRES_URL) {
         releaseT1();
         await Promise.all([t1, t2]);
 
-        const [row] = await db
-          .select({ usageLineCount: schema.runs.usageLineCount })
-          .from(schema.runs)
-          .where(eq(schema.runs.id, "r_s3"));
-        expect(row?.usageLineCount).toBe(1);
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
         expect(await ledger.spent(wsCap, sep)).toBe(0);
         expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.6, 6);
@@ -1006,11 +985,6 @@ if (TEST_POSTGRES_URL) {
         releaseT1();
         await Promise.all([t1, t2]);
 
-        const [run] = await db
-          .select({ usageLineCount: schema.runs.usageLineCount })
-          .from(schema.runs)
-          .where(eq(schema.runs.id, "r_s2_c2"));
-        expect(run?.usageLineCount).toBe(1);
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
         expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.8, 6);
       } finally {
@@ -1074,6 +1048,141 @@ if (TEST_POSTGRES_URL) {
             .where(eq(schema.workspaces.id, wsId));
           expect(remaining).toEqual([]);
         }
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 R3 deadlock 1: cross-workspace INSERT ... ON CONFLICT DO UPDATE (A/Sept+B/Oct vs B/Sept+A/Oct) has 0/12 deadlocks", async () => {
+      const opened = await openPg("ul_s2_r3_1");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        await db.insert(schema.workspaces).values([
+          { id: "ws_a", name: "Workspace A" },
+          { id: "ws_b", name: "Workspace B" },
+        ]);
+        const pairs = 12;
+        await db.insert(schema.usageLines).values([
+          ...Array.from({ length: pairs }, (_, i) => ({
+            id: `ul_a_sep_${i}`,
+            workspaceId: "ws_a",
+            userId: "u1",
+            source: "chat",
+            model: "m",
+            costMicros: 100_000,
+            at: sep,
+          })),
+          ...Array.from({ length: pairs }, (_, i) => ({
+            id: `ul_b_sep_${i}`,
+            workspaceId: "ws_b",
+            userId: "u1",
+            source: "chat",
+            model: "m",
+            costMicros: 100_000,
+            at: sep,
+          })),
+        ]);
+
+        // Each pair runs T1 (updates A/Sept + inserts B/Oct) and T2 (updates B/Sept + inserts A/Oct) concurrently.
+        await Promise.all(
+          Array.from({ length: pairs }, (_, i) =>
+            Promise.all([
+              db.execute(sql`
+                INSERT INTO usage_lines (id, workspace_id, user_id, source, model, cost_micros, at)
+                VALUES
+                  (${`ul_a_sep_${i}`}, 'ws_a', 'u1', 'chat', 'm', 250000, '2026-09-30T23:55:00Z'),
+                  (${`ul_b_oct_${i}`}, 'ws_b', 'u1', 'chat', 'm', 400000, '2026-10-15T12:00:00Z')
+                ON CONFLICT (id) DO UPDATE SET cost_micros = EXCLUDED.cost_micros
+              `),
+              db.execute(sql`
+                INSERT INTO usage_lines (id, workspace_id, user_id, source, model, cost_micros, at)
+                VALUES
+                  (${`ul_b_sep_${i}`}, 'ws_b', 'u1', 'chat', 'm', 350000, '2026-09-30T23:55:00Z'),
+                  (${`ul_a_oct_${i}`}, 'ws_a', 'u1', 'chat', 'm', 500000, '2026-10-15T12:00:00Z')
+                ON CONFLICT (id) DO UPDATE SET cost_micros = EXCLUDED.cost_micros
+              `),
+            ]),
+          ),
+        );
+
+        const wsA: BudgetScope = { kind: "workspace", id: "ws_a", limitUsd: 100, period: "month" };
+        const wsB: BudgetScope = { kind: "workspace", id: "ws_b", limitUsd: 100, period: "month" };
+        // A/Sept: 12 * $0.25 = $3.00; A/Oct: 12 * $0.50 = $6.00; B/Sept: 12 * $0.35 = $4.20; B/Oct: 12 * $0.40 = $4.80.
+        expect(await ledger.spent(wsA, sep)).toBeCloseTo(3.0, 6);
+        expect(await ledger.spent(wsA, oct)).toBeCloseTo(6.0, 6);
+        expect(await ledger.spent(wsB, sep)).toBeCloseTo(4.2, 6);
+        expect(await ledger.spent(wsB, oct)).toBeCloseTo(4.8, 6);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 R3 deadlock 2: T1 inserts run R, T2 updates cost on unlinked line L, T1 links L to R without deadlock", async () => {
+      const opened = await openPg("ul_s2_r3_2");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        await db.insert(schema.usageLines).values({
+          id: "ul_r3_link",
+          workspaceId: "o1",
+          userId: "u1",
+          runId: null,
+          source: "chat",
+          model: "m",
+          costMicros: 200_000,
+          at: oct,
+        });
+
+        let markT1Ready!: () => void;
+        let markT2Updated!: () => void;
+        let releaseT2!: () => void;
+        const t1Ready = new Promise<void>((r) => {
+          markT1Ready = r;
+        });
+        const t2Updated = new Promise<void>((r) => {
+          markT2Updated = r;
+        });
+        const releaseT2Gate = new Promise<void>((r) => {
+          releaseT2 = r;
+        });
+
+        const t1 = db.transaction(async (tx) => {
+          await tx.insert(schema.runs).values({
+            id: "r_r3_link",
+            workspaceId: "o1",
+            agentId: "ag1",
+            status: "done",
+            model: "m",
+            costUsd: 0.7,
+            createdAt: sep,
+          });
+          markT1Ready();
+          await t2Updated;
+          await tx
+            .update(schema.usageLines)
+            .set({ runId: "r_r3_link" })
+            .where(eq(schema.usageLines.id, "ul_r3_link"));
+        });
+
+        await t1Ready;
+        const t2 = db.transaction(async (tx) => {
+          await tx
+            .update(schema.usageLines)
+            .set({ costMicros: 700_000 })
+            .where(eq(schema.usageLines.id, "ul_r3_link"));
+          markT2Updated();
+          await releaseT2Gate;
+        });
+        await t2Updated;
+        await Bun.sleep(50);
+        releaseT2();
+        await Promise.all([t1, t2]);
+
+        const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
+        // R in September ($0.70 legacy) is suppressed by the linked October usage_line ($0.70).
+        expect(await ledger.spent(wsCap, sep)).toBe(0);
+        expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.7, 6);
       } finally {
         await opened.close();
       }
