@@ -270,7 +270,89 @@ describe("a wiki page", () => {
     const tags = (await screen.findByRole("textbox", { name: "Add to Tags" })) as HTMLInputElement;
     await app.user.type(tags, "do-not-save{Escape}{Tab}");
     expect(tags.value).toBe("");
+    expect(screen.getByRole("dialog", { name: "Properties" })).toBeDefined();
     expect(app.server.calls.some((call) => call.method === "updateWikiPageMeta")).toBe(false);
+  });
+
+  test("the about panel renders inline inside the page layout and closes on Escape outside fields", async () => {
+    const app = await renderApp({ path: `${PAGE}?about=page`, signedInAs: "usr_ana" });
+    const panel = await screen.findByRole("dialog", { name: "About this page" });
+    expect(panel.closest(".wiki-page")).not.toBeNull();
+    expect(panel.contains(document.activeElement)).toBe(true);
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+    expect(screen.queryByRole("dialog", { name: "About this page" }) === null).toBe(true);
+  });
+
+  test("opening the about panel moves focus inside and closing returns focus to the trigger", async () => {
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    await heading();
+    const trigger = screen.getByRole("button", { name: "Page actions" });
+    await app.user.click(trigger);
+    await app.user.click(await screen.findByRole("menuitem", { name: "About this page" }));
+    const panel = await screen.findByRole("dialog", { name: "About this page" });
+    await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+    await app.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "About this page" }) === null).toBe(true),
+    );
+    await waitFor(() => expect(document.activeElement === trigger).toBe(true));
+  });
+
+  test("switching views from external triggers while the panel is already open moves focus into the panel and returns focus to the latest trigger", async () => {
+    const app = await renderApp({ path: `${PAGE}?about=page`, signedInAs: "usr_ana" });
+    await screen.findByRole("dialog", { name: "About this page" });
+    const trigger = screen.getByRole("button", { name: "Page actions" });
+    await app.user.click(trigger);
+    await app.user.click(await screen.findByRole("menuitem", { name: "Version history" }));
+    const history = await screen.findByRole("dialog", { name: "History of Press checklist" });
+    await waitFor(() => expect(history.contains(document.activeElement)).toBe(true));
+    await app.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "History of Press checklist" }) === null).toBe(true),
+    );
+    await waitFor(() => expect(document.activeElement === trigger).toBe(true));
+    app.unmount();
+
+    const second = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana" });
+    await screen.findByRole("dialog", { name: "History of Press checklist" });
+    const proposals = await screen.findByRole("button", { name: "1 proposal to review" });
+    proposals.focus();
+    await second.user.keyboard("{Enter}");
+    const notes = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    await waitFor(() => expect(notes.contains(document.activeElement)).toBe(true));
+    await second.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Comments and proposals" }) === null).toBe(true),
+    );
+    await waitFor(() => expect(document.activeElement === proposals).toBe(true));
+  });
+
+  test("below 40rem the overlay panel marks the main pane inert until closed", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(max-width: 39.999rem)",
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const app = await renderApp({ path: `${PAGE}?about=page`, signedInAs: "usr_ana" });
+      await screen.findByRole("dialog", { name: "About this page" });
+      await waitFor(() =>
+        expect(document.querySelector(".wiki-page__main")?.hasAttribute("inert")).toBe(true),
+      );
+      await app.user.keyboard("{Escape}");
+      await waitFor(() =>
+        expect(document.querySelector(".wiki-page__main")?.hasAttribute("inert")).toBe(false),
+      );
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   test("a page linked twice shows once among the links out", async () => {

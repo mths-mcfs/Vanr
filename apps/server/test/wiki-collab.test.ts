@@ -9,6 +9,7 @@ import { eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { pageBySlug, savePage } from "../src/wiki";
+import { createProposal } from "../src/wiki-annotations";
 import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
 import { YFRAGMENT } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -642,5 +643,182 @@ describe("the live session without a test in the origin", () => {
     expect(published.body).toContain("Reviewed.");
     expect(published.body).not.toContain("90%");
     a.close();
+  });
+});
+
+describe("live annotation notifications (#111)", () => {
+  test("comment and proposal mutations broadcast minimal annotations_changed after commit to readers, including read-only tabs, with zero emission on rollback and ACL isolation", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const caio = withApi(await memberOf(server, workspaceId, "Caio", email("caio")));
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Annotations live",
+      body: "First sentence.\n\nSecond sentence.\n",
+    });
+    const other = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Other page",
+      body: "Unrelated.",
+    });
+    const name = `wiki/${workspaceId}/${page.slug}`;
+    const otherName = `wiki/${workspaceId}/${other.slug}`;
+
+    const a = connect(server, ana.browser, workspaceId, name);
+    const b = connect(server, beto.browser, workspaceId, name);
+    const outsider = connect(server, caio.browser, workspaceId, otherName);
+    await Promise.all([a.synced, b.synced, outsider.synced]);
+
+    const annEvents = (client: typeof b) => client.stateless.filter((e) => e.type === "annotations_changed");
+
+    // 1. Proposal create & decide (reject = no body change, then accept = body change).
+    const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, page.slug);
+    const { row: prop1 } = await createProposal(server.deps, {
+      page: row,
+      author: { type: "agent", id: "agt_reviewer" },
+      parentVersion: row.version,
+      edits: [{ oldStr: "First sentence.", newStr: "First sentence, revised." }],
+      note: "Secret proposal note",
+    });
+    await until(() =>
+      annEvents(b).some((e) => e.action === "proposal_created" && e.annotationId === prop1.id),
+    );
+    expect(JSON.stringify(annEvents(b))).not.toContain("Secret proposal note");
+
+    await ana.api.wiki.decideWikiAnnotation(workspaceId, prop1.id, [{ hunkId: "h1", accept: false }]);
+    await until(() =>
+      annEvents(b).some((e) => e.action === "proposal_decided" && e.annotationId === prop1.id),
+    );
+
+    // Rollback / failed mutations must emit zero annotations_changed events.
+    const countBeforeFailures = annEvents(b).length;
+    await apiError(
+      ana.api.wiki.decideWikiAnnotation(workspaceId, prop1.id, [{ hunkId: "h1", accept: true }]),
+    );
+    await expect(
+      createProposal(server.deps, {
+        page: row,
+        author: { type: "agent", id: "agt_reviewer" },
+        parentVersion: row.version,
+        edits: [{ oldStr: "does not exist", newStr: "x" }],
+        note: "Should rollback",
+      }),
+    ).rejects.toThrow();
+    await apiError(
+      ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+        body: "Bad parent",
+        parentId: "ann_missing",
+      }),
+    );
+    await Bun.sleep(100);
+    expect(annEvents(b).length).toBe(countBeforeFailures);
+
+    // Accept a second proposal (body changes -> both published and annotations_changed).
+    const { row: prop2 } = await createProposal(server.deps, {
+      page: row,
+      author: { type: "agent", id: "agt_reviewer" },
+      parentVersion: row.version,
+      edits: [{ oldStr: "Second sentence.", newStr: "Second sentence, accepted." }],
+      note: "Accept me",
+    });
+    await until(() =>
+      annEvents(b).some((e) => e.action === "proposal_created" && e.annotationId === prop2.id),
+    );
+    await ana.api.wiki.decideWikiAnnotation(workspaceId, prop2.id, [{ hunkId: "h1", accept: true }]);
+    await until(() =>
+      annEvents(b).some((e) => e.action === "proposal_decided" && e.annotationId === prop2.id),
+    );
+
+    // 2. Lock the page so Beto reconnects strictly read-only, then test all comment mutations.
+    await ana.api.wiki.lockWikiPage(workspaceId, page.slug, true);
+    await until(() => b.closeCodes.includes(4409));
+    b.close();
+    const ro = connect(server, beto.browser, workspaceId, name);
+    await ro.synced;
+    expect(ro.provider.authorizedScope).toBe("readonly");
+
+    const comment = await ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+      body: "Confidential review comment",
+    });
+    await until(() =>
+      annEvents(ro).some((e) => e.action === "comment_created" && e.annotationId === comment.id),
+    );
+    expect(JSON.stringify(annEvents(ro))).not.toContain("Confidential review comment");
+
+    await ana.api.wiki.setWikiAnnotationResolution(workspaceId, comment.id);
+    await until(() =>
+      annEvents(ro).some((e) => e.action === "comment_resolved" && e.annotationId === comment.id),
+    );
+
+    await ana.api.wiki.deleteWikiAnnotationResolution(workspaceId, comment.id);
+    await until(() =>
+      annEvents(ro).some((e) => e.action === "comment_reopened" && e.annotationId === comment.id),
+    );
+
+    await ana.api.wiki.deleteWikiAnnotation(workspaceId, comment.id);
+    await until(() =>
+      annEvents(ro).some((e) => e.action === "comment_deleted" && e.annotationId === comment.id),
+    );
+
+    // 3. ACL / room isolation: Caio on another page receives nothing, and cannot join a restricted page.
+    expect(annEvents(outsider)).toEqual([]);
+    const secret = await ana.api.wiki.createWikiPage(workspaceId, { title: "Private", body: "Only Ana." });
+    const restricted = await ana.api.wiki.setWikiPageAccess(workspaceId, secret.slug, {
+      kind: "private",
+      userIds: [],
+      agentIds: [],
+    });
+    const denied = connect(server, caio.browser, workspaceId, `wiki/${workspaceId}/${restricted.slug}`);
+    await expect(denied.synced).rejects.toThrow();
+    denied.close();
+
+    const secretComment = await ana.api.wiki.createWikiPageComment(workspaceId, restricted.slug, {
+      body: "Private note",
+    });
+    await Bun.sleep(100);
+    expect(annEvents(outsider)).toEqual([]);
+    expect(annEvents(ro).some((e) => e.annotationId === secretComment.id)).toBe(false);
+
+    a.close();
+    ro.close();
+    outsider.close();
+  });
+
+  test("removing a person from a private channel closes their live wiki socket immediately before annotations_changed can reach them", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const createdCh = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "private-wiki-room",
+      visibility: "private",
+    });
+    expect(createdCh.status).toBe(201);
+    const { id: channelId } = (await createdCh.json()) as { id: string };
+    const added = await ana.browser.json(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members`,
+      "POST",
+      { userId: beto.user.id },
+    );
+    expect(added.status).toBe(204);
+
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Private channel notes",
+      body: "Channel-only doc.",
+    });
+    const scoped = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "channel",
+      channelId,
+    });
+    const b = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+    await b.synced;
+
+    const removed = await ana.browser.fetch(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+      { method: "DELETE" },
+    );
+    expect(removed.status).toBe(204);
+    await until(() => b.closeCodes.includes(4403));
+
+    await ana.api.wiki.createWikiPageComment(workspaceId, scoped.slug, {
+      body: "After eviction",
+    });
+    await Bun.sleep(100);
+    expect(b.stateless.filter((e) => e.type === "annotations_changed")).toEqual([]);
+    b.close();
   });
 });
