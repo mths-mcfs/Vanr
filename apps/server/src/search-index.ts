@@ -16,7 +16,7 @@ import {
 } from "@vanr/engine/embeddings";
 import type { ChunkInput, SearchFilters, SourceKind, SourceRef, Viewer } from "@vanr/engine/search";
 import type { GraphEdge } from "@vanr/engine/search-graph";
-import { PgSearchIndex, type SearchAccess } from "@vanr/engine/search-pg";
+import { PgSearchIndex, type SearchAccess, type UpsertEntry } from "@vanr/engine/search-pg";
 import {
   chunkText,
   type HasFacet,
@@ -27,7 +27,7 @@ import {
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
 import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
@@ -277,7 +277,7 @@ export async function viewerWikiEdges(
       : sql``;
     const shadowRows = rowsOf(
       await db.execute(sql`
-        with readable_pages as (
+        with readable_pages as materialized (
           select ${knowledgePages.id} as id,
             ${knowledgePages.slug} as slug,
             coalesce(lower(${knowledgePages.folder}), '') as folder_l,
@@ -287,42 +287,67 @@ export async function viewerWikiEdges(
           where ${knowledgePages.workspaceId} = ${viewer.workspaceId}
             and ${knowledgePages.deletedAt} is null
             and ${readablePagesSql(wikiViewer)}
+        ),
+        shadow_candidates as materialized (
+          select pl.source_id, pl.ordinal, pl.target_id, pl.target_text, pl.target_slug,
+            case
+              when lower(right(pl.target_text, 3)) = '.md'
+                then lower(btrim(left(pl.target_text, length(pl.target_text) - 3), ${JS_TRIM_CHARS}))
+              else lower(btrim(pl.target_text, ${JS_TRIM_CHARS}))
+            end as norm_t
+          from ${pageLinks} pl
+          join readable_pages src on src.id = pl.source_id
+          where pl.workspace_id = ${viewer.workspaceId}
+            and pl.target_id is not null
+            and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
+            ${cursorSql}
+        ),
+        readable_slugs as (
+          select slug, min(id) as min_id, max(id) as max_id
+          from readable_pages
+          group by slug
+        ),
+        readable_names as (
+          select name, min(id) as min_id, max(id) as max_id
+          from (
+            select id, slug as name from readable_pages
+            union all
+            select id, title_l as name from readable_pages
+            union all
+            select id, folder_l || '/' || title_l as name from readable_pages where folder_l <> ''
+            union all
+            select rp.id, lower(a) as name
+            from readable_pages rp
+            cross join lateral jsonb_array_elements_text(rp.aliases) as a
+            where rp.aliases <> '[]'::jsonb
+            union all
+            select rp.id, rp.folder_l || '/' || lower(a) as name
+            from readable_pages rp
+            cross join lateral jsonb_array_elements_text(rp.aliases) as a
+            where rp.folder_l <> '' and rp.aliases <> '[]'::jsonb
+          ) names
+          group by name
         )
-        select pl.source_id, pl.ordinal, pl.target_id, pl.target_text
-        from ${pageLinks} pl
-        join readable_pages src on src.id = pl.source_id
-        cross join lateral (
-          select case
-            when lower(right(pl.target_text, 3)) = '.md'
-              then lower(btrim(left(pl.target_text, length(pl.target_text) - 3), ${JS_TRIM_CHARS}))
-            else lower(btrim(pl.target_text, ${JS_TRIM_CHARS}))
-          end as norm_t
-        ) nt
-        where pl.workspace_id = ${viewer.workspaceId}
-          and pl.target_id is not null
-          and not exists (select 1 from readable_pages tgt where tgt.id = pl.target_id)
-          and exists (
-            select 1 from readable_pages cand
-            where cand.id <> pl.source_id
-              and (
-                cand.slug = pl.target_slug
-                or (nt.norm_t <> '' and (
-                  cand.slug = nt.norm_t
-                  or cand.title_l = nt.norm_t
-                  or (cand.folder_l <> '' and (cand.folder_l || '/' || cand.title_l) = nt.norm_t)
-                  or exists (
-                    select 1 from jsonb_array_elements_text(cand.aliases) a
-                    where lower(a) = nt.norm_t
-                  )
-                  or (cand.folder_l <> '' and exists (
-                    select 1 from jsonb_array_elements_text(cand.aliases) a
-                    where (cand.folder_l || '/' || lower(a)) = nt.norm_t
-                  ))
-                ))
-              )
+        select source_id, ordinal, target_id, target_text
+        from (
+          select sc.source_id, sc.ordinal, sc.target_id, sc.target_text
+          from shadow_candidates sc
+          where exists (
+            select 1 from readable_slugs rs
+            where rs.slug = sc.target_slug
+              and (rs.min_id <> sc.source_id or rs.max_id <> sc.source_id)
           )
-          ${cursorSql}
-        order by pl.source_id, pl.ordinal
+          union
+          select sc.source_id, sc.ordinal, sc.target_id, sc.target_text
+          from shadow_candidates sc
+          where sc.norm_t <> ''
+            and exists (
+              select 1 from readable_names rn
+              where rn.name = sc.norm_t
+                and (rn.min_id <> sc.source_id or rn.max_id <> sc.source_id)
+            )
+        ) matched
+        order by source_id, ordinal
         limit ${pageLimit}`),
     );
     if (!shadowRows.length) break;
@@ -573,133 +598,251 @@ function fileChunks(
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** Reads the locked source and returns its chunks (empty: it leaves the search). */
-async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<ChunkInput[]> {
-  switch (ref.kind) {
+const textArray = (xs: readonly string[]) =>
+  sql`${`{${xs.map((x) => `"${x.replace(/(["\\])/g, "\\$1")}"`).join(",")}}`}::text[]`;
+const intArray = (xs: readonly number[]) => sql`${`{${xs.join(",")}}`}::integer[]`;
+
+function messageChunks(
+  m: typeof messages.$inferSelect | undefined,
+  ch: typeof channels.$inferSelect | undefined,
+): ChunkInput[] {
+  if (!m || m.deletedAt) return [];
+  const meta = m.meta as { retracted?: unknown; files?: { title?: string }[]; untrusted?: unknown };
+  if (meta.retracted || !ch) return [];
+  const attached = (meta.files ?? []).map((a) => a.title ?? "").filter(Boolean);
+  const text = [m.body, ...attached].join("\n");
+  if (!text.trim()) return [];
+  const mentions = [
+    ...m.mentionedUserIds.map((id) => `user:${id}`),
+    ...m.agentMentionIds.map((id) => `agent:${id}`),
+  ];
+  const has: HasFacet[] = unique([...textFacets(m.body), ...(attached.length ? (["file"] as const) : [])]);
+  const is: IsFacet[] = [];
+  if (m.threadId) is.push("thread");
+  if (ch.kind === "dm") is.push("dm");
+  if (m.authorKind === "agent") is.push("agent");
+  const created = m.createdAt.toISOString();
+  return chunksOf(
+    {
+      workspaceId: m.workspaceId,
+      title: ch.kind === "dm" ? "DM" : `#${ch.name}`,
+      scope: { kind: "channel", channelId: ch.id },
+      url: m.threadId
+        ? `/workspace/${m.workspaceId}/threads/${m.threadId}`
+        : `/workspace/${m.workspaceId}/c/${ch.id}`,
+      authorId: actorKey({ type: m.authorKind, id: m.authorId }),
+      updatedAt: created,
+      createdAt: created,
+      facets: { has, is, mentions: unique(mentions) },
+      ...(typeof meta.untrusted === "string" && meta.untrusted ? { untrusted: meta.untrusted } : {}),
+    },
+    [{ text }],
+  );
+}
+
+function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): ChunkInput[] {
+  // A page in the trash stays out of the search (whoever trashes it takes it out in the same commit;
+  // here the reindex doesn't bring it back).
+  if (!page || page.deletedAt) return [];
+  const base: Omit<ChunkInput, "ordinal" | "text"> = {
+    workspaceId: page.workspaceId,
+    title: page.title,
+    // The page's own audience: the search filters in SQL, before the limit.
+    scope: accessScope(page.access),
+    url: `/workspace/${page.workspaceId}/wiki/${page.slug}`,
+    authorId: actorKey(page.updatedBy),
+    updatedAt: page.updatedAt.toISOString(),
+    createdAt: page.createdAt.toISOString(),
+    facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
+  };
+  // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
+  const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
+  if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
+  return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
+}
+
+function issueChunks(row: typeof issues.$inferSelect | undefined): ChunkInput[] {
+  if (!row) return [];
+  const text = [row.description, ...row.criteria.map((c) => `- ${c.text}`)].join("\n");
+  return chunksOf(
+    {
+      workspaceId: row.workspaceId,
+      title: `#${row.number} ${row.title}`,
+      // An issue opened in a channel is read by whoever reads the channel; one of no channel, by everyone.
+      scope: row.channelId ? { kind: "channel", channelId: row.channelId } : { kind: "workspace" },
+      url: `/workspace/${row.workspaceId}/issues/${row.number}`,
+      authorId: actorKey(row.createdBy),
+      updatedAt: row.updatedAt.toISOString(),
+      createdAt: row.createdAt.toISOString(),
+      facets: { has: textFacets(text), is: row.createdBy.type === "agent" ? ["agent"] : [] },
+    },
+    [{ text }],
+  );
+}
+
+function debateChunks(
+  row: typeof debates.$inferSelect | undefined,
+  posts: readonly { body: string }[],
+): ChunkInput[] {
+  if (!row) return [];
+  const synthesis = row.synthesis ? JSON.stringify(row.synthesis) : "";
+  const text = [row.goal, synthesis, ...posts.map((p) => p.body)].filter(Boolean).join("\n\n");
+  // The same rule as the debate's visibility: without a channel, the workspace; with a channel, whoever
+  // reads it (a person at the table who left the channel no longer does), and the agents at the table.
+  const also = unique(row.agentIds.map((id) => `agent:${id}`));
+  return chunksOf(
+    {
+      workspaceId: row.workspaceId,
+      title: row.title,
+      scope: row.channelId ? { kind: "channel", channelId: row.channelId, also } : { kind: "workspace" },
+      url: `/workspace/${row.workspaceId}/debates/${row.id}`,
+      authorId: actorKey(row.createdBy),
+      updatedAt: row.updatedAt.toISOString(),
+      createdAt: row.createdAt.toISOString(),
+      facets: { has: textFacets(text) },
+      ...(typeof row.origin?.untrusted === "string" && row.origin.untrusted
+        ? { untrusted: row.origin.untrusted }
+        : {}),
+    },
+    [{ text }],
+  );
+}
+
+/**
+ * Re-reads and locks live source rows in strictly ascending `id` order (`ORDER BY id ASC FOR SHARE`)
+ * before building chunks, so `upsertMany` never indexes stale post-commit snapshots or deadlocks on
+ * row locks. Missing, deleted, trashed, or retracted sources yield empty chunks (removing stale rows).
+ */
+async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Promise<UpsertEntry[]> {
+  if (!ids.length) return [];
+  switch (kind) {
     case "message": {
-      const [m] = await tx.select().from(messages).where(eq(messages.id, ref.id)).for("share");
-      if (!m) return [];
-      const meta = m.meta as { retracted?: unknown; files?: { title?: string }[]; untrusted?: unknown };
-      if (meta.retracted) return [];
-      const [ch] = await tx.select().from(channels).where(eq(channels.id, m.channelId));
-      if (!ch) return [];
-      const attached = (meta.files ?? []).map((a) => a.title ?? "").filter(Boolean);
-      const text = [m.body, ...attached].join("\n");
-      if (!text.trim()) return [];
-      const mentions = [
-        ...m.mentionedUserIds.map((id) => `user:${id}`),
-        ...m.agentMentionIds.map((id) => `agent:${id}`),
-      ];
-      const has: HasFacet[] = unique([
-        ...textFacets(m.body),
-        ...(attached.length ? (["file"] as const) : []),
-      ]);
-      const is: IsFacet[] = [];
-      if (m.threadId) is.push("thread");
-      if (ch.kind === "dm") is.push("dm");
-      if (m.authorKind === "agent") is.push("agent");
-      const created = m.createdAt.toISOString();
-      return chunksOf(
-        {
-          workspaceId: m.workspaceId,
-          title: ch.kind === "dm" ? "DM" : `#${ch.name}`,
-          scope: { kind: "channel", channelId: ch.id },
-          url: m.threadId
-            ? `/workspace/${m.workspaceId}/threads/${m.threadId}`
-            : `/workspace/${m.workspaceId}/c/${ch.id}`,
-          authorId: actorKey({ type: m.authorKind, id: m.authorId }),
-          updatedAt: created,
-          createdAt: created,
-          facets: { has, is, mentions: unique(mentions) },
-          ...(typeof meta.untrusted === "string" && meta.untrusted ? { untrusted: meta.untrusted } : {}),
-        },
-        [{ text }],
-      );
+      const rows = await tx
+        .select()
+        .from(messages)
+        .where(inArray(messages.id, ids))
+        .orderBy(asc(messages.id))
+        .for("share");
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const live = rows.filter((m) => !m.deletedAt && !(m.meta as { retracted?: unknown }).retracted);
+      const channelIds = unique(live.map((m) => m.channelId));
+      const chRows = channelIds.length
+        ? await tx.select().from(channels).where(inArray(channels.id, channelIds))
+        : [];
+      const chById = new Map(chRows.map((c) => [c.id, c]));
+      return ids.map((id) => {
+        const m = byId.get(id);
+        return {
+          source: { kind: "message", id },
+          chunks: messageChunks(m, m ? chById.get(m.channelId) : undefined),
+        };
+      });
     }
     case "wiki": {
-      const [page] = await tx.select().from(knowledgePages).where(eq(knowledgePages.id, ref.id)).for("share");
-      // A page in the trash stays out of the search (whoever trashes it takes it out in the same commit;
-      // here the reindex doesn't bring it back).
-      if (!page || page.deletedAt) return [];
-      const base: Omit<ChunkInput, "ordinal" | "text"> = {
-        workspaceId: page.workspaceId,
-        title: page.title,
-        // The page's own audience: the search filters in SQL, before the limit.
-        scope: accessScope(page.access),
-        url: `/workspace/${page.workspaceId}/wiki/${page.slug}`,
-        authorId: actorKey(page.updatedBy),
-        updatedAt: page.updatedAt.toISOString(),
-        createdAt: page.createdAt.toISOString(),
-        facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
-      };
-      // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
-      const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
-      if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
-      return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
+      const rows = await tx
+        .select()
+        .from(knowledgePages)
+        .where(inArray(knowledgePages.id, ids))
+        .orderBy(asc(knowledgePages.id))
+        .for("share");
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      return ids.map((id) => ({ source: { kind: "wiki", id }, chunks: wikiPageChunks(byId.get(id)) }));
     }
     case "file": {
-      const [row] = await tx.select().from(files).where(eq(files.id, ref.id)).for("share");
-      if (!row || row.deletedAt) return [];
-      const [v] = await tx
+      const rows = await tx
         .select()
-        .from(fileVersions)
-        .where(and(eq(fileVersions.fileId, row.id), eq(fileVersions.version, row.version)));
-      return fileChunks(row, v ?? null);
+        .from(files)
+        .where(inArray(files.id, ids))
+        .orderBy(asc(files.id))
+        .for("share");
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const live = rows.filter((r) => !r.deletedAt);
+      const vByFile = new Map<string, typeof fileVersions.$inferSelect>();
+      if (live.length) {
+        const verRows = await tx
+          .select()
+          .from(fileVersions)
+          .where(
+            sql`(${fileVersions.fileId}, ${fileVersions.version}) in (
+              select v.file_id, v.version
+              from unnest(${textArray(live.map((r) => r.id))}, ${intArray(live.map((r) => r.version))}) as v(file_id, version)
+            )`,
+          );
+        for (const v of verRows) vByFile.set(v.fileId, v);
+      }
+      return ids.map((id) => {
+        const row = byId.get(id);
+        return {
+          source: { kind: "file", id },
+          chunks: row ? fileChunks(row, vByFile.get(id) ?? null) : [],
+        };
+      });
     }
     case "issue": {
-      const [row] = await tx.select().from(issues).where(eq(issues.id, ref.id)).for("share");
-      if (!row) return [];
-      const text = [row.description, ...row.criteria.map((c) => `- ${c.text}`)].join("\n");
-      return chunksOf(
-        {
-          workspaceId: row.workspaceId,
-          title: `#${row.number} ${row.title}`,
-          // An issue opened in a channel is read by whoever reads the channel; one of no channel, by everyone.
-          scope: row.channelId ? { kind: "channel", channelId: row.channelId } : { kind: "workspace" },
-          url: `/workspace/${row.workspaceId}/issues/${row.number}`,
-          authorId: actorKey(row.createdBy),
-          updatedAt: row.updatedAt.toISOString(),
-          createdAt: row.createdAt.toISOString(),
-          facets: { has: textFacets(text), is: row.createdBy.type === "agent" ? ["agent"] : [] },
-        },
-        [{ text }],
-      );
+      const rows = await tx
+        .select()
+        .from(issues)
+        .where(inArray(issues.id, ids))
+        .orderBy(asc(issues.id))
+        .for("share");
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      return ids.map((id) => ({ source: { kind: "issue", id }, chunks: issueChunks(byId.get(id)) }));
     }
     case "debate": {
-      const [row] = await tx.select().from(debates).where(eq(debates.id, ref.id)).for("share");
-      if (!row) return [];
-      const posts = await tx
-        .select({ body: debatePosts.body })
-        .from(debatePosts)
-        // A turn hidden until the round ends (a blind round) only goes in when it opens: before that, not
-        // even the search shows it.
-        .where(and(eq(debatePosts.debateId, row.id), eq(debatePosts.hiddenUntilRoundEnd, false)))
-        .orderBy(debatePosts.createdAt);
-      const synthesis = row.synthesis ? JSON.stringify(row.synthesis) : "";
-      const text = [row.goal, synthesis, ...posts.map((p) => p.body)].filter(Boolean).join("\n\n");
-      // The same rule as the debate's visibility: without a channel, the workspace; with a channel, whoever
-      // reads it (a person at the table who left the channel no longer does), and the agents at the table.
-      const also = unique(row.agentIds.map((id) => `agent:${id}`));
-      return chunksOf(
-        {
-          workspaceId: row.workspaceId,
-          title: row.title,
-          scope: row.channelId ? { kind: "channel", channelId: row.channelId, also } : { kind: "workspace" },
-          url: `/workspace/${row.workspaceId}/debates/${row.id}`,
-          authorId: actorKey(row.createdBy),
-          updatedAt: row.updatedAt.toISOString(),
-          createdAt: row.createdAt.toISOString(),
-          facets: { has: textFacets(text) },
-          ...(typeof row.origin?.untrusted === "string" && row.origin.untrusted
-            ? { untrusted: row.origin.untrusted }
-            : {}),
-        },
-        [{ text }],
-      );
+      const rows = await tx
+        .select()
+        .from(debates)
+        .where(inArray(debates.id, ids))
+        .orderBy(asc(debates.id))
+        .for("share");
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const debateIds = rows.map((r) => r.id);
+      const postsByDebate = new Map<string, { body: string }[]>();
+      if (debateIds.length) {
+        const postRows = await tx
+          .select({ debateId: debatePosts.debateId, body: debatePosts.body })
+          .from(debatePosts)
+          // A turn hidden until the round ends (a blind round) only goes in when it opens: before that, not
+          // even the search shows it.
+          .where(and(inArray(debatePosts.debateId, debateIds), eq(debatePosts.hiddenUntilRoundEnd, false)))
+          .orderBy(debatePosts.createdAt);
+        for (const p of postRows) {
+          const list = postsByDebate.get(p.debateId);
+          if (list) list.push({ body: p.body });
+          else postsByDebate.set(p.debateId, [{ body: p.body }]);
+        }
+      }
+      return ids.map((id) => ({
+        source: { kind: "debate", id },
+        chunks: debateChunks(byId.get(id), postsByDebate.get(id) ?? []),
+      }));
     }
     case "db_row": {
-      const [row] = await tx.select().from(dbRows).where(eq(dbRows.id, ref.id)).for("share");
-      return row ? baseRowChunks(tx, row, new Map(), new Map()) : [];
+      const rows = await tx
+        .select()
+        .from(dbRows)
+        .where(inArray(dbRows.id, ids))
+        .orderBy(asc(dbRows.id))
+        .for("share");
+      const byId = new Map<string, RowRow>(rows.map((r) => [r.id, r]));
+      const tableIds = unique(rows.map((r) => r.tableId));
+      const tableRows = tableIds.length
+        ? await tx.select().from(dbTables).where(inArray(dbTables.id, tableIds))
+        : [];
+      const tables = new Map<string, TableRow>(tableRows.map((t) => [t.id, t]));
+      const names = new Map<string, Names>();
+      for (const workspaceId of unique(rows.map((r) => r.workspaceId))) {
+        names.set(workspaceId, await namesOf(tx, workspaceId));
+      }
+      return ids.map((id) => {
+        const row = byId.get(id);
+        const table = row ? tables.get(row.tableId) : undefined;
+        const n = row ? names.get(row.workspaceId) : undefined;
+        return {
+          source: { kind: "db_row", id },
+          chunks: row && table && n ? rowChunks(table, row, n) : [],
+        };
+      });
     }
   }
 }
@@ -711,60 +854,52 @@ async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<Ch
 export async function reindex(deps: Pick<AppDeps, "db" | "search">, ref: { kind: IndexedKind; id: string }) {
   try {
     await deps.db.transaction(async (tx) => {
-      const chunks = await build(tx, ref);
-      await deps.search.withDb(tx).upsert(ref, chunks);
+      const [entry] = await buildMany(tx, ref.kind, [ref.id]);
+      await deps.search.withDb(tx).upsert(ref, entry?.chunks ?? []);
     });
   } catch (err) {
     log.error("search.reindex_failed", { kind: ref.kind, id: ref.id, err });
   }
 }
 
-/** A base row's chunks; the source and the workspace's names are read once per batch. */
-async function baseRowChunks(
-  tx: Tx,
-  row: RowRow,
-  tables: Map<string, TableRow | null>,
-  names: Map<string, Names>,
-): Promise<ChunkInput[]> {
-  if (!tables.has(row.tableId)) {
-    const [table] = await tx.select().from(dbTables).where(eq(dbTables.id, row.tableId));
-    tables.set(row.tableId, table ?? null);
-  }
-  const table = tables.get(row.tableId);
-  if (!table) return [];
-  let n = names.get(row.workspaceId);
-  if (!n) {
-    n = await namesOf(tx, row.workspaceId);
-    names.set(row.workspaceId, n);
-  }
-  return rowChunks(table, row, n);
-}
+const REINDEX_BATCH = 500;
 
-const ROW_BATCH = 200;
+/**
+ * Reindexes many sources of one kind in batched transactions: deduplicates IDs, locks live source rows
+ * first (`ORDER BY id ASC FOR SHARE`), builds chunks from fresh state, and writes via `upsertMany`
+ * (which acquires advisory locks in ascending hash order).
+ */
+export async function reindexMany(
+  deps: Pick<AppDeps, "db" | "search">,
+  kind: IndexedKind,
+  rawIds: readonly string[],
+) {
+  const uniqueIds = [...new Set(rawIds)].sort();
+  for (let i = 0; i < uniqueIds.length; i += REINDEX_BATCH) {
+    const ids = uniqueIds.slice(i, i + REINDEX_BATCH);
+    try {
+      await deps.db.transaction(async (tx) => {
+        const entries = await buildMany(tx, kind, ids);
+        const index = deps.search.withDb(tx);
+        if (entries.length === 1) {
+          const only = entries[0]!;
+          await index.upsert(only.source, only.chunks);
+        } else if (entries.length > 1) {
+          await index.upsertMany(entries, { inTx: true });
+        }
+      });
+    } catch (err) {
+      log.error("search.reindex_failed", { kind, id: ids[0], count: ids.length, err });
+    }
+  }
+}
 
 /**
  * Reindexes many rows of the bases (an import, a recalculation) the way `reindex` does one source: the rows
  * locked and read back in the transaction that writes their chunks, one transaction per batch.
  */
 export async function reindexRows(deps: Pick<AppDeps, "db" | "search">, rowIds: readonly string[]) {
-  for (let i = 0; i < rowIds.length; i += ROW_BATCH) {
-    const ids = rowIds.slice(i, i + ROW_BATCH);
-    try {
-      await deps.db.transaction(async (tx) => {
-        const rows = await tx.select().from(dbRows).where(inArray(dbRows.id, ids)).for("share");
-        const byId = new Map(rows.map((r) => [r.id, r]));
-        const tables = new Map<string, TableRow | null>();
-        const names = new Map<string, Names>();
-        const index = deps.search.withDb(tx);
-        for (const id of ids) {
-          const row = byId.get(id);
-          await index.upsert({ kind: "db_row", id }, row ? await baseRowChunks(tx, row, tables, names) : []);
-        }
-      });
-    } catch (err) {
-      log.error("search.reindex_failed", { kind: "db_row", id: ids[0], count: ids.length, err });
-    }
-  }
+  await reindexMany(deps, "db_row", rowIds);
 }
 
 /** Takes many sources of one kind out of the search, inside the transaction that deletes them. */
@@ -809,70 +944,105 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     } catch {
       stale = candidates.map((c) => c.id);
     }
-    for (const id of stale) {
-      await reindex(deps, { kind: "file", id });
-      n++;
+    if (stale.length) {
+      await reindexMany(deps, "file", stale);
+      n += stale.length;
     }
     const last = rows.at(-1);
     if (last) after = last.file.id;
     if (rows.length < batch) break;
   }
-  const query = sql`select t.id from db_rows t
-    where not exists (select 1 from search_chunks c where c.source_kind = 'db_row' and c.source_id = t.id)
-    limit ${batch}`;
-  // A row that makes no chunk comes back as "missing": seen once, it stops.
-  const seen = new Set<string>();
+  let rowAfter = "";
   for (;;) {
-    const ids = rowsOf(await deps.db.execute(query))
-      .map((r) => String(r.id))
-      .filter((id) => !seen.has(id));
+    const ids = rowsOf(
+      await deps.db.execute(sql`
+        select t.id from ${dbRows} t
+        where t.id > ${rowAfter}
+          and not exists (select 1 from ${searchChunks} c where c.source_kind = 'db_row' and c.source_id = t.id)
+        order by t.id
+        limit ${batch}`),
+    ).map((r) => String(r.id));
     if (!ids.length) break;
-    for (const id of ids) {
-      seen.add(id);
-      await reindex(deps, { kind: "db_row", id });
-    }
+    await reindexRows(deps, ids);
+    rowAfter = ids.at(-1) ?? rowAfter;
     n += ids.length;
+    if (ids.length < batch) break;
   }
   // Issues of a channel indexed when every issue was the whole workspace's: built again with their channel's scope.
-  const widened = sql`select ${issues.id} as id from ${issues}
-    where ${issues.channelId} is not null and exists (
-      select 1 from ${searchChunks} c
-      where c.source_kind = 'issue' and c.source_id = ${issues.id} and c.scope_kind = 'workspace')
-    limit ${batch}`;
-  const rebuilt = new Set<string>();
+  let issueAfter = "";
   for (;;) {
-    const ids = rowsOf(await deps.db.execute(widened))
-      .map((r) => String(r.id))
-      .filter((id) => !rebuilt.has(id));
+    const ids = rowsOf(
+      await deps.db.execute(sql`
+        select ${issues.id} as id from ${issues}
+        where ${issues.id} > ${issueAfter}
+          and ${issues.channelId} is not null and exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'issue' and c.source_id = ${issues.id} and c.scope_kind = 'workspace')
+        order by ${issues.id}
+        limit ${batch}`),
+    ).map((r) => String(r.id));
     if (!ids.length) break;
-    for (const id of ids) {
-      rebuilt.add(id);
-      await reindex(deps, { kind: "issue", id });
-    }
+    await reindexMany(deps, "issue", ids);
+    issueAfter = ids.at(-1) ?? issueAfter;
     n += ids.length;
+    if (ids.length < batch) break;
   }
-  // Existing chat history missing from search_chunks (non-retracted messages).
+  // Existing chat history missing from search_chunks (non-deleted, non-retracted, non-empty messages).
   let msgAfter = "";
   for (;;) {
-    const rows = rowsOf(
+    const ids = rowsOf(
       await deps.db.execute(sql`
         select m.id from ${messages} m
         where m.id > ${msgAfter}
+          and m.deleted_at is null
           and (m.meta->'retracted' is null or m.meta->'retracted' = 'false'::jsonb or m.meta->'retracted' = 'null'::jsonb)
+          and (
+            btrim(m.body, ${JS_TRIM_CHARS}) <> ''
+            or exists (
+              select 1
+              from jsonb_array_elements(
+                case when jsonb_typeof(m.meta->'files') = 'array' then m.meta->'files' else '[]'::jsonb end
+              ) f
+              where btrim(coalesce(f->>'title', ''), ${JS_TRIM_CHARS}) <> ''
+            )
+          )
+          and exists (select 1 from ${channels} ch where ch.id = m.channel_id)
           and not exists (
             select 1 from ${searchChunks} c
             where c.source_kind = 'message' and c.source_id = m.id
           )
         order by m.id
         limit ${batch}`),
-    );
-    if (!rows.length) break;
-    for (const r of rows) {
-      const id = String(r.id);
-      await reindex(deps, { kind: "message", id });
-      msgAfter = id;
-      n++;
-    }
+    ).map((r) => String(r.id));
+    if (!ids.length) break;
+    await reindexMany(deps, "message", ids);
+    msgAfter = ids.at(-1) ?? msgAfter;
+    n += ids.length;
+    if (ids.length < batch) break;
+  }
+  // Clean stale search_chunks left behind by deleted or retracted messages without re-scanning already-clean ones.
+  let staleMsgAfter = "";
+  for (;;) {
+    const ids = rowsOf(
+      await deps.db.execute(sql`
+        select m.id from ${messages} m
+        where m.id > ${staleMsgAfter}
+          and (
+            m.deleted_at is not null
+            or (m.meta->'retracted' is not null and m.meta->'retracted' <> 'false'::jsonb and m.meta->'retracted' <> 'null'::jsonb)
+          )
+          and exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'message' and c.source_id = m.id
+          )
+        order by m.id
+        limit ${batch}`),
+    ).map((r) => String(r.id));
+    if (!ids.length) break;
+    await reindexMany(deps, "message", ids);
+    staleMsgAfter = ids.at(-1) ?? staleMsgAfter;
+    n += ids.length;
+    if (ids.length < batch) break;
   }
   // Reconcile existing chunks (including chat history) whose vectors do not match the active embedder's model
   // or privacy boundary (Voyage <-> local, or local model switch).

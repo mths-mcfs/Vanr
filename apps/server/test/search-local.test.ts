@@ -11,7 +11,8 @@ import { newId } from "@vanr/engine/ids";
 import { titleHeadingBoost } from "@vanr/engine/search-graph";
 import { eq, sql } from "drizzle-orm";
 import { loadConfig } from "../src/config";
-import { backfillSearch, reindex, searchTick, viewerWikiEdges } from "../src/search-index";
+import { backfillSearch, reindex, reindexRows, searchTick, viewerWikiEdges } from "../src/search-index";
+import { createPages } from "../src/wiki";
 import { syncLinks } from "../src/wiki-links";
 import { Browser, body, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -490,6 +491,352 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(res.status).toBe(200);
       const data = (await body(res)) as { hits: { sourceId: string }[] };
       expect(data.hits).toHaveLength(2);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
+
+  test("backfillSearch skips deleted/empty messages in steady state, removes stale deleted/retracted chunks, and batches cold recovery", async () => {
+    const server = await startTestServer({ fileServicesMs: 600_000 });
+    try {
+      const ana = await signedIn(server, "Ana", "ana@backfill-loop.test");
+      const { workspaceId, general } = await seedWorkspace(server, ana, "BackfillLoop");
+
+      // 1. Deleted and whitespace-only empty messages (never indexed).
+      await server.deps.db.insert(schema.messages).values([
+        ...Array.from({ length: 20 }, () => ({
+          id: newId("msg"),
+          workspaceId,
+          channelId: general,
+          authorKind: "person" as const,
+          authorId: ana.user.id,
+          body: "",
+          meta: {},
+          deletedAt: new Date("2026-01-01T00:00:00Z"),
+          deletedBy: ana.user.id,
+        })),
+        ...Array.from({ length: 10 }, () => ({
+          id: newId("msg"),
+          workspaceId,
+          channelId: general,
+          authorKind: "person" as const,
+          authorId: ana.user.id,
+          body: "  \t\n ",
+          meta: { files: [{ title: "   " }] },
+        })),
+      ]);
+
+      // 2. Previously indexed messages that later become deleted or retracted with stale search_chunks left behind.
+      const staleDeletedId = newId("msg");
+      const staleRetractedId = newId("msg");
+      await server.deps.db.insert(schema.messages).values([
+        {
+          id: staleDeletedId,
+          workspaceId,
+          channelId: general,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: "phantom_deleted_token_alpha",
+          meta: {},
+        },
+        {
+          id: staleRetractedId,
+          workspaceId,
+          channelId: general,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: "phantom_retracted_token_beta",
+          meta: {},
+        },
+      ]);
+      await reindex(server.deps, { kind: "message", id: staleDeletedId });
+      await reindex(server.deps, { kind: "message", id: staleRetractedId });
+      // Mark them deleted / retracted directly in DB without calling unindex.
+      await server.deps.db
+        .update(schema.messages)
+        .set({ body: "", deletedAt: new Date("2026-02-01T00:00:00Z"), deletedBy: ana.user.id })
+        .where(eq(schema.messages.id, staleDeletedId));
+      await server.deps.db
+        .update(schema.messages)
+        .set({ meta: { retracted: { by: "admin", at: "2026-02-01T00:00:00Z" } } })
+        .where(eq(schema.messages.id, staleRetractedId));
+
+      // 3. Unindexed live messages (including a file-only message) and unindexed db_rows for cold backfill.
+      const fileOnlyId = newId("msg");
+      const liveIds = Array.from({ length: 5 }, () => newId("msg"));
+      await server.deps.db.insert(schema.messages).values([
+        {
+          id: fileOnlyId,
+          workspaceId,
+          channelId: general,
+          authorKind: "person",
+          authorId: ana.user.id,
+          body: "",
+          meta: { files: [{ title: "Quarterly_Budget_Attachment.pdf" }] },
+        },
+        ...liveIds.map((id, i) => ({
+          id,
+          workspaceId,
+          channelId: general,
+          authorKind: "person" as const,
+          authorId: ana.user.id,
+          body: `cold_backfill_marker_${i}`,
+          meta: {},
+        })),
+      ]);
+
+      const dbId = newId("db");
+      const tableId = newId("tbl");
+      await server.deps.db.insert(schema.dbDatabases).values({
+        id: dbId,
+        workspaceId,
+        title: "BackfillBase",
+        createdBy: { type: "person", id: ana.user.id },
+      });
+      await server.deps.db.insert(schema.dbTables).values({
+        id: tableId,
+        workspaceId,
+        databaseId: dbId,
+        name: "Items",
+        defs: [{ id: "c1", name: "Title", type: "text" }],
+        titlePropId: "c1",
+      });
+      const rowLabels = ["albatrossrow", "bisonrow", "coyoterow", "dolphinrow"];
+      const rowIds = Array.from({ length: 4 }, () => newId("row"));
+      await server.deps.db.insert(schema.dbRows).values(
+        rowIds.map((id, i) => ({
+          id,
+          tableId,
+          workspaceId,
+          position: String(i).padStart(4, "0"),
+          props: { c1: rowLabels[i]! },
+          createdBy: { type: "person" as const, id: ana.user.id },
+          editedBy: { type: "person" as const, id: ana.user.id },
+        })),
+      );
+
+      // First pass indexes the 6 live messages + 4 base rows and cleans the 2 stale deleted/retracted messages.
+      const firstCount = await backfillSearch(server.deps);
+      expect(firstCount).toBe(12);
+
+      // Steady-state second tick must do zero work (no infinite loop on the 20 deleted + 10 empty messages).
+      expect(await backfillSearch(server.deps)).toBe(0);
+
+      const viewer = { workspaceId, userId: ana.user.id };
+      expect(await server.deps.search.search(viewer, "phantom_deleted_token_alpha")).toEqual([]);
+      expect(await server.deps.search.search(viewer, "phantom_retracted_token_beta")).toEqual([]);
+      expect(
+        (await server.deps.search.search(viewer, "Quarterly_Budget_Attachment")).map((h) => h.source.id),
+      ).toEqual([fileOnlyId]);
+      expect(
+        (await server.deps.search.search(viewer, "cold_backfill_marker_4")).map((h) => h.source.id),
+      ).toEqual([liveIds[4]!]);
+      expect((await server.deps.search.search(viewer, "dolphinrow")).map((h) => h.source.id)).toEqual([
+        rowIds[3]!,
+      ]);
+
+      // reindexRows deduplicates and handles opposing orderings cleanly.
+      await reindexRows(server.deps, [rowIds[0]!, rowIds[1]!, rowIds[0]!]);
+      await reindexRows(server.deps, [rowIds[1]!, rowIds[0]!]);
+      expect((await server.deps.search.search(viewer, "albatrossrow")).map((h) => h.source.id)).toEqual([
+        rowIds[0]!,
+      ]);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
+
+  test("createPages indexing re-reads live ACLs/trash state (FOR SHARE) instead of overwriting with stale post-commit data", async () => {
+    const server = await startTestServer({ fileServicesMs: 600_000 });
+    try {
+      const ana = await signedIn(server, "Ana", "ana@fresh-acl.test");
+      const { workspaceId } = await seedWorkspace(server, ana, "FreshACL");
+      const caio = await memberOf(server, workspaceId, "Caio", "caio@fresh-acl.test");
+
+      // Intercept the boundary right after createPages' write transaction commits and before reindexMany runs:
+      // simulate a concurrent edit restricting page 0 to Ana-only and trashing page 1.
+      const origTx = server.deps.db.transaction.bind(server.deps.db);
+      let txCount = 0;
+      let restrictedId = "";
+      let trashedId = "";
+      server.deps.db.transaction = (async (...args: Parameters<typeof origTx>) => {
+        const current = ++txCount;
+        const result = await origTx(...args);
+        if (current === 1 && Array.isArray(result) && result.length === 3) {
+          restrictedId = (result[0] as { id: string }).id;
+          trashedId = (result[1] as { id: string }).id;
+          await server.deps.db
+            .update(schema.knowledgePages)
+            .set({ access: { kind: "private", principals: [`user:${ana.user.id}`] } })
+            .where(eq(schema.knowledgePages.id, restrictedId));
+          await server.deps.db
+            .update(schema.knowledgePages)
+            .set({ deletedAt: new Date("2026-03-01T00:00:00Z") })
+            .where(eq(schema.knowledgePages.id, trashedId));
+        }
+        return result;
+      }) as typeof server.deps.db.transaction;
+
+      let pages: Awaited<ReturnType<typeof createPages>>;
+      try {
+        pages = await createPages(server.deps, workspaceId, { type: "person", id: ana.user.id }, [
+          {
+            workspaceId,
+            title: "Becomes Private",
+            body: "acl_race_token_private",
+            author: { type: "person", id: ana.user.id },
+          },
+          {
+            workspaceId,
+            title: "Becomes Trashed",
+            body: "acl_race_token_trashed",
+            author: { type: "person", id: ana.user.id },
+          },
+          {
+            workspaceId,
+            title: "Stays Public",
+            body: "acl_race_token_public",
+            author: { type: "person", id: ana.user.id },
+          },
+        ]);
+      } finally {
+        server.deps.db.transaction = origTx;
+      }
+
+      const anaViewer = { workspaceId, userId: ana.user.id };
+      const caioViewer = { workspaceId, userId: caio.user.id };
+
+      // Page 0 was restricted before indexing: Ana finds it, Caio MUST NOT (no stale workspace ACL restored).
+      expect(
+        (await server.deps.search.search(anaViewer, "acl_race_token_private")).map((h) => h.source.id),
+      ).toEqual([restrictedId]);
+      expect(await server.deps.search.search(caioViewer, "acl_race_token_private")).toEqual([]);
+
+      // Page 1 was trashed before indexing: neither viewer finds it.
+      expect(await server.deps.search.search(anaViewer, "acl_race_token_trashed")).toEqual([]);
+
+      // Page 2 stayed open: both viewers find it.
+      expect(
+        (await server.deps.search.search(caioViewer, "acl_race_token_public")).map((h) => h.source.id),
+      ).toEqual([pages[2]!.id]);
+    } finally {
+      await server.stop();
+    }
+  }, 30_000);
+
+  test("viewerWikiEdges hash semi join preserves exact parity on direct links, shadow links, self-link exclusion, and private hiding", async () => {
+    const server = await startTestServer({ fileServicesMs: 600_000 });
+    try {
+      const ana = await signedIn(server, "Ana", "ana@edges-parity.test");
+      const { workspaceId } = await seedWorkspace(server, ana, "EdgesParity");
+      const caio = await memberOf(server, workspaceId, "Caio", "caio@edges-parity.test");
+
+      const anaOnly = { kind: "private" as const, principals: [`user:${ana.user.id}`] };
+      const addPage = async (opts: {
+        slug: string;
+        title: string;
+        folder?: string;
+        aliases?: string[];
+        access?: typeof anaOnly | null;
+      }) => {
+        const id = newId("kp");
+        await server.deps.db.insert(schema.knowledgePages).values({
+          id,
+          workspaceId,
+          slug: opts.slug,
+          title: opts.title,
+          folder: opts.folder ?? "",
+          aliases: opts.aliases ?? [],
+          body: "content",
+          access: opts.access ?? null,
+          updatedBy: { type: "person", id: ana.user.id },
+        });
+        return id;
+      };
+
+      const pubDirect = await addPage({ slug: "direct-target", title: "Direct Target" });
+      const privUnmatched = await addPage({ slug: "priv-only", title: "Private Only", access: anaOnly });
+      const privSelfNamed = await addPage({ slug: "self-name-priv", title: "Self Name", access: anaOnly });
+      const selfSource = await addPage({ slug: "self-name", title: "Self Name" });
+      const privShared = await addPage({ slug: "shared-priv", title: "Shared Title", access: anaOnly });
+      const sharedSource = await addPage({ slug: "shared-src", title: "Shared Title" });
+      const sharedPeer = await addPage({ slug: "shared-peer", title: "Shared Title" });
+      const privAlias = await addPage({ slug: "alias-priv", title: "Ops/Runbook", access: anaOnly });
+      const aliasTarget = await addPage({
+        slug: "ops-guide",
+        folder: "Ops",
+        title: "Guide",
+        aliases: ["Runbook"],
+      });
+
+      await server.deps.db.insert(schema.pageLinks).values([
+        // Direct readable edge
+        {
+          sourceId: selfSource,
+          ordinal: 1,
+          workspaceId,
+          targetId: pubDirect,
+          targetText: "Direct Target",
+          targetSlug: "direct-target",
+        },
+        // Link to private page with no readable shadow -> hidden for Caio, visible for Ana
+        {
+          sourceId: selfSource,
+          ordinal: 2,
+          workspaceId,
+          targetId: privUnmatched,
+          targetText: "Private Only",
+          targetSlug: "priv-only",
+        },
+        // Link from selfSource to private page sharing ONLY selfSource's own name -> must NOT create a self-edge
+        {
+          sourceId: selfSource,
+          ordinal: 3,
+          workspaceId,
+          targetId: privSelfNamed,
+          targetText: "Self Name",
+          targetSlug: "self-name",
+        },
+        // Link from sharedSource to private page whose name matches BOTH sharedSource and sharedPeer -> resolves to sharedPeer
+        {
+          sourceId: sharedSource,
+          ordinal: 1,
+          workspaceId,
+          targetId: privShared,
+          targetText: "Shared Title",
+          targetSlug: "shared-title",
+        },
+        // Link to private page matching folder-qualified alias with `.md` suffix -> resolves to aliasTarget
+        {
+          sourceId: selfSource,
+          ordinal: 4,
+          workspaceId,
+          targetId: privAlias,
+          targetText: "Ops/Runbook.md",
+          targetSlug: "ops-runbook",
+        },
+      ]);
+
+      const caioEdges = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id });
+      const anaEdges = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id });
+
+      expect(caioEdges).toContainEqual({ from: selfSource, to: pubDirect });
+      expect(caioEdges).toContainEqual({ from: sharedSource, to: sharedPeer });
+      expect(caioEdges).toContainEqual({ from: selfSource, to: aliasTarget });
+      // No self-edges and zero private target IDs leaked to Caio.
+      expect(caioEdges.some((e) => e.from === e.to)).toBe(false);
+      for (const secretId of [privUnmatched, privSelfNamed, privShared, privAlias]) {
+        expect(caioEdges.some((e) => e.from === secretId || e.to === secretId)).toBe(false);
+      }
+      expect(caioEdges).toHaveLength(3);
+
+      // Ana reads every private page directly, so her links point to the private targets directly.
+      expect(anaEdges).toContainEqual({ from: selfSource, to: pubDirect });
+      expect(anaEdges).toContainEqual({ from: selfSource, to: privUnmatched });
+      expect(anaEdges).toContainEqual({ from: selfSource, to: privSelfNamed });
+      expect(anaEdges).toContainEqual({ from: sharedSource, to: privShared });
+      expect(anaEdges).toContainEqual({ from: selfSource, to: privAlias });
+      expect(anaEdges).toHaveLength(5);
     } finally {
       await server.stop();
     }
