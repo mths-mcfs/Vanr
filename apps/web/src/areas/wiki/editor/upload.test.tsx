@@ -890,6 +890,124 @@ describe("wiki editor inline upload flows", () => {
     }
   });
 
+  test.each(["drop", "paste"] as const)(
+    "S4 (%s): sustained outage after 1st file preserves a.png and names both failed b.pdf and skipped c.txt",
+    async (via) => {
+      let offline = false;
+      const networkError = () =>
+        new ApiError({
+          status: 0,
+          code: "network",
+          message: "Vanr could not be reached. Check your connection and try again.",
+        });
+
+      const ed = await mountEditor({
+        body: "Batch:\n",
+        access: null,
+        onResolveAccess: async () => {
+          if (offline) throw networkError();
+          return null;
+        },
+        onUploadFile: async (req) => {
+          if (req.fileName === "a.png") {
+            // Connection drops right after a.png succeeds, failing b.pdf POST and c.txt access re-check.
+            return fakeFileDetail("fil_a_net", req.fileName, "image/png");
+          }
+          offline = true;
+          throw networkError();
+        },
+      });
+      try {
+        await act(async () => {
+          ed.ref.current?.selectRange(7, 7);
+        });
+        const files = [
+          new File(["png"], "a.png", { type: "image/png" }),
+          new File(["pdf"], "b.pdf", { type: "application/pdf" }),
+          new File(["txt"], "c.txt", { type: "text/plain" }),
+        ];
+        await act(async () => {
+          if (via === "drop") {
+            fireEvent.drop(ed.textbox, { dataTransfer: { files, types: ["Files"] } });
+          } else {
+            fireEvent.paste(ed.textbox, { clipboardData: { files, items: [] } });
+          }
+        });
+
+        const alert = await within(ed.container).findByRole("alert");
+        expect(alert.textContent).toContain("b.pdf");
+        expect(alert.textContent).toContain("c.txt");
+        expect(ed.markdown()).toContain(
+          "![a.png](/api/v1/workspaces/ws_1/files/fil_a_net/blob?format=inline)",
+        );
+        expect(ed.markdown()).not.toContain("b.pdf");
+        expect(ed.markdown()).not.toContain("c.txt");
+        expect(serialize(parse(ed.markdown()))).toBe(ed.markdown());
+      } finally {
+        ed.unmount();
+      }
+    },
+  );
+
+  test("S4: preflight access check failure and failure-then-scope-change both list every not-uploaded file", async () => {
+    // 1) Preflight access check fails before 1st file: names every unattempted file.
+    const ed1 = await mountEditor({
+      body: "Preflight:\n",
+      onResolveAccess: async () => {
+        throw new ApiError({ status: 0, code: "network", message: "Offline" });
+      },
+      onUploadFile: async () => {
+        throw new Error("should not upload");
+      },
+    });
+    try {
+      const files = [
+        new File(["png"], "a.png", { type: "image/png" }),
+        new File(["pdf"], "b.pdf", { type: "application/pdf" }),
+      ];
+      await act(async () => {
+        fireEvent.paste(ed1.textbox, { clipboardData: { files, items: [] } });
+      });
+      const alert = await within(ed1.container).findByRole("alert");
+      expect(alert.textContent).toContain("a.png");
+      expect(alert.textContent).toContain("b.pdf");
+    } finally {
+      ed1.unmount();
+    }
+
+    // 2) b.pdf fails, then page scope changes before c.txt: alert names BOTH b.pdf and c.txt.
+    let currentAccess: WikiUploadAccess = { kind: "channel", channelId: "chn_print", channelName: "Print" };
+    const ed2 = await mountEditor({
+      body: "Mixed:\n",
+      access: currentAccess,
+      onResolveAccess: async () => currentAccess,
+      onUploadFile: async (req) => {
+        if (req.fileName === "a.png") return fakeFileDetail("fil_m1", req.fileName, "image/png", "chn_print");
+        if (req.fileName === "b.pdf") {
+          currentAccess = { kind: "private", people: [{ id: "usr_ana", name: "Ana" }], agents: [] };
+          throw new ApiError({ status: 500, code: "internal", message: "Storage error" });
+        }
+        throw new Error("c.txt should not be posted after scope change");
+      },
+    });
+    try {
+      const files = [
+        new File(["png"], "a.png", { type: "image/png" }),
+        new File(["pdf"], "b.pdf", { type: "application/pdf" }),
+        new File(["txt"], "c.txt", { type: "text/plain" }),
+      ];
+      await act(async () => {
+        fireEvent.drop(ed2.textbox, { dataTransfer: { files, types: ["Files"] } });
+      });
+      const alert = await within(ed2.container).findByRole("alert");
+      expect(alert.textContent).toContain("b.pdf");
+      expect(alert.textContent).toContain("c.txt");
+      expect(ed2.markdown()).toContain("![a.png](/api/v1/workspaces/ws_1/files/fil_m1/blob?format=inline)");
+    } finally {
+      ed2.unmount();
+    }
+  });
+
   test("A1: revalidates cached access before upload; redirects to private dialog or aborts on check failure", async () => {
     const calls: WikiUploadRequest[] = [];
     let freshAccess: WikiUploadAccess = {

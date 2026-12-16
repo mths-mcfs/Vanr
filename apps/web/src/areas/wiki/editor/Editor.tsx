@@ -881,9 +881,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
       setUploadError(null);
       const failedNames: string[] = [];
+      let skippedNames: string[] = [];
       let lastFailureReason = "";
+      let accessCheckReason = "";
       let scopeChangedRemaining: string[] = [];
-      let accessCheckFailed = false;
 
       try {
         for (let i = 0; i < batch.files.length; i++) {
@@ -906,8 +907,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
               freshAccess = await resolveAccess(controller.signal);
             } catch (error) {
               if (isStale() || (isApiError(error) && error.code === "canceled")) break;
-              accessCheckFailed = true;
-              lastFailureReason = isApiError(error)
+              skippedNames = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+              accessCheckReason = isApiError(error)
                 ? describeErrorRef.current(error)
                 : words.current("upload.accessCheckFailed");
               break;
@@ -974,13 +975,25 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }
 
         if (mountedRef.current && uploadEpochRef.current === epoch) {
+          const alertParts: string[] = [];
+          const failedAndSkipped = [...failedNames, ...skippedNames];
+          if (failedAndSkipped.length > 0) {
+            const reason =
+              (skippedNames.length > 0 ? accessCheckReason : lastFailureReason) ||
+              lastFailureReason ||
+              accessCheckReason ||
+              words.current(skippedNames.length > 0 ? "upload.accessCheckFailed" : "upload.failed");
+            alertParts.push(
+              words.current("upload.failedFiles", { files: failedAndSkipped.join(", "), reason }),
+            );
+          }
           if (scopeChangedRemaining.length > 0) {
-            setUploadError(words.current("upload.scopeChanged", { files: scopeChangedRemaining.join(", ") }));
-          } else if (accessCheckFailed) {
-            setUploadError(lastFailureReason || words.current("upload.accessCheckFailed"));
-          } else if (failedNames.length > 0) {
-            const reason = lastFailureReason || words.current("upload.failed");
-            setUploadError(words.current("upload.failedFiles", { files: failedNames.join(", "), reason }));
+            alertParts.push(
+              words.current("upload.scopeChanged", { files: scopeChangedRemaining.join(", ") }),
+            );
+          }
+          if (alertParts.length > 0) {
+            setUploadError(alertParts.join(" "));
           }
         }
       } finally {
@@ -1091,10 +1104,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           activeUploadsRef.current.delete(entry);
           releaseAnchorSafe(anchorId);
           if (isPreflightStale() || (isApiError(error) && error.code === "canceled")) return;
-          const message = isApiError(error)
-            ? describeErrorRef.current(error)
-            : words.current("upload.accessCheckFailed");
-          setUploadError(message || words.current("upload.accessCheckFailed"));
+          const reason =
+            (isApiError(error)
+              ? describeErrorRef.current(error)
+              : words.current("upload.accessCheckFailed")) || words.current("upload.accessCheckFailed");
+          const unattempted = request.files.map((f) => normalizeUploadFileName(f));
+          setUploadError(words.current("upload.failedFiles", { files: unattempted.join(", "), reason }));
         },
       );
     },
