@@ -4,8 +4,9 @@
 // structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
 // an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
 // activity log with the comment box. The same detail opens in the board/project side-peek.
+import { useIsFetching } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   Issue,
   IssueActivity,
@@ -51,6 +52,7 @@ import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
 import { FieldsDialog, IssueFields } from "./Fields.tsx";
@@ -189,7 +191,9 @@ export function IssueDetail({
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
+  const client = useVanrClient();
   const actors = useActors(workspaceId);
+  const session = useLiveSession();
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
 
@@ -254,21 +258,28 @@ export function IssueDetail({
   const isSectorLead =
     sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
 
-  // S1: fail closed whenever a task belongs to a project whose metadata or private membership is
-  // loading or errored — errors always take precedence over stale cached data on revalidation.
+  // S1 / S3: fail closed whenever permission-bearing queries (`getMe`, `getProject`, or private
+  // `listProjectMembers`) are loading, revalidating (`isFetching`), or errored — errors always take
+  // precedence over stale cached data on revalidation.
+  const sessionStable = session.isSuccess && !session.failed && !session.isFetching && session.me != null;
   let canEdit = false;
   let canComment = false;
   let canManageProject = false;
   let aiAccess: DelegationAiAccess = "allowed";
   let permissionsError: unknown = null;
-  if (projectId === null) {
+  if (session.failed) {
+    aiAccess = projectId !== null && currentProjectQuery.isError ? "error" : "loading";
+    permissionsError = session.error;
+  } else if (!sessionStable) {
+    aiAccess = projectId === null ? "allowed" : "loading";
+  } else if (projectId === null) {
     canEdit = true;
     canComment = true;
     aiAccess = "allowed";
   } else if (currentProjectQuery.isError) {
     aiAccess = "error";
     permissionsError = currentProjectQuery.error;
-  } else if (currentProject === null) {
+  } else if (!currentProjectQuery.isSuccess || currentProjectQuery.isFetching || currentProject === null) {
     aiAccess = "loading";
   } else if (currentProject.visibility === "private") {
     aiAccess = "private";
@@ -278,7 +289,7 @@ export function IssueDetail({
       canManageProject = true;
     } else if (privateMembers.isError) {
       permissionsError = privateMembers.error;
-    } else if (privateMembers.data !== undefined) {
+    } else if (privateMembers.isSuccess && !privateMembers.isFetching && privateMembers.data !== undefined) {
       const privateRole = privateMembers.data.find((member) => member.userId === myId)?.role ?? null;
       canEdit = privateRole === "editor" || privateRole === "manager";
       canComment = canEdit;
@@ -292,6 +303,7 @@ export function IssueDetail({
   }
 
   const retryPermissions = () => {
+    if (session.failed) session.retry();
     if (projectId !== null && currentProjectQuery.isError) void currentProjectQuery.refetch();
     if (currentProject?.visibility === "private" && !isAdmin && privateMembers.isError) {
       void privateMembers.refetch();
@@ -355,9 +367,18 @@ export function IssueDetail({
     return updated;
   };
 
-  const patchFilesAsync = async (fileIds: string[]): Promise<Issue> => {
-    return update.mutateAsync({ workspaceId, issueId: issue.id, body: { fileIds } });
+  const patchFilesAsync = async (body: Pick<IssuePatch, "addFileIds" | "removeFileIds">): Promise<Issue> => {
+    return update.mutateAsync({ workspaceId, issueId: issue.id, body });
   };
+
+  const issueFetching =
+    useIsFetching({
+      queryKey: queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(issue.number) }),
+    }) > 0;
+  const scopeBusy =
+    (update.isPending && update.variables?.body.projectId !== undefined) ||
+    issueFetching ||
+    (projectId !== null && (currentProjectQuery.isPending || currentProjectQuery.isFetching));
 
   const columnName = useColumnName();
   const ago = useRelativeTime();
@@ -773,6 +794,7 @@ export function IssueDetail({
           issue={issue}
           canEdit={canEdit}
           busy={busy}
+          scopeBusy={scopeBusy}
           onPatchFiles={patchFilesAsync}
         />
         <TaskLinksPanel workspaceId={workspaceId} issue={issue} canEdit={canEdit} />
@@ -795,6 +817,7 @@ export function IssueDetail({
           actors={actors}
           canEdit={canEdit}
           canComment={canComment}
+          scopeBusy={scopeBusy}
         />
         {managing && (
           <FieldsDialog
@@ -895,6 +918,7 @@ function Activity({
   actors,
   canEdit,
   canComment,
+  scopeBusy,
 }: {
   workspaceId: string;
   issue: Issue;
@@ -902,6 +926,7 @@ function Activity({
   actors: Actors;
   canEdit: boolean;
   canComment: boolean;
+  scopeBusy: boolean;
 }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
@@ -917,13 +942,13 @@ function Activity({
     <Part label={t("issue.activity")}>
       {activity.isPending ? (
         <PartLoading />
-      ) : activity.isError && activity.data === undefined ? (
+      ) : activity.isError ? (
         <PartError
           title={t("issue.activityFailed")}
           error={activity.error}
           onRetry={() => void activity.refetch()}
         />
-      ) : activity.data.length === 0 ? (
+      ) : (activity.data?.length ?? 0) === 0 ? (
         <p className="work-issue__quiet">{t("issue.noActivity")}</p>
       ) : (
         <ol className="work-log">
@@ -993,11 +1018,13 @@ function Activity({
         </ol>
       )}
       <TaskCommentComposer
+        key={issue.id}
         workspaceId={workspaceId}
         issue={issue}
         projectVisibility={projectVisibility}
         actors={actors}
         canComment={canComment}
+        scopeBusy={scopeBusy}
       />
     </Part>
   );

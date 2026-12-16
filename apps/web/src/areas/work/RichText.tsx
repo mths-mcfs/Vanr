@@ -78,32 +78,11 @@ export function blocksOf(text: string): Block[] {
   return blocks;
 }
 
-// `code`, **bold**, *italic* or _italic_, [label](address), and a bare address.
+// `code`, [label](address), bare http(s) URL, bare email (kept verbatim so underscores/at-signs inside
+// emails are neither italicized nor highlighted as mentions), @handle mentions (matched BEFORE _italic_
+// so `@ana_da_silva` stays a single handle), **bold**, *italic*, and word-bounded _italic_.
 const INLINE =
-  /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|_([^_\s][^_]*)_|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)/g;
-
-// Same boundary rules as `parseMentions` in `@vanr/engine/text`: skips emails like `a@b.com`.
-const MENTION = /(?<![\p{L}\p{N}_@.-])@([a-z0-9][a-z0-9_-]{1,31})(?![a-z0-9_-])/giu;
-
-function plainSegment(segment: string, key: string, highlightMentions: boolean): ReactNode[] {
-  if (!highlightMentions || !segment.includes("@")) return [segment];
-  const out: ReactNode[] = [];
-  let last = 0;
-  let n = 0;
-  for (const match of segment.matchAll(MENTION)) {
-    const at = match.index ?? 0;
-    if (at > last) out.push(segment.slice(last, at));
-    const whole = match[0] ?? "";
-    out.push(
-      <span key={`${key}.m${n++}`} className="work-mention">
-        {whole}
-      </span>,
-    );
-    last = at + whole.length;
-  }
-  if (last < segment.length) out.push(segment.slice(last));
-  return out;
-}
+  /`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)|([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})|(?<![\p{L}\p{N}_@.-])(@[a-z0-9][a-z0-9_-]{1,31})(?![a-z0-9_-])|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|(?<![\p{L}\p{N}])_([^_\s][^_]*)_(?![\p{L}\p{N}])/giu;
 
 function inline(text: string, key: string, highlightMentions: boolean): ReactNode[] {
   const out: ReactNode[] = [];
@@ -111,11 +90,22 @@ function inline(text: string, key: string, highlightMentions: boolean): ReactNod
   let n = 0;
   for (const match of text.matchAll(INLINE)) {
     const at = match.index ?? 0;
-    if (at > last) out.push(...plainSegment(text.slice(last, at), `${key}.p${n}`, highlightMentions));
+    if (at > last) out.push(text.slice(last, at));
     const id = `${key}.${n++}`;
-    const [whole, code, bold, star, under, label, address, bare] = match;
+    const [whole, code, label, address, bare, email, mention, bold, star, under] = match;
     if (code !== undefined) out.push(<code key={id}>{code}</code>);
-    else if (bold !== undefined) out.push(<strong key={id}>{inline(bold, id, highlightMentions)}</strong>);
+    else if (email !== undefined) out.push(email);
+    else if (mention !== undefined) {
+      out.push(
+        highlightMentions ? (
+          <span key={id} className="work-mention">
+            {mention}
+          </span>
+        ) : (
+          mention
+        ),
+      );
+    } else if (bold !== undefined) out.push(<strong key={id}>{inline(bold, id, highlightMentions)}</strong>);
     else if (star !== undefined || under !== undefined)
       out.push(<em key={id}>{inline(star ?? under ?? "", id, highlightMentions)}</em>);
     else {
@@ -133,7 +123,7 @@ function inline(text: string, key: string, highlightMentions: boolean): ReactNod
     }
     last = at + whole.length;
   }
-  if (last < text.length) out.push(...plainSegment(text.slice(last), `${key}.t`, highlightMentions));
+  if (last < text.length) out.push(text.slice(last));
   return out;
 }
 

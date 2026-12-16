@@ -231,6 +231,7 @@ describe("fake server", () => {
     const secret = await api.createChannel({ workspaceId, body: { name: "vault", visibility: "private" } });
     server.state.files.push(
       { id: "file_pub", workspaceId, channelId: null, deletedAt: null },
+      { id: "file_board", workspaceId, channelId: null, projectId: "prj_board", deletedAt: null },
       { id: "file_sec", workspaceId, channelId: secret.id, deletedAt: null },
     );
 
@@ -243,7 +244,16 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(badDates).toMatchObject({ status: 400, code: "issue.date_range" });
 
-    // Create task in private project with human fields
+    // S4: cross-channel file cannot be attached to a non-channel task
+    const badFileScope = await api
+      .createIssue({
+        workspaceId,
+        body: { title: "Cross-channel", projectId: "prj_board", fileIds: ["file_sec"] },
+      })
+      .catch((e) => e);
+    expect(badFileScope).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Create task in private project with human fields and compatible files (global + same project)
     const parent = await api.createIssue({
       workspaceId,
       body: {
@@ -252,13 +262,13 @@ describe("fake server", () => {
         startDate: "2026-11-10",
         dueDate: "2026-11-20",
         delegatedSectorId: "sec_hardware",
-        fileIds: ["file_pub", "file_sec"],
+        fileIds: ["file_pub", "file_board"],
       },
     });
     expect(parent.projectId).toBe("prj_board");
     expect(parent.startDate).toBe("2026-11-10");
     expect(parent.completedAt).toBeNull();
-    expect(parent.files).toEqual(["file_pub", "file_sec"]);
+    expect(parent.files).toEqual(["file_pub", "file_board"]);
 
     // Subtask inherits parent's private project; mismatched projectId rejected with 400
     const child = await api.createIssue({
@@ -324,16 +334,37 @@ describe("fake server", () => {
     const dupTag = await api.createWorkTag({ workspaceId, body: { name: "urgent" } }).catch((e) => e);
     expect(dupTag).toMatchObject({ status: 409, code: "work_tag.duplicate" });
 
-    // Sam cannot see private project tasks, checklists, private tags, or secret file on a workspace task
-    const pubTask = await api.createIssue({
+    // Sam cannot see private project tasks, checklists, private tags, or private file carried over on a moved task
+    const movedTask = await api.createIssue({
       workspaceId,
-      body: { title: "Public doc", projectId: "prj_firmware", fileIds: ["file_pub", "file_sec"] },
+      body: { title: "Public doc", projectId: "prj_board", fileIds: ["file_pub", "file_board"] },
+    });
+    const pubTask = await api.updateIssue({
+      workspaceId,
+      issueId: movedTask.id,
+      body: { projectId: "prj_firmware" },
     });
     server.signIn("user_sam");
     expect(await api.listIssues({ workspaceId, query: { projectId: "prj_board" } })).toEqual([]);
     expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(pubTask.number) })).files).toEqual([
       "file_pub",
     ]);
+    // S1: additive patch preserves invisible file_board while removing/adding visible files
+    await api.updateIssue({
+      workspaceId,
+      issueId: pubTask.id,
+      body: { removeFileIds: ["file_pub"] },
+    });
+    expect(
+      await api
+        .updateIssue({ workspaceId, issueId: pubTask.id, body: { removeFileIds: ["file_board"] } })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+    server.signIn("user_ada");
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(pubTask.number) })).files).toEqual([
+      "file_board",
+    ]);
+    server.signIn("user_sam");
     expect(await api.listIssueChecklists({ workspaceId, issueId: parent.id }).catch((e) => e)).toMatchObject({
       status: 404,
       code: "not_found",
@@ -553,14 +584,14 @@ describe("fake server", () => {
     const completed = await api.completeFileUpload({ workspaceId, uploadId: sess.id });
     expect(completed.projectId).toBe("prj_board");
 
-    // Task comment with public + private attachments and public + private pageRefs
-    const task = await api.createIssue({
+    // Task comment with public + private attachments (created while task was in prj_board, then moved to prj_firmware)
+    const boardTask = await api.createIssue({
       workspaceId,
-      body: { title: "Review docs", projectId: "prj_firmware" },
+      body: { title: "Review docs", projectId: "prj_board" },
     });
     const comment = await api.createIssueComment({
       workspaceId,
-      issueId: task.id,
+      issueId: boardTask.id,
       body: {
         text: "See docs",
         attachedFileIds: [pubUpload.id, privUpload.id],
@@ -575,6 +606,42 @@ describe("fake server", () => {
       { pageId: "kp_pub", slug: "guide", title: "Guide" },
       { pageId: "kp_priv", slug: "exec-only", title: "Exec Only" },
     ]);
+    const task = await api.updateIssue({
+      workspaceId,
+      issueId: boardTask.id,
+      body: { projectId: "prj_firmware" },
+    });
+    // S4: cross-project attachment on a prj_firmware comment is rejected at write time
+    expect(
+      await api
+        .createIssueComment({
+          workspaceId,
+          issueId: task.id,
+          body: { text: "Cross-project", attachedFileIds: [privUpload.id] },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+    // S2: upload bound to issueId fails with 409 issue.scope_changed if projectId doesn't match live task scope
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "stale.txt", size: 4, projectId: "prj_board", issueId: task.id },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.scope_changed" });
+    expect(
+      await api
+        .uploadFile({
+          workspaceId,
+          body: {
+            file: { blob: new Blob(["x"]), fileName: "stale.txt" },
+            projectId: "prj_board",
+            issueId: task.id,
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.scope_changed" });
 
     // Links CRUD + URL validation + dedupe
     const badUrl = await api

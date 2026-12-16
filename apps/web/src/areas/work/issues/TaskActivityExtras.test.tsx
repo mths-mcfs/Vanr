@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { createClient } from "@vanr/client";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 import { fileKey } from "../../files/drive/upload-queue.ts";
+import { RichText } from "../RichText.tsx";
 
 const WS = "workspace_birchwood";
 const issuePage = (number: string) => `/workspace/${WS}/issues/${number}`;
@@ -431,5 +433,682 @@ describe("TaskCommentComposer mentions and typed pageRefs (PR-14)", () => {
     expect(
       within(viewerActivity).getByRole("button", { name: "Post comment" }).hasAttribute("disabled"),
     ).toBe(true);
+  });
+});
+
+describe("PR-14 Round 1 review fixes (S1–S13)", () => {
+  test("S1: additive addFileIds/removeFileIds preserves invisible private attachments when another editor attaches or unlinks", async () => {
+    const server = newServer();
+    // Private file X in prj_roadmap (invisible to Iris, who is not in prj_roadmap)
+    server.files.files.push({
+      workspaceId: WS,
+      id: "fil_hidden_x",
+      title: "Secret X.pdf",
+      kind: "file",
+      channelId: null,
+      threadId: null,
+      projectId: "prj_roadmap",
+      createdBy: { type: "person", id: "usr_ana" },
+      createdAt: AT,
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          author: { type: "person", id: "usr_ana" },
+          createdAt: AT,
+          note: null,
+          content: {
+            kind: "file",
+            name: "Secret X.pdf",
+            size: 100,
+            contentType: "application/pdf",
+            detectedType: "application/pdf",
+            extract: "none",
+            extractError: null,
+            hasPreview: false,
+            hasThumb: false,
+            text: null,
+            totalPages: 0,
+          },
+        },
+      ],
+    });
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = "prj_catalogue";
+    task.columnId = "col_prj_catalogue_todo";
+    task.channelId = null;
+    task.files = ["fil_hidden_x", "fil_plan"];
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const section = screen.getByRole("region", { name: "Attachments" });
+    expect(await within(section).findByRole("link", { name: "Open Release plan in Drive" })).toBeDefined();
+    expect(within(section).queryByText("Secret X.pdf") === null).toBe(true);
+
+    // Iris attaches Budget via Drive picker -> uses addFileIds and keeps fil_hidden_x intact.
+    await app.user.click(within(section).getByRole("button", { name: "Choose from Drive" }));
+    const popover = await screen.findByRole("dialog", { name: "Drive files" });
+    await app.user.click(await within(popover).findByRole("button", { name: "Budget" }));
+    expect(await within(section).findByRole("link", { name: "Open Budget in Drive" })).toBeDefined();
+    expect(task.files).toEqual(["fil_hidden_x", "fil_plan", "fil_budget"]);
+
+    // Iris unlinks Release plan -> uses removeFileIds and keeps fil_hidden_x intact.
+    await app.user.click(within(section).getByRole("button", { name: "Unlink Release plan from task" }));
+    await waitFor(() =>
+      expect(within(section).queryByRole("link", { name: "Open Release plan in Drive" }) === null).toBe(true),
+    );
+    expect(task.files).toEqual(["fil_hidden_x", "fil_budget"]);
+
+    const patchCalls = server.calls.filter((call) => call.method === "updateIssue");
+    expect(patchCalls.some((c) => Array.isArray(c.params.addFileIds))).toBe(true);
+    expect(patchCalls.some((c) => Array.isArray(c.params.removeFileIds))).toBe(true);
+    expect(patchCalls.every((c) => c.params.fileIds === undefined)).toBe(true);
+  });
+
+  test("S2: binds uploads to issueId, blocks while scope changes, and rejects stale-scope completions", async () => {
+    const server = newServer();
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = "prj_catalogue";
+    task.columnId = "col_prj_catalogue_todo";
+    task.channelId = null;
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const section = screen.getByRole("region", { name: "Attachments" });
+
+    // Hold completeFileUpload while an upload starts in prj_catalogue, then move the task to prj_roadmap.
+    const completeHold = server.hold("completeFileUpload");
+    await app.user.upload(
+      within(section).getByTestId("task-attachments-upload"),
+      picked("stale-scope.txt", "data"),
+    );
+
+    await waitFor(() => {
+      const call = server.calls.find((c) => c.method === "createFileUpload");
+      expect(call?.params.issueId).toBe(task.id);
+      expect(call?.params.projectId).toBe("prj_catalogue");
+    });
+
+    // Move task to prj_roadmap via the Project selector (hold updateIssue briefly to verify upload button locks).
+    const moveHold = server.hold("updateIssue");
+    await chooseOption(app, screen.getByRole("combobox", { name: "Project" }), "Q4 roadmap");
+    await waitFor(() =>
+      expect(within(section).getByRole("button", { name: "Upload file" }).hasAttribute("disabled")).toBe(
+        true,
+      ),
+    );
+    moveHold.release();
+    await waitFor(() => expect(task.projectId).toBe("prj_roadmap"));
+
+    // Release the old upload's completion: it MUST NOT attach to the moved task.
+    completeHold.release();
+    await waitFor(() =>
+      expect(within(section).getByText("Task project or channel changed. Re-upload the file.")).toBeDefined(),
+    );
+    const staleFile = server.files.files.find((f) => f.title === "stale-scope.txt");
+    if (staleFile) {
+      expect(task.files).not.toContain(staleFile.id);
+    }
+  });
+
+  test("S3: locks writes, pauses uploads, disables Retry, and preserves comment draft on 503 permission failure", async () => {
+    const server = newServer();
+    // Give Iris editor access to private project prj_roadmap so listProjectMembers gates her writes.
+    const existingIris = server.work.projectMembers.find(
+      (m) => m.workspaceId === WS && m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+    );
+    if (existingIris) {
+      existingIris.role = "editor";
+    } else {
+      server.work.projectMembers.push({
+        workspaceId: WS,
+        projectId: "prj_roadmap",
+        userId: "usr_iris",
+        role: "editor",
+        createdAt: AT,
+      });
+    }
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = "prj_roadmap";
+    task.columnId = "col_prj_roadmap_todo";
+    task.channelId = null;
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const activity = screen.getByRole("region", { name: "Activity" });
+    const commentBox = await within(activity).findByRole("textbox", { name: "Comment" });
+    await waitFor(() => expect(commentBox.hasAttribute("disabled")).toBe(false));
+    await app.user.type(commentBox, "Keep this draft safe");
+
+    // Start a comment upload and fail it with 503 so a Retry chip appears.
+    server.force("createFileUpload", {
+      kind: "error",
+      status: 503,
+      code: "server",
+      message: "Temporarily unavailable",
+    });
+    await app.user.upload(
+      within(activity).getByTestId("comment-attachments-upload"),
+      picked("retry-me.txt", "bytes"),
+    );
+    const retryBtn = await within(activity).findByRole("button", { name: "Retry retry-me.txt" });
+    expect(retryBtn.hasAttribute("disabled")).toBe(false);
+
+    // Fail listProjectMembers with 503 (keep failing across retries) and trigger revalidation.
+    server.force(
+      "listProjectMembers",
+      { kind: "error", status: 503, code: "server", message: "Permission check unavailable" },
+      10,
+    );
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries();
+    });
+
+    await waitFor(() => {
+      expect(within(activity).getByRole("textbox", { name: "Comment" }).hasAttribute("disabled")).toBe(true);
+      expect(
+        within(activity).getByRole("button", { name: "Retry retry-me.txt" }).hasAttribute("disabled"),
+      ).toBe(true);
+      expect(screen.queryByRole("button", { name: "Upload file" }) === null).toBe(true);
+    });
+    // Draft stays intact during the 503 outage!
+    expect((within(activity).getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe(
+      "Keep this draft safe",
+    );
+
+    // Recover permissions: composer & Retry re-enable with draft preserved.
+    server.unforce("listProjectMembers");
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries();
+    });
+    await waitFor(() => {
+      expect(within(activity).getByRole("textbox", { name: "Comment" }).hasAttribute("disabled")).toBe(false);
+      expect(
+        within(activity).getByRole("button", { name: "Retry retry-me.txt" }).hasAttribute("disabled"),
+      ).toBe(false);
+    });
+    expect((within(activity).getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe(
+      "Keep this draft safe",
+    );
+  });
+
+  test("S4 & S13: Drive picker hides incompatible project/channel files and forwards q search to listFiles", async () => {
+    const server = newServer();
+    server.files.files.push(
+      {
+        workspaceId: WS,
+        id: "fil_other_proj",
+        title: "Roadmap Confidential",
+        kind: "document",
+        channelId: null,
+        threadId: null,
+        projectId: "prj_roadmap",
+        createdBy: { type: "person", id: "usr_ana" },
+        createdAt: AT,
+        deletedAt: null,
+        versions: [
+          {
+            version: 1,
+            author: { type: "person", id: "usr_ana" },
+            createdAt: AT,
+            note: null,
+            content: { kind: "document", markdown: "Private" },
+          },
+        ],
+      },
+      {
+        workspaceId: WS,
+        id: "fil_catalogue_ok",
+        title: "Catalogue Ancient Archive",
+        kind: "document",
+        channelId: null,
+        threadId: null,
+        projectId: "prj_catalogue",
+        createdBy: { type: "person", id: "usr_ana" },
+        createdAt: AT,
+        deletedAt: null,
+        versions: [
+          {
+            version: 1,
+            author: { type: "person", id: "usr_ana" },
+            createdAt: AT,
+            note: null,
+            content: { kind: "document", markdown: "Archive" },
+          },
+        ],
+      },
+    );
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = "prj_catalogue";
+    task.columnId = "col_prj_catalogue_todo";
+    task.channelId = null;
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const section = screen.getByRole("region", { name: "Attachments" });
+    await app.user.click(within(section).getByRole("button", { name: "Choose from Drive" }));
+    const popover = await screen.findByRole("dialog", { name: "Drive files" });
+
+    // Global (Release plan) & same-project (Catalogue Ancient Archive) are shown;
+    // other-project (Roadmap Confidential) and other-channel (field-notes.txt in ch_design) are hidden!
+    expect(await within(popover).findByRole("button", { name: "Release plan" })).toBeDefined();
+    expect(within(popover).getByRole("button", { name: "Catalogue Ancient Archive" })).toBeDefined();
+    expect(within(popover).queryByRole("button", { name: "Roadmap Confidential" }) === null).toBe(true);
+    expect(within(popover).queryByRole("button", { name: "field-notes.txt" }) === null).toBe(true);
+
+    // S13: typing sends `q` to listFiles
+    await app.user.type(within(popover).getByRole("textbox", { name: "Filter Drive files" }), "Ancient");
+    await waitFor(() =>
+      expect(server.calls.some((c) => c.method === "listFiles" && c.params.q === "Ancient")).toBe(true),
+    );
+    expect(await within(popover).findByRole("button", { name: "Catalogue Ancient Archive" })).toBeDefined();
+  });
+
+  test("S5: hydrates older files outside listFiles cleanly across staggered 404 and 200 getFile responses", async () => {
+    const server = newServer();
+    server.files.files.push({
+      workspaceId: WS,
+      id: "fil_ancient_ok",
+      title: "Legacy Blueprint.pdf",
+      kind: "document",
+      channelId: null,
+      threadId: null,
+      projectId: null,
+      createdBy: { type: "person", id: "usr_ana" },
+      createdAt: AT,
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          author: { type: "person", id: "usr_ana" },
+          createdAt: AT,
+          note: null,
+          content: { kind: "document", markdown: "Blueprint" },
+        },
+      ],
+    });
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.files = ["fil_missing_404", "fil_ancient_ok"];
+
+    // Make listFiles omit fil_ancient_ok (simulating >500 files), and delay getFile for fil_ancient_ok
+    // so fil_missing_404 settles with 404 FIRST while fil_ancient_ok resolves 200 AFTER.
+    let releaseSecond: () => void = () => {};
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let secondStarted: () => void = () => {};
+    const secondStartedPromise = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
+
+    const originalFetchFactory = server.fetch;
+    server.fetch = ((jar) => {
+      const inner = originalFetchFactory.call(server, jar);
+      return async (input, init) => {
+        const url = String(input);
+        if (url.endsWith(`/workspaces/${WS}/files`)) {
+          return new Response(JSON.stringify({ files: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/files/fil_ancient_ok")) {
+          secondStarted();
+          await secondGate;
+        }
+        return inner(input, init);
+      };
+    }) as typeof server.fetch;
+
+    await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await secondStartedPromise;
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseSecond();
+
+    const section = screen.getByRole("region", { name: "Attachments" });
+    expect(
+      await within(section).findByRole("link", { name: "Open Legacy Blueprint.pdf in Drive" }),
+    ).toBeDefined();
+    expect(within(section).queryByText("fil_missing_404") === null).toBe(true);
+  });
+
+  test("S6: isError hides stale cached links and activity with Retry on 403/404 revalidation", async () => {
+    const server = newServer();
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    server.work.links.push({
+      id: "ilnk_cached",
+      workspaceId: WS,
+      issueId: task.id,
+      targetKind: "url",
+      targetId: null,
+      targetMeta: null,
+      label: "Cached External Link",
+      url: "https://cached.example",
+      createdBy: "usr_ana",
+      createdAt: AT,
+    });
+    server.work.activity.push({
+      id: "iact_cached",
+      issueId: task.id,
+      attachments: [],
+      author: { type: "person", id: "usr_ana" },
+      auto: false,
+      createdAt: AT,
+      event: null,
+      kind: "comment",
+      text: "Cached secret comment",
+      textKey: null,
+      textVars: null,
+    });
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    expect(await screen.findByRole("link", { name: "Cached External Link" })).toBeDefined();
+    expect(await screen.findByText("Cached secret comment")).toBeDefined();
+
+    // Fail both queries with 403 on revalidation -> stale cached items MUST be hidden behind PartError + Retry.
+    server.force("listIssueLinks", { kind: "error", status: 403, code: "forbidden", message: "Forbidden" });
+    server.force("getIssueActivity", { kind: "error", status: 403, code: "forbidden", message: "Forbidden" });
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) =>
+          query.queryKey.includes("listIssueLinks") || query.queryKey.includes("getIssueActivity"),
+      });
+    });
+
+    const linksSection = screen.getByRole("region", { name: "Links" });
+    const activitySection = screen.getByRole("region", { name: "Activity" });
+    await waitFor(() => {
+      expect(within(linksSection).queryByText("Cached External Link") === null).toBe(true);
+      expect(within(linksSection).getByText("The links could not be loaded")).toBeDefined();
+      expect(within(activitySection).queryByText("Cached secret comment") === null).toBe(true);
+      expect(within(activitySection).getByText("The activity could not be loaded")).toBeDefined();
+    });
+
+    // Clicking Retry reloads both cleanly.
+    await app.user.click(within(linksSection).getByRole("button", { name: "Retry" }));
+    await app.user.click(within(activitySection).getByRole("button", { name: "Retry" }));
+    expect(await within(linksSection).findByRole("link", { name: "Cached External Link" })).toBeDefined();
+    expect(await within(activitySection).findByText("Cached secret comment")).toBeDefined();
+  });
+
+  test("S7 & S8: base_row picker handles getBase error, empty-table Base, and multi-table selector", async () => {
+    const server = newServer();
+    const base = server.bases.bases[0];
+    const firstView = base?.views[0];
+    if (base === undefined || firstView === undefined) throw new Error("Expected seeded base");
+
+    const secondTableId = "tbl_secondary";
+    const secondTitleProp = "prop_sec_title";
+
+    const firstDef = base.table.defs[0];
+    const firstRow = base.rows[0];
+    if (firstDef === undefined || firstRow === undefined) throw new Error("Expected seeded base table");
+    server.bases.bases.push(
+      { ...base, id: "base_broken", title: "Broken Base", views: [...base.views] },
+      { ...base, id: "base_empty_tables", title: "Empty Tables Base", views: [...base.views] },
+      {
+        ...base,
+        id: "base_second_src",
+        title: "Second Source",
+        linked: false,
+        table: {
+          ...base.table,
+          id: secondTableId,
+          databaseId: "base_second_src",
+          name: "Vendors",
+          titlePropId: secondTitleProp,
+          defs: [{ ...firstDef, id: secondTitleProp, name: "Vendor", type: "text" }],
+        },
+        rows: [
+          {
+            ...firstRow,
+            id: "row_vendor_1",
+            tableId: secondTableId,
+            props: { [secondTitleProp]: "Acme Press Co" },
+          },
+        ],
+        views: [{ ...firstView, id: "view_vendor_1", databaseId: "base_second_src", tableId: secondTableId }],
+      },
+    );
+    base.views.push({
+      ...firstView,
+      id: "view_linked_vendors",
+      databaseId: base.id,
+      name: "Vendors tab",
+      tableId: secondTableId,
+    });
+
+    const originalFetchFactory = server.fetch;
+    server.fetch = ((jar) => {
+      const inner = originalFetchFactory.call(server, jar);
+      return async (input, init) => {
+        const url = String(input);
+        if (url.endsWith(`/workspaces/${WS}/bases/base_broken`)) {
+          return new Response(JSON.stringify({ error: { code: "not_found", message: "Base not found" } }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith(`/workspaces/${WS}/bases/base_empty_tables`)) {
+          const res = await inner(input, init);
+          const body = (await res.json()) as Record<string, unknown>;
+          return new Response(JSON.stringify({ ...body, tables: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return inner(input, init);
+      };
+    }) as typeof server.fetch;
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const section = screen.getByRole("region", { name: "Links" });
+    await app.user.click(within(section).getByRole("button", { name: "Add link" }));
+    await app.user.click(within(section).getByRole("button", { name: "Base record" }));
+
+    // S7a: getBase 404 renders PartError (never stuck on loading)
+    await chooseOption(app, within(section).getByRole("combobox", { name: "Select a Base" }), "Broken Base");
+    expect(await within(section).findByText("Records could not be loaded")).toBeDefined();
+
+    // S7b: empty tables renders noTables message (never stuck on loading)
+    await chooseOption(
+      app,
+      within(section).getByRole("combobox", { name: "Select a Base" }),
+      "Empty Tables Base",
+    );
+    expect(await within(section).findByText("This Base has no readable tables.")).toBeDefined();
+
+    // S8: multi-table Base shows table selector; switching to "Vendors" loads and links row_vendor_1 with tableId
+    await chooseOption(app, within(section).getByRole("combobox", { name: "Select a Base" }), base.title);
+    const tableSelect = await within(section).findByRole("combobox", { name: "Select a table" });
+    await chooseOption(app, tableSelect, "Vendors");
+    const vendorRowBtn = await within(section).findByRole("button", { name: "Acme Press Co" });
+    await app.user.click(vendorRowBtn);
+
+    const rowLink = await within(section).findByRole("link", { name: "Acme Press Co" });
+    expect(rowLink.getAttribute("href")).toBe(`/workspace/${WS}/bases/${base.id}/rows/row_vendor_1`);
+    const createdLinkCall = server.calls.find((c) => c.method === "createIssueLink");
+    expect(createdLinkCall?.params.targetMeta).toEqual({ databaseId: base.id, tableId: secondTableId });
+  });
+
+  test("S9: RichText highlights @ana_da_silva as a single mention while keeping emails, URLs, and code intact", () => {
+    const { container } = render(
+      <RichText
+        highlightMentions
+        text={[
+          "Ping @ana_da_silva about ana_da_silva@example.com and https://example.com/@ana_da_silva and `@ana_da_silva` plus _real italic_.",
+          "",
+          "```",
+          "@ana_da_silva",
+          "```",
+        ].join("\n")}
+      />,
+    );
+    const mentions = [...container.querySelectorAll(".work-mention")].map((el) => el.textContent);
+    expect(mentions).toEqual(["@ana_da_silva"]);
+
+    const italics = [...container.querySelectorAll("em")].map((el) => el.textContent);
+    expect(italics).toEqual(["real italic"]);
+
+    const links = [...container.querySelectorAll("a")].map((el) => ({
+      href: el.getAttribute("href"),
+      text: el.textContent,
+    }));
+    expect(links).toEqual([
+      { href: "https://example.com/@ana_da_silva", text: "https://example.com/@ana_da_silva" },
+    ]);
+
+    const codes = [...container.querySelectorAll("code")].map((el) => el.textContent);
+    expect(codes).toEqual(["@ana_da_silva", "@ana_da_silva"]);
+    expect(container.textContent).toContain("ana_da_silva@example.com");
+  });
+
+  test("S10 & S11: fake server mirrors mention session eligibility/multi-agent preservation and requires strict pageId", async () => {
+    const server = newServer();
+    const api = createClient({
+      baseUrl: "http://vanr.test",
+      fetch: server.fetch({ session: server.sessionFor("usr_ana") }),
+    }).api;
+
+    const scout = server.agents.find((a) => a.handle === "scout");
+    if (!scout) throw new Error("Expected seeded scout agent");
+    server.agents.push({
+      ...scout,
+      id: "agt_scribe",
+      name: "Scribe",
+      handle: "scribe",
+    });
+
+    // Public workspace task delegated to scout, then comment mentions @scribe -> keeps scout's session alive!
+    const wsTask = await api.createIssue({
+      workspaceId: WS,
+      body: { title: "Multi-agent mention", delegate: { type: "agent", id: scout.id } },
+    });
+    const beforeSessions = await api.listIssueSessions({ workspaceId: WS, issueId: wsTask.id });
+    expect(beforeSessions.some((s) => s.agentId === scout.id && s.state === "active")).toBe(true);
+
+    await api.createIssueComment({
+      workspaceId: WS,
+      issueId: wsTask.id,
+      body: { text: "Looping in @scribe for copy" },
+    });
+    const afterSessions = await api.listIssueSessions({ workspaceId: WS, issueId: wsTask.id });
+    expect(afterSessions.some((s) => s.agentId === scout.id && s.state === "active")).toBe(true);
+    expect(afterSessions.some((s) => s.agentId === "agt_scribe" && s.state === "active")).toBe(true);
+
+    // Channel-scoped task: agent outside ch_design must NOT start a session on @mention.
+    const chanTask = await api.createIssue({
+      workspaceId: WS,
+      body: { title: "Channel task", channelId: "ch_design" },
+    });
+    await api.createIssueComment({
+      workspaceId: WS,
+      issueId: chanTask.id,
+      body: { text: "Checking @scribe outside channel" },
+    });
+    expect(await api.listIssueSessions({ workspaceId: WS, issueId: chanTask.id })).toHaveLength(0);
+
+    // Sector project task: non-delegated agent must NOT start a session on @mention.
+    const existingSectorProj = server.work.projects.find((p) => p.visibility === "sector");
+    const sectorId = server.work.sectors[0]?.id;
+    const secProjId =
+      existingSectorProj?.id ??
+      (
+        await api.createProject({
+          workspaceId: WS,
+          body: { name: "Press Ops", visibility: "sector", sectorId: sectorId ?? "sec_editorial" },
+        })
+      ).id;
+    const secTask = await api.createIssue({
+      workspaceId: WS,
+      body: { title: "Sector task", projectId: secProjId },
+    });
+    await api.createIssueComment({
+      workspaceId: WS,
+      issueId: secTask.id,
+      body: { text: "Mentioning @scribe without delegation" },
+    });
+    expect(await api.listIssueSessions({ workspaceId: WS, issueId: secTask.id })).toHaveLength(0);
+
+    // S11: raw slug (without pg_ ID prefix) MUST be rejected with 404 on both pageRefs and wiki_page links!
+    const page = server.wiki.pages.find((p) => p.workspaceId === WS && p.deletedAt === null);
+    if (!page) throw new Error("Expected seeded wiki page");
+    await expect(
+      api.createIssueComment({
+        workspaceId: WS,
+        issueId: wsTask.id,
+        body: { text: "Raw slug ref", pageRefs: [{ pageId: page.slug, title: page.title }] },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    await expect(
+      api.createIssueLink({
+        workspaceId: WS,
+        issueId: wsTask.id,
+        body: { targetKind: "wiki_page", targetId: page.slug },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+  });
+
+  test("S12: clears comment draft on hook-level onSuccess across A -> B -> A unmount and preserves newer drafts", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    // Case 1: submit on Issue #1 (held), navigate A -> B (unmount), release, return to #1 -> draft cleared!
+    const firstHold = server.hold("createIssueComment");
+    const box1 = screen.getByRole("textbox", { name: "Comment" });
+    await app.user.type(box1, "First comment across nav");
+    await app.user.click(screen.getByRole("button", { name: "Post comment" }));
+
+    await app.runtime.router.navigate({ to: issuePage("2") });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+
+    firstHold.release();
+    await waitFor(() =>
+      expect(server.work.activity.some((entry) => entry.text === "First comment across nav")).toBe(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    await app.runtime.router.navigate({ to: issuePage("1") });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    expect((screen.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe("");
+
+    // Case 2: submit on Issue #1 (held), navigate A -> B -> A, type a newer draft BEFORE mutation settles -> preserved!
+    const secondHold = server.hold("createIssueComment");
+    await app.user.type(screen.getByRole("textbox", { name: "Comment" }), "Submitted earlier");
+    await app.user.click(screen.getByRole("button", { name: "Post comment" }));
+
+    await app.runtime.router.navigate({ to: issuePage("2") });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+    await app.runtime.router.navigate({ to: issuePage("1") });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const returnedBox = screen.getByRole("textbox", { name: "Comment" });
+    await app.user.clear(returnedBox);
+    await app.user.type(returnedBox, "Brand new follow-up draft");
+
+    secondHold.release();
+    await waitFor(() =>
+      expect(server.work.activity.some((entry) => entry.text === "Submitted earlier")).toBe(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect((screen.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe(
+      "Brand new follow-up draft",
+    );
   });
 });

@@ -21,6 +21,7 @@ export type UploadItem = {
   readonly file: File;
   readonly state: UploadState;
   readonly sent: number;
+  readonly target?: UploadTarget | undefined;
   readonly error?: ApiError | undefined;
 };
 
@@ -34,7 +35,8 @@ export const isLive = (item: UploadItem) =>
  */
 export const fileKey = (workspaceId: string, file: File, target: UploadTarget = {}) => {
   const project = target.projectId ? `:project=${target.projectId}` : "";
-  return `${workspaceId}:${target.fileId ?? target.channelId ?? "new"}${project}:${target.parentVersion ?? target.threadId ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
+  const issue = target.issueId ? `:issue=${target.issueId}` : "";
+  return `${workspaceId}:${target.fileId ?? target.channelId ?? "new"}${project}${issue}:${target.parentVersion ?? target.threadId ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
 };
 
 const Saved = z.record(z.string(), z.string());
@@ -66,7 +68,7 @@ export function nextToSend(items: readonly UploadItem[]): UploadItem | undefined
 
 let sequence = 0;
 /** New queue items for picked files; a file over the limit is refused here, before any call. */
-export function newItems(files: readonly File[]): UploadItem[] {
+export function newItems(files: readonly File[], target?: UploadTarget): UploadItem[] {
   return files.map((file) => {
     sequence += 1;
     return {
@@ -74,6 +76,7 @@ export function newItems(files: readonly File[]): UploadItem[] {
       file,
       sent: 0,
       state: file.size > MAX_UPLOAD_BYTES ? "tooBig" : "queued",
+      ...(target !== undefined ? { target } : {}),
     };
   });
 }
@@ -88,12 +91,16 @@ export type UploadTarget = {
   threadId?: string;
   /** A new file scoped to this project so it inherits project ACL in Drive. */
   projectId?: string | null;
+  /** A new file bound to this task so the server verifies its `(projectId, channelId)` scope under lock. */
+  issueId?: string;
 };
 
 export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, item: UploadItem) => void) {
   const client = useVanrClient();
   const { store } = useRuntime();
   const [items, setItems] = useState<UploadItem[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const dispatch = useCallback(
     (event: QueueEvent) => setItems((current) => queueReducer(current, event)),
     [],
@@ -142,7 +149,7 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
           // A finished session is kept too: completing it again gives back the file it made.
           if (resume !== undefined && resume.offset > item.file.size) resume = undefined;
         }
-        const { projectId, ...restTarget } = target;
+        const { projectId, issueId, ...restTarget } = target;
         const detail = await uploadInParts(
           client.api,
           workspaceId,
@@ -152,6 +159,7 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
             ...(item.file.type !== "" && { contentType: item.file.type }),
             ...restTarget,
             ...(projectId != null && projectId !== "" && { projectId }),
+            ...(issueId != null && issueId !== "" && { issueId }),
           },
           {
             ...(resume !== undefined && { resume }),
@@ -163,6 +171,7 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
             onProgress: ({ sent }) => dispatch({ type: "patch", id: item.id, patch: { sent } }),
           },
         );
+        if (controller.signal.aborted) return;
         remember(key, null);
         sessions.current.delete(item.id);
         dispatch({ type: "patch", id: item.id, patch: { state: "done", sent: item.file.size } });
@@ -191,40 +200,65 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
   }, []);
 
   /** Drops what the queue keeps for an item and the session it opened on the server. */
-  const forget = (id: string) => {
-    const item = items.find((candidate) => candidate.id === id);
-    const session = sessions.current.get(id);
-    if (item !== undefined) remember(fileKey(workspaceId, item.file, targets.current.get(id)), null);
-    sessions.current.delete(id);
-    targets.current.delete(id);
-    if (session !== undefined && session.status === "open") {
-      void client.api.deleteFileUpload({ workspaceId, uploadId: session.id }).catch(() => undefined);
-    }
-  };
+  const forget = useCallback(
+    (id: string) => {
+      const item = itemsRef.current.find((candidate) => candidate.id === id);
+      const session = sessions.current.get(id);
+      if (item !== undefined) remember(fileKey(workspaceId, item.file, targets.current.get(id)), null);
+      sessions.current.delete(id);
+      targets.current.delete(id);
+      if (session !== undefined && session.status === "open") {
+        void client.api.deleteFileUpload({ workspaceId, uploadId: session.id }).catch(() => undefined);
+      }
+    },
+    [client, remember, workspaceId],
+  );
 
-  return {
-    items,
-    add(files: readonly File[], target: UploadTarget = {}) {
-      const added = newItems(files);
+  const add = useCallback(
+    (files: readonly File[], target: UploadTarget = {}) => {
+      const added = newItems(files, target);
       for (const item of added) targets.current.set(item.id, target);
       dispatch({ type: "add", items: added });
     },
-    pause(id: string) {
+    [dispatch],
+  );
+
+  const pause = useCallback(
+    (id: string) => {
       controllers.current.get(id)?.abort();
       dispatch({ type: "patch", id, patch: { state: "paused" } });
     },
-    resume(id: string) {
+    [dispatch],
+  );
+
+  const resume = useCallback(
+    (id: string) => {
       dispatch({ type: "patch", id, patch: { state: "queued", error: undefined } });
     },
-    cancel(id: string) {
+    [dispatch],
+  );
+
+  const cancel = useCallback(
+    (id: string) => {
       controllers.current.get(id)?.abort();
       forget(id);
       dispatch({ type: "remove", id });
     },
-    clearFinished() {
-      // A failed upload may have left its session open on the server; it goes with the item.
-      for (const item of items) if (item.state === "failed") forget(item.id);
-      dispatch({ type: "clearFinished" });
-    },
+    [dispatch, forget],
+  );
+
+  const clearFinished = useCallback(() => {
+    // A failed upload may have left its session open on the server; it goes with the item.
+    for (const item of itemsRef.current) if (item.state === "failed") forget(item.id);
+    dispatch({ type: "clearFinished" });
+  }, [dispatch, forget]);
+
+  return {
+    items,
+    add,
+    pause,
+    resume,
+    cancel,
+    clearFinished,
   };
 }

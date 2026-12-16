@@ -1979,8 +1979,23 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       const delegatedSectorId = input.delegatedSectorId ?? null;
       if (delegatedSectorId !== null) requireWritableSector(m, delegatedSectorId);
       const fileIds = [...new Set(input.fileIds ?? [])];
+      if (fileIds.length > 50) throw new Fail(400, "invalid_request", "At most 50 files per issue");
       for (const fileId of fileIds) {
         if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+        const f = state.files.find(
+          (x) => x.id === fileId && x.workspaceId === m.workspaceId && x.deletedAt === null,
+        );
+        if (
+          !f ||
+          ((f.projectId ?? null) !== null && (f.projectId ?? null) !== projectId) ||
+          (f.channelId !== null && f.channelId !== channelId)
+        ) {
+          throw new Fail(
+            400,
+            "invalid_request",
+            "This file belongs to a different project or channel than the task",
+          );
+        }
       }
       const delegate =
         input.delegate !== undefined
@@ -2071,9 +2086,17 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           subtaskPosition: s.optional(s.nullable(s.number)),
           labels: s.optional(s.array(s.string)),
           fileIds: s.optional(s.array(s.string)),
+          addFileIds: s.optional(s.array(s.string)),
+          removeFileIds: s.optional(s.array(s.string)),
         }),
         req.body,
       );
+      if (
+        input.fileIds !== undefined &&
+        (input.addFileIds !== undefined || input.removeFileIds !== undefined)
+      ) {
+        throw new Fail(400, "invalid_request", "Cannot combine fileIds with addFileIds or removeFileIds");
+      }
       const currentProjectId = issue.projectId ?? null;
       const nextProjectId = input.projectId !== undefined ? input.projectId : currentProjectId;
       const projectChanged = nextProjectId !== currentProjectId;
@@ -2104,11 +2127,56 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (input.delegatedSectorId !== undefined && input.delegatedSectorId !== null) {
         requireWritableSector(m, input.delegatedSectorId);
       }
+      const assertFileCompatible = (fileId: string) => {
+        if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+        const f = state.files.find(
+          (x) => x.id === fileId && x.workspaceId === m.workspaceId && x.deletedAt === null,
+        );
+        if (
+          !f ||
+          ((f.projectId ?? null) !== null && (f.projectId ?? null) !== nextProjectId) ||
+          (f.channelId !== null && f.channelId !== issue.channelId)
+        ) {
+          throw new Fail(
+            400,
+            "invalid_request",
+            "This file belongs to a different project or channel than the task",
+          );
+        }
+      };
       let nextFiles: string[] | undefined;
-      if (input.fileIds !== undefined) {
+      if (input.addFileIds !== undefined || input.removeFileIds !== undefined) {
+        const toAdd = [...new Set(input.addFileIds ?? [])];
+        const toRemove = [...new Set(input.removeFileIds ?? [])];
+        for (const fileId of toAdd) assertFileCompatible(fileId);
+        const currentSet = new Set(issue.files);
+        for (const fileId of toRemove) {
+          if (currentSet.has(fileId) && !canSeeFile(m, fileId)) {
+            throw new Fail(404, "not_found", "File not found");
+          }
+        }
+        const removeSet = new Set(toRemove);
+        const merged: string[] = [];
+        const seen = new Set<string>();
+        for (const id of issue.files) {
+          if (removeSet.has(id) || seen.has(id)) continue;
+          seen.add(id);
+          merged.push(id);
+        }
+        for (const id of toAdd) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          merged.push(id);
+        }
+        if (merged.length > 50) throw new Fail(400, "invalid_request", "At most 50 files per issue");
+        nextFiles = merged;
+      } else if (input.fileIds !== undefined) {
         nextFiles = [...new Set(input.fileIds)];
+        if (nextFiles.length > 50) throw new Fail(400, "invalid_request", "At most 50 files per issue");
+        const existingSet = new Set(issue.files);
         for (const fileId of nextFiles) {
           if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+          if (!existingSet.has(fileId)) assertFileCompatible(fileId);
         }
       }
       const prevStage = stageOf(issue.workspaceId, issue.columnId);
@@ -2476,6 +2544,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           channelId: s.optional(s.string),
           threadId: s.optional(s.string),
           projectId: s.optional(s.string),
+          issueId: s.optional(s.string),
           note: s.optional(s.string),
         }),
         req.body,
@@ -2528,9 +2597,25 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       const threadId = typeof threadRaw === "string" && threadRaw.trim() ? threadRaw.trim() : null;
       const projectRaw = req.body.get("projectId");
       const projectId = typeof projectRaw === "string" && projectRaw.trim() ? projectRaw.trim() : null;
+      const issueRaw = req.body.get("issueId");
+      const issueId = typeof issueRaw === "string" && issueRaw.trim() ? issueRaw.trim() : null;
       if (threadId && !channelId) throw new Fail(400, "invalid_request", "threadId needs channelId");
       if (projectId) requireProjectAction(m, projectId, "edit_task");
       if (channelId && !readsChannel(m, channelId)) throw new Fail(404, "not_found", "Channel not found");
+      if (issueId) {
+        const targetIssue = state.issues.find(
+          (iss) => iss.workspaceId === m.workspaceId && iss.id === issueId && seesIssue(m, iss),
+        );
+        if (!targetIssue) throw new Fail(404, "not_found", "Issue not found");
+        if (targetIssue.projectId) requireProjectAction(m, targetIssue.projectId, "edit_task");
+        if ((targetIssue.projectId ?? null) !== projectId || targetIssue.channelId !== channelId) {
+          throw new Fail(
+            409,
+            "issue.scope_changed",
+            "This task changed project or channel; retry your upload",
+          );
+        }
+      }
       const actor: T.ActorRef = { type: "person", id: m.userId };
       const contentType = entry.type || "application/octet-stream";
       const created: FakeState["files"][number] = {
@@ -2563,6 +2648,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           channelId: s.optional(s.string),
           threadId: s.optional(s.string),
           projectId: s.optional(s.string),
+          issueId: s.optional(s.string),
           note: s.optional(s.string),
           fileId: s.optional(s.string),
           parentVersion: s.optional(s.number),
@@ -2576,6 +2662,10 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         throw new Fail(400, "invalid_request", "size must be a non-negative integer");
       }
       const requestedProjectId = parseOptionalProjectId(input.projectId);
+      const requestedIssueId = input.issueId?.trim() || null;
+      if (input.fileId && requestedIssueId) {
+        throw new Fail(400, "invalid_request", "issueId cannot be combined with fileId");
+      }
       let sessionProjectId: string | null = null;
       let targetFileId: string | null = null;
       if (input.fileId) {
@@ -2602,6 +2692,23 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (sessionProjectId) requireProjectAction(m, sessionProjectId, "edit_task");
         if (input.channelId && !readsChannel(m, input.channelId)) {
           throw new Fail(404, "not_found", "Channel not found");
+        }
+        if (requestedIssueId) {
+          const targetIssue = state.issues.find(
+            (iss) => iss.workspaceId === m.workspaceId && iss.id === requestedIssueId && seesIssue(m, iss),
+          );
+          if (!targetIssue) throw new Fail(404, "not_found", "Issue not found");
+          if (targetIssue.projectId) requireProjectAction(m, targetIssue.projectId, "edit_task");
+          if (
+            (targetIssue.projectId ?? null) !== sessionProjectId ||
+            targetIssue.channelId !== (input.channelId ?? null)
+          ) {
+            throw new Fail(
+              409,
+              "issue.scope_changed",
+              "This task changed project or channel; retry your upload",
+            );
+          }
         }
       }
       const upload: FakeState["uploads"][number] = {
@@ -2776,6 +2883,20 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       const attachments = [...new Set(rawAttached)];
       for (const fileId of attachments) {
         if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+        const f = state.files.find(
+          (x) => x.id === fileId && x.workspaceId === m.workspaceId && x.deletedAt === null,
+        );
+        if (
+          !f ||
+          ((f.projectId ?? null) !== null && (f.projectId ?? null) !== (issue.projectId ?? null)) ||
+          (f.channelId !== null && f.channelId !== issue.channelId)
+        ) {
+          throw new Fail(
+            400,
+            "invalid_request",
+            "This file belongs to a different project or channel than the task",
+          );
+        }
       }
       const pageRefs: T.IssuePageRef[] = [];
       for (const pageId of new Set(rawPageRefs.map((p) => p.pageId))) {

@@ -270,6 +270,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       title: formText(form, "title", 200) ?? file.fileName,
       author: me$(me),
       file,
+      issueId: formText(form, "issueId", 64) ?? null,
       ...where,
     });
     return c.json(await fileDetailFor(deps.db, row, version, me));

@@ -2,9 +2,10 @@
 // unreadable or missing file ID), uploads new files with the task's projectId/channelId so private
 // project attachments inherit project ACL in Drive, links existing Drive files, and unlinks task or
 // comment attachments without deleting the underlying Drive file.
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { File as DriveFile, FileDetail, FileKind, Issue } from "@vanr/contract";
+import type { File as DriveFile, FileDetail, FileKind, Issue, IssuePatch } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -21,7 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { type UploadItem, useUploadQueue } from "../../files/drive/upload-queue.ts";
+import { type UploadItem, type UploadTarget, useUploadQueue } from "../../files/drive/upload-queue.ts";
 import { PartError, PartLoading } from "../parts.tsx";
 import { Part, useOutcome } from "./shared.tsx";
 
@@ -43,27 +44,19 @@ function AttachmentIcon({ kind }: { kind: FileKind }) {
 
 /**
  * Hydrates a list of Drive file IDs against live reader visibility. Files found in `listFiles` or
- * `known` resolve immediately; unknown IDs are verified individually with `getFile` and omitted
- * silently on 404 or access error so hidden files never leak.
+ * `known` resolve immediately; older or unlisted IDs are probed independently with `useQueries` per
+ * `(workspaceId, fileId)` so staggered 404/200 responses never cancel each other and hidden files
+ * are omitted silently.
  */
 export function useVisibleFiles(
   workspaceId: string,
   fileIds: readonly string[],
-  options: { loadAll?: boolean; known?: ReadonlyMap<string, HydratedAttachment> } = {},
+  options: { known?: ReadonlyMap<string, HydratedAttachment> } = {},
 ) {
   const client = useVanrClient();
-  const loadAll = options.loadAll ?? false;
   const known = options.known;
-  const filesQuery = useApiQuery("listFiles", { workspaceId }, { enabled: loadAll || fileIds.length > 0 });
-
-  const [probed, setProbed] = useState<ReadonlyMap<string, HydratedAttachment | null>>(() => new Map());
-  const [trackedWorkspace, setTrackedWorkspace] = useState(workspaceId);
-  const requestedRef = useRef(new Set<string>());
-  if (trackedWorkspace !== workspaceId) {
-    setTrackedWorkspace(workspaceId);
-    requestedRef.current.clear();
-    setProbed(new Map());
-  }
+  const uniqueIds = useMemo(() => [...new Set(fileIds)], [fileIds]);
+  const filesQuery = useApiQuery("listFiles", { workspaceId }, { enabled: uniqueIds.length > 0 });
 
   const listedById = useMemo(() => {
     const map = new Map<string, DriveFile>();
@@ -72,47 +65,40 @@ export function useVisibleFiles(
   }, [filesQuery.data]);
 
   const missingIds = useMemo(() => {
-    if (fileIds.length === 0 || filesQuery.isPending) return [];
-    const out: string[] = [];
-    for (const id of fileIds) {
-      if (listedById.has(id) || known?.has(id)) continue;
-      const cacheKey = `${workspaceId}:${id}`;
-      if (probed.has(cacheKey) || requestedRef.current.has(cacheKey)) continue;
-      out.push(id);
-    }
-    return out;
-  }, [fileIds, filesQuery.isPending, listedById, known, probed, workspaceId]);
+    if (uniqueIds.length === 0 || (filesQuery.isPending && !filesQuery.isError)) return [];
+    return uniqueIds.filter((id) => !known?.has(id) && !listedById.has(id));
+  }, [filesQuery.isError, filesQuery.isPending, known, listedById, uniqueIds]);
 
-  useEffect(() => {
-    if (missingIds.length === 0) return;
-    let active = true;
-    for (const id of missingIds) {
-      const cacheKey = `${workspaceId}:${id}`;
-      requestedRef.current.add(cacheKey);
-      void client.api
-        .getFile({ workspaceId, fileId: id })
-        .then((detail) => {
-          if (!active) return;
-          setProbed((current) =>
-            new Map(current).set(cacheKey, { id: detail.id, title: detail.title, kind: detail.kind }),
-          );
-        })
-        .catch(() => {
-          if (!active) return;
-          setProbed((current) => new Map(current).set(cacheKey, null));
-        });
-    }
-    return () => {
-      active = false;
-    };
-  }, [client, missingIds, workspaceId]);
+  const probeQueries = useQueries({
+    queries: missingIds.map((fileId) => ({
+      queryKey: queryKey(client, "getFile", { workspaceId, fileId }),
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        try {
+          const detail = await client.api.getFile({ workspaceId, fileId }, { signal });
+          return { id: detail.id, title: detail.title, kind: detail.kind } satisfies HydratedAttachment;
+        } catch (error) {
+          if (isApiError(error) && (error.status === 403 || error.status === 404)) {
+            return null;
+          }
+          throw error;
+        }
+      },
+      retry: false,
+    })),
+  });
+
+  const probedById = useMemo(() => {
+    const map = new Map<string, HydratedAttachment>();
+    missingIds.forEach((id, index) => {
+      const hit = probeQueries[index]?.data;
+      if (hit !== undefined && hit !== null) map.set(id, hit);
+    });
+    return map;
+  }, [missingIds, probeQueries]);
 
   const visible = useMemo(() => {
     const out: HydratedAttachment[] = [];
-    const seen = new Set<string>();
-    for (const id of fileIds) {
-      if (seen.has(id)) continue;
-      seen.add(id);
+    for (const id of uniqueIds) {
       const fromKnown = known?.get(id);
       if (fromKnown !== undefined) {
         out.push(fromKnown);
@@ -123,15 +109,27 @@ export function useVisibleFiles(
         out.push({ id: fromList.id, title: fromList.title, kind: fromList.kind });
         continue;
       }
-      const fromProbe = probed.get(`${workspaceId}:${id}`);
-      if (fromProbe !== undefined && fromProbe !== null) {
+      const fromProbe = probedById.get(id);
+      if (fromProbe !== undefined) {
         out.push(fromProbe);
       }
     }
     return out;
-  }, [fileIds, known, listedById, probed, workspaceId]);
+  }, [known, listedById, probedById, uniqueIds]);
 
-  return { visible, allFiles: filesQuery.data ?? [], filesQuery };
+  return { visible };
+}
+
+function targetMatchesScope(
+  target: UploadTarget | undefined,
+  scope: { issueId: string; projectId: string | null; channelId: string | null },
+): boolean {
+  if (target === undefined) return false;
+  return (
+    target.issueId === scope.issueId &&
+    (target.projectId ?? null) === scope.projectId &&
+    (target.channelId ?? null) === scope.channelId
+  );
 }
 
 export function TaskAttachments({
@@ -139,13 +137,15 @@ export function TaskAttachments({
   issue,
   canEdit,
   busy,
+  scopeBusy,
   onPatchFiles,
 }: {
   workspaceId: string;
   issue: Issue;
   canEdit: boolean;
   busy: boolean;
-  onPatchFiles: (fileIds: string[]) => Promise<Issue>;
+  scopeBusy: boolean;
+  onPatchFiles: (body: Pick<IssuePatch, "addFileIds" | "removeFileIds">) => Promise<Issue>;
 }) {
   const t = useMessages("work");
   const describe = useErrorMessage("work");
@@ -157,12 +157,27 @@ export function TaskAttachments({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [driveSearch, setDriveSearch] = useState("");
   const [actionError, setActionError] = useState<unknown>(null);
+  const [scopeNotice, setScopeNotice] = useState<string | null>(null);
   const [uploadedMap, setUploadedMap] = useState<ReadonlyMap<string, HydratedAttachment>>(() => new Map());
 
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
-  const latestScopeRef = useRef({ issueId: issue.id, projectId: issue.projectId ?? null });
-  latestScopeRef.current = { issueId: issue.id, projectId: issue.projectId ?? null };
+  const taskProjectId = issue.projectId ?? null;
+  const taskChannelId = issue.channelId;
+  const liveRef = useRef({
+    canEdit,
+    scopeBusy,
+    issueId: issue.id,
+    projectId: taskProjectId,
+    channelId: taskChannelId,
+  });
+  liveRef.current = {
+    canEdit,
+    scopeBusy,
+    issueId: issue.id,
+    projectId: taskProjectId,
+    channelId: taskChannelId,
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -175,111 +190,134 @@ export function TaskAttachments({
     if (!canEdit) setPickerOpen(false);
   }, [canEdit]);
 
-  const { visible, allFiles, filesQuery } = useVisibleFiles(workspaceId, issue.files, {
-    loadAll: pickerOpen,
-    known: uploadedMap,
-  });
+  const { visible } = useVisibleFiles(workspaceId, issue.files, { known: uploadedMap });
 
-  const enqueueFileIdsUpdate = useCallback(
+  // S13: separate Drive picker query forwarding `q` to the server so files outside the latest 500 can be found.
+  const trimmedSearch = driveSearch.trim();
+  const pickerFilesQuery = useApiQuery(
+    "listFiles",
+    { workspaceId, ...(trimmedSearch !== "" && { query: { q: trimmedSearch } }) },
+    { enabled: pickerOpen && canEdit },
+  );
+
+  const enqueueFileDelta = useCallback(
     (
-      origin: { issueId: string; issueNumber: number; projectId: string | null },
-      transform: (currentIds: readonly string[]) => string[] | null,
+      origin: { issueId: string; projectId: string | null; channelId: string | null },
+      body: Pick<IssuePatch, "addFileIds" | "removeFileIds">,
       toastMessage?: string,
     ) => {
       patchQueueRef.current = patchQueueRef.current.then(async () => {
+        const live = liveRef.current;
         if (
           !mountedRef.current ||
-          latestScopeRef.current.issueId !== origin.issueId ||
-          latestScopeRef.current.projectId !== origin.projectId
+          !live.canEdit ||
+          live.scopeBusy ||
+          live.issueId !== origin.issueId ||
+          live.projectId !== origin.projectId ||
+          live.channelId !== origin.channelId
         ) {
           return;
         }
-        let fresh: Issue;
         try {
-          fresh = await client.api.getIssueBySeq({ workspaceId, issueSeq: String(origin.issueNumber) });
-        } catch (error) {
-          if (mountedRef.current) {
-            setActionError(error);
-            outcome.failed(error);
-          }
-          return;
-        }
-        if (
-          !mountedRef.current ||
-          fresh.id !== origin.issueId ||
-          (fresh.projectId ?? null) !== origin.projectId ||
-          latestScopeRef.current.issueId !== origin.issueId ||
-          latestScopeRef.current.projectId !== origin.projectId
-        ) {
-          return;
-        }
-        queryClient.setQueryData(
-          queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(origin.issueNumber) }),
-          fresh,
-        );
-        const next = transform(fresh.files);
-        if (next === null) return;
-        try {
-          await onPatchFiles(next);
+          await onPatchFiles(body);
           if (mountedRef.current && toastMessage !== undefined) outcome.done(toastMessage);
         } catch (error) {
           if (mountedRef.current) setActionError(error);
         }
       });
     },
-    [client, onPatchFiles, outcome, queryClient, workspaceId],
+    [onPatchFiles, outcome],
   );
 
   const onUploadDone = useCallback(
-    (detail: FileDetail, _item: UploadItem) => {
-      setUploadedMap((current) =>
-        new Map(current).set(detail.id, { id: detail.id, title: detail.title, kind: detail.kind }),
-      );
+    (detail: FileDetail, item: UploadItem) => {
       void queryClient.invalidateQueries({
         queryKey: prefixKey(client, { method: "listFiles", args: { workspaceId } }),
       });
-      const origin = {
-        issueId: latestScopeRef.current.issueId,
-        issueNumber: issue.number,
-        projectId: latestScopeRef.current.projectId,
-      };
-      enqueueFileIdsUpdate(
-        origin,
-        (currentIds) => {
-          if (currentIds.includes(detail.id) || currentIds.length >= TASK_FILES_MAX) return null;
-          return [...currentIds, detail.id];
-        },
+      const live = liveRef.current;
+      if (!targetMatchesScope(item.target, live)) {
+        if (mountedRef.current) setScopeNotice(t("attachments.scopeChanged"));
+        return;
+      }
+      if (!live.canEdit || live.scopeBusy) return;
+      setUploadedMap((current) =>
+        new Map(current).set(detail.id, { id: detail.id, title: detail.title, kind: detail.kind }),
+      );
+      enqueueFileDelta(
+        { issueId: live.issueId, projectId: live.projectId, channelId: live.channelId },
+        { addFileIds: [detail.id] },
         t("attachments.attached", { name: detail.title }),
       );
     },
-    [client, enqueueFileIdsUpdate, issue.number, queryClient, t, workspaceId],
+    [client, enqueueFileDelta, queryClient, t, workspaceId],
   );
 
   const uploads = useUploadQueue(workspaceId, onUploadDone);
+
+  // S3: pause active/queued uploads whenever write permission drops or is revalidating.
+  useEffect(() => {
+    if (canEdit) return;
+    for (const item of uploads.items) {
+      if (item.state === "queued" || item.state === "sending") {
+        uploads.pause(item.id);
+      }
+    }
+  }, [canEdit, uploads.items, uploads.pause]);
+
+  // S2: discard/cancel uploads bound to a stale task scope when projectId/channelId or task changes.
+  useEffect(() => {
+    const scope = { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId };
+    let droppedForCurrentIssue = false;
+    for (const item of uploads.items) {
+      if (!targetMatchesScope(item.target, scope)) {
+        if (item.target?.issueId === issue.id && item.state !== "done") {
+          droppedForCurrentIssue = true;
+        }
+        uploads.cancel(item.id);
+      }
+    }
+    if (droppedForCurrentIssue) {
+      setScopeNotice(t("attachments.scopeChanged"));
+    }
+  }, [issue.id, t, taskChannelId, taskProjectId, uploads.cancel, uploads.items]);
+
   const activeUploads = uploads.items.filter((item) => item.state !== "done");
   const atLimit = issue.files.length >= TASK_FILES_MAX;
 
   const startUpload = (files: readonly File[]) => {
-    if (!canEdit || atLimit || files.length === 0) return;
+    if (!canEdit || scopeBusy || atLimit || files.length === 0) return;
     setActionError(null);
+    setScopeNotice(null);
     const room = Math.max(0, TASK_FILES_MAX - issue.files.length);
     const taken = files.slice(0, room);
     if (taken.length === 0) return;
     uploads.add(taken, {
-      ...(issue.projectId != null && { projectId: issue.projectId }),
-      ...(issue.channelId !== null && { channelId: issue.channelId }),
+      issueId: issue.id,
+      ...(taskProjectId !== null && { projectId: taskProjectId }),
+      ...(taskChannelId !== null && { channelId: taskChannelId }),
     });
   };
 
-  const attachExisting = (file: DriveFile) => {
-    if (!canEdit || busy || atLimit) return;
+  const retryUpload = (item: UploadItem) => {
+    const live = liveRef.current;
+    if (!live.canEdit || live.scopeBusy) return;
+    if (!targetMatchesScope(item.target, live)) {
+      uploads.cancel(item.id);
+      setScopeNotice(t("attachments.scopeChanged"));
+      return;
+    }
     setActionError(null);
-    enqueueFileIdsUpdate(
-      { issueId: issue.id, issueNumber: issue.number, projectId: issue.projectId ?? null },
-      (currentIds) => {
-        if (currentIds.includes(file.id) || currentIds.length >= TASK_FILES_MAX) return null;
-        return [...currentIds, file.id];
-      },
+    setScopeNotice(null);
+    uploads.resume(item.id);
+  };
+
+  const attachExisting = (file: DriveFile) => {
+    if (!canEdit || busy || scopeBusy || atLimit) return;
+    setActionError(null);
+    setScopeNotice(null);
+    enqueueFileDelta(
+      { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId },
+      { addFileIds: [file.id] },
       t("attachments.attached", { name: file.title }),
     );
     setPickerOpen(false);
@@ -287,25 +325,28 @@ export function TaskAttachments({
   };
 
   const unlinkFile = (fileId: string) => {
-    if (!canEdit || busy) return;
+    if (!canEdit || busy || scopeBusy) return;
     setActionError(null);
-    enqueueFileIdsUpdate(
-      { issueId: issue.id, issueNumber: issue.number, projectId: issue.projectId ?? null },
-      (currentIds) => {
-        const next = currentIds.filter((id) => id !== fileId);
-        return next.length === currentIds.length ? null : next;
-      },
+    setScopeNotice(null);
+    enqueueFileDelta(
+      { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId },
+      { removeFileIds: [fileId] },
       t("attachments.unlinked"),
     );
   };
 
   const attachedSet = useMemo(() => new Set(issue.files), [issue.files]);
+  // S4: hide Drive files whose projectId or channelId conflicts with the current task scope.
   const pickableFiles = useMemo(() => {
-    const needle = driveSearch.trim().toLowerCase();
-    return allFiles.filter(
-      (file) => !attachedSet.has(file.id) && (needle === "" || file.title.toLowerCase().includes(needle)),
-    );
-  }, [allFiles, attachedSet, driveSearch]);
+    const needle = trimmedSearch.toLowerCase();
+    return (pickerFilesQuery.data ?? []).filter((file) => {
+      if (attachedSet.has(file.id)) return false;
+      const fileProjectId = file.projectId ?? null;
+      if (fileProjectId !== null && fileProjectId !== taskProjectId) return false;
+      if (file.channelId !== null && file.channelId !== taskChannelId) return false;
+      return needle === "" || file.title.toLowerCase().includes(needle);
+    });
+  }, [attachedSet, pickerFilesQuery.data, taskChannelId, taskProjectId, trimmedSearch]);
 
   return (
     <Part label={t("attachments.title")}>
@@ -313,6 +354,11 @@ export function TaskAttachments({
         {actionError !== null && (
           <Callout tone="danger" role="alert">
             {describe(actionError)}
+          </Callout>
+        )}
+        {scopeNotice !== null && (
+          <Callout tone="warning" role="status">
+            {scopeNotice}
           </Callout>
         )}
         {atLimit && canEdit && (
@@ -346,7 +392,7 @@ export function TaskAttachments({
                       variant="ghost"
                       icon={<X size={14} />}
                       aria-label={t("attachments.unlink", { name: file.title })}
-                      disabled={busy}
+                      disabled={busy || scopeBusy}
                       onClick={() => unlinkFile(file.id)}
                     />
                   ) : undefined
@@ -364,7 +410,7 @@ export function TaskAttachments({
                 hidden
                 aria-label={t("attachments.upload")}
                 data-testid="task-attachments-upload"
-                disabled={atLimit}
+                disabled={busy || scopeBusy || atLimit}
                 onChange={(event) => {
                   const picked = event.target.files ? [...event.target.files] : [];
                   event.target.value = "";
@@ -375,7 +421,7 @@ export function TaskAttachments({
                 size="sm"
                 variant="quiet"
                 icon={<Upload size={14} />}
-                disabled={busy || atLimit}
+                disabled={busy || scopeBusy || atLimit}
                 onClick={() => fileInputRef.current?.click()}
               >
                 {t("attachments.upload")}
@@ -384,7 +430,10 @@ export function TaskAttachments({
                 open={pickerOpen}
                 onOpenChange={(next) => {
                   setPickerOpen(next);
-                  if (next) setActionError(null);
+                  if (next) {
+                    setActionError(null);
+                    setScopeNotice(null);
+                  }
                 }}
               >
                 <PopoverTrigger asChild>
@@ -392,7 +441,7 @@ export function TaskAttachments({
                     size="sm"
                     variant="quiet"
                     icon={<FolderOpen size={14} />}
-                    disabled={busy || atLimit}
+                    disabled={busy || scopeBusy || atLimit}
                   >
                     {t("attachments.pickDrive")}
                   </Button>
@@ -410,13 +459,13 @@ export function TaskAttachments({
                       value={driveSearch}
                       onChange={(event) => setDriveSearch(event.target.value)}
                     />
-                    {filesQuery.isPending ? (
+                    {pickerFilesQuery.isPending ? (
                       <PartLoading />
-                    ) : filesQuery.isError && filesQuery.data === undefined ? (
+                    ) : pickerFilesQuery.isError ? (
                       <PartError
                         title={t("attachments.driveFailed")}
-                        error={filesQuery.error}
-                        onRetry={() => void filesQuery.refetch()}
+                        error={pickerFilesQuery.error}
+                        onRetry={() => void pickerFilesQuery.refetch()}
                       />
                     ) : pickableFiles.length === 0 ? (
                       <p className="work-tags__quiet">{t("attachments.driveEmpty")}</p>
@@ -447,14 +496,23 @@ export function TaskAttachments({
           <ul className="work-attachments__uploads" aria-label={t("attachments.upload")}>
             {activeUploads.map((item) => {
               const failed = item.state === "failed" || item.state === "tooBig";
+              const canRetry =
+                (item.state === "failed" || item.state === "paused") &&
+                targetMatchesScope(item.target, {
+                  issueId: issue.id,
+                  projectId: taskProjectId,
+                  channelId: taskChannelId,
+                });
               const statusText =
                 item.state === "tooBig"
                   ? t("attachments.tooBig")
-                  : item.state === "failed"
-                    ? item.error !== undefined
-                      ? describe(item.error)
-                      : t("attachments.uploadFailed")
-                    : t("attachments.uploading");
+                  : item.state === "paused"
+                    ? t("attachments.paused")
+                    : item.state === "failed"
+                      ? item.error !== undefined
+                        ? describe(item.error)
+                        : t("attachments.uploadFailed")
+                      : t("attachments.uploading");
               return (
                 <li key={item.id} className="work-attachments__upload-item">
                   <span className="work-attachments__upload-name">{item.file.name}</span>
@@ -466,13 +524,14 @@ export function TaskAttachments({
                   >
                     {statusText}
                   </span>
-                  {item.state === "failed" && (
+                  {canRetry && (
                     <Button
                       size="sm"
                       variant="ghost"
                       icon={<RotateCw size={14} />}
                       aria-label={t("attachments.retry", { name: item.file.name })}
-                      onClick={() => uploads.resume(item.id)}
+                      disabled={!canEdit || scopeBusy}
+                      onClick={() => retryUpload(item)}
                     />
                   )}
                   <Button

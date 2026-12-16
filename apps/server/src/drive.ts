@@ -10,11 +10,12 @@ import { z } from "zod";
 import { agentChannelsSql, canReadChannel, readableChannelsSql } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { extractable } from "./drive-extract";
-import { forbidden, HttpError, notFound } from "./http";
+import { conflict, forbidden, HttpError, notFound } from "./http";
 import { confirmBlobs, discardBlob } from "./integrations/storage";
 import { reindex, unindex } from "./search-index";
 import {
   allowsProjectAction,
+  assertTaskAccess,
   issueAudience,
   projectAccess,
   resolveProjectAccess,
@@ -22,7 +23,7 @@ import {
   writableProjectIds,
 } from "./work-access";
 
-const { files, fileVersions, uploadSessions, projects } = schema;
+const { files, fileVersions, issues, uploadSessions, projects } = schema;
 export type FileRow = typeof files.$inferSelect;
 export type FileVersionRow = typeof fileVersions.$inferSelect;
 
@@ -436,6 +437,118 @@ async function finishUpload(tx: Db, claim: UploadClaim | undefined, row: FileRow
   if (!done) throw new HttpError(409, "upload.completing", "This upload is already finishing");
 }
 
+class IssueScopeLockRetryError extends Error {
+  constructor(readonly projectIds: string[]) {
+    super("issue_scope_lock_retry");
+  }
+}
+
+function viewerOfActor(workspaceId: string, actor: ActorRef) {
+  return actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
+}
+
+/**
+ * Fast read-only precheck for `issueId` uploads before touching staging disk or blob storage.
+ * The authoritative check runs under `projects FOR SHARE -> issues FOR SHARE` inside `runWithLockedIssueUploadScope`.
+ */
+export async function assertIssueUploadScope(
+  db: Db,
+  workspaceId: string,
+  actor: ActorRef,
+  issueId: string,
+  expected: { projectId: string | null; channelId: string | null },
+): Promise<void> {
+  const [issue] = await db
+    .select()
+    .from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.workspaceId, workspaceId)));
+  if (!issue) throw notFound("Issue not found");
+  await assertTaskAccess(db, viewerOfActor(workspaceId, actor), issue, "comment");
+  if ((issue.projectId ?? null) !== expected.projectId || (issue.channelId ?? null) !== expected.channelId) {
+    throw conflict("issue.scope_changed", "This task changed project or channel; retry your upload");
+  }
+}
+
+/**
+ * Runs a Drive write transaction under the canonical lock order:
+ * `projects (asc id FOR SHARE)` -> `issues (FOR SHARE)` (when `issueId` is provided) -> caller writes.
+ * Retries cleanly if the issue moved to another project between probing and acquiring locks.
+ */
+export async function runWithLockedUploadScope<T>(
+  db: Db,
+  workspaceId: string,
+  actor: ActorRef,
+  scope: { issueId?: string | null; projectId?: string | null; channelId?: string | null },
+  run: (tx: DriveTx) => Promise<T>,
+): Promise<T> {
+  const expectedProjectId = scope.projectId ?? null;
+  const expectedChannelId = scope.channelId ?? null;
+  const issueId = scope.issueId;
+  if (!issueId) {
+    return db.transaction(async (tx) => {
+      if (expectedProjectId) {
+        await requireLockedProjectComment(tx, workspaceId, actor, expectedProjectId);
+      }
+      return run(tx);
+    });
+  }
+  let hintProjectIds: string[] = expectedProjectId ? [expectedProjectId] : [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [probe] = await db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, workspaceId)));
+    const lockIds = [
+      ...new Set([
+        ...hintProjectIds,
+        ...(expectedProjectId ? [expectedProjectId] : []),
+        ...(probe?.projectId ? [probe.projectId] : []),
+      ]),
+    ].sort();
+    try {
+      return await db.transaction(async (tx) => {
+        if (lockIds.length > 0) {
+          await tx
+            .select({ id: projects.id })
+            .from(projects)
+            .where(and(eq(projects.workspaceId, workspaceId), inArray(projects.id, lockIds)))
+            .orderBy(asc(projects.id))
+            .for("share");
+        }
+        const lockedSet = new Set(lockIds);
+        const [issue] = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.workspaceId, workspaceId)))
+          .for("share");
+        if (!issue) throw notFound("Issue not found");
+        if (issue.projectId && !lockedSet.has(issue.projectId)) {
+          throw new IssueScopeLockRetryError([...lockedSet, issue.projectId]);
+        }
+        const txDb = tx as unknown as Db;
+        await assertTaskAccess(txDb, viewerOfActor(workspaceId, actor), issue, "comment");
+        if (
+          (issue.projectId ?? null) !== expectedProjectId ||
+          (issue.channelId ?? null) !== expectedChannelId
+        ) {
+          throw conflict("issue.scope_changed", "This task changed project or channel; retry your upload");
+        }
+        if (expectedProjectId) {
+          await requireLockedProjectComment(tx, workspaceId, actor, expectedProjectId);
+        }
+        return run(tx);
+      });
+    } catch (err) {
+      if (err instanceof IssueScopeLockRetryError) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw conflict("issue.scope_changed", "This task changed project or channel; retry your upload");
+}
+
 interface NewFile {
   upload?: UploadClaim;
   /**
@@ -449,6 +562,7 @@ interface NewFile {
   channelId?: string | null;
   threadId?: string | null;
   projectId?: string | null;
+  issueId?: string | null;
   note?: string | null;
 }
 
@@ -463,47 +577,60 @@ export async function createFile(
   const kind = "file" in input ? "file" : input.content.kind;
   const key = "file" in input ? blobKey(input.workspaceId, id, 1) : null;
   const file = "file" in input ? await prepareFile(input.file) : null;
+  if (input.issueId) {
+    await assertIssueUploadScope(db, input.workspaceId, input.author, input.issueId, {
+      projectId: input.projectId ?? null,
+      channelId: input.channelId ?? null,
+    });
+  }
   if (file) await assertDriveQuota(db, deps, input.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
-    db.transaction(async (tx) => {
-      if (input.projectId) {
-        await requireLockedProjectComment(tx, input.workspaceId, input.author, input.projectId);
-      }
-      if (file) await assertDriveQuota(tx, deps, input.workspaceId, file.size, true);
-      await confirmBlobs(tx, [key]);
-      const [row] = await tx
-        .insert(files)
-        .values({
-          id,
-          workspaceId: input.workspaceId,
-          title: input.title,
-          kind,
-          version: 1,
-          createdBy: input.author,
-          updatedBy: input.author,
-          channelId: input.channelId ?? null,
-          threadId: input.threadId ?? null,
-          projectId: input.projectId ?? null,
-          createdAt: at,
-          updatedAt: at,
-        })
-        .returning();
-      const [version] = await tx
-        .insert(fileVersions)
-        .values({
-          fileId: id,
-          version: 1,
-          author: input.author,
-          note: input.note ?? null,
-          createdAt: at,
-          ...versionData(deps, input, file, key),
-        })
-        .returning();
-      if (!row || !version) throw new Error("file insert failed");
-      await finishUpload(tx, input.upload, row, version);
-      await input.inTx?.(tx, row);
-      return { row, version };
-    }),
+    runWithLockedUploadScope(
+      db,
+      input.workspaceId,
+      input.author,
+      {
+        issueId: input.issueId ?? null,
+        projectId: input.projectId ?? null,
+        channelId: input.channelId ?? null,
+      },
+      async (tx) => {
+        if (file) await assertDriveQuota(tx, deps, input.workspaceId, file.size, true);
+        await confirmBlobs(tx, [key]);
+        const [row] = await tx
+          .insert(files)
+          .values({
+            id,
+            workspaceId: input.workspaceId,
+            title: input.title,
+            kind,
+            version: 1,
+            createdBy: input.author,
+            updatedBy: input.author,
+            channelId: input.channelId ?? null,
+            threadId: input.threadId ?? null,
+            projectId: input.projectId ?? null,
+            createdAt: at,
+            updatedAt: at,
+          })
+          .returning();
+        const [version] = await tx
+          .insert(fileVersions)
+          .values({
+            fileId: id,
+            version: 1,
+            author: input.author,
+            note: input.note ?? null,
+            createdAt: at,
+            ...versionData(deps, input, file, key),
+          })
+          .returning();
+        if (!row || !version) throw new Error("file insert failed");
+        await finishUpload(tx, input.upload, row, version);
+        await input.inTx?.(tx, row);
+        return { row, version };
+      },
+    ),
   );
   await reindex(deps, { kind: "file", id: result.row.id });
   await publishFile(deps, "file.created", result.row);

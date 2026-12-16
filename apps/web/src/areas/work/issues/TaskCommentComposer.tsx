@@ -13,10 +13,11 @@ import type {
 } from "@vanr/contract";
 import { Button, Callout, Textarea } from "@vanr/ui";
 import { ArrowUp, BookOpen, Paperclip, RotateCw, User, X } from "lucide-react";
-import { type KeyboardEvent, useCallback, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRuntime } from "../../../app/context.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useDraft } from "../../../session/react.tsx";
-import { type UploadItem, useUploadQueue } from "../../files/drive/upload-queue.ts";
+import { type UploadItem, type UploadTarget, useUploadQueue } from "../../files/drive/upload-queue.ts";
 import { type Actors, COMMENT_MAX, useOutcome } from "./shared.tsx";
 
 export const COMMENT_FILES_MAX = 10;
@@ -68,28 +69,44 @@ function removeTrigger(text: string, trigger: Trigger): { nextText: string; next
   return { nextText: `${before}${after}`, nextCaret: before.length };
 }
 
+function targetMatchesScope(
+  target: UploadTarget | undefined,
+  scope: { issueId: string; projectId: string | null; channelId: string | null },
+): boolean {
+  if (target === undefined) return false;
+  return (
+    target.issueId === scope.issueId &&
+    (target.projectId ?? null) === scope.projectId &&
+    (target.channelId ?? null) === scope.channelId
+  );
+}
+
 export function TaskCommentComposer({
   workspaceId,
   issue,
   projectVisibility,
   actors,
   canComment,
+  scopeBusy,
 }: {
   workspaceId: string;
   issue: Issue;
   projectVisibility: ProjectVisibility | null;
   actors: Actors;
   canComment: boolean;
+  scopeBusy: boolean;
 }) {
   const t = useMessages("work");
   const outcome = useOutcome();
   const client = useVanrClient();
   const queryClient = useQueryClient();
+  const { drafts } = useRuntime();
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [text, setText, discard] = useDraft(`work.issue-comment.${issue.id}`);
+  const draftId = `work.issue-comment.${issue.id}`;
+  const [text, setText] = useDraft(draftId);
   const [caret, setCaret] = useState(text.length);
   const [dismissedAt, setDismissedAt] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -97,24 +114,94 @@ export function TaskCommentComposer({
   const [uploadedByItem, setUploadedByItem] = useState<ReadonlyMap<string, FileDetail>>(() => new Map());
   const [notice, setNotice] = useState<string | null>(null);
 
+  const taskProjectId = issue.projectId ?? null;
+  const taskChannelId = issue.channelId;
+  const mountedRef = useRef(true);
+  const liveRef = useRef({
+    canComment,
+    scopeBusy,
+    issueId: issue.id,
+    projectId: taskProjectId,
+    channelId: taskChannelId,
+    text,
+  });
+  liveRef.current = {
+    canComment,
+    scopeBusy,
+    issueId: issue.id,
+    projectId: taskProjectId,
+    channelId: taskChannelId,
+    text,
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const onUploadDone = useCallback(
     (detail: FileDetail, item: UploadItem) => {
-      setUploadedByItem((current) => new Map(current).set(item.id, detail));
       void queryClient.invalidateQueries({
         queryKey: prefixKey(client, { method: "listFiles", args: { workspaceId } }),
       });
+      if (!targetMatchesScope(item.target, liveRef.current)) {
+        if (mountedRef.current) setNotice(t("composer.scopeChanged"));
+        return;
+      }
+      setUploadedByItem((current) => new Map(current).set(item.id, detail));
     },
-    [client, queryClient, workspaceId],
+    [client, queryClient, t, workspaceId],
   );
 
   const uploads = useUploadQueue(workspaceId, onUploadDone);
+  const uploadsRef = useRef(uploads);
+  uploadsRef.current = uploads;
+
+  // S3: pause queued/sending uploads whenever write permission drops, keeping drafts & chips intact.
+  useEffect(() => {
+    if (canComment) return;
+    for (const item of uploads.items) {
+      if (item.state === "queued" || item.state === "sending") {
+        uploads.pause(item.id);
+      }
+    }
+  }, [canComment, uploads.items, uploads.pause]);
+
+  // S2: discard/cancel uploads bound to a stale task scope when projectId/channelId or task changes.
+  useEffect(() => {
+    const scope = { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId };
+    let droppedForCurrentIssue = false;
+    const droppedIds: string[] = [];
+    for (const item of uploads.items) {
+      if (!targetMatchesScope(item.target, scope)) {
+        if (item.target?.issueId === issue.id) droppedForCurrentIssue = true;
+        droppedIds.push(item.id);
+        uploads.cancel(item.id);
+      }
+    }
+    if (droppedIds.length > 0) {
+      setUploadedByItem((current) => {
+        const next = new Map(current);
+        for (const id of droppedIds) next.delete(id);
+        return next;
+      });
+    }
+    if (droppedForCurrentIssue) {
+      setNotice(t("composer.scopeChanged"));
+    }
+  }, [issue.id, t, taskChannelId, taskProjectId, uploads.cancel, uploads.items]);
+
   const uploading = uploads.items.some(
     (item) => item.state === "queued" || item.state === "sending" || item.state === "paused",
   );
   const readyFileIds = useMemo(() => {
+    const scope = { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId };
     const out: string[] = [];
     const seen = new Set<string>();
     for (const item of uploads.items) {
+      if (!targetMatchesScope(item.target, scope)) continue;
       const detail = uploadedByItem.get(item.id);
       if (detail !== undefined && !seen.has(detail.id)) {
         seen.add(detail.id);
@@ -122,7 +209,7 @@ export function TaskCommentComposer({
       }
     }
     return out;
-  }, [uploadedByItem, uploads.items]);
+  }, [issue.id, taskChannelId, taskProjectId, uploadedByItem, uploads.items]);
 
   const rawTrigger = canComment ? detectTrigger(text, caret) : null;
   const triggerKey =
@@ -220,11 +307,34 @@ export function TaskCommentComposer({
     setActiveIndex(0);
   }
 
+  // S12: clear stored draft at the hook-level `onSuccess` (which still runs after unmount A -> B -> A),
+  // matching the submitted issueId and text so newer drafts typed afterwards are never overwritten.
   const comment = useApiMutation("createIssueComment", {
-    invalidates: () => [
-      { method: "getIssueActivity", args: { workspaceId, issueId: issue.id } },
-      { method: "listIssueSessions", args: { workspaceId, issueId: issue.id } },
+    invalidates: (args) => [
+      { method: "getIssueActivity", args: { workspaceId: args.workspaceId, issueId: args.issueId } },
+      { method: "listIssueSessions", args: { workspaceId: args.workspaceId, issueId: args.issueId } },
     ],
+    onSuccess: (_created, args) => {
+      const submittedKey = `work.issue-comment.${args.issueId}`;
+      const stored = drafts.read(submittedKey);
+      if (stored === undefined || stored.trim() === args.body.text) {
+        drafts.remove(submittedKey);
+        if (
+          mountedRef.current &&
+          liveRef.current.issueId === args.issueId &&
+          liveRef.current.text.trim() === args.body.text
+        ) {
+          setText("");
+          setCaret(0);
+          setDismissedAt(null);
+          setPageRefs([]);
+          setUploadedByItem(new Map());
+          setNotice(null);
+          for (const item of uploadsRef.current.items) uploadsRef.current.cancel(item.id);
+        }
+      }
+      outcome.done(t("issue.commented"));
+    },
     onError: (error) => outcome.failed(error),
   });
 
@@ -296,7 +406,7 @@ export function TaskCommentComposer({
   };
 
   const addFiles = (files: readonly File[]) => {
-    if (!canComment || files.length === 0) return;
+    if (!canComment || scopeBusy || files.length === 0) return;
     const room = COMMENT_FILES_MAX - uploads.items.length;
     if (files.length > room) {
       setNotice(t("composer.filesLimit", { max: COMMENT_FILES_MAX }));
@@ -306,9 +416,22 @@ export function TaskCommentComposer({
     const taken = files.slice(0, Math.max(0, room));
     if (taken.length === 0) return;
     uploads.add(taken, {
-      ...(issue.projectId != null && { projectId: issue.projectId }),
-      ...(issue.channelId !== null && { channelId: issue.channelId }),
+      issueId: issue.id,
+      ...(taskProjectId !== null && { projectId: taskProjectId }),
+      ...(taskChannelId !== null && { channelId: taskChannelId }),
     });
+  };
+
+  const retryUpload = (item: UploadItem) => {
+    const live = liveRef.current;
+    if (!live.canComment || live.scopeBusy) return;
+    if (!targetMatchesScope(item.target, live)) {
+      removeUpload(item.id);
+      setNotice(t("composer.scopeChanged"));
+      return;
+    }
+    setNotice(null);
+    uploads.resume(item.id);
   };
 
   const removeUpload = (itemId: string) => {
@@ -322,8 +445,9 @@ export function TaskCommentComposer({
   };
 
   const send = () => {
+    const live = liveRef.current;
     const bodyText = text.trim();
-    if (!canComment || bodyText === "" || comment.isPending) return;
+    if (!live.canComment || live.scopeBusy || bodyText === "" || comment.isPending) return;
     if (uploading) {
       setNotice(t("composer.waitUploads"));
       return;
@@ -335,22 +459,7 @@ export function TaskCommentComposer({
         pageRefs: pageRefs.map(({ pageId, title }) => ({ pageId, title })),
       }),
     };
-    comment.mutate(
-      { workspaceId, issueId: issue.id, body },
-      {
-        onSuccess: () => {
-          setText("");
-          discard();
-          setCaret(0);
-          setDismissedAt(null);
-          setPageRefs([]);
-          setUploadedByItem(new Map());
-          setNotice(null);
-          for (const item of uploads.items) uploads.cancel(item.id);
-          outcome.done(t("issue.commented"));
-        },
-      },
-    );
+    comment.mutate({ workspaceId, issueId: issue.id, body });
   };
 
   const menuOpen = canComment && trigger !== null;
@@ -468,8 +577,15 @@ export function TaskCommentComposer({
               <ul className="work-composer__chips" aria-label={t("composer.attachments")}>
                 {uploads.items.map((item) => {
                   const failed = item.state === "failed" || item.state === "tooBig";
-                  const pending =
-                    item.state === "queued" || item.state === "sending" || item.state === "paused";
+                  const paused = item.state === "paused";
+                  const pending = item.state === "queued" || item.state === "sending";
+                  const canRetry =
+                    (item.state === "failed" || paused) &&
+                    targetMatchesScope(item.target, {
+                      issueId: issue.id,
+                      projectId: taskProjectId,
+                      channelId: taskChannelId,
+                    });
                   return (
                     <li
                       key={item.id}
@@ -478,13 +594,15 @@ export function TaskCommentComposer({
                       <Paperclip size={12} aria-hidden="true" />
                       <span>{item.file.name}</span>
                       {pending && <span>({t("composer.uploading")})</span>}
+                      {paused && <span>({t("composer.paused")})</span>}
                       {failed && <span>({t("composer.uploadFailed")})</span>}
-                      {item.state === "failed" && (
+                      {canRetry && (
                         <button
                           type="button"
                           className="work-composer__chip-btn"
                           aria-label={t("composer.retryUpload", { name: item.file.name })}
-                          onClick={() => uploads.resume(item.id)}
+                          disabled={!canComment || scopeBusy || comment.isPending}
+                          onClick={() => retryUpload(item)}
                         >
                           <RotateCw size={12} aria-hidden="true" />
                         </button>
@@ -539,7 +657,7 @@ export function TaskCommentComposer({
                   hidden
                   aria-label={t("composer.attachFile")}
                   data-testid="comment-attachments-upload"
-                  disabled={comment.isPending || uploads.items.length >= COMMENT_FILES_MAX}
+                  disabled={scopeBusy || comment.isPending || uploads.items.length >= COMMENT_FILES_MAX}
                   onChange={(event) => {
                     const picked = event.target.files ? [...event.target.files] : [];
                     event.target.value = "";
@@ -552,7 +670,7 @@ export function TaskCommentComposer({
                   variant="ghost"
                   icon={<Paperclip size={15} />}
                   aria-label={t("composer.attachFile")}
-                  disabled={comment.isPending || uploads.items.length >= COMMENT_FILES_MAX}
+                  disabled={scopeBusy || comment.isPending || uploads.items.length >= COMMENT_FILES_MAX}
                   onClick={() => fileInputRef.current?.click()}
                 />
               </>
@@ -565,7 +683,7 @@ export function TaskCommentComposer({
             type="submit"
             icon={<ArrowUp size={16} />}
             aria-label={t("issue.commentSend")}
-            disabled={!canComment || text.trim() === "" || uploading}
+            disabled={!canComment || scopeBusy || text.trim() === "" || uploading}
             loading={comment.isPending}
           />
         </div>

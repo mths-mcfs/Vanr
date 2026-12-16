@@ -26,6 +26,12 @@ export type FilesHost = {
   canSeeProject?: (scope: Scope, projectId: string) => boolean;
   /** Validates upload/write access to a project (404 invisible, 403 viewer, null allowed). */
   checkProjectUpload?: (scope: Scope, projectId: string) => FilesReply | null;
+  /** Validates that an issue exists, is writable, and matches `(projectId, channelId)` before uploading. */
+  checkIssueUploadScope?: (
+    scope: Scope,
+    issueId: string,
+    expected: { projectId: string | null; channelId: string | null },
+  ) => FilesReply | null;
   /** Whether a project is restricted (private/sector) so search omits its files' snippets. */
   isProjectRestricted?: (workspaceId: string, projectId: string) => boolean;
 };
@@ -521,6 +527,11 @@ export class FakeFiles {
         const fileName = text(params.fileName);
         if (size === undefined || fileName === undefined) return fail(400, "invalid_request", "Invalid body");
         const fileId = text(params.fileId) ?? null;
+        const issueId = text(params.issueId)?.trim() || null;
+        const channelId = text(params.channelId)?.trim() || null;
+        if (fileId !== null && issueId !== null) {
+          return fail(400, "invalid_request", "issueId cannot be combined with fileId");
+        }
         let projectId = text(params.projectId)?.trim() || null;
         if (fileId !== null) {
           const file = this.find(scope, fileId);
@@ -536,9 +547,15 @@ export class FakeFiles {
           if (count(params.parentVersion) !== file.versions.at(-1)?.version) {
             return fail(409, "file.version_conflict", "Someone saved a newer version");
           }
-        } else if (projectId && this.host.checkProjectUpload) {
-          const denied = this.host.checkProjectUpload(scope, projectId);
-          if (denied) return denied;
+        } else {
+          if (projectId && this.host.checkProjectUpload) {
+            const denied = this.host.checkProjectUpload(scope, projectId);
+            if (denied) return denied;
+          }
+          if (issueId && this.host.checkIssueUploadScope) {
+            const scopeErr = this.host.checkIssueUploadScope(scope, issueId, { projectId, channelId });
+            if (scopeErr) return scopeErr;
+          }
         }
         const upload: Upload = {
           workspaceId: scope.workspaceId,
@@ -549,7 +566,7 @@ export class FakeFiles {
           received: 0,
           contentType: text(params.contentType) ?? null,
           title: text(params.title)?.trim() || null,
-          channelId: text(params.channelId)?.trim() || null,
+          channelId,
           threadId: text(params.threadId)?.trim() || null,
           projectId,
           fileId,
@@ -684,9 +701,15 @@ export class FakeFiles {
         const projectIdField = raw.get("projectId");
         const projectId =
           typeof projectIdField === "string" && projectIdField.trim() ? projectIdField.trim() : null;
+        const issueIdField = raw.get("issueId");
+        const issueId = typeof issueIdField === "string" && issueIdField.trim() ? issueIdField.trim() : null;
         if (projectId && this.host.checkProjectUpload) {
           const denied = this.host.checkProjectUpload(scope, projectId);
           if (denied) return denied;
+        }
+        if (issueId && this.host.checkIssueUploadScope) {
+          const scopeErr = this.host.checkIssueUploadScope(scope, issueId, { projectId, channelId });
+          if (scopeErr) return scopeErr;
         }
         const now = this.host.now().toISOString();
         const isBoard = fileName.toLowerCase().endsWith(".excalidraw");

@@ -103,6 +103,7 @@ export function TaskLinksPanel({
   const [wikiSearch, setWikiSearch] = useState("");
   const [baseSearch, setBaseSearch] = useState("");
   const [selectedBaseId, setSelectedBaseId] = useState("");
+  const [selectedTableId, setSelectedTableId] = useState("");
   const [rowSearch, setRowSearch] = useState("");
   const [urlValue, setUrlValue] = useState("");
   const [urlLabel, setUrlLabel] = useState("");
@@ -185,13 +186,26 @@ export function TaskLinksPanel({
     { workspaceId, baseId: selectedBaseId },
     { enabled: canEdit && adding && kind === "base_row" && selectedBaseId !== "" },
   );
+  const availableTables = selectedBaseQuery.isError ? [] : (selectedBaseQuery.data?.tables ?? []);
   const selectedTable = useMemo(() => {
+    if (selectedBaseQuery.isError) return undefined;
     const base = selectedBaseQuery.data;
-    if (base === undefined) return undefined;
+    if (base === undefined || base.tables.length === 0) return undefined;
+    if (selectedTableId !== "") {
+      const picked = base.tables.find((table) => table.id === selectedTableId);
+      if (picked !== undefined) return picked;
+    }
     return base.tables.find((table) => table.id === base.tableId) ?? base.tables[0];
-  }, [selectedBaseQuery.data]);
+  }, [selectedBaseQuery.data, selectedBaseQuery.isError, selectedTableId]);
 
   const trimmedRowSearch = rowSearch.trim();
+  const rowsQueryEnabled =
+    canEdit &&
+    adding &&
+    kind === "base_row" &&
+    selectedBaseId !== "" &&
+    !selectedBaseQuery.isError &&
+    selectedTable !== undefined;
   const rowsQuery = useQuery({
     queryKey: queryKey(client, "createBaseTableQuery", {
       workspaceId,
@@ -199,7 +213,7 @@ export function TaskLinksPanel({
       tableId: selectedTable?.id ?? "",
       body: { ...(trimmedRowSearch !== "" && { search: trimmedRowSearch }), limit: 30 },
     }),
-    enabled: canEdit && adding && kind === "base_row" && selectedBaseId !== "" && selectedTable !== undefined,
+    enabled: rowsQueryEnabled,
     queryFn: ({ signal }) =>
       client.api.createBaseTableQuery(
         {
@@ -240,7 +254,7 @@ export function TaskLinksPanel({
     <Part label={t("links.title")}>
       {linksQuery.isPending ? (
         <PartLoading />
-      ) : linksQuery.isError && linksQuery.data === undefined ? (
+      ) : linksQuery.isError ? (
         <PartError
           title={t("links.failed")}
           error={linksQuery.error}
@@ -319,7 +333,7 @@ export function TaskLinksPanel({
                       />
                       {activeWikiQuery.isPending ? (
                         <PartLoading />
-                      ) : activeWikiQuery.isError && activeWikiQuery.data === undefined ? (
+                      ) : activeWikiQuery.isError ? (
                         <PartError
                           title={t("links.wikiFailed")}
                           error={activeWikiQuery.error}
@@ -361,7 +375,7 @@ export function TaskLinksPanel({
                       />
                       {basesQuery.isPending ? (
                         <PartLoading />
-                      ) : basesQuery.isError && basesQuery.data === undefined ? (
+                      ) : basesQuery.isError ? (
                         <PartError
                           title={t("links.baseFailed")}
                           error={basesQuery.error}
@@ -392,7 +406,7 @@ export function TaskLinksPanel({
                     <>
                       {basesQuery.isPending ? (
                         <PartLoading />
-                      ) : basesQuery.isError && basesQuery.data === undefined ? (
+                      ) : basesQuery.isError ? (
                         <PartError
                           title={t("links.baseFailed")}
                           error={basesQuery.error}
@@ -407,6 +421,7 @@ export function TaskLinksPanel({
                           disabled={createLink.isPending}
                           onValueChange={(next) => {
                             setSelectedBaseId(next);
+                            setSelectedTableId("");
                             setRowSearch("");
                           }}
                         >
@@ -417,68 +432,89 @@ export function TaskLinksPanel({
                           ))}
                         </Select>
                       )}
-                      {selectedBaseId !== "" && (
-                        <>
-                          <Input
-                            size="sm"
-                            aria-label={t("links.searchRow")}
-                            placeholder={t("links.searchRowPlaceholder")}
-                            value={rowSearch}
-                            disabled={createLink.isPending}
-                            onChange={(event) => setRowSearch(event.target.value)}
+                      {selectedBaseId !== "" &&
+                        (selectedBaseQuery.isPending ? (
+                          <PartLoading />
+                        ) : selectedBaseQuery.isError ? (
+                          <PartError
+                            title={t("links.rowFailed")}
+                            error={selectedBaseQuery.error}
+                            onRetry={() => void selectedBaseQuery.refetch()}
                           />
-                          {selectedBaseQuery.isPending || rowsQuery.isPending ? (
-                            <PartLoading />
-                          ) : selectedBaseQuery.isError ? (
-                            <PartError
-                              title={t("links.rowFailed")}
-                              error={selectedBaseQuery.error}
-                              onRetry={() => void selectedBaseQuery.refetch()}
+                        ) : availableTables.length === 0 || selectedTable === undefined ? (
+                          <p className="work-tags__quiet">{t("links.noTables")}</p>
+                        ) : (
+                          <>
+                            {availableTables.length > 1 && (
+                              <Select
+                                size="sm"
+                                aria-label={t("links.pickTable")}
+                                value={selectedTable.id}
+                                disabled={createLink.isPending}
+                                onValueChange={(next) => {
+                                  setSelectedTableId(next);
+                                  setRowSearch("");
+                                }}
+                              >
+                                {availableTables.map((table) => (
+                                  <SelectItem key={table.id} value={table.id}>
+                                    {table.name}
+                                  </SelectItem>
+                                ))}
+                              </Select>
+                            )}
+                            <Input
+                              size="sm"
+                              aria-label={t("links.searchRow")}
+                              placeholder={t("links.searchRowPlaceholder")}
+                              value={rowSearch}
+                              disabled={createLink.isPending}
+                              onChange={(event) => setRowSearch(event.target.value)}
                             />
-                          ) : rowsQuery.isError ? (
-                            <PartError
-                              title={t("links.rowFailed")}
-                              error={rowsQuery.error}
-                              onRetry={() => void rowsQuery.refetch()}
-                            />
-                          ) : (rowsQuery.data?.rows.length ?? 0) === 0 ? (
-                            <p className="work-tags__quiet">{t("links.rowEmpty")}</p>
-                          ) : (
-                            <ul className="work-links__results" aria-label={t("links.kind.base_row")}>
-                              {(rowsQuery.data?.rows ?? []).map((row) => {
-                                const rawTitle =
-                                  selectedTable !== undefined ? row.props[selectedTable.titlePropId] : "";
-                                const title =
-                                  typeof rawTitle === "string" && rawTitle.trim() !== ""
-                                    ? rawTitle.trim()
-                                    : t("links.untitledRow");
-                                return (
-                                  <li key={row.id}>
-                                    <button
-                                      type="button"
-                                      className="work-links__pick"
-                                      disabled={createLink.isPending || selectedTable === undefined}
-                                      onClick={() => {
-                                        if (selectedTable === undefined) return;
-                                        submitLink({
-                                          targetKind: "base_row",
-                                          targetId: row.id,
-                                          targetMeta: {
-                                            databaseId: selectedBaseId,
-                                            tableId: selectedTable.id,
-                                          },
-                                        });
-                                      }}
-                                    >
-                                      <span>{title}</span>
-                                    </button>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          )}
-                        </>
-                      )}
+                            {rowsQueryEnabled && rowsQuery.isLoading ? (
+                              <PartLoading />
+                            ) : rowsQuery.isError ? (
+                              <PartError
+                                title={t("links.rowFailed")}
+                                error={rowsQuery.error}
+                                onRetry={() => void rowsQuery.refetch()}
+                              />
+                            ) : (rowsQuery.data?.rows.length ?? 0) === 0 ? (
+                              <p className="work-tags__quiet">{t("links.rowEmpty")}</p>
+                            ) : (
+                              <ul className="work-links__results" aria-label={t("links.kind.base_row")}>
+                                {(rowsQuery.data?.rows ?? []).map((row) => {
+                                  const rawTitle = row.props[selectedTable.titlePropId];
+                                  const title =
+                                    typeof rawTitle === "string" && rawTitle.trim() !== ""
+                                      ? rawTitle.trim()
+                                      : t("links.untitledRow");
+                                  return (
+                                    <li key={row.id}>
+                                      <button
+                                        type="button"
+                                        className="work-links__pick"
+                                        disabled={createLink.isPending}
+                                        onClick={() => {
+                                          submitLink({
+                                            targetKind: "base_row",
+                                            targetId: row.id,
+                                            targetMeta: {
+                                              databaseId: selectedBaseId,
+                                              tableId: selectedTable.id,
+                                            },
+                                          });
+                                        }}
+                                      >
+                                        <span>{title}</span>
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </>
+                        ))}
                     </>
                   )}
 

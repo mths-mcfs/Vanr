@@ -569,7 +569,7 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
     });
     const publicPage = server.wiki.pages.find((p) => p.workspaceId === workspaceId && p.deletedAt === null);
     if (!publicPage) throw new Error("Expected seeded wiki page");
-    const publicPageId = publicPage.id ?? publicPage.slug;
+    const publicPageId = publicPage.id ?? `pg_${publicPage.slug}`;
 
     // S6: pre-dedupe limits on attachedFileIds (>10) and pageRefs (>20) even with duplicate entries
     await expect(
