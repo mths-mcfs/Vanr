@@ -205,6 +205,8 @@ export function ProjectListView({
   issuesLoading,
   issuesError,
   issuesSyncSeq,
+  issuesVariantSyncSeq,
+  issuesStaleFetching,
   issuesTruncation,
   onRetryIssues,
   state,
@@ -230,7 +232,11 @@ export function ProjectListView({
   // S2: keep confirmed PATCH results in a local overlay (never calling setQueriesData on listIssues,
   // which would erase listIssues's error state) and serialize PATCHes per issueId so out-of-order
   // responses can never overwrite newer confirmed fields.
-  const [confirmedIssues, setConfirmedIssues] = useState<ReadonlyMap<string, Issue>>(() => new Map());
+  const [confirmedIssues, setConfirmedIssues] = useState<
+    ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
+  >(() => new Map());
+  const latestSyncSeqRef = useRef(0);
+  latestSyncSeqRef.current = Math.max(latestSyncSeqRef.current, issuesSyncSeq, issuesVariantSyncSeq);
   const issuePatchQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingPatchCountsRef = useRef<Map<string, number>>(new Map());
   const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
@@ -247,40 +253,33 @@ export function ProjectListView({
   }, [project.id]);
 
   // S2: explicit sync lock engages on listIssues error and clears ONLY when a real successful
-  // listIssues fetch completes (`issuesError === null` and monotonic `issuesSyncSeq` advances).
+  // fetch of the active listIssues variant completes (`issuesError === null` and `issuesVariantSyncSeq` advances).
   useEffect(() => {
     if (issuesError !== null) {
-      setSyncLockSeq((current) => current ?? issuesSyncSeq);
-    } else if (syncLockSeq !== null && issuesSyncSeq > syncLockSeq) {
+      setSyncLockSeq((current) => current ?? issuesVariantSyncSeq);
+    } else if (syncLockSeq !== null && issuesVariantSyncSeq > syncLockSeq) {
       setSyncLockSeq(null);
     }
-  }, [issuesError, issuesSyncSeq, syncLockSeq]);
+  }, [issuesError, issuesVariantSyncSeq, syncLockSeq]);
 
-  // Drop confirmed overlay entries once a real successful listIssues fetch settles with no in-flight patches for them.
-  useEffect(() => {
-    if (issuesError !== null || issuesSyncSeq === 0) return;
-    setConfirmedIssues((current) => {
-      if (current.size === 0) return current;
-      const next = new Map<string, Issue>();
-      for (const [id, issue] of current) {
-        if ((pendingPatchCountsRef.current.get(id) ?? 0) > 0) next.set(id, issue);
-      }
-      return next.size === current.size ? current : next;
-    });
-  }, [issuesError, issuesSyncSeq]);
+  const resolveIssue = useCallback(
+    (issue: Issue): Issue => {
+      const entry = confirmedIssues.get(issue.id);
+      if (entry === undefined) return issue;
+      const inFlight = (pendingPatchCountsRef.current.get(issue.id) ?? 0) > 0;
+      return inFlight || issuesVariantSyncSeq <= entry.confirmedAfterSeq ? entry.issue : issue;
+    },
+    [confirmedIssues, issuesVariantSyncSeq],
+  );
 
   const effectiveAllProjectIssues = useMemo(
-    () =>
-      confirmedIssues.size === 0
-        ? allProjectIssues
-        : allProjectIssues.map((issue) => confirmedIssues.get(issue.id) ?? issue),
-    [allProjectIssues, confirmedIssues],
+    () => (confirmedIssues.size === 0 ? allProjectIssues : allProjectIssues.map(resolveIssue)),
+    [allProjectIssues, confirmedIssues.size, resolveIssue],
   );
 
   const effectiveIssues = useMemo(
-    () =>
-      confirmedIssues.size === 0 ? issues : issues.map((issue) => confirmedIssues.get(issue.id) ?? issue),
-    [confirmedIssues, issues],
+    () => (confirmedIssues.size === 0 ? issues : issues.map(resolveIssue)),
+    [confirmedIssues.size, issues, resolveIssue],
   );
 
   // S1: intersect selection with current project & includeArchived scope (`allProjectIssues`),
@@ -339,9 +338,10 @@ export function ProjectListView({
   // Instead store the confirmed response in `confirmedIssues` and invalidate queries afterward.
   const updateIssue = useApiMutation("updateIssue", {
     onSuccess: (updated) => {
+      const confirmedAfterSeq = latestSyncSeqRef.current;
       setConfirmedIssues((current) => {
         const next = new Map(current);
-        next.set(updated.id, updated);
+        next.set(updated.id, { issue: updated, confirmedAfterSeq });
         return next;
       });
       queryClient.setQueryData(
@@ -396,8 +396,9 @@ export function ProjectListView({
     [updateIssue, workspaceId],
   );
 
-  // S2: block stale writes when listIssues sync failed until a real listIssues read succeeds.
-  const syncLocked = issuesError !== null || syncLockSeq !== null;
+  // S2: block stale writes when listIssues sync failed or when a stale listIssues variant
+  // (e.g. toggling includeArchived) is refreshing its cached data.
+  const syncLocked = issuesError !== null || syncLockSeq !== null || issuesStaleFetching;
   const effectiveCanEdit = canEdit && !syncLocked;
 
   const defaultColumnId = useMemo(

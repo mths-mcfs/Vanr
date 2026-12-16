@@ -108,6 +108,8 @@ export type ProjectViewProps = {
   readonly issuesLoading: boolean;
   readonly issuesError: unknown;
   readonly issuesSyncSeq: number;
+  readonly issuesVariantSyncSeq: number;
+  readonly issuesStaleFetching: boolean;
   readonly issuesTruncation: ProjectTasksTruncation;
   readonly onRetryIssues: () => void;
   readonly state: ProjectQueryState;
@@ -137,6 +139,7 @@ export type ProjectShellSlots = {
     project: Project;
     leavingPrivate?: boolean;
     onLeavingPrivateChange?: (leaving: boolean) => void;
+    writeLocked?: boolean;
   }>;
   /** Toolbar mounted between the view switcher and the active view. */
   readonly toolbar?: ComponentType<ProjectViewProps>;
@@ -188,6 +191,17 @@ function MissingProject({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+const REVOKED_PROJECTS = new WeakMap<object, Map<string, number>>();
+
+function revokedProjectsFor(queryClient: object): Map<string, number> {
+  let map = REVOKED_PROJECTS.get(queryClient);
+  if (map === undefined) {
+    map = new Map<string, number>();
+    REVOKED_PROJECTS.set(queryClient, map);
+  }
+  return map;
+}
+
 export function ProjectShell({
   workspaceId,
   projectId,
@@ -209,36 +223,46 @@ export function ProjectShell({
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [leavingPrivate, setLeavingPrivate] = useState(false);
 
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
+
   const project = useApiQuery("getProject", { workspaceId, projectId });
   useInvalidateOn("issue.created", { method: "getProject", args: { workspaceId, projectId } });
   useInvalidateOn("issue.updated", { method: "getProject", args: { workspaceId, projectId } });
 
-  // S3: track 403/404 revocation across subsequent revalidation errors so a later 5xx never
-  // resurrects cached project data, while transient 5xx/network revalidation errors on a loaded
-  // project keep the tree mounted in read-only mode so open drafts survive Retry.
-  const revokedRef = useRef(false);
-  const scopeKeyRef = useRef(`${workspaceId}/${projectId}`);
+  // S3: track 403/404 revocation on the QueryClient (surviving unmount/remount across navigation)
+  // keyed to the cached `dataUpdatedAt`, so navigating away and returning during a subsequent 5xx
+  // never resurrects revoked cached project data, while transient 5xx on a valid loaded project
+  // keeps the tree mounted in read-only mode so open drafts survive Retry.
   const currentScopeKey = `${workspaceId}/${projectId}`;
-  if (scopeKeyRef.current !== currentScopeKey) {
-    scopeKeyRef.current = currentScopeKey;
-    revokedRef.current = false;
-  }
+  const revokedMap = revokedProjectsFor(queryClient);
 
   const missing =
     project.isError &&
     isApiError(project.error) &&
     (project.error.status === 404 || project.error.status === 403);
   if (missing) {
-    revokedRef.current = true;
-  } else if (project.isSuccess && !project.isError && project.data !== undefined) {
-    revokedRef.current = false;
+    revokedMap.set(currentScopeKey, project.dataUpdatedAt);
+  } else {
+    const revokedAt = revokedMap.get(currentScopeKey);
+    if (
+      revokedAt !== undefined &&
+      project.isSuccess &&
+      !project.isError &&
+      !project.isFetching &&
+      project.data !== undefined &&
+      project.dataUpdatedAt > revokedAt
+    ) {
+      revokedMap.delete(currentScopeKey);
+    }
   }
+  const revoked = missing || revokedMap.has(currentScopeKey);
 
   const transientProjectError =
-    project.isError && !missing && !revokedRef.current && project.data !== undefined ? project.error : null;
+    project.isError && !missing && !revoked && project.data !== undefined ? project.error : null;
   const ready =
     !missing &&
-    !revokedRef.current &&
+    !revoked &&
     project.data !== undefined &&
     (!project.isError || transientProjectError !== null);
   useDocumentTitle(ready ? project.data.name : shell("route.project"));
@@ -270,19 +294,41 @@ export function ProjectShell({
     placeholderData: (previous) => previous,
   });
 
-  // S2: monotonic counter incremented ONLY when a real (non-manual) listIssues fetch resolves cleanly.
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
+  // S2: monotonic counter incremented ONLY when a real (non-manual) listIssues fetch resolves cleanly,
+  // tracked globally and per listIssues query variant (normal vs includeArchived).
+  const globalSyncSeqRef = useRef(0);
+  const variantSyncMapRef = useRef(new Map<string, number>());
   const [issuesSyncSeq, setIssuesSyncSeq] = useState(0);
+  const normalIssuesHash = useMemo(
+    () => hashKey(queryKey(client, "listIssues", { workspaceId, query: { projectId } })),
+    [client, projectId, workspaceId],
+  );
+  const archivedIssuesHash = useMemo(
+    () =>
+      hashKey(
+        queryKey(client, "listIssues", {
+          workspaceId,
+          query: { projectId, includeArchived: true },
+        }),
+      ),
+    [client, projectId, workspaceId],
+  );
+  const currentIssuesHash = showArchived ? archivedIssuesHash : normalIssuesHash;
   useEffect(() => {
-    const targetHash = hashKey(queryKey(client, "listIssues", issuesArgs));
     return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated" || event.query.queryHash !== targetHash) return;
+      if (event.type !== "updated") return;
+      const hash = event.query.queryHash;
+      if (hash !== normalIssuesHash && hash !== archivedIssuesHash) return;
       if (event.action.type === "success" && event.action.manual !== true) {
-        setIssuesSyncSeq((n) => n + 1);
+        globalSyncSeqRef.current += 1;
+        variantSyncMapRef.current.set(hash, globalSyncSeqRef.current);
+        setIssuesSyncSeq(globalSyncSeqRef.current);
       }
     });
-  }, [client, issuesArgs, queryClient]);
+  }, [archivedIssuesHash, normalIssuesHash, queryClient]);
+  const issuesVariantSyncSeq = variantSyncMapRef.current.get(currentIssuesHash) ?? 0;
+  const issuesStaleFetching =
+    issuesQuery.isFetching && (issuesQuery.isStale || issuesQuery.isPlaceholderData);
 
   const allProjectIssues = useMemo(
     () =>
@@ -477,13 +523,13 @@ export function ProjectShell({
     );
   }
   if (missing) return <MissingProject workspaceId={workspaceId} />;
-  if (project.isError && transientProjectError === null) {
+  if (revoked || (project.isError && transientProjectError === null)) {
     return (
       <>
         <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
         <ScreenError
           title={t("project.failed")}
-          error={project.error}
+          error={project.isError ? project.error : new Error("Project access revoked")}
           onRetry={() => void project.refetch()}
           namespace="work"
         />
@@ -530,6 +576,8 @@ export function ProjectShell({
     issuesLoading: issuesQuery.isPending,
     issuesError: issuesQuery.isError ? issuesQuery.error : null,
     issuesSyncSeq,
+    issuesVariantSyncSeq,
+    issuesStaleFetching,
     issuesTruncation,
     onRetryIssues: () => void issuesQuery.refetch(),
     state,
@@ -576,6 +624,12 @@ export function ProjectShell({
                 project={data}
                 leavingPrivate={leavingPrivate}
                 onLeavingPrivateChange={setLeavingPrivate}
+                writeLocked={
+                  !ready ||
+                  !meReady ||
+                  !projectFresh ||
+                  (data.visibility === "private" && (leavingPrivate || !privateMembersFresh))
+                }
               />
             }
           />
@@ -658,11 +712,13 @@ export function DefaultProjectHeaderActions({
   project,
   leavingPrivate: controlledLeaving,
   onLeavingPrivateChange,
+  writeLocked = false,
 }: {
   workspaceId: string;
   project: Project;
   leavingPrivate?: boolean;
   onLeavingPrivateChange?: (leaving: boolean) => void;
+  writeLocked?: boolean;
 }) {
   const t = useMessages("work");
   const isAdmin = useConfigures(workspaceId);
@@ -698,7 +754,9 @@ export function DefaultProjectHeaderActions({
     project.visibility !== "private" ||
     (members.data?.some((member) => member.userId === myId && member.role === "manager") ?? false);
 
-  if (!canManage) return null;
+  if (!canManage && dialog === null) return null;
+
+  const actionsDisabled = writeLocked || !canManage;
 
   return (
     <div className="project-head__actions">
@@ -706,8 +764,11 @@ export function DefaultProjectHeaderActions({
         ref={statusesTrigger}
         variant="secondary"
         size="sm"
+        disabled={actionsDisabled}
         icon={<Icon icon={SlidersHorizontal} size="sm" />}
-        onClick={() => setDialog("statuses")}
+        onClick={() => {
+          if (!actionsDisabled) setDialog("statuses");
+        }}
       >
         {t("project.statuses.action")}
       </Button>
@@ -715,8 +776,11 @@ export function DefaultProjectHeaderActions({
         ref={settingsTrigger}
         variant="secondary"
         size="sm"
+        disabled={actionsDisabled}
         icon={<Icon icon={Settings} size="sm" />}
-        onClick={() => setDialog("settings")}
+        onClick={() => {
+          if (!actionsDisabled) setDialog("settings");
+        }}
       >
         {t("project.settings.action")}
       </Button>
@@ -725,6 +789,7 @@ export function DefaultProjectHeaderActions({
           workspaceId={workspaceId}
           projectId={project.id}
           {...(project.statuses !== undefined && { initialStatuses: project.statuses })}
+          readOnly={actionsDisabled}
           onClose={() => setDialog(null)}
           returnFocus={() => statusesTrigger.current?.focus()}
         />
@@ -733,6 +798,7 @@ export function DefaultProjectHeaderActions({
         <ProjectSettingsDialog
           workspaceId={workspaceId}
           project={project}
+          readOnly={actionsDisabled}
           onClose={() => {
             setLeavingPrivate(false);
             setDialog(null);

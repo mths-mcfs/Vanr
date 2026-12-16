@@ -1120,4 +1120,174 @@ describe("PR-9 review regression guards (S1-S9)", () => {
       expect(server.work.extras.views.some((v) => v.id === "iview_shared_ana")).toBe(false),
     );
   }, 15_000);
+
+  test("S2c: toggling Archived while its invalidated GET is held keeps confirmed tags and blocks stale edits", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    server.work.workTags.push(
+      {
+        id: "wtag_press",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "press",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtag_release",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "release",
+        color: "moss",
+        createdAt: AT,
+      },
+    );
+
+    let holdNextArchivedGet = false;
+    let releaseArchivedGet = () => {};
+    const archivedGate = new Promise<void>((resolve) => {
+      releaseArchivedGet = resolve;
+    });
+
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (
+          holdNextArchivedGet &&
+          parsed.pathname.endsWith("/issues") &&
+          parsed.searchParams.get("includeArchived") === "true" &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          holdNextArchivedGet = false;
+          await archivedGate;
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Prime Archived cache first, then return to normal list.
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Archived" }).getAttribute("aria-checked")).toBe("true"),
+    );
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Archived" }).getAttribute("aria-checked")).toBe("false"),
+    );
+
+    // Add tag `press` on #1 and wait for normal list to settle.
+    await app.user.click(screen.getByRole("button", { name: "Tags of #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag press" }));
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === first.id)?.labels).toEqual(["print", "press"]),
+    );
+
+    // Re-open Archived while holding its invalidated GET -> `press` remains visible and writes stay locked until GET finishes.
+    holdNextArchivedGet = true;
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Archived" }).getAttribute("aria-checked")).toBe("true"),
+    );
+    expect(screen.getByText("press")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Tags of #1" }) === null).toBe(true);
+
+    // Release Archived GET -> writes unlock and adding `release` keeps `press`.
+    await act(async () => releaseArchivedGet());
+    const tagsBtn = await screen.findByRole("button", { name: "Tags of #1" });
+    await app.user.click(tagsBtn);
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag release" }));
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === first.id)?.labels).toEqual([
+        "print",
+        "press",
+        "release",
+      ]),
+    );
+  }, 15_000);
+
+  test("S3d: revoked 403/404 project stays hidden after leaving and returning to the route during a 503", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    // Remove Iris from the private project -> 404 hides project.
+    server.work.projectMembers = server.work.projectMembers.filter(
+      (m) => !(m.projectId === "prj_roadmap" && m.userId === "usr_iris"),
+    );
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getProject"),
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { level: 1, name: "Q4 roadmap" }) === null).toBe(true),
+    );
+
+    // Navigate away to All issues, force 503 on getProject, and navigate back to prj_roadmap.
+    await act(async () => {
+      await app.runtime.router.navigate({ to: `${HOME}/issues` });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Issues" });
+
+    const callsBefore = server.calls.filter((c) => c.method === "listIssues").length;
+    server.force("getProject", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await act(async () => {
+      await app.runtime.router.navigate({ to: `${HOME}/projects/prj_roadmap` });
+    });
+
+    await waitFor(() => expect(screen.getByText("This project could not be loaded")).toBeDefined());
+    expect(screen.queryByRole("heading", { level: 1, name: "Q4 roadmap" }) === null).toBe(true);
+    expect(document.title).not.toContain("Q4 roadmap");
+    expect(server.calls.filter((c) => c.method === "listIssues").length).toBe(callsBefore);
+  }, 15_000);
+
+  test("S3e: transient 503 on getProject disables Settings button and locks Save in an open Settings dialog while preserving drafts", async () => {
+    const server = newServer();
+    seedCatalogueTasks(server);
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Open Settings and edit the project name draft.
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText(/Name/);
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Renamed during 503");
+
+    // Force transient 503 on getProject revalidation -> Save changes becomes disabled while draft stays intact.
+    server.force("getProject", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getProject"),
+      });
+    });
+
+    const saveBtn = (await screen.findByRole("button", { name: "Save changes" })) as HTMLButtonElement;
+    await waitFor(() => expect(saveBtn.disabled).toBe(true));
+    expect((screen.getByLabelText(/Name/) as HTMLInputElement).value).toBe("Renamed during 503");
+    expect(server.calls.filter((c) => c.method === "updateProject")).toHaveLength(0);
+
+    // Closing Settings while 503 is active leaves the header Settings button disabled until Retry recovers.
+    const closeBtn = screen.getAllByRole("button", { name: "Close" })[0];
+    if (closeBtn === undefined) throw new Error("Expected Close button");
+    await app.user.click(closeBtn);
+    expect((screen.getByRole("button", { name: "Settings" }) as HTMLButtonElement).disabled).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Settings" }) as HTMLButtonElement).disabled).toBe(false),
+    );
+  }, 15_000);
 });

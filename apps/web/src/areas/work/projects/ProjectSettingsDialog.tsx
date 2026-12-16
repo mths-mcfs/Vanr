@@ -72,6 +72,8 @@ export type ProjectSettingsDialogProps = {
   onLeavingPrivateChange?: (leaving: boolean) => void;
   /** Restores focus to the trigger button when closed without deleting the project. */
   returnFocus?: () => void;
+  /** Disables write actions while preserving open drafts (e.g. during transient project revalidation errors). */
+  readOnly?: boolean;
 };
 
 export function ProjectSettingsDialog({
@@ -80,6 +82,7 @@ export function ProjectSettingsDialog({
   onClose,
   onLeavingPrivateChange,
   returnFocus,
+  readOnly = false,
 }: ProjectSettingsDialogProps) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -267,7 +270,7 @@ export function ProjectSettingsDialog({
     visibility !== saved.visibility ||
     defaultView !== saved.defaultView;
 
-  const canSave = trimmedName !== "" && dirty && !busy && !visibilityRequiresSector;
+  const canSave = !readOnly && trimmedName !== "" && dirty && !busy && !visibilityRequiresSector;
   const transitioningToPrivate = saved.visibility !== "private" && visibility === "private";
   const archived = saved.archivedAt !== null;
 
@@ -314,13 +317,13 @@ export function ProjectSettingsDialog({
   };
 
   const handleArchiveToggle = () => {
-    if (busy) return;
+    if (busy || readOnly) return;
     removeProject.reset();
     toggleArchive.mutate({ workspaceId, projectId: saved.id, body: { archived: !archived } });
   };
 
   const handleDelete = () => {
-    if (busy) return;
+    if (busy || readOnly) return;
     toggleArchive.reset();
     removeProject.mutate({ workspaceId, projectId: saved.id });
   };
@@ -483,6 +486,7 @@ export function ProjectSettingsDialog({
               workspaceId={workspaceId}
               projectId={saved.id}
               suspended={leavingPrivate}
+              readOnly={readOnly}
             />
           )}
 
@@ -501,7 +505,7 @@ export function ProjectSettingsDialog({
               <Button
                 variant="secondary"
                 icon={archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-                disabled={busy}
+                disabled={busy || readOnly}
                 loading={toggleArchive.isPending}
                 onClick={handleArchiveToggle}
               >
@@ -524,7 +528,7 @@ export function ProjectSettingsDialog({
                 <Button
                   variant="danger"
                   icon={<Trash2 size={14} />}
-                  disabled={busy}
+                  disabled={busy || readOnly}
                   onClick={() => {
                     removeProject.reset();
                     setConfirmingDelete(true);
@@ -550,7 +554,13 @@ export function ProjectSettingsDialog({
                   >
                     {common("action.cancel")}
                   </Button>
-                  <Button variant="danger" size="sm" loading={removeProject.isPending} onClick={handleDelete}>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={readOnly}
+                    loading={removeProject.isPending}
+                    onClick={handleDelete}
+                  >
                     {t("project.settings.deleteConfirmAction")}
                   </Button>
                 </div>
@@ -573,10 +583,12 @@ function ProjectMembersSection({
   workspaceId,
   projectId,
   suspended,
+  readOnly = false,
 }: {
   workspaceId: string;
   projectId: string;
   suspended: boolean;
+  readOnly?: boolean;
 }) {
   const t = useMessages("work");
   const describe = useErrorMessage("work");
@@ -638,9 +650,10 @@ function ProjectMembersSection({
   // revalidation can never offer or overwrite an already-enrolled member.
   const membersFresh = membersQuery.isSuccess && !membersQuery.isFetching;
   const peopleFresh = peopleQuery.isSuccess && !peopleQuery.isFetching;
-  const readyToAdd = !suspended && membersFresh && peopleFresh;
+  const readyToAdd = !suspended && !readOnly && membersFresh && peopleFresh;
   const memberBusy =
     suspended ||
+    readOnly ||
     membersQuery.isFetching ||
     peopleQuery.isFetching ||
     addMember.isPending ||
