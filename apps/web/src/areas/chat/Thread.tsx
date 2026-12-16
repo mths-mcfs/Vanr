@@ -19,18 +19,36 @@ import {
   Skeleton,
 } from "@vanr/ui";
 import { ArrowLeft, Bell, BellOff, Maximize2, Mic, MicOff, MoreHorizontal, X } from "lucide-react";
-import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AppLink, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import { useClock } from "../../platform/clock.tsx";
 import { useChannelSubscription } from "../../realtime/react.tsx";
 import { useOutcome } from "../control/shared.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
-import { PAGE, useForgetChannel, useHistory, useLiveRuns, useTicker, useTypingSignal } from "./hooks.ts";
+import {
+  PAGE,
+  useForgetChannel,
+  useHistory,
+  useLiveAgents,
+  useLiveRuns,
+  useTicker,
+  useTypingSignal,
+} from "./hooks.ts";
 import { LiveRuns } from "./LiveRuns.tsx";
-import { showing } from "./live.ts";
+import { LANDING_MS, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
 import { AgentNotices } from "./Notices.tsx";
 import { RecapButton } from "./Recap.tsx";
@@ -174,6 +192,40 @@ function Controls({
   );
 }
 
+/** Subscribes to thread-scoped streaming run updates and elapsed ticks in isolation from ThreadPanel/Composer. */
+function ThreadLiveRuns({
+  workspaceId,
+  channelId,
+  rootId,
+  answers,
+  scope,
+  shownApprovalIds,
+}: {
+  workspaceId: string;
+  channelId: string;
+  rootId: string;
+  answers: ReadonlySet<string>;
+  scope: RefObject<HTMLElement | null>;
+  shownApprovalIds: ReadonlySet<string>;
+}) {
+  const { runs, active } = useLiveRuns(workspaceId, channelId, rootId);
+  const clockNow = useClock().now();
+  const moving = runs.some((run) => run.endedAt === null || clockNow - run.endedAt < LANDING_MS);
+  const now = useTicker(moving, 1000);
+  const live = showing(runs, answers, now);
+  const onCheck = useCallback(() => void active.refetch(), [active]);
+  return (
+    <LiveRuns
+      runs={live}
+      now={now}
+      onCheck={onCheck}
+      scope={scope}
+      thread={rootId}
+      shownApprovalIds={shownApprovalIds}
+    />
+  );
+}
+
 export function ThreadPanel({
   rootId,
   member,
@@ -196,10 +248,9 @@ export function ThreadPanel({
   const { workspaceId, channelId, me } = useConversation();
   const info = useApiQuery("getThread", { workspaceId, threadId: rootId });
   const history = useHistory(workspaceId, channelId, me.userId, rootId);
-  const { runs, active } = useLiveRuns(workspaceId, channelId);
+  const liveAgents = useLiveAgents(workspaceId, channelId, rootId);
   const signal = useTypingSignal(channelId);
   const scope = useRef<HTMLElement>(null);
-  const now = useTicker(runs.length > 0, 1000);
   const [quoting, setQuoting] = useState<Message | null>(null);
 
   const { messages, lost } = history;
@@ -210,22 +261,22 @@ export function ThreadPanel({
   // The panel holds the latest page of replies; live ones push the oldest out (no paging up yet).
   const known = messages.filter((message) => message.id !== rootId);
   const replies = known.slice(-PAGE);
-  const live = showing(
-    runs.filter((run) => run.threadId === rootId),
-    new Set(messages.map((message) => message.id)),
-    now,
-  );
+  const answers = useMemo(() => new Set(messages.map((message) => message.id)), [messages]);
   const showsLog = !history.latest.isPending && !history.latest.isError && root !== undefined;
-  const shownApprovalIds = new Set(
-    showsLog
-      ? [root, ...replies].flatMap((message) =>
-          message.deletedAt == null &&
-          message.meta.retracted === undefined &&
-          message.meta.approvalId !== undefined
-            ? [message.meta.approvalId]
-            : [],
-        )
-      : [],
+  const shownApprovalIds = useMemo(
+    () =>
+      new Set(
+        showsLog
+          ? [root, ...replies].flatMap((message) =>
+              message.deletedAt == null &&
+              message.meta.retracted === undefined &&
+              message.meta.approvalId !== undefined
+                ? [message.meta.approvalId]
+                : [],
+            )
+          : [],
+      ),
+    [showsLog, root, replies],
   );
   // Who answers a message that names no one: the agents in the thread, the root's own agent among them.
   const spoke = [
@@ -342,12 +393,12 @@ export function ThreadPanel({
             })}
           </div>
         )}
-        <LiveRuns
-          runs={live}
-          now={now}
-          onCheck={() => void active.refetch()}
+        <ThreadLiveRuns
+          workspaceId={workspaceId}
+          channelId={channelId}
+          rootId={rootId}
+          answers={answers}
           scope={scope}
-          thread={rootId}
           shownApprovalIds={shownApprovalIds}
         />
         <Drafts threadId={rootId} />
@@ -365,7 +416,7 @@ export function ThreadPanel({
             threadAgentIds: spoke,
             mutedAgentIds: data?.mutedAgentIds ?? [],
           }}
-          liveAgents={new Set(live.flatMap((run) => (run.endedAt === null ? [run.agentId] : [])))}
+          liveAgents={liveAgents}
           attach={{ workspaceId, channelId, threadId: rootId }}
           placeholder={t("thread.hint")}
         />

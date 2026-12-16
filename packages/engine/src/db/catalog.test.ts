@@ -18,6 +18,7 @@ import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
+import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
@@ -121,6 +122,7 @@ const additions: MigrationDelta[] = [
   principalSectorsCore,
   singletonPrincipalCutover,
   hotPollingPartialIndexes,
+  humanProjectManagement,
   wikiNotionMeta,
 ];
 
@@ -1218,6 +1220,181 @@ describe("the migrations", () => {
       await pg.exec(`update agents set archived_at = now(), is_primary = false where id = 'ag_lead';
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
           ('ag_next', 'w3', 'Next', 'next', 'm', 'u1', '{}', true)`);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0023 enforces composite tenant FKs, restricts deleting sectors in use, and cascades workspace deletion", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      await migrate(drizzle({ client: pg }), { migrationsFolder: MIGRATIONS_DIR });
+      const fails = (statement: string, constraint: string) =>
+        expect(pg.exec(statement)).rejects.toMatchObject({ constraint });
+
+      await pg.exec(`
+        insert into users (id, name, email) values ('u1', 'Ana', 'ana@x'), ('u2', 'Bia', 'bia@x');
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
+        insert into members (workspace_id, user_id, role, handle, member_since) values
+          ('w1', 'u1', 'owner', 'ana', now()),
+          ('w2', 'u2', 'owner', 'bia', now());
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec_1', 'w1', 'Eng', 'eng'),
+          ('sec_2', 'w2', 'Ops', 'ops');
+        insert into projects (id, workspace_id, sector_id, name, visibility, created_by) values
+          ('prj_1', 'w1', 'sec_1', 'Roadmap', 'sector', 'u1'),
+          ('prj_2', 'w1', null, 'Inbox', 'private', 'u1');
+        insert into project_members (workspace_id, project_id, user_id, role) values
+          ('w1', 'prj_2', 'u1', 'manager');
+        insert into board_columns (id, workspace_id, project_id, name, stage, color, position) values
+          ('col_w', 'w1', null, 'Todo', 'todo', null, 0),
+          ('col_p', 'w1', 'prj_1', 'Planned', 'todo', 'cobalt', 0),
+          ('col_w2', 'w2', null, 'Todo', 'todo', null, 0);
+        insert into issue_views (id, workspace_id, project_id, name, filter, view_type, group_by, sort_by, columns, created_by) values
+          ('iview_1', 'w1', 'prj_1', 'By priority', '{"match":"all","rules":[]}', 'list', 'priority', '[{"key":"dueDate","dir":"asc"}]', '["title","status"]', 'u1');
+        insert into issues (id, workspace_id, number, title, column_id, created_by, project_id, start_date, due_date, subtask_position, delegated_sector_id) values
+          ('iss_1', 'w1', 1, 'Ship v1', 'col_p', '{"type":"person","id":"u1"}', 'prj_1', '2026-12-01', '2026-12-10', 1, 'sec_1'),
+          ('iss_2', 'w2', 1, 'Other', 'col_w2', '{"type":"person","id":"u2"}', null, null, null, null, null);
+        insert into issue_timeline (id, issue_id, kind, text, author, page_refs) values
+          ('iac_1', 'iss_1', 'comment', 'See spec', '{"type":"person","id":"u1"}', '[{"pageId":"pg_1","title":"Spec"}]');
+        insert into issue_checklists (id, workspace_id, issue_id, title, position) values
+          ('ichk_1', 'w1', 'iss_1', 'Launch', 0);
+        insert into issue_checklist_items (id, workspace_id, checklist_id, title, assignee_id, due_date, position) values
+          ('ichki_1', 'w1', 'ichk_1', 'QA pass', 'u1', '2026-12-09', 0);
+        insert into issue_links (id, workspace_id, issue_id, target_kind, target_id, target_meta, label, created_by) values
+          ('ilnk_1', 'w1', 'iss_1', 'base_row', 'dbr_1', '{"databaseId":"db_1","tableId":"dbt_1"}', 'Row 1', 'u1');
+        insert into work_tags (id, workspace_id, project_id, name, name_lower, color) values
+          ('wtag_w', 'w1', null, 'Urgent', 'urgent', 'rose'),
+          ('wtag_p', 'w1', 'prj_1', 'Urgent', 'urgent', 'amber');
+        insert into work_templates (id, workspace_id, project_id, kind, name, payload, created_by) values
+          ('wtpl_1', 'w1', 'prj_1', 'project', 'Sprint', '{"statuses":[]}', 'u1');
+        insert into files (id, workspace_id, title, kind, created_by, updated_by, project_id) values
+          ('fil_1', 'w1', 'Spec.pdf', 'file', '{"type":"person","id":"u1"}', '{"type":"person","id":"u1"}', 'prj_1');
+        insert into upload_sessions (id, workspace_id, user_id, project_id, file_name, content_type, size, expires_at) values
+          ('upl_1', 'w1', 'u1', 'prj_1', 'spec.pdf', 'application/pdf', 10, now() + interval '1 hour');
+      `);
+
+      // subtask_position is nullable on non-subtask issues.
+      await pg.exec("update issues set subtask_position = null where id = 'iss_1'");
+      expect((await pg.query("select subtask_position from issues where id = 'iss_1'")).rows).toEqual([
+        { subtask_position: null },
+      ]);
+
+      // Cross-workspace composite FKs reject mismatched tenants across every table.
+      const failsFk = (statement: string, constraint: string) =>
+        expect(pg.exec(statement)).rejects.toMatchObject({ code: "23503", constraint });
+      await failsFk(
+        "insert into projects (id, workspace_id, sector_id, name) values ('prj_bad', 'w1', 'sec_2', 'Bad')",
+        "projects_sector_tenant_fk",
+      );
+      await failsFk(
+        "insert into project_members (workspace_id, project_id, user_id) values ('w1', 'prj_2', 'u2')",
+        "project_members_member_fk",
+      );
+      await failsFk(
+        "insert into issue_checklists (id, workspace_id, issue_id, title) values ('ichk_bad', 'w1', 'iss_2', 'Bad')",
+        "issue_checklists_issue_tenant_fk",
+      );
+      await failsFk(
+        "insert into issue_checklist_items (id, workspace_id, checklist_id, title) values ('ichki_bad', 'w2', 'ichk_1', 'Bad')",
+        "issue_checklist_items_checklist_tenant_fk",
+      );
+      await failsFk(
+        "insert into issue_links (id, workspace_id, issue_id, target_kind, url) values ('ilnk_bad', 'w1', 'iss_2', 'url', 'https://example.com')",
+        "issue_links_issue_tenant_fk",
+      );
+      await failsFk(
+        "insert into board_columns (id, workspace_id, project_id, name, stage, position) values ('col_bad', 'w2', 'prj_1', 'Bad', 'todo', 0)",
+        "board_columns_project_tenant_fk",
+      );
+      await failsFk(
+        "insert into issue_views (id, workspace_id, project_id, name, filter, created_by) values ('iview_bad', 'w2', 'prj_1', 'Bad', '{\"match\":\"all\",\"rules\":[]}', 'u2')",
+        "issue_views_project_tenant_fk",
+      );
+      await failsFk(
+        "insert into work_tags (id, workspace_id, project_id, name, name_lower) values ('wtag_bad', 'w2', 'prj_1', 'Bad', 'bad')",
+        "work_tags_project_tenant_fk",
+      );
+      await failsFk(
+        "insert into work_templates (id, workspace_id, project_id, kind, name, payload) values ('wtpl_bad', 'w2', 'prj_1', 'task', 'Bad', '{}')",
+        "work_templates_project_tenant_fk",
+      );
+      await failsFk("update issues set project_id = 'prj_1' where id = 'iss_2'", "issues_project_tenant_fk");
+      await failsFk(
+        "update issues set delegated_sector_id = 'sec_2' where id = 'iss_1'",
+        "issues_delegated_sector_tenant_fk",
+      );
+      await failsFk(
+        'insert into files (id, workspace_id, title, kind, created_by, updated_by, project_id) values (\'fil_bad\', \'w2\', \'Bad\', \'file\', \'{"type":"person","id":"u2"}\', \'{"type":"person","id":"u2"}\', \'prj_1\')',
+        "files_project_tenant_fk",
+      );
+
+      // Partial unique indexes on work_tags isolate workspace tags from project tags.
+      await fails(
+        "insert into work_tags (id, workspace_id, project_id, name, name_lower) values ('wtag_w2', 'w1', null, 'URGENT', 'urgent')",
+        "work_tags_workspace_name_uq",
+      );
+      await fails(
+        "insert into work_tags (id, workspace_id, project_id, name, name_lower) values ('wtag_p2', 'w1', 'prj_1', 'URGENT', 'urgent')",
+        "work_tags_project_name_uq",
+      );
+
+      // Deleting a sector referenced by a project or a delegated issue is blocked with RESTRICT.
+      await fails("delete from sectors where id = 'sec_1'", "projects_sector_tenant_fk");
+      await pg.exec("update projects set sector_id = null where id = 'prj_1'");
+      await fails("delete from sectors where id = 'sec_1'", "issues_delegated_sector_tenant_fk");
+      await pg.exec("update projects set sector_id = 'sec_1' where id = 'prj_1'");
+
+      // Deleting a project with linked files or issues is blocked with RESTRICT (no orphaned columns or leaked private items).
+      await fails("delete from projects where id = 'prj_1'", "files_project_tenant_fk");
+      await pg.exec("update files set project_id = null where id = 'fil_1'");
+      await fails("delete from projects where id = 'prj_1'", "issues_project_tenant_fk");
+      // Re-attach file to prj_1 so workspace deletion tests live RESTRICT links on both files and issues.
+      await pg.exec("update files set project_id = 'prj_1' where id = 'fil_1'");
+
+      // Deleting an empty project cascades project-owned members, columns, views, tags, and templates.
+      await pg.exec(`
+        insert into projects (id, workspace_id, name) values ('prj_del', 'w1', 'Temp');
+        insert into project_members (workspace_id, project_id, user_id) values ('w1', 'prj_del', 'u1');
+        insert into board_columns (id, workspace_id, project_id, name, stage, position) values ('col_del', 'w1', 'prj_del', 'Tmp', 'todo', 0);
+        insert into issue_views (id, workspace_id, project_id, name, filter, created_by) values ('iview_del', 'w1', 'prj_del', 'Tmp', '{"match":"all","rules":[]}', 'u1');
+        insert into work_tags (id, workspace_id, project_id, name, name_lower) values ('wtag_del', 'w1', 'prj_del', 'Tmp', 'tmp');
+        insert into work_templates (id, workspace_id, project_id, kind, name, payload) values ('wtpl_del', 'w1', 'prj_del', 'task', 'Tmp', '{}');
+        delete from projects where id = 'prj_del';
+      `);
+      expect(
+        (await pg.query("select 1 from project_members where project_id = 'prj_del'")).rows,
+      ).toHaveLength(0);
+      expect((await pg.query("select 1 from board_columns where id = 'col_del'")).rows).toHaveLength(0);
+      expect((await pg.query("select 1 from issue_views where id = 'iview_del'")).rows).toHaveLength(0);
+      expect((await pg.query("select 1 from work_tags where id = 'wtag_del'")).rows).toHaveLength(0);
+      expect((await pg.query("select 1 from work_templates where id = 'wtpl_del'")).rows).toHaveLength(0);
+
+      // Deleting the workspace cascades every project-management row cleanly without FK errors.
+      await pg.exec("delete from workspaces where id = 'w1'");
+      for (const table of [
+        "projects",
+        "project_members",
+        "board_columns",
+        "issue_views",
+        "issues",
+        "issue_checklists",
+        "issue_checklist_items",
+        "issue_links",
+        "work_tags",
+        "work_templates",
+        "files",
+        "sectors",
+      ]) {
+        expect((await pg.query(`select 1 from ${table} where workspace_id = 'w1'`)).rows).toHaveLength(0);
+      }
+      expect(
+        (
+          await pg.query(
+            "select i.id, c.id as column_id from issues i join board_columns c on c.id = i.column_id where i.workspace_id = 'w2'",
+          )
+        ).rows,
+      ).toEqual([{ id: "iss_2", column_id: "col_w2" }]);
     } finally {
       await pg.close();
     }

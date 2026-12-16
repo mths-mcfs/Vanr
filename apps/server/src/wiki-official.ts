@@ -564,7 +564,7 @@ async function openProposals(
   targets.sort((a, b) => (a.page.id < b.page.id ? -1 : a.page.id > b.page.id ? 1 : 0));
   const author: ActorRef = { type: "person", id: me.userId };
   const at = deps.now();
-  return writeTx(deps.db, async (tx) => {
+  const created = await writeTx(deps.db, async (tx) => {
     await requireWriter(tx, me.workspaceId, author);
     const ids = [...new Set([source.id, ...targets.map((t) => t.page.id)])].sort();
     const rows = new Map<string, WikiRow>();
@@ -617,6 +617,13 @@ async function openProposals(
     }
     return out;
   });
+  for (const item of created) {
+    deps.wikiLive.annotationsChanged(
+      { workspaceId: source.workspaceId, slug: item.slug },
+      { action: "proposal_created", annotationId: item.id },
+    );
+  }
+  return created;
 }
 
 /** An agent writes a page directly only where the page lets agents edit and the agent reads it. */

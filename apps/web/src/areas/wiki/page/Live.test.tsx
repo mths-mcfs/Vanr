@@ -332,4 +332,257 @@ describe("a live wiki page", () => {
       HTMLElement.prototype.scrollIntoView = original;
     }
   });
+
+  test("annotations_changed refreshes comments and proposals live in read-only mode", async () => {
+    FakeCollabSocket.nextScope = "readonly";
+    const app = await renderApp({
+      path: `${WIKI}/press-checklist?about=notes`,
+      signedInAs: "usr_iris",
+      wikiSocket: live,
+    });
+    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    const panel = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    expect(
+      await within(panel).findByText("No comments yet. Select some text to comment on it."),
+    ).toBeDefined();
+
+    const checklist = app.server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    const liveComment = {
+      id: "ann_live_1",
+      agentId: null,
+      anchor: null,
+      anchorState: null,
+      author: { type: "person" as const, id: "usr_jonas" },
+      body: "Live comment from Jonas",
+      createdAt: TEST_NOW.toISOString(),
+      handledAt: null,
+      handledBy: null,
+      parentId: null,
+      status: "open" as const,
+    };
+    checklist.comments = [liveComment];
+    await act(async () =>
+      socket().pushStateless("wiki/workspace_birchwood/press-checklist", {
+        type: "annotations_changed",
+        action: "comment_created",
+        annotationId: "ann_live_1",
+      }),
+    );
+    expect(await within(panel).findByText("Live comment from Jonas")).toBeDefined();
+
+    checklist.comments = [
+      {
+        ...liveComment,
+        status: "resolved",
+        handledBy: { type: "person", id: "usr_jonas" },
+        handledAt: TEST_NOW.toISOString(),
+      },
+    ];
+    await act(async () =>
+      socket().pushStateless("wiki/workspace_birchwood/press-checklist", {
+        type: "annotations_changed",
+        action: "comment_resolved",
+        annotationId: "ann_live_1",
+      }),
+    );
+    expect(await within(panel).findByText("Resolved by Jonas Lind")).toBeDefined();
+  });
+
+  test("initial sync and reconnect revalidate annotations missed before connecting or while offline", async () => {
+    FakeCollabSocket.autoOpen = false;
+    const app = await renderApp({
+      path: `${WIKI}/press-checklist?about=notes`,
+      signedInAs: "usr_ana",
+      wikiSocket: live,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    expect(
+      await within(panel).findByText("No comments yet. Select some text to comment on it."),
+    ).toBeDefined();
+    await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+
+    const checklist = app.server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    checklist.comments = [
+      {
+        id: "ann_missed_1",
+        agentId: null,
+        anchor: null,
+        anchorState: null,
+        author: { type: "person", id: "usr_jonas" },
+        body: "Created before socket synced",
+        createdAt: TEST_NOW.toISOString(),
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+    await act(async () => socket().open());
+    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    expect(await within(panel).findByText("Created before socket synced")).toBeDefined();
+
+    // Disconnect, add another comment while offline, then reconnect.
+    await act(async () => socket().serverClose(1006));
+    await waitFor(() => expect(status()).toBe("Offline: changes wait to sync"));
+    await waitFor(() => expect(FakeCollabSocket.instances.length).toBeGreaterThanOrEqual(2), {
+      timeout: 3000,
+    });
+    checklist.comments = [
+      ...checklist.comments,
+      {
+        id: "ann_missed_2",
+        agentId: null,
+        anchor: null,
+        anchorState: null,
+        author: { type: "person", id: "usr_iris" },
+        body: "Created while offline",
+        createdAt: TEST_NOW.toISOString(),
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+    FakeCollabSocket.autoOpen = true;
+    await act(async () => FakeCollabSocket.instances.at(-1)?.open());
+    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    expect(await within(panel).findByText("Created while offline")).toBeDefined();
+  });
+
+  test("a delayed initial GET /annotations is replaced on synced and its late response never overwrites fresh annotations", async () => {
+    FakeCollabSocket.autoOpen = false;
+    const server = newServer();
+    const original = server.fetch.bind(server);
+    let releaseFirst = () => {};
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let annotationsCalls = 0;
+    server.fetch = (jar) => {
+      const fetch = original(jar);
+      return async (url, options) => {
+        const res = await fetch(url, options);
+        const path = new URL(String(url), "https://vanr.test").pathname;
+        if (path.endsWith("/annotations") && (options?.method ?? "GET") === "GET") {
+          annotationsCalls += 1;
+          if (annotationsCalls === 1) await firstGate;
+        }
+        return res;
+      };
+    };
+
+    await renderApp({
+      path: `${WIKI}/press-checklist?about=notes`,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: live,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    await waitFor(() => expect(annotationsCalls).toBe(1));
+    await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+
+    const checklist = server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    checklist.comments = [
+      {
+        id: "ann_during_get_sync",
+        agentId: null,
+        anchor: null,
+        anchorState: null,
+        author: { type: "person", id: "usr_jonas" },
+        body: "Arrived while initial GET was pending",
+        createdAt: TEST_NOW.toISOString(),
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+
+    await act(async () => socket().open());
+    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    expect(await within(panel).findByText("Arrived while initial GET was pending")).toBeDefined();
+
+    // Releasing the stale initial GET must not overwrite the newer annotations.
+    await act(async () => {
+      releaseFirst();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(within(panel).getByText("Arrived while initial GET was pending")).toBeDefined();
+  });
+
+  test("a delayed initial GET /annotations is replaced on annotations_changed and its late response never overwrites fresh annotations", async () => {
+    FakeCollabSocket.autoOpen = false;
+    const server = newServer();
+    const original = server.fetch.bind(server);
+    const releases: (() => void)[] = [];
+    let annotationsCalls = 0;
+    server.fetch = (jar) => {
+      const fetch = original(jar);
+      return async (url, options) => {
+        const res = await fetch(url, options);
+        const path = new URL(String(url), "https://vanr.test").pathname;
+        if (path.endsWith("/annotations") && (options?.method ?? "GET") === "GET") {
+          annotationsCalls += 1;
+          // Hold the initial mount fetch and the sync revalidation fetch so data is still undefined when annotations_changed fires.
+          if (annotationsCalls <= 2) {
+            await new Promise<void>((resolve) => {
+              releases.push(resolve);
+            });
+          }
+        }
+        return res;
+      };
+    };
+
+    await renderApp({
+      path: `${WIKI}/press-checklist?about=notes`,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: live,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    await waitFor(() => expect(annotationsCalls).toBe(1));
+    await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+    await act(async () => socket().open());
+    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(annotationsCalls).toBe(2));
+
+    const checklist = server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    checklist.comments = [
+      {
+        id: "ann_during_get_event",
+        agentId: null,
+        anchor: null,
+        anchorState: null,
+        author: { type: "person", id: "usr_iris" },
+        body: "Arrived via annotations_changed during pending GET",
+        createdAt: TEST_NOW.toISOString(),
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+
+    await act(async () =>
+      socket().pushStateless("wiki/workspace_birchwood/press-checklist", {
+        type: "annotations_changed",
+        action: "comment_created",
+        annotationId: "ann_during_get_event",
+      }),
+    );
+    expect(
+      await within(panel).findByText("Arrived via annotations_changed during pending GET"),
+    ).toBeDefined();
+
+    await act(async () => {
+      for (const release of releases) release();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(within(panel).getByText("Arrived via annotations_changed during pending GET")).toBeDefined();
+  });
 });

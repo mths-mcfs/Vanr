@@ -35,3 +35,9 @@ export interface DomainEventInput {
   untrusted?: boolean;
   workspaceId: string;
 }
+
+export type ProjectEventType = "project.deleted" | "project.updated";
+
+export interface ProjectEventPayload {
+  projectId: string;
+}
