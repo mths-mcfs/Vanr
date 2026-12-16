@@ -353,6 +353,7 @@ export function registerWiki(app: Hono<AppEnv>) {
           cover: coverInput.optional(),
           isTemplate: z.boolean().optional(),
           fromTemplateId: pageIdRef.optional(),
+          inheritParentAccess: z.boolean().optional(),
           access: accessInput.optional(),
         })
         .strict(),
@@ -379,6 +380,7 @@ export function registerWiki(app: Hono<AppEnv>) {
         cover: input.cover,
         isTemplate: input.isTemplate,
         fromTemplateId: input.fromTemplateId,
+        inheritParentAccess: input.inheritParentAccess,
         access: input.access,
       },
       (tx) => checkNewDoc(tx, me.workspaceId, doc, me$(me)),

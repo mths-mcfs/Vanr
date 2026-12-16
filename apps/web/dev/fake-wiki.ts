@@ -428,6 +428,82 @@ export class FakeWiki {
         const rawTitle = text(params.title)?.trim() ?? "";
         const title = rawTitle === "" ? "Untitled" : rawTitle;
         const slug = this.freeSlug(scope.workspaceId, title);
+        const parentId = typeof params.parentId === "string" ? params.parentId : null;
+        let parent: FakePage | undefined;
+        if (parentId !== null) {
+          parent = this.live(scope.workspaceId).find(
+            (other) => (other.id ?? `pg_${other.slug}`) === parentId,
+          );
+          if (parent === undefined) return notFound();
+        }
+        const cloneAccess = (value: FakePage["access"]): FakePage["access"] => {
+          if (value == null) return null;
+          return value.kind === "channel"
+            ? { kind: "channel", channelId: value.channelId }
+            : { kind: "private", userIds: [...value.userIds], agentIds: [...value.agentIds] };
+        };
+        const parseRawAccess = (raw: T.WikiAccessInput): FakePage["access"] =>
+          raw === null
+            ? null
+            : raw.kind === "channel"
+              ? { kind: "channel", channelId: raw.channelId }
+              : {
+                  kind: "private",
+                  userIds: [...new Set([...raw.userIds, scope.user.id])],
+                  agentIds: [...raw.agentIds],
+                };
+        const rawAccess = params.access as T.WikiAccessInput | undefined;
+        const inheritParent = params.inheritParentAccess === true && parent !== undefined;
+        const parentAccess = cloneAccess(parent?.access ?? null);
+        let access: FakePage["access"] = null;
+        let resolvedBody = text(params.body);
+        let resolvedIcon = typeof params.icon === "string" ? params.icon.trim() || null : undefined;
+        let resolvedCover =
+          params.cover !== null && typeof params.cover === "object"
+            ? (params.cover as T.WikiCover)
+            : params.cover === null
+              ? null
+              : undefined;
+
+        if (typeof params.fromTemplateId === "string") {
+          const tmpl = this.live(scope.workspaceId).find(
+            (other) => (other.id ?? `pg_${other.slug}`) === params.fromTemplateId,
+          );
+          if (tmpl === undefined) return notFound();
+          if (tmpl.isTemplate !== true) {
+            return fail(400, "wiki.template.invalid", "The selected page is not a template");
+          }
+          const tmplAccess = cloneAccess(tmpl.access ?? null);
+          if (rawAccess !== undefined) {
+            const requested = parseRawAccess(rawAccess);
+            if (!audienceWithin(requested, tmplAccess)) {
+              return fail(
+                403,
+                "wiki.template.access",
+                "A page created from a restricted template cannot have a wider audience than the template",
+              );
+            }
+            access = requested;
+          } else if (inheritParent) {
+            if (!audienceWithin(parentAccess, tmplAccess)) {
+              return fail(
+                403,
+                "wiki.template.access",
+                "A page created from a restricted template cannot have a wider audience than the template",
+              );
+            }
+            access = parentAccess;
+          } else {
+            access = tmplAccess;
+          }
+          if (resolvedBody === undefined) resolvedBody = tmpl.versions.at(-1)?.body ?? "";
+          if (resolvedIcon === undefined) resolvedIcon = tmpl.icon ?? null;
+          if (resolvedCover === undefined) resolvedCover = tmpl.cover ?? null;
+        } else if (rawAccess !== undefined) {
+          access = parseRawAccess(rawAccess);
+        } else if (inheritParent) {
+          access = parentAccess;
+        }
         const page: FakePage = {
           workspaceId: scope.workspaceId,
           slug,
@@ -438,11 +514,11 @@ export class FakeWiki {
           props: {},
           pinned: false,
           locked: false,
-          parentId: typeof params.parentId === "string" ? params.parentId : null,
+          access,
+          parentId,
           sortOrder: typeof params.sortOrder === "number" ? params.sortOrder : null,
-          icon: typeof params.icon === "string" ? params.icon.trim() || null : null,
-          cover:
-            params.cover !== null && typeof params.cover === "object" ? (params.cover as T.WikiCover) : null,
+          icon: resolvedIcon ?? null,
+          cover: resolvedCover ?? null,
           isTemplate: params.isTemplate === true,
           deletedAt: null,
           deletedBy: null,
@@ -450,7 +526,7 @@ export class FakeWiki {
             {
               version: 1,
               title,
-              body: text(params.body) ?? "",
+              body: resolvedBody ?? "",
               author: { type: "person", id: scope.user.id },
               at: this.host.now().toISOString(),
               note: null,
@@ -469,7 +545,51 @@ export class FakeWiki {
         return reply(200, { ...this.detail(page, scope), relinked: { rewritten: [], skipped: [] } });
       }),
       moveWikiPage: writable((scope, page, params) => {
-        page.folder = text(params.folder) ?? "";
+        if (params.folder === undefined && params.parentId === undefined && params.sortOrder === undefined) {
+          return fail(400, "wiki.move.empty", "Provide at least one of folder, parentId, or sortOrder");
+        }
+        if (
+          params.sortOrder !== undefined &&
+          params.sortOrder !== null &&
+          (typeof params.sortOrder !== "number" || !Number.isFinite(params.sortOrder))
+        ) {
+          return fail(400, "wiki.move.sort_order", "Sort order must be a finite number");
+        }
+        const selfId = page.id ?? `pg_${page.slug}`;
+        if (params.parentId !== undefined && params.parentId !== null) {
+          if (typeof params.parentId !== "string" || params.parentId.length === 0) {
+            return fail(400, "wiki.move.parent", "Invalid parent page id");
+          }
+          if (params.parentId === selfId) {
+            return fail(400, "wiki.move.cycle", "A page cannot be moved inside itself or its descendants");
+          }
+          const target = this.live(scope.workspaceId).find(
+            (other) => (other.id ?? `pg_${other.slug}`) === params.parentId,
+          );
+          if (target === undefined) return notFound();
+          const byId = new Map<string, FakePage>();
+          for (const other of this.pages) {
+            if (other.workspaceId === scope.workspaceId) byId.set(other.id ?? `pg_${other.slug}`, other);
+          }
+          const visited = new Set<string>([selfId, params.parentId]);
+          let cursor = target.parentId ?? null;
+          while (cursor !== null) {
+            if (cursor === selfId || visited.has(cursor)) {
+              return fail(400, "wiki.move.cycle", "A page cannot be moved inside itself or its descendants");
+            }
+            visited.add(cursor);
+            cursor = byId.get(cursor)?.parentId ?? null;
+          }
+          page.parentId = params.parentId;
+        } else if (params.parentId === null) {
+          page.parentId = null;
+        }
+        if (params.folder !== undefined) {
+          page.folder = text(params.folder) ?? "";
+        }
+        if (params.sortOrder !== undefined) {
+          page.sortOrder = params.sortOrder;
+        }
         return reply(200, this.detail(page, scope));
       }),
       updateWikiPageMeta: writable((scope, page, params) => {

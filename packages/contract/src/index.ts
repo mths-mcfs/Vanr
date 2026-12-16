@@ -619,6 +619,7 @@ export type {
   SkillPatch,
 } from "./skills.ts";
 export type {
+  CreateWikiPageInput,
   KnowledgeWatcher,
   KnowledgeWatcherStatus,
   WikiAccess,
