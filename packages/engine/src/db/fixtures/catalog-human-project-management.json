@@ -1,0 +1,1335 @@
+{
+  "tables": [
+    "issue_checklist_items",
+    "issue_checklists",
+    "issue_links",
+    "project_members",
+    "projects",
+    "work_tags",
+    "work_templates"
+  ],
+  "columns": [
+    {
+      "table": "board_columns",
+      "name": "color",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "board_columns",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "files",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "assignee_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "checklist_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "done",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "due_date",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "position",
+      "type": "double precision",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "title",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "position",
+      "type": "double precision",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "title",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_checklists",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "label",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "target_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "target_kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "target_meta",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "url",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_links",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_timeline",
+      "name": "page_refs",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "columns",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "group_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "sort_by",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issue_views",
+      "name": "view_type",
+      "type": "text",
+      "notNull": false,
+      "default": "'list'::text",
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "archived_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "completed_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "delegated_sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "start_date",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "issues",
+      "name": "subtask_position",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "project_members",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "project_members",
+      "name": "project_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "project_members",
+      "name": "role",
+      "type": "text",
+      "notNull": true,
+      "default": "'editor'::text",
+      "collation": null
+    },
+    {
+      "table": "project_members",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "project_members",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "archived_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "color",
+      "type": "text",
+      "notNull": true,
+      "default": "'cobalt'::text",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "default_view",
+      "type": "text",
+      "notNull": true,
+      "default": "'list'::text",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "description",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "icon",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "position",
+      "type": "double precision",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "visibility",
+      "type": "text",
+      "notNull": true,
+      "default": "'workspace'::text",
+      "collation": null
+    },
+    {
+      "table": "projects",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "upload_sessions",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "color",
+      "type": "text",
+      "notNull": true,
+      "default": "'cobalt'::text",
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "name_lower",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_tags",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "description",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "name",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "payload",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "project_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "work_templates",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "board_columns",
+      "name": "board_columns_color_chk",
+      "type": "c",
+      "definition": "CHECK (((color IS NULL) OR (color = ANY (ARRAY['teal'::text, 'cobalt'::text, 'amber'::text, 'rose'::text, 'violet'::text, 'moss'::text, 'clay'::text, 'ink'::text]))))"
+    },
+    {
+      "table": "board_columns",
+      "name": "board_columns_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "board_columns",
+      "name": "board_columns_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "files",
+      "name": "files_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_checklist_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL checklist_id"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_checklist_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, checklist_id) REFERENCES issue_checklists(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_done_not_null",
+      "type": "n",
+      "definition": "NOT NULL done"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_position_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"position\""
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_title_not_null",
+      "type": "n",
+      "definition": "NOT NULL title"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_issue_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL issue_id"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_issue_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, issue_id) REFERENCES issues(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_position_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"position\""
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_title_not_null",
+      "type": "n",
+      "definition": "NOT NULL title"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_created_by_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_issue_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL issue_id"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_issue_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, issue_id) REFERENCES issues(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_target_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((target_kind = ANY (ARRAY['wiki_page'::text, 'base_row'::text, 'base'::text, 'url'::text])))"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_target_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL target_kind"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_timeline",
+      "name": "issue_timeline_page_refs_not_null",
+      "type": "n",
+      "definition": "NOT NULL page_refs"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_view_type_chk",
+      "type": "c",
+      "definition": "CHECK (((view_type IS NULL) OR (view_type = ANY (ARRAY['list'::text, 'board'::text, 'calendar'::text, 'timeline'::text]))))"
+    },
+    {
+      "table": "issues",
+      "name": "issues_delegated_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, delegated_sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "issues",
+      "name": "issues_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "issues",
+      "name": "issues_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_member_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, user_id) REFERENCES members(workspace_id, user_id) ON DELETE CASCADE"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_project_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL project_id"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_project_id_user_id_pk",
+      "type": "p",
+      "definition": "PRIMARY KEY (project_id, user_id)"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_role_chk",
+      "type": "c",
+      "definition": "CHECK ((role = ANY (ARRAY['manager'::text, 'editor'::text, 'viewer'::text])))"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_role_not_null",
+      "type": "n",
+      "definition": "NOT NULL role"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "projects",
+      "name": "projects_color_chk",
+      "type": "c",
+      "definition": "CHECK ((color = ANY (ARRAY['teal'::text, 'cobalt'::text, 'amber'::text, 'rose'::text, 'violet'::text, 'moss'::text, 'clay'::text, 'ink'::text])))"
+    },
+    {
+      "table": "projects",
+      "name": "projects_color_not_null",
+      "type": "n",
+      "definition": "NOT NULL color"
+    },
+    {
+      "table": "projects",
+      "name": "projects_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "projects",
+      "name": "projects_created_by_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "projects",
+      "name": "projects_default_view_chk",
+      "type": "c",
+      "definition": "CHECK ((default_view = ANY (ARRAY['list'::text, 'board'::text, 'calendar'::text, 'timeline'::text])))"
+    },
+    {
+      "table": "projects",
+      "name": "projects_default_view_not_null",
+      "type": "n",
+      "definition": "NOT NULL default_view"
+    },
+    {
+      "table": "projects",
+      "name": "projects_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "projects",
+      "name": "projects_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "projects",
+      "name": "projects_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "projects",
+      "name": "projects_position_not_null",
+      "type": "n",
+      "definition": "NOT NULL \"position\""
+    },
+    {
+      "table": "projects",
+      "name": "projects_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "projects",
+      "name": "projects_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "projects",
+      "name": "projects_visibility_chk",
+      "type": "c",
+      "definition": "CHECK ((visibility = ANY (ARRAY['workspace'::text, 'sector'::text, 'private'::text])))"
+    },
+    {
+      "table": "projects",
+      "name": "projects_visibility_not_null",
+      "type": "n",
+      "definition": "NOT NULL visibility"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_color_chk",
+      "type": "c",
+      "definition": "CHECK ((color = ANY (ARRAY['teal'::text, 'cobalt'::text, 'amber'::text, 'rose'::text, 'violet'::text, 'moss'::text, 'clay'::text, 'ink'::text])))"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_color_not_null",
+      "type": "n",
+      "definition": "NOT NULL color"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_name_lower_not_null",
+      "type": "n",
+      "definition": "NOT NULL name_lower"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_created_by_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((kind = ANY (ARRAY['project'::text, 'task'::text])))"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_name_not_null",
+      "type": "n",
+      "definition": "NOT NULL name"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_payload_not_null",
+      "type": "n",
+      "definition": "NOT NULL payload"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_project_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, project_id) REFERENCES projects(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "board_columns",
+      "name": "board_columns_project_idx",
+      "definition": "CREATE INDEX board_columns_project_idx ON public.board_columns USING btree (project_id, \"position\")"
+    },
+    {
+      "table": "board_columns",
+      "name": "board_columns_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX board_columns_workspace_id_id_uq ON public.board_columns USING btree (workspace_id, id)"
+    },
+    {
+      "table": "files",
+      "name": "files_project_idx",
+      "definition": "CREATE INDEX files_project_idx ON public.files USING btree (workspace_id, project_id) WHERE (project_id IS NOT NULL)"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_checklist_idx",
+      "definition": "CREATE INDEX issue_checklist_items_checklist_idx ON public.issue_checklist_items USING btree (checklist_id, \"position\")"
+    },
+    {
+      "table": "issue_checklist_items",
+      "name": "issue_checklist_items_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_checklist_items_pkey ON public.issue_checklist_items USING btree (id)"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_issue_idx",
+      "definition": "CREATE INDEX issue_checklists_issue_idx ON public.issue_checklists USING btree (issue_id, \"position\")"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_checklists_pkey ON public.issue_checklists USING btree (id)"
+    },
+    {
+      "table": "issue_checklists",
+      "name": "issue_checklists_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX issue_checklists_workspace_id_id_uq ON public.issue_checklists USING btree (workspace_id, id)"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_issue_idx",
+      "definition": "CREATE INDEX issue_links_issue_idx ON public.issue_links USING btree (issue_id)"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_pkey",
+      "definition": "CREATE UNIQUE INDEX issue_links_pkey ON public.issue_links USING btree (id)"
+    },
+    {
+      "table": "issue_links",
+      "name": "issue_links_target_idx",
+      "definition": "CREATE INDEX issue_links_target_idx ON public.issue_links USING btree (workspace_id, target_kind, target_id)"
+    },
+    {
+      "table": "issue_views",
+      "name": "issue_views_project_idx",
+      "definition": "CREATE INDEX issue_views_project_idx ON public.issue_views USING btree (project_id)"
+    },
+    {
+      "table": "issues",
+      "name": "issues_parent_subtask_idx",
+      "definition": "CREATE INDEX issues_parent_subtask_idx ON public.issues USING btree (workspace_id, parent_id, subtask_position)"
+    },
+    {
+      "table": "issues",
+      "name": "issues_project_archived_idx",
+      "definition": "CREATE INDEX issues_project_archived_idx ON public.issues USING btree (project_id, archived_at)"
+    },
+    {
+      "table": "issues",
+      "name": "issues_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX issues_workspace_id_id_uq ON public.issues USING btree (workspace_id, id)"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_project_id_user_id_pk",
+      "definition": "CREATE UNIQUE INDEX project_members_project_id_user_id_pk ON public.project_members USING btree (project_id, user_id)"
+    },
+    {
+      "table": "project_members",
+      "name": "project_members_user_idx",
+      "definition": "CREATE INDEX project_members_user_idx ON public.project_members USING btree (workspace_id, user_id)"
+    },
+    {
+      "table": "projects",
+      "name": "projects_pkey",
+      "definition": "CREATE UNIQUE INDEX projects_pkey ON public.projects USING btree (id)"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX projects_workspace_id_id_uq ON public.projects USING btree (workspace_id, id)"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_position_idx",
+      "definition": "CREATE INDEX projects_workspace_position_idx ON public.projects USING btree (workspace_id, \"position\")"
+    },
+    {
+      "table": "projects",
+      "name": "projects_workspace_sector_idx",
+      "definition": "CREATE INDEX projects_workspace_sector_idx ON public.projects USING btree (workspace_id, sector_id)"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_pkey",
+      "definition": "CREATE UNIQUE INDEX work_tags_pkey ON public.work_tags USING btree (id)"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_project_name_uq",
+      "definition": "CREATE UNIQUE INDEX work_tags_project_name_uq ON public.work_tags USING btree (project_id, name_lower) WHERE (project_id IS NOT NULL)"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_workspace_idx",
+      "definition": "CREATE INDEX work_tags_workspace_idx ON public.work_tags USING btree (workspace_id)"
+    },
+    {
+      "table": "work_tags",
+      "name": "work_tags_workspace_name_uq",
+      "definition": "CREATE UNIQUE INDEX work_tags_workspace_name_uq ON public.work_tags USING btree (workspace_id, name_lower) WHERE (project_id IS NULL)"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_pkey",
+      "definition": "CREATE UNIQUE INDEX work_templates_pkey ON public.work_templates USING btree (id)"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_project_idx",
+      "definition": "CREATE INDEX work_templates_project_idx ON public.work_templates USING btree (project_id) WHERE (project_id IS NOT NULL)"
+    },
+    {
+      "table": "work_templates",
+      "name": "work_templates_workspace_kind_idx",
+      "definition": "CREATE INDEX work_templates_workspace_kind_idx ON public.work_templates USING btree (workspace_id, kind)"
+    }
+  ]
+}
