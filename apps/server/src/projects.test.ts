@@ -5,7 +5,7 @@ import type { Project, ProjectMember, ProjectStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { createFile } from "./drive";
 import { columnsOf } from "./issues";
@@ -381,6 +381,143 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
       .where(and(eq(searchChunks.sourceKind, "file"), eq(searchChunks.sourceId, file.id)));
     expect(reopenedIssueChunks.length).toBeGreaterThan(0);
     expect(reopenedFileChunks.length).toBeGreaterThan(0);
+  });
+
+  test("S1 + S2: reindex FOR SHARE serializes with private restriction and reopen publishes before reindexing", async () => {
+    const createRes = await api(ana, "/projects", jsonInit("POST", { name: "Race Project" }));
+    const { project, statuses } = await readJson<{ project: Project; statuses: ProjectStatus[] }>(createRes);
+    const issueId = await seedIssueInProject({
+      projectId: project.id,
+      columnId: must(statuses[0], "first status").id,
+      title: "Race issue",
+    });
+    const { row: file } = await createFile(server.deps, {
+      workspaceId,
+      title: "Race file",
+      content: { kind: "document", markdown: "Race content" },
+      projectId: project.id,
+      author: { type: "person", id: ana.user.id },
+    });
+    const chunksFor = async (kind: "issue" | "file", id: string) =>
+      (
+        await server.deps.db
+          .select({ id: searchChunks.id })
+          .from(searchChunks)
+          .where(and(eq(searchChunks.sourceKind, kind), eq(searchChunks.sourceId, id)))
+      ).length;
+
+    // S1: pause reindex for both issue and file while PATCH visibility -> private runs concurrently.
+    for (const [kind, id] of [
+      ["issue", issueId],
+      ["file", file.id],
+    ] as const) {
+      await api(ana, `/projects/${project.id}`, jsonInit("PATCH", { visibility: "workspace" }));
+      await reindex(server.deps, { kind, id });
+      expect(await chunksFor(kind, id)).toBeGreaterThan(0);
+
+      await holdNextIndexWrite(server, async ({ begun, release }) => {
+        const writing = reindex(server.deps, { kind, id });
+        await begun;
+        const patchPromise = api(
+          ana,
+          `/projects/${project.id}`,
+          jsonInit("PATCH", { visibility: "private" }),
+        );
+        await new Promise((r) => setTimeout(r, 25));
+        release();
+        const [, patchRes] = await Promise.all([writing, patchPromise]);
+        expect(patchRes.status).toBe(200);
+        expect(await chunksFor(kind, id)).toBe(0);
+      });
+    }
+
+    // S2: reopen publishes workspace event immediately after commit, BEFORE awaiting reindexMany.
+    const order: string[] = [];
+    const off = server.deps.hub.onPublish((target, event) => {
+      if (event.projectId !== project.id) return;
+      if (target.startsWith("workspace:") && event.type === "project.updated")
+        order.push("workspace:updated");
+      if (target === `user:${workspaceId}:${bia.user.id}` && event.type === "project.deleted") {
+        order.push("bia:deleted");
+      }
+    });
+    await holdNextIndexWrite(server, async ({ begun, release }) => {
+      const reopenPromise = api(
+        ana,
+        `/projects/${project.id}`,
+        jsonInit("PATCH", { visibility: "workspace" }),
+      );
+      await begun;
+      const restrictPromise = api(
+        ana,
+        `/projects/${project.id}`,
+        jsonInit("PATCH", { visibility: "private" }),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      release();
+      const [reopenRes, restrictRes] = await Promise.all([reopenPromise, restrictPromise]);
+      expect(reopenRes.status).toBe(200);
+      expect(restrictRes.status).toBe(200);
+    });
+    off();
+    expect(order).toEqual(["workspace:updated", "bia:deleted"]);
+  });
+
+  test("S4 + D5 + D6: editing private project keeps members intact, non-private rejects member writes (409), transition enrolls only actor", async () => {
+    // S4: owner renaming a private project created by Ana must not enroll owner as manager
+    const privRes = await api(
+      ana,
+      "/projects",
+      jsonInit("POST", { name: "Private Original", visibility: "private" }),
+    );
+    const { project: priv } = await readJson<{ project: Project }>(privRes);
+    const renameByOwner = await api(
+      owner,
+      `/projects/${priv.id}`,
+      jsonInit("PATCH", { name: "Private Renamed" }),
+    );
+    expect(renameByOwner.status).toBe(200);
+    const membersAfterRename = await readJson<{ members: ProjectMember[] }>(
+      await api(owner, `/projects/${priv.id}/members`),
+    );
+    expect(membersAfterRename.members.map((m) => [m.userId, m.role])).toEqual([[ana.user.id, "manager"]]);
+    expect(
+      (await api(owner, `/projects/${priv.id}/members/${ana.user.id}`, jsonInit("PATCH", { role: "editor" })))
+        .status,
+    ).toBe(409);
+
+    // D6: member mutations on workspace or sector projects return 409 project.not_private
+    const secRes = await api(
+      caio,
+      "/projects",
+      jsonInit("POST", { name: "Sector Owned By Caio", sectorId: activeSectorId }),
+    );
+    const { project: secProj } = await readJson<{ project: Project }>(secRes);
+    const addOnSector = await api(
+      ana,
+      `/projects/${secProj.id}/members`,
+      jsonInit("POST", { userId: bia.user.id, role: "manager" }),
+    );
+    expect(addOnSector.status).toBe(409);
+    expect((await readJson<{ error: { code: string } }>(addOnSector)).error.code).toBe("project.not_private");
+
+    // Seed a stale legacy row directly in DB to verify D6 wipe on transition
+    await server.deps.db.insert(schema.projectMembers).values({
+      workspaceId,
+      projectId: secProj.id,
+      userId: bia.user.id,
+      role: "manager",
+    });
+
+    // D5 + D6: Ana (sector lead) converts Caio's sector project to private -> wipes stale Bia, enrolls ONLY Ana
+    const toPrivate = await api(ana, `/projects/${secProj.id}`, jsonInit("PATCH", { visibility: "private" }));
+    expect(toPrivate.status).toBe(200);
+    const privMembers = await readJson<{ members: ProjectMember[] }>(
+      await api(ana, `/projects/${secProj.id}/members`),
+    );
+    expect(privMembers.members.map((m) => [m.userId, m.role])).toEqual([[ana.user.id, "manager"]]);
+    expect((await api(caio, `/projects/${secProj.id}`)).status).toBe(404);
+    expect((await api(bia, `/projects/${secProj.id}`)).status).toBe(404);
   });
 });
 

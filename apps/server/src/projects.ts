@@ -469,39 +469,19 @@ export async function updateProject(
         .returning();
       if (!next) throw notFound("Project not found");
 
-      // Prevent the actor (and original creator on transition) from locking themselves out of a private project.
-      if (nextVisibility === "private") {
+      // D5 + D6: only on a transition from non-private to private, wipe any prior memberships and
+      // enroll only the actor as manager. Editing an already-private project leaves members untouched (S4).
+      if (current.visibility !== "private" && nextVisibility === "private") {
         await tx
-          .insert(projectMembers)
-          .values({
-            workspaceId: me.workspaceId,
-            projectId: next.id,
-            userId: me.userId,
-            role: "manager",
-            createdAt: at,
-          })
-          .onConflictDoUpdate({
-            target: [projectMembers.projectId, projectMembers.userId],
-            set: { role: "manager" },
-          });
-        if (current.visibility !== "private" && current.createdBy && current.createdBy !== me.userId) {
-          const [creatorMember] = await tx
-            .select({ userId: members.userId })
-            .from(members)
-            .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, current.createdBy)));
-          if (creatorMember) {
-            await tx
-              .insert(projectMembers)
-              .values({
-                workspaceId: me.workspaceId,
-                projectId: next.id,
-                userId: current.createdBy,
-                role: "manager",
-                createdAt: at,
-              })
-              .onConflictDoNothing();
-          }
-        }
+          .delete(projectMembers)
+          .where(and(eq(projectMembers.workspaceId, me.workspaceId), eq(projectMembers.projectId, next.id)));
+        await tx.insert(projectMembers).values({
+          workspaceId: me.workspaceId,
+          projectId: next.id,
+          userId: me.userId,
+          role: "manager",
+          createdAt: at,
+        });
       }
 
       // Immediately purge search index entries when restricting a workspace project to sector/private.
@@ -551,6 +531,17 @@ export async function updateProject(
       };
     });
 
+  // Publish immediately after commit, before awaiting search reindexing (S2), so a newer restriction's
+  // `project.deleted` event can never be overtaken by an older reopen's `workspace: project.updated`.
+  publishAudienceTransition(
+    deps,
+    me.workspaceId,
+    projectId,
+    beforeAudience,
+    afterAudience,
+    allWorkspaceUserIds,
+  );
+
   if (reindexVisibilityOpened) {
     const [issueRows, fileRows] = await Promise.all([
       deps.db
@@ -579,15 +570,6 @@ export async function updateProject(
       );
     }
   }
-
-  publishAudienceTransition(
-    deps,
-    me.workspaceId,
-    projectId,
-    beforeAudience,
-    afterAudience,
-    allWorkspaceUserIds,
-  );
 
   const [counts, statusRows] = await Promise.all([
     openIssueCountsByProject(deps.db, viewer, [projectId]),
@@ -661,6 +643,9 @@ export async function addProjectMember(
   const at = deps.now();
   const { project, member } = await deps.db.transaction(async (tx) => {
     const current = await requireLockedProject(tx, viewer, projectId, "no key update", "manage_members");
+    if (current.visibility !== "private") {
+      throw conflict("project.not_private", "Only private projects manage explicit members");
+    }
 
     const [wsMember] = await tx
       .select({ userId: members.userId, handle: members.handle, name: users.name })
@@ -727,6 +712,9 @@ export async function updateProjectMember(
   const viewer = viewerOf(me);
   const { project, member } = await deps.db.transaction(async (tx) => {
     const current = await requireLockedProject(tx, viewer, projectId, "no key update", "manage_members");
+    if (current.visibility !== "private") {
+      throw conflict("project.not_private", "Only private projects manage explicit members");
+    }
 
     const [existing] = await tx
       .select({
@@ -788,6 +776,9 @@ export async function removeProjectMember(
   const viewer = viewerOf(me);
   const { afterAudience } = await deps.db.transaction(async (tx) => {
     const current = await requireLockedProject(tx, viewer, projectId, "no key update", "manage_members");
+    if (current.visibility !== "private") {
+      throw conflict("project.not_private", "Only private projects manage explicit members");
+    }
     const txDb = tx as unknown as Db;
 
     const [existing] = await tx

@@ -188,7 +188,7 @@ describe("invalidation table", () => {
     expect(keysForEvent(event, "w")).toEqual([]);
   });
 
-  test("project and issue events invalidate project queries inside the event's workspace", () => {
+  test("project, issue and sector events invalidate project and issue queries inside the event's workspace", () => {
     for (const type of ["project.updated", "project.deleted"] as const) {
       const keys = keysForEvent(
         { type, payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
@@ -199,6 +199,8 @@ describe("invalidation table", () => {
         ["getProject", { workspaceId: "w", projectId: "prj_1" }],
         ["listProjectStatuses", { workspaceId: "w", projectId: "prj_1" }],
         ["listProjectMembers", { workspaceId: "w", projectId: "prj_1" }],
+        ["listIssues", { workspaceId: "w" }],
+        ["getIssueBySeq", { workspaceId: "w" }],
       ]);
     }
     const createdKeys = keysForEvent(
@@ -211,6 +213,12 @@ describe("invalidation table", () => {
       "w",
     ).map((k) => k.method);
     expect(updatedKeys).toContain("listProjects");
+    const sectorKeys = keysForEvent(
+      { type: "sector.updated", payload: { sectorId: "sec_1" }, scope: { kind: "workspace" } },
+      "w",
+    ).map((k) => k.method);
+    expect(sectorKeys).toContain("listProjects");
+    expect(sectorKeys).toContain("getProject");
   });
 });
 

@@ -182,6 +182,8 @@ const OTHER_FAMILIES: Record<string, string> = {
   members: "people",
   notifications: "the person's inbox",
   processes: "a sector's processes; an agent_task step runs on the sector itself, with no agent",
+  projects:
+    "project CRUD, members and custom statuses; status agentId validates active agent and talk access in projects.ts",
   reminders: "a reminder for an archived agent answers 404",
   routines: "routines; a routine's run refuses an archived agent (agent_gone)",
   "runner-pairings": "pairs a runner",

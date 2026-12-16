@@ -263,6 +263,8 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getProject", { projectId: p.projectId }),
       ws(ctx)("listProjectStatuses", { projectId: p.projectId }),
       ws(ctx)("listProjectMembers", { projectId: p.projectId }),
+      ws(ctx)("listIssues"),
+      ws(ctx)("getIssueBySeq"),
     ],
   },
   "project.deleted": {
@@ -271,6 +273,8 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getProject", { projectId: p.projectId }),
       ws(ctx)("listProjectStatuses", { projectId: p.projectId }),
       ws(ctx)("listProjectMembers", { projectId: p.projectId }),
+      ws(ctx)("listIssues"),
+      ws(ctx)("getIssueBySeq"),
     ],
   },
   "calendar_event.saved": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
@@ -353,6 +357,9 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listSectorGrants", { sectorId }),
         // A paused or archived sector changes what its processes may do.
         k("listProcesses"),
+        // Sector membership or status changes affect which projects a reader can see.
+        k("listProjects"),
+        k("getProject"),
         // ...whether its desk conversations reply on their own, and what a bridge bound to it may reach.
         k("getDeskConversation"),
         k("getDeskSectorResources", { sectorId }),

@@ -31,6 +31,15 @@ interface Request {
 
 type Handler = (req: Request) => unknown;
 
+export interface FakeSector {
+  id: string;
+  workspaceId: string;
+  name: string;
+  archivedAt: string | null;
+  memberIds: string[];
+  leadIds: string[];
+}
+
 export interface FakeState {
   users: T.User[];
   workspaces: (T.Workspace & { settings: { timezone: string } })[];
@@ -39,6 +48,7 @@ export interface FakeState {
   messages: T.Message[];
   /** Per person and channel: id of the last message they read. */
   reads: Map<string, string>;
+  sectors: FakeSector[];
   projects: (Omit<T.Project, "openIssueCount" | "statuses"> & { workspaceId: string })[];
   projectMembers: (Omit<T.ProjectMember, "name" | "handle"> & { workspaceId: string })[];
   projectStatuses: (T.ProjectStatus & { workspaceId: string })[];
@@ -196,11 +206,21 @@ function sampleState(): FakeState {
       }),
     ],
     reads: new Map(),
+    sectors: [
+      {
+        id: "sec_hardware",
+        workspaceId,
+        name: "Hardware",
+        archivedAt: null,
+        memberIds: [ada.id, sam.id],
+        leadIds: [ada.id],
+      },
+    ],
     projects: [
       {
         id: "prj_firmware",
         workspaceId,
-        sectorId: null,
+        sectorId: "sec_hardware",
         name: "Harbor firmware",
         description: "Tide sensor firmware milestones.",
         color: "cobalt",
@@ -300,6 +320,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         channels: [],
         messages: [],
         reads: new Map(),
+        sectors: [],
         projects: [],
         projectMembers: [],
         projectStatuses: [],
@@ -369,6 +390,15 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
   };
   const reactionsOf = (msg: T.Message) => ({ reactions: msg.reactions });
   const isAdmin = (role: T.Role) => role === "owner" || role === "admin";
+  const requireWritableSector = (m: FakeState["members"][number], sectorId: string) => {
+    const sec = state.sectors.find((x) => x.workspaceId === m.workspaceId && x.id === sectorId);
+    if (!sec || (!isAdmin(m.role) && !sec.memberIds.includes(m.userId))) {
+      throw new Fail(404, "not_found", "Sector not found");
+    }
+    if (sec.archivedAt !== null) {
+      throw new Fail(409, "sector.archived", "The sector is archived");
+    }
+  };
   const projectRoleOf = (
     m: FakeState["members"][number],
     p: FakeState["projects"][number],
@@ -376,8 +406,17 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     if (p.workspaceId !== m.workspaceId) return "none";
     if (isAdmin(m.role)) return "manager";
     const isCreator = p.createdBy !== null && p.createdBy === m.userId;
-    if (p.visibility === "workspace") return isCreator ? "manager" : "editor";
-    if (p.visibility === "sector") return isCreator ? "manager" : "none";
+    const sec = p.sectorId
+      ? state.sectors.find((x) => x.workspaceId === m.workspaceId && x.id === p.sectorId)
+      : undefined;
+    if (p.visibility === "workspace") {
+      return isCreator || sec?.leadIds.includes(m.userId) ? "manager" : "editor";
+    }
+    if (p.visibility === "sector") {
+      if (!p.sectorId) return isCreator ? "manager" : "none";
+      if (!sec || !sec.memberIds.includes(m.userId)) return "none";
+      return isCreator || sec.leadIds.includes(m.userId) ? "manager" : "editor";
+    }
     const pm = state.projectMembers.find(
       (x) => x.workspaceId === m.workspaceId && x.projectId === p.id && x.userId === m.userId,
     );
@@ -388,14 +427,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       .filter((x) => x.workspaceId === workspaceId && x.projectId === projectId)
       .sort((a, b) => a.position - b.position)
       .map(({ workspaceId: _w, ...st }) => st);
-  const renumberProjectStatuses = (workspaceId: string, projectId: string) => {
-    const ordered = state.projectStatuses
-      .filter((x) => x.workspaceId === workspaceId && x.projectId === projectId)
-      .sort(
-        (a, b) =>
-          PROJECT_STAGES.indexOf(a.stage) - PROJECT_STAGES.indexOf(b.stage) || a.position - b.position,
-      );
-    ordered.forEach((st, idx) => {
+  const saveProjectStatusOrder = (ordered: (T.ProjectStatus & { workspaceId: string })[]) => {
+    const sorted = [...ordered].sort(
+      (a, b) => PROJECT_STAGES.indexOf(a.stage) - PROJECT_STAGES.indexOf(b.stage),
+    );
+    sorted.forEach((st, idx) => {
       st.position = idx;
     });
   };
@@ -688,6 +724,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (visibility === "sector" && !sectorId) {
         throw new Fail(400, "invalid_request", "A sector project requires a sectorId");
       }
+      if (sectorId) requireWritableSector(m, sectorId);
       const at = now().toISOString();
       const wsProjects = state.projects.filter((x) => x.workspaceId === m.workspaceId);
       const nextPos = wsProjects.length > 0 ? Math.max(...wsProjects.map((x) => x.position)) + 1 : 0;
@@ -746,6 +783,13 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (nextVisibility === "sector" && !nextSectorId) {
         throw new Fail(400, "invalid_request", "A sector project requires a sectorId");
       }
+      if (
+        nextSectorId !== null &&
+        (input.sectorId !== undefined || (nextVisibility === "sector" && p.visibility !== "sector"))
+      ) {
+        requireWritableSector(m, nextSectorId);
+      }
+      const prevVisibility = p.visibility;
       const at = now().toISOString();
       if (input.name !== undefined) p.name = input.name.trim();
       if (input.description !== undefined) p.description = input.description;
@@ -757,20 +801,17 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (input.defaultView !== undefined) p.defaultView = input.defaultView;
       if (input.archived !== undefined) p.archivedAt = input.archived ? (p.archivedAt ?? at) : null;
       p.updatedAt = at;
-      if (p.visibility === "private") {
-        const existing = state.projectMembers.find(
-          (x) => x.workspaceId === m.workspaceId && x.projectId === p.id && x.userId === m.userId,
+      if (prevVisibility !== "private" && p.visibility === "private") {
+        state.projectMembers = state.projectMembers.filter(
+          (x) => !(x.workspaceId === m.workspaceId && x.projectId === p.id),
         );
-        if (existing) existing.role = "manager";
-        else {
-          state.projectMembers.push({
-            workspaceId: m.workspaceId,
-            projectId: p.id,
-            userId: m.userId,
-            role: "manager",
-            createdAt: at,
-          });
-        }
+        state.projectMembers.push({
+          workspaceId: m.workspaceId,
+          projectId: p.id,
+          userId: m.userId,
+          role: "manager",
+          createdAt: at,
+        });
       }
       return { project: toProject(p), statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
@@ -791,6 +832,9 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     },
     addProjectMember: (req) => {
       const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
       const input = bodyOf(s.object({ userId: s.string, role: s.optional(MEMBER_ROLE_SCHEMA) }), req.body);
       const wsMember = state.members.find(
         (x) => x.workspaceId === p.workspaceId && x.userId === input.userId,
@@ -828,6 +872,9 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     },
     updateProjectMember: (req) => {
       const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
       const { role } = bodyOf(s.object({ role: MEMBER_ROLE_SCHEMA }), req.body);
       const targetUserId = req.params.userId ?? "";
       const existing = state.projectMembers.find(
@@ -851,6 +898,9 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     },
     removeProjectMember: (req) => {
       const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
       const targetUserId = req.params.userId ?? "";
       const existing = state.projectMembers.find(
         (x) => x.workspaceId === p.workspaceId && x.projectId === p.id && x.userId === targetUserId,
@@ -900,16 +950,20 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         name: input.name.trim(),
         stage: input.stage,
         color: input.color ?? null,
-        position: after ? after.position + 0.5 : cols.length,
+        position: cols.length,
         agentId: null,
       };
       state.projectStatuses.push(created);
-      renumberProjectStatuses(p.workspaceId, p.id);
+      const sameStage = cols.filter((x) => x.stage === input.stage);
+      const anchor = after ?? sameStage[sameStage.length - 1];
+      const ordered = [...cols];
+      ordered.splice(anchor ? ordered.indexOf(anchor) + 1 : ordered.length, 0, created);
+      saveProjectStatusOrder(ordered);
       const statuses = projectStatusesOf(p.workspaceId, p.id);
       return { status: statuses.find((x) => x.id === created.id), statuses };
     },
     updateProjectStatus: (req) => {
-      const { p } = projectIn(req, "manage");
+      const { m, p } = projectIn(req, "manage");
       const input = bodyOf(
         s.object({
           name: s.optional(s.string),
@@ -920,22 +974,53 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         }),
         req.body,
       );
+      if (input.agentId !== undefined) {
+        if (!isAdmin(m.role)) throw new Fail(403, "forbidden", "Only an admin sets the agent of a status");
+        const allowsAgent =
+          p.visibility === "workspace" || (p.visibility === "sector" && p.sectorId !== null);
+        if (input.agentId !== null && !allowsAgent) {
+          throw new Fail(403, "forbidden", "Agents cannot be assigned to statuses in a private project");
+        }
+      }
       const cols = state.projectStatuses
         .filter((x) => x.workspaceId === p.workspaceId && x.projectId === p.id)
         .sort((a, b) => a.position - b.position);
       const col = cols.find((x) => x.id === req.params.statusId);
       if (!col) throw new Fail(404, "not_found", "Status not found");
-      if (input.stage !== undefined && input.stage !== col.stage) {
-        if (cols.filter((x) => x.stage === col.stage).length <= 1) {
-          throw new Fail(409, "issue.column_last_of_stage", "Each stage keeps at least one status");
-        }
-        col.stage = input.stage;
+      const nextStage = input.stage ?? col.stage;
+      const stageChanged = nextStage !== col.stage;
+      if (stageChanged && cols.filter((x) => x.stage === col.stage).length <= 1) {
+        throw new Fail(409, "issue.column_last_of_stage", "Each stage keeps at least one status");
       }
       if (input.name !== undefined) col.name = input.name.trim();
       if (input.color !== undefined) col.color = input.color;
       if (input.agentId !== undefined) col.agentId = input.agentId;
-      if (input.index !== undefined) col.position = input.index - 0.5;
-      renumberProjectStatuses(p.workspaceId, p.id);
+      if (stageChanged) col.stage = nextStage;
+      if (stageChanged || input.index !== undefined) {
+        const rest = cols.filter((x) => x.id !== col.id);
+        if (stageChanged) {
+          const sameStage = rest.filter((x) => x.stage === nextStage);
+          const ordered = [...rest];
+          if (input.index !== undefined) {
+            const first = ordered.findIndex((x) => x.stage === nextStage);
+            const count = sameStage.length + 1;
+            if (first >= 0) {
+              ordered.splice(Math.min(Math.max(input.index, first), first + count - 1), 0, col);
+            } else {
+              ordered.push(col);
+            }
+          } else {
+            const anchor = sameStage[sameStage.length - 1];
+            ordered.splice(anchor ? ordered.indexOf(anchor) + 1 : ordered.length, 0, col);
+          }
+          saveProjectStatusOrder(ordered);
+        } else if (input.index !== undefined) {
+          const first = cols.findIndex((x) => x.stage === col.stage);
+          const count = cols.filter((x) => x.stage === col.stage).length;
+          rest.splice(Math.min(Math.max(input.index, first), first + count - 1), 0, col);
+          saveProjectStatusOrder(rest);
+        }
+      }
       const statuses = projectStatusesOf(p.workspaceId, p.id);
       return { status: statuses.find((x) => x.id === col.id), statuses };
     },
@@ -957,7 +1042,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         }
       }
       state.projectStatuses = state.projectStatuses.filter((x) => x.id !== col.id);
-      renumberProjectStatuses(p.workspaceId, p.id);
+      saveProjectStatusOrder(cols.filter((x) => x.id !== col.id));
       return { statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
   };

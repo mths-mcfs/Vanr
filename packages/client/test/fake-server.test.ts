@@ -117,8 +117,21 @@ describe("fake server", () => {
   test("projects, members and custom statuses work end-to-end against the fake server", async () => {
     const { api, workspaceId, server } = setup();
     const initial = await api.listProjects({ workspaceId });
-    expect(initial.map((p) => p.name)).toEqual(["Harbor firmware", "Board roadmap"]);
+    expect(initial.map((p) => [p.name, p.visibility, p.sectorId])).toEqual([
+      ["Harbor firmware", "workspace", "sec_hardware"],
+      ["Board roadmap", "private", null],
+    ]);
     expect(initial[0]?.statuses).toHaveLength(5);
+
+    // S9: unknown sectorId returns 404; D6: non-private project rejects member writes with 409
+    const badSector = await api
+      .createProject({ workspaceId, body: { name: "Missing", sectorId: "sector_missing" } })
+      .catch((e) => e);
+    expect(badSector).toMatchObject({ status: 404, code: "not_found" });
+    const nonPrivMember = await api
+      .addProjectMember({ workspaceId, projectId: "prj_firmware", body: { userId: "user_sam" } })
+      .catch((e) => e);
+    expect(nonPrivMember).toMatchObject({ status: 409, code: "project.not_private" });
 
     // Sam (member) sees only the workspace project, not the private project
     server.signIn("user_sam");
@@ -156,25 +169,53 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(lastMgr).toMatchObject({ status: 409, code: "project.last_manager" });
 
-    const withQa = await api.createProjectStatus({
+    // S8: moving a status right within its stage and across stages without index
+    const withSecond = await api.createProjectStatus({
       workspaceId,
       projectId: created.id,
-      body: { name: "QA", stage: "reviewing", color: "violet" },
+      body: { name: "Second", stage: "todo", color: "violet" },
     });
-    expect(withQa).toHaveLength(6);
-    const qa = withQa.find((st) => st.name === "QA");
-    if (!qa) throw new Error("Expected QA status");
-    const renamed = await api.updateProjectStatus({
+    expect(withSecond.filter((st) => st.stage === "todo").map((st) => st.name)).toEqual(["To do", "Second"]);
+    const firstTodo = withSecond.find((st) => st.name === "To do");
+    const secondTodo = withSecond.find((st) => st.name === "Second");
+    if (!firstTodo || !secondTodo) throw new Error("Expected todo statuses");
+    const swapped = await api.updateProjectStatus({
       workspaceId,
       projectId: created.id,
-      statusId: qa.id,
-      body: { name: "Verification" },
+      statusId: firstTodo.id,
+      body: { index: 1 },
     });
-    expect(renamed.some((st) => st.name === "Verification")).toBe(true);
+    expect(swapped.filter((st) => st.stage === "todo").map((st) => st.name)).toEqual(["Second", "To do"]);
+    const movedToDone = await api.updateProjectStatus({
+      workspaceId,
+      projectId: created.id,
+      statusId: secondTodo.id,
+      body: { stage: "done" },
+    });
+    expect(movedToDone.filter((st) => st.stage === "done").map((st) => st.name)).toEqual(["Done", "Second"]);
+
+    // S10: D4 rejects agentId on private project status, allows and persists on workspace project status
+    const privAgentErr = await api
+      .updateProjectStatus({
+        workspaceId,
+        projectId: created.id,
+        statusId: firstTodo.id,
+        body: { agentId: "agt_1" },
+      })
+      .catch((e) => e);
+    expect(privAgentErr).toMatchObject({ status: 403, code: "forbidden" });
+    const wsStatuses = await api.updateProjectStatus({
+      workspaceId,
+      projectId: "prj_firmware",
+      statusId: "col_prj_firmware_todo",
+      body: { agentId: "agt_1" },
+    });
+    expect(wsStatuses.find((st) => st.id === "col_prj_firmware_todo")?.agentId).toBe("agt_1");
+
     const afterDelete = await api.deleteProjectStatus({
       workspaceId,
       projectId: created.id,
-      statusId: qa.id,
+      statusId: secondTodo.id,
     });
     expect(afterDelete).toHaveLength(5);
 
