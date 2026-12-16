@@ -1,10 +1,13 @@
-// Parser, serializer, ProseMirror NodeView, React portal wrapper, and `/base` picker for embedded
-// Base views written as fenced ```base code blocks inside wiki pages.
+// Parser, serializer, ProseMirror NodeView, source/target guards, React portal wrapper, and `/base`
+// picker for embedded Base views written as fenced ```base code blocks inside wiki pages.
 import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
+import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
+import { $prose } from "@milkdown/kit/utils";
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Callout, Dialog, DialogContent, Field } from "@vanr/ui";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { ySyncPluginKey } from "y-prosemirror";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { CodeBlockExtensionContext, CodeBlockRenderer } from "./code-block.ts";
@@ -22,6 +25,9 @@ const MAX_SOURCE_CHARS = 4_096;
 const MAX_ID_CHARS = 200;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reject C0/DEL control chars and whitespace in IDs
 const VALID_ID = /^[^\s\u0000-\u001f\u007f]+$/;
+
+/** Marks explicit programmatic Base embed transactions so `baseSourceGuardPlugin` lets them through. */
+export const baseEmbedInternalMeta = "wiki-base-embed-internal";
 
 function cleanId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -96,47 +102,275 @@ export function serializeBaseEmbed(ref: BaseEmbedRef): string {
   return JSON.stringify({ baseId: ref.baseId.trim(), viewId: ref.viewId.trim() }, null, 2);
 }
 
-/** Inserts a ```base block at the current editor selection, replacing an empty paragraph when possible. */
-export function insertBaseEmbedBlock(view: EditorView, ref: BaseEmbedRef): boolean {
+/** Tracked insertion target for an open `/base` picker; mapped through remote/local edits. */
+export type BaseInsertTarget = {
+  pos: number;
+  end: number;
+  innerPos: number;
+  typeName: string;
+};
+
+export const baseInsertTargetKey = new PluginKey<BaseInsertTarget | null>("wiki-base-insert-target");
+
+/** Captures the block currently holding the caret when `/base` opens its picker. */
+export function captureBaseInsertTarget(view: EditorView): BaseInsertTarget | null {
+  const { $from } = view.state.selection;
+  if ($from.depth < 1) return null;
+  const pos = $from.before($from.depth);
+  const end = $from.after($from.depth);
+  return {
+    pos,
+    end,
+    innerPos: pos + 1,
+    typeName: $from.parent.type.name,
+  };
+}
+
+/**
+ * Tracks the original block targeted by `/base` across ProseMirror/Yjs transactions.
+ * Selection changes never retarget it; if a remote peer deletes or replaces the block, the target
+ * clears to `null` and `onLost` fires so the open picker cancels instead of inserting elsewhere.
+ */
+export const baseInsertTargetPlugin = (onLost: () => void) =>
+  $prose(
+    () =>
+      new Plugin<BaseInsertTarget | null>({
+        key: baseInsertTargetKey,
+        state: {
+          init: () => null,
+          apply(tr, value, _oldState, newState) {
+            const meta: unknown = tr.getMeta(baseInsertTargetKey);
+            if (meta !== undefined) {
+              return meta === null ? null : (meta as BaseInsertTarget);
+            }
+            if (value === null || !tr.docChanged) return value;
+            const innerRes = tr.mapping.mapResult(value.innerPos, 1);
+            if (innerRes.deleted) return null;
+            const startRes = tr.mapping.mapResult(value.pos, 1);
+            const node = newState.doc.nodeAt(startRes.pos);
+            if (node === null || node.type.name !== value.typeName) return null;
+            const nextEnd = startRes.pos + node.nodeSize;
+            if (innerRes.pos < startRes.pos + 1 || innerRes.pos > nextEnd - 1) return null;
+            return {
+              pos: startRes.pos,
+              end: nextEnd,
+              innerPos: innerRes.pos,
+              typeName: value.typeName,
+            };
+          },
+        },
+        view: () => ({
+          update(view, prevState) {
+            const prev = baseInsertTargetKey.getState(prevState) ?? null;
+            const next = baseInsertTargetKey.getState(view.state) ?? null;
+            if (prev !== null && next === null) onLost();
+          },
+        }),
+      }),
+  );
+
+/**
+ * Inserts a ```base block at the tracked `/base` target (never following a later selection change),
+ * ensures a visible paragraph follows it, and moves selection into that visible paragraph.
+ */
+export function insertBaseEmbedAtTarget(
+  view: EditorView,
+  target: BaseInsertTarget,
+  ref: BaseEmbedRef,
+): boolean {
   if (!view.editable) return false;
   const codeBlockType = view.state.schema.nodes.code_block;
+  const paragraphType = view.state.schema.nodes.paragraph;
   if (codeBlockType === undefined) return false;
+
+  const liveNode = view.state.doc.nodeAt(target.pos);
+  if (liveNode === null || liveNode.type.name !== target.typeName) return false;
+
   const serialized = serializeBaseEmbed(ref);
-  const node = codeBlockType.create(
+  const baseNode = codeBlockType.create(
     { language: "base" },
     serialized === "" ? null : view.state.schema.text(serialized),
   );
-  const { $from } = view.state.selection;
+
+  const $pos = view.state.doc.resolve(target.pos);
+  const parent = $pos.parent;
+  const index = $pos.index();
+  const tr = view.state.tr.setMeta(baseEmbedInternalMeta, true).setMeta(baseInsertTargetKey, null);
+  let afterBasePos: number;
+
   if (
-    $from.depth >= 1 &&
-    $from.parent.type.name === "paragraph" &&
-    $from.parent.content.size === 0 &&
-    $from
-      .node($from.depth - 1)
-      .canReplaceWith($from.index($from.depth - 1), $from.index($from.depth - 1) + 1, codeBlockType)
+    liveNode.type.name === "paragraph" &&
+    liveNode.content.size === 0 &&
+    parent.canReplaceWith(index, index + 1, codeBlockType)
   ) {
-    const pos = $from.before($from.depth);
-    view.dispatch(view.state.tr.replaceWith(pos, pos + $from.parent.nodeSize, node));
-    return true;
+    tr.replaceWith(target.pos, target.pos + liveNode.nodeSize, baseNode);
+    afterBasePos = target.pos + baseNode.nodeSize;
+  } else {
+    let insertedAt: number | null = null;
+    for (let depth = $pos.depth; depth >= 0; depth--) {
+      const container = depth === 0 ? view.state.doc : $pos.node(depth);
+      const afterIndex = $pos.index(depth) + 1;
+      if (container.canReplaceWith(afterIndex, afterIndex, codeBlockType)) {
+        insertedAt = depth === $pos.depth ? target.pos + liveNode.nodeSize : $pos.after(depth + 1);
+        break;
+      }
+    }
+    if (insertedAt === null) return false;
+    tr.insert(insertedAt, baseNode);
+    afterBasePos = insertedAt + baseNode.nodeSize;
   }
-  for (let depth = $from.depth; depth >= 1; depth--) {
-    const parent = $from.node(depth - 1);
-    const afterIndex = $from.index(depth - 1) + 1;
-    if (parent.canReplaceWith(afterIndex, afterIndex, codeBlockType)) {
-      const insertAt = $from.after(depth);
-      view.dispatch(view.state.tr.insert(insertAt, node));
-      return true;
+
+  // Ensure a visible paragraph immediately after the embed and move caret into it so typing/pasting
+  // never lands inside the hidden ```base code source.
+  const nextSibling = tr.doc.nodeAt(afterBasePos);
+  if (paragraphType !== undefined && (nextSibling === null || nextSibling.type.name !== "paragraph")) {
+    const $after = tr.doc.resolve(afterBasePos);
+    if ($after.parent.canReplaceWith($after.index(), $after.index(), paragraphType)) {
+      tr.insert(afterBasePos, paragraphType.create());
     }
   }
-  return false;
+  const visibleAfter = tr.doc.nodeAt(afterBasePos);
+  if (visibleAfter !== null && visibleAfter.type.name === "paragraph") {
+    tr.setSelection(TextSelection.create(tr.doc, afterBasePos + 1));
+  }
+  view.dispatch(tr);
+  return true;
 }
+
+function isBaseCodeBlock(node: ProseMirrorNode | null): boolean {
+  return (
+    node !== null &&
+    node.type.name === "code_block" &&
+    String(node.attrs.language ?? "")
+      .trim()
+      .toLowerCase() === "base"
+  );
+}
+
+/** Whether the ```base block at `blockPos` currently has its raw source folded closed. */
+export function isClosedBaseEmbedAt(view: EditorView, blockPos: number): boolean {
+  if (!isBaseCodeBlock(view.state.doc.nodeAt(blockPos))) return false;
+  const dom = view.nodeDOM(blockPos);
+  return !(dom instanceof HTMLElement && dom.dataset.source === "open");
+}
+
+function closedBaseBlockContaining(view: EditorView, pos: number): number | null {
+  const { doc } = view.state;
+  const clamped = Math.max(0, Math.min(doc.content.size, pos));
+  const $pos = doc.resolve(clamped);
+  for (let depth = $pos.depth; depth >= 1; depth--) {
+    const ancestor = $pos.node(depth);
+    if (isBaseCodeBlock(ancestor)) {
+      const blockPos = $pos.before(depth);
+      if (isClosedBaseEmbedAt(view, blockPos)) return blockPos;
+    }
+  }
+  return null;
+}
+
+/**
+ * Focuses the editor while keeping the caret out of any closed ```base source.
+ * Never mutates the document (zero Yjs updates).
+ */
+export function focusOutsideClosedBaseEmbed(view: EditorView): void {
+  const { from, to } = view.state.selection;
+  if (closedBaseBlockContaining(view, from) !== null || closedBaseBlockContaining(view, to) !== null) {
+    let targetPos: number | null = null;
+    view.state.doc.descendants((node, pos) => {
+      if (targetPos !== null) return false;
+      if (node.isTextblock && !(isBaseCodeBlock(node) && isClosedBaseEmbedAt(view, pos))) {
+        targetPos = pos + 1;
+        return false;
+      }
+      return true;
+    });
+    if (targetPos !== null) {
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, targetPos)));
+    }
+  }
+  view.focus();
+}
+
+/**
+ * Prevents accidental typing or pasting into the hidden `<code>` of a folded ```base block
+ * (`data-source="closed"`), while allowing whole-block ops, remote Yjs sync, and explicit edits
+ * once the user opens "Show code" (`data-source="open"`).
+ */
+export const baseSourceGuardPlugin = () =>
+  $prose(() => {
+    let viewRef: EditorView | null = null;
+    return new Plugin({
+      view(view) {
+        viewRef = view;
+        return {
+          destroy() {
+            viewRef = null;
+          },
+        };
+      },
+      filterTransaction(tr, state) {
+        if (!tr.docChanged) return true;
+        if (tr.getMeta(ySyncPluginKey) !== undefined) return true;
+        if (tr.getMeta(baseEmbedInternalMeta) === true) return true;
+        const view = viewRef;
+        if (view === null) return true;
+
+        const closedBlocks: { start: number; end: number }[] = [];
+        state.doc.descendants((node, pos) => {
+          if (isBaseCodeBlock(node) && isClosedBaseEmbedAt(view, pos)) {
+            closedBlocks.push({ start: pos, end: pos + node.nodeSize });
+            return false;
+          }
+          return true;
+        });
+        if (closedBlocks.length === 0) return true;
+
+        for (const step of tr.steps) {
+          let blocked = false;
+          const map = step.getMap();
+          map.forEach((oldStart, oldEnd) => {
+            if (blocked) return;
+            for (const block of closedBlocks) {
+              const touchesInterior = oldStart < block.end - 1 && oldEnd > block.start + 1;
+              const insertInside =
+                oldStart === oldEnd && oldStart >= block.start + 1 && oldStart <= block.end - 1;
+              const coversWholeBlock = oldStart <= block.start && oldEnd >= block.end;
+              if ((touchesInterior || insertInside) && !coversWholeBlock) {
+                blocked = true;
+                return;
+              }
+            }
+          });
+          if (blocked) return false;
+          for (const block of closedBlocks) {
+            block.start = map.map(block.start, 1);
+            block.end = map.map(block.end, -1);
+          }
+        }
+        return true;
+      },
+      props: {
+        handleTextInput(view, from, to) {
+          return (
+            closedBaseBlockContaining(view, from) !== null || closedBaseBlockContaining(view, to) !== null
+          );
+        },
+        handlePaste(view) {
+          const { from, to } = view.state.selection;
+          return (
+            closedBaseBlockContaining(view, from) !== null || closedBaseBlockContaining(view, to) !== null
+          );
+        },
+      },
+    });
+  });
 
 export type BaseEmbedPortalEntry = {
   id: string;
   host: HTMLElement;
   source: string;
   editable: boolean;
-  updateRef: (next: BaseEmbedRef) => boolean;
+  updateRef: (next: BaseEmbedRef, expectedSource?: string) => boolean;
 };
 
 export type BaseEmbedRegistry = {
@@ -156,6 +390,7 @@ class BaseEmbedView implements NodeView {
   readonly contentDOM = document.createElement("code");
   readonly #id = `base-embed-${++nextEmbedId}`;
   readonly #bar = document.createElement("div");
+  readonly #pre = document.createElement("pre");
   readonly #host = document.createElement("div");
   readonly #select: HTMLSelectElement;
   readonly #destroySelect: () => void;
@@ -186,15 +421,14 @@ class BaseEmbedView implements NodeView {
     this.#sourceToggle.addEventListener("click", this.#onToggleSource);
     this.#bar.append(this.#select, this.#sourceToggle);
 
-    const pre = document.createElement("pre");
-    pre.className = "wiki-base-embed__source";
-    pre.dataset.language = "base";
-    pre.append(this.contentDOM);
+    this.#pre.className = "wiki-base-embed__source";
+    this.#pre.dataset.language = "base";
+    this.#pre.append(this.contentDOM);
 
     this.#host.className = "wiki-base-embed__host";
     this.#host.contentEditable = "false";
 
-    this.dom.append(this.#bar, pre, this.#host);
+    this.dom.append(this.#bar, this.#pre, this.#host);
 
     this.#setSourceOpen(false);
     this.#syncEditable();
@@ -207,10 +441,13 @@ class BaseEmbedView implements NodeView {
   }
 
   #setSourceOpen(open: boolean) {
-    this.dom.dataset.source = open ? "open" : "closed";
+    const visible = open && this.#canEdit();
+    this.dom.dataset.source = visible ? "open" : "closed";
+    this.#pre.hidden = !visible;
+    this.contentDOM.contentEditable = visible ? "true" : "false";
     const labels = this.text();
-    this.#sourceToggle.textContent = open ? labels.hideSource : labels.showSource;
-    this.#sourceToggle.setAttribute("aria-expanded", String(open));
+    this.#sourceToggle.textContent = visible ? labels.hideSource : labels.showSource;
+    this.#sourceToggle.setAttribute("aria-expanded", String(visible));
   }
 
   readonly #onToggleSource = () => {
@@ -229,27 +466,29 @@ class BaseEmbedView implements NodeView {
     if (current === null || current.type !== this.node.type) return;
     if (String(current.attrs.language ?? "") === nextLanguage) return;
     this.view.dispatch(
-      this.view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, language: nextLanguage }),
+      this.view.state.tr
+        .setMeta(baseEmbedInternalMeta, true)
+        .setNodeMarkup(pos, undefined, { ...current.attrs, language: nextLanguage }),
     );
   }
 
-  readonly #updateRef = (next: BaseEmbedRef): boolean => {
+  readonly #updateRef = (next: BaseEmbedRef, expectedSource?: string): boolean => {
     if (!this.#canEdit()) return false;
     const pos = this.getPos();
     if (pos === undefined) return false;
     const current = this.view.state.doc.nodeAt(pos);
     if (current === null || current.type !== this.node.type) return false;
-    if (
-      String(current.attrs.language ?? "")
-        .trim()
-        .toLowerCase() !== "base"
-    )
-      return false;
+    if (!isBaseCodeBlock(current)) return false;
+    if (expectedSource !== undefined && current.textContent !== expectedSource) return false;
     const serialized = serializeBaseEmbed(next);
     if (current.textContent === serialized) return false;
     const from = pos + 1;
     const to = pos + current.nodeSize - 1;
-    this.view.dispatch(this.view.state.tr.replaceWith(from, to, this.view.state.schema.text(serialized)));
+    this.view.dispatch(
+      this.view.state.tr
+        .setMeta(baseEmbedInternalMeta, true)
+        .replaceWith(from, to, this.view.state.schema.text(serialized)),
+    );
     return true;
   };
 
@@ -262,6 +501,8 @@ class BaseEmbedView implements NodeView {
     this.#sourceToggle.disabled = !canEdit;
     if (!canEdit && this.dom.dataset.source === "open") {
       this.#setSourceOpen(false);
+    } else if (!canEdit) {
+      this.contentDOM.contentEditable = "false";
     }
     this.#publish();
   };
@@ -278,24 +519,20 @@ class BaseEmbedView implements NodeView {
   }
 
   update(node: ProseMirrorNode): boolean {
-    if (node.type !== this.node.type) return false;
-    if (
-      String(node.attrs.language ?? "")
-        .trim()
-        .toLowerCase() !== "base"
-    )
-      return false;
+    if (node.type !== this.node.type || !isBaseCodeBlock(node)) return false;
     this.node = node;
     this.#syncEditable();
     return true;
   }
 
   stopEvent(event: Event): boolean {
+    if (this.dom.dataset.source !== "open") return true;
     return event.target instanceof globalThis.Node && !this.contentDOM.contains(event.target);
   }
 
   ignoreMutation(mutation: { type: string; target: globalThis.Node }): boolean {
     if (this.#host.contains(mutation.target)) return true;
+    if (mutation.type === "attributes" && mutation.target === this.contentDOM) return true;
     return mutation.type !== "selection" && !this.contentDOM.contains(mutation.target);
   }
 
@@ -400,41 +637,68 @@ export function BasePickerDialog({
 
   const [selectedBaseId, setSelectedBaseId] = useState(initial?.baseId ?? "");
   const [selectedViewId, setSelectedViewId] = useState(initial?.viewId ?? "");
+  const [missingNotice, setMissingNotice] = useState<"base" | "view" | null>(null);
 
-  const bases = useApiQuery("listBases", { workspaceId });
-  const availableBases = bases.data ?? [];
+  const bases = useApiQuery("listBases", { workspaceId }, { refetchOnMount: "always" });
+  const basesReady = !bases.isPending && !bases.isFetching && !bases.isError;
+  const availableBases = !bases.isError ? (bases.data ?? []) : [];
+  const baseStillListed =
+    basesReady && selectedBaseId !== "" && availableBases.some((each) => each.id === selectedBaseId);
 
-  // Default to the first readable Base when inserting or when the previously referenced Base is absent.
+  // Separate insert defaults from edit mode: in edit mode, never silently pick another Base.
   useEffect(() => {
-    if (bases.data === undefined || bases.data.length === 0) return;
-    if (selectedBaseId !== "" && bases.data.some((each) => each.id === selectedBaseId)) return;
-    const first = bases.data[0];
-    if (first !== undefined) {
-      setSelectedBaseId(first.id);
-      setSelectedViewId("");
+    if (!basesReady) return;
+    if (availableBases.length === 0) return;
+    if (selectedBaseId !== "" && availableBases.some((each) => each.id === selectedBaseId)) return;
+    if (mode === "insert") {
+      const first = availableBases[0];
+      if (first !== undefined) {
+        setSelectedBaseId(first.id);
+        setSelectedViewId("");
+      }
+      return;
     }
-  }, [bases.data, selectedBaseId]);
+    if (selectedBaseId !== "") {
+      setSelectedBaseId("");
+      setSelectedViewId("");
+      setMissingNotice("base");
+    }
+  }, [basesReady, availableBases, selectedBaseId, mode]);
 
   const baseDetail = useApiQuery(
     "getBase",
     { workspaceId, baseId: selectedBaseId },
-    { enabled: selectedBaseId !== "" },
+    { enabled: selectedBaseId !== "" && !bases.isError, refetchOnMount: "always" },
   );
 
-  // Guard against stale responses when the user switches Bases before an earlier request settles.
-  const loadedBase = baseDetail.data?.id === selectedBaseId ? baseDetail.data : undefined;
+  // Guard against stale responses and cached data after a failed refetch (`403`/`404`/`503`).
+  const detailReady = !baseDetail.isPending && !baseDetail.isFetching && !baseDetail.isError;
+  const loadedBase =
+    basesReady && detailReady && baseStillListed && baseDetail.data?.id === selectedBaseId
+      ? baseDetail.data
+      : undefined;
   const views = loadedBase?.views ?? [];
 
+  // Separate insert defaults from edit mode: in edit mode, a removed view clears to "" and warns
+  // instead of silently falling back to `views[0]`.
   useEffect(() => {
     if (loadedBase === undefined) return;
     if (selectedViewId !== "" && loadedBase.views.some((each) => each.id === selectedViewId)) return;
-    const preferred =
-      initial !== null && initial.baseId === loadedBase.id
-        ? loadedBase.views.find((each) => each.id === initial.viewId)
-        : undefined;
-    const nextView = preferred ?? loadedBase.views[0];
-    setSelectedViewId(nextView?.id ?? "");
-  }, [loadedBase, selectedViewId, initial]);
+    if (mode === "insert") {
+      setSelectedViewId(loadedBase.views[0]?.id ?? "");
+      return;
+    }
+    if (selectedViewId !== "") {
+      setSelectedViewId("");
+      setMissingNotice("view");
+    } else if (
+      initial !== null &&
+      initial.baseId === loadedBase.id &&
+      !loadedBase.views.some((each) => each.id === initial.viewId)
+    ) {
+      setMissingNotice("view");
+    }
+  }, [loadedBase, selectedViewId, mode, initial]);
 
   useEffect(() => {
     if (!editable) onClose();
@@ -442,7 +706,9 @@ export function BasePickerDialog({
 
   const canSubmit =
     editable &&
-    selectedBaseId !== "" &&
+    basesReady &&
+    detailReady &&
+    baseStillListed &&
     selectedViewId !== "" &&
     loadedBase !== undefined &&
     views.some((each) => each.id === selectedViewId);
@@ -483,19 +749,25 @@ export function BasePickerDialog({
             <Callout tone="danger" role="alert" title={t("baseEmbed.pickerLoadFailed")}>
               {describe(bases.error)}
             </Callout>
-          ) : !bases.isPending && availableBases.length === 0 ? (
+          ) : basesReady && availableBases.length === 0 ? (
             <p className="wiki-base-picker__note">{t("baseEmbed.pickerEmpty")}</p>
           ) : (
             <>
+              {missingNotice === "base" && (
+                <p className="wiki-base-picker__note" role="status">
+                  {t("baseEmbed.pickerBaseMissing")}
+                </p>
+              )}
               <Field label={t("baseEmbed.pickerBase")} controlId={baseSelectId} required>
                 <select
                   id={baseSelectId}
                   className="wiki-base-picker__select"
                   value={selectedBaseId}
-                  disabled={bases.isPending}
+                  disabled={!basesReady}
                   onChange={(event) => {
                     setSelectedBaseId(event.target.value);
                     setSelectedViewId("");
+                    setMissingNotice(null);
                   }}
                 >
                   <option value="">{t("baseEmbed.pickerBasePlaceholder")}</option>
@@ -514,30 +786,40 @@ export function BasePickerDialog({
                 ) : loadedBase !== undefined && views.length === 0 ? (
                   <p className="wiki-base-picker__note">{t("baseEmbed.pickerNoViews")}</p>
                 ) : (
-                  <Field label={t("baseEmbed.pickerView")} controlId={viewSelectId} required>
-                    <select
-                      id={viewSelectId}
-                      className="wiki-base-picker__select"
-                      value={selectedViewId}
-                      disabled={loadedBase === undefined}
-                      onChange={(event) => setSelectedViewId(event.target.value)}
-                    >
-                      <option value="">{t("baseEmbed.pickerViewPlaceholder")}</option>
-                      {views.map((view) => {
-                        const typeLabel = filesT(`view.type.${view.type}`);
-                        const trimmed = view.name.trim();
-                        const label =
-                          trimmed === "" || trimmed.toLowerCase() === typeLabel.toLowerCase()
-                            ? typeLabel
-                            : `${trimmed} (${typeLabel})`;
-                        return (
-                          <option key={view.id} value={view.id}>
-                            {label}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </Field>
+                  <>
+                    {missingNotice === "view" && (
+                      <p className="wiki-base-picker__note" role="status">
+                        {t("baseEmbed.pickerViewMissing")}
+                      </p>
+                    )}
+                    <Field label={t("baseEmbed.pickerView")} controlId={viewSelectId} required>
+                      <select
+                        id={viewSelectId}
+                        className="wiki-base-picker__select"
+                        value={selectedViewId}
+                        disabled={loadedBase === undefined}
+                        onChange={(event) => {
+                          setSelectedViewId(event.target.value);
+                          setMissingNotice(null);
+                        }}
+                      >
+                        <option value="">{t("baseEmbed.pickerViewPlaceholder")}</option>
+                        {views.map((view) => {
+                          const typeLabel = filesT(`view.type.${view.type}`);
+                          const trimmed = view.name.trim();
+                          const label =
+                            trimmed === "" || trimmed.toLowerCase() === typeLabel.toLowerCase()
+                              ? typeLabel
+                              : `${trimmed} (${typeLabel})`;
+                          return (
+                            <option key={view.id} value={view.id}>
+                              {label}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </Field>
+                  </>
                 ))}
             </>
           )}

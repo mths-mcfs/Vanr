@@ -380,6 +380,10 @@ export default {
   "baseEmbed.pickerNoViews": "Esta Base não tem visões disponíveis.",
   "baseEmbed.pickerLoadFailed": "Não foi possível carregar as Bases.",
   "baseEmbed.pickerViewsFailed": "Não foi possível carregar as visões desta Base.",
+  "baseEmbed.pickerBaseMissing":
+    "A Base selecionada anteriormente não está mais disponível. Escolha uma Base substituta.",
+  "baseEmbed.pickerViewMissing":
+    "A visão selecionada anteriormente não está mais disponível. Escolha uma visão substituta.",
 
   "table.add_row": "Adicionar uma linha aqui",
   "table.add_col": "Adicionar uma coluna aqui",

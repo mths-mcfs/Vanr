@@ -371,6 +371,10 @@ export default {
   "baseEmbed.pickerNoViews": "This Base has no views available.",
   "baseEmbed.pickerLoadFailed": "Could not load Bases.",
   "baseEmbed.pickerViewsFailed": "Could not load the views of this Base.",
+  "baseEmbed.pickerBaseMissing":
+    "The previously selected Base is no longer available. Choose a replacement Base.",
+  "baseEmbed.pickerViewMissing":
+    "The previously selected view is no longer available. Choose a replacement view.",
 
   "table.add_row": "Add a row here",
   "table.add_col": "Add a column here",

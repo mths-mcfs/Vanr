@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { AppLink, useGo } from "../../../app/navigation.tsx";
-import { ScreenLoading } from "../../../app/screens.tsx";
+import { ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useActorName } from "../shared.tsx";
 import { PAGE, useRows, useSaveRow, useTotals } from "./data.ts";
@@ -190,6 +190,7 @@ function LoadedEmbeddedBase({
 }) {
   const t = useMessages("wiki");
   const filesT = useMessages("files");
+  const describe = useErrorMessage("files");
   const { locale } = useLocale();
   const go = useGo();
   const names = useActorName(workspaceId);
@@ -346,6 +347,11 @@ function LoadedEmbeddedBase({
         </div>
       </header>
       <div className="wiki-base-embed__body">
+        {newRow.isError && (
+          <p className="bases__error" role="alert">
+            {describe(newRow.error)}
+          </p>
+        )}
         {ownData ? (
           <Suspense fallback={<ScreenLoading />}>
             {view.type === "chart" ? (

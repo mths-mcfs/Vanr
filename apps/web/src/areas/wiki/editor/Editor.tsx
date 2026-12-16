@@ -57,8 +57,13 @@ import {
   type BaseEmbedRef,
   type BaseEmbedRegistry,
   BasePickerDialog,
+  baseInsertTargetKey,
+  baseInsertTargetPlugin,
+  baseSourceGuardPlugin,
+  captureBaseInsertTarget,
   createBaseEmbedRenderer,
-  insertBaseEmbedBlock,
+  focusOutsideClosedBaseEmbed,
+  insertBaseEmbedAtTarget,
   parseBaseEmbed,
 } from "./BaseEmbed.tsx";
 import { BlockMenu } from "./BlockMenu.tsx";
@@ -356,6 +361,19 @@ type MenuItem =
 
 const LINK_HITS = 8;
 
+/** Blocks local document mutations immediately when the editor is read-only or locked (e.g. 4409). */
+const lockGuardPlugin = (isEditable: () => boolean) =>
+  $prose(
+    () =>
+      new Plugin({
+        filterTransaction(tr) {
+          if (!tr.docChanged) return true;
+          if (tr.getMeta(ySyncPluginKey) !== undefined) return true;
+          return isEditable();
+        },
+      }),
+  );
+
 /** Lights the block an agent just changed: its presence holds a cursor there for a few seconds. */
 const agentBlocks = (awareness: () => Live["provider"]["awareness"]) =>
   $prose(
@@ -415,6 +433,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const editorRef = useRef<Milkdown | null>(null);
   const editable = useRef(props.editable);
+  editable.current = props.editable;
+  const liveLockedRef = useRef(props.source.kind === "live" && props.source.live.isReadOnly?.() === true);
+  const canEditNow = useCallback(() => editable.current && !liveLockedRef.current, []);
   const latest = useRef(props);
   latest.current = props;
   const words = useRef(t);
@@ -489,11 +510,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   const [edited, setEdited] = useState<readonly string[]>([]);
   const [baseEmbeds, setBaseEmbeds] = useState<readonly BaseEmbedPortalEntry[]>([]);
-  const [basePicker, setBasePicker] = useState<{
-    mode: "insert" | "edit";
-    initial: BaseEmbedRef | null;
-    apply: (ref: BaseEmbedRef) => void;
-  } | null>(null);
+  const [basePicker, setBasePicker] = useState<
+    | {
+        mode: "insert";
+        initial: null;
+        apply: (ref: BaseEmbedRef) => void;
+      }
+    | {
+        mode: "edit";
+        entryId: string;
+        expectedSource: string;
+        initial: BaseEmbedRef | null;
+        apply: (ref: BaseEmbedRef) => void;
+      }
+    | null
+  >(null);
   const baseEmbedRegistry = useMemo<BaseEmbedRegistry>(
     () => ({
       upsert(entry) {
@@ -555,6 +586,33 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (container === null || element === null || grip === null) return;
     let disposed = false;
     const live = source.kind === "live" ? source.live : null;
+    liveLockedRef.current = live?.isReadOnly?.() === true;
+    const unsubscribeReadOnly = live?.onReadOnlyChange?.((nextReadOnly) => {
+      liveLockedRef.current = nextReadOnly;
+      if (nextReadOnly) {
+        blockProviderRef.current?.hide();
+        setBlockMenu(null);
+        setTrigger(null);
+        setBasePicker(null);
+      }
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        view.setProps({});
+        if (nextReadOnly) {
+          const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
+          const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
+          const hasBaseInsert = (baseInsertTargetKey.getState(view.state) ?? null) !== null;
+          if (hasForced || hasTracked || hasBaseInsert) {
+            view.dispatch(
+              view.state.tr
+                .setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close())
+                .setMeta(blockTargetKey, null)
+                .setMeta(baseInsertTargetKey, null),
+            );
+          }
+        }
+      });
+    });
     const onSelection = (snapshot: SelectionSnapshot | null) => {
       if (snapshot === null) {
         setSelectionUi(null);
@@ -592,7 +650,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         if (source.kind === "static") ctx.set(defaultValueCtx, source.body);
         ctx.update(editorViewOptionsCtx, (options) => ({
           ...options,
-          editable: () => editable.current,
+          editable: () => canEditNow(),
           // Read on every update, so a renamed page's editor carries the new title.
           attributes: () => ({
             class: "wiki-prose",
@@ -600,7 +658,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             "aria-multiline": "true",
             "aria-label": latest.current.label,
             // Read, not edited: the text box says so, as its contenteditable does.
-            ...(!editable.current && { "aria-readonly": "true" }),
+            ...(!canEditNow() && { "aria-readonly": "true" }),
             spellcheck: "true",
           }),
         }));
@@ -689,9 +747,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
                 hideSource: words.current("baseEmbed.hideSource"),
               }),
               registry: baseEmbedRegistry,
-              isEditable: () => editable.current,
+              isEditable: canEditNow,
             }),
           },
+        }),
+      )
+      .use(lockGuardPlugin(canEditNow))
+      .use(baseSourceGuardPlugin())
+      .use(
+        baseInsertTargetPlugin(() => {
+          setBasePicker((current) => (current?.mode === "insert" ? null : current));
         }),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
@@ -736,6 +801,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
     return () => {
       disposed = true;
+      unsubscribeReadOnly?.();
       editorRef.current = null;
       blockProviderRef.current = null;
       setBaseEmbeds([]);
@@ -746,7 +812,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showComments, showProvenance, baseEmbedRegistry]);
+  }, [source, frame, showProposed, showComments, showProvenance, baseEmbedRegistry, canEditNow]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
@@ -773,16 +839,28 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (!props.editable) {
         const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
         const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
-        if (hasForced || hasTracked) {
+        const hasBaseInsert = (baseInsertTargetKey.getState(view.state) ?? null) !== null;
+        if (hasForced || hasTracked || hasBaseInsert) {
           view.dispatch(
             view.state.tr
               .setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close())
-              .setMeta(blockTargetKey, null),
+              .setMeta(blockTargetKey, null)
+              .setMeta(baseInsertTargetKey, null),
           );
         }
       }
     });
   }, [props.editable, props.label]);
+
+  // Close an open Change-view dialog automatically if another peer removes the block, changes its
+  // language, or edits its JSON source while the dialog is open.
+  useEffect(() => {
+    if (basePicker === null || basePicker.mode !== "edit") return;
+    const liveEntry = baseEmbeds.find((each) => each.id === basePicker.entryId);
+    if (liveEntry === undefined || liveEntry.source !== basePicker.expectedSource) {
+      setBasePicker(null);
+    }
+  }, [baseEmbeds, basePicker]);
 
   // Track native drag on the handle, block Milkdown's native mouseup focus-steal on non-drag clicks,
   // capture pre-grip TextSelection before Milkdown replaces it with NodeSelection, and close BubbleMenu on focusout.
@@ -978,7 +1056,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       return found;
     },
     focus() {
-      editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
+      editorRef.current?.action((ctx) => focusOutsideClosedBaseEmbed(ctx.get(editorViewCtx)));
     },
     isEmpty() {
       let empty: boolean | null = null;
@@ -992,10 +1070,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       let applied = false;
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
+        if (!canEditNow() || !view.editable) return;
         if (options?.onlyIfEmpty && ctx.get(serializerCtx)(view.state.doc).trim() !== "") return;
         const parsed = ctx.get(parserCtx)(markdown);
         view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
-        view.focus();
+        focusOutsideClosedBaseEmbed(view);
         applied = true;
       });
       return applied;
@@ -1067,7 +1146,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       let applied = false;
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
-        if (!editable.current || !view.editable) return;
+        if (!canEditNow() || !view.editable) return;
         const { from, to } = view.state.selection;
         view.dispatch(view.state.tr.insertText(text, from, to));
         applied = true;
@@ -1132,30 +1211,36 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const pick = (item: MenuItem) => {
     const editor = editorRef.current;
     const open = trigger;
-    if (editor === null || open === null || !editable.current) {
+    if (editor === null || open === null || !canEditNow()) {
       setTrigger(null);
       return;
     }
     let openedPicker = false;
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
-      if (!editable.current || !view.editable) return;
+      if (!canEditNow() || !view.editable) return;
       if (item.kind === "slash") {
         const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
         if (open.from !== open.to) tr.delete(open.from, open.to);
         view.dispatch(tr);
         if (item.item.id === "base" && latest.current.workspaceId !== undefined) {
+          const captured = captureBaseInsertTarget(view);
+          if (captured === null) return;
+          view.dispatch(view.state.tr.setMeta(baseInsertTargetKey, captured));
           openedPicker = true;
           setBasePicker({
             mode: "insert",
             initial: null,
             apply: (nextRef) => {
-              if (!editable.current) return;
+              if (!canEditNow()) return;
               editorRef.current?.action((innerCtx) => {
                 const innerView = innerCtx.get(editorViewCtx);
-                if (!editable.current || !innerView.editable) return;
-                insertBaseEmbedBlock(innerView, nextRef);
-                innerView.focus();
+                if (!canEditNow() || !innerView.editable) return;
+                const liveTarget = baseInsertTargetKey.getState(innerView.state) ?? null;
+                if (liveTarget === null) return;
+                if (insertBaseEmbedAtTarget(innerView, liveTarget, nextRef)) {
+                  innerView.focus();
+                }
               });
             },
           });
@@ -1465,14 +1550,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             source={entry.source}
             editable={props.editable && entry.editable}
             onReconfigure={() => {
-              if (!editable.current) return;
-              const parsed = parseBaseEmbed(entry.source);
+              if (!canEditNow()) return;
+              const expectedSource = entry.source;
+              const parsed = parseBaseEmbed(expectedSource);
               setBasePicker({
                 mode: "edit",
+                entryId: entry.id,
+                expectedSource,
                 initial: parsed.ok ? parsed.ref : null,
                 apply: (nextRef) => {
-                  if (!editable.current) return;
-                  entry.updateRef(nextRef);
+                  if (!canEditNow()) return;
+                  entry.updateRef(nextRef, expectedSource);
                 },
               });
             }}
@@ -1486,9 +1574,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           workspaceId={props.workspaceId}
           mode={basePicker.mode}
           initial={basePicker.initial}
-          editable={props.editable}
+          editable={props.editable && !liveLockedRef.current}
           onSelect={basePicker.apply}
-          onClose={() => setBasePicker(null)}
+          onClose={() => {
+            setBasePicker(null);
+            editorRef.current?.action((ctx) => {
+              const view = ctx.get(editorViewCtx);
+              if ((baseInsertTargetKey.getState(view.state) ?? null) !== null) {
+                view.dispatch(view.state.tr.setMeta(baseInsertTargetKey, null));
+              }
+            });
+          }}
         />
       )}
       {showBubble && selectionUi !== null && (
