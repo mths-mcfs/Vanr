@@ -69,7 +69,19 @@ export class FakeIssueExtras {
     return {
       ...issue,
       parent: parent === undefined ? null : ref(parent),
-      subIssues: refs([...this.parents].filter(([, p]) => p === issue.id).map(([child]) => child)),
+      subIssues: [...this.parents]
+        .filter(([, p]) => p === issue.id)
+        .map(([child]) => seen(child))
+        .filter((x): x is I => x !== undefined)
+        .sort((a, b) => {
+          const ap = a.subtaskPosition ?? null;
+          const bp = b.subtaskPosition ?? null;
+          if (ap !== null && bp !== null && ap !== bp) return ap - bp;
+          if (ap !== null && bp === null) return -1;
+          if (ap === null && bp !== null) return 1;
+          return a.number - b.number;
+        })
+        .map(ref),
       blockedBy: refs(this.blocks.filter((b) => b.blockedId === issue.id).map((b) => b.blockerId)),
       blocks: refs(this.blocks.filter((b) => b.blockerId === issue.id).map((b) => b.blockedId)),
       session: session === null ? null : this.sessionView(session, scope),
@@ -217,9 +229,10 @@ export class FakeIssueExtras {
       const agent = kit.talks(scope, String(params.agentId ?? ""));
       return agent === undefined ? fail(403, "forbidden", "You can't talk to this agent") : agent;
     };
-    /** As the server does: a blocker kept to a channel the issue isn't is logged without its number. */
+    /** As the server does: a blocker kept to a channel or project the issue isn't in is logged without its number. */
     const logBlocker = (issue: I, blocker: I, scope: Scope, event: string, said: string) =>
-      blocker.channelId !== null && blocker.channelId !== issue.channelId
+      (blocker.channelId !== null && blocker.channelId !== issue.channelId) ||
+      ((blocker.projectId ?? null) !== null && blocker.projectId !== (issue.projectId ?? null))
         ? kit.log(issue, me(scope), event, `${said} a private issue`)
         : kit.log(issue, me(scope), event, `${said} #${blocker.number}`, { number: String(blocker.number) });
     return {

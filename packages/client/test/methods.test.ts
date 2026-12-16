@@ -155,6 +155,16 @@ const EXTRAS: Record<string, string> = {
   updateProjectStatus: "updates a custom status on a project (#393 PR-3); after the table",
   deleteProjectStatus:
     "deletes a custom status on a project and remaps its tasks (#393 PR-3); after the table",
+  listIssueChecklists: "lists named checklists and items of a task (#393 PR-4); after the table",
+  createIssueChecklist: "creates a named checklist on a task (#393 PR-4); after the table",
+  updateIssueChecklist: "updates a named checklist on a task (#393 PR-4); after the table",
+  deleteIssueChecklist: "deletes a named checklist on a task (#393 PR-4); after the table",
+  createIssueChecklistItem: "adds an item to a task checklist (#393 PR-4); after the table",
+  updateIssueChecklistItem: "updates an item in a task checklist (#393 PR-4); after the table",
+  deleteIssueChecklistItem: "deletes an item from a task checklist (#393 PR-4); after the table",
+  listWorkTags: "lists workspace and visible project tags (#393 PR-4); after the table",
+  createWorkTag: "creates a structured tag in a workspace or project (#393 PR-4); after the table",
+  deleteWorkTag: "deletes a structured tag (#393 PR-4); after the table",
 };
 
 const rows: Row[] = table.methods;

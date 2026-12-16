@@ -13,6 +13,7 @@ import { syncSessions } from "./issue-sessions";
 import {
   columnsOf,
   createIssue,
+  deleteColumn,
   issueById,
   issueByNumber,
   notifyComment,
@@ -21,6 +22,7 @@ import {
   toIssue,
   toIssues,
   updateIssue,
+  updateIssueTx,
 } from "./issues";
 import type { RunningServer } from "./server";
 
@@ -678,5 +680,91 @@ describe("positions on the board", () => {
       code: "not_found",
       message: "Issue not found",
     });
+  });
+
+  test("updateIssueTx handles completedAt transitions, date range validation, archivedAt, and column deletion", async () => {
+    const { owner, workspaceId: ws } = await freshWorkspace("HumanCore");
+    const cols = await columnsOf(server.deps.db, ws);
+    const todo = cols.find((c) => c.stage === "todo");
+    const done = cols.find((c) => c.stage === "done");
+    if (!todo || !done) throw new Error("missing columns");
+    const by = person(owner);
+    const v = { workspaceId: ws, userId: owner.user.id };
+
+    expect(
+      await failure(
+        createIssue(server.deps, {
+          workspaceId: ws,
+          title: "Invalid range",
+          startDate: "2026-10-10",
+          dueDate: "2026-10-01",
+          author: by,
+        }),
+      ),
+    ).toEqual({ status: 400, code: "issue.date_range" });
+
+    const created = await createIssue(server.deps, {
+      workspaceId: ws,
+      title: "Done at birth",
+      columnId: done.id,
+      startDate: "2026-10-01",
+      dueDate: "2026-10-10",
+      author: by,
+    });
+    expect(created.completedAt).toBeInstanceOf(Date);
+
+    // Move out of done via updateIssueTx -> clears completedAt; archive -> sets archivedAt
+    const moved = await server.deps.db.transaction(async (tx) => {
+      const res = await updateIssueTx(server.deps, tx, created, { columnId: todo.id, archived: true }, by, {
+        viewer: v,
+      });
+      return res;
+    });
+    await moved.afterCommit();
+    expect(moved.row.completedAt).toBeNull();
+    expect(moved.row.archivedAt).toBeInstanceOf(Date);
+
+    // Deleting a non-done column into done sets completedAt on moved tasks
+    const [extraTodo] = await server.deps.db
+      .insert(schema.boardColumns)
+      .values({ id: newId("col"), workspaceId: ws, name: "Queue", stage: "todo", position: 9 })
+      .returning();
+    if (!extraTodo) throw new Error("missing extra column");
+    const queued = await createIssue(server.deps, {
+      workspaceId: ws,
+      title: "Queued",
+      columnId: extraTodo.id,
+      author: by,
+    });
+    expect(queued.completedAt).toBeNull();
+    await deleteColumn(server.deps.db, ws, extraTodo.id, done.id);
+    const reloaded = await issueById(server.deps.db, ws, queued.id);
+    expect(reloaded.columnId).toBe(done.id);
+    expect(reloaded.completedAt).toBeInstanceOf(Date);
+
+    // Subtask ordering in toIssue: subtaskPosition ASC NULLS LAST, then number ASC
+    const p = await createIssue(server.deps, { workspaceId: ws, title: "Parent", author: by });
+    const sNull = await createIssue(server.deps, {
+      workspaceId: ws,
+      title: "Null pos",
+      parentId: p.id,
+      author: by,
+    });
+    const sTwo = await createIssue(server.deps, {
+      workspaceId: ws,
+      title: "Pos 2",
+      parentId: p.id,
+      subtaskPosition: 2,
+      author: by,
+    });
+    const sOne = await createIssue(server.deps, {
+      workspaceId: ws,
+      title: "Pos 1",
+      parentId: p.id,
+      subtaskPosition: 1,
+      author: by,
+    });
+    const rendered = await toIssue(server.deps, v, p);
+    expect(rendered.subIssues.map((x) => x.id)).toEqual([sOne.id, sTwo.id, sNull.id]);
   });
 });

@@ -74,7 +74,7 @@ import {
   scheduleAdvance,
   speakerKey,
   stopDebate,
-  toDebate,
+  toDebatesFor,
   toDetail,
   toPost,
   turnKey,
@@ -83,15 +83,27 @@ import {
 } from "../debates";
 import { debateEstimate, speakerAgents, speakerSectors } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
-import { createIssue, issueById, issueSeenBy, visibleIssuesSql } from "../issues";
+import { createIssue, issueSeenBy, visibleIssuesSql } from "../issues";
 import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notifications";
 import { readsSector } from "../routines";
 import { requirePlanOwners } from "../runners/plans";
 import { createPage } from "../wiki";
+import { canDelegateToAgent, projectAudienceUserIds, requireProjectAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { debates, debatePosts, agents, members, messages, runs, issues, sectors } = schema;
+const {
+  debates,
+  debatePosts,
+  agents,
+  members,
+  messages,
+  runs,
+  issues,
+  sectors,
+  projects,
+  channelMemberships,
+} = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
 /** Sectors at one debate's table. */
@@ -331,6 +343,24 @@ async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
     throw forbidden(
       "A private channel's debate can't become a wiki page or an issue, which the whole workspace reads",
     );
+  const origin = issueOrigin.safeParse(row.origin);
+  if (origin.success) {
+    const [iss] = await deps.db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.workspaceId, row.workspaceId), eq(issues.id, origin.data.issueId)));
+    if (iss?.projectId) {
+      const [proj] = await deps.db
+        .select({ visibility: projects.visibility })
+        .from(projects)
+        .where(and(eq(projects.workspaceId, row.workspaceId), eq(projects.id, iss.projectId)));
+      if (proj && proj.visibility !== "workspace") {
+        throw forbidden(
+          "A restricted project's debate can't become a workspace-wide wiki page or destination",
+        );
+      }
+    }
+  }
 }
 
 const replaced = (list: readonly DebateDestination[], next: DebateDestination) =>
@@ -484,14 +514,14 @@ async function settleSuggestion(
 export function registerDebates(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/debates`, async (c) => {
     const me = requireMember(c);
-    const rows = await c
-      .get("deps")
-      .db.select()
+    const db = c.get("deps").db;
+    const rows = await db
+      .select()
       .from(debates)
       .where(visibleDebates(me))
       .orderBy(desc(debates.updatedAt))
       .limit(500);
-    return c.json<{ debates: Debate[] }>({ debates: rows.map(toDebate) });
+    return c.json<{ debates: Debate[] }>({ debates: await toDebatesFor(db, rows, me) });
   });
 
   // The ceiling of what opening a debate can cost, for the dialog to show before opening.
@@ -595,6 +625,41 @@ export function registerDebates(app: Hono<AppEnv>) {
     if (issueChannel && input.channelId && input.channelId !== issueChannel)
       throw new HttpError(400, "debate.issue_channel", "Debate this issue in the channel it belongs to");
     const channelId = issueChannel ?? input.channelId ?? null;
+    // An issue of a restricted project (`sector`/`private`) cannot start a workspace-wide or wider-audience debate.
+    if (sourceIssue?.projectId) {
+      const [proj] = await deps.db
+        .select()
+        .from(projects)
+        .where(and(eq(projects.workspaceId, me.workspaceId), eq(projects.id, sourceIssue.projectId)));
+      if (proj && proj.visibility !== "workspace") {
+        if (!channelId || (await isPublicChannel(deps.db, me.workspaceId, channelId))) {
+          throw new HttpError(
+            403,
+            "debate.issue_scope",
+            "Tasks in a restricted project cannot start a workspace-wide or public debate",
+          );
+        }
+        const projAud = await projectAudienceUserIds(deps.db, me.workspaceId, proj);
+        const allowed = new Set(projAud === "workspace" ? [] : projAud);
+        const chPeople = await deps.db
+          .select({ userId: channelMemberships.memberId })
+          .from(channelMemberships)
+          .innerJoin(
+            members,
+            and(eq(members.workspaceId, me.workspaceId), eq(members.userId, channelMemberships.memberId)),
+          )
+          .where(
+            and(eq(channelMemberships.channelId, channelId), eq(channelMemberships.memberType, "person")),
+          );
+        if (chPeople.some((p) => !allowed.has(p.userId))) {
+          throw new HttpError(
+            403,
+            "debate.issue_scope",
+            "This channel includes members who cannot access the task's project",
+          );
+        }
+      }
+    }
     await checkPeople(
       deps,
       me.workspaceId,
@@ -842,15 +907,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     requireHost(row, me);
     if (row.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
     const { items } = await readJson(c, issuesBody);
-    const origin = issueOrigin.safeParse(row.origin);
-    const parentId = origin.success ? origin.data.issueId : null;
-    // The new issues stay where the debate is read: the debate's own channel, or the parent issue's when the
-    // debate has none. An issue never lands somewhere more open than the debate it came from.
-    const parent =
-      parentId && !row.channelId
-        ? await issueById(deps.db, me.workspaceId, parentId).catch(() => null)
-        : null;
-    const channelId = row.channelId ?? parent?.channelId ?? undefined;
+    const { parentId, projectId, channelId } = await resolveDebateIssueScope(deps.db, me, row);
     const workspaceAgents = await deps.db
       .select({ id: agents.id, name: agents.name, handle: agents.handle })
       .from(agents)
@@ -858,9 +915,19 @@ export function registerDebates(app: Hono<AppEnv>) {
     const created: DebateIssuesResult["issues"] = [];
     for (const item of items) {
       const owner = item.owner?.trim().replace(/^@/, "").toLowerCase();
-      const agent = owner
+      const matchedAgent = owner
         ? workspaceAgents.find((a) => a.handle === owner || a.name.toLowerCase() === owner)
         : undefined;
+      const agent =
+        matchedAgent &&
+        (await canDelegateToAgent(
+          deps.db,
+          { workspaceId: me.workspaceId, projectId, channelId: channelId ?? null },
+          matchedAgent.id,
+          me.userId,
+        ))
+          ? matchedAgent
+          : undefined;
       // A step is its title, as the debate page reads it: one this debate already made is linked, never made again.
       // Only one the host reads: a hidden one is not named back to them.
       const [made] = await deps.db
@@ -884,9 +951,11 @@ export function registerDebates(app: Hono<AppEnv>) {
           // The named agent is the delegate; no session starts here.
           delegate: agent ? { type: "agent", id: agent.id } : null,
           parentId,
+          projectId,
           channelId,
           source: { kind: "debate", id: row.id },
           author: person(me),
+          viewer: me,
         }));
       // Linked at once: a request that fails on a later item leaves this one on the debate.
       await changeDebate(deps, row.id, (fresh) =>
@@ -1227,6 +1296,34 @@ export function registerDebates(app: Hono<AppEnv>) {
   });
 }
 
+async function resolveDebateIssueScope(
+  db: AppDeps["db"],
+  me: WorkspaceMember,
+  row: DebateRow,
+): Promise<{ parentId: string | null; projectId: string | null; channelId: string | undefined }> {
+  const origin = issueOrigin.safeParse(row.origin);
+  const originId = origin.success ? origin.data.issueId : null;
+  if (!originId) {
+    return { parentId: null, projectId: null, channelId: row.channelId ?? undefined };
+  }
+  const parent = await issueSeenBy(db, me, originId).catch(() => null);
+  if (!parent) {
+    const [exists] = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.id, originId)));
+    if (exists) throw forbidden("You don't have access to the source task's scope");
+    return { parentId: null, projectId: null, channelId: row.channelId ?? undefined };
+  }
+  const projectId = parent.projectId ?? null;
+  if (projectId !== null) {
+    await requireProjectAccess(db, me, projectId, "create_task");
+  }
+  const channelId = row.channelId ?? parent.channelId ?? undefined;
+  const keepParent = parent.channelId === null || (channelId ?? null) === parent.channelId;
+  return { parentId: keepParent ? parent.id : null, projectId, channelId };
+}
+
 async function createDestination(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -1244,18 +1341,17 @@ async function createDestination(
     });
     return page.slug;
   }
-  const origin = issueOrigin.safeParse(row.origin);
-  const parentId = origin.success ? origin.data.issueId : null;
-  const parent =
-    parentId && !row.channelId ? await issueById(deps.db, me.workspaceId, parentId).catch(() => null) : null;
+  const { parentId, projectId, channelId } = await resolveDebateIssueScope(deps.db, me, row);
   const issue = await createIssue(deps, {
     workspaceId: me.workspaceId,
     title: d.title,
     description: d.body,
     parentId,
-    channelId: row.channelId ?? parent?.channelId ?? undefined,
+    projectId,
+    channelId,
     source: { kind: "debate", id: row.id },
     author: person(me),
+    viewer: me,
   });
   return issue.id;
 }

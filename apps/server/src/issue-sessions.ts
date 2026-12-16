@@ -139,11 +139,34 @@ export async function updateAndStartSession(
   author: ActorRef,
   input: Omit<SessionInput, "issue" | "run">,
 ): Promise<IssueRow> {
-  const plan = await planSession(deps, { ...input, issue: row }, change.columnId ?? row.columnId);
+  const targetProjectId = change.projectId !== undefined ? change.projectId : row.projectId;
+  let targetColumnId = change.columnId ?? row.columnId;
+  if (change.columnId === undefined && targetProjectId !== row.projectId) {
+    const prevCols = await columnsForBoard(deps.db, row.workspaceId, row.projectId);
+    const prevStage = prevCols.find((c) => c.id === row.columnId)?.stage ?? "todo";
+    const nextCols = await columnsForBoard(deps.db, row.workspaceId, targetProjectId);
+    targetColumnId =
+      nextCols.find((c) => c.stage === prevStage)?.id ??
+      nextCols.find((c) => c.stage === "todo")?.id ??
+      nextCols[0]?.id ??
+      row.columnId;
+  }
+  const plan = await planSession(
+    deps,
+    { ...input, issue: { ...row, projectId: targetProjectId } },
+    targetColumnId,
+  );
   let locked: Locked | undefined;
-  const updated = await updateIssue(deps, row, change, author, async (tx, saved, current) => {
-    locked = await openLocked(tx, deps, plan, saved, current);
-  });
+  const updated = await updateIssue(
+    deps,
+    row,
+    change,
+    author,
+    async (tx, saved, current) => {
+      locked = await openLocked(tx, deps, plan, saved, current);
+    },
+    input.by ? { viewer: input.by } : undefined,
+  );
   if (locked) await deliverSession(deps, plan, locked);
   return updated;
 }

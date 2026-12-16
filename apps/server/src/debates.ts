@@ -85,7 +85,8 @@ import { reindex } from "./search-index";
 import { sectorIn } from "./sectors";
 import { readablePagesSql } from "./wiki-access";
 
-const { debates, debatePosts, agents, sectors, issues, channelMemberships, knowledgePages } = schema;
+const { debates, debatePosts, agents, sectors, issues, projects, channelMemberships, knowledgePages } =
+  schema;
 export type DebateRow = typeof debates.$inferSelect;
 export type DebatePostRow = typeof debatePosts.$inferSelect;
 type DebateSet = Partial<typeof debates.$inferInsert>;
@@ -100,6 +101,7 @@ const endReasonOf = (row: Pick<DebateRow, "endReason">): DebateEndReason | null 
 };
 const originSchema = z.object({
   kind: z.enum(["issue", "manual", "routine", "suggestion"]),
+  issueId: z.string().optional(),
   issueSeq: z.number().optional(),
   channelId: z.string().optional(),
   agentId: z.string().optional(),
@@ -231,7 +233,7 @@ function stallOf(row: DebateRow): Debate["stallInfo"] {
   return { agentId: null, pseudonym: null, round, reason };
 }
 
-export function toDebate(row: DebateRow): Debate {
+export function toDebate(row: DebateRow, opts: { hideOriginIssueSeq?: boolean } = {}): Debate {
   const origin = originOf(row);
   const waiting = pendingPeople(row);
   return {
@@ -260,7 +262,7 @@ export function toDebate(row: DebateRow): Debate {
     origin: origin
       ? {
           kind: origin.kind,
-          ...(origin.issueSeq !== undefined ? { issueSeq: origin.issueSeq } : {}),
+          ...(!opts.hideOriginIssueSeq && origin.issueSeq !== undefined ? { issueSeq: origin.issueSeq } : {}),
           ...(origin.channelId ? { channelId: origin.channelId } : {}),
           ...(origin.agentId ? { agentId: origin.agentId } : {}),
         }
@@ -280,6 +282,43 @@ export function toDebate(row: DebateRow): Debate {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+/**
+ * Serializes debates for a specific viewer, stripping `origin.issueSeq` whenever the referenced origin issue
+ * is invisible to that viewer (e.g. from a restricted project or channel they no longer access).
+ */
+export async function toDebatesFor(db: Db, rows: DebateRow[], viewer: IssueViewer): Promise<Debate[]> {
+  if (rows.length === 0) return [];
+  const originIssueIds = [
+    ...new Set(
+      rows.flatMap((r) => {
+        const o = originOf(r);
+        return o?.kind === "issue" && o.issueId ? [o.issueId] : [];
+      }),
+    ),
+  ];
+  const visibleOrigins = new Set(
+    originIssueIds.length > 0
+      ? (
+          await db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.workspaceId, viewer.workspaceId),
+                inArray(issues.id, originIssueIds),
+                visibleIssuesSql(viewer),
+              ),
+            )
+        ).map((x) => x.id)
+      : [],
+  );
+  return rows.map((row) => {
+    const o = originOf(row);
+    const hideOriginIssueSeq = o?.kind === "issue" && !!o.issueId && !visibleOrigins.has(o.issueId);
+    return toDebate(row, { hideOriginIssueSeq });
+  });
 }
 
 /** A post's frozen label: the pseudonym it was shown with before the table changed (see `recastPseudonyms`). */
@@ -508,8 +547,9 @@ export async function toDetail(
   const track: DebateRoundView[] = [...rounds.entries()]
     .sort(([a], [b]) => a - b)
     .map(([round, ids]) => ({ round, posts: ids, majority: roundMajority(posts, row, round) }));
+  const [base] = await toDebatesFor(db, [row], viewer);
   return {
-    ...toDebate(row),
+    ...(base ?? toDebate(row)),
     posts: posts.map((p) => toPost(p, row)),
     track: { roundLimit: track, synthesis: synthesisPost },
     synthesis: synthesisOf(row),
@@ -526,8 +566,32 @@ export async function toDetail(
   };
 }
 
+async function originIssueIsRestricted(db: Db, row: DebateRow): Promise<boolean> {
+  const o = originOf(row);
+  if (o?.kind !== "issue" || !o.issueId) return false;
+  const [iss] = await db
+    .select({ projectId: issues.projectId, channelId: issues.channelId })
+    .from(issues)
+    .where(and(eq(issues.workspaceId, row.workspaceId), eq(issues.id, o.issueId)));
+  if (!iss) return true;
+  if (iss.channelId !== null && iss.channelId !== row.channelId) return true;
+  if (iss.projectId) {
+    const [proj] = await db
+      .select({ visibility: projects.visibility })
+      .from(projects)
+      .where(and(eq(projects.workspaceId, row.workspaceId), eq(projects.id, iss.projectId)));
+    if (proj?.visibility !== "workspace") return true;
+  }
+  return false;
+}
+
 async function publishDebate(deps: AppDeps, row: DebateRow) {
-  await publish(deps, row, { type: "debate.updated", debateId: row.id, debate: toDebate(row) });
+  const hideOriginIssueSeq = await originIssueIsRestricted(deps.db, row);
+  await publish(deps, row, {
+    type: "debate.updated",
+    debateId: row.id,
+    debate: toDebate(row, { hideOriginIssueSeq }),
+  });
 }
 
 async function publishPost(deps: AppDeps, row: DebateRow, post: DebatePostRow) {

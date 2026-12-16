@@ -470,6 +470,20 @@ export class FakeServer {
           (channel.visibility === "public" || channel.memberIds.includes(userId))
         );
       },
+      canSeeFile: (userId, fileId, workspaceId) => {
+        const file = this.files.files.find(
+          (candidate) =>
+            candidate.id === fileId && candidate.workspaceId === workspaceId && candidate.deletedAt === null,
+        );
+        if (file === undefined) return false;
+        if (file.channelId === null) return true;
+        const channel = this.state.channels.find((candidate) => candidate.id === file.channelId);
+        return (
+          channel !== undefined &&
+          channel.workspaceId === workspaceId &&
+          (channel.visibility === "public" || channel.memberIds.includes(userId))
+        );
+      },
     });
     this.assignments = new FakeAssignments({
       ...host,

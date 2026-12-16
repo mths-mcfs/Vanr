@@ -225,4 +225,135 @@ describe("fake server", () => {
     const gone = await api.getProject({ workspaceId, projectId: created.id }).catch((e) => e);
     expect(gone).toMatchObject({ status: 404, code: "not_found" });
   });
+
+  test("tasks with human fields, subtask scope inheritance, checklists, and work tags work against the fake server", async () => {
+    const { api, workspaceId, server } = setup();
+    const secret = await api.createChannel({ workspaceId, body: { name: "vault", visibility: "private" } });
+    server.state.files.push(
+      { id: "file_pub", workspaceId, channelId: null, deletedAt: null },
+      { id: "file_sec", workspaceId, channelId: secret.id, deletedAt: null },
+    );
+
+    // Date range validation
+    const badDates = await api
+      .createIssue({
+        workspaceId,
+        body: { title: "Backwards", startDate: "2026-12-10", dueDate: "2026-12-01" },
+      })
+      .catch((e) => e);
+    expect(badDates).toMatchObject({ status: 400, code: "issue.date_range" });
+
+    // Create task in private project with human fields
+    const parent = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Board deck",
+        projectId: "prj_board",
+        startDate: "2026-11-10",
+        dueDate: "2026-11-20",
+        delegatedSectorId: "sec_hardware",
+        fileIds: ["file_pub", "file_sec"],
+      },
+    });
+    expect(parent.projectId).toBe("prj_board");
+    expect(parent.startDate).toBe("2026-11-10");
+    expect(parent.completedAt).toBeNull();
+    expect(parent.files).toEqual(["file_pub", "file_sec"]);
+
+    // Subtask inherits parent's private project; mismatched projectId rejected with 400
+    const child = await api.createIssue({
+      workspaceId,
+      body: { title: "Charts", parentId: parent.id, subtaskPosition: 1 },
+    });
+    expect(child.projectId).toBe("prj_board");
+    const badSub = await api
+      .createIssue({
+        workspaceId,
+        body: { title: "Escape", parentId: parent.id, projectId: "prj_firmware" },
+      })
+      .catch((e) => e);
+    expect(badSub).toMatchObject({ status: 400, code: "issue.parent_scope" });
+
+    // Moving to done sets completedAt; archiving excludes from default listIssues
+    const doneChild = await api.updateIssue({
+      workspaceId,
+      issueId: child.id,
+      body: { columnId: "col_prj_board_done", archived: true },
+    });
+    expect(doneChild.completedAt).toBeTruthy();
+    expect(doneChild.archivedAt).toBeTruthy();
+    expect(
+      (await api.listIssues({ workspaceId, query: { projectId: "prj_board" } })).map((i) => i.id),
+    ).toEqual([parent.id]);
+    expect(
+      (await api.listIssues({ workspaceId, query: { projectId: "prj_board", includeArchived: true } })).map(
+        (i) => i.id,
+      ),
+    ).toEqual([child.id, parent.id]);
+
+    // Checklists and items CRUD
+    const cl = await api.createIssueChecklist({
+      workspaceId,
+      issueId: parent.id,
+      body: { title: "Slides" },
+    });
+    const item = await api.createIssueChecklistItem({
+      workspaceId,
+      issueId: parent.id,
+      checklistId: cl.id,
+      body: { title: "Revenue chart", assigneeId: "user_ada", dueDate: "2026-11-18" },
+    });
+    const toggled = await api.updateIssueChecklistItem({
+      workspaceId,
+      issueId: parent.id,
+      checklistId: cl.id,
+      itemId: item.id,
+      body: { done: true },
+    });
+    expect(toggled.done).toBe(true);
+    const lists = await api.listIssueChecklists({ workspaceId, issueId: parent.id });
+    expect(lists).toHaveLength(1);
+    expect(lists[0]?.items[0]?.done).toBe(true);
+
+    // Work tags CRUD + duplicate 409 + visibility filtering
+    const wsTag = await api.createWorkTag({ workspaceId, body: { name: "Urgent", color: "rose" } });
+    const privTag = await api.createWorkTag({
+      workspaceId,
+      body: { name: "Board", color: "violet", projectId: "prj_board" },
+    });
+    const dupTag = await api.createWorkTag({ workspaceId, body: { name: "urgent" } }).catch((e) => e);
+    expect(dupTag).toMatchObject({ status: 409, code: "work_tag.duplicate" });
+
+    // Sam cannot see private project tasks, checklists, private tags, or secret file on a workspace task
+    const pubTask = await api.createIssue({
+      workspaceId,
+      body: { title: "Public doc", projectId: "prj_firmware", fileIds: ["file_pub", "file_sec"] },
+    });
+    server.signIn("user_sam");
+    expect(await api.listIssues({ workspaceId, query: { projectId: "prj_board" } })).toEqual([]);
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(pubTask.number) })).files).toEqual([
+      "file_pub",
+    ]);
+    expect(await api.listIssueChecklists({ workspaceId, issueId: parent.id }).catch((e) => e)).toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect((await api.listWorkTags({ workspaceId })).map((t) => t.id)).toEqual([wsTag.id]);
+    expect(await api.deleteWorkTag({ workspaceId, tagId: wsTag.id }).catch((e) => e)).toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
+
+    server.signIn("user_ada");
+    await api.deleteIssueChecklistItem({
+      workspaceId,
+      issueId: parent.id,
+      checklistId: cl.id,
+      itemId: item.id,
+    });
+    await api.deleteIssueChecklist({ workspaceId, issueId: parent.id, checklistId: cl.id });
+    await api.deleteWorkTag({ workspaceId, tagId: privTag.id });
+    await api.deleteWorkTag({ workspaceId, tagId: wsTag.id });
+    expect(await api.listWorkTags({ workspaceId })).toEqual([]);
+  });
 });

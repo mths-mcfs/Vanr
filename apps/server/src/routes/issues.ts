@@ -37,6 +37,7 @@ import {
   addBlock,
   addColumn,
   addComment,
+  assertParentScope,
   changeColumn,
   checkParent,
   columnsForBoard,
@@ -63,7 +64,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
-import { requireTaskAccess, type TaskAction } from "../work-access";
+import { requireProjectAccess, requireTaskAccess, type TaskAction } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues, issueTimeline, issueBlocks, agents } = schema;
@@ -91,8 +92,12 @@ const delegationSchema = z
   .nullable();
 /** The spending cap per agent session on the issue (US$); `null` takes it away. */
 const sessionCap = z.number().finite().positive().max(1000).nullable();
-const dueDate = z.iso.date().nullable();
+/** The largest board position a client may write. */
+export const BOARD_POSITION_MAX = 2 ** 40;
+const positionNumber = z.number().finite().min(-BOARD_POSITION_MAX).max(BOARD_POSITION_MAX);
+const isoDate = z.iso.date().nullable();
 const labels = z.array(z.string().trim().min(1).max(40)).max(20);
+const fileIdsSchema = z.array(id64).max(50);
 /** A short number as the URL carries it: digits only, no sign, no leading zero. */
 export const issueSeq = /^[1-9][0-9]{0,9}$/;
 /** The issue number is a Postgres integer: anything above it can't be one. */
@@ -106,19 +111,21 @@ export const createIssueBody = z
     assignee: actorSchema.nullable().optional(),
     delegate: agentRef.nullable().optional(),
     delegation: delegationSchema.optional(),
+    delegatedSectorId: id64.nullable().optional(),
     sessionCapUsd: sessionCap.optional(),
     fields: fieldValuesSchema.optional(),
     priority: z.enum(PRIORITIES).optional(),
-    dueDate: dueDate.optional(),
+    projectId: id64.nullable().optional(),
+    startDate: isoDate.optional(),
+    dueDate: isoDate.optional(),
+    subtaskPosition: positionNumber.nullable().optional(),
     labels: labels.optional(),
+    fileIds: fileIdsSchema.optional(),
     columnId: id64.optional(),
     channelId: id64.optional(),
     parentId: id64.nullable().optional(),
   })
   .strict() satisfies z.ZodType<IssueInput>;
-
-/** The largest board position a client may write. */
-export const BOARD_POSITION_MAX = 2 ** 40;
 
 export const updateIssueBody = z
   .object({
@@ -126,20 +133,34 @@ export const updateIssueBody = z
     description: z.string().max(50_000).optional(),
     columnId: z.string().min(1).max(64).optional(),
     // Bounded far below 2^53, so the positions the board adds after the last one stay distinct.
-    boardPosition: z.number().min(-BOARD_POSITION_MAX).max(BOARD_POSITION_MAX).optional(),
+    boardPosition: positionNumber.optional(),
     after: id64.nullable().optional(),
+    archived: z.boolean().optional(),
     assignee: actorSchema.nullable().optional(),
     delegate: agentRef.nullable().optional(),
     delegation: delegationSchema.optional(),
+    delegatedSectorId: id64.nullable().optional(),
     sessionCapUsd: sessionCap.optional(),
     fields: fieldValuesSchema.optional(),
     parentId: id64.nullable().optional(),
     priority: z.enum(PRIORITIES).optional(),
-    dueDate: dueDate.optional(),
+    projectId: id64.nullable().optional(),
+    startDate: isoDate.optional(),
+    dueDate: isoDate.optional(),
+    subtaskPosition: positionNumber.nullable().optional(),
     labels: labels.optional(),
+    fileIds: fileIdsSchema.optional(),
     triage: z.enum(["accepted", "dismissed"]).optional(),
   })
   .strict() satisfies z.ZodType<IssuePatch>;
+
+const listIssuesQuery = z.object({
+  q: z.string().trim().max(200).optional(),
+  projectId: id64.optional(),
+  includeArchived: z.enum(["true", "false", "1", "0"]).optional(),
+  limit: z.coerce.number().int().min(1).max(ISSUE_LIST_LIMIT).optional(),
+  offset: z.coerce.number().int().min(0).max(100_000).optional(),
+});
 
 const criteriaBody = z
   .object({
@@ -227,8 +248,9 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/issues`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const { q } = readQuery(c, z.object({ q: z.string().trim().max(200).optional() }));
+    const { q, projectId, includeArchived, limit, offset } = readQuery(c, listIssuesQuery);
     const like = q ? `%${q.replace(/^#/, "").replace(/[%_\\]/g, "\\$&")}%` : null;
+    const showArchived = includeArchived === "true" || includeArchived === "1";
     const rows = await deps.db
       .select()
       .from(issues)
@@ -236,6 +258,12 @@ export function registerIssues(app: Hono<AppEnv>) {
         and(
           eq(issues.workspaceId, me.workspaceId),
           visibleIssuesSql(me),
+          showArchived ? undefined : isNull(issues.archivedAt),
+          projectId === "none"
+            ? isNull(issues.projectId)
+            : projectId
+              ? eq(issues.projectId, projectId)
+              : undefined,
           like
             ? or(
                 ilike(issues.title, like),
@@ -246,7 +274,8 @@ export function registerIssues(app: Hono<AppEnv>) {
         ),
       )
       .orderBy(asc(issues.boardPosition), desc(issues.number))
-      .limit(ISSUE_LIST_LIMIT);
+      .limit(limit ?? ISSUE_LIST_LIMIT)
+      .offset(offset ?? 0);
     return c.json({ issues: await toIssues(deps, me, rows) });
   });
 
@@ -264,19 +293,37 @@ export function registerIssues(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const input = await readJson(c, createIssueBody);
     const { assignee, delegate } = splitPeople(input);
-    if (input.channelId)
+    const parent = input.parentId ? await checkParent(deps.db, me, input.parentId) : null;
+    const effectiveProjectId =
+      parent && input.projectId === undefined ? parent.projectId : (input.projectId ?? null);
+    const effectiveChannelId =
+      parent && input.channelId === undefined ? parent.channelId : (input.channelId ?? null);
+    if (parent) {
+      assertParentScope(parent, { projectId: effectiveProjectId, channelId: effectiveChannelId });
+    }
+    if (effectiveProjectId !== null) {
+      const projAccess = await requireProjectAccess(deps.db, me, effectiveProjectId, "create_task");
+      if (delegate && !projAccess.canDelegate) {
+        throw forbidden("You don't have permission to delegate tasks in this project");
+      }
+    }
+    if (effectiveChannelId)
       await writableChannel(deps.db, {
         workspaceId: me.workspaceId,
         userId: me.userId,
-        channelId: input.channelId,
+        channelId: effectiveChannelId,
       });
     // Before creating: if the agent can't start, the issue isn't left halfway.
     const agent = delegate
-      ? await checkDelegate(deps, me, delegate.id, { channelId: input.channelId ?? null })
+      ? await checkDelegate(deps, me, delegate.id, {
+          channelId: effectiveChannelId,
+          projectId: effectiveProjectId,
+        })
       : null;
-    if (input.parentId) await checkParent(deps.db, me, input.parentId);
     if (agent && input.columnId) {
-      const column = (await columnsOf(deps.db, me.workspaceId)).find((x) => x.id === input.columnId);
+      const column = (await columnsForBoard(deps.db, me.workspaceId, effectiveProjectId)).find(
+        (x) => x.id === input.columnId,
+      );
       if (column && closedStage(column.stage)) throw closedForAgent();
     }
     const delegation = cleanDelegation(input.delegation);
@@ -291,6 +338,7 @@ export function registerIssues(app: Hono<AppEnv>) {
       delegation,
       source: { kind: "manual" },
       author: me$(me),
+      viewer: me,
     });
     // An agent delegate starts working right away.
     if (agent) await startSession(deps, { issue: row, agent, trigger: "create", by: me });
@@ -306,9 +354,31 @@ export function registerIssues(app: Hono<AppEnv>) {
     if (closeTriage && row.triage?.state !== "pending")
       throw conflict("issue.triage_closed", "There's no pending suggestion");
     const { assignee, delegate: asked } = splitPeople(input);
-    if (input.parentId) await checkParent(deps.db, me, input.parentId);
-    const cols = await columnsForBoard(deps.db, me.workspaceId, row.projectId);
-    const target = cols.find((x) => x.id === (input.columnId ?? row.columnId));
+    const targetProjectId = input.projectId !== undefined ? input.projectId : row.projectId;
+    const projectChanged = targetProjectId !== row.projectId;
+    const targetProject = projectChanged
+      ? targetProjectId !== null
+        ? await requireProjectAccess(deps.db, me, targetProjectId, "edit_task")
+        : null
+      : project;
+    if (input.parentId) {
+      const parent = await checkParent(deps.db, me, input.parentId);
+      assertParentScope(parent, { projectId: targetProjectId, channelId: row.channelId });
+    }
+    const targetCols = await columnsForBoard(deps.db, me.workspaceId, targetProjectId);
+    let target = input.columnId ? targetCols.find((x) => x.id === input.columnId) : undefined;
+    if (input.columnId === undefined) {
+      if (projectChanged) {
+        const prevCols = await columnsForBoard(deps.db, me.workspaceId, row.projectId);
+        const prevCol = prevCols.find((x) => x.id === row.columnId);
+        target =
+          targetCols.find((x) => x.stage === (prevCol?.stage ?? "todo")) ??
+          targetCols.find((x) => x.stage === "todo") ??
+          targetCols[0];
+      } else {
+        target = targetCols.find((x) => x.id === row.columnId);
+      }
+    }
     if (!target) throw notFound("Column not found");
     const current = peopleOf(row).delegate;
     // The column's trigger: entering a column with an agent delegates to it (unless the edit picked another).
@@ -321,14 +391,17 @@ export function registerIssues(app: Hono<AppEnv>) {
         ? ({ type: "agent", id: target.agentId } as const)
         : undefined;
     const delegate = asked !== undefined ? asked : fromColumn;
-    if (delegate && project && !project.canDelegate) {
+    if (delegate && targetProject && !targetProject.canDelegate) {
       throw forbidden("You don't have permission to delegate tasks in this project");
     }
     const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
     // Asking again for the agent already delegated starts its session if it has none open.
     const agent =
       delegate && (changesAgent || fromColumn || asked !== undefined)
-        ? await checkDelegate(deps, me, delegate.id, row)
+        ? await checkDelegate(deps, me, delegate.id, {
+            channelId: row.channelId,
+            projectId: targetProjectId,
+          })
         : null;
     // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
     if (agent && closedStage(target.stage)) throw closedForAgent();
@@ -357,7 +430,7 @@ export function registerIssues(app: Hono<AppEnv>) {
           by: me,
           keepOpen: !changesAgent,
         })
-      : await updateIssue(deps, row, change, me$(me));
+      : await updateIssue(deps, row, change, me$(me), undefined, { viewer: me });
     // Ending the old sessions happens under the issue's lock: an edit that lost a race to a newer delegation ends
     // nothing of it.
     if (delegate === null) await endSessionsIfUndelegated(deps, updated);

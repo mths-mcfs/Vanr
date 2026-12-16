@@ -278,11 +278,18 @@ async function screenshotOf(
     () => null,
   );
   // What the check writes is read by everyone who reads the issue: a file feeds it only if they all read it (no
-  // channel, a public one, or the issue's own).
+  // channel, a public one, or the issue's own; and no restricted project different from the issue's own).
   if (!row) return null;
   if (row.channelId !== null && row.channelId !== issue.channelId) {
     const source = await channelInWorkspace(deps.db, issue.workspaceId, row.channelId);
     if (source?.kind !== "channel" || source.visibility !== "public") return null;
+  }
+  if (row.projectId !== null && row.projectId !== issue.projectId) {
+    const [proj] = await deps.db
+      .select({ visibility: schema.projects.visibility })
+      .from(schema.projects)
+      .where(and(eq(schema.projects.workspaceId, issue.workspaceId), eq(schema.projects.id, row.projectId)));
+    if (proj?.visibility !== "workspace") return null;
   }
   const v = await versionOf(deps.db, row).catch(() => null);
   const type = v?.detectedType ?? "";
