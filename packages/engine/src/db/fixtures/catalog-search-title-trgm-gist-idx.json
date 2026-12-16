@@ -3,7 +3,12 @@
     {
       "table": "search_chunks",
       "name": "search_chunks_title_trgm_idx",
-      "definition": "CREATE INDEX search_chunks_title_trgm_idx ON public.search_chunks USING gist (title_fold gist_trgm_ops) WHERE (ordinal = 0)"
+      "definition": "CREATE INDEX search_chunks_title_trgm_idx ON public.search_chunks USING gist (title_fold gist_trgm_ops) WHERE ((ordinal = 0) AND (octet_length(title_fold) <= 1000))"
+    },
+    {
+      "table": "search_chunks",
+      "name": "search_chunks_title_trgm_long_idx",
+      "definition": "CREATE INDEX search_chunks_title_trgm_long_idx ON public.search_chunks USING gin (title_fold gin_trgm_ops) WHERE ((ordinal = 0) AND (octet_length(title_fold) > 1000))"
     }
   ]
 }

@@ -57,7 +57,10 @@ export const searchChunks = pgTable(
     index("search_chunks_tsv_idx").using("gin", t.tsv),
     index("search_chunks_title_trgm_idx")
       .using("gist", sql`${t.titleFold} gist_trgm_ops`)
-      .where(sql`ordinal = 0`),
+      .where(sql`ordinal = 0 and octet_length(title_fold) <= 1000`),
+    index("search_chunks_title_trgm_long_idx")
+      .using("gin", sql`${t.titleFold} gin_trgm_ops`)
+      .where(sql`ordinal = 0 and octet_length(title_fold) > 1000`),
     index("search_chunks_channel_idx").on(t.channelId),
     index("search_chunks_embed_idx").on(t.embedState).where(sql`embed_state in ('pending', 'working')`),
     index("search_chunks_embed_id_idx").on(t.id).where(sql`embed_state in ('pending', 'working')`),

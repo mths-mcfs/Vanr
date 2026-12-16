@@ -4,11 +4,14 @@
 // The real Postgres runs only where a disposable one is available (the CI `postgres` job starts one);
 // each index gets a database of its own, so the tests never see each other's rows.
 import { afterAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { type SQL, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { z } from "zod";
-import { type Db, type OpenDb, openDb } from "./db";
+import { type Db, MIGRATIONS_DIR, type OpenDb, openDb, schema } from "./db";
 import { EMBED_DIMS, fakeEmbedder, localEmbedder } from "./embeddings";
 import type { AccessWorld, ChunkInput, SourceRef, Viewer } from "./search";
 import { searchContract } from "./search-contract";
@@ -759,23 +762,19 @@ describe("search in SQL: beyond the contract", () => {
         .parse(res.rows);
     };
 
-    for (const [query, expectedIds, checkExactOrder] of [
-      ["orcamneto estrategico", ["exact-accent"], true],
-      ["planejamneto trimestral", ["close-title", "weaker-title"], true],
-      ["cronogrma operacional", ["tie-a", "tie-b"], false],
+    for (const [query, expectedIds] of [
+      ["orcamneto estrategico", ["exact-accent"]],
+      ["planejamneto trimestral", ["close-title", "weaker-title"]],
+      ["cronogrma operacional", ["tie-a", "tie-b"]],
     ] as const) {
       const ref = await referenceByName(query);
-      expect(checkExactOrder ? ref.map((r) => r.source_id) : ref.map((r) => r.source_id).sort()).toEqual(
-        checkExactOrder ? [...expectedIds] : [...expectedIds].sort(),
-      );
+      expect(ref.map((r) => r.source_id)).toEqual([...expectedIds]);
       for (const r of ref) {
         expect(Math.abs(r.dist - (1 - r.ws))).toBeLessThan(1e-6);
         expect(r.ordinal).toBe(0);
       }
       const hits = await index.search(viewer, query);
-      expect(checkExactOrder ? hits.map((h) => h.source.id) : hits.map((h) => h.source.id).sort()).toEqual(
-        checkExactOrder ? [...expectedIds] : [...expectedIds].sort(),
-      );
+      expect(hits.map((h) => h.source.id)).toEqual([...expectedIds]);
       expect(hits.every((h) => h.ordinal === 0)).toBe(true);
     }
 
@@ -911,6 +910,49 @@ describe("search in SQL: beyond the contract", () => {
     expect(hits.map((h) => `${h.source.id}:${h.ordinal}`)).toEqual(["stay-doc:0", "stay-doc:1"]);
     expect(new Set(hits.map((h) => `${h.source.kind}:${h.source.id}:${h.ordinal}`)).size).toBe(hits.length);
   });
+
+  test.each(url ? ["PGlite", "real Postgres"] : ["PGlite"])(
+    "S2: 500 tied titles keep exact deterministic order before and after REINDEX (%s)",
+    async (backend) => {
+      const db = backend === "real Postgres" ? await realPostgres() : await pglite();
+      const index = new PgSearchIndex(db, { access: worldAccess(world) });
+      const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+      const baseMs = Date.parse("2026-10-10T12:00:00Z");
+      const entries = Array.from({ length: 500 }, (_, i) => {
+        const ts = new Date(baseMs - i * 1000).toISOString();
+        return {
+          source: { kind: "wiki" as const, id: `tie-${String(i + 1).padStart(3, "0")}` },
+          chunks: [
+            chunk({
+              title: "Cronograma Operacional",
+              text: "neutro",
+              ordinal: 0,
+              createdAt: ts,
+              updatedAt: ts,
+            }),
+          ],
+        };
+      });
+      await index.upsertMany(entries);
+      await db.execute(sql`analyze search_chunks`);
+
+      const expectedTop1 = ["tie-001"];
+      const expectedTop50 = Array.from({ length: 50 }, (_, i) => `tie-${String(i + 1).padStart(3, "0")}`);
+
+      const exactBefore = await index.search(viewer, "cronograma operacional", { limit: 1 });
+      const typoBefore = await index.search(viewer, "cronogrma operacional", { limit: 50 });
+      expect(exactBefore.map((h) => h.source.id)).toEqual(expectedTop1);
+      expect(typoBefore.map((h) => h.source.id)).toEqual(expectedTop50);
+
+      await db.execute(sql`reindex index search_chunks_title_trgm_idx`);
+
+      const exactAfter = await index.search(viewer, "cronograma operacional", { limit: 1 });
+      const typoAfter = await index.search(viewer, "cronogrma operacional", { limit: 50 });
+      expect(exactAfter.map((h) => h.source.id)).toEqual(expectedTop1);
+      expect(typoAfter.map((h) => h.source.id)).toEqual(expectedTop50);
+    },
+    25_000,
+  );
 });
 
 describe.skipIf(!url)("search on a real Postgres", () => {
@@ -1884,13 +1926,7 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     captured.length = 0;
     const viewer: Viewer = { workspaceId: "o", userId: "u1" };
     const hits = await index.search(viewer, "planejamneto estrategico trimestral");
-    expect(
-      hits
-        .map((h) => h.source.id)
-        .slice(0, 2)
-        .sort(),
-    ).toEqual(["target-accent", "target-revoked"]);
-    expect(hits[2]?.source.id).toBe("target-weaker");
+    expect(hits.map((h) => h.source.id)).toEqual(["target-accent", "target-revoked", "target-weaker"]);
     expect(hits.every((h) => h.ordinal === 0)).toBe(true);
 
     const lexicalEntry = captured.find((c) => c.sqlText.includes("ts_rank_cd"));
@@ -1903,15 +1939,22 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     // Lexical leg without phrases emits a single tsv @@ predicate.
     expect(lexicalEntry?.sqlText.match(/tsv @@/g)?.length).toBe(1);
 
-    // byName leg uses partial GiST KNN Index Scan on search_chunks_title_trgm_idx with 0 Seq Scan and 0 Sort.
+    // byName leg uses partial GiST KNN + Incremental Sort on <= 1000 and partial GIN on > 1000, with 0 Seq Scan.
     const byNameNodes = flattenPlan(byNameEntry!.plan);
     expect(
       byNameNodes.some(
         (n) => n["Node Type"] === "Index Scan" && n["Index Name"] === "search_chunks_title_trgm_idx",
       ),
     ).toBe(true);
+    expect(byNameNodes.some((n) => n["Node Type"] === "Incremental Sort")).toBe(true);
+    expect(
+      byNameNodes.some(
+        (n) =>
+          (n["Node Type"] === "Bitmap Index Scan" || n["Node Type"] === "Index Scan") &&
+          n["Index Name"] === "search_chunks_title_trgm_long_idx",
+      ),
+    ).toBe(true);
     expect(byNameNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
-    expect(byNameNodes.some((n) => n["Node Type"] === "Sort")).toBe(false);
 
     // Hydration uses JOIN unnest + Index Scan on search_chunks_source_uq with 0 Seq Scan.
     const hydrationNodes = flattenPlan(hydrationEntry!.plan);
@@ -1924,7 +1967,7 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ).toBe(true);
     expect(hydrationNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
 
-    // 2. Parity with word_similarity on ties and accents on Postgres 18.6.
+    // 2. Deterministic parity with word_similarity on ties and accents on Postgres 18.6.
     const tieHits = await index.search(viewer, "relatrio orcamentario");
     const refTies = z.array(z.object({ source_id: z.string(), ws: z.number(), dist: z.number() })).parse(
       await rawDb.execute(sql`
@@ -1933,10 +1976,10 @@ describe.skipIf(!url)("search on a real Postgres", () => {
             c.title_fold <->> 'relatrio orcamentario' as dist
           from search_chunks c
           where c.workspace_id = 'o' and 'relatrio orcamentario' <% c.title_fold and c.ordinal = 0
-          order by word_similarity('relatrio orcamentario', c.title_fold) desc, c.id asc
+          order by word_similarity('relatrio orcamentario', c.title_fold) desc, c.created_at desc, c.id asc
           limit 50`),
     );
-    expect(tieHits.map((h) => h.source.id).sort()).toEqual(refTies.map((r) => r.source_id).sort());
+    expect(tieHits.map((h) => h.source.id)).toEqual(refTies.map((r) => r.source_id));
     for (const r of refTies) {
       expect(Math.abs(r.dist - (1 - r.ws))).toBeLessThan(1e-6);
     }
@@ -1951,4 +1994,137 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       revHits.length,
     );
   }, 20_000);
+
+  test("S1: migrating 0025->0026 with a 13,199-char title, upserting long titles, and boundary 1000/1001-byte titles never fail with 54000", async () => {
+    const md5 = (s: string) => createHash("md5").update(s).digest("hex");
+    const buildAdversarialTitle = (byteLen: number, suffix: string) => {
+      const parts: string[] = [];
+      let len = 0;
+      let i = 1;
+      const budget = byteLen - suffix.length - 1;
+      while (len < budget) {
+        const h = md5(`adv_${byteLen}_${i++}`);
+        parts.push(h);
+        len += h.length + 1;
+      }
+      const prefix = parts.join(" ").slice(0, budget).trimEnd();
+      const pad = "a".repeat(Math.max(0, budget - prefix.length));
+      const full = `${prefix}${pad} ${suffix}`;
+      expect(Buffer.byteLength(full, "utf8")).toBe(byteLen);
+      return full;
+    };
+
+    // 1. Create a fresh Postgres database at migration 0025 (before 0026).
+    const admin = postgres(url ?? "", { max: 1, onnotice: () => {} });
+    const dbName = `search_s1_${process.pid}_${Date.now().toString(36)}_${databases++}`;
+    try {
+      await admin.unsafe(`create database "${dbName}"`);
+    } finally {
+      await admin.end({ timeout: 5 });
+    }
+    const target = new URL(url ?? "");
+    target.pathname = `/${dbName}`;
+    const client = postgres(target.toString(), { max: 4, onnotice: () => {} });
+    const db = drizzlePostgres({ client, schema });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const runMigration = async (tag: string) => {
+        const text = await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text();
+        await client.begin(async (tx) => {
+          for (const st of text.split("--> statement-breakpoint")) {
+            if (st.trim()) await tx.unsafe(st);
+          }
+        });
+      };
+      const targetTag = tags.find((t) => t.startsWith("0026_")) ?? "";
+      expect(targetTag).toStartWith("0026_");
+      for (const tag of tags.slice(0, tags.indexOf(targetTag))) await runMigration(tag);
+
+      // Seed the exact S1 repro row (400 MD5 hashes = 13,199 chars, body = quasarabc) BEFORE applying 0026.
+      const longTitleRows = z
+        .array(z.object({ long_title: z.string() }))
+        .parse(
+          await client.unsafe(
+            `select string_agg(md5(i::text), ' ' order by i) as long_title from generate_series(1, 400) i`,
+          ),
+        );
+      const longTitle = longTitleRows[0]!.long_title;
+      expect(Buffer.byteLength(longTitle, "utf8")).toBe(13199);
+
+      await client.unsafe(
+        `insert into search_chunks (
+           workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
+           scope_kind, channel_id, principals, created_at, updated_at, embed_state, text_hash
+         ) values (
+           'o', 'db_row', 'migrated-long', 0, $1, $1, 'quasarabc',
+           setweight(to_tsvector('simple', $1), 'A') || setweight(to_tsvector('simple', 'quasarabc'), 'D'),
+           '/db/migrated', 'workspace', null, '{}'::text[], now(), now(), 'none', 'hash-mig'
+         )`,
+        [longTitle],
+      );
+
+      // Applying 0026 succeeds with 0 errors (no 54000 index row size overflow).
+      await runMigration(targetTag);
+
+      const index = new PgSearchIndex(db, { access: worldAccess(world) });
+      const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+
+      // Migrated 13,199-char row is searchable by body AND by title substring/typo.
+      expect((await index.search(viewer, "quasarabc")).map((h) => h.source.id)).toEqual(["migrated-long"]);
+      const token42 = md5("42");
+      const token42Typo = `${token42.slice(0, 15)}${token42[15] === "a" ? "b" : "a"}${token42.slice(16)}`;
+      expect((await index.search(viewer, token42Typo)).map((h) => h.source.id)).toEqual(["migrated-long"]);
+
+      // 2. Upsert a new 13,199-char title row on 0026 + exact 1000-byte and 1001-byte boundary titles.
+      const newLongTitle = buildAdversarialTitle(13199, "nebulosaestelar");
+      const exact1000Title = buildAdversarialTitle(1000, "zafirocemlimite");
+      const exact1001Title = buildAdversarialTitle(1001, "zafiroumlimite");
+
+      await index.upsertMany([
+        {
+          source: { kind: "db_row", id: "upserted-long" },
+          chunks: [chunk({ title: newLongTitle, text: "quasarupserted", scope: { kind: "workspace" } })],
+        },
+        {
+          source: { kind: "db_row", id: "boundary-1000" },
+          chunks: [chunk({ title: exact1000Title, text: "neutro", scope: { kind: "workspace" } })],
+        },
+        {
+          source: { kind: "db_row", id: "boundary-1001" },
+          chunks: [chunk({ title: exact1001Title, text: "neutro", scope: { kind: "workspace" } })],
+        },
+      ]);
+
+      const lengths = z.array(z.object({ source_id: z.string(), len: z.number() })).parse(
+        await db.execute(sql`
+            select source_id, octet_length(title_fold)::int as len
+            from search_chunks
+            where source_id in ('migrated-long', 'upserted-long', 'boundary-1000', 'boundary-1001')
+            order by source_id`),
+      );
+      expect(lengths).toEqual([
+        { source_id: "boundary-1000", len: 1000 },
+        { source_id: "boundary-1001", len: 1001 },
+        { source_id: "migrated-long", len: 13199 },
+        { source_id: "upserted-long", len: 13199 },
+      ]);
+
+      // Body + title typo queries find the upserted 13,199-char row and both boundary rows cleanly.
+      expect((await index.search(viewer, "quasarupserted")).map((h) => h.source.id)).toEqual([
+        "upserted-long",
+      ]);
+      expect((await index.search(viewer, "nebulosaestlar")).map((h) => h.source.id)).toEqual([
+        "upserted-long",
+      ]);
+      expect((await index.search(viewer, "zafirocemlimte")).map((h) => h.source.id)).toEqual([
+        "boundary-1000",
+      ]);
+      expect((await index.search(viewer, "zafiroumlimte")).map((h) => h.source.id)).toEqual([
+        "boundary-1001",
+      ]);
+    } finally {
+      await client.end({ timeout: 5 });
+    }
+  }, 25_000);
 });

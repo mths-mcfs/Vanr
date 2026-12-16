@@ -1301,12 +1301,32 @@ export class PgSearchIndex implements SearchIndex {
     // Name: a title close to the whole query (a typo, a file name).
     const name = [...q.terms, ...q.phrases, ...(prefix ? [prefix] : [])].join(" ");
     if (name.length >= 3) {
+      const byNameLimit = Math.min(legLimit, 50);
       const byName = rowsOf(
         await this.db.execute(sql`
-          select c.id, c.source_kind, c.source_id, c.ordinal from search_chunks c
-          where ${where} and ${name} <% c.title_fold and c.ordinal = 0
-          order by c.title_fold <->> ${name} asc
-          limit ${Math.min(legLimit, 50)}`),
+          select id, source_kind, source_id, ordinal from (
+            (
+              select c.id, c.source_kind, c.source_id, c.ordinal,
+                (c.title_fold <->> ${name}) as dist,
+                c.created_at
+              from search_chunks c
+              where ${where} and ${name} <% c.title_fold and c.ordinal = 0 and octet_length(c.title_fold) <= 1000
+              order by c.title_fold <->> ${name} asc, c.created_at desc, c.id asc
+              limit ${byNameLimit}
+            )
+            union all
+            (
+              select c.id, c.source_kind, c.source_id, c.ordinal,
+                (c.title_fold <->> ${name}) as dist,
+                c.created_at
+              from search_chunks c
+              where ${where} and ${name} <% c.title_fold and c.ordinal = 0 and octet_length(c.title_fold) > 1000
+              order by c.title_fold <->> ${name} asc, c.created_at desc, c.id asc
+              limit ${byNameLimit}
+            )
+          ) t
+          order by dist asc, created_at desc, id asc
+          limit ${byNameLimit}`),
       );
       legs.push(byName);
     }
