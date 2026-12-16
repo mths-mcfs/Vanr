@@ -18,6 +18,7 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -547,6 +548,11 @@ export interface AuthFileMatch {
   filename: string;
 }
 
+export interface OpencodeAuthFileMatch extends AuthFileMatch {
+  /** Sanitized `auth.json` payload containing only valid OAuth entries (omits API-key/wellknown entries). */
+  sanitizedJson?: string;
+}
+
 /** Candidate personal OpenCode folders denied for reading in the sandbox. */
 export function personalOpencodeDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
   return [
@@ -589,12 +595,12 @@ function readJsonAuthObject(path: string): { real: string; obj: Record<string, u
   return { real, obj: parsed as Record<string, unknown> };
 }
 
-function classifyOpencodeAuthFile(path: string, now: number): AuthFileMatch | null {
+function classifyOpencodeAuthFile(path: string, now: number): OpencodeAuthFileMatch | null {
   const loaded = readJsonAuthObject(path);
   if (!loaded) return null;
-  let hasOAuth = false;
+  const oauthEntries: Record<string, Record<string, unknown>> = {};
   let hasApiKey = false;
-  for (const val of Object.values(loaded.obj)) {
+  for (const [provider, val] of Object.entries(loaded.obj)) {
     if (typeof val !== "object" || val === null || Array.isArray(val)) continue;
     const entry = val as Record<string, unknown>;
     const method = nonEmptyField(entry, [
@@ -619,7 +625,7 @@ function classifyOpencodeAuthFile(path: string, now: number): AuthFileMatch | nu
       if (!hasToken) continue;
       const hasRefresh = nonEmptyField(entry, ["refresh", "refresh_token", "refreshToken"]) !== null;
       if (!hasRefresh && isExpiredToken(entry, now)) continue;
-      hasOAuth = true;
+      oauthEntries[provider] = entry;
     } else if (
       method === "api" ||
       method === "api_key" ||
@@ -632,7 +638,14 @@ function classifyOpencodeAuthFile(path: string, now: number): AuthFileMatch | nu
       hasApiKey = true;
     }
   }
-  if (hasOAuth) return { kind: "subscription", path: loaded.real, filename: "auth.json" };
+  if (Object.keys(oauthEntries).length > 0) {
+    return {
+      kind: "subscription",
+      path: loaded.real,
+      filename: "auth.json",
+      sanitizedJson: JSON.stringify(oauthEntries),
+    };
+  }
   if (hasApiKey) return { kind: "api_key", path: loaded.real, filename: "auth.json" };
   return null;
 }
@@ -642,10 +655,10 @@ export function findOpencodeAuthFile(input: {
   home: string;
   dataDir?: string | null;
   now?: number;
-}): AuthFileMatch | null {
+}): OpencodeAuthFileMatch | null {
   const dirs = input.dataDir ? [resolve(input.dataDir)] : [join(input.home, ".local", "share", "opencode")];
   const now = input.now ?? Date.now();
-  let apiKeyMatch: AuthFileMatch | null = null;
+  let apiKeyMatch: OpencodeAuthFileMatch | null = null;
   for (const dir of dirs) {
     const match = classifyOpencodeAuthFile(join(dir, "auth.json"), now);
     if (match?.kind === "subscription") return match;
@@ -947,7 +960,7 @@ export function agentAcpState(
       home: ctx.home,
       dataDir: ctx.cliDirs?.opencode,
     });
-    if (!token || token.kind !== "subscription") {
+    if (!token || token.kind !== "subscription" || !token.sanitizedJson) {
       throw new RunnerError(
         "not_logged_in",
         token?.kind === "api_key"
@@ -955,25 +968,44 @@ export function agentAcpState(
           : noOpencodeLoginFile(),
       );
     }
-    const stateDir = agentCliStateDir(ctx, agent, "opencode");
-    const dataDir = join(stateDir, "data");
+    const baseStateDir = agentCliStateDir(ctx, agent, "opencode");
+    mkdirSync(baseStateDir, { recursive: true, mode: 0o700 });
+    const turnDir = mkdtempSync(join(baseStateDir, "turn-"));
+    chmodSync(turnDir, 0o700);
+    const dataDir = join(turnDir, "data");
     const opencodeDataDir = join(dataDir, "opencode");
-    const configDir = join(stateDir, "config");
-    const cacheDir = join(stateDir, "cache");
-    const stateHomeDir = join(stateDir, "state");
-    for (const d of [opencodeDataDir, configDir, cacheDir, stateHomeDir]) {
-      mkdirSync(d, { recursive: true, mode: 0o700 });
-    }
+    const configDir = join(turnDir, "config");
+    const cacheDir = join(turnDir, "cache");
+    const stateHomeDir = join(turnDir, "state");
     const tokenDest = join(opencodeDataDir, token.filename);
-    stageTokenFile(token.path, tokenDest, "OpenCode");
+    try {
+      for (const d of [opencodeDataDir, configDir, cacheDir, stateHomeDir]) {
+        mkdirSync(d, { recursive: true, mode: 0o700 });
+      }
+      const tmp = `${tokenDest}.${randomBytes(6).toString("hex")}.tmp`;
+      try {
+        writeFileSync(tmp, token.sanitizedJson, { mode: 0o600 });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, tokenDest);
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+    } catch (err) {
+      rmSync(turnDir, { recursive: true, force: true });
+      const code = err instanceof Error && "code" in err ? String(err.code) : "error";
+      throw new RunnerError(
+        "not_logged_in",
+        `The OpenCode OAuth token could not be isolated for agent sessions (${code})`,
+      );
+    }
     let released = false;
     return {
-      stateDir,
+      stateDir: turnDir,
       read,
       write: [],
       denyRead: [],
       denyWrite: [tokenDest],
-      innerWrite: [stateDir],
+      innerWrite: [turnDir],
       env: {
         XDG_DATA_HOME: dataDir,
         XDG_CONFIG_HOME: configDir,
@@ -983,7 +1015,7 @@ export function agentAcpState(
       release: () => {
         if (released) return;
         released = true;
-        releaseTokenFile(tokenDest);
+        rmSync(turnDir, { recursive: true, force: true });
       },
     };
   }

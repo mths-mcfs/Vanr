@@ -2,12 +2,13 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,11 +44,12 @@ const agent = { id: "agt_0000000012345678", handle: "lia" };
 
 const FAKE_HARNESS_SCRIPT = `
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const cfg = JSON.parse(readFileSync(process.env.FAKE_HARNESS_CFG, "utf8"));
+if (cfg.markerFile) writeFileSync(cfg.markerFile, "executed\\n");
 const argv = process.argv.slice(2);
 const log = (entry) => appendFileSync(cfg.log, JSON.stringify(entry) + "\\n");
 
@@ -89,7 +91,14 @@ const xdgData = process.env.XDG_DATA_HOME ?? null;
 const xdgConfig = process.env.XDG_CONFIG_HOME ?? null;
 const xdgCache = process.env.XDG_CACHE_HOME ?? null;
 const xdgState = process.env.XDG_STATE_HOME ?? null;
-const opencodeAuthPresent = xdgData ? existsSync(join(xdgData, "opencode", "auth.json")) : false;
+const opencodeAuthPath = xdgData ? join(xdgData, "opencode", "auth.json") : null;
+const opencodeAuthPresent = opencodeAuthPath ? existsSync(opencodeAuthPath) : false;
+const opencodeAuthText = opencodeAuthPresent ? readFileSync(opencodeAuthPath, "utf8") : null;
+const opencodeCacheFile = xdgData ? join(xdgData, "opencode", "cached-db.sqlite") : null;
+const opencodePrevCachePresent = opencodeCacheFile ? existsSync(opencodeCacheFile) : false;
+if (cfg.writeOpencodeCache && opencodeCacheFile) {
+  writeFileSync(opencodeCacheFile, "cached-turn-state");
+}
 const cursorAuthPresent = xdgConfig ? existsSync(join(xdgConfig, "cursor", "auth.json")) : false;
 const personalSecretPresent =
   (xdgData ? existsSync(join(xdgData, "opencode", "personal-notes.txt")) : false) ||
@@ -104,6 +113,8 @@ log({
   xdgCache,
   xdgState,
   opencodeAuthPresent,
+  opencodeAuthText,
+  opencodePrevCachePresent,
   cursorAuthPresent,
   personalSecretPresent,
   cwd: process.cwd(),
@@ -267,6 +278,9 @@ const savedEnv: Record<string, string | undefined> = {};
 function createFakeBin(
   name: string,
   cfg: {
+    subDir?: string;
+    markerFile?: string;
+    writeOpencodeCache?: boolean;
     version?: string;
     versionExit?: number;
     helpText?: string;
@@ -278,7 +292,7 @@ function createFakeBin(
   } = {},
 ) {
   const id = ++seq;
-  const binDir = join(dir, `bin-${id}`);
+  const binDir = cfg.subDir ? join(dir, cfg.subDir) : join(dir, `bin-${id}`);
   mkdirSync(binDir, { recursive: true });
   const scriptPath = join(binDir, "fake-harness.mjs");
   const cfgPath = join(binDir, "cfg.json");
@@ -537,12 +551,13 @@ test("OpenCode preset: strict auth list parsing distinguishes none, api_key, and
   }
 });
 
-test("OpenCode Harnesses.turn end-to-end: isolated XDG state, read-only auth.json refcounting, MCP round-trip, and env hygiene", async () => {
+test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized OAuth-only auth.json, MCP round-trip, and env hygiene", async () => {
   const { binPath, logPath } = createFakeBin("opencode", {
     version: "opencode v2.5.1",
+    writeOpencodeCache: true,
     authList: {
       stdout: JSON.stringify([
-        { id: "anthropic", connections: [{ type: "credential", label: "OAuth", method: "oauth" }] },
+        { id: "openai", connections: [{ type: "credential", label: "OAuth", method: "oauth" }] },
       ]),
       exit: 0,
     },
@@ -555,45 +570,59 @@ test("OpenCode Harnesses.turn end-to-end: isolated XDG state, read-only auth.jso
   const personalOpencode = join(personHome, ".local", "share", "opencode");
   mkdirSync(personalOpencode, { recursive: true });
   const authPath = join(personalOpencode, "auth.json");
+  // S2: Mixed host auth.json (OAuth + API key + wellknown) must strip non-OAuth entries before staging.
   writeFileSync(
     authPath,
     JSON.stringify({
-      anthropic: { type: "oauth", access: "test-oauth", refresh: "test-refresh", expires: 9999999999999 },
+      openai: { type: "oauth", access: "test-oauth", refresh: "test-refresh", expires: 9999999999999 },
+      anthropic: { type: "api", key: "test-api-val" },
+      acme: { type: "wellknown", key: "test-wk-key", token: "test-wk-tok" },
     }),
   );
   writeFileSync(join(personalOpencode, "personal-notes.txt"), "PRIVATE-PERSON-DATA");
 
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
+  const baseStateDir = agentCliStateDir(policy, agent, "opencode");
 
-  // Refcounting: concurrent agentAcpState calls reuse staged auth.json and remove it only on last release.
+  // S1 + S2: Concurrent turns get independent per-turn XDG dirs and sanitized OAuth-only auth.json (0600).
   const first = agentAcpState("opencode", policy, binPath, agent);
   const second = agentAcpState("opencode", policy, binPath, agent);
-  const stagedDir = join(first.stateDir, "data", "opencode");
-  expect(readdirSync(stagedDir)).toEqual(["auth.json"]);
+  expect(first.stateDir).not.toBe(second.stateDir);
+  expect(first.stateDir.startsWith(baseStateDir)).toBe(true);
+  expect(second.stateDir.startsWith(baseStateDir)).toBe(true);
+
+  const firstAuth = join(first.stateDir, "data", "opencode", "auth.json");
+  const secondAuth = join(second.stateDir, "data", "opencode", "auth.json");
+  expect(statSync(firstAuth).mode & 0o777).toBe(0o600);
+  const firstRaw = readFileSync(firstAuth, "utf8");
+  expect(JSON.parse(firstRaw)).toEqual({
+    openai: { type: "oauth", access: "test-oauth", refresh: "test-refresh", expires: 9999999999999 },
+  });
+  expect(firstRaw).not.toContain("anthropic");
+  expect(firstRaw).not.toContain("test-api-val");
+  expect(firstRaw).not.toContain("acme");
+
+  // Releasing turn 1 removes only turn 1's directory and leaves turn 2 intact.
   first.release();
   first.release();
-  expect(readdirSync(stagedDir)).toEqual(["auth.json"]);
+  expect(existsSync(first.stateDir)).toBe(false);
+  expect(existsSync(secondAuth)).toBe(true);
   second.release();
-  expect(readdirSync(stagedDir)).toEqual([]);
+  expect(existsSync(second.stateDir)).toBe(false);
+  expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // Pre-existing same-inode hard link is cleaned up without leaving temp files.
-  linkSync(authPath, join(stagedDir, "auth.json"));
-  const third = agentAcpState("opencode", policy, binPath, agent);
-  expect(readdirSync(stagedDir)).toEqual(["auth.json"]);
-  third.release();
-  expect(readdirSync(stagedDir)).toEqual([]);
-
-  // API-key-only auth.json on disk is rejected by agentAcpState.
+  // API-key-only auth.json on disk is rejected fail-closed without creating any turn directory.
   const apiOnlyHome = join(dir, "person-oc-api-only");
   mkdirSync(join(apiOnlyHome, ".local", "share", "opencode"), { recursive: true });
   writeFileSync(
     join(apiOnlyHome, ".local", "share", "opencode", "auth.json"),
-    JSON.stringify({ openai: { type: "api", key: "test-key" } }),
+    JSON.stringify({ openai: { type: "api", key: "test-api-val" } }),
   );
   expect(findOpencodeAuthFile({ home: apiOnlyHome })?.kind).toBe("api_key");
   expect(() =>
     agentAcpState("opencode", { ...policy, home: apiOnlyHome, cliDirs: {} }, binPath, agent),
   ).toThrow(/API key/);
+  expect(readdirSync(baseStateDir)).toEqual([]);
 
   const access = new Access(() => ({
     access: {
@@ -628,57 +657,94 @@ test("OpenCode Harnesses.turn end-to-end: isolated XDG state, read-only auth.jso
   process.env.OPENROUTER_API_KEY = "test-key";
   process.env.OPENCODE_API_KEY = "test-key";
 
-  const io = makeIo();
-  const result = await harnesses.turn(agent, turnArgs("opencode"), io);
-  expect(io.calls).toEqual([{ name: "remember", input: { note: "hello-opencode" } }]);
-  expect(result).toEqual({
+  // Turn 1: runs with mixed host auth.json (OpenAI OAuth + Anthropic API key) and writes cached-db.sqlite.
+  const io1 = makeIo();
+  const result1 = await harnesses.turn(agent, turnArgs("opencode"), io1);
+  expect(io1.calls).toEqual([{ name: "remember", input: { note: "hello-opencode" } }]);
+  expect(result1).toEqual({
     text: 'Done: stored {"note":"hello-opencode"}',
     usage: { inputTokens: 30, outputTokens: 12, cachedTokens: 4 },
     model: "anthropic/claude-sonnet-4",
   });
 
   expect(wraps).toHaveLength(1);
-  const wrap = wraps[0] as WrapInput;
-  expect(wrap.domains).toEqual(CLI_DOMAINS.opencode);
-  const expectedStateDir = agentCliStateDir(policy, agent, "opencode");
-  expect(wrap.fs.allowWrite).toContain(expectedStateDir);
-  expect(wrap.fs.denyWrite).toContain(join(expectedStateDir, "data", "opencode", "auth.json"));
-  expect(wrap.fs.denyRead).toContain(personalOpencode);
-  expect(wrap.fs.denyRead).toContain(personHome);
-  expect(readdirSync(join(expectedStateDir, "data", "opencode"))).toEqual([]);
+  const wrap1 = wraps[0] as WrapInput;
+  expect(wrap1.domains).toEqual(CLI_DOMAINS.opencode);
+  const turn1Dir = wrap1.fs.allowWrite.find((p) => p.startsWith(`${baseStateDir}/turn-`));
+  expect(turn1Dir).toBeDefined();
+  expect(wrap1.fs.denyWrite).toContain(join(turn1Dir as string, "data", "opencode", "auth.json"));
+  expect(wrap1.fs.denyRead).toContain(personalOpencode);
+  expect(wrap1.fs.denyRead).toContain(personHome);
+  expect(existsSync(turn1Dir as string)).toBe(false);
+  expect(readdirSync(baseStateDir)).toEqual([]);
 
-  const events = readLog(logPath);
-  const started = events.find((e) => e.event === "acp_started");
-  expect(started?.argv).toEqual(["acp"]);
-  expect(started?.xdgData).toBe(join(expectedStateDir, "data"));
-  expect(started?.xdgConfig).toBe(join(expectedStateDir, "config"));
-  expect(started?.xdgCache).toBe(join(expectedStateDir, "cache"));
-  expect(started?.xdgState).toBe(join(expectedStateDir, "state"));
-  expect(started?.opencodeAuthPresent).toBe(true);
-  expect(started?.personalSecretPresent).toBe(false);
-  expect(started?.leakedEnv).toEqual([]);
+  // S1: Switch host auth.json from OpenAI OAuth to Anthropic OAuth before Turn 2.
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      anthropic: { type: "oauth", access: "test-oauth-2", refresh: "test-refresh-2", expires: 9999999999999 },
+    }),
+  );
+  const io2 = makeIo();
+  await harnesses.turn(agent, turnArgs("opencode"), io2);
+  expect(readdirSync(baseStateDir)).toEqual([]);
 
-  const perms = events.find((e) => e.event === "permissions");
+  const startedEvents = readLog(logPath).filter((e) => e.event === "acp_started");
+  expect(startedEvents).toHaveLength(2);
+  const [started1, started2] = startedEvents;
+  expect(started1?.argv).toEqual(["acp"]);
+  expect(started1?.xdgData).toBe(join(turn1Dir as string, "data"));
+  expect(started1?.xdgConfig).toBe(join(turn1Dir as string, "config"));
+  expect(started1?.xdgCache).toBe(join(turn1Dir as string, "cache"));
+  expect(started1?.xdgState).toBe(join(turn1Dir as string, "state"));
+  expect(started1?.opencodeAuthPresent).toBe(true);
+  expect(started1?.opencodePrevCachePresent).toBe(false);
+  expect(started1?.personalSecretPresent).toBe(false);
+  expect(started1?.leakedEnv).toEqual([]);
+  // Turn 1 only received sanitized OpenAI OAuth (no Anthropic API key).
+  expect(JSON.parse(String(started1?.opencodeAuthText))).toEqual({
+    openai: { type: "oauth", access: "test-oauth", refresh: "test-refresh", expires: 9999999999999 },
+  });
+  expect(String(started1?.opencodeAuthText)).not.toContain("test-api-val");
+
+  // Turn 2 received a fresh per-turn XDG dir, saw the new Anthropic OAuth, and saw no stale cache from Turn 1.
+  expect(started2?.xdgData).not.toBe(started1?.xdgData);
+  expect(started2?.opencodePrevCachePresent).toBe(false);
+  expect(JSON.parse(String(started2?.opencodeAuthText))).toEqual({
+    anthropic: { type: "oauth", access: "test-oauth-2", refresh: "test-refresh-2", expires: 9999999999999 },
+  });
+
+  const perms = readLog(logPath).find((e) => e.event === "permissions");
   expect(perms?.nativeOutcome).toEqual({ outcome: "selected", optionId: "reject" });
   expect(perms?.mcpOutcome).toEqual({ outcome: "selected", optionId: "allow" });
 });
 
-test("Cursor preset: discovers cursor-agent with safe fallback to agent, rejects unrelated agent, enforces CURSOR_API_KEY and status checks", () => {
+test("Cursor preset: discovers cursor-agent with validated fallback to agent, never spawns neutral agent, requires Cursor identity, and enforces status checks", () => {
   const preset = getAcpPreset("cursor");
   expect(preset?.acpArgs({})).toEqual(["acp"]);
 
-  // 1. Prefers cursor-agent over agent, falls back to agent when cursor-agent is missing.
+  // 1. Real Cursor fallback `agent` installed under a `cursor-agent/` path (also via symlink from neutral bin dir).
   const cursorAgent = createFakeBin("cursor-agent", {
     version: "Tip: You can start the Cursor CLI with `agent`.\n2026.12.15-99da7c2",
     statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
   });
   const fallbackAgent = createFakeBin("agent", {
-    version: "2026.12.15-99da7c2",
+    subDir: "installs/cursor-agent/v1",
+    version: "cursor-agent 2026.12.15-99da7c2",
     statusReply: { stdout: JSON.stringify({ status: "authenticated", isAuthenticated: true }), exit: 0 },
   });
-  const unrelatedAgent = createFakeBin("agent", {
+  const symlinkPathDir = join(dir, "neutral-symlink-bin");
+  mkdirSync(symlinkPathDir, { recursive: true });
+  const symlinkedAgent = join(symlinkPathDir, "agent");
+  symlinkSync(fallbackAgent.binPath, symlinkedAgent);
+
+  // S3: Neutral `agent` binary (not under a cursor install path) MUST NOT even be spawned on the host.
+  const neutralMarker = join(dir, "neutral-agent-executed.marker");
+  const neutralAgent = createFakeBin("agent", {
+    subDir: "neutral-bin",
+    markerFile: neutralMarker,
     version: "acme-monitor 4.2.0",
-    statusReply: { stdout: "daemon running pid 99\n", exit: 0 },
+    statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
     helpText: "Acme System Monitor Agent",
   });
 
@@ -686,24 +752,55 @@ test("Cursor preset: discovers cursor-agent with safe fallback to agent, rejects
     cursorAgent.binPath,
   );
   expect(preset?.resolveBin({ env: { PATH: fallbackAgent.binDir } })).toBe(fallbackAgent.binPath);
+  expect(preset?.resolveBin({ env: { PATH: symlinkPathDir } })).toBe(symlinkedAgent);
   expect(detectAcpExecutors({ env: { PATH: fallbackAgent.binDir } })).toEqual(["cursor"]);
 
-  // 2. Unrelated binary named `agent` is rejected by detect (returns null -> absent from states).
-  const watchUnrelated = new CliWatch({
+  // Neutral `agent` is rejected before spawning anything.
+  expect(preset?.resolveBin({ env: { PATH: neutralAgent.binDir } })).toBeNull();
+  expect(detectAcpExecutors({ env: { PATH: neutralAgent.binDir } })).toEqual([]);
+  const watchNeutral = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false" },
     installed: ["cursor"],
-    env: { PATH: unrelatedAgent.binDir },
+    env: { PATH: neutralAgent.binDir },
   });
-  expect(watchUnrelated.states()).toEqual({});
+  expect(watchNeutral.states()).toEqual({});
+  expect(existsSync(neutralMarker)).toBe(false);
 
-  // 3. Fallback `agent` that IS Cursor Agent passes detection and skips Tip banner in version.
+  // 2. S3: Even under a `cursor-agent/` directory (or explicit override), a non-Cursor binary whose
+  // --version and --help do not mention Cursor is rejected by detect (returns null), even if status says Logged in.
+  const spoofedInCursorDir = createFakeBin("agent", {
+    subDir: "fake-install/cursor-agent/bad",
+    version: "acme-monitor 4.2.0",
+    helpText: "Acme System Monitor Agent",
+    statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
+  });
+  const watchSpoofedFallback = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false" },
+    installed: ["cursor"],
+    env: { PATH: spoofedInCursorDir.binDir },
+  });
+  expect(watchSpoofedFallback.states()).toEqual({});
+
+  const spoofedExplicit = createFakeBin("cursor-agent", {
+    version: "acme-monitor 4.2.0",
+    helpText: "Acme System Monitor Agent",
+    statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
+  });
+  const watchSpoofedExplicit = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", cursor: spoofedExplicit.binPath },
+    installed: ["cursor"],
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchSpoofedExplicit.states()).toEqual({});
+
+  // 3. Fallback `agent` under `cursor-agent/` whose --version mentions Cursor passes detection.
   const watchFallback = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false" },
     installed: ["cursor"],
-    env: { PATH: fallbackAgent.binDir },
+    env: { PATH: symlinkPathDir },
   });
   expect(watchFallback.states()).toEqual({
-    cursor: { version: "2026.12.15-99da7c2", login: "subscription", plan: null },
+    cursor: { version: "cursor-agent 2026.12.15-99da7c2", login: "subscription", plan: null },
   });
 
   // 4. CURSOR_API_KEY in host env -> login: "api_key" (and stripped before executing cursor-agent).
@@ -720,9 +817,10 @@ test("Cursor preset: discovers cursor-agent with safe fallback to agent, rejects
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 5. Logged out status (even with exit 0) -> login: "none".
+  // 5. Logged out status (even with exit 0) -> login: "none" (Cursor identity verified via --help).
   const loggedOutBin = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
+    helpText: "Usage: agent [options]\nStart the Cursor Agent",
     statusReply: { stdout: "Not logged in\n", exit: 0 },
   });
   const watchLoggedOut = new CliWatch({
@@ -736,6 +834,7 @@ test("Cursor preset: discovers cursor-agent with safe fallback to agent, rejects
   // 6. Status reporting API key -> login: "api_key".
   const statusApiKeyBin = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
+    helpText: "Usage: agent [options]\nStart the Cursor Agent",
     statusReply: { stdout: "Authenticated using API key\n", exit: 0 },
   });
   const watchStatusApiKey = new CliWatch({
@@ -749,6 +848,7 @@ test("Cursor preset: discovers cursor-agent with safe fallback to agent, rejects
 test("Cursor Harnesses.turn end-to-end: isolated XDG state, auth.json refcounting, MCP round-trip, and env hygiene", async () => {
   const { binPath, logPath } = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
+    helpText: "Usage: agent [options]\nStart the Cursor Agent",
     statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
     model: "cursor-auto",
     toolCall: { name: "remember", arguments: { note: "hello-cursor" } },
@@ -900,6 +1000,7 @@ test("CLI vanr tools enable/disable opencode & cursor and sandbox off refuses tu
   });
   const cu = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
+    helpText: "Usage: agent [options]\nStart the Cursor Agent",
     statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
   });
   const runnerHome = join(dir, "sandbox-off-home");

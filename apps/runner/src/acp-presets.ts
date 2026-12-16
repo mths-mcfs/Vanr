@@ -1,8 +1,8 @@
 // Declarative registry of ACP harness presets for the runner.
 // Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
 // blocked/reserved environment variables, and clean login/configuration detection.
-import { accessSync, constants, statSync } from "node:fs";
-import { basename, delimiter, isAbsolute, join, resolve, sep } from "node:path";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
 import { DOMAIN_RE, type RunnerTool } from "@vanr/engine/runner-protocol";
 import type { AcpConfig } from "./config";
@@ -101,15 +101,26 @@ function versionOf(run: CliRun, bin: string, timeoutMs?: number): string | null 
   return firstLine(r.stdout);
 }
 
-function cursorVersionOf(run: CliRun, bin: string, timeoutMs?: number): string | null {
-  const r = run(bin, ["--version"], timeoutMs ? { timeoutMs } : undefined);
-  if (r.error || r.status !== 0) return null;
-  for (const line of r.stdout.split(/\r?\n/)) {
+function extractCursorVersion(stdout: string): string | null {
+  for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || /^tip:/i.test(trimmed)) continue;
     return trimmed.slice(0, 80);
   }
-  return firstLine(r.stdout);
+  return firstLine(stdout);
+}
+
+const CURSOR_PATH_SEGMENT_RE = /^\.?cursor([._-].*)?$/i;
+
+function isCursorInstallPath(candidate: string): boolean {
+  const paths = [candidate];
+  try {
+    const real = realpathSync(candidate);
+    if (real !== candidate) paths.push(real);
+  } catch {
+    // ignore unresolvable realpath; check candidate path only
+  }
+  return paths.some((p) => p.split(/[\\/]+/).some((seg) => CURSOR_PATH_SEGMENT_RE.test(seg)));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -339,31 +350,32 @@ const cursorPreset: AcpPreset = {
   resolveBin: (ctx) => {
     const explicit = ctx.bins?.cursor?.trim();
     if (explicit) return explicit;
-    return (
-      resolveExecutable("cursor-agent", ctx.env, ctx.which) ?? resolveExecutable("agent", ctx.env, ctx.which)
-    );
+    const primary = resolveExecutable("cursor-agent", ctx.env, ctx.which);
+    if (primary) return primary;
+    const fallback = resolveExecutable("agent", ctx.env, ctx.which);
+    return fallback && isCursorInstallPath(fallback) ? fallback : null;
   },
   acpArgs: () => ["acp"],
   domains: () => [...CLI_DOMAINS.cursor],
   detect: ({ bin, run, env }) => {
-    const version = cursorVersionOf(run, bin);
+    const versionRun = run(bin, ["--version"]);
+    if (versionRun.error || versionRun.status !== 0) return null;
+    const version = extractCursorVersion(versionRun.stdout);
     if (!version) return null;
 
-    const isGenericAgent = basename(bin).toLowerCase() === "agent";
-    const status = run(bin, ["status"], { timeoutMs: 4000 });
-    const parsedStatus = parseCursorStatus(status);
-
-    if (isGenericAgent && !/cursor/i.test(version) && !parsedStatus.recognized) {
+    const versionRaw = `${versionRun.stdout}\n${versionRun.stderr ?? ""}`;
+    if (!/cursor/i.test(versionRaw)) {
       const help = run(bin, ["--help"], { timeoutMs: 4000 });
       const helpText = `${help.stdout}\n${help.stderr ?? ""}`;
-      if (!/cursor/i.test(helpText)) return null;
+      if (help.error || !/cursor/i.test(helpText)) return null;
     }
 
     if (env.CURSOR_API_KEY?.trim() || env.CURSOR_API_KEY_FILE?.trim() || env.GROK_BUILD_API_KEY?.trim()) {
       return { version, login: "api_key", plan: null };
     }
 
-    return { version, login: parsedStatus.login, plan: null };
+    const status = run(bin, ["status"], { timeoutMs: 4000 });
+    return { version, login: parseCursorStatus(status).login, plan: null };
   },
 };
 
