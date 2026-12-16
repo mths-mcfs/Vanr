@@ -17,7 +17,8 @@ import {
   SelectItem,
   Textarea,
 } from "@vanr/ui";
-import { useId, useMemo, useRef, useState } from "react";
+import { LayoutTemplate } from "lucide-react";
+import { lazy, Suspense, useId, useMemo, useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -73,6 +74,10 @@ export function TonePicker({
   );
 }
 
+const LazyTemplatesDialog = lazy(() =>
+  import("./TemplatesDialog.tsx").then((module) => ({ default: module.TemplatesDialog })),
+);
+
 export type NewProjectDialogProps = {
   workspaceId: string;
   initialSectorId?: string | null;
@@ -115,6 +120,7 @@ export function NewProjectDialog({
   );
   const [visibilityTouched, setVisibilityTouched] = useState(false);
   const [defaultView, setDefaultView] = useState<ProjectViewType>("list");
+  const [fromTemplate, setFromTemplate] = useState(false);
 
   const create = useApiMutation("createProject", {
     invalidates: () => [{ method: "listProjects", args: { workspaceId } }],
@@ -169,6 +175,19 @@ export function NewProjectDialog({
     );
   };
 
+  if (fromTemplate) {
+    return (
+      <Suspense fallback={null}>
+        <LazyTemplatesDialog
+          workspaceId={workspaceId}
+          mode={{ kind: "apply-project", initialSectorId: sectorId }}
+          onClose={onClose}
+          {...(returnFocus !== undefined && { returnFocus })}
+        />
+      </Suspense>
+    );
+  }
+
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent
@@ -184,6 +203,14 @@ export function NewProjectDialog({
         })}
         footer={
           <>
+            <Button
+              variant="quiet"
+              icon={<LayoutTemplate size={14} />}
+              disabled={busy}
+              onClick={() => setFromTemplate(true)}
+            >
+              {t("templates.useTemplate")}
+            </Button>
             <Button variant="ghost" disabled={busy} onClick={onClose}>
               {common("action.cancel")}
             </Button>

@@ -173,6 +173,8 @@ export const uploadSessions = pgTable(
     channelId: text("channel_id"),
     threadId: text("thread_id"),
     projectId: text("project_id"),
+    /** Optional task bound to this upload; revalidated on complete so scope drift rejects with 409. */
+    issueId: text("issue_id"),
     title: text("title"),
     note: text("note"),
     fileName: text("file_name").notNull(),

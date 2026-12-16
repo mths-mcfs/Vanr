@@ -35,6 +35,7 @@ const {
   files,
   issueLinks,
   issueSessions,
+  issueTimeline,
   knowledgePages,
   members,
   notificationDeliveries,
@@ -405,27 +406,64 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
           jsonInit("POST", { title: "Attachment visibility", projectId: wsProj.project.id }),
         ),
       );
+      // S4: cross-project / cross-channel files cannot be newly attached to a workspace-project comment.
+      expect(
+        (
+          await api(
+            ana,
+            `/issues/${wsIssue.id}/comments`,
+            jsonInit("POST", { text: "Cross-project", attachedFileIds: [privFile.id] }),
+          )
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await api(
+            ana,
+            `/issues/${wsIssue.id}/comments`,
+            jsonInit("POST", { text: "Cross-channel", attachedFileIds: [chanFile.id] }),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Attach pub + priv while the task lives in privProj, then move to wsProj (and include chanFile in DB to
+      // exercise read-time batch ACL filtering across all three scopes after a scope transition).
+      const movedIssue = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", { title: "Moved attachment visibility", projectId: privProj.project.id }),
+        ),
+      );
       const commentRes = await api(
         ana,
-        `/issues/${wsIssue.id}/comments`,
+        `/issues/${movedIssue.id}/comments`,
         jsonInit("POST", {
-          text: "Attached three files",
-          attachedFileIds: [pubFile.id, privFile.id, chanFile.id],
+          text: "Attached files",
+          attachedFileIds: [pubFile.id, privFile.id],
         }),
       );
       expect(commentRes.status).toBe(201);
       const comment = await readJson<IssueActivity>(commentRes);
-      expect(comment.attachments).toEqual([pubFile.id, privFile.id, chanFile.id]);
+      expect(comment.attachments).toEqual([pubFile.id, privFile.id]);
+      await server.deps.db
+        .update(issueTimeline)
+        .set({ attachments: [pubFile.id, privFile.id, chanFile.id] })
+        .where(eq(issueTimeline.id, comment.id));
+      expect(
+        (await api(ana, `/issues/${movedIssue.id}`, jsonInit("PATCH", { projectId: wsProj.project.id })))
+          .status,
+      ).toBe(200);
 
       // Ana sees all 3; Caio (privProj viewer, not in secretChannel) sees pub + priv; Bia sees ONLY pub!
       const anaAct = await readJson<{ activity: IssueActivity[] }>(
-        await api(ana, `/issues/${wsIssue.id}/activity`),
+        await api(ana, `/issues/${movedIssue.id}/activity`),
       );
       const caioAct = await readJson<{ activity: IssueActivity[] }>(
-        await api(caio, `/issues/${wsIssue.id}/activity`),
+        await api(caio, `/issues/${movedIssue.id}/activity`),
       );
       const biaAct = await readJson<{ activity: IssueActivity[] }>(
-        await api(bia, `/issues/${wsIssue.id}/activity`),
+        await api(bia, `/issues/${movedIssue.id}/activity`),
       );
       expect(anaAct.activity.find((a) => a.id === comment.id)?.attachments).toEqual([
         pubFile.id,
@@ -438,10 +476,10 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
       ]);
       expect(biaAct.activity.find((a) => a.id === comment.id)?.attachments).toEqual([pubFile.id]);
 
-      // Bia cannot probe/unlink privFile from the comment (404) even though Bia can edit wsIssue!
+      // Bia cannot probe/unlink privFile from the comment (404) even though Bia can edit movedIssue!
       expect(
         (
-          await api(bia, `/issues/${wsIssue.id}/activity/${comment.id}/attachments/${privFile.id}`, {
+          await api(bia, `/issues/${movedIssue.id}/activity/${comment.id}/attachments/${privFile.id}`, {
             method: "DELETE",
           })
         ).status,
@@ -450,7 +488,7 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
       // Ana unlinks pubFile from the comment -> removed from activity, preserved intact in Drive, emits issue.updated.
       const unlinkRes = await api(
         ana,
-        `/issues/${wsIssue.id}/activity/${comment.id}/attachments/${pubFile.id}`,
+        `/issues/${movedIssue.id}/activity/${comment.id}/attachments/${pubFile.id}`,
         { method: "DELETE" },
       );
       expect(unlinkRes.status).toBe(200);
@@ -460,7 +498,7 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
       const [evt] = await server.deps.db
         .select()
         .from(domainEvents)
-        .where(and(eq(domainEvents.subjectId, wsIssue.id), eq(domainEvents.type, "issue.updated")))
+        .where(and(eq(domainEvents.subjectId, movedIssue.id), eq(domainEvents.type, "issue.updated")))
         .orderBy(desc(domainEvents.createdAt))
         .limit(1);
       expect(evt?.payload).toMatchObject({ changes: ["activity_attachments"], activityId: comment.id });
@@ -1524,6 +1562,300 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         ).status,
       ).toBe(200);
       expect((await api(bia, `/files/${uploaded.id}`, { method: "DELETE" })).status).toBe(403);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
+  test(
+    "S1: addFileIds/removeFileIds preserve invisible attachments, support concurrent tabs, and reject combined fileIds",
+    async () => {
+      const privFile = await readJson<FileDetail>(
+        await uploadMultipart(ana, "hidden-x.txt", "secret", { projectId: privProj.project.id }),
+      );
+      const pubY1 = await readJson<FileDetail>(await uploadMultipart(ana, "pub-y1.txt", "y1"));
+      const pubY2 = await readJson<FileDetail>(await uploadMultipart(ana, "pub-y2.txt", "y2"));
+      const pubY3 = await readJson<FileDetail>(await uploadMultipart(ana, "pub-y3.txt", "y3"));
+
+      // Task starts in privProj with invisible-to-Bia privFile (X) and visible pubY1 (Y1), then moves to wsProj.
+      const task = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", {
+            title: "Additive attachments",
+            projectId: privProj.project.id,
+            fileIds: [privFile.id, pubY1.id],
+          }),
+        ),
+      );
+      expect(
+        (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: wsProj.project.id }))).status,
+      ).toBe(200);
+
+      // Combining fileIds with addFileIds/removeFileIds is rejected with 400.
+      expect(
+        (
+          await api(
+            bia,
+            `/issues/${task.id}`,
+            jsonInit("PATCH", { fileIds: [pubY1.id], addFileIds: [pubY2.id] }),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Bia only sees pubY1; adding pubY2 and pubY3 concurrently via two tabs preserves hidden privFile and both new files.
+      const [resA, resB] = await Promise.all([
+        api(bia, `/issues/${task.id}`, jsonInit("PATCH", { addFileIds: [pubY2.id] })),
+        api(bia, `/issues/${task.id}`, jsonInit("PATCH", { addFileIds: [pubY3.id] })),
+      ]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+
+      const anaView = await readJson<Issue>(await api(ana, `/issues/seq/${task.number}`));
+      expect(anaView.files).toContain(privFile.id);
+      expect(anaView.files).toContain(pubY1.id);
+      expect(anaView.files).toContain(pubY2.id);
+      expect(anaView.files).toContain(pubY3.id);
+
+      // Bia cannot unlink hidden privFile (404), and unlinking visible pubY1 leaves privFile + Drive file intact.
+      expect(
+        (await api(bia, `/issues/${task.id}`, jsonInit("PATCH", { removeFileIds: [privFile.id] }))).status,
+      ).toBe(404);
+      const afterUnlink = await api(
+        bia,
+        `/issues/${task.id}`,
+        jsonInit("PATCH", { removeFileIds: [pubY1.id] }),
+      );
+      expect(afterUnlink.status).toBe(200);
+      expect((await readJson<Issue>(await api(ana, `/issues/seq/${task.number}`))).files).toEqual([
+        privFile.id,
+        pubY2.id,
+        pubY3.id,
+      ]);
+      expect((await api(bia, `/files/${pubY1.id}`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S2: issueId on resumable and multipart uploads verifies current task scope under lock and rejects 409 issue.scope_changed",
+    async () => {
+      const task = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", { title: "Scoped upload task", projectId: wsProj.project.id }),
+        ),
+      );
+
+      // Matching scope succeeds for both resumable session creation and multipart upload.
+      const okSess = await api(
+        ana,
+        "/files/uploads",
+        jsonInit("POST", {
+          fileName: "ok.txt",
+          size: 2,
+          projectId: wsProj.project.id,
+          issueId: task.id,
+        }),
+      );
+      expect(okSess.status).toBe(200);
+      const okMulti = await uploadMultipart(ana, "ok-multi.txt", "hi", {
+        projectId: wsProj.project.id,
+        issueId: task.id,
+      });
+      expect(okMulti.status).toBe(200);
+
+      // Combining fileId and issueId on createFileUpload is rejected with 400.
+      const createdMulti = await readJson<FileDetail>(okMulti);
+      expect(
+        (
+          await api(
+            ana,
+            "/files/uploads",
+            jsonInit("POST", {
+              fileName: "v2.txt",
+              size: 2,
+              fileId: createdMulti.id,
+              issueId: task.id,
+            }),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Move task to private project remotely; stale uploads targeting old wsProj MUST fail with 409 issue.scope_changed.
+      expect(
+        (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: privProj.project.id }))).status,
+      ).toBe(200);
+
+      const staleSess = await api(
+        ana,
+        "/files/uploads",
+        jsonInit("POST", {
+          fileName: "stale.txt",
+          size: 4,
+          projectId: wsProj.project.id,
+          issueId: task.id,
+        }),
+      );
+      expect(staleSess.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(staleSess)).error.code).toBe("issue.scope_changed");
+
+      const staleMulti = await uploadMultipart(ana, "stale-multi.txt", "leak", {
+        projectId: wsProj.project.id,
+        issueId: task.id,
+      });
+      expect(staleMulti.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(staleMulti)).error.code).toBe(
+        "issue.scope_changed",
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S2 (Round 2): persists issueId on upload_sessions and rejects /complete with 409 issue.scope_changed (zero Drive file) if task moves to private project mid-upload",
+    async () => {
+      // Unscoped task (no projectId, no channelId)
+      const task = await readJson<Issue>(
+        await api(ana, "/issues", jsonInit("POST", { title: "Mid-upload scope drift" })),
+      );
+      expect(task.projectId ?? null).toBeNull();
+      expect(task.channelId).toBeNull();
+
+      // Start resumable upload bound to task.id while task is unscoped, then upload bytes
+      const startRes = await api(
+        ana,
+        "/files/uploads",
+        jsonInit("POST", {
+          fileName: "mid-upload-secret.txt",
+          size: 7,
+          contentType: "text/plain",
+          issueId: task.id,
+        }),
+      );
+      expect(startRes.status).toBe(200);
+      const session = await readJson<UploadSession>(startRes);
+
+      const [storedStart] = await server.deps.db
+        .select()
+        .from(uploadSessions)
+        .where(eq(uploadSessions.id, session.id));
+      expect(storedStart?.issueId).toBe(task.id);
+
+      const partRes = await api(ana, `/files/uploads/${session.id}?offset=0`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: "payload",
+      });
+      expect(partRes.status).toBe(200);
+
+      // Move task to private project BEFORE /complete
+      expect(
+        (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: privProj.project.id }))).status,
+      ).toBe(200);
+
+      // Completing the stale session MUST reject with 409 issue.scope_changed and create ZERO Drive file
+      const completeRes = await api(ana, `/files/uploads/${session.id}/complete`, jsonInit("POST"));
+      expect(completeRes.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(completeRes)).error.code).toBe(
+        "issue.scope_changed",
+      );
+
+      const leakedFiles = await server.deps.db
+        .select()
+        .from(files)
+        .where(and(eq(files.workspaceId, workspaceId), eq(files.title, "mid-upload-secret.txt")));
+      expect(leakedFiles).toHaveLength(0);
+
+      const [storedAfter] = await server.deps.db
+        .select()
+        .from(uploadSessions)
+        .where(eq(uploadSessions.id, session.id));
+      expect(storedAfter?.issueId).toBe(task.id);
+      expect(storedAfter?.resultFileId).toBeNull();
+
+      // Linking an already-existing global Drive file to the moved private task still succeeds
+      const existingGlobal = await readJson<FileDetail>(
+        await uploadMultipart(ana, "existing-global.txt", "global"),
+      );
+      const linkRes = await api(
+        ana,
+        `/issues/${task.id}`,
+        jsonInit("PATCH", { addFileIds: [existingGlobal.id] }),
+      );
+      expect(linkRes.status).toBe(200);
+      expect((await readJson<Issue>(linkRes)).files).toContain(existingGlobal.id);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S4: rejects attaching cross-project or cross-channel Drive files to tasks while allowing global and same-scope files",
+    async () => {
+      const pubFile = await readJson<FileDetail>(await uploadMultipart(ana, "s4-pub.txt", "pub"));
+      const privFile = await readJson<FileDetail>(
+        await uploadMultipart(ana, "s4-priv.txt", "priv", { projectId: privProj.project.id }),
+      );
+      const chanFile = await readJson<FileDetail>(
+        await uploadMultipart(ana, "s4-chan.txt", "chan", { channelId: secretChannelId }),
+      );
+
+      // createIssue rejects cross-project and cross-channel files.
+      expect(
+        (
+          await api(
+            ana,
+            "/issues",
+            jsonInit("POST", {
+              title: "S4 bad create proj",
+              projectId: wsProj.project.id,
+              fileIds: [privFile.id],
+            }),
+          )
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await api(
+            ana,
+            "/issues",
+            jsonInit("POST", {
+              title: "S4 bad create chan",
+              projectId: wsProj.project.id,
+              fileIds: [chanFile.id],
+            }),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Global + same-project files succeed on privProj task; cross-channel rejected via addFileIds and legacy fileIds.
+      const privTask = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", {
+            title: "S4 valid priv",
+            projectId: privProj.project.id,
+            fileIds: [pubFile.id, privFile.id],
+          }),
+        ),
+      );
+      expect(privTask.files).toEqual([pubFile.id, privFile.id]);
+      expect(
+        (await api(ana, `/issues/${privTask.id}`, jsonInit("PATCH", { addFileIds: [chanFile.id] }))).status,
+      ).toBe(400);
+      expect(
+        (
+          await api(
+            ana,
+            `/issues/${privTask.id}`,
+            jsonInit("PATCH", { fileIds: [pubFile.id, privFile.id, chanFile.id] }),
+          )
+        ).status,
+      ).toBe(400);
     },
     SERVER_TEST_MS,
   );

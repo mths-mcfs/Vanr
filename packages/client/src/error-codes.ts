@@ -204,6 +204,7 @@ export const SERVER_ERROR_CODES = [
   "issue.has_subtasks",
   "issue.parent_cycle",
   "issue.parent_scope",
+  "issue.scope_changed",
   "issue.spec_empty",
   "issue.too_many_links",
   "issue.triage_closed",

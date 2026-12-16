@@ -503,6 +503,14 @@ export default {
   "history.firstVersion": "A primeira versão, como foi escrita:",
   "history.versionBody": "Versão {version}, texto completo:",
   "history.officialBadge": "Oficial",
+  "history.currentBadge": "Atual",
+  "history.noTextChanges": "Nenhuma alteração de texto entre estas versões.",
+  "history.readOnly": "Somente leitura: restaurar versões está indisponível.",
+  "history.simplifiedDiff": "Comparação grande: visualização de linhas simplificada.",
+  "history.showMoreLines": {
+    one: "Mostrar {count} linha restante",
+    other: "Mostrar {count} linhas restantes",
+  },
   "history.promotionTitle": "Tornada oficial",
   "history.exceptionTitle": "Tornada oficial com exceção",
   "history.promotionBy": "Por {who}, {when}",
@@ -538,6 +546,16 @@ export default {
   "provenance.blockLive": "{kind}: {who} · rascunho ao vivo · {when}",
   "provenance.liveNote": "Inclui edições do rascunho ao vivo",
   "provenance.failed": "Não foi possível carregar a autoria.",
+
+  "statusStrip.label": "Status da página",
+  "statusStrip.status.draft": "Rascunho",
+  "statusStrip.status.official": "Oficial",
+  "statusStrip.status.inReview": "Em revisão · v{version}",
+  "statusStrip.status.archived": "Arquivada",
+  "statusStrip.watchersActive": {
+    one: "{count} premissa vigiada",
+    other: "{count} premissas vigiadas",
+  },
 
   "whiteboard.open": "Quadros brancos",
   "whiteboard.title": "Quadros brancos",

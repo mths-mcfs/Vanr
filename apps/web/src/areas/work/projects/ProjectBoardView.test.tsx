@@ -709,7 +709,7 @@ describe("ProjectBoardView", () => {
       server.calls.filter((call) => call.method === "updateIssue" && call.params.issueId === first.id),
     ).toHaveLength(1);
     const inProgress = server.work.issues
-      .filter((issue) => issue.columnId === "col_prj_catalogue_progress")
+      .filter((issue) => issue.columnId === "col_prj_catalogue_in_progress")
       .sort((a, b) => a.boardPosition - b.boardPosition)
       .map((issue) => issue.number);
     expect(inProgress).toEqual([1, 5]);

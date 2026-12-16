@@ -150,4 +150,14 @@
   .sector-faces small {
     margin-inline-start: var(--vr-space-1);
   }
+
+  .sector-project__visibility {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .sector-projects__empty .vr-row__title {
+    color: var(--vr-fg-muted);
+  }
 }

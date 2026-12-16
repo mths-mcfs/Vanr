@@ -14,6 +14,8 @@ export interface UploadFileBody {
   channelId?: string;
   threadId?: string;
   projectId?: string;
+  /** Optional task whose current `(projectId, channelId)` scope the server verifies under lock before creating the file. */
+  issueId?: string;
 }
 
 export interface StartUploadBody {
@@ -24,6 +26,8 @@ export interface StartUploadBody {
   channelId?: string;
   threadId?: string;
   projectId?: string;
+  /** Optional task whose current `(projectId, channelId)` scope the server verifies under lock before creating the session. */
+  issueId?: string;
   note?: string;
   /** Uploading a new version of this file instead of a new file. */
   fileId?: string;

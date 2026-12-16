@@ -87,6 +87,7 @@ describe("navigation", () => {
       link.getAttribute("href")?.replace(HOME, ""),
     );
     expect(workHrefs).toEqual([
+      "/my-work",
       "/issues",
       "/calendar",
       "/projects/prj_catalogue",
@@ -151,6 +152,7 @@ describe("navigation", () => {
       ["/decisions", "usr_ana", titled],
       ["/sectors", "usr_ana", titled],
       ["/threads", "usr_ana", titled],
+      ["/my-work", "usr_ana", titled],
       ["/issues", "usr_ana", titled],
       ["/projects/prj_catalogue", "usr_ana", titled],
       ["/wiki", "usr_ana", titled],
