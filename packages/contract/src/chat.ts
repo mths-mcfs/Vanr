@@ -1,6 +1,6 @@
 // Channels, messages, threads and the channel directory.
 
-import type { AgentAction } from "./agents.ts";
+import type { AgentAction, HarnessExecutor } from "./agents.ts";
 import type { AgentQuestion } from "./approvals.ts";
 import type { ThreadAssignmentInfo } from "./assignments.ts";
 import type { ActorRef, ActorType } from "./common.ts";
@@ -240,11 +240,11 @@ export interface MessageMeta {
   claimedIssue?: { issueId: string; number: number };
   bodyTemplate?: string;
   templateVars?: Record<string, string | number>;
-  /** Notice that the environment's Claude Code/Codex could not answer (`bodyTemplate` `harness.*`). */
+  /** Notice that the environment's harness could not answer (`bodyTemplate` `harness.*`). */
   harnessUnavailable?: {
     agentId: string;
     code: string;
-    harness: "claude_code" | "codex";
+    harness: HarnessExecutor;
     resetsAt?: string | null;
     runnerId: string | null;
   };

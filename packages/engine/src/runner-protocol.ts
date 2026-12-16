@@ -8,6 +8,7 @@ import {
   COMMAND_RULE_ACTIONS,
   COMMAND_RULE_KINDS,
   COMMAND_RULES_MAX,
+  HARNESS_EXECUTORS,
   type JobStatus,
   type RunnerAccess,
   type RunnerCli,
@@ -51,6 +52,8 @@ export const VALIDATE_RUN_FEATURE = "validate.run.1";
 export const STAGING_OVERLAY_FEATURE = "staging.overlay.1";
 /** Runner with interactive live PTY keyboard input and resize (`terminal.input`, `terminal.resize`). */
 export const INTERACTIVE_TERMINAL_FEATURE = "terminal.interactive.1";
+/** Runner with ACP harness executors (`antigravity`, `acp`, `opencode`, `cursor`, `cline`, `copilot`, `hermes`). */
+export const ACP_HARNESS_FEATURE = "harness.acp.1";
 /** Maximum UTF-8 byte length of one interactive terminal input chunk. */
 export const TERMINAL_INPUT_MAX_BYTES = 4096;
 /** Safe dimension bounds for interactive terminal PTY resize. */
@@ -62,7 +65,19 @@ export const HEARTBEAT_MS = 25_000;
 /** Cap on in-flight requests per runner; the rest waits for a slot on the server. */
 export const MAX_INFLIGHT = 8;
 
-const RUNNER_TOOLS = ["claude", "codex", "commands", "browser"] as const;
+export const RUNNER_TOOLS = [
+  "claude",
+  "codex",
+  "commands",
+  "browser",
+  "antigravity",
+  "acp",
+  "opencode",
+  "cursor",
+  "cline",
+  "copilot",
+  "hermes",
+] as const;
 export type RunnerTool = (typeof RUNNER_TOOLS)[number];
 
 const runnerAccess = z.object({
@@ -72,7 +87,19 @@ const runnerAccess = z.object({
       z.object({ path: z.string().min(1).max(1024), agents: z.array(z.string().min(1).max(64)).max(100) }),
     )
     .max(100),
-  tools: z.object({ claude: z.boolean(), codex: z.boolean(), commands: z.boolean(), browser: z.boolean() }),
+  tools: z.object({
+    claude: z.boolean(),
+    codex: z.boolean(),
+    commands: z.boolean(),
+    browser: z.boolean(),
+    antigravity: z.boolean().optional(),
+    acp: z.boolean().optional(),
+    opencode: z.boolean().optional(),
+    cursor: z.boolean().optional(),
+    cline: z.boolean().optional(),
+    copilot: z.boolean().optional(),
+    hermes: z.boolean().optional(),
+  }),
 }) satisfies z.ZodType<RunnerAccess>;
 
 /** Domain of a network list: `example.com` or `*.example.com`. */
@@ -108,7 +135,7 @@ const sandboxStatus = z.object({
   reason: z.string().max(500).nullable(),
 }) satisfies z.ZodType<RunnerSandbox>;
 
-const EXECUTORS = ["claude_code", "codex"] as const;
+const EXECUTORS = HARNESS_EXECUTORS;
 
 export const JOB_STATUSES = [
   "queued",
@@ -178,6 +205,8 @@ const ERROR_CODES = [
   "person_driving",
   /** The element or page changed since the server checked the action: nothing was done. */
   "page_changed",
+  /** This runner build does not implement the requested executor or capability yet. */
+  "unsupported",
 ] as const;
 export type RunnerErrorCode = (typeof ERROR_CODES)[number];
 
@@ -188,10 +217,20 @@ export type RunnerErrorCode = (typeof ERROR_CODES)[number];
  */
 const cliState = z.object({
   version: z.string().max(80),
-  login: z.enum(["subscription", "api_key", "none", "unknown"]),
+  login: z.enum(["subscription", "configured", "api_key", "none", "unknown"]),
   plan: z.string().max(40).nullable(),
 }) satisfies z.ZodType<RunnerCli>;
-const cliStates = z.object({ claude_code: cliState.optional(), codex: cliState.optional() });
+const cliStates = z.object({
+  claude_code: cliState.optional(),
+  codex: cliState.optional(),
+  antigravity: cliState.optional(),
+  acp: cliState.optional(),
+  opencode: cliState.optional(),
+  cursor: cliState.optional(),
+  cline: cliState.optional(),
+  copilot: cliState.optional(),
+  hermes: cliState.optional(),
+});
 export type CliStates = z.infer<typeof cliStates>;
 
 /**
@@ -254,7 +293,7 @@ const helloFrame = z.object({
   paused: z.boolean(),
   access: runnerAccess,
   browser: z.boolean(),
-  executors: z.array(z.enum(EXECUTORS)).max(4),
+  executors: z.array(z.enum(EXECUTORS)).max(EXECUTORS.length),
   cli: cliStates.default({}),
   jobs: z.array(jobSnapshot).max(200),
   sandbox: sandboxStatus.default({ state: "unavailable", engine: null, reason: null }),

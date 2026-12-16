@@ -11,7 +11,7 @@ import type {
   SandboxSettings,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { RUNNER_PROTOCOL, TERMINAL_INPUT_MAX_BYTES } from "@vanr/engine/runner-protocol";
+import { RUNNER_PROTOCOL, RUNNER_TOOLS, TERMINAL_INPUT_MAX_BYTES } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
@@ -431,7 +431,7 @@ export function registerRunners(app: Hono<AppEnv>) {
             agentId: z.string().max(64).optional(),
           }),
         }),
-        z.object({ disableTool: z.enum(["claude", "codex", "commands", "browser"]) }),
+        z.object({ disableTool: z.enum(RUNNER_TOOLS) }),
       ]),
     );
     // Only the runner changes its access (its config is the source); the server keeps what it returns.

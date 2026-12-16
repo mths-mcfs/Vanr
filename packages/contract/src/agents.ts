@@ -38,7 +38,30 @@ export interface AgentAudience {
   userIds: string[];
 }
 
-export type HarnessKind = "claude_code" | "codex" | "model";
+export type HarnessExecutor =
+  | "claude_code"
+  | "codex"
+  | "antigravity"
+  | "acp"
+  | "opencode"
+  | "cursor"
+  | "cline"
+  | "copilot"
+  | "hermes";
+
+export const HARNESS_EXECUTORS = [
+  "claude_code",
+  "codex",
+  "antigravity",
+  "acp",
+  "opencode",
+  "cursor",
+  "cline",
+  "copilot",
+  "hermes",
+] as const satisfies readonly HarnessExecutor[];
+
+export type HarnessKind = "model" | HarnessExecutor;
 
 export interface AgentHarnessRef {
   environment: string | null;

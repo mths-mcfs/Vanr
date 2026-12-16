@@ -1,4 +1,9 @@
-import { type AgentAppearance, CREDENTIAL_PROVIDERS, type CustomModelSpec } from "@vanr/contract";
+import {
+  type AgentAppearance,
+  CREDENTIAL_PROVIDERS,
+  type CustomModelSpec,
+  HARNESS_EXECUTORS,
+} from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
@@ -42,10 +47,10 @@ export const agents = pgTable(
       .default("everyone"),
     audienceUserIds: jsonb("audience_user_ids").$type<string[]>().notNull().default([]),
     appearance: jsonb("appearance").$type<AgentAppearance>().notNull(),
-    harnessKind: text("harness_kind", { enum: ["model", "claude_code", "codex"] })
+    harnessKind: text("harness_kind", { enum: ["model", ...HARNESS_EXECUTORS] })
       .notNull()
       .default("model"),
-    /** Model of the local executor (claude_code/codex); null uses its default. */
+    /** Model of the local executor; null uses its default. */
     harnessModel: text("harness_model"),
     harnessFallback: boolean("harness_fallback").notNull().default(true),
     /** Advisor: a stronger model the executor can consult; null = off. */

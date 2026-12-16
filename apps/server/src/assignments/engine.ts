@@ -25,6 +25,7 @@ import {
   assignmentFiles,
   assignmentOfThread,
   type CommandRow,
+  executorsOf,
   isClosed,
   moveAssignment,
   publishAssignment,
@@ -892,9 +893,7 @@ export async function runAgentJob(
     throw new ToolInputError(
       "That runner's plan is personal to who paired it; only their assignments can use it.",
     );
-  const available = runner.executors.filter((e) =>
-    e === "claude_code" ? runner.access.tools.claude : runner.access.tools.codex,
-  );
+  const available = executorsOf(runner);
   const executor = row.executor !== "agent" && available.includes(row.executor) ? row.executor : available[0];
   if (!executor) throw new ToolInputError("There is no Claude Code or Codex on this runner.");
   const rules = (await rulesOf(ctx.deps, row.id)).map((r) => r.rule);

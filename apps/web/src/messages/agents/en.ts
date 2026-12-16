@@ -227,6 +227,13 @@ export default {
   "harness.kind.model": "Model",
   "harness.kind.claude_code": "Claude Code",
   "harness.kind.codex": "Codex",
+  "harness.kind.antigravity": "Antigravity",
+  "harness.kind.acp": "ACP Agent",
+  "harness.kind.opencode": "OpenCode",
+  "harness.kind.cursor": "Cursor",
+  "harness.kind.cline": "Cline",
+  "harness.kind.copilot": "GitHub Copilot",
+  "harness.kind.hermes": "Hermes",
 
   // The agent's skills.
   "agentSkills.title": "Skills",

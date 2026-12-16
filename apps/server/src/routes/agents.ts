@@ -11,6 +11,7 @@ import {
   type Credential,
   type CustomModelSpec,
   can,
+  HARNESS_EXECUTORS,
   type InstructionVersion,
   type Model,
   type Run,
@@ -952,7 +953,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       c,
       z
         .object({
-          harness: z.enum(["model", "claude_code", "codex"]),
+          harness: z.enum(["model", ...HARNESS_EXECUTORS]),
           model: z.string().max(120).optional(),
           fallback: z.boolean().optional(),
           agreeToPlanTerms: z.boolean().optional(),

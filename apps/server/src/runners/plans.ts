@@ -3,9 +3,18 @@
 // OpenAI's terms treat the plan that way), and this is a lock, not an option: the agent that thinks with the
 // plan only talks to whoever paired it (`planOwnerUserId` in the rule of `runtime/route.ts`), and only that
 // person's messages, routines and assignments run on the plan. Not even the API fallback serves another person.
-import type { AgentHarness, HarnessOption, HarnessUnavailableReason } from "@vanr/contract";
+import {
+  type AgentHarness,
+  HARNESS_EXECUTORS,
+  type HarnessExecutor,
+  type HarnessOption,
+  type HarnessUnavailableReason,
+  type RunnerAccess,
+  type RunnerCli,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
+import { ACP_HARNESS_FEATURE } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";
@@ -16,34 +25,117 @@ import type { RunnerRow } from "./runners";
 
 const { runners } = schema;
 
-export type Executor = "claude_code" | "codex";
-export const EXECUTOR_NAME: Record<Executor, string> = { claude_code: "Claude Code", codex: "Codex" };
+export type Executor = HarnessExecutor;
+
+export interface ExecutorSpec {
+  readonly label: string;
+  readonly tool: keyof RunnerAccess["tools"];
+  readonly requiresFeature: string | null;
+  readonly acceptedLogins: readonly RunnerCli["login"][];
+  readonly models: { value: string; label: string; recommended?: boolean }[];
+}
+
+const DEFAULT_ONLY_MODELS = (): { value: string; label: string; recommended?: boolean }[] => [
+  { value: "", label: "Default", recommended: true },
+];
+
+export const EXECUTOR_SPECS: Record<Executor, ExecutorSpec> = {
+  claude_code: {
+    label: "Claude Code",
+    tool: "claude",
+    requiresFeature: null,
+    acceptedLogins: ["subscription"],
+    models: [
+      { value: "", label: "Default", recommended: true },
+      { value: "opus", label: "Opus" },
+      { value: "sonnet", label: "Sonnet" },
+      { value: "haiku", label: "Haiku" },
+    ],
+  },
+  codex: {
+    label: "Codex",
+    tool: "codex",
+    requiresFeature: null,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  antigravity: {
+    label: "Antigravity",
+    tool: "antigravity",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  acp: {
+    label: "ACP Agent",
+    tool: "acp",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["configured"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  opencode: {
+    label: "OpenCode",
+    tool: "opencode",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  cursor: {
+    label: "Cursor",
+    tool: "cursor",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  cline: {
+    label: "Cline",
+    tool: "cline",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  copilot: {
+    label: "GitHub Copilot",
+    tool: "copilot",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["subscription"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+  hermes: {
+    label: "Hermes",
+    tool: "hermes",
+    requiresFeature: ACP_HARNESS_FEATURE,
+    acceptedLogins: ["configured"],
+    models: DEFAULT_ONLY_MODELS(),
+  },
+};
+
+export const EXECUTOR_NAME: Record<Executor, string> = Object.fromEntries(
+  HARNESS_EXECUTORS.map((executor) => [executor, EXECUTOR_SPECS[executor].label]),
+) as Record<Executor, string>;
 
 /** Models of each CLI (empty = the CLI's default, which follows the plan). */
-export const EXECUTOR_MODELS: Record<Executor, { value: string; label: string; recommended?: boolean }[]> = {
-  claude_code: [
-    { value: "", label: "Default", recommended: true },
-    { value: "opus", label: "Opus" },
-    { value: "sonnet", label: "Sonnet" },
-    { value: "haiku", label: "Haiku" },
-  ],
-  codex: [{ value: "", label: "Default", recommended: true }],
-};
+export const EXECUTOR_MODELS: Record<Executor, { value: string; label: string; recommended?: boolean }[]> =
+  Object.fromEntries(
+    HARNESS_EXECUTORS.map((executor) => [executor, EXECUTOR_SPECS[executor].models]),
+  ) as Record<Executor, { value: string; label: string; recommended?: boolean }[]>;
 
 export const executorModelOk = (executor: Executor, model: string) =>
   EXECUTOR_MODELS[executor].some((m) => m.value === model);
-
-const TOOL = { claude_code: "claude", codex: "codex" } as const;
 
 /** Why this runner doesn't do for the executor (null: it does, it only has to be online). */
 export function executorProblem(
   runner: RunnerRow | null,
   executor: Executor,
+  hasFeature?: (feature: string) => boolean,
 ): HarnessUnavailableReason | null {
   if (!runner) return "no_environment";
+  const spec = EXECUTOR_SPECS[executor];
+  if (spec.requiresFeature && !hasFeature?.(spec.requiresFeature)) return "runner_old";
   if (!runner.executors.includes(executor)) return "not_installed";
-  if (!runner.access.tools[TOOL[executor]]) return "tool_off";
-  if (runner.cli[executor]?.login !== "subscription") return "not_logged_in";
+  if (!runner.access.tools[spec.tool]) return "tool_off";
+  const login = runner.cli[executor]?.login;
+  if (!login || !spec.acceptedLogins.includes(login)) return "not_logged_in";
   return null;
 }
 
@@ -109,9 +201,15 @@ async function liveRunner(db: Db, id: string | null): Promise<RunnerRow | null> 
   return row ?? null;
 }
 
-function executorOption(executor: Executor, runner: RunnerRow | null, viewerId: string): HarnessOption {
+function executorOption(
+  executor: Executor,
+  runner: RunnerRow | null,
+  viewerId: string,
+  hasFeature?: (feature: string) => boolean,
+): HarnessOption {
   const problem =
-    executorProblem(runner, executor) ?? (runner && !canUsePlan(viewerId, runner) ? "personal_plan" : null);
+    executorProblem(runner, executor, hasFeature) ??
+    (runner && !canUsePlan(viewerId, runner) ? "personal_plan" : null);
   return {
     kind: executor,
     available: problem === null,
@@ -168,21 +266,26 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
     defaultModel,
     models: modelOptions,
   };
+  const environmentHas = environment
+    ? (feature: string) => deps.runners.has(environment.id, feature)
+    : undefined;
   return {
     harness: agent.harnessKind,
     resolvedModel: agent.harnessKind === "model" ? agent.model : (agent.harnessModel ?? ""),
     fallback: agent.harnessFallback,
     options: [
       model,
-      executorOption("claude_code", environment, viewerId),
-      executorOption("codex", environment, viewerId),
+      ...HARNESS_EXECUTORS.map((executor) => executorOption(executor, environment, viewerId, environmentHas)),
     ],
-    runners: mine.map((m) => ({
-      runnerId: m.id,
-      name: m.name,
-      online: deps.runners.isOnline(m.id),
-      options: [executorOption("claude_code", m, viewerId), executorOption("codex", m, viewerId)],
-    })),
+    runners: mine.map((m) => {
+      const hasFeature = (feature: string) => deps.runners.has(m.id, feature);
+      return {
+        runnerId: m.id,
+        name: m.name,
+        online: deps.runners.isOnline(m.id),
+        options: HARNESS_EXECUTORS.map((executor) => executorOption(executor, m, viewerId, hasFeature)),
+      };
+    }),
     environment: agent.environmentId,
   };
 }
@@ -219,7 +322,7 @@ export async function runHarnessFor(
   if (!canUsePlan(userId, runner)) return out("personal_plan");
   if (!deps.runners.isOnline(runner.id)) return out("offline");
   if (runner.paused) return out("paused");
-  const problem = executorProblem(runner, executor);
+  const problem = executorProblem(runner, executor, (feature) => deps.runners.has(runner.id, feature));
   if (problem) return out(problem);
   return { kind: "remote", executor, runner, model: agent.harnessModel || null };
 }

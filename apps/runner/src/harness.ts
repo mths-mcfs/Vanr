@@ -362,8 +362,12 @@ export class Harnesses {
       callTool: (name: string, input: unknown) => Promise<ToolOutcome>;
     },
   ): Promise<HarnessTurnResult> {
-    this.opts.access.requireTool(args.executor === "codex" ? "codex" : "claude");
-    this.opts.cli.requireSubscription(args.executor);
+    if (args.executor !== "claude_code" && args.executor !== "codex") {
+      throw new RunnerError("unsupported", `Executor "${args.executor}" is not supported by this runner yet`);
+    }
+    const executor = args.executor;
+    this.opts.access.requireTool(executor === "codex" ? "codex" : "claude");
+    this.opts.cli.requireSubscription(executor);
     if (this.running >= MAX_PROCESSES)
       throw new RunnerError(
         "no_slot",
@@ -382,9 +386,9 @@ export class Harnesses {
       bridge = await this.opts.bridge.open(args.tools, io.callTool);
       const link = { [MCP_TOKEN_ENV]: bridge.token, [MCP_SOCKET_ENV]: this.opts.bridge.path };
       // In the sandbox: the CLI login, the turn folder and the work folder, the MCP; network only the CLI's.
-      const bin = args.executor === "codex" ? this.opts.bins.codex : this.opts.bins.claude;
+      const bin = executor === "codex" ? this.opts.bins.codex : this.opts.bins.claude;
       // The agent's own CLI state (sessions, memories, configuration), with the person's login read-only.
-      cli = agentCli(args.executor, this.opts.policy, bin, agent, cwd, isolated(this.opts.sandbox.status()));
+      cli = agentCli(executor, this.opts.policy, bin, agent, cwd, isolated(this.opts.sandbox.status()));
       for (const d of cli.ensure) ensureDir(d);
       const mcp = this.mcpReadable();
       const box = {
@@ -393,10 +397,10 @@ export class Harnesses {
         denyRead: cli.denyRead,
         denyWrite: cli.denyWrite,
         runnerInner: { read: [dir, ...mcp.inner], write: [cwd, ...cli.innerWrite] },
-        domains: CLI_DOMAINS[args.executor],
+        domains: CLI_DOMAINS[executor],
         network: args.network ?? { mode: "off" as const, domains: [] },
       };
-      if (args.executor === "claude_code") {
+      if (executor === "claude_code") {
         const systemFile = join(dir, "system.txt");
         const mcpFile = join(dir, "mcp.json");
         writePrivate(systemFile, args.system);

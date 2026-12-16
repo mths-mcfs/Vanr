@@ -1,12 +1,26 @@
 // Runners (paired hosts that run agent tools), pairing, jobs and the sandbox.
 
+import type { HarnessExecutor } from "./agents.ts";
+
 export interface RunnerAccess {
   folders: { agents: string[]; path: string }[];
-  tools: { browser: boolean; claude: boolean; codex: boolean; commands: boolean };
+  tools: {
+    browser: boolean;
+    claude: boolean;
+    codex: boolean;
+    commands: boolean;
+    antigravity?: boolean;
+    acp?: boolean;
+    opencode?: boolean;
+    cursor?: boolean;
+    cline?: boolean;
+    copilot?: boolean;
+    hermes?: boolean;
+  };
 }
 
 export interface RunnerCli {
-  login: "api_key" | "none" | "subscription" | "unknown";
+  login: "api_key" | "configured" | "none" | "subscription" | "unknown";
   plan: string | null;
   version: string;
 }
@@ -41,16 +55,13 @@ export interface Runner {
   agents: string[];
   arch: string;
   browser: boolean;
-  /** Login of each CLI: `subscription` is the pairing person's plan (`plan`: pro, max, chatgpt...). */
-  cli: {
-    claude_code?: RunnerCli;
-    codex?: RunnerCli;
-  };
+  /** Login or configuration status of each CLI (`subscription` for personal plans, `configured` for local ACP/Hermes). */
+  cli: Partial<Record<HarnessExecutor, RunnerCli>>;
   createdAt: string;
   /** Last rotation of the runner's credential (it rotates on every connection). */
   credentialRotatedAt: string | null;
   /** Executors installed and allowed on the runner. */
-  executors: ("claude_code" | "codex")[];
+  executors: HarnessExecutor[];
   hostname: string;
   lastOnlineAt: string | null;
   manageable: boolean;

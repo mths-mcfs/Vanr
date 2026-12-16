@@ -7,12 +7,12 @@ import { getEventListeners } from "node:events";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ModelEvent, ModelMessage, ModelRequest } from "@vanr/engine/models/types";
-import { HARNESS_PROMPT_MAX, opArgs } from "@vanr/engine/runner-protocol";
+import { ACP_HARNESS_FEATURE, HARNESS_PROMPT_MAX, opArgs } from "@vanr/engine/runner-protocol";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { swapPrincipal } from "../../test/principal";
 import { seedWorkspace } from "../../test/seed";
 import { RunnerCallError, RunnerHub, type RunnerSocket, type RunnerSocketData } from "../runners/hub";
-import type { RunHarness } from "../runners/plans";
+import type { Executor, RunHarness } from "../runners/plans";
 import type { RunningServer } from "../server";
 import { HarnessError, harnessNotice, remoteProvider, transcript } from "./remote-harness";
 
@@ -44,22 +44,25 @@ beforeAll(async () => {
   ws = Bun.serve<RunnerSocketData>({
     port: 0,
     fetch(req, srv) {
+      const url = new URL(req.url);
+      const features = url.searchParams.get("f")?.split(",").filter(Boolean) ?? [];
       const data: RunnerSocketData = {
         kind: "runner",
-        runnerId: new URL(req.url).searchParams.get("r"),
+        runnerId: url.searchParams.get("r"),
         workspaceId,
         lastFrameAt: 0,
         helloTimer: null,
         pingTimer: null,
         closed: false,
       };
-      if (srv.upgrade(req, { data })) return undefined;
+      if (srv.upgrade(req, { data: Object.assign(data, { _features: features }) })) return undefined;
       return new Response("upgrade", { status: 426 });
     },
     websocket: {
       open(socket) {
         if (!socket.data.runnerId) return;
-        hub.register(socket.data.runnerId, socket);
+        const features = (socket.data as RunnerSocketData & { _features?: string[] })._features ?? [];
+        hub.register(socket.data.runnerId, socket, features);
         sockets.set(socket.data.runnerId, socket);
       },
       message() {},
@@ -86,7 +89,7 @@ interface Request {
  * A paired runner (its row) connected to the hub; `next` resolves with the next request the server sends and
  * `nextCancel` with the next cancel, in the order they arrived.
  */
-async function pairedRunner() {
+async function pairedRunner(features: string[] = []) {
   const [row] = await server.deps.db
     .insert(schema.runners)
     .values({
@@ -105,7 +108,8 @@ async function pairedRunner() {
     queues.set(type, q);
     return q;
   };
-  const client = new WebSocket(`ws://localhost:${ws.port}/?r=${row.id}`);
+  const query = features.length ? `&f=${encodeURIComponent(features.join(","))}` : "";
+  const client = new WebSocket(`ws://localhost:${ws.port}/?r=${row.id}${query}`);
   client.addEventListener("message", (ev) => {
     const frame: Request = JSON.parse(String(ev.data));
     const q = queue(frame.type);
@@ -139,9 +143,10 @@ async function pairedRunner() {
 const harnessOf = (
   row: typeof schema.runners.$inferSelect,
   model: string | null = null,
+  executor: Executor = "claude_code",
 ): Extract<RunHarness, { kind: "remote" }> => ({
   kind: "remote",
-  executor: "claude_code",
+  executor,
   runner: row,
   model,
 });
@@ -362,6 +367,7 @@ describe("a turn on the runner", () => {
       ["plan_limit", "plan_limit"],
       ["paused", "paused"],
       ["not_allowed", "tool_off"],
+      ["unsupported", "runner_old"],
       ["internal", "harness_failed"],
     ] as const;
     for (const [from, to] of cases) {
@@ -398,6 +404,70 @@ describe("a turn on the runner", () => {
     );
     const { error } = await drain(provider.stream(request([say("user", "Hi")])));
     expect(error).toMatchObject({ code: "offline", runnerId: runner.row.id });
+  });
+
+  test("routes ACP harness turns when the runner announced harness.acp.1", async () => {
+    const runner = await pairedRunner([ACP_HARNESS_FEATURE]);
+    for (const executor of ["antigravity", "acp"] as const) {
+      const runId = `run_${executor}_01`;
+      const provider = remoteProvider(
+        { ...server.deps, runners: hub },
+        {
+          runId,
+          agent: { id: agentId, handle: "lia" },
+          harness: harnessOf(runner.row, null, executor),
+          invoke: async () => ({ content: "", isError: false }),
+        },
+      );
+      const done = drain(provider.stream(request([say("user", `Hello ${executor}`)])));
+      const turn = await runner.next();
+      expect(turn).toMatchObject({ op: "harness.turn", agent: { id: agentId, handle: "lia" } });
+      expect(turn.args).toMatchObject({ runId, executor });
+      expect(opArgs["harness.turn"].safeParse(turn.args).success).toBe(true);
+      hub.onHarnessEvent(runner.socket, { id: turn.id, event: { kind: "text", text: `ok:${executor}` } });
+      hub.onResult(runner.socket, {
+        id: turn.id,
+        ok: true,
+        data: {
+          text: `ok:${executor}`,
+          usage: { inputTokens: 8, outputTokens: 3, cachedTokens: 1 },
+          model: null,
+        },
+      });
+      const { events, error } = await done;
+      expect(error).toBeNull();
+      expect(events).toEqual([
+        { type: "text", text: `ok:${executor}` },
+        {
+          type: "turn",
+          content: [{ type: "text", text: `ok:${executor}` }],
+          raw: null,
+          stop: "end_turn",
+          usage: { inputTokens: 8, cachedTokens: 1, cacheWriteTokens: 0, outputTokens: 3 },
+        },
+      ]);
+    }
+    runner.close();
+  });
+
+  test("refuses an ACP executor with runner_old when the connected runner lacks harness.acp.1", async () => {
+    const runner = await pairedRunner();
+    for (const executor of ["antigravity", "acp"] as const) {
+      const provider = remoteProvider(
+        { ...server.deps, runners: hub },
+        {
+          runId: `run_old_${executor}`,
+          agent: { id: agentId, handle: "lia" },
+          harness: harnessOf(runner.row, null, executor),
+          invoke: async () => ({ content: "", isError: false }),
+        },
+      );
+      const { events, error } = await drain(provider.stream(request([say("user", "Hi")])));
+      expect(events).toEqual([]);
+      expect(error).toBeInstanceOf(HarnessError);
+      expect(error).toMatchObject({ code: "runner_old", executor, runnerId: runner.row.id });
+    }
+    runner.close();
   });
 });
 
@@ -529,5 +599,26 @@ describe("the notice", () => {
     expect(harnessNotice("agt_1", { code: "outdated", executor: "claude_code", runnerId: null }).body).toBe(
       "Claude Code is not available right now (outdated).",
     );
+    expect(
+      harnessNotice("agt_1", { code: "runner_old", executor: "antigravity", runnerId: "rnr_1" }),
+    ).toEqual({
+      body: "Antigravity requires a newer runner version (runner_old).",
+      meta: {
+        bodyTemplate: "harness.runner_old",
+        templateVars: { harness: "Antigravity", code: "runner_old" },
+        harnessUnavailable: {
+          harness: "antigravity",
+          code: "runner_old",
+          runnerId: "rnr_1",
+          agentId: "agt_1",
+        },
+      },
+    });
+    expect(
+      harnessNotice("agt_1", { code: "not_logged_in", executor: "acp", runnerId: "rnr_1" }).meta,
+    ).toMatchObject({
+      templateVars: { harness: "ACP Agent", code: "not_logged_in" },
+      harnessUnavailable: { harness: "acp", code: "not_logged_in", runnerId: "rnr_1", agentId: "agt_1" },
+    });
   });
 });

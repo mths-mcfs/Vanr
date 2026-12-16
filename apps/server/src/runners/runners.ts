@@ -7,6 +7,7 @@ import { createSealer } from "@vanr/engine/seal";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";
+import { EXECUTOR_SPECS } from "./plans";
 
 const { runners, agents, agentEnvironments, users, runnerJobs, sandboxPolicies } = schema;
 
@@ -109,9 +110,10 @@ export async function toRunners(deps: AppDeps, rows: RunnerRow[], viewer: Viewer
     shellAllowed: r.access.tools.commands,
     workDir: r.workDir,
     browser: r.browser && r.access.tools.browser,
-    executors: r.executors.filter((e) =>
-      e === "claude_code" ? r.access.tools.claude : r.access.tools.codex,
-    ),
+    executors: r.executors.filter((e) => {
+      const spec = EXECUTOR_SPECS[e];
+      return spec ? Boolean(r.access.tools[spec.tool]) : false;
+    }),
     cli: r.cli,
     sandbox: r.sandbox ?? null,
     credentialRotatedAt: r.credentialRotatedAt?.toISOString() ?? null,
