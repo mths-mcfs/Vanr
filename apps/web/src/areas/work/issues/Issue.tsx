@@ -33,6 +33,7 @@ import {
   ArrowUp,
   Check,
   CircleDot,
+  LayoutTemplate,
   MoreHorizontal,
   Pencil,
   Settings2,
@@ -45,6 +46,7 @@ import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useDraft } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { TemplatesDialog } from "../projects/TemplatesDialog.tsx";
 import { RichText } from "../RichText.tsx";
 import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
@@ -293,6 +295,7 @@ export function IssueDetail({
   const sector = useIssueSector(workspaceId, currentProject?.sectorId ?? null, issue.channelId);
   const outcome = useOutcome();
   const [managing, setManaging] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(issue.title);
   const [editingDesc, setEditingDesc] = useState(false);
@@ -544,6 +547,9 @@ export function IssueDetail({
                         {archived ? t("issue.restore") : t("issue.archive")}
                       </MenuItem>
                     )}
+                    <MenuItem icon={<LayoutTemplate size={14} />} onSelect={() => setSavingTemplate(true)}>
+                      {t("templates.saveTask")}
+                    </MenuItem>
                     <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
                       {t("fields.manage")}
                     </MenuItem>
@@ -773,6 +779,18 @@ export function IssueDetail({
             workspaceId={workspaceId}
             fields={fields.data ?? []}
             onClose={() => setManaging(false)}
+          />
+        )}
+        {savingTemplate && (
+          <TemplatesDialog
+            workspaceId={workspaceId}
+            mode={{
+              kind: "save-task",
+              issue,
+              project: currentProject,
+              canEditProject: canEdit,
+            }}
+            onClose={() => setSavingTemplate(false)}
           />
         )}
       </div>

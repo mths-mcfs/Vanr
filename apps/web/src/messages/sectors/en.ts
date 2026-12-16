@@ -132,6 +132,15 @@ export default {
   "processes.run.failed": "failed {when}",
   "processes.run.canceled": "canceled {when}",
 
+  "projects.title": "Projects",
+  "projects.failed": "The sector's projects could not be loaded",
+  "projects.empty": "No projects linked to this sector yet.",
+  "projects.new": "New project",
+  "projects.visibility.workspace": "Workspace",
+  "projects.visibility.sector": "Sector",
+  "projects.visibility.private": "Private",
+  "projects.openCount": { one: "{count} open", other: "{count} open" },
+
   "knowledge.wiki": "Open the wiki",
   "knowledge.title": "Knowledge",
   "knowledge.failed": "The sector's pages could not be loaded",

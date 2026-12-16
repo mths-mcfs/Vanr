@@ -11,6 +11,10 @@ import {
   Group,
   Icon,
   IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
   Row,
   Screen,
   SectorBadge,
@@ -19,7 +23,7 @@ import {
   TabsTrigger,
   Tile,
 } from "@vanr/ui";
-import { FolderKanban, Lock, Settings, SlidersHorizontal } from "lucide-react";
+import { FolderKanban, LayoutTemplate, Lock, Settings, SlidersHorizontal } from "lucide-react";
 import {
   type ComponentType,
   createContext,
@@ -50,6 +54,7 @@ import { PartError, PartLoading } from "../parts.tsx";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog.tsx";
 import { StatusManagerDialog } from "./StatusManagerDialog.tsx";
 import { TaskPeek } from "./TaskPeek.tsx";
+import { TemplatesDialog, type TemplatesDialogMode } from "./TemplatesDialog.tsx";
 
 export const PROJECT_VIEWS = [
   "list",
@@ -407,7 +412,7 @@ export function ProjectShell({
   );
 }
 
-/** Default header actions for managing a project's statuses and settings (D3). */
+/** Default header actions for managing a project's statuses, settings (D3), and templates (D7). */
 export function DefaultProjectHeaderActions({
   workspaceId,
   project,
@@ -416,10 +421,13 @@ export function DefaultProjectHeaderActions({
   project: Project;
 }) {
   const t = useMessages("work");
+  const shellContext = useContext(ProjectShellContext);
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
   const [dialog, setDialog] = useState<"settings" | "statuses" | null>(null);
+  const [templateMode, setTemplateMode] = useState<TemplatesDialogMode | null>(null);
   const [leavingPrivate, setLeavingPrivate] = useState(false);
+  const templatesTrigger = useRef<HTMLButtonElement>(null);
   const statusesTrigger = useRef<HTMLButtonElement>(null);
   const settingsTrigger = useRef<HTMLButtonElement>(null);
 
@@ -433,38 +441,125 @@ export function DefaultProjectHeaderActions({
     { workspaceId, projectId: project.id },
     { enabled: project.visibility === "private" && !isAdmin && !leavingPrivate },
   );
+  const isProjectCreator = project.createdBy !== null && project.createdBy === myId;
+  const sectorMembers = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: project.sectorId ?? "" },
+    {
+      enabled: !isAdmin && !isProjectCreator && project.visibility !== "private" && project.sectorId !== null,
+    },
+  );
+  const isSectorLead =
+    sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
+
+  const privateRole =
+    project.visibility === "private"
+      ? (members.data?.find((member) => member.userId === myId)?.role ?? null)
+      : null;
 
   // For private projects, non-admins see management actions only when their explicit role is manager.
   // For workspace/sector projects, the Project contract does not expose a canManage flag (sector leads
   // can also manage), so we show the buttons and surface 403 clearly inside the dialogs if denied.
   const canManage =
+    isAdmin || leavingPrivate || project.visibility !== "private" || privateRole === "manager";
+  const canEdit =
     isAdmin ||
     leavingPrivate ||
     project.visibility !== "private" ||
-    (members.data?.some((member) => member.userId === myId && member.role === "manager") ?? false);
+    privateRole === "manager" ||
+    privateRole === "editor";
+  const canManageTemplates =
+    isAdmin ||
+    (project.visibility === "private" ? privateRole === "manager" : isProjectCreator || isSectorLead);
 
-  if (!canManage) return null;
+  const statuses = shellContext?.statuses ?? project.statuses ?? [];
+  const issues = shellContext?.issues ?? [];
 
   return (
     <div className="project-head__actions">
-      <Button
-        ref={statusesTrigger}
-        variant="secondary"
-        size="sm"
-        icon={<Icon icon={SlidersHorizontal} size="sm" />}
-        onClick={() => setDialog("statuses")}
-      >
-        {t("project.statuses.action")}
-      </Button>
-      <Button
-        ref={settingsTrigger}
-        variant="secondary"
-        size="sm"
-        icon={<Icon icon={Settings} size="sm" />}
-        onClick={() => setDialog("settings")}
-      >
-        {t("project.settings.action")}
-      </Button>
+      <Menu>
+        <MenuTrigger asChild>
+          <Button
+            ref={templatesTrigger}
+            variant="secondary"
+            size="sm"
+            icon={<Icon icon={LayoutTemplate} size="sm" />}
+          >
+            {t("templates.action")}
+          </Button>
+        </MenuTrigger>
+        <MenuContent align="end">
+          {canEdit && (
+            <MenuItem
+              onSelect={() =>
+                setTemplateMode({
+                  kind: "apply-task",
+                  project,
+                  statuses,
+                  canManageProject: canManageTemplates,
+                })
+              }
+            >
+              {t("templates.newTaskFromTemplate")}
+            </MenuItem>
+          )}
+          <MenuItem
+            onSelect={() =>
+              setTemplateMode({
+                kind: "save-project",
+                project,
+                statuses,
+                issues,
+                canEditProject: canEdit,
+              })
+            }
+          >
+            {t("templates.saveProject")}
+          </MenuItem>
+          <MenuItem
+            onSelect={() =>
+              setTemplateMode({
+                kind: "apply-project",
+                initialSectorId: project.sectorId,
+                project,
+                canManageProject: canManageTemplates,
+              })
+            }
+          >
+            {t("templates.newProjectFromTemplate")}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+      {canManage && (
+        <>
+          <Button
+            ref={statusesTrigger}
+            variant="secondary"
+            size="sm"
+            icon={<Icon icon={SlidersHorizontal} size="sm" />}
+            onClick={() => setDialog("statuses")}
+          >
+            {t("project.statuses.action")}
+          </Button>
+          <Button
+            ref={settingsTrigger}
+            variant="secondary"
+            size="sm"
+            icon={<Icon icon={Settings} size="sm" />}
+            onClick={() => setDialog("settings")}
+          >
+            {t("project.settings.action")}
+          </Button>
+        </>
+      )}
+      {templateMode !== null && (
+        <TemplatesDialog
+          workspaceId={workspaceId}
+          mode={templateMode}
+          onClose={() => setTemplateMode(null)}
+          returnFocus={() => templatesTrigger.current?.focus()}
+        />
+      )}
       {dialog === "statuses" && (
         <StatusManagerDialog
           workspaceId={workspaceId}

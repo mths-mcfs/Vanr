@@ -33,6 +33,7 @@ export type AreaRoute =
   | "debates"
   | "threads"
   | "desk"
+  | "myWork"
   | "issues"
   | "assignments"
   | "calendar"
@@ -77,7 +78,7 @@ export const PLACES: readonly Place[] = [
     id: "work",
     icon: ListChecks,
     route: "issues",
-    inside: ["issues", "issue", "project", "assignments", "assignment", "calendar"],
+    inside: ["myWork", "issues", "issue", "project", "assignments", "assignment", "calendar"],
   },
   {
     id: "knowledge",
@@ -116,6 +117,7 @@ export const AREA_ROUTES: readonly AreaRoute[] = [
   "debates",
   "threads",
   "desk",
+  "myWork",
   "issues",
   "assignments",
   "calendar",

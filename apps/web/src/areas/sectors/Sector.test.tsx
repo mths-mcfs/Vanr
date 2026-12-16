@@ -576,3 +576,67 @@ describe("how a sector runs", () => {
     ).toEqual({ effort: "high", maxConcurrency: null });
   });
 });
+
+describe("a sector's projects", () => {
+  test("lists visible sector projects with visibility and open count, navigates on click, and keeps no tabs in main", async () => {
+    const { server } = setup();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue !== undefined) {
+      issue.projectId = "prj_catalogue";
+      issue.columnId = "col_prj_catalogue_todo";
+    }
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+
+    const projects = await group("Projects");
+    const catalogue = await projects.findByRole("link", { name: /Spring catalogue/ });
+    expect(catalogue.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/projects/prj_catalogue`);
+    expect(within(catalogue).getByText("Workspace")).toBeDefined();
+    expect(within(catalogue).getByText("1 open")).toBeDefined();
+
+    // ProjectsGroup mounts as a Group beside ProcessesGroup: still zero tablist/tab inside <main>.
+    const main = within(screen.getByRole("main"));
+    expect(main.queryByRole("tablist") === null).toBe(true);
+    expect(main.queryByRole("tab") === null).toBe(true);
+
+    await app.user.click(catalogue);
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    expect(app.address()).toBe(`/workspace/${WORKSPACE}/projects/prj_catalogue`);
+  });
+
+  test("creates a project pre-bound to the sector with D1 sector visibility", async () => {
+    const { server } = setup();
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+
+    const projects = await group("Projects");
+    await app.user.click(projects.getByRole("button", { name: "New project" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "New project" });
+    expect(within(dialog).getByRole("combobox", { name: "Sector" }).textContent).toBe("Print");
+    expect(within(dialog).getByRole("combobox", { name: "Visibility" }).textContent).toBe("Sector");
+
+    await app.user.type(within(dialog).getByRole("textbox", { name: /Name/ }), "Press upgrade");
+    await app.user.click(within(dialog).getByRole("button", { name: "Create project" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await screen.findByRole("heading", { level: 1, name: "Press upgrade" });
+    const created = server.work.projects.find((each) => each.name === "Press upgrade");
+    expect(created).toBeDefined();
+    expect(created?.sectorId).toBe("sec_print");
+    expect(created?.visibility).toBe("sector");
+    expect(app.address()).toBe(`/workspace/${WORKSPACE}/projects/${created?.id}`);
+  });
+
+  test("outsiders and archived sectors do not see the New project action", async () => {
+    const { server } = setup();
+    const outsider = await renderApp({ path: PRINT, signedInAs: "usr_tomas", server });
+    const outsiderProjects = await group("Projects");
+    expect(outsiderProjects.queryByRole("button", { name: "New project" }) === null).toBe(true);
+    outsider.unmount();
+
+    await renderApp({ path: `${LIST}/sec_wholesale`, signedInAs: "usr_ana", server });
+    expect(await screen.findByText("No projects linked to this sector yet.")).toBeDefined();
+    expect(within(screen.getByRole("main")).queryByRole("button", { name: "New project" }) === null).toBe(
+      true,
+    );
+  });
+});

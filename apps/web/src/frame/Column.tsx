@@ -375,6 +375,9 @@ function WorkColumn({ workspaceId, onNewProject }: { workspaceId: string; onNewP
       </Head>
       <Group>
         <Items>
+          <Item route="myWork" workspaceId={workspaceId}>
+            {t("route.myWork")}
+          </Item>
           <Item route="issues" workspaceId={workspaceId}>
             {t("route.issues")}
           </Item>
