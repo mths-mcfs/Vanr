@@ -1147,4 +1147,152 @@ describe("a wiki page", () => {
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await heading()).toBeDefined();
   });
+
+  describe("automatic table of contents (PageToc)", () => {
+    const withViewport = (narrow: boolean) => {
+      const original = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: narrow && query === "(max-width: 1199px)",
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as typeof window.matchMedia;
+      return () => {
+        window.matchMedia = original;
+      };
+    };
+
+    test("renders headings, navigates on click (including duplicate names), collapses/expands, and hides when the About panel opens", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body = "## Overview\n\nIntro.\n\n### Notes\n\nFirst notes.\n\n### Notes\n\nSecond notes.\n";
+      }
+      const hit: number[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        hit.push([...document.querySelectorAll(".wiki-prose h2, .wiki-prose h3")].indexOf(this));
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Overview", "Notes", "Notes"]);
+        expect(buttons[0]?.getAttribute("aria-current")).toBe("location");
+
+        // Clicking the 2nd "Notes" scrolls to the 2nd Notes heading (index 2) and updates aria-current.
+        await app.user.click(buttons[2] as HTMLElement);
+        expect(hit).toEqual([2]);
+        expect(buttons[2]?.getAttribute("aria-current")).toBe("location");
+        expect(buttons[0]?.hasAttribute("aria-current")).toBe(false);
+
+        // Collapse and expand the TOC discreetly.
+        await app.user.click(screen.getByRole("button", { name: "Hide table of contents" }));
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        await app.user.click(screen.getByRole("button", { name: "Show table of contents" }));
+        expect(screen.getByRole("navigation", { name: "Table of contents" })).toBeDefined();
+
+        // Opening any About drawer automatically hides PageToc so it never overlaps text or the panel.
+        await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
+        await screen.findByRole("dialog", { name: "History of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        expect(document.querySelector(".wiki-toc")).toBeNull();
+
+        // Closing the About drawer brings PageToc back.
+        await app.user.click(screen.getByRole("button", { name: "Close" }));
+        expect(await screen.findByRole("navigation", { name: "Table of contents" })).toBeDefined();
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("does not render when the page has fewer than 2 headings or on narrow viewports", async () => {
+      const restoreWide = withViewport(false);
+      try {
+        const server = newServer();
+        const last = server.wiki.pages[0]?.versions.at(-1);
+        if (last !== undefined) last.body = "## Only one heading\n\nBody text.";
+        const app1 = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        app1.unmount();
+      } finally {
+        restoreWide();
+      }
+
+      // With >= 2 headings on a narrow viewport (e.g. 820x900), PageToc stays hidden.
+      const restoreNarrow = withViewport(true);
+      try {
+        const server2 = newServer();
+        await renderApp({ path: PAGE, server: server2, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+      } finally {
+        restoreNarrow();
+      }
+    });
+
+    test("tracks active section via IntersectionObserver and disconnects cleanly on unmount", async () => {
+      const restoreViewport = withViewport(false);
+      const observed: Element[] = [];
+      let disconnected = 0;
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {
+          disconnected += 1;
+        }
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      try {
+        const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        await waitFor(() => expect(observed.length).toBeGreaterThanOrEqual(2));
+
+        const afterHeading = observed.find((el) => el.textContent?.trim() === "After");
+        expect(afterHeading).toBeDefined();
+        await act(async () => {
+          callback?.(
+            [
+              {
+                target: afterHeading as Element,
+                isIntersecting: true,
+              } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "After" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        app.unmount();
+        expect(disconnected).toBeGreaterThan(0);
+      } finally {
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
+  });
 });

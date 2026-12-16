@@ -320,6 +320,9 @@ export default {
 
   "side.label": "About this page",
   "side.outline": "On this page",
+  "toc.label": "Table of contents",
+  "toc.collapse": "Hide table of contents",
+  "toc.expand": "Show table of contents",
   "side.backlinks": { one: "{count} page links here", other: "{count} pages link here" },
   "side.noBacklinks": "No page links here yet.",
   "side.mentions": { one: "Named in {count} page", other: "Named in {count} pages" },

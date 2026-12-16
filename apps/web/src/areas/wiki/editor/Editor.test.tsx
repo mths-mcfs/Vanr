@@ -6,6 +6,8 @@ import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
+import type { WikiComment } from "@vanr/contract";
+import { anchorAt } from "@vanr/engine/wiki/anchor";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
@@ -14,6 +16,7 @@ import { LocaleProvider } from "../../../i18n/react.tsx";
 import { memoryStore } from "../../../platform/storage.ts";
 import { anchorFor } from "../page/Annotations.tsx";
 import type { Live } from "../page/collab.ts";
+import type { TocHeading } from "../page/PageToc.tsx";
 import {
   ALL_TURN_INTO_KINDS,
   deleteBlock,
@@ -22,6 +25,7 @@ import {
   turnBlockInto,
   validateLinkUrl,
 } from "./blockOps.ts";
+import type { CommentHighlights } from "./comments-plugin.ts";
 import { Editor, type EditorHandle, type Picked, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
@@ -1938,5 +1942,169 @@ describe("lateral block handle and BlockMenu", () => {
 
     expect(acceptedCases).toBeGreaterThan(100);
     expect(failures).toEqual([]);
+  });
+});
+
+describe("inline comment highlights and heading updates", () => {
+  const makeComment = (
+    id: string,
+    anchor: WikiComment["anchor"],
+    status: WikiComment["status"] = "open",
+  ): WikiComment => ({
+    id,
+    parentId: null,
+    author: { type: "person", id: "usr_jonas" },
+    body: `Comment ${id}`,
+    anchor,
+    anchorState: anchor === null ? null : "ok",
+    status,
+    agentId: null,
+    handledBy: null,
+    handledAt: null,
+    createdAt: "2026-11-14T10:00:00.000Z",
+  });
+
+  test("highlights only the 2nd occurrence of a repeated word, omits resolved/ambiguous/orphan, coexists with proposals, and emits zero Yjs updates", async () => {
+    const body =
+      "# Overview\n\nCheck the valve on the left first.\n\n## Details\n\nThen inspect the valve on the right carefully.\n\nCover the oven. Then leave.\n";
+    const { mine } = shared(body);
+    let yUpdates = 0;
+    mine.on("update", () => {
+      yUpdates += 1;
+    });
+
+    const secondStart = body.lastIndexOf("valve");
+    const secondAnchor = anchorAt(body, secondStart, "valve".length);
+    const resolvedAnchor = anchorAt(body, body.indexOf("valve"), "valve".length);
+    const ambiguousAnchor = { quote: "valve", prefix: "", suffix: "" };
+    const orphanAnchor = { quote: "nonexistent phrase", prefix: "missing ", suffix: " end" };
+
+    const comments: WikiComment[] = [
+      makeComment("ann_second", secondAnchor, "open"),
+      makeComment("ann_resolved", resolvedAnchor, "resolved"),
+      makeComment("ann_ambiguous", ambiguousAnchor, "open"),
+      makeComment("ann_orphan", orphanAnchor, "open"),
+    ];
+
+    const selected: string[] = [];
+    const headingSnapshots: TocHeading[][] = [];
+    const source = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+    const proposed = asksOn(body, ["Cover the oven.", "Cover the stove."]);
+
+    const screenOf = (highlights: CommentHighlights) => (
+      <LocaleProvider initial="en" store={memoryStore()}>
+        <Editor
+          source={source}
+          editable
+          label="Text"
+          pages={[]}
+          hooks={hooks}
+          proposed={proposed}
+          commentHighlights={highlights}
+          onSelectComment={(id) => selected.push(id)}
+          onHeadingsChange={(next) => headingSnapshots.push(next)}
+          renderChange={(key, edited) => <p data-edited={edited}>change {key}</p>}
+        />
+      </LocaleProvider>
+    );
+
+    const view = await act(async () => render(screenOf({ body, comments, activeId: null })));
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => {
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1);
+    });
+
+    const marks = [...text.querySelectorAll<HTMLElement>(".wiki-comment-mark")];
+    expect(marks).toHaveLength(1);
+    const mark = marks[0] as HTMLElement;
+    expect(mark.getAttribute("data-annotation-id")).toBe("ann_second");
+    expect(mark.textContent).toBe("valve");
+    expect(mark.closest("p")?.textContent).toContain("valve on the right carefully");
+    expect(mark.hasAttribute("data-active")).toBe(false);
+
+    // Proposals coexist cleanly without interference.
+    expect(text.querySelectorAll(".wiki-proposed__old")).toHaveLength(1);
+    expect(text.querySelector(".wiki-proposed__old")?.textContent).toBe("oven");
+
+    // Clicking the highlight notifies onSelectComment.
+    fireEvent.click(mark);
+    expect(selected).toEqual(["ann_second"]);
+
+    // Activating the comment updates its active class/attribute without touching Y.Doc.
+    await act(async () => {
+      view.rerender(screenOf({ body, comments, activeId: "ann_second" }));
+    });
+    await waitFor(() => {
+      const activeMark = text.querySelector<HTMLElement>('[data-annotation-id="ann_second"]');
+      expect(activeMark?.getAttribute("data-active")).toBe("true");
+      expect(activeMark?.classList.contains("wiki-comment-mark--active")).toBe(true);
+    });
+
+    // Initial headings emitted for PageToc.
+    expect(headingSnapshots.at(-1)?.map((h) => [h.level, h.text])).toEqual([
+      [1, "Overview"],
+      [2, "Details"],
+    ]);
+
+    // Zero Yjs updates emitted by rendering, updating, activating, or clicking highlights.
+    expect(yUpdates).toBe(0);
+    view.unmount();
+  });
+
+  test("preserves comment highlight after live edits in the same paragraph and updates headings live", async () => {
+    const body = "# First\n\nCheck the valve now.\n\n## Second\n\nDone.\n";
+    const { mine } = shared(body);
+    const valveStart = body.indexOf("valve");
+    const comments: WikiComment[] = [
+      makeComment("ann_v", anchorAt(body, valveStart, "valve".length), "open"),
+    ];
+    const editorRef = createRef<EditorHandle>();
+    const headingSnapshots: TocHeading[][] = [];
+    const source = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={source}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{ body, comments, activeId: null }}
+            onHeadingsChange={(next) => headingSnapshots.push(next)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+    // Edit the live document to add a prefix in the commented paragraph AND add a third heading.
+    await act(async () => {
+      editorRef.current?.setMarkdown(
+        "# First\n\nPlease check the valve now.\n\n## Second\n\nDone.\n\n### Third\n",
+      );
+    });
+
+    await waitFor(() => {
+      const mark = text.querySelector<HTMLElement>('[data-annotation-id="ann_v"]');
+      expect(mark?.textContent).toBe("valve");
+    });
+    expect(headingSnapshots.at(-1)?.map((h) => [h.level, h.text])).toEqual([
+      [1, "First"],
+      [2, "Second"],
+      [3, "Third"],
+    ]);
+    view.unmount();
   });
 });
