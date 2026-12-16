@@ -1177,8 +1177,12 @@ describe("a wiki page", () => {
     const irisApp = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
     await heading();
     const irisMenu = await actions(irisApp);
-    expect(within(irisMenu).queryByRole("menuitem", { name: "Agents propose changes instead" })).toBeNull();
-    expect(within(irisMenu).queryByRole("menuitem", { name: "Let agents edit directly" })).toBeNull();
+    expect(
+      within(irisMenu).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+    ).toBe(true);
+    expect(within(irisMenu).queryByRole("menuitem", { name: "Let agents edit directly" }) === null).toBe(
+      true,
+    );
     irisApp.unmount();
 
     // Admin (Ana): tightening direct -> propose runs directly with no confirmation dialog.
@@ -1186,7 +1190,7 @@ describe("a wiki page", () => {
     await heading();
     const menu = await actions(app);
     await app.user.click(within(menu).getByRole("menuitem", { name: "Agents propose changes instead" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
     await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose"));
     const metaCallsAfterTighten = app.server.calls.filter((c) => c.method === "updateWikiPageMeta").length;
 
@@ -1197,7 +1201,7 @@ describe("a wiki page", () => {
       name: "Let agents edit Press checklist directly?",
     });
     await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
     expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose");
     expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
       metaCallsAfterTighten,
@@ -1214,6 +1218,170 @@ describe("a wiki page", () => {
     expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
       metaCallsAfterTighten + 1,
     );
+  });
+
+  test("live 4409 (read-only lock) hides agentEdits from the page actions menu", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      server.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_iris_draft",
+        slug: "iris-draft",
+        title: "Iris draft",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        agentEdits: "propose",
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Iris draft",
+            body: "Draft text",
+            author: { type: "person", id: "usr_iris" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const app = await renderApp({
+        path: `${WIKI}/iris-draft`,
+        signedInAs: "usr_iris",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading("Iris draft");
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      expect(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      ).toBeDefined();
+      await app.user.keyboard("{Escape}");
+
+      FakeCollabSocket.nextScope = "readonly";
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only"));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true));
+      const menuAfterLock = await actions(app);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Let agents edit directly" }) === null,
+      ).toBe(true);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+      ).toBe(true);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("live 4414 (outdated schema) closes open agentEdits confirmation dialog without firing PATCH", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      if (server.wiki.pages[0] !== undefined) server.wiki.pages[0].agentEdits = "propose";
+      const app = await renderApp({
+        path: PAGE,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading();
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      await app.user.click(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      );
+      expect(
+        await screen.findByRole("alertdialog", { name: "Let agents edit Press checklist directly?" }),
+      ).toBeDefined();
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4414, "outdated-schema"));
+      await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+      expect(server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(0);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("archiving and returning to draft closes open agentEdits confirmation dialog and never reopens it", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_iris_archive",
+      slug: "iris-archive",
+      title: "Iris archive",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      docStatus: "draft",
+      agentEdits: "propose",
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Iris archive",
+          body: "Draft body",
+          author: { type: "person", id: "usr_iris" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    const app = await renderApp({
+      path: `${WIKI}/iris-archive`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await heading("Iris archive");
+    await app.user.click(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    );
+    expect(
+      await screen.findByRole("alertdialog", { name: "Let agents edit Iris archive directly?" }),
+    ).toBeDefined();
+
+    const isPageQuery = (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "getWikiPage";
+    const target = server.wiki.pages.find((each) => each.slug === "iris-archive");
+    if (target !== undefined) target.docStatus = "archived";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+
+    if (target !== undefined) target.docStatus = "draft";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() =>
+      expect(
+        app.runtime.queryClient
+          .getQueryCache()
+          .findAll({ predicate: isPageQuery })
+          .every((query) => query.state.fetchStatus === "idle"),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    // Menu item is available again after returning to draft, without auto-reopening the old dialog.
+    expect(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    ).toBeDefined();
   });
 
   test("a page that fails to load says so and tries again", async () => {

@@ -849,15 +849,20 @@ describe("desktop host chrome", () => {
 });
 
 describe("command palette role filtering", () => {
-  test("hides Skills from a member in the command palette while keeping it for an admin", async () => {
+  test("hides Skills, Runners, and MCP from a member in the command palette while keeping Skills for an admin", async () => {
     const memberApp = await open(HOME, { signedInAs: "usr_iris" });
     await memberApp.user.click(await screen.findByRole("button", { name: "Search or ask Scout" }));
     const memberField = await screen.findByRole("combobox", { name: "Search or jump to" });
     const memberPalette = screen.getByRole("dialog", { name: "Search or jump to" });
-    await memberApp.user.type(memberField, "Skills");
-    expect(within(memberPalette).queryByRole("option", { name: "Skills" })).toBeNull();
-    expect(within(memberPalette).queryByRole("option", { name: "Runners" })).toBeNull();
-    expect(within(memberPalette).queryByRole("option", { name: "MCP access" })).toBeNull();
+    for (const [query, label] of [
+      ["Skills", "Skills"],
+      ["Runners", "Runners"],
+      ["MCP", "MCP access"],
+    ] as const) {
+      await memberApp.user.clear(memberField);
+      await memberApp.user.type(memberField, query);
+      expect(within(memberPalette).queryByRole("option", { name: label }) === null).toBe(true);
+    }
     memberApp.unmount();
 
     const adminApp = await open(HOME, { signedInAs: "usr_ana" });

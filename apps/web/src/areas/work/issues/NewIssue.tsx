@@ -21,11 +21,11 @@ import {
   SwitchRow,
   Textarea,
 } from "@vanr/ui";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { DelegationFields, SessionCap } from "./Delegation.tsx";
+import { DelegationFields, parseSessionCap, SessionCap } from "./Delegation.tsx";
 import { cleanDelegation } from "./rules.ts";
 import {
   type Actors,
@@ -100,8 +100,7 @@ export function NewIssueDialog({
   const [assignee, setAssignee] = useState(NOBODY);
   const [handed, setHanded] = useState(false);
   const [delegation, setDelegation] = useState<DelegationLimit>({});
-  const [sessionCapUsd, setSessionCapUsd] = useState<number | null>(null);
-  const [sessionCapValid, setSessionCapValid] = useState(true);
+  const [sessionCapText, setSessionCapText] = useState("");
   const [priority, setPriority] = useState<IssuePriority>("none");
   const [making, setMaking] = useState(false);
   // What a try already made: sending again after a sub-issue failed doesn't make the issue (or a sub) twice.
@@ -129,8 +128,12 @@ export function NewIssueDialog({
           ? t("new.chars", { count: split.description.length, max: DESCRIPTION_MAX })
           : undefined;
   const showSessionCap = handed && principal !== null && seesUsage;
+  useEffect(() => {
+    if (!showSessionCap) setSessionCapText("");
+  }, [showSessionCap]);
+  const sessionCap = parseSessionCap(sessionCapText);
   const ready =
-    title.trim() !== "" && problem === undefined && (!showSessionCap || sessionCapValid) && !making;
+    title.trim() !== "" && problem === undefined && (!showSessionCap || sessionCap.valid) && !making;
 
   const submit = async () => {
     if (!ready) return;
@@ -148,7 +151,7 @@ export function NewIssueDialog({
           assignee: assignee === NOBODY ? null : { type: "person", id: assignee },
           delegate: agent,
           delegation: agent === null ? null : cleanDelegation(delegation),
-          ...(agent !== null && seesUsage && sessionCapUsd !== null && { sessionCapUsd }),
+          ...(showSessionCap && sessionCap.value !== null && { sessionCapUsd: sessionCap.value }),
           ...(parent !== undefined && { parentId: parent.id }),
           ...channel,
         },
@@ -322,18 +325,16 @@ export function NewIssueDialog({
                 disabled={locked}
                 onCheckedChange={(next) => {
                   setHanded(next);
-                  if (!next) setSessionCapValid(true);
+                  if (!next) setSessionCapText("");
                 }}
               />
             )}
             {showSessionCap && (
               <SessionCap
-                value={sessionCapUsd}
+                value={sessionCap.value}
+                text={sessionCapText}
                 busy={locked}
-                onChange={(cap, valid) => {
-                  setSessionCapUsd(cap);
-                  setSessionCapValid(valid);
-                }}
+                onTextChange={setSessionCapText}
               />
             )}
           </Group>

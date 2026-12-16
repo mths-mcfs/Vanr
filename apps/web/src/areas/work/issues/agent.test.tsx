@@ -80,13 +80,13 @@ describe("an issue's agent", () => {
     if (memberServer.work.issues[1] !== undefined) memberServer.work.issues[1].sessionCapUsd = 5;
     const memberApp = await renderApp({ path: issuePage("2"), signedInAs: "usr_iris", server: memberServer });
     await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
-    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     memberApp.unmount();
 
     // Admin (Ana) on un-delegated issue #1 with sessionCapUsd === null: hidden.
     const unsetApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
-    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     unsetApp.unmount();
 
     // Admin (Ana) on delegated issue #2 (even with sessionCapUsd === null): visible.

@@ -203,26 +203,29 @@ export function AgentPart({
   );
 }
 
-function parseSessionCap(text: string): { value: number | null; valid: boolean } {
+export function parseSessionCap(text: string): { value: number | null; valid: boolean } {
   const parsed = text.trim() === "" ? null : Number(text.replace(",", "."));
   const valid = parsed === null || (Number.isFinite(parsed) && parsed > 0 && parsed <= SESSION_CAP_MAX);
   return { value: valid ? parsed : null, valid };
 }
 
-/** The cap per session as a row: empty takes it away; saves on blur/Enter or reports live form edits. */
+/** The cap per session as a row: empty takes it away; saves on blur/Enter or binds to controlled form text. */
 export function SessionCap({
   value,
+  text: controlledText,
   busy,
   onSave,
-  onChange,
+  onTextChange,
 }: {
   value: number | null;
+  text?: string;
   busy: boolean;
   onSave?: (cap: number | null) => void;
-  onChange?: (cap: number | null, valid: boolean) => void;
+  onTextChange?: (next: string) => void;
 }) {
   const t = useMessages("work");
-  const [text, setText] = useState(value === null ? "" : String(value));
+  const [localText, setLocalText] = useState(value === null ? "" : String(value));
+  const text = controlledText ?? localText;
   const parsed = parseSessionCap(text);
   const commit = () => {
     if (onSave !== undefined && parsed.valid && parsed.value !== value) onSave(parsed.value);
@@ -250,11 +253,8 @@ export function SessionCap({
           disabled={busy}
           onChange={(event) => {
             const next = event.target.value;
-            setText(next);
-            if (onChange !== undefined) {
-              const state = parseSessionCap(next);
-              onChange(state.value, state.valid);
-            }
+            if (controlledText === undefined) setLocalText(next);
+            onTextChange?.(next);
           }}
           onBlur={commit}
           onKeyDown={(event) => {

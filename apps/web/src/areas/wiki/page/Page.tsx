@@ -608,6 +608,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     if (input.value === "Untitled") input.select();
   }, [canFocusNewTitle, p, slug, workspaceId]);
 
+  // A read the live document revoked counts at once, even before (or if never) the page reads again.
+  const denied = live.status === "denied";
+  const outdated = live.status === "outdated";
+  // Offline, the live document still takes edits: they wait in it and sync on reconnect.
+  // One rule for every write control: the page says this person may edit it, and the live document has
+  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
+  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
+  const mayEdit = p?.editable === true && !denied && !outdated && !live.readOnly;
+  const canWrite = mayEdit && !restricting;
+  const canChangeAgentEdits = canWrite && p?.agentEditsEditable === true;
+  useEffect(() => {
+    if (!canChangeAgentEdits || p?.agentEdits !== "propose") setConfirmingDirectEdits(false);
+  }, [canChangeAgentEdits, p?.agentEdits]);
+
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
       return (
@@ -636,18 +650,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // The trash is for who wrote the first version, or an admin: the server's rule (an agent's version
   // made for someone doesn't count).
   const createdIt = firstAuthor?.type === "person" && firstAuthor.id === userId;
-  // A read the live document revoked counts at once, even before (or if never) the page reads again.
-  const denied = live.status === "denied";
-  const outdated = live.status === "outdated";
   const pageGoverned = hasActiveOfficial(p) || docStatusOf(p) === "archived";
   const mayDelete =
     !denied && (admin || (!p.locked && !live.readOnly && (pageGoverned ? governs : createdIt)));
-  // Offline, the live document still takes edits: they wait in it and sync on reconnect.
-  // One rule for every write control: the page says this person may edit it, and the live document has
-  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
-  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
-  const mayEdit = p.editable && !denied && !outdated && !live.readOnly;
-  const canWrite = mayEdit && !restricting;
   const canEditMeta = canWrite && (docKindOf(p) !== "policy" || !pageGoverned || governs);
   const editable = canWrite && editing && source?.kind === "live";
   if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
@@ -1154,7 +1159,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     {p.isTemplate === true ? t("template.unmark") : t("template.mark")}
                   </MenuItem>
                 )}
-                {p.agentEditsEditable && !denied && (
+                {canChangeAgentEdits && (
                   <MenuItem
                     icon={<Icon icon={UserRoundCheck} />}
                     onSelect={() => {
@@ -1491,7 +1496,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         />
       )}
       <ConfirmDialog
-        open={confirmingDirectEdits && p.agentEditsEditable && !denied && p.agentEdits === "propose"}
+        open={confirmingDirectEdits && canChangeAgentEdits && p.agentEdits === "propose"}
         onOpenChange={setConfirmingDirectEdits}
         title={t("page.agentsEditConfirmTitle", { title: p.title })}
         description={t("page.agentsEditConfirmBody")}
