@@ -621,6 +621,7 @@ function AddProviderDialog({
                 const matched = CREDENTIAL_PROVIDERS.find((each) => each === value);
                 if (matched !== undefined) {
                   setProvider(matched);
+                  setApiKey("");
                   create.reset();
                 }
               }}

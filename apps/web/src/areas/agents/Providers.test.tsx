@@ -26,13 +26,16 @@ describe("workspace AI providers settings", () => {
     expect(activeList.textContent).toContain("sk-d…7890");
 
     // Register a custom OpenAI-compatible provider (Ollama, no API key, llama3.2 with 8192 context).
+    // Typing a native key first and switching to custom must clear apiKey so no secret leaks into the request.
     await app.user.click(screen.getByRole("button", { name: "Add provider" }));
     dialog = await screen.findByRole("dialog", { name: "Add provider" });
+    await app.user.type(within(dialog).getByLabelText(/API key/), "sk-native-secret-123456");
     await chooseOption(
       app,
       within(dialog).getByRole("combobox", { name: /Provider/ }),
       "Custom OpenAI-compatible",
     );
+    expect((within(dialog).getByLabelText(/API key/) as HTMLInputElement).value).toBe("");
     await app.user.type(within(dialog).getByLabelText("Label"), "Local Ollama");
     await app.user.type(within(dialog).getByLabelText(/Base URL/), "http://localhost:11434/v1");
     await app.user.type(within(dialog).getByLabelText(/Model ID/), "llama3.2");
@@ -40,6 +43,10 @@ describe("workspace AI providers settings", () => {
     await app.user.click(within(dialog).getByRole("button", { name: "Add provider" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    const createCustomParams = app.server.calls
+      .filter((call) => call.method === "createCredential")
+      .at(-1)?.params;
+    expect(createCustomParams?.apiKey).toBeUndefined();
     const items = within(await screen.findByRole("list", { name: "Active credentials" })).getAllByRole(
       "listitem",
     );

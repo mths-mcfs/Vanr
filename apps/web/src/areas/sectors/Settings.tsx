@@ -237,13 +237,16 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
       ...(access.admin || profile.runnerId ? ["runner" as const] : []),
     ]),
   );
+  const settings = useApiQuery("getSettings", { workspaceId }, { enabled: access.admin });
   const credentialId = draft.credentialId ?? shown(profile.credentialId);
-  const chosenCredentialId = access.admin ? picked(credentialId) : undefined;
+  const selectedCredentialId = access.admin ? picked(credentialId) : undefined;
+  const candidateCredentialId =
+    selectedCredentialId ?? (access.admin ? (settings.data?.primaryCredentialId ?? undefined) : undefined);
   const liveCredentials = resources.options("credential");
   const effectiveCredentialId =
-    chosenCredentialId !== undefined &&
-    (liveCredentials === null || liveCredentials.some((each) => each.id === chosenCredentialId))
-      ? chosenCredentialId
+    candidateCredentialId !== undefined &&
+    (liveCredentials === null || liveCredentials.some((each) => each.id === candidateCredentialId))
+      ? candidateCredentialId
       : undefined;
   const models = useApiQuery("listModels", {
     query: { workspaceId, ...(effectiveCredentialId ? { credentialId: effectiveCredentialId } : {}) },
@@ -261,7 +264,9 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const edit = (field: keyof ProfileDraft) => (value: string) =>
     setDraft((was) => ({ ...was, [field]: value }));
 
-  const runnable = (models.data?.models ?? []).filter((each) => each.available);
+  const runnable = (models.data?.models ?? []).filter(
+    (each) => each.available && (effectiveCredentialId !== undefined || each.provider !== "custom"),
+  );
   const modelItems = (saved: string | undefined) => [
     <SelectItem key={UNSET} value={UNSET}>
       {t("profile.default")}

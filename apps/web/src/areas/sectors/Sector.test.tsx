@@ -547,13 +547,14 @@ describe("how a sector runs", () => {
     const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
     const profile = within(await screen.findByRole("form", { name: "How it runs" }));
 
-    // Workspace-scoped list includes this workspace's custom model, never another workspace's.
+    // Without a selected or primary credential, custom models are excluded so saves never fail with 400.
     await app.user.click(profile.getByRole("combobox", { name: /^Model/ }));
-    expect(await screen.findByRole("option", { name: "Llama 3.2" })).toBeDefined();
+    expect(await screen.findByRole("option", { name: "Claude Opus 5.5" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Llama 3.2" })).toBeNull();
     expect(screen.queryByRole("option", { name: "Secret Other Model" })).toBeNull();
     await app.user.keyboard("{Escape}");
 
-    // Selecting the custom credential scopes listModels to that credential.
+    // Selecting the custom credential scopes listModels to that credential, offers Llama 3.2, and saves cleanly.
     await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "Birchwood Ollama");
     await waitFor(() =>
       expect(
@@ -568,6 +569,20 @@ describe("how a sector runs", () => {
     await app.user.click(profile.getByRole("combobox", { name: /^Model/ }));
     expect(await screen.findByRole("option", { name: "Llama 3.2" })).toBeDefined();
     expect(screen.queryByRole("option", { name: "Claude Opus 5.5" })).toBeNull();
+    await app.user.click(screen.getByRole("option", { name: "Llama 3.2" }));
+    await app.user.click(profile.getByRole("button", { name: "Save how it runs" }));
+    await waitFor(() =>
+      expect(sectors.sectors[0]?.executionProfile).toEqual({
+        credentialId: "cred_ollama_here",
+        model: "llama3.2",
+      }),
+    );
+    expect(
+      server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
+    ).toEqual({
+      credentialId: "cred_ollama_here",
+      model: "llama3.2",
+    });
   });
 
   test("a runner revoked since its grant is never offered, and a saved one still shows so it can be cleared", async () => {
