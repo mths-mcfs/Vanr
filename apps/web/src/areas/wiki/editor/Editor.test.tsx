@@ -874,9 +874,9 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
 /** Mounts an interactive editor with ref access for selection and block-menu tests. */
 async function openInteractive(
   body: string,
-  options: { editable?: boolean; onComment?: (picked: Picked) => void } = {},
+  options: { editable?: boolean; onComment?: (picked: Picked) => void; doc?: Y.Doc } = {},
 ) {
-  const { mine, theirs } = shared(body);
+  const { mine, theirs } = options.doc ? { mine: options.doc, theirs: options.doc } : shared(body);
   const source = {
     kind: "live" as const,
     live: { doc: mine, provider: { awareness: null } } as unknown as Live,
@@ -1240,7 +1240,7 @@ describe("lateral block handle and BlockMenu", () => {
     }
   });
 
-  test("S1/A2: BlockMenu tracks its target block across remote Yjs edits before deleting", async () => {
+  test("S1/A2: BlockMenu closes on any remote Yjs edit instead of acting on a shifted block", async () => {
     const ed = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
     try {
       await ed.selectSubstring("Beta");
@@ -1251,15 +1251,12 @@ describe("lateral block handle and BlockMenu", () => {
       await act(async () =>
         fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
       );
-      const menu = within(ed.container).getByRole("menu", { name: "Block actions" });
+      expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
 
-      // Remote peer prefixes Alpha while BlockMenu is open on Beta.
+      // Remote peer prefixes Alpha while BlockMenu is open on Beta -> menu closes cleanly.
       await act(async () => typeAtBlock(ed.peer, 0, "Extended "));
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
       expect(ed.markdown()).toBe("Extended Alpha\n\nBeta\n\nGamma\n");
-
-      // Deleting from the still-open menu deletes Beta, leaving Extended Alpha and Gamma intact.
-      await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Delete" })));
-      expect(ed.markdown()).toBe("Extended Alpha\n\nGamma\n");
     } finally {
       ed.unmount();
     }
@@ -1688,7 +1685,7 @@ describe("lateral block handle and BlockMenu", () => {
     }
   });
 
-  test("S1/A2 (round 3): remote move, adjacent duplicate delete, and local move + remote prefix never act on the wrong block", async () => {
+  test("S1/A2 (round 4): remote move, synced two-editor identical duplicate delete, and local move + remote prefix close BlockMenu safely", async () => {
     // (a) Peer moves Beta down by rewriting Yjs element text at indices 1 and 2 (as y-prosemirror does).
     const edMove = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
     try {
@@ -1715,27 +1712,38 @@ describe("lateral block handle and BlockMenu", () => {
       edMove.unmount();
     }
 
-    // (b) Two adjacent identical copies of Beta: peer deletes the first -> menu closes, second stays.
-    const edDup = await openInteractive("Alpha\n\nBeta\n\nBeta\n\nGamma\n", { editable: true });
+    // (b) Two synced editors with Alpha, Beta, Beta, Gamma: both open BlockMenu on the first Beta;
+    // deleting in the second editor closes the first editor's BlockMenu immediately and keeps one Beta.
+    const dupBody = "Alpha\n\nBeta\n\nBeta\n\nGamma\n";
+    const { mine, theirs } = shared(dupBody);
+    const first = await openInteractive(dupBody, { editable: true, doc: mine });
+    const second = await openInteractive(dupBody, { editable: true, doc: theirs });
     try {
-      await edDup.selectSubstring("Beta");
-      await act(async () => {
-        const sel = edDup.ref.current?.readSelection();
-        if (sel) edDup.ref.current?.selectRange(sel.from, sel.from);
-      });
-      await act(async () =>
-        fireEvent.click(within(edDup.container).getByRole("button", { name: "Block actions" })),
-      );
-      expect(within(edDup.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+      for (const ed of [first, second]) {
+        await ed.selectSubstring("Beta");
+        await act(async () => {
+          const sel = ed.ref.current?.readSelection();
+          if (sel) ed.ref.current?.selectRange(sel.from, sel.from);
+        });
+        await act(async () =>
+          fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
+        );
+        expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+      }
 
-      await act(async () => textOf(edDup.peer).delete(1, 1));
-      expect(within(edDup.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
-      expect(edDup.markdown()).toBe("Alpha\n\nBeta\n\nGamma\n");
+      await act(async () =>
+        fireEvent.click(within(second.container).getByRole("menuitem", { name: "Delete" })),
+      );
+      expect(within(first.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(within(second.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(first.markdown()).toBe("Alpha\n\nBeta\n\nGamma\n");
+      expect(second.markdown()).toBe("Alpha\n\nBeta\n\nGamma\n");
     } finally {
-      edDup.unmount();
+      second.unmount();
+      first.unmount();
     }
 
-    // (c) Local Move down on Beta followed by remote prefix `Extended ` in Alpha -> menu stays valid on Beta.
+    // (c) Local Move down keeps BlockMenu open on Beta, then a remote prefix in Alpha closes it immediately.
     const edLocalThenRemote = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
     try {
       await edLocalThenRemote.selectSubstring("Beta");
@@ -1749,12 +1757,11 @@ describe("lateral block handle and BlockMenu", () => {
       const menu = within(edLocalThenRemote.container).getByRole("menu", { name: "Block actions" });
       await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Move down" })));
       expect(edLocalThenRemote.markdown()).toBe("Alpha\n\nGamma\n\nBeta\n");
+      expect(within(edLocalThenRemote.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
 
       await act(async () => typeAtBlock(edLocalThenRemote.peer, 0, "Extended "));
+      expect(within(edLocalThenRemote.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
       expect(edLocalThenRemote.markdown()).toBe("Extended Alpha\n\nGamma\n\nBeta\n");
-      const stillOpen = within(edLocalThenRemote.container).getByRole("menu", { name: "Block actions" });
-      await act(async () => fireEvent.click(within(stillOpen).getByRole("menuitem", { name: "Delete" })));
-      expect(edLocalThenRemote.markdown()).toBe("Extended Alpha\n\nGamma\n");
     } finally {
       edLocalThenRemote.unmount();
     }
@@ -1816,6 +1823,26 @@ describe("lateral block handle and BlockMenu", () => {
       { name: "quote-list", md: "> - one\n> - two\n", hintPos: 0 },
       { name: "quote-divider", md: "> ---\n", hintPos: 0 },
       { name: "nested-list-inner", md: "- Alpha\n  - Bravo\n- Charlie\n", hintText: "Bravo" },
+      {
+        name: "nested-list-split-first",
+        md: "- Alpha\n  - Bravo\n  - Delta\n- Charlie\n",
+        hintText: "Bravo",
+      },
+      {
+        name: "nested-list-split-second",
+        md: "- Alpha\n  - Bravo\n  - Delta\n- Charlie\n",
+        hintText: "Delta",
+      },
+      {
+        name: "nested-list-two-levels-first",
+        md: "- Root\n  - Alpha\n    - Bravo\n    - Delta\n  - Charlie\n",
+        hintText: "Bravo",
+      },
+      {
+        name: "nested-list-two-levels-second",
+        md: "- Root\n  - Alpha\n    - Bravo\n    - Delta\n  - Charlie\n",
+        hintText: "Delta",
+      },
       { name: "task-list-middle", md: "- [ ] First\n- [ ] Second\n- [ ] Third\n", hintText: "Second" },
       {
         name: "toggle-with-summary",
@@ -1868,11 +1895,20 @@ describe("lateral block handle and BlockMenu", () => {
         const checkIdempotent = (label: string) => {
           view.state.doc.check();
           const md1 = codec.serialize(view.state.doc);
-          const md2 = codec.serialize(codec.parse(md1));
+          const reparsed = codec.parse(md1);
+          const md2 = codec.serialize(reparsed);
           acceptedCases += 1;
           if (md1 !== md2) {
             failures.push(`${label}: md1=${JSON.stringify(md1)} !== md2=${JSON.stringify(md2)}`);
           }
+          reparsed.descendants((node) => {
+            if (node.type.name === "html") {
+              const raw = `${String(node.attrs.value ?? "")}${node.textContent}`;
+              if (raw.includes("</details>")) {
+                failures.push(`${label}: reparsed html node absorbed </details>: ${JSON.stringify(raw)}`);
+              }
+            }
+          });
         };
 
         for (const fixture of fixtures) {

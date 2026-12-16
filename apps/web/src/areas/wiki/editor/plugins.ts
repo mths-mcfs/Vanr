@@ -5,17 +5,12 @@
 
 import { InputRule } from "@milkdown/kit/prose/inputrules";
 import type { ResolvedPos } from "@milkdown/kit/prose/model";
-import { type EditorState, Plugin, PluginKey } from "@milkdown/kit/prose/state";
+import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
 import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
-import {
-  absolutePositionToRelativePosition,
-  relativePositionToAbsolutePosition,
-  ySyncPluginKey,
-} from "y-prosemirror";
-import * as Y from "yjs";
+import { ySyncPluginKey } from "y-prosemirror";
 import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
@@ -74,60 +69,14 @@ export type TrackedBlockTarget = {
   typeName: string;
   contentSignature: string;
   savedTextSelection: { relFrom: number; relTo: number } | null;
-  yRelPos?: Y.RelativePosition | null;
 };
 
 export const blockTargetKey = new PluginKey<TrackedBlockTarget | null>("wiki-block-target");
 
-function captureYRelPos(
-  state: EditorState,
-  pos: number,
-  fallbackState?: EditorState,
-): Y.RelativePosition | null {
-  const sync =
-    ySyncPluginKey.getState(state) ?? (fallbackState ? ySyncPluginKey.getState(fallbackState) : undefined);
-  if (!sync?.binding) return null;
-  try {
-    return absolutePositionToRelativePosition(pos, sync.type, sync.binding.mapping);
-  } catch {
-    return null;
-  }
-}
-
-function resolveYRelPos(
-  state: EditorState,
-  relPos: Y.RelativePosition,
-  fallbackState?: EditorState,
-): number | null {
-  const sync =
-    ySyncPluginKey.getState(state) ?? (fallbackState ? ySyncPluginKey.getState(fallbackState) : undefined);
-  if (!sync?.binding) return null;
-  const abs = Y.createAbsolutePositionFromRelativePosition(relPos, sync.doc);
-  if (abs === null) return null;
-  // Confirm the Yjs item anchored by `relPos` is still alive at this index (not deleted remotely,
-  // even when an identical sibling sits immediately after it).
-  if (relPos.item !== null) {
-    if (!(abs.type instanceof Y.XmlFragment) || abs.index >= abs.type.length) return null;
-    const child = abs.type.get(abs.index) as { _item?: { id?: Y.ID; deleted?: boolean } } | undefined;
-    if (
-      !child?._item ||
-      child._item.deleted ||
-      !child._item.id ||
-      !Y.compareIDs(relPos.item, child._item.id)
-    ) {
-      return null;
-    }
-  }
-  const mapped = relativePositionToAbsolutePosition(sync.doc, sync.type, relPos, sync.binding.mapping);
-  if (mapped === null || mapped < 0 || mapped > state.doc.content.size) return null;
-  return mapped;
-}
-
 /**
- * Tracks the block targeted by an open `BlockMenu` across both local ProseMirror transactions (via
- * `tr.mapping`) and remote `y-prosemirror` sync replacements (via Yjs `RelativePosition`). Checks
- * both node type and serialized content signature so remote rewrites, swaps, or deletions close
- * the menu immediately instead of acting on the wrong block.
+ * Tracks the block targeted by an open `BlockMenu`. Any document change without an explicit
+ * `blockTargetKey` meta update (including every remote `y-prosemirror` sync edit) clears the
+ * target so the menu closes instead of acting on a shifted or replaced block.
  */
 export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null, view: EditorView) => void) =>
   $prose(
@@ -136,60 +85,14 @@ export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null,
         key: blockTargetKey,
         state: {
           init: () => null,
-          apply: (tr, value, oldState, newState) => {
+          apply: (tr, value) => {
             const meta: unknown = tr.getMeta(blockTargetKey);
             if (meta !== undefined) {
-              if (meta === null) return null;
-              const next = meta as TrackedBlockTarget;
-              return {
-                ...next,
-                yRelPos: captureYRelPos(newState, next.pos, oldState),
-              };
+              return meta === null ? null : (meta as TrackedBlockTarget);
             }
-            if (value === null || !tr.docChanged) return value;
-
-            // Remote Yjs updates replace the ProseMirror doc wholesale, so resolve via Yjs RelativePosition.
-            if (tr.getMeta(ySyncPluginKey) !== undefined && value.yRelPos != null) {
-              const mappedPos = resolveYRelPos(newState, value.yRelPos, oldState);
-              if (mappedPos === null) return null;
-              const mappedNode = newState.doc.nodeAt(mappedPos);
-              if (
-                mappedNode === null ||
-                mappedNode.type.name !== value.typeName ||
-                JSON.stringify(mappedNode.toJSON()) !== value.contentSignature
-              ) {
-                return null;
-              }
-              return {
-                pos: mappedPos,
-                typeName: value.typeName,
-                contentSignature: value.contentSignature,
-                savedTextSelection: value.savedTextSelection,
-                yRelPos: value.yRelPos,
-              };
-            }
-
-            const start = tr.mapping.mapResult(value.pos, 1);
-            const insideDeleted =
-              value.pos + 1 <= oldState.doc.content.size && tr.mapping.mapResult(value.pos + 1, 1).deleted;
-            if (start.deleted || start.deletedAfter || insideDeleted) return null;
-
-            const mappedNode = newState.doc.nodeAt(start.pos);
-            if (
-              mappedNode === null ||
-              mappedNode.type.name !== value.typeName ||
-              JSON.stringify(mappedNode.toJSON()) !== value.contentSignature
-            ) {
-              return null;
-            }
-
-            return {
-              pos: start.pos,
-              typeName: value.typeName,
-              contentSignature: value.contentSignature,
-              savedTextSelection: value.savedTextSelection,
-              yRelPos: value.yRelPos ?? captureYRelPos(newState, start.pos, oldState),
-            };
+            if (value === null) return null;
+            if (tr.docChanged || tr.getMeta(ySyncPluginKey) !== undefined) return null;
+            return value;
           },
         },
         view: () => ({

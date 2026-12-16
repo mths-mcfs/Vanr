@@ -964,6 +964,21 @@ function canonicalizeBlocks(
   }
 }
 
+function markEnclosingListItemSpread(
+  tr: EditorState["tr"],
+  containerPos: number,
+  replacement: readonly ProseMirrorNode[],
+): void {
+  if (!replacement.some((n) => n.type.name !== "bullet_list" && n.type.name !== "ordered_list")) {
+    return;
+  }
+  const $at = tr.doc.resolve(containerPos);
+  if ($at.depth > 0 && $at.parent.type.name === "list_item" && $at.parent.attrs.spread !== true) {
+    // A nested non-list block (e.g. paragraph, toggle) inside a list_item serializes canonically as a loose item.
+    tr.setNodeMarkup($at.before($at.depth), undefined, { ...$at.parent.attrs, spread: true });
+  }
+}
+
 /**
  * Converts the block at `targetPos` into `kind` while preserving inline formatting, inline atoms,
  * and nested siblings. Rejects incompatible structural conversions cleanly.
@@ -1036,6 +1051,7 @@ export function turnBlockInto(
       out.push(parent.type.create(parent.attrs, afterItems));
     }
     const tr = view.state.tr.replaceWith(parentPos, parentPos + parent.nodeSize, Fragment.from(out));
+    markEnclosingListItemSpread(tr, parentPos, replacement);
     tr.setSelection(Selection.near(tr.doc.resolve(Math.min(focusPos + 1, tr.doc.content.size))));
     view.dispatch(tr);
     view.focus();
@@ -1048,14 +1064,7 @@ export function turnBlockInto(
 
   const end = pos + node.nodeSize;
   const tr = view.state.tr.replaceWith(pos, end, Fragment.from(replacement));
-  if (
-    parent.type.name === "list_item" &&
-    parent.attrs.spread !== true &&
-    replacement.some((n) => n.type.name !== "bullet_list" && n.type.name !== "ordered_list")
-  ) {
-    // A nested non-list block (e.g. toggle) inside a list_item serializes canonically as a loose item.
-    tr.setNodeMarkup(parentPos, undefined, { ...parent.attrs, spread: true });
-  }
+  markEnclosingListItemSpread(tr, pos, replacement);
 
   // If converting a single textblock directly from BubbleMenu, keep the highlighted text selected.
   const firstNew = replacement[0];

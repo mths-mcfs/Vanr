@@ -496,7 +496,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         })),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
-    // Register after `collab` so `ySyncPluginKey` state is already populated during `apply`.
     editor.use(
       blockTargetPlugin((tracked, view) => {
         if (tracked === null) {
@@ -1041,16 +1040,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         setBlockMenu(null);
         return;
       }
-      // Re-anchor Yjs RelativePosition AFTER `moveBlock`'s dispatch has synced to Y.Doc so a
-      // subsequent remote edit above the moved block resolves cleanly.
-      view.dispatch(
-        view.state.tr.setMeta(blockTargetKey, {
-          pos: updated.pos,
-          typeName: updated.node.type.name,
-          contentSignature: JSON.stringify(updated.node.toJSON()),
-          savedTextSelection: tracked.savedTextSelection,
-        }),
-      );
       setBlockMenu((current) => (current === null ? null : { ...current, target: updated }));
     });
   };
