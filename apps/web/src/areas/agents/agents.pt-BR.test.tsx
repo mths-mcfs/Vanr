@@ -1,7 +1,7 @@
 // The Principal Agent's place, its views, the skills and the runners in Portuguese.
 import { expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
-import { renderApp } from "../../../test/app.tsx";
+import { screen, waitFor, within } from "@testing-library/react";
+import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 
 const BASE = "/workspace/workspace_birchwood";
 const languages = ["pt-BR"];
@@ -83,4 +83,43 @@ test("o dinheiro do mês no formato do português", async () => {
   const row = meter.closest("a");
   expect(row?.textContent?.replace(/\s/g, " ")).toContain("de US$ 50");
   expect(row?.getAttribute("href")).toBe(`${BASE}/sectors`);
+});
+
+test("provedores de IA e credenciais nas configurações, em português", async () => {
+  const server = newServer();
+  const app = await renderApp({
+    path: `${BASE}/settings/providers`,
+    signedInAs: "usr_jonas",
+    languages,
+    server,
+  });
+  expect(await screen.findByText("Nenhum provedor configurado")).toBeDefined();
+
+  await app.user.click(screen.getByRole("button", { name: "Adicionar provedor" }));
+  const dialog = await screen.findByRole("dialog", { name: "Adicionar provedor" });
+  await chooseOption(
+    app,
+    within(dialog).getByRole("combobox", { name: /Provedor/ }),
+    "Customizado OpenAI-compatible",
+  );
+  await app.user.type(within(dialog).getByLabelText("Rótulo"), "Ollama Local");
+  await app.user.type(within(dialog).getByLabelText(/URL base/), "http://localhost:11434/v1");
+  await app.user.type(within(dialog).getByLabelText(/ID do modelo/), "llama3.2");
+  await app.user.click(within(dialog).getByRole("button", { name: "Adicionar provedor" }));
+
+  await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+  const list = await screen.findByRole("list", { name: "Credenciais ativas" });
+  expect(list.textContent).toContain("Ollama Local");
+  expect(list.textContent).toContain("Sem chave");
+  expect(list.textContent).toContain("1 modelo");
+
+  await app.user.click(within(list).getByRole("button", { name: "Definir como primária" }));
+  expect(await screen.findByText("Ollama Local agora é a credencial primária do espaço")).toBeDefined();
+  expect(within(list).getByText("Primária")).toBeDefined();
+});
+
+test("membro comum vê seção de provedores bloqueada em português", async () => {
+  const app = await renderApp({ path: `${BASE}/settings/providers`, signedInAs: "usr_iris", languages });
+  expect(await screen.findByText("Esta seção é para admins")).toBeDefined();
+  expect(app.server.calls.some((call) => call.method === "listCredentials")).toBe(false);
 });

@@ -108,12 +108,12 @@ describe("navigation", () => {
   });
 
   test("the settings' column lists the sections the person may open, the agent first", async () => {
-    await open(`${HOME}/settings/general`);
+    const admin = await open(`${HOME}/settings/general`);
     await within(await findColumn()).findByRole("heading", { level: 2, name: "Settings" });
     const names = within(column())
       .getAllByRole("link")
       .map((link) => link.textContent);
-    expect(names.slice(0, 3)).toEqual(["Scout", "General", "Members"]);
+    expect(names.slice(0, 4)).toEqual(["Scout", "Providers", "General", "Members"]);
     const hrefs = within(column())
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
@@ -122,6 +122,11 @@ describe("navigation", () => {
     expect(within(column()).getByRole("link", { name: "General" }).getAttribute("aria-current")).toBe("page");
     expect(within(column()).getByRole("button", { name: "Appearance" })).toBeDefined();
     expect(screen.getByRole("link", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
+    admin.unmount();
+
+    await open(`${HOME}/settings/general`, { signedInAs: "usr_iris" });
+    await within(await findColumn()).findByRole("heading", { level: 2, name: "Settings" });
+    expect(within(column()).queryByRole("link", { name: "Providers" })).toBeNull();
   });
 
   test("no screen repeats the column's list inside the content", async () => {

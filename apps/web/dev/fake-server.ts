@@ -143,6 +143,7 @@ const Bodies = {
     name: z.string().trim().min(1).max(80).optional(),
     context: z.string().max(20_000).optional(),
     timezone: z.string().min(1).max(64).optional(),
+    primaryCredentialId: z.string().nullable().optional(),
     approvalReviewer: z.boolean().optional(),
     agentBudgetDefaultUsd: z.number().min(0).max(100_000).optional(),
   }),
@@ -467,6 +468,13 @@ export class FakeServer {
       agents: () => this.agents,
       people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
       busy: (agentId) => this.runs.some((run) => run.agentId === agentId),
+      primaryCredentialId: (workspaceId) => this.settingsOf(workspaceId)?.primaryCredentialId ?? null,
+      clearPrimaryCredential: (workspaceId, credentialId) => {
+        const current = this.settingsOf(workspaceId);
+        if (current !== undefined && current.primaryCredentialId === credentialId) {
+          this.settings.set(workspaceId, { ...current, primaryCredentialId: null });
+        }
+      },
       cases: (agentId) => {
         let cases = this.control.testCases.get(agentId);
         if (cases === undefined) {
@@ -1911,6 +1919,13 @@ export class FakeServer {
       if (!body.success) return invalid();
       const current = this.settingsOf(scope.workspaceId);
       if (current === undefined) return notFound("Workspace not found");
+      if (
+        body.data.primaryCredentialId !== undefined &&
+        body.data.primaryCredentialId !== null &&
+        !this.agentWork.hasActiveCredential(scope.workspaceId, body.data.primaryCredentialId)
+      ) {
+        return envelope(400, "invalid_request", "Credential not found or revoked");
+      }
       const next = {
         ...current,
         ...Object.fromEntries(Object.entries(body.data).filter(([, v]) => v !== undefined)),
