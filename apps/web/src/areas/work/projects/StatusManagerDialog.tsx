@@ -43,6 +43,8 @@ export type StatusManagerDialogProps = {
   onClose: () => void;
   /** Restores focus to the trigger button when the dialog closes. */
   returnFocus?: () => void;
+  /** Disables write actions while preserving open drafts (e.g. during transient project revalidation errors). */
+  readOnly?: boolean;
 };
 
 export function StatusManagerDialog({
@@ -51,6 +53,7 @@ export function StatusManagerDialog({
   initialStatuses,
   onClose,
   returnFocus,
+  readOnly = false,
 }: StatusManagerDialogProps) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -85,8 +88,10 @@ export function StatusManagerDialog({
   const deleteStatus = useApiMutation("deleteProjectStatus", { invalidates });
 
   const busy = createStatus.isPending || updateStatus.isPending || deleteStatus.isPending;
+  const writeLocked = busy || readOnly;
 
   const openDelete = (status: ProjectStatus) => {
+    if (writeLocked) return;
     setActionError(null);
     const candidates = statuses.filter((each) => each.id !== status.id);
     const preferred = candidates.find((each) => each.stage === status.stage) ?? candidates[0];
@@ -97,7 +102,7 @@ export function StatusManagerDialog({
   const handleCreate = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
-    if (trimmed === "" || busy) return;
+    if (trimmed === "" || writeLocked) return;
     setActionError(null);
     createStatus.mutate(
       { workspaceId, projectId, body: { name: trimmed, stage: newStage, color: newColor } },
@@ -117,7 +122,7 @@ export function StatusManagerDialog({
     body: { name?: string; stage?: IssueStage; color?: ProjectTone; index?: number },
     onError?: () => void,
   ) => {
-    if (busy) return;
+    if (writeLocked) return;
     setActionError(null);
     updateStatus.mutate(
       { workspaceId, projectId, statusId, body },
@@ -132,7 +137,7 @@ export function StatusManagerDialog({
   };
 
   const handleConfirmDelete = (statusId: string) => {
-    if (busy) return;
+    if (writeLocked) return;
     setActionError(null);
     deleteStatus.mutate(
       {
@@ -201,7 +206,7 @@ export function StatusManagerDialog({
                     deleting={deletingId === status.id}
                     moveToId={moveToId}
                     targets={targets}
-                    busy={busy}
+                    busy={writeLocked}
                     deletingPending={deleteStatus.isPending && deleteStatus.variables?.statusId === status.id}
                     onRename={(nextName, revert) => handleUpdate(status.id, { name: nextName }, revert)}
                     onStageChange={(stage) => handleUpdate(status.id, { stage })}
@@ -249,7 +254,7 @@ export function StatusManagerDialog({
                     size="sm"
                     aria-label={t("project.statuses.stage")}
                     value={newStage}
-                    disabled={busy}
+                    disabled={writeLocked}
                     onValueChange={(value) => {
                       const nextStage = asStage(value);
                       setNewStage(nextStage);
@@ -270,7 +275,7 @@ export function StatusManagerDialog({
                     size="sm"
                     aria-label={t("project.statuses.color")}
                     value={newColor}
-                    disabled={busy}
+                    disabled={writeLocked}
                     onValueChange={(value) => {
                       setColorTouched(true);
                       setNewColor(asTone(value));
@@ -289,7 +294,7 @@ export function StatusManagerDialog({
                 size="sm"
                 variant="primary"
                 icon={<Plus size={14} />}
-                disabled={newName.trim() === "" || busy}
+                disabled={newName.trim() === "" || writeLocked}
                 loading={createStatus.isPending}
               >
                 {t("project.statuses.add")}

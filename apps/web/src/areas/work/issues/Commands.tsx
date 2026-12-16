@@ -44,6 +44,7 @@ export function IssueCommands({
   const priority = t("commands.priority");
   const assign = t("commands.assign");
   const delegate = t("commands.delegate");
+  const issueProjectId = issue.projectId ?? null;
   const all: Command[] = [
     { id: "open", group: go, label: t("commands.open"), run: onOpen },
     { id: "peek", group: go, label: t("commands.peek"), run: onPeek },
@@ -54,7 +55,7 @@ export function IssueCommands({
       run: () => void navigator.clipboard?.writeText(link),
     },
     ...columns
-      .filter((column) => column.id !== issue.columnId)
+      .filter((column) => (column.projectId ?? null) === issueProjectId && column.id !== issue.columnId)
       .map((column) => ({
         id: `col:${column.id}`,
         group: move,
