@@ -20,7 +20,13 @@ import type { RemarkPluginRaw } from "@milkdown/kit/transformer";
 import { $markSchema, $nodeSchema, $remark, type GetNodeSchema } from "@milkdown/kit/utils";
 import { parseLinkInner } from "./links";
 import { formatWikiMention, isValidMentionId, isWikiMentionKind, parseWikiMention } from "./mentions";
-import { encodeToggleSummary, groupToggleItems, type ToggleOpenMatch } from "./toggle";
+import {
+  encodeToggleSummary,
+  groupToggleItems,
+  indexOfAsciiIgnoreCase,
+  MAX_TOGGLE_DEPTH,
+  type ToggleOpenMatch,
+} from "./toggle";
 
 export { WIKI_EDITOR_SCHEMA_VERSION } from "./schema-version";
 
@@ -92,31 +98,27 @@ type MdNode = {
 const atom = (raw: string): MdNode =>
   rawKind(raw) === "link" ? { type: "wikiLink", value: raw } : { type: "wikiRaw", value: raw };
 
-// ---- Micromark highlight (`==text==`) helpers matching CommonMark/GFM flanking semantics.
+// ---- Micromark highlight (`==text==`) helpers (O(N) resolver + GFM autolink boundary reservation).
 
-const ASCII_PUNCT = new Uint8Array(128);
-for (const ch of "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~") ASCII_PUNCT[ch.charCodeAt(0)] = 1;
 const UNICODE_WS = /\s/;
-const UNICODE_PUNCT = /[\p{P}\p{S}]/u;
 
-/** Classifies a micromark code: 1 = whitespace/eof, 2 = punctuation, undefined = other. */
-function classifyCode(code: number | null): 1 | 2 | undefined {
-  if (code === null || code <= 0) return 1;
-  if (code < 128) {
-    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12) return 1;
-    if (ASCII_PUNCT[code] === 1) return 2;
-    return undefined;
-  }
-  const ch = String.fromCodePoint(code);
-  if (UNICODE_WS.test(ch)) return 1;
-  if (UNICODE_PUNCT.test(ch)) return 2;
-  return undefined;
+function isWsOrEof(code: number | null): boolean {
+  if (code === null || code <= 0) return true;
+  if (code < 128) return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+  return UNICODE_WS.test(String.fromCodePoint(code));
 }
 
+type MicromarkPoint = {
+  line: number;
+  column: number;
+  offset: number;
+  _index: number;
+  _bufferIndex: number;
+};
 type MicromarkToken = {
   type: string;
-  start: Record<string, unknown>;
-  end: Record<string, unknown>;
+  start: MicromarkPoint;
+  end: MicromarkPoint;
   _open?: boolean;
   _close?: boolean;
 };
@@ -125,19 +127,19 @@ type MicromarkResolver = (events: MicromarkEvent[], context: MicromarkContext) =
 type MicromarkContext = {
   previous: number | null;
   events: MicromarkEvent[];
+  sliceSerialize(token: MicromarkToken): string;
   parser: { constructs: { insideSpan: { null?: { resolveAll?: MicromarkResolver }[] } } };
 };
 
-function chunkedSplice<T>(list: T[], start: number, remove: number, items: T[]): void {
-  const CHUNK = 10_000;
-  if (items.length <= CHUNK) {
-    list.splice(start, remove, ...items);
-    return;
-  }
-  list.splice(start, remove);
-  for (let i = 0; i < items.length; i += CHUNK) {
-    list.splice(start + i, 0, ...items.slice(i, i + CHUNK));
-  }
+function advancePointInChunk(start: MicromarkPoint, delta: number): MicromarkPoint {
+  const startBuf = start._bufferIndex < 0 ? 0 : start._bufferIndex;
+  return {
+    line: start.line,
+    column: start.column + delta,
+    offset: start.offset + delta,
+    _index: start._index,
+    _bufferIndex: startBuf + delta,
+  };
 }
 
 function runResolvers(
@@ -157,58 +159,126 @@ function runResolvers(
 }
 
 function resolveAllHighlight(events: MicromarkEvent[], context: MicromarkContext): MicromarkEvent[] {
-  let index = -1;
-  while (++index < events.length) {
+  const out: MicromarkEvent[] = [];
+  // Stack of exit-event indices in `out` for unmatched opening `==` sequences (keeps matching O(N)).
+  const openers: number[] = [];
+
+  const closeHighlight = (closeTok: MicromarkToken) => {
+    const open = openers.pop();
+    if (open === undefined) return;
+    const openEv = out[open];
+    if (!openEv) return;
+    const openTok = openEv[1];
+    openTok.type = "wikiHighlightSequence";
+    closeTok.type = "wikiHighlightSequence";
+    const highlight: MicromarkToken = {
+      type: "wikiHighlight",
+      start: { ...openTok.start },
+      end: { ...closeTok.end },
+    };
+    const text: MicromarkToken = {
+      type: "wikiHighlightText",
+      start: { ...openTok.end },
+      end: { ...closeTok.start },
+    };
+    const middleRaw = out.slice(open + 1);
+    out.length = open - 1;
+    const insideSpan = context.parser.constructs.insideSpan.null;
+    const middle = insideSpan ? runResolvers(insideSpan, middleRaw, context) : middleRaw;
+    out.push(
+      ["enter", highlight, context],
+      ["enter", openTok, context],
+      ["exit", openTok, context],
+      ["enter", text, context],
+    );
+    for (const m of middle) out.push(m);
+    out.push(
+      ["exit", text, context],
+      ["enter", closeTok, context],
+      ["exit", closeTok, context],
+      ["exit", highlight, context],
+    );
+  };
+
+  for (let index = 0; index < events.length; index++) {
     const ev = events[index];
-    if (ev && ev[0] === "enter" && ev[1].type === "wikiHighlightSequenceTemporary" && ev[1]._close) {
-      let open = index;
-      while (open--) {
-        const openEv = events[open];
-        if (
-          openEv &&
-          openEv[0] === "exit" &&
-          openEv[1].type === "wikiHighlightSequenceTemporary" &&
-          openEv[1]._open
-        ) {
-          ev[1].type = "wikiHighlightSequence";
-          openEv[1].type = "wikiHighlightSequence";
-          const highlight: MicromarkToken = {
-            type: "wikiHighlight",
-            start: { ...openEv[1].start },
-            end: { ...ev[1].end },
-          };
-          const text: MicromarkToken = {
-            type: "wikiHighlightText",
-            start: { ...openEv[1].end },
-            end: { ...ev[1].start },
-          };
-          const nextEvents: MicromarkEvent[] = [
-            ["enter", highlight, context],
-            ["enter", openEv[1], context],
-            ["exit", openEv[1], context],
-            ["enter", text, context],
-          ];
-          const insideSpan = context.parser.constructs.insideSpan.null;
-          const middle = insideSpan
-            ? runResolvers(insideSpan, events.slice(open + 1, index), context)
-            : events.slice(open + 1, index);
-          chunkedSplice(nextEvents, nextEvents.length, 0, middle);
-          nextEvents.push(
-            ["exit", text, context],
-            ["enter", ev[1], context],
-            ["exit", ev[1], context],
-            ["exit", highlight, context],
-          );
-          chunkedSplice(events, open - 1, index - open + 3, nextEvents);
-          index = open + nextEvents.length - 2;
-          break;
+    if (!ev) continue;
+
+    // Reserve a trailing `==` swallowed by a GFM literal autolink (`==https://example.com==`) when a
+    // highlight opener is waiting to close, leaving standalone URLs ending in `==` untouched.
+    if (
+      openers.length > 0 &&
+      ev[0] === "enter" &&
+      ev[1].type === "literalAutolink" &&
+      index + 3 < events.length
+    ) {
+      const innerEnter = events[index + 1];
+      const innerExit = events[index + 2];
+      const outerExit = events[index + 3];
+      if (
+        innerEnter?.[0] === "enter" &&
+        (innerEnter[1].type === "literalAutolinkHttp" || innerEnter[1].type === "literalAutolinkWww") &&
+        innerExit?.[0] === "exit" &&
+        innerExit[1] === innerEnter[1] &&
+        outerExit?.[0] === "exit" &&
+        outerExit[1] === ev[1]
+      ) {
+        const innerTok = innerEnter[1];
+        const raw = context.sliceSerialize(innerTok);
+        const sameChunk =
+          innerTok.start.line === innerTok.end.line &&
+          (innerTok.end._index === innerTok.start._index ||
+            (innerTok.end._index === innerTok.start._index + 1 && innerTok.end._bufferIndex === -1));
+        if (sameChunk && raw.endsWith("==") && !raw.endsWith("===")) {
+          const trimmed = raw.slice(0, -2);
+          const validTrimmed =
+            innerTok.type === "literalAutolinkHttp"
+              ? trimmed.indexOf("://") >= 0 && trimmed.indexOf("://") + 3 < trimmed.length
+              : trimmed.length > 4;
+          if (validTrimmed) {
+            const oldEnd = { ...innerTok.end };
+            const newEnd = advancePointInChunk(innerTok.start, trimmed.length);
+            innerTok.end = { ...newEnd };
+            ev[1].end = { ...newEnd };
+            out.push(ev, innerEnter, innerExit, outerExit);
+            closeHighlight({
+              type: "wikiHighlightSequence",
+              start: { ...newEnd },
+              end: oldEnd,
+              _close: true,
+            });
+            index += 3;
+            continue;
+          }
         }
       }
     }
+
+    if (
+      ev[0] === "enter" &&
+      ev[1].type === "wikiHighlightSequenceTemporary" &&
+      ev[1]._close &&
+      openers.length > 0 &&
+      events[index + 1]?.[0] === "exit" &&
+      events[index + 1]?.[1] === ev[1]
+    ) {
+      closeHighlight(ev[1]);
+      index++;
+      continue;
+    }
+
+    out.push(ev);
+    if (ev[0] === "exit" && ev[1].type === "wikiHighlightSequenceTemporary" && ev[1]._open) {
+      openers.push(out.length - 1);
+    }
   }
-  for (const ev of events) {
+
+  for (const ev of out) {
     if (ev[1].type === "wikiHighlightSequenceTemporary") ev[1].type = "data";
   }
+  // Mutate `events` in place because micromark's top-level subtokenizer keeps the original array reference.
+  events.length = 0;
+  for (const ev of out) events.push(ev);
   return events;
 }
 
@@ -272,9 +342,8 @@ function makeToggleSummaryNode(src: string, open: MdNode, match: ToggleOpenMatch
     let textStart = match.summaryTextStart;
     let textEnd = match.summaryTextEnd;
     if (slice !== (open.value ?? "")) {
-      const lower = slice.toLowerCase();
-      const sOpen = lower.indexOf("<summary>");
-      const sClose = sOpen >= 0 ? lower.indexOf("</summary>", sOpen + 9) : -1;
+      const sOpen = indexOfAsciiIgnoreCase(slice, "<summary>");
+      const sClose = sOpen >= 0 ? indexOfAsciiIgnoreCase(slice, "</summary>", sOpen + 9) : -1;
       if (sOpen >= 0 && sClose >= 0) {
         tagStart = sOpen;
         textStart = sOpen + 9;
@@ -386,7 +455,6 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
         return more(code);
       }
       function more(code: number | null): State | undefined {
-        const before = classifyCode(previous);
         if (code === 61) {
           if (size > 1) return nok(code);
           effects.consume(code);
@@ -395,9 +463,8 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
         }
         if (size !== 2) return nok(code);
         const token = effects.exit("wikiHighlightSequenceTemporary");
-        const after = classifyCode(code);
-        token._open = !after || (after === 2 && Boolean(before));
-        token._close = !before || (before === 2 && Boolean(after));
+        token._open = !isWsOrEof(code);
+        token._close = !isWsOrEof(previous);
         return ok(code);
       }
     },
@@ -514,29 +581,45 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
     ],
   });
 
+  const INLINE_ATOM_TYPES = new Set(["wikiLink", "wikiMention", "wikiRaw", "html", "image", "break"]);
+  const MENTION_WRAPPER_TYPES = new Set(["link", "strong", "emphasis", "delete"]);
+  const hasDescendant = (root: MdNode, predicate: (n: MdNode) => boolean): boolean => {
+    const stack: MdNode[] = [...(root.children ?? [])];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (predicate(cur)) return true;
+      if (cur.children) {
+        for (const ch of cur.children) stack.push(ch);
+      }
+    }
+    return false;
+  };
+
   return (tree: unknown, file: unknown) => {
     const src = String(file);
-    const walk = (node: MdNode) => {
+    const walk = (node: MdNode, toggleDepth = 0) => {
       if (!node.children) return;
-      const flow =
-        node.type === "root" ||
-        node.type === "blockquote" ||
-        node.type === "listItem" ||
-        node.type === "wikiToggle";
-      const children = flow
-        ? groupToggleItems(node.children, {
-            htmlOf: (item) => (item.type === "html" ? (item.value ?? "") : null),
-            createToggle: (open, match, body, close) => {
-              const start = open.position?.start;
-              const end = (close ?? open).position?.end;
-              return {
-                type: "wikiToggle",
-                summary: match.summary,
-                children: [makeToggleSummaryNode(src, open, match), ...body],
-                ...(start && end ? { position: { start, end } } : {}),
-              };
+      const canGroupToggles = node.type === "root" || node.type === "blockquote" || node.type === "listItem";
+      const flow = canGroupToggles || node.type === "wikiToggle";
+      const children = canGroupToggles
+        ? groupToggleItems(
+            node.children,
+            {
+              htmlOf: (item) => (item.type === "html" ? (item.value ?? "") : null),
+              createToggle: (open, match, body, close) => {
+                const start = open.position?.start;
+                const end = (close ?? open).position?.end;
+                return {
+                  type: "wikiToggle",
+                  summary: match.summary,
+                  children: [makeToggleSummaryNode(src, open, match), ...body],
+                  ...(start && end ? { position: { start, end } } : {}),
+                };
+              },
             },
-          })
+            Math.max(0, MAX_TOGGLE_DEPTH - toggleDepth),
+          )
         : node.children;
       const out: MdNode[] = [];
       for (const child of children) {
@@ -597,6 +680,23 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
             });
             continue;
           }
+          // y-prosemirror drops marks on inline element atoms: keep links/marks wrapping a mention opaque.
+          if (
+            MENTION_WRAPPER_TYPES.has(child.type) &&
+            hasDescendant(child, (n) => n.type === "wikiMention")
+          ) {
+            out.push({ type: "wikiRaw", value: slice, position: child.position });
+            continue;
+          }
+        }
+        // Remaining HTML blocks/comments inside a toggle must sit inside a paragraph to match `block*`.
+        if (node.type === "wikiToggle" && child.type === "html") {
+          out.push({
+            type: "paragraph",
+            children: [child],
+            position: child.position,
+          });
+          continue;
         }
         if (child.type === "text" && child.value) {
           let last = 0;
@@ -613,7 +713,17 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
           else if (last < child.value.length) out.push({ type: "text", value: child.value.slice(last) });
           continue;
         }
-        walk(child);
+        walk(child, child.type === "wikiToggle" ? toggleDepth + 1 : toggleDepth);
+        // Keep `==...==` opaque when it wraps any inline atom (wiki_link, wiki_mention, math, image)
+        // because y-prosemirror only preserves marks on text nodes.
+        if (
+          child.type === "wikiHighlight" &&
+          slice !== null &&
+          hasDescendant(child, (n) => INLINE_ATOM_TYPES.has(n.type))
+        ) {
+          out.push({ type: "wikiRaw", value: slice, position: child.position });
+          continue;
+        }
         out.push(child);
       }
       node.children = out;
@@ -894,7 +1004,9 @@ export const wikiMarkdownPlugins: MilkdownPlugin[] = [
               spread: node.attrs.spread,
               checked: node.attrs.checked,
             });
-            state.addNode("paragraph", []);
+            const startsWithToggle =
+              node.attrs.checked == null && node.childCount > 1 && node.child(1).type.name === "toggle";
+            if (!startsWithToggle) state.addNode("paragraph", []);
             state.next(node.content.cut(first.nodeSize));
             state.closeNode();
           } else spec.toMarkdown.runner(state, node);

@@ -364,8 +364,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     () => (body === undefined ? null : { kind: "static", body }),
     [body],
   );
+  const outdatedWithUnsynced =
+    live.status === "outdated" &&
+    live.ready &&
+    (live.unsynced > 0 || live.live?.provider.hasUnsyncedChanges === true);
   const source =
-    liveSource !== null && live.ready && live.status !== "denied" && live.status !== "outdated"
+    liveSource !== null &&
+    live.ready &&
+    live.status !== "denied" &&
+    (live.status !== "outdated" || outdatedWithUnsynced)
       ? liveSource
       : staticSource;
 
@@ -602,6 +609,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     const current = schema.data ?? { defs: [], version: 0 };
     await api.setWikiProps({ workspaceId, body: { defs, parentVersion: current.version } });
     await refresh();
+  };
+
+  const copyLocalDraft = async () => {
+    const markdown = editor.current?.readMarkdown();
+    if (markdown === null || markdown === undefined) return;
+    try {
+      if (navigator.clipboard?.writeText === undefined) throw new Error("clipboard_unavailable");
+      await navigator.clipboard.writeText(markdown);
+      toast.push({ tone: "success", title: t("draft.copiedLocal") });
+    } catch {
+      toast.push({ tone: "danger", title: t("draft.copyLocalFailed") });
+    }
   };
 
   const status =
@@ -873,12 +892,23 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               role="alert"
               title={t("draft.outdatedTitle")}
               actions={
-                <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
-                  {t("draft.reload")}
-                </Button>
+                outdatedWithUnsynced ? (
+                  <>
+                    <Button size="sm" variant="primary" onClick={() => void copyLocalDraft()}>
+                      {t("draft.copyLocal")}
+                    </Button>
+                    <Button size="sm" variant="quiet" onClick={() => window.location.reload()}>
+                      {t("draft.reload")}
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
+                    {t("draft.reload")}
+                  </Button>
+                )
               }
             >
-              {t("draft.outdatedBody")}
+              {outdatedWithUnsynced ? t("draft.outdatedUnsyncedBody") : t("draft.outdatedBody")}
             </Callout>
           )}
           {live.status === "denied" && (

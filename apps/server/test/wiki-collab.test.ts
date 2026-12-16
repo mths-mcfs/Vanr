@@ -10,7 +10,7 @@ import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { pageBySlug, savePage } from "../src/wiki";
 import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
-import { YFRAGMENT } from "../src/wiki-md";
+import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
@@ -644,7 +644,7 @@ describe("the live session without a test in the origin", () => {
     a.close();
   });
 
-  test("rejects outdated or missing schemaVersion with 4414 before syncing any Yjs updates (F1)", async () => {
+  test("rejects outdated schemaVersion with 4414 and legacy unversioned tabs with 4403 before syncing (F1/S5)", async () => {
     const { workspaceId, ana, beto } = await team();
     const richBody = [
       "Hello @(vanr:person:usr_1) with ==**bold** highlight==.",
@@ -667,17 +667,21 @@ describe("the live session without a test in the origin", () => {
     await current.synced;
     expect(await current.md(richBody)).toBe(richBody);
 
-    // Outdated client (schemaVersion=1) and legacy client (no schemaVersion) are closed with 4414 immediately.
-    for (const version of [null, 1] as const) {
+    // Explicit outdated schemaVersion=1 gets 4414; legacy v1 tabs omitting schemaVersion get 4403
+    // (a terminal code the v1 web client already stops retrying on without looping).
+    for (const [version, expectedCode] of [
+      [1, 4414],
+      [null, 4403],
+    ] as const) {
       const outdated = connect(server, beto.browser, workspaceId, name, { schemaVersion: version });
       await until(() => outdated.closeCodes.length > 0);
-      expect(outdated.closeCodes[0]).toBe(4414);
+      expect(outdated.closeCodes[0]).toBe(expectedCode);
       expect(outdated.doc.getXmlFragment(YFRAGMENT).length).toBe(0);
       outdated.close();
 
-      // Raw socket also closes with 4414 without delivering any Hocuspocus message.
+      // Raw socket also closes with the expected code without delivering any Hocuspocus message.
       const raw = await rawSocket(server, beto.browser, workspaceId, version);
-      expect(await raw.closed).toBe(4414);
+      expect(await raw.closed).toBe(expectedCode);
       expect(raw.received).toEqual([]);
     }
 
@@ -685,5 +689,121 @@ describe("the live session without a test in the origin", () => {
     expect(await current.md(richBody)).toBe(richBody);
     expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
     current.close();
+  });
+
+  test("upgrades legacy v1 persisted wiki_page_docs.state once on load without attributing edits to the reader (S2)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const body = [
+      "Before ==hello world== and @(vanr:person:usr_1).",
+      "",
+      "<details><summary>Summary</summary>",
+      "",
+      "Body text.",
+      "",
+      "</details>",
+      "",
+      "After.",
+      "",
+    ].join("\n");
+
+    // Helper building a v1-style Y.Doc (wiki_raw for `==...==`, raw HTML `<details>`, plain text mention).
+    const buildV1State = (extraParagraph?: string) => {
+      const ydoc = new Y.Doc();
+      const frag = ydoc.getXmlFragment(YFRAGMENT);
+      const p1 = new Y.XmlElement("paragraph");
+      const rawMark = new Y.XmlElement("wiki_raw");
+      rawMark.setAttribute("raw", "==hello world==");
+      p1.insert(0, [new Y.XmlText("Before "), rawMark, new Y.XmlText(" and @(vanr:person:usr_1).")]);
+
+      const pOpen = new Y.XmlElement("paragraph");
+      const hOpen = new Y.XmlElement("html");
+      hOpen.setAttribute("value", "<details><summary>Summary</summary>");
+      pOpen.insert(0, [hOpen]);
+
+      const pBody = new Y.XmlElement("paragraph");
+      pBody.insert(0, [new Y.XmlText("Body text.")]);
+
+      const pClose = new Y.XmlElement("paragraph");
+      const hClose = new Y.XmlElement("html");
+      hClose.setAttribute("value", "</details>");
+      pClose.insert(0, [hClose]);
+
+      const pAfter = new Y.XmlElement("paragraph");
+      pAfter.insert(0, [new Y.XmlText("After.")]);
+
+      const blocks = [p1, pOpen, pBody, pClose, pAfter];
+      if (extraParagraph) {
+        const pExtra = new Y.XmlElement("paragraph");
+        pExtra.insert(0, [new Y.XmlText(extraParagraph)]);
+        blocks.push(pExtra);
+      }
+      frag.push(blocks);
+      const b64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return b64;
+    };
+
+    // 1. Clean v1 saved state (`dirty: false`): upgrades to v2 nodes once with 0 edits attributed to Ana.
+    const cleanPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy clean", body });
+    const cleanRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: cleanRow.id,
+      state: buildV1State(),
+      parentVersion: cleanRow.version,
+      dirty: false,
+      editors: [],
+      editedAt: null,
+      updatedAt: new Date(),
+    });
+
+    const c1 = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${cleanPage.slug}`);
+    await c1.synced;
+    const md = await wikiMarkdown();
+    const pm1 = md.fromYDoc(c1.doc);
+    expect(pm1.eq(md.parse(body))).toBe(true);
+    expect(await c1.md(body)).toBe(body);
+    const upgradedCleanRow = await docRow(cleanPage.slug, workspaceId);
+    expect(upgradedCleanRow?.dirty).toBe(false);
+    expect(upgradedCleanRow?.editors).toEqual([]);
+    c1.close();
+    await unloaded(server);
+
+    // Reopening the already-upgraded state keeps the exact persisted bytes without re-seeding.
+    const stateAfterFirst = (await docRow(cleanPage.slug, workspaceId))?.state;
+    const c2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${cleanPage.slug}`);
+    await c2.synced;
+    expect(md.fromYDoc(c2.doc).eq(md.parse(body))).toBe(true);
+    expect((await docRow(cleanPage.slug, workspaceId))?.state).toBe(stateAfterFirst);
+    c2.close();
+    await unloaded(server);
+
+    // 2. Dirty v1 draft (`dirty: true`, authored by Beto): preserves draft text and Beto's attribution.
+    const dirtyPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy dirty", body });
+    const dirtyRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyPage.slug);
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-20T12:00:00Z");
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: dirtyRow.id,
+      state: buildV1State("Unpublished draft note."),
+      parentVersion: dirtyRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+
+    const d1 = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${dirtyPage.slug}`);
+    await d1.synced;
+    const dirtyPm = md.fromYDoc(d1.doc);
+    const dirtyJson = JSON.stringify(dirtyPm.toJSON());
+    expect(dirtyJson).toContain('"type":"highlight"');
+    expect(dirtyJson).toContain('"type":"toggle"');
+    expect(dirtyJson).toContain('"type":"wiki_mention"');
+    expect(await d1.md(body)).toContain("Unpublished draft note.");
+    const upgradedDirtyRow = await docRow(dirtyPage.slug, workspaceId);
+    expect(upgradedDirtyRow?.dirty).toBe(true);
+    expect(upgradedDirtyRow?.editors).toEqual([betoActor]);
+    d1.close();
+    await unloaded(server);
   });
 });

@@ -716,4 +716,51 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
     expect(anchor.quote).toBe("important");
     expect(anchor.position).toBe(body.indexOf("important"));
   });
+
+  test("proposals inside toggle summary with Markdown escapes or HTML entities strike only the changed word (S9)", async () => {
+    for (const summaryRaw of ["test \\* Summary", "Hello &quot; Summary", "A &amp; Summary"]) {
+      const docBody = `<details><summary>${summaryRaw}</summary>\n\nBody.\n\n</details>\n\nThe end.\n`;
+      const editor = await open(
+        shared(docBody).mine,
+        asksOn(docBody, [
+          `<summary>${summaryRaw}</summary>`,
+          `<summary>${summaryRaw.replace("Summary", "XXX")}</summary>`,
+        ]),
+      );
+      expect(editor.shown()).toEqual(["change p/0"]);
+      expect(editor.struck()).toEqual(["Summary"]);
+    }
+  });
+
+  test("proposals align across highlight+mention atoms inside a toggle with zero Yjs updates (S3/S2)", async () => {
+    const docBody = [
+      "Before ==hello world==.",
+      "",
+      "<details><summary>Summary title</summary>",
+      "",
+      "Body ==@(vanr:person:usr_1)== here.",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+    const { mine } = shared(docBody);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const editor = await open(
+      mine,
+      asksOn(
+        docBody,
+        ["Before ==hello world==.", "Before ==hello updated==."],
+        ["<summary>Summary title</summary>", "<summary>Summary updated</summary>"],
+        ["Body ==@(vanr:person:usr_1)== here.", "Body ==@(vanr:person:usr_1)== revised."],
+        ["The end.", "Final line."],
+      ),
+    );
+    expect(written).toEqual([]);
+    expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2", "change p/3"]);
+    expect(editor.edited()).toEqual([]);
+    expect(editor.text.querySelector("mark.wiki-highlight")?.textContent).toBe("hello world");
+  });
 });

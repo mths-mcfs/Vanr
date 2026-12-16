@@ -233,4 +233,145 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     expect(serializeMd(doc)).toBe(md);
     expect(parseMd(serializeMd(doc)).eq(doc)).toBe(true);
   });
+
+  test("preserves HTML comments, raw HTML blocks, inner <details open>, and deep nesting past MAX_TOGGLE_DEPTH (S1/A1/A5)", () => {
+    const withHtml = [
+      "Before",
+      "",
+      "<details><summary>A</summary>",
+      "",
+      "- [x] B",
+      "",
+      "<!-- note -->",
+      "",
+      "<div>abc</div>",
+      "",
+      "</details>",
+      "",
+      "After",
+      "",
+    ].join("\n");
+    const docHtml = parseMd(withHtml);
+    expect(docHtml.childCount).toBe(3);
+    expect(docHtml.child(1).type.name).toBe("toggle");
+    expect(serializeMd(docHtml)).toBe(withHtml);
+    expect(parseMd(serializeMd(docHtml)).eq(docHtml)).toBe(true);
+
+    // Non-canonical inner `<details open>` or `<summary class="fold">` never closes the outer canonical toggle.
+    for (const innerOpen of [
+      "<details open><summary>B</summary>",
+      '<details><summary class="fold">B</summary>',
+    ]) {
+      const nested = [
+        "<details><summary>A</summary>",
+        "",
+        innerOpen,
+        "",
+        "Body",
+        "",
+        "</details>",
+        "",
+        "After inside",
+        "",
+        "</details>",
+        "",
+      ].join("\n");
+      const docNested = parseMd(nested);
+      expect(docNested.childCount).toBe(1);
+      expect(docNested.child(0).type.name).toBe("toggle");
+      expect(serializeMd(docNested)).toBe(nested);
+      expect(parseMd(serializeMd(docNested)).eq(docNested)).toBe(true);
+    }
+
+    // Nesting deeper than MAX_TOGGLE_DEPTH (16) stays structured up to 16 and keeps excess literal without loss.
+    const depth = 24;
+    const deep = `${"<details><summary>A</summary>\n\n".repeat(depth)}X\n\n${"</details>\n\n".repeat(depth)}`;
+    const docDeep = parseMd(deep);
+    let structuredDepth = 0;
+    let cur = docDeep.firstChild;
+    while (cur && cur.type.name === "toggle") {
+      structuredDepth++;
+      cur = cur.childCount > 1 ? cur.child(1) : null;
+    }
+    expect(structuredDepth).toBe(16);
+    expect(serializeMd(docDeep).trim()).toBe(deep.trim());
+  });
+
+  test("handles partial highlight removal across punctuation, bold adjacent to letters, autolinks, and linear unmatched closers (S4/S7/A4)", () => {
+    const highlightType = schema.marks.highlight!;
+    const hyphen = parseMd("==pré-pago==\n");
+    const partial = new Transform(hyphen).removeMark(1, 4, highlightType).doc;
+    const serializedPartial = serializeMd(partial);
+    expect(serializedPartial).toBe("pré==-pago==\n");
+    expect(parseMd(serializedPartial).eq(partial)).toBe(true);
+
+    const boldAdj = parseMd("**==bold==**s\n");
+    expect(serializeMd(boldAdj)).toBe("==**bold**==s\n");
+    expect(parseMd(serializeMd(boldAdj)).eq(boldAdj)).toBe(true);
+
+    for (const urlInput of [
+      "==https://example.com==\n",
+      "==https://example.com==.\n",
+      "==https://example.com/a?b=1==\n",
+    ]) {
+      const docUrl = parseMd(urlInput);
+      const hrefs: string[] = [];
+      let hasHighlight = false;
+      docUrl.descendants((node) => {
+        for (const mk of node.marks) {
+          if (mk.type.name === "link") hrefs.push(String(mk.attrs.href ?? ""));
+          if (mk.type.name === "highlight") hasHighlight = true;
+        }
+      });
+      expect(hasHighlight).toBe(true);
+      expect(hrefs.length).toBeGreaterThan(0);
+      expect(hrefs[0]?.endsWith("==")).toBe(false);
+      expect(parseMd(serializeMd(docUrl)).eq(docUrl)).toBe(true);
+    }
+
+    // Standalone URL ending in `==` (no highlight opener) keeps its `==`.
+    const standalone = parseMd("https://example.com/base64==\n");
+    const standaloneHrefs: string[] = [];
+    standalone.descendants((node) => {
+      for (const mk of node.marks)
+        if (mk.type.name === "link") standaloneHrefs.push(String(mk.attrs.href ?? ""));
+    });
+    expect(standaloneHrefs).toEqual(["https://example.com/base64=="]);
+
+    // Many unmatched closing `==` delimiters stay linear (O(N)).
+    const t0 = performance.now();
+    const unmatched = parseMd("item== ".repeat(4000));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(unmatched.childCount).toBe(1);
+  });
+
+  test("preserves atom-wrapped marks/links, toggle as first block of a list item, and Unicode summary case (S3/S6/S8)", () => {
+    for (const raw of [
+      "==[[A]]==\n",
+      "==@(vanr:person:usr_1)==\n",
+      "[@(vanr:person:usr_1)](https://example.org)\n",
+      "==a $math$ b==\n",
+      "**@(vanr:person:usr_1)**\n",
+    ]) {
+      const doc = parseMd(raw);
+      expect(serializeMd(doc)).toBe(raw);
+      expect(parseMd(serializeMd(doc)).eq(doc)).toBe(true);
+    }
+
+    // S6: toggle opening a list item stays inside the list item on round-trip.
+    const listToggle = "- <details><summary>A</summary>\n\n  B\n\n  </details>\n";
+    const docList = parseMd(listToggle);
+    expect(docList.childCount).toBe(1);
+    expect(docList.firstChild?.type.name).toBe("bullet_list");
+    expect(serializeMd(docList)).toBe(listToggle);
+    expect(parseMd(serializeMd(docList)).eq(docList)).toBe(true);
+
+    // S8: Unicode case-expanding characters like `İ` do not corrupt `<summary>`/`</summary>` offsets.
+    const istanbul = "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>\n";
+    const doc1 = parseMd(istanbul);
+    expect(doc1.firstChild?.firstChild?.textContent).toBe("İstanbul");
+    const doc2 = parseMd(serializeMd(doc1));
+    expect(doc2.firstChild?.firstChild?.textContent).toBe("İstanbul");
+    expect(doc2.eq(doc1)).toBe(true);
+  });
 });

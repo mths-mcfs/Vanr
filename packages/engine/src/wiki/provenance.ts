@@ -10,7 +10,7 @@ import type {
 import { diffLines } from "diff";
 import { matchWikiMentionAt } from "./mentions";
 import { normalizeProvenanceText, provenanceBlockHash } from "./provenance-hash";
-import { groupToggleItems } from "./toggle";
+import { groupToggleItems, MAX_TOGGLE_DEPTH } from "./toggle";
 
 export { normalizeProvenanceText, provenanceBlockHash };
 
@@ -1292,34 +1292,41 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
 }
 
 function groupTogglesInContainer(root: ContainerNode): void {
-  const work: ContainerNode[] = [root];
+  const work: { node: ContainerNode; toggleDepth: number }[] = [{ node: root, toggleDepth: 0 }];
   while (work.length > 0) {
-    const container = work.pop();
-    if (!container) break;
+    const current = work.pop();
+    if (!current) break;
+    const { node: container, toggleDepth } = current;
     const flow =
-      container.kind === "doc" ||
-      container.kind === "blockquote" ||
-      container.kind === "list_item" ||
-      container.kind === "toggle";
+      container.kind === "doc" || container.kind === "blockquote" || container.kind === "list_item";
     if (flow && container.children.some((item) => item.kind === "html_block")) {
-      container.children = groupToggleItems(container.children, {
-        htmlOf: (item) =>
-          item.kind === "html_block"
-            ? item.lines.length === 1
-              ? (item.lines[0] ?? "")
-              : item.lines.join("\n")
-            : null,
-        createToggle: (open, match, body, close) => ({
-          kind: "toggle",
-          summary: match.summary,
-          children: body,
-          startLine: open.startLine,
-          endLine: (close ?? open).endLine,
-        }),
-      });
+      container.children = groupToggleItems(
+        container.children,
+        {
+          htmlOf: (item) =>
+            item.kind === "html_block"
+              ? item.lines.length === 1
+                ? (item.lines[0] ?? "")
+                : item.lines.join("\n")
+              : null,
+          createToggle: (open, match, body, close) => ({
+            kind: "toggle",
+            summary: match.summary,
+            children: body,
+            startLine: open.startLine,
+            endLine: (close ?? open).endLine,
+          }),
+        },
+        Math.max(0, MAX_TOGGLE_DEPTH - toggleDepth),
+      );
     }
     for (const child of container.children) {
-      if (isContainer(child)) work.push(child);
+      if (isContainer(child)) {
+        work.push({
+          node: child,
+          toggleDepth: child.kind === "toggle" ? toggleDepth + 1 : toggleDepth,
+        });
+      }
     }
   }
 }
@@ -1727,9 +1734,12 @@ interface DelimToken {
   remLen: number;
   canOpen: boolean;
   canClose: boolean;
+  srcStart: number;
+  srcEnd: number;
 }
 
 type InlineToken = string | DelimToken;
+type AtomKind = "atom" | "mention";
 
 interface BracketEntry {
   tokenIdx: number;
@@ -1739,11 +1749,19 @@ interface BracketEntry {
   delimBottom: number;
 }
 
+const INLINE_TAG_RE = /(?:^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*/u;
+
 /**
- * CommonMark section 6.2 emphasis + GFM strikethrough delimiter resolution in O(N) time
+ * CommonMark section 6.2 emphasis + GFM strikethrough + wiki highlight delimiter resolution in O(N) time
  * using a doubly-linked delimiter list and per-key `openersBottom` tracking.
  */
-function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDelimIdx: number): void {
+function processEmphasis(
+  tokens: InlineToken[],
+  delimIndices: number[],
+  bottomDelimIdx: number,
+  src: string,
+  atomKinds: Map<number, AtomKind> | null,
+): void {
   const count = delimIndices.length - bottomDelimIdx;
   if (count <= 0) return;
 
@@ -1767,7 +1785,8 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
   let closerIdx = 0;
 
   while (closerIdx >= 0) {
-    const closer = tokens[delimIndices[bottomDelimIdx + closerIdx] as number];
+    const closerTokIdx = delimIndices[bottomDelimIdx + closerIdx] as number;
+    const closer = tokens[closerTokIdx];
     if (typeof closer !== "object" || closer.remLen === 0 || !closer.canClose) {
       closerIdx = next[closerIdx] as number;
       continue;
@@ -1817,15 +1836,70 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       continue;
     }
 
-    const opener = tokens[delimIndices[bottomDelimIdx + openerIdx] as number] as DelimToken;
+    const openerTokIdx = delimIndices[bottomDelimIdx + openerIdx] as number;
+    const opener = tokens[openerTokIdx] as DelimToken;
     const useDelims =
       closer.char === "~" || closer.char === "="
         ? opener.remLen
         : opener.remLen >= 2 && closer.remLen >= 2
           ? 2
           : 1;
+    const rawStart = opener.srcEnd - useDelims;
+    const rawEnd = closer.srcStart + useDelims;
     opener.remLen -= useDelims;
     closer.remLen -= useDelims;
+    opener.srcEnd -= useDelims;
+    closer.srcStart += useDelims;
+
+    // Mirror Milkdown's opaque `wiki_raw` preservation for highlights wrapping inline atoms
+    // and emphasis/strong/delete wrapping a `wiki_mention`.
+    let hasAtom = false;
+    let hasMention = false;
+    if (atomKinds !== null && atomKinds.size > 0) {
+      if (atomKinds.size < closerTokIdx - openerTokIdx) {
+        for (const [k, kind] of atomKinds) {
+          if (k > openerTokIdx && k < closerTokIdx) {
+            hasAtom = true;
+            if (kind === "mention") {
+              hasMention = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (let k = openerTokIdx + 1; k < closerTokIdx; k++) {
+          const kind = atomKinds.get(k);
+          if (kind !== undefined) {
+            hasAtom = true;
+            if (kind === "mention") {
+              hasMention = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (closer.char === "=" && !hasAtom) {
+      const innerSlice = src.slice(rawStart + 2, rawEnd - 2);
+      if (innerSlice.includes("#") && INLINE_TAG_RE.test(innerSlice)) hasAtom = true;
+    }
+    const collapseOpaque = hasMention || (closer.char === "=" && hasAtom);
+    if (collapseOpaque) {
+      if (atomKinds !== null) {
+        for (let k = openerTokIdx + 1; k < closerTokIdx; k++) atomKinds.delete(k);
+      }
+      for (let k = openerTokIdx + 1; k < closerTokIdx; k++) tokens[k] = "";
+      const rawText = src.slice(rawStart, rawEnd);
+      const nextKind: AtomKind = hasMention ? "mention" : "atom";
+      if (opener.remLen === 0 && closer.remLen === 0) {
+        tokens[openerTokIdx] = rawText;
+        tokens[closerTokIdx] = "";
+        atomKinds?.set(openerTokIdx, nextKind);
+      } else if (openerTokIdx + 1 < closerTokIdx) {
+        tokens[openerTokIdx + 1] = rawText;
+        atomKinds?.set(openerTokIdx + 1, nextKind);
+      }
+    }
 
     // Splice out all delimiters strictly between opener and closer in O(1).
     next[openerIdx] = closerIdx;
@@ -1875,6 +1949,11 @@ function extractInlineText(
   const tokens: InlineToken[] = firstSpecial > 0 ? [s.slice(0, firstSpecial)] : [];
   const delimIndices: number[] = [];
   const brackets: BracketEntry[] = [];
+  const atoms: { map: Map<number, AtomKind> | null } = { map: null };
+  const markAtom = (idx: number, kind: AtomKind) => {
+    atoms.map ??= new Map();
+    if (atoms.map.get(idx) !== "mention") atoms.map.set(idx, kind);
+  };
   let pos = firstSpecial;
 
   while (pos < n) {
@@ -1923,6 +2002,7 @@ function extractInlineText(
     if (c === 64) {
       const mention = matchWikiMentionAt(s, pos);
       if (mention !== null) {
+        markAtom(tokens.length, "mention");
         tokens.push(mention.raw);
         pos = mention.end;
         continue;
@@ -1931,6 +2011,7 @@ function extractInlineText(
     if (c === 33 || c === 36 || c === 37 || c === 91 || c === 92) {
       const atom = matchWikiInlineAtom(s, pos);
       if (atom !== null) {
+        markAtom(tokens.length, "atom");
         tokens.push(atom.text);
         pos = atom.end;
         continue;
@@ -1942,6 +2023,7 @@ function extractInlineText(
       if (pos + 1 < n) {
         const next = s.charCodeAt(pos + 1);
         if (next === 10) {
+          markAtom(tokens.length, "atom");
           tokens.push(" ");
           pos += 2;
           continue;
@@ -1974,6 +2056,8 @@ function extractInlineText(
       }
       const htmlEnd = matchInlineHtml(s, pos);
       if (htmlEnd > pos) {
+        markAtom(tokens.length, "atom");
+        tokens.push("");
         pos = htmlEnd;
         continue;
       }
@@ -2105,12 +2189,38 @@ function extractInlineText(
       }
 
       if (isRefLink) {
+        const atomMap = atoms.map;
+        if (atomMap !== null) {
+          for (let k = opener.tokenIdx; k < tokens.length; k++) atomMap.delete(k);
+        }
         tokens.length = opener.tokenIdx;
         delimIndices.length = opener.delimBottom;
+        markAtom(tokens.length, "atom");
         tokens.push(s.slice(opener.srcPos, endPos));
       } else {
-        processEmphasis(tokens, delimIndices, opener.delimBottom);
-        tokens[opener.tokenIdx] = "";
+        const atomMap = atoms.map;
+        let linkHasMention = false;
+        if (!opener.isImage && atomMap !== null && atomMap.size > 0) {
+          for (const [k, kind] of atomMap) {
+            if (k > opener.tokenIdx && k < tokens.length && kind === "mention") {
+              linkHasMention = true;
+              break;
+            }
+          }
+        }
+        if (linkHasMention) {
+          if (atomMap !== null) {
+            for (let k = opener.tokenIdx; k < tokens.length; k++) atomMap.delete(k);
+          }
+          tokens.length = opener.tokenIdx;
+          delimIndices.length = opener.delimBottom;
+          markAtom(tokens.length, "mention");
+          tokens.push(s.slice(opener.srcPos, endPos));
+        } else {
+          processEmphasis(tokens, delimIndices, opener.delimBottom, s, atoms.map);
+          tokens[opener.tokenIdx] = "";
+          if (opener.isImage) markAtom(opener.tokenIdx, "atom");
+        }
       }
 
       if (!opener.isImage) {
@@ -2132,29 +2242,42 @@ function extractInlineText(
 
       const before = classifyFlankChar(s, pos - 1, true);
       const after = classifyFlankChar(s, pos + runLen, false);
+      const prevCode = pos > 0 ? s.charCodeAt(pos - 1) : -1;
+      const nextCode = pos + runLen < n ? s.charCodeAt(pos + runLen) : -1;
 
       const leftFlanking = !after.ws && (!after.punct || before.ws || before.punct);
       const rightFlanking = !before.ws && (!before.punct || after.ws || after.punct);
+      // Micromark loosens `*`/`_` open/close adjacent to other attention markers (`~`, `=`).
+      const attnOpen = leftFlanking || nextCode === 126 || nextCode === 61;
+      const attnClose = rightFlanking || prevCode === 126 || prevCode === 61;
 
       let canOpen: boolean;
       let canClose: boolean;
       if (ch === "_") {
-        canOpen = leftFlanking && (!rightFlanking || before.punct);
-        canClose = rightFlanking && (!leftFlanking || after.punct);
+        canOpen = attnOpen && (!attnClose || before.punct);
+        canClose = attnClose && (!attnOpen || after.punct);
       } else if (ch === "~") {
         canOpen = runLen <= 2 && leftFlanking;
         canClose = runLen <= 2 && rightFlanking;
       } else if (ch === "=") {
-        canOpen = runLen === 2 && leftFlanking;
-        canClose = runLen === 2 && rightFlanking;
+        canOpen = runLen === 2 && !after.ws;
+        canClose = runLen === 2 && !before.ws;
       } else {
-        canOpen = leftFlanking;
-        canClose = rightFlanking;
+        canOpen = attnOpen;
+        canClose = attnClose;
       }
 
       if (canOpen || canClose) {
         delimIndices.push(tokens.length);
-        tokens.push({ char: ch, origLen: runLen, remLen: runLen, canOpen, canClose });
+        tokens.push({
+          char: ch,
+          origLen: runLen,
+          remLen: runLen,
+          canOpen,
+          canClose,
+          srcStart: pos,
+          srcEnd: pos + runLen,
+        });
       } else {
         tokens.push(s.slice(pos, pos + runLen));
       }
@@ -2180,7 +2303,7 @@ function extractInlineText(
     tokens.push(s.slice(textStart, pos));
   }
 
-  processEmphasis(tokens, delimIndices, 0);
+  processEmphasis(tokens, delimIndices, 0, s, atoms.map);
 
   if (tokens.length === 1) return tokens[0] as string;
   return (tokens as string[]).join("");

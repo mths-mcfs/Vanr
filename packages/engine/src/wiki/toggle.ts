@@ -25,6 +25,32 @@ export interface ToggleGroupAdapter<T> {
 const SUMMARY_OPEN = "<summary>";
 const SUMMARY_CLOSE = "</summary>";
 
+/**
+ * Maximum structured nesting depth for `<details><summary>` toggles. Deeper toggles stay literal
+ * Markdown so pathological nesting cannot overflow the Yjs/ProseMirror recursion stack.
+ */
+export const MAX_TOGGLE_DEPTH = 16;
+
+/** ASCII-only case-insensitive prefix match at `at` without shifting UTF-16 offsets (e.g. `İ`). */
+export function matchesAsciiIgnoreCase(str: string, at: number, lowerAscii: string): boolean {
+  if (at < 0 || at + lowerAscii.length > str.length) return false;
+  for (let i = 0; i < lowerAscii.length; i++) {
+    let c = str.charCodeAt(at + i);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== lowerAscii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/** ASCII-only case-insensitive search without `.toLowerCase()` length expansion (e.g. `İ` -> `i\u0307`). */
+export function indexOfAsciiIgnoreCase(str: string, lowerAscii: string, from = 0): number {
+  const end = str.length - lowerAscii.length;
+  for (let i = Math.max(0, from); i <= end; i++) {
+    if (matchesAsciiIgnoreCase(str, i, lowerAscii)) return i;
+  }
+  return -1;
+}
+
 /** Encodes toggle summary text into single-line HTML-safe text inside `<summary>...</summary>`. */
 export function encodeToggleSummary(text: string): string {
   return text.replace(/\r?\n/g, " ").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -44,7 +70,7 @@ export function decodeToggleSummary(raw: string): string {
 function matchTogglePrefix(raw: string): { match: ToggleOpenMatch; afterSummary: number } | null {
   let pos = 0;
   while (pos < raw.length && (raw.charCodeAt(pos) === 32 || raw.charCodeAt(pos) === 9)) pos++;
-  if (raw.slice(pos, pos + 9).toLowerCase() !== "<details>") return null;
+  if (!matchesAsciiIgnoreCase(raw, pos, "<details>")) return null;
   pos += 9;
 
   // Allow optional whitespace (including one line break) between `<details>` and `<summary>`.
@@ -68,12 +94,11 @@ function matchTogglePrefix(raw: string): { match: ToggleOpenMatch; afterSummary:
   }
 
   const summaryTagStart = pos;
-  if (raw.slice(pos, pos + SUMMARY_OPEN.length).toLowerCase() !== SUMMARY_OPEN) return null;
+  if (!matchesAsciiIgnoreCase(raw, pos, SUMMARY_OPEN)) return null;
   const summaryTextStart = pos + SUMMARY_OPEN.length;
 
-  // Find `</summary>` on the same line (linear scan, no regex backtracking).
-  const lower = raw.toLowerCase();
-  const closeIdx = lower.indexOf(SUMMARY_CLOSE, summaryTextStart);
+  // Find `</summary>` on the same line without `.toLowerCase()` so Unicode case folding cannot shift offsets.
+  const closeIdx = indexOfAsciiIgnoreCase(raw, SUMMARY_CLOSE, summaryTextStart);
   if (closeIdx < 0) return null;
   const rawSummary = raw.slice(summaryTextStart, closeIdx);
   if (rawSummary.includes("\n") || rawSummary.includes("\r")) return null;
@@ -99,6 +124,61 @@ function isHorizontalWsOnly(s: string, from: number): boolean {
   return true;
 }
 
+function isHtmlTagBoundary(code: number): boolean {
+  return (
+    Number.isNaN(code) ||
+    code === 62 || // '>'
+    code === 32 || // ' '
+    code === 9 || // '\t'
+    code === 10 || // '\n'
+    code === 13 || // '\r'
+    code === 12 // '\f'
+  );
+}
+
+/**
+ * Counts unmatched `</details>` closes and unmatched `<details ...>` opens inside a non-canonical
+ * HTML block while ignoring HTML comments (`<!-- ... -->`).
+ */
+function scanDetailsBalance(raw: string): { opens: number; closes: number } {
+  let opens = 0;
+  let closes = 0;
+  let i = raw.indexOf("<");
+  while (i >= 0) {
+    if (raw.startsWith("<!--", i)) {
+      const end = raw.indexOf("-->", i + 4);
+      if (end < 0) break;
+      i = raw.indexOf("<", end + 3);
+      continue;
+    }
+    if (matchesAsciiIgnoreCase(raw, i, "<details") && isHtmlTagBoundary(raw.charCodeAt(i + 8))) {
+      opens++;
+      i = raw.indexOf("<", i + 8);
+      continue;
+    }
+    if (matchesAsciiIgnoreCase(raw, i, "</details")) {
+      let j = i + 9;
+      while (
+        j < raw.length &&
+        (raw.charCodeAt(j) === 32 ||
+          raw.charCodeAt(j) === 9 ||
+          raw.charCodeAt(j) === 10 ||
+          raw.charCodeAt(j) === 13)
+      ) {
+        j++;
+      }
+      if (j < raw.length && raw.charCodeAt(j) === 62) {
+        if (opens > 0) opens--;
+        else closes++;
+        i = raw.indexOf("<", j + 1);
+        continue;
+      }
+    }
+    i = raw.indexOf("<", i + 1);
+  }
+  return { opens, closes };
+}
+
 /** Matches an opening toggle HTML block (`<details><summary>...</summary>`). */
 export function parseToggleOpenHtml(raw: string): ToggleOpenMatch | null {
   const prefix = matchTogglePrefix(raw);
@@ -116,7 +196,7 @@ export function parseToggleEmptyHtml(raw: string): ToggleOpenMatch | null {
     if (ch === 32 || ch === 9 || ch === 10 || ch === 13) pos++;
     else break;
   }
-  if (raw.slice(pos, pos + 10).toLowerCase() !== "</details>") return null;
+  if (!matchesAsciiIgnoreCase(raw, pos, "</details>")) return null;
   return isHorizontalWsOnly(raw, pos + 10) ? prefix.match : null;
 }
 
@@ -124,47 +204,101 @@ export function parseToggleEmptyHtml(raw: string): ToggleOpenMatch | null {
 export function isToggleCloseHtml(raw: string): boolean {
   let pos = 0;
   while (pos < raw.length && (raw.charCodeAt(pos) === 32 || raw.charCodeAt(pos) === 9)) pos++;
-  if (raw.slice(pos, pos + 10).toLowerCase() !== "</details>") return false;
+  if (!matchesAsciiIgnoreCase(raw, pos, "</details>")) return false;
   return isHorizontalWsOnly(raw, pos + 10);
 }
 
 /**
  * Groups matching `<details><summary>...</summary>`, inner blocks, and `</details>` sequences into
- * single toggle items in one linear pass. Supports nested toggles and leaves unclosed openers intact.
+ * single toggle items in one linear pass. Supports nested toggles up to `maxDepth`, balances inner
+ * non-canonical `<details ...>...</details>` pairs without prematurely closing an outer toggle, and
+ * leaves unclosed openers intact.
  */
-export function groupToggleItems<T>(items: readonly T[], adapter: ToggleGroupAdapter<T>): T[] {
-  const stack: { open: T; match: ToggleOpenMatch; body: T[] }[] = [];
+export function groupToggleItems<T>(
+  items: readonly T[],
+  adapter: ToggleGroupAdapter<T>,
+  maxDepth = MAX_TOGGLE_DEPTH,
+): T[] {
+  const stack: { open: T; match: ToggleOpenMatch; body: T[]; rawDepth: number }[] = [];
   const root: T[] = [];
+  let rootRawDepth = 0;
   const currentTarget = (): T[] => (stack.length > 0 ? (stack[stack.length - 1]?.body ?? root) : root);
+  const currentRawDepth = (): number =>
+    stack.length > 0 ? (stack[stack.length - 1]?.rawDepth ?? 0) : rootRawDepth;
+  const setCurrentRawDepth = (depth: number): void => {
+    const top = stack[stack.length - 1];
+    if (top) top.rawDepth = depth;
+    else rootRawDepth = depth;
+  };
 
   for (const item of items) {
     const html = adapter.htmlOf(item);
     if (html !== null) {
-      const emptyMatch = parseToggleEmptyHtml(html);
-      if (emptyMatch !== null) {
-        currentTarget().push(adapter.createToggle(item, emptyMatch, [], null));
-        continue;
-      }
-      const openMatch = parseToggleOpenHtml(html);
-      if (openMatch !== null) {
-        stack.push({ open: item, match: openMatch, body: [] });
-        continue;
-      }
-      if (stack.length > 0 && isToggleCloseHtml(html)) {
-        const frame = stack.pop();
-        if (frame) {
-          currentTarget().push(adapter.createToggle(frame.open, frame.match, frame.body, item));
+      const rawDepth = currentRawDepth();
+      if (rawDepth === 0) {
+        const emptyMatch = parseToggleEmptyHtml(html);
+        if (emptyMatch !== null) {
+          if (stack.length < maxDepth) {
+            currentTarget().push(adapter.createToggle(item, emptyMatch, [], null));
+          } else {
+            currentTarget().push(item);
+          }
+          continue;
         }
-        continue;
+        const openMatch = parseToggleOpenHtml(html);
+        if (openMatch !== null) {
+          if (stack.length < maxDepth) {
+            stack.push({ open: item, match: openMatch, body: [], rawDepth: 0 });
+          } else {
+            setCurrentRawDepth(1);
+            currentTarget().push(item);
+          }
+          continue;
+        }
+        if (stack.length > 0 && isToggleCloseHtml(html)) {
+          const frame = stack.pop();
+          if (frame) {
+            currentTarget().push(adapter.createToggle(frame.open, frame.match, frame.body, item));
+          }
+          continue;
+        }
+      } else {
+        if (isToggleCloseHtml(html)) {
+          setCurrentRawDepth(rawDepth - 1);
+          currentTarget().push(item);
+          continue;
+        }
+        if (parseToggleEmptyHtml(html) !== null) {
+          currentTarget().push(item);
+          continue;
+        }
+        if (parseToggleOpenHtml(html) !== null) {
+          setCurrentRawDepth(rawDepth + 1);
+          currentTarget().push(item);
+          continue;
+        }
       }
+
+      // Non-canonical HTML block (e.g. `<details open>`, `<summary class="fold">`, multi-line summary).
+      // Track its `<details>`/`</details>` balance so inner closes never close an outer canonical toggle.
+      const { opens, closes } = scanDetailsBalance(html);
+      if (opens > 0 || closes > 0) {
+        let nextDepth = rawDepth;
+        if (closes > 0) nextDepth = Math.max(0, nextDepth - closes);
+        if (opens > 0) nextDepth += opens;
+        setCurrentRawDepth(nextDepth);
+      }
+      currentTarget().push(item);
+      continue;
     }
     currentTarget().push(item);
   }
 
-  // Unwind any unclosed `<details>` frames in order without losing their children.
+  // Unwind any unclosed `<details>` frames in order without losing their children or overflowing spread args.
   if (stack.length > 0) {
     for (const frame of stack) {
-      root.push(frame.open, ...frame.body);
+      root.push(frame.open);
+      for (const child of frame.body) root.push(child);
     }
   }
 

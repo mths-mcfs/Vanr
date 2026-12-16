@@ -27,6 +27,7 @@ import {
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
 import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
+import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
@@ -633,7 +634,9 @@ async function build(tx: Tx, ref: { kind: IndexedKind; id: string }): Promise<Ch
         facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
       };
       // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
-      const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
+      // Strip opaque `@(vanr:<kind>:<id>)` mentions before chunking so global search and Cmd+K never leak raw IDs.
+      const searchableBody = stripWikiMentions(page.body);
+      const pieces = chunkText([{ text: searchableBody }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
       if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
       return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
     }

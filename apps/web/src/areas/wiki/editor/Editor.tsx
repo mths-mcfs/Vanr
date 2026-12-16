@@ -70,6 +70,8 @@ export type EditorHandle = {
    * arrived in the initial Yjs sync before the server flushed its draft flag).
    */
   liveDiffers: (markdown: string) => boolean;
+  /** Serializes the open document to Markdown, or null while there is no editor. */
+  readMarkdown: () => string | null;
 };
 
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
@@ -432,6 +434,14 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }
       });
       return differs;
+    },
+    readMarkdown() {
+      let markdown: string | null = null;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        markdown = ctx.get(serializerCtx)(view.state.doc);
+      });
+      return markdown;
     },
   }));
 

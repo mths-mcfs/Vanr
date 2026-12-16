@@ -13,12 +13,15 @@
 // answered with SyncStatus false and never applied, stored or relayed.
 
 import { type Document, Hocuspocus } from "@hocuspocus/server";
+import type { Node as PMNode } from "@milkdown/kit/prose/model";
 import type { ActorRef } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { extractWikiMentions } from "@vanr/engine/wiki/mentions";
 import { merge3 } from "@vanr/engine/wiki/merge";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
+import { parseToggleEmptyHtml, parseToggleOpenHtml } from "@vanr/engine/wiki/toggle";
 import { and, eq, inArray } from "drizzle-orm";
 import * as Y from "yjs";
 import type { AppDeps } from "./context";
@@ -110,6 +113,9 @@ const CLOSE = {
   tooLarge: [4413, "content-too-large"],
   outOfSync: [4412, "out-of-sync"],
   // The client's editor schema is older than the server's: reject before syncing so old nodes cannot strip new ones.
+  // Legacy v1 tabs omit `schemaVersion` and only stop retrying on 4403 (`WIKI_CLOSE.revoked`); explicit older
+  // versions know 4414 (`WIKI_CLOSE.OUTDATED_SCHEMA`) and show the reload prompt.
+  legacySchema: [4403, "outdated-schema"],
   outdatedSchema: [4414, "outdated-schema"],
   // Too much at once from one person: incoming buffer full or too many sockets on the page.
   tooMany: [4429, "too-many-messages"],
@@ -155,8 +161,8 @@ export interface CollabSocketData {
   sessionId: string;
   /** When that session expires (ms): checked against the clock on every message, without the database. */
   sessionExpiresAt: number;
-  /** Editor schema version negotiated via the `schemaVersion` query parameter (0 when missing or invalid). */
-  schemaVersion: number;
+  /** Editor schema version negotiated via `schemaVersion` (`null` when omitted by legacy tabs, `0` when malformed). */
+  schemaVersion: number | null;
   req: Request;
   peer?: Peer;
   conn?: ReturnType<Hocuspocus["handleConnection"]>;
@@ -316,9 +322,11 @@ export async function checkCollabUpgrade(
   if (!workspaceId) return fail(400, "invalid_request", "Missing workspaceId");
   const rawSchemaVersion = url.searchParams.get("schemaVersion");
   const schemaVersion =
-    rawSchemaVersion !== null && /^[1-9]\d*$/.test(rawSchemaVersion)
-      ? Number.parseInt(rawSchemaVersion, 10)
-      : 0;
+    rawSchemaVersion === null
+      ? null
+      : /^[1-9]\d*$/.test(rawSchemaVersion)
+        ? Number.parseInt(rawSchemaVersion, 10)
+        : 0;
   const session = await deps.auth.api.getSession({ headers: req.headers });
   if (isClosing()) return unavailable();
   if (!session) return fail(401, "unauthorized", "Sign in to continue");
@@ -690,34 +698,102 @@ export function createWikiCollab(
   }
 
   /**
-   * A saved state from before the live limits (content outside the editor's fragment, or past the state's
-   * cap) opens trimmed: the other shared types are emptied, which keeps the fragment's history (a tab that
-   * reconnects with it merges as usual); if that still passes the cap, the draft's text starts a new
-   * history. The draft's text stays the same either way.
+   * Checks whether a loaded ProseMirror doc may still carry legacy v1 representations of v2 syntax
+   * (`wiki_raw` for `==...==`, raw HTML `<details><summary>`, or plain-text `@(vanr:...)` outside code).
+   */
+  function mayCarryLegacySchemaNodes(doc: PMNode): boolean {
+    let found = false;
+    doc.descendants((node) => {
+      if (found) return false;
+      if (node.type.name === "code_block" || node.type.name === "fence") return false;
+      if (node.type.name === "wiki_raw" && String(node.attrs.raw ?? "").startsWith("==")) {
+        found = true;
+        return false;
+      }
+      if (node.type.name === "html") {
+        const value = String(node.attrs.value ?? "");
+        if (parseToggleOpenHtml(value) !== null || parseToggleEmptyHtml(value) !== null) {
+          found = true;
+          return false;
+        }
+      }
+      if (
+        node.isText &&
+        node.text?.includes("@(vanr:") &&
+        !node.marks.some((mark) => mark.type.name === "inlineCode")
+      ) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+    return found;
+  }
+
+  /**
+   * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
+   * types and oversized history, and upgrades legacy v1 drafts containing `==...==` raw atoms, raw
+   * `<details><summary>` HTML blocks, or plain-text `@(vanr:...)` mentions once on load without
+   * changing draft text or attributing an edit to the reader.
    */
   async function loadableState(s: Session, state: Uint8Array): Promise<Uint8Array> {
     const doc = new Y.Doc();
     try {
       Y.applyUpdate(doc, state);
-      if (state.byteLength <= LIVE_LIMITS.stateBytes && !foreignContent(doc)) return state;
-      doc.transact((tr) => {
-        for (const [key, type] of doc.share) {
-          if (key === YFRAGMENT) continue;
-          for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
-          for (const item of type._map.values()) if (!item.deleted) item.delete(tr);
+      let out = state;
+      let reseeded = false;
+      if (state.byteLength > LIVE_LIMITS.stateBytes || foreignContent(doc)) {
+        doc.transact((tr) => {
+          for (const [key, type] of doc.share) {
+            if (key === YFRAGMENT) continue;
+            for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
+            for (const item of type._map.values()) if (!item.deleted) item.delete(tr);
+          }
+        });
+        out = Y.encodeStateAsUpdate(doc);
+        if (out.byteLength > LIVE_LIMITS.stateBytes) {
+          const fresh = (await markdown()).toYDoc(await textOf(s, doc));
+          out = Y.encodeStateAsUpdate(fresh);
+          fresh.destroy();
+          reseeded = true;
         }
-      });
-      let out = Y.encodeStateAsUpdate(doc);
-      if (out.byteLength > LIVE_LIMITS.stateBytes) {
-        const fresh = (await markdown()).toYDoc(await textOf(s, doc));
-        out = Y.encodeStateAsUpdate(fresh);
-        fresh.destroy();
+        log.warn("wiki.draft_state_trimmed", {
+          pageId: s.pageId,
+          bytes: state.byteLength,
+          now: out.byteLength,
+        });
       }
-      log.warn("wiki.draft_state_trimmed", {
-        pageId: s.pageId,
-        bytes: state.byteLength,
-        now: out.byteLength,
-      });
+      if (!reseeded) {
+        const m = await markdown();
+        const current = m.fromYDoc(doc);
+        if (mayCarryLegacySchemaNodes(current)) {
+          let targetMd: string;
+          if (!s.dirty) {
+            // A clean saved state has no edits over `baseBody`, so re-seeding from `baseBody` upgrades
+            // highlights, toggles, and unescaped mentions while preserving intentional `\@(vanr:...)` escapes.
+            targetMd = s.baseBody;
+          } else {
+            targetMd = m.serializePreserving(current, s.baseBody);
+            // Restore unescaped mentions from `baseBody` that v1 stored as plain text (which v2's serializer escapes).
+            const baseMentions = new Set(extractWikiMentions(s.baseBody).map((item) => item.raw));
+            for (const raw of baseMentions) {
+              if (targetMd.includes(`\\${raw}`)) targetMd = targetMd.replaceAll(`\\${raw}`, raw);
+            }
+          }
+          const upgraded = m.toYDoc(targetMd);
+          try {
+            if (!m.fromYDoc(upgraded).eq(current)) {
+              out = Y.encodeStateAsUpdate(upgraded);
+              log.info("wiki.draft_state_upgraded", {
+                pageId: s.pageId,
+                schemaVersion: WIKI_EDITOR_SCHEMA_VERSION,
+              });
+            }
+          } finally {
+            upgraded.destroy();
+          }
+        }
+      }
       return out;
     } finally {
       doc.destroy();
@@ -1014,8 +1090,9 @@ export function createWikiCollab(
     maxDebounce: 10_000,
     quiet: true,
     onAuthenticate: track(async ({ documentName, context, connectionConfig }) => {
-      if (context.peer.data.schemaVersion < WIKI_EDITOR_SCHEMA_VERSION) {
-        context.peer.close(CLOSE.outdatedSchema);
+      const schemaReject = schemaClose(context.peer.data.schemaVersion);
+      if (schemaReject) {
+        context.peer.close(schemaReject);
         throw new Error("outdated_schema");
       }
       const [kind, workspaceId, slug, ...rest] = documentName.split("/");
@@ -1612,6 +1689,14 @@ export function createWikiCollab(
     },
   };
 
+  /** Close code for an outdated or legacy-unversioned client, or `null` when compatible. */
+  const schemaClose = (version: number | null): readonly [number, string] | null =>
+    version === null
+      ? CLOSE.legacySchema
+      : version < WIKI_EDITOR_SCHEMA_VERSION
+        ? CLOSE.outdatedSchema
+        : null;
+
   /** The person's open sockets, all pages. */
   const socketsOf = (userId: string) =>
     [...peers].filter((p) => !p.closed && p.data.userId === userId).length;
@@ -1619,7 +1704,8 @@ export function createWikiCollab(
   const socket = {
     open(ws: Bun.ServerWebSocket<CollabSocketData>) {
       if (closing) return ws.close(...CLOSE.revoked);
-      if (ws.data.schemaVersion < WIKI_EDITOR_SCHEMA_VERSION) return ws.close(...CLOSE.outdatedSchema);
+      const schemaReject = schemaClose(ws.data.schemaVersion);
+      if (schemaReject) return ws.close(...schemaReject);
       // Upgrades checked at the same time can all pass the cap at the upgrade; the extra ones close here.
       if (socketsOf(ws.data.userId) >= LIVE_LIMITS.connectionsPerPerson) return ws.close(...CLOSE.tooMany);
       const peer = new Peer(ws.data, ws, { verdict, deliver });

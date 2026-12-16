@@ -160,8 +160,12 @@ export function useLive(
       },
       onClose: ({ event }) => {
         if (event.code === WIKI_CLOSE.sessionEnded) gate.ended();
+        else if (
+          event.code === WIKI_CLOSE.OUTDATED_SCHEMA ||
+          (event.code === WIKI_CLOSE.revoked && event.reason === "outdated-schema")
+        )
+          outdated();
         else if (event.code === WIKI_CLOSE.revoked) deny();
-        else if (event.code === WIKI_CLOSE.OUTDATED_SCHEMA) outdated();
         else if (event.code === WIKI_CLOSE.readOnly) {
           // Locked while open: write nothing until the reconnect says which scope this person has now.
           setReadOnly(true);

@@ -625,6 +625,29 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     expect(swappedMention[0]?.textHash).not.toBe(v2Blocks[0]?.textHash);
     const renamedSummary = assertMatchesMilkdown(v2Doc.replace("Release Steps", "Deploy Steps"));
     expect(renamedSummary[1]?.textHash).not.toBe(v2Blocks[1]?.textHash);
+
+    // Round 2 parity checks: A1 non-canonical nested details, A5 depth cap, S3 atom marks, S4/S7 highlights, S8 Turkish İ.
+    for (const sample of [
+      [
+        "<details><summary>A</summary>",
+        "",
+        "<details open><summary>B</summary>",
+        "",
+        "Body",
+        "",
+        "</details>",
+        "",
+        "After inside",
+        "",
+        "</details>",
+      ].join("\n"),
+      "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>",
+      "==[[A]]==\n\n==@(vanr:person:usr_1)==\n\n[@(vanr:person:usr_1)](https://example.org)\n\n==a $math$ b==",
+      "**==bold==**s\n\n==**bold**==s\n\npré==-pago==\n\n==https://example.com==\n\n==https://example.com==.",
+      `${"<details><summary>A</summary>\n\n".repeat(20)}X\n\n${"</details>\n\n".repeat(20)}`,
+    ]) {
+      assertMatchesMilkdown(sample);
+    }
   });
 
   test("stays linear on adversarial emphasis and link reference definition inputs", () => {

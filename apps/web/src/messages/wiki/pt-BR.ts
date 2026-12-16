@@ -171,6 +171,12 @@ export default {
   "draft.outdatedTitle": "Há uma versão mais nova do editor",
   "draft.outdatedBody":
     "Recarregue esta página para continuar editando no formato mais recente do documento.",
+  "draft.outdatedUnsyncedBody":
+    "Há edições locais que ainda não foram enviadas. Copie o rascunho antes de recarregar para não perdê-las.",
+  "draft.copyLocal": "Copiar rascunho local",
+  "draft.copiedLocal": "Rascunho local copiado.",
+  "draft.copyLocalFailed":
+    "Não foi possível copiar automaticamente. Selecione o texto abaixo e copie antes de recarregar.",
   "draft.reload": "Recarregar página",
   "draft.publish": "Publicar",
   "draft.publishedToast": "Publicada como versão {version}.",
