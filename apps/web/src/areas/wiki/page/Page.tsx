@@ -31,7 +31,6 @@ import {
   Info,
   Lock,
   LockOpen,
-  MessageSquarePlus,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -159,7 +158,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // Restricted by this person, the page is on its way to its new address: the old one answering
   // "not found" meanwhile is expected, not a loss.
   const [moving, setMoving] = useState(false);
-  const [picked, setPicked] = useState<Picked | null>(null);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
   const [syncedDirty, setSyncedDirty] = useState(false);
@@ -211,21 +209,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [openAbout],
   );
-  /** Where the selection's tool stands, by the passage, in the reading column. */
-  const [pickedAt, setPickedAt] = useState<{ top: number; left: number } | null>(null);
-  const onPick = useCallback((next: Picked | null) => {
-    setPicked(next);
-    // The editor can still hold a selection the window gave up, as after a click outside it.
-    const selection = next === null ? null : window.getSelection();
-    const range = selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-    const box = sheet.current?.getBoundingClientRect();
-    const rect = range?.getBoundingClientRect();
-    setPickedAt(
-      rect === undefined || box === undefined
-        ? null
-        : { top: rect.top - box.top - 40, left: Math.max(0, rect.left - box.left) },
-    );
-  }, []);
   /** The `?at=` heading the live editor reached: a new one in the address is sought again. */
   const reachedAnchor = useRef<string | null>(null);
   // Not found or not readable any more (a restriction, a trash): what was read of it before leaves the
@@ -911,16 +894,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       onPromote={() => openAbout("promotion")}
     />
   );
-  const comment = () => {
-    if (picked === null) return;
+  const comment = (selected: Picked) => {
     // A comment holds to the published text. A passage written since isn't there yet (nor should it hold
     // to the same words elsewhere), and one across Markdown marks (bold, a link) has no exact place in it:
     // the person is told instead of making an orphan. Unpublished changes make the editor's text differ
     // from the published one: the passage is sought in the published text read the editor's way, so
     // formatting nearby is no difference.
     const published = dirty ? editor.current?.textOf(p.body) : undefined;
-    const found = anchorFor(p.body, picked);
-    if (dirty && (published == null || !inPublished(published, picked)))
+    const found = anchorFor(p.body, selected);
+    if (dirty && (published == null || !inPublished(published, selected)))
       setFailure(new Error(t("comments.publishFirst")));
     else if (found.position === undefined) setFailure(new Error(t("comments.cantAnchor")));
     else {
@@ -1297,7 +1279,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                       editable={canWrite}
                     />
                   )}
-                  onPick={onPick}
+                  onComment={comment}
                   onReady={onEditorReady}
                 />
               )
@@ -1325,21 +1307,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   });
                 }}
               />
-            )}
-            {picked !== null && pickedAt !== null && (
-              // The selection's one tool, on the raised surface by the passage.
-              <div className="wiki-selection" style={pickedAt}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<Icon icon={MessageSquarePlus} />}
-                  // The passage stays selected while the button is pressed.
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={comment}
-                >
-                  {t("comments.onSelection")}
-                </Button>
-              </div>
             )}
           </article>
         </Screen>
