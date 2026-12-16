@@ -7,7 +7,7 @@ import { schema } from "@vanr/engine/db";
 import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wiki/frontmatter";
 import { bodyTags } from "@vanr/engine/wiki/links";
 import { frontmatterToProps, propsToFrontmatter } from "@vanr/engine/wiki/props-vault";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { Unzip, UnzipInflate, Zip, ZipDeflate } from "fflate";
 import type { AppDeps } from "./context";
 import { createFile, MAX_UPLOAD_BYTES } from "./drive";
@@ -341,36 +341,64 @@ export async function importVault(
         file: { bytes: file.bytes, fileName: name.slice(0, 255), contentType: contentTypeOf(name) },
         inTx: async (tx, row) => {
           await requireWriter(tx, input.workspaceId, input.author);
-          const [existingAttachment] = await tx
-            .select({ fileId: wikiAttachments.fileId })
-            .from(wikiAttachments)
-            .where(
-              and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
-            )
-            .for("update");
-          if (existingAttachment) {
-            const [existingFile] = await tx
-              .select({ deletedAt: files.deletedAt })
-              .from(files)
-              .where(and(eq(files.id, existingAttachment.fileId), eq(files.workspaceId, input.workspaceId)))
-              .for("share");
+          // Lock `files` (`FOR SHARE`) before `wiki_attachments` (`FOR UPDATE`) to match `purgeTrash`
+          // (`DELETE FROM files` -> `ON DELETE CASCADE` on `wiki_attachments`) and prevent deadlocks.
+          for (;;) {
+            const [peek] = await tx
+              .select({ fileId: wikiAttachments.fileId })
+              .from(wikiAttachments)
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              );
+            let existingFile: { deletedAt: Date | null } | undefined;
+            if (peek) {
+              [existingFile] = await tx
+                .select({ deletedAt: files.deletedAt })
+                .from(files)
+                .where(and(eq(files.id, peek.fileId), eq(files.workspaceId, input.workspaceId)))
+                .for("share");
+            }
+            await tx.execute(sql`savepoint wiki_att_lock`);
+            const [locked] = await tx
+              .select({ fileId: wikiAttachments.fileId })
+              .from(wikiAttachments)
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              )
+              .for("update");
+            if (!locked) {
+              await tx.execute(sql`release savepoint wiki_att_lock`);
+              const inserted = await tx
+                .insert(wikiAttachments)
+                .values({
+                  workspaceId: input.workspaceId,
+                  path,
+                  pathKey,
+                  fileId: row.id,
+                  createdAt: deps.now(),
+                })
+                .onConflictDoNothing({ target: [wikiAttachments.workspaceId, wikiAttachments.pathKey] })
+                .returning({ fileId: wikiAttachments.fileId });
+              if (inserted.length > 0) break;
+              continue;
+            }
+            if (!peek || locked.fileId !== peek.fileId) {
+              await tx.execute(sql`rollback to savepoint wiki_att_lock`);
+              await tx.execute(sql`release savepoint wiki_att_lock`);
+              continue;
+            }
+            await tx.execute(sql`release savepoint wiki_att_lock`);
             if (existingFile && existingFile.deletedAt === null) {
               throw new AttachmentPathOccupied();
             }
+            await tx
+              .update(wikiAttachments)
+              .set({ path, fileId: row.id, createdAt: deps.now() })
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              );
+            break;
           }
-          await tx
-            .insert(wikiAttachments)
-            .values({
-              workspaceId: input.workspaceId,
-              path,
-              pathKey,
-              fileId: row.id,
-              createdAt: deps.now(),
-            })
-            .onConflictDoUpdate({
-              target: [wikiAttachments.workspaceId, wikiAttachments.pathKey],
-              set: { path, fileId: row.id, createdAt: deps.now() },
-            });
         },
       });
     } catch (err) {

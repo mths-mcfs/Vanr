@@ -10,7 +10,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import * as Y from "yjs";
 import { channelInWorkspace } from "../src/channels";
-import { createFile } from "../src/drive";
+import { createFile, purgeTrash } from "../src/drive";
 import { HttpError } from "../src/http";
 import { postMessage } from "../src/messages";
 import { reindex } from "../src/search-index";
@@ -1923,6 +1923,99 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect((await applying).status).toBe(200);
       expect((await movingHigh).parentId).toBe(low.id);
       expect((await ana.api.wiki.getWikiPage(workspaceId, low.slug)).body).toBe("Template body");
+      pageLock.row = originalRow;
+
+      // 4. Cross-workspace parentId never locks the foreign row (A3): editing a page in workspace B
+      // completes immediately while a move in workspace A targeting it (with foreign.id < local.id) is paused.
+      const otherWs = (await seedWorkspace(pg, ana, "Postgres Move Foreign")).workspaceId;
+      const inWs1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Cross A", body: "a" });
+      const inWs2 = await ana.api.wiki.createWikiPage(otherWs, { title: "Cross B", body: "b" });
+      const [wsA, localPage, wsB, foreignPage] =
+        (inWs1.id as string) > (inWs2.id as string)
+          ? ([workspaceId, inWs1, otherWs, inWs2] as const)
+          : ([otherWs, inWs2, workspaceId, inWs1] as const);
+      const foreignHold = holdFirstRead(originalRow);
+      pageLock.row = foreignHold.row;
+      const badMove = ana.api.wiki.moveWikiPage(wsA, localPage.slug, { parentId: foreignPage.id }).then(
+        () => 200,
+        (e: { status?: number }) => e.status ?? 0,
+      );
+      await foreignHold.reached;
+      const editedForeign = await ana.api.wiki.replaceWikiPage(wsB, foreignPage.slug, {
+        body: "edited while cross-ws move paused",
+        parentVersion: 1,
+      });
+      expect(editedForeign.version).toBe(2);
+      foreignHold.release();
+      expect(await badMove).toBe(404);
+      pageLock.row = originalRow;
+
+      // 5. Interleave importVault with expired trashed attachment purge (S3): files -> wiki_attachments
+      // lock order completes with 0 deadlocks in both forced interleaving and parallel purgeTrash.
+      const past = new Date(pg.deps.now().getTime() - 1000);
+      const seedExpired = async (fileName: string) => {
+        const created = (
+          await createFile(pg.deps, {
+            workspaceId,
+            title: fileName,
+            author: { type: "person", id: ana.user.id },
+            file: { bytes: PNG, fileName, contentType: "image/png" },
+          })
+        ).row;
+        await pg.deps.db.insert(schema.wikiAttachments).values({
+          workspaceId,
+          path: fileName,
+          pathKey: fileName.toLowerCase(),
+          fileId: created.id,
+          createdAt: past,
+        });
+        await pg.deps.db
+          .update(schema.files)
+          .set({ deletedAt: past, expungeAt: past })
+          .where(eq(schema.files.id, created.id));
+        return created.id;
+      };
+
+      const forcedId = await seedExpired("forced-purge.png");
+      let fileLocked!: () => void;
+      const fileLockedP = new Promise<void>((r) => {
+        fileLocked = r;
+      });
+      let proceedDelete!: () => void;
+      const proceedDeleteP = new Promise<void>((r) => {
+        proceedDelete = r;
+      });
+      const purgingTx = pg.deps.db.transaction(async (tx) => {
+        await tx
+          .select({ id: schema.files.id })
+          .from(schema.files)
+          .where(eq(schema.files.id, forcedId))
+          .for("update");
+        fileLocked();
+        await proceedDeleteP;
+        await tx.delete(schema.files).where(eq(schema.files.id, forcedId));
+      });
+      await fileLockedP;
+      const importingForced = ana.api.wiki.importWikiVault(workspaceId, {
+        file: new Blob([zipSync({ "forced-purge.png": PNG })]),
+        fileName: "forced.zip",
+      });
+      await waitingForLock(pg, "importVault never waited on files FOR SHARE before locking wiki_attachments");
+      proceedDelete();
+      await purgingTx;
+      expect((await importingForced).attachments).toBe(1);
+
+      const batchNames = ["race-0.png", "race-1.png", "race-2.png", "race-3.png"];
+      for (const name of batchNames) await seedExpired(name);
+      const [impRes, purgedCount] = await Promise.all([
+        ana.api.wiki.importWikiVault(workspaceId, {
+          file: new Blob([zipSync(Object.fromEntries(batchNames.map((n) => [n, PNG])))]),
+          fileName: "race.zip",
+        }),
+        purgeTrash(pg.deps),
+      ]);
+      expect(impRes.attachments).toBe(batchNames.length);
+      expect(purgedCount).toBe(batchNames.length);
     } finally {
       pageLock.row = originalRow;
       await pg.stop();

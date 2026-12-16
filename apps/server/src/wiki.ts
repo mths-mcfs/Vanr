@@ -1846,6 +1846,7 @@ export async function movePage(
         sql`select pg_advisory_xact_lock(hashtext('wiki_move'), hashtext(${row.workspaceId}))`,
       );
     }
+    const viewer = opts?.viewer ?? viewerOfAuthor(row.workspaceId, author);
     const parentIdToLock =
       input.parentId !== undefined && input.parentId !== null && input.parentId !== row.id
         ? input.parentId
@@ -1856,13 +1857,17 @@ export async function movePage(
       const [p] = await tx
         .select({
           id: knowledgePages.id,
-          workspaceId: knowledgePages.workspaceId,
           parentId: knowledgePages.parentId,
-          deletedAt: knowledgePages.deletedAt,
-          access: knowledgePages.access,
         })
         .from(knowledgePages)
-        .where(eq(knowledgePages.id, parentIdToLock))
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, row.workspaceId),
+            eq(knowledgePages.id, parentIdToLock),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(viewer),
+          ),
+        )
         .for("share");
       return p ?? null;
     };
@@ -1876,7 +1881,6 @@ export async function movePage(
     }
     const page = lockedPage;
     await unlockedFor(author)(tx, page);
-    const viewer = opts?.viewer ?? viewerOfAuthor(page.workspaceId, author);
     if (viewer.agentId && !(await canReadPage(tx, viewer, page))) {
       throw notFound("Page not found");
     }
@@ -1889,12 +1893,7 @@ export async function movePage(
           "A page cannot be moved inside itself or its descendants",
         );
       }
-      if (
-        !lockedParent ||
-        lockedParent.workspaceId !== page.workspaceId ||
-        lockedParent.deletedAt !== null ||
-        !(await canReadPage(tx, viewer, lockedParent))
-      ) {
+      if (!lockedParent) {
         throw notFound("Parent page not found");
       }
 
