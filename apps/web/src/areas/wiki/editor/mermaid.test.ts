@@ -1,9 +1,10 @@
 // What a diagram's text may not do, and how its block shows the drawing, the code and what went wrong.
 // The drawing itself needs a browser's layout: e2e/wiki.e2e.ts checks it.
 import { afterEach, describe, expect, test } from "bun:test";
-import { defaultValueCtx, Editor, rootCtx } from "@milkdown/kit/core";
+import { defaultValueCtx, Editor, editorViewCtx, rootCtx } from "@milkdown/kit/core";
 import { waitFor } from "@testing-library/react";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { codeBlocks } from "./code-block.ts";
 import { checkedDrawing, type Drawing, diagrams, drawDiagram, loadsOutside } from "./mermaid.ts";
 
 const AT = "https://attacker.example/p";
@@ -124,5 +125,70 @@ describe("the block of a diagram", () => {
     const root = await open("js", "let a;", () => Promise.reject(new Error("not a diagram")));
     expect(root.querySelector("pre")?.dataset.language).toBe("js");
     expect(root.querySelector(".wiki-diagram") === null).toBe(true);
+  });
+
+  test("unified codeBlocks dispatcher delegates mermaid, supports custom extensions, and transitions cleanly", async () => {
+    const codeText = {
+      languageLabel: "Code language",
+      plain: "Plain text",
+      diff: "Diff",
+      mermaid: "Mermaid diagram",
+      copy: "Copy",
+      copied: "Copied",
+      copyFailed: "Couldn't copy",
+      copyLabel: "Copy code",
+      copiedLabel: "Code copied",
+    };
+    const root = document.body.appendChild(document.createElement("div"));
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, "```ts\nconst x = 1;\n```\n\n```base\nview: table\n```\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(
+        codeBlocks({
+          code: () => codeText,
+          diagram: () => text,
+          drawDiagram: async () => ({
+            kind: "drawn",
+            svg: document.createElementNS("http://www.w3.org/2000/svg", "svg"),
+          }),
+          extensions: {
+            base: () => {
+              const dom = document.createElement("div");
+              dom.className = "wiki-base-embed";
+              const contentDOM = dom.appendChild(document.createElement("code"));
+              return { dom, contentDOM };
+            },
+          },
+        }),
+      )
+      .create();
+    close = async () => {
+      await editor.destroy();
+      root.remove();
+    };
+
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(1);
+    expect(root.querySelectorAll(".wiki-base-embed")).toHaveLength(1);
+    expect(root.querySelectorAll(".wiki-diagram")).toHaveLength(0);
+
+    // Transition the first block from `ts` -> `mermaid` -> `python`: no orphan DOM remains.
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setNodeMarkup(0, undefined, { language: "mermaid" }));
+    });
+    await waitFor(() => expect(root.querySelectorAll(".wiki-diagram [role=img] svg")).toHaveLength(1));
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(0);
+
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setNodeMarkup(0, undefined, { language: "python" }));
+    });
+    expect(root.querySelectorAll(".wiki-diagram")).toHaveLength(0);
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(1);
+    expect(root.querySelector<HTMLElement>(".wiki-code")?.dataset.lang).toBe("python");
   });
 });

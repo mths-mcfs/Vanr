@@ -317,10 +317,21 @@ class Diagram implements NodeView {
   }
 }
 
+/** Creates the Mermaid diagram NodeView for a `code_block` with `language === "mermaid"`. */
+export function createDiagramView(
+  node: Node,
+  view: EditorView,
+  getPos: () => number | undefined,
+  text: () => DiagramText,
+  draw = drawDiagram,
+): NodeView {
+  return new Diagram(node, view, getPos, text, draw);
+}
+
 /** Every code block is the schema's own, but a `mermaid` one, which shows its diagram. */
 export const diagrams = (text: () => DiagramText, draw = drawDiagram) =>
   $view(codeBlockSchema.node, () => (node, view, getPos) => {
-    if (node.attrs.language === "mermaid") return new Diagram(node, view, getPos, text, draw);
+    if (node.attrs.language === "mermaid") return createDiagramView(node, view, getPos, text, draw);
     const dom = document.createElement("pre");
     if (node.attrs.language !== "") dom.dataset.language = node.attrs.language;
     const contentDOM = dom.appendChild(document.createElement("code"));

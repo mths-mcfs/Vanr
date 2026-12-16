@@ -1,7 +1,6 @@
-// The items of the editor's `/` menu: turn the block into a paragraph, a heading, a list, a task, a
-// quote, a callout, code, a diagram, a table or a divider. In a table, where none of those fit, they change
-// the cursor's row and column: what the table's own controls do for the pointer. The search reads the label
-// and keywords in English and Portuguese, without accents.
+// The items of the editor's `/` menu, grouped by category (basic text, lists, rich blocks,
+// tables & diagrams; and table controls when the cursor is inside a table). Search reads the
+// localized label, optional description, and English + Portuguese keywords without accents.
 import { type CmdKey, commandsCtx, editorViewCtx } from "@milkdown/kit/core";
 import type { Ctx } from "@milkdown/kit/ctx";
 import {
@@ -22,18 +21,22 @@ import {
 } from "@milkdown/kit/preset/gfm";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { deleteColumn, deleteRow, deleteTable, selectedRect } from "@milkdown/kit/prose/tables";
-import { wikiRawNode } from "@vanr/engine/wiki/milkdown";
+import { toggleNode, toggleSummaryNode, wikiRawNode } from "@vanr/engine/wiki/milkdown";
 import {
+  AlertTriangle,
   AlignCenter,
   AlignLeft,
   AlignRight,
   BetweenHorizontalStart,
   BetweenVerticalStart,
+  ChevronRight,
   Code,
+  FileText,
   Heading1,
   Heading2,
   Heading3,
   Info,
+  Lightbulb,
   List,
   ListChecks,
   ListOrdered,
@@ -45,6 +48,7 @@ import {
   Trash2,
   Workflow,
 } from "lucide-react";
+import { type CalloutKind, calloutOfBlockquote } from "./callout.ts";
 
 export type SlashId =
   | "text"
@@ -56,6 +60,10 @@ export type SlashId =
   | "task"
   | "quote"
   | "callout"
+  | "calloutTip"
+  | "calloutWarning"
+  | "calloutNote"
+  | "toggle"
   | "code"
   | "diagram"
   | "table"
@@ -68,11 +76,16 @@ export type SlashId =
   | "deleteRow"
   | "deleteCol";
 
+export type SlashCategory = "basic" | "lists" | "blocks" | "media" | "table";
+
+export const SLASH_CATEGORIES: readonly SlashCategory[] = ["basic", "lists", "blocks", "media", "table"];
+
 /** Where the cursor is: in a table, its first row can't be deleted, since Markdown has no table without it. */
 export type SlashPlace = "text" | "tableHead" | "tableBody";
 
 export type SlashItem = {
   id: SlashId;
+  category: SlashCategory;
   icon: LucideIcon;
   keywords: readonly string[];
   run: (ctx: Ctx) => void;
@@ -96,17 +109,67 @@ function taskList(ctx: Ctx) {
   }
 }
 
-/** A callout: a quote that starts with `[!note]`. */
-function callout(ctx: Ctx) {
-  call(ctx, wrapInBlockquoteCommand.key);
+/** A callout: a blockquote whose first paragraph starts with `[!<kind>]`. */
+const insertCallout = (kind: CalloutKind) => (ctx: Ctx) => {
   const view = ctx.get(editorViewCtx);
-  const { from } = view.state.selection;
-  view.dispatch(
-    view.state.tr.insert(from, [
-      wikiRawNode.type(ctx).create({ raw: "[!note]" }),
-      view.state.schema.text(" "),
-    ]),
-  );
+  const { $from } = view.state.selection;
+
+  // If already inside a callout blockquote, update its marker in place instead of double-wrapping.
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const ancestor = $from.node(depth);
+    if (ancestor.type.name === "blockquote") {
+      const existing = calloutOfBlockquote(ancestor);
+      if (existing !== null) {
+        const rawPos = $from.before(depth) + existing.rawOffset;
+        view.dispatch(view.state.tr.setNodeMarkup(rawPos, undefined, { raw: `[!${kind}]${existing.fold}` }));
+        return;
+      }
+      break;
+    }
+  }
+
+  call(ctx, wrapInBlockquoteCommand.key);
+  const updated = ctx.get(editorViewCtx);
+  const sel = updated.state.selection.$from;
+  const paraStart = sel.start();
+  const tr = updated.state.tr.insert(paraStart, [
+    wikiRawNode.type(ctx).create({ raw: `[!${kind}]` }),
+    updated.state.schema.text(" "),
+  ]);
+  // Leave the caret right after `[!kind] ` so the user can type immediately.
+  const caret = Math.min(tr.doc.content.size, paraStart + 2);
+  updated.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret)));
+};
+
+/** A toggle: `<details><summary>...</summary>\n\n...\n\n</details>`, with caret ready in the summary. */
+function insertToggle(ctx: Ctx) {
+  const view = ctx.get(editorViewCtx);
+  const { state } = view;
+  const { $from } = state.selection;
+  const toggleType = toggleNode.type(ctx);
+  const summaryType = toggleSummaryNode.type(ctx);
+  const paragraphType = state.schema.nodes.paragraph;
+  if (paragraphType === undefined) return;
+
+  // Find the nearest replaceable block ancestor (skipping `toggle_summary` itself).
+  for (let depth = $from.depth; depth >= 1; depth--) {
+    const node = $from.node(depth);
+    if (node.type.name === "toggle_summary") continue;
+    const parent = $from.node(depth - 1);
+    const index = $from.index(depth - 1);
+    if (!parent.canReplaceWith(index, index + 1, toggleType)) continue;
+    const from = $from.before(depth);
+    const to = $from.after(depth);
+    const existingText = node.isTextblock ? node.textContent : "";
+    const summary = summaryType.create(null, existingText !== "" ? [state.schema.text(existingText)] : []);
+    const body = paragraphType.create();
+    const created = toggleType.create(null, [summary, body]);
+    const tr = state.tr.replaceWith(from, to, created);
+    // Position inside `toggle_summary` (+1 into toggle, +1 into summary, +existingText.length).
+    const caret = from + 2 + existingText.length;
+    view.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret)).scrollIntoView());
+    return;
+  }
 }
 
 /** Aligns the cursor's whole column, as Markdown keeps it, and leaves the cursor where it was. */
@@ -121,36 +184,42 @@ const align = (to: "left" | "center" | "right") => (ctx: Ctx) => {
 const TABLE_ITEMS: readonly SlashItem[] = [
   {
     id: "rowBelow",
+    category: "table",
     icon: BetweenHorizontalStart,
     keywords: ["row", "add", "linha", "adicionar"],
     run: (ctx) => call(ctx, addRowAfterCommand.key),
   },
   {
     id: "colRight",
+    category: "table",
     icon: BetweenVerticalStart,
     keywords: ["column", "add", "coluna", "adicionar"],
     run: (ctx) => call(ctx, addColAfterCommand.key),
   },
   {
     id: "alignLeft",
+    category: "table",
     icon: AlignLeft,
     keywords: ["align", "left", "alinhar", "esquerda"],
     run: align("left"),
   },
   {
     id: "alignCenter",
+    category: "table",
     icon: AlignCenter,
     keywords: ["align", "center", "alinhar", "centralizar"],
     run: align("center"),
   },
   {
     id: "alignRight",
+    category: "table",
     icon: AlignRight,
     keywords: ["align", "right", "alinhar", "direita"],
     run: align("right"),
   },
   {
     id: "deleteRow",
+    category: "table",
     icon: Trash2,
     keywords: ["delete", "row", "apagar", "linha"],
     run: (ctx) => {
@@ -160,6 +229,7 @@ const TABLE_ITEMS: readonly SlashItem[] = [
   },
   {
     id: "deleteCol",
+    category: "table",
     icon: Trash2,
     keywords: ["delete", "column", "apagar", "coluna"],
     run: (ctx) => {
@@ -170,74 +240,130 @@ const TABLE_ITEMS: readonly SlashItem[] = [
   },
 ];
 
+// Ordered by `SLASH_CATEGORIES` so the flat keyboard-navigation list matches the visual groups.
 const TEXT_ITEMS: readonly SlashItem[] = [
+  // Basic / Text
   {
     id: "text",
+    category: "basic",
     icon: Pilcrow,
-    keywords: ["text", "paragraph", "texto", "paragrafo"],
+    keywords: ["text", "paragraph", "p", "texto", "paragrafo"],
     run: (ctx) => call(ctx, turnIntoTextCommand.key),
   },
   {
     id: "h1",
+    category: "basic",
     icon: Heading1,
-    keywords: ["heading", "titulo", "h1"],
+    keywords: ["heading", "title", "h1", "titulo", "cabecalho"],
     run: (ctx) => call(ctx, wrapInHeadingCommand.key, 1),
   },
   {
     id: "h2",
+    category: "basic",
     icon: Heading2,
-    keywords: ["heading", "titulo", "h2"],
+    keywords: ["heading", "subtitle", "h2", "titulo", "subtitulo"],
     run: (ctx) => call(ctx, wrapInHeadingCommand.key, 2),
   },
   {
     id: "h3",
+    category: "basic",
     icon: Heading3,
-    keywords: ["heading", "titulo", "h3"],
+    keywords: ["heading", "h3", "titulo", "secao"],
     run: (ctx) => call(ctx, wrapInHeadingCommand.key, 3),
   },
   {
+    id: "quote",
+    category: "basic",
+    icon: Quote,
+    keywords: ["quote", "blockquote", "citacao"],
+    run: (ctx) => call(ctx, wrapInBlockquoteCommand.key),
+  },
+  {
+    id: "divider",
+    category: "basic",
+    icon: Minus,
+    keywords: ["divider", "hr", "rule", "separator", "divisor", "divisoria", "linha"],
+    run: (ctx) => call(ctx, insertHrCommand.key),
+  },
+  // Lists
+  {
     id: "bullet",
+    category: "lists",
     icon: List,
-    keywords: ["list", "bullet", "lista"],
+    keywords: ["list", "bullet", "ul", "lista", "marcadores", "topicos"],
     run: (ctx) => call(ctx, wrapInBulletListCommand.key),
   },
   {
     id: "ordered",
+    category: "lists",
     icon: ListOrdered,
-    keywords: ["ordered", "numbered", "numerada"],
+    keywords: ["ordered", "numbered", "ol", "lista", "numerada", "numeros"],
     run: (ctx) => call(ctx, wrapInOrderedListCommand.key),
   },
-  { id: "task", icon: ListChecks, keywords: ["task", "todo", "checkbox", "tarefa"], run: taskList },
   {
-    id: "quote",
-    icon: Quote,
-    keywords: ["quote", "citacao"],
-    run: (ctx) => call(ctx, wrapInBlockquoteCommand.key),
+    id: "task",
+    category: "lists",
+    icon: ListChecks,
+    keywords: ["task", "todo", "checkbox", "checklist", "tarefa", "tarefas", "check"],
+    run: taskList,
   },
-  { id: "callout", icon: Info, keywords: ["callout", "note", "aviso", "nota"], run: callout },
+  // Rich blocks (Callouts, Toggle, Code)
+  {
+    id: "callout",
+    category: "blocks",
+    icon: Info,
+    keywords: ["callout", "info", "information", "informacao", "aviso", "destaque"],
+    run: insertCallout("info"),
+  },
+  {
+    id: "calloutTip",
+    category: "blocks",
+    icon: Lightbulb,
+    keywords: ["callout", "tip", "hint", "dica", "sugestao"],
+    run: insertCallout("tip"),
+  },
+  {
+    id: "calloutWarning",
+    category: "blocks",
+    icon: AlertTriangle,
+    keywords: ["callout", "warning", "alert", "warn", "alerta", "atencao", "cuidado"],
+    run: insertCallout("warning"),
+  },
+  {
+    id: "calloutNote",
+    category: "blocks",
+    icon: FileText,
+    keywords: ["callout", "note", "memo", "nota", "observacao"],
+    run: insertCallout("note"),
+  },
+  {
+    id: "toggle",
+    category: "blocks",
+    icon: ChevronRight,
+    keywords: ["toggle", "accordion", "collapsible", "details", "acordeao", "recolhivel", "sanfona"],
+    run: insertToggle,
+  },
   {
     id: "code",
+    category: "blocks",
     icon: Code,
-    keywords: ["code", "codigo"],
+    keywords: ["code", "snippet", "fence", "codigo", "bloco"],
     run: (ctx) => call(ctx, createCodeBlockCommand.key),
   },
-  {
-    id: "diagram",
-    icon: Workflow,
-    keywords: ["diagram", "mermaid", "flowchart", "diagrama", "fluxograma"],
-    run: (ctx) => call(ctx, createCodeBlockCommand.key, "mermaid"),
-  },
+  // Tables & diagrams
   {
     id: "table",
+    category: "media",
     icon: Table,
-    keywords: ["table", "tabela"],
+    keywords: ["table", "grid", "tabela", "grade"],
     run: (ctx) => call(ctx, insertTableCommand.key, { row: 3, col: 3 }),
   },
   {
-    id: "divider",
-    icon: Minus,
-    keywords: ["divider", "rule", "divisoria", "linha"],
-    run: (ctx) => call(ctx, insertHrCommand.key),
+    id: "diagram",
+    category: "media",
+    icon: Workflow,
+    keywords: ["diagram", "mermaid", "flowchart", "chart", "diagrama", "fluxograma", "grafico"],
+    run: (ctx) => call(ctx, createCodeBlockCommand.key, "mermaid"),
   },
 ];
 
@@ -253,14 +379,18 @@ const itemsAt: Record<SlashPlace, readonly SlashItem[]> = {
   tableBody: TABLE_ITEMS,
 };
 
-/** The items for where the cursor is whose label or keywords hold the query. */
+/** The items for where the cursor is whose label, optional description, or keywords hold the query. */
 export function filterSlash(
   query: string,
   label: (item: SlashItem) => string,
   place: SlashPlace = "text",
+  description?: (item: SlashItem) => string,
 ): SlashItem[] {
   const wanted = fold(query.trim());
+  if (wanted === "") return [...itemsAt[place]];
   return itemsAt[place].filter((item) =>
-    [label(item), ...item.keywords].some((word) => fold(word).includes(wanted)),
+    [label(item), ...(description ? [description(item)] : []), ...item.keywords].some((word) =>
+      fold(word).includes(wanted),
+    ),
   );
 }

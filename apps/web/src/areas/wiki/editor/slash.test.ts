@@ -1,10 +1,19 @@
-// The `/` menu in a table: what each item makes of the page's Markdown, and where it leaves the cursor.
+// The `/` menu in tables and prose: categorization, EN/pt-BR search, Markdown output, and cursor placement.
 import { afterEach, describe, expect, test } from "bun:test";
-import { defaultValueCtx, Editor, editorViewCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
+import {
+  defaultValueCtx,
+  Editor,
+  editorViewCtx,
+  parserCtx,
+  rootCtx,
+  serializerCtx,
+} from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
-import { filterSlash, type SlashId, type SlashPlace } from "./slash.ts";
+import en from "../../../messages/wiki/en.ts";
+import ptBR from "../../../messages/wiki/pt-BR.ts";
+import { filterSlash, SLASH_CATEGORIES, type SlashId, type SlashItem, type SlashPlace } from "./slash.ts";
 
 const PRICES = "| Item | Price |\n| ---- | ----- |\n| Rye  | 12    |\n| Corn | 9     |\n";
 const label = (item: { id: string }) => item.id;
@@ -91,5 +100,116 @@ describe("the / menu in a table", () => {
     await close?.();
     const column = await pick("deleteCol", "x", "| a |\n| - |\n| x |\n\nAfter.\n");
     expect(column.markdown).toBe("After.\n");
+  });
+});
+
+describe("the categorized / menu in prose", () => {
+  const enLabel = (item: SlashItem) => en[`slash.${item.id}`];
+  const enDesc = (item: SlashItem) => en[`slash.desc.${item.id}`];
+  const ptLabel = (item: SlashItem) => ptBR[`slash.${item.id}`];
+  const ptDesc = (item: SlashItem) => ptBR[`slash.desc.${item.id}`];
+
+  test("groups text commands in category order and matches EN/pt-BR titles, descriptions, and aliases", () => {
+    const all = filterSlash("", enLabel, "text", enDesc);
+    const categories = all.map((item) => item.category);
+    // Categories appear monotonically in SLASH_CATEGORIES order.
+    let prevOrder = -1;
+    for (const cat of categories) {
+      const order = SLASH_CATEGORIES.indexOf(cat);
+      expect(order).toBeGreaterThanOrEqual(prevOrder);
+      prevOrder = order;
+    }
+    expect(new Set(categories)).toEqual(new Set(["basic", "lists", "blocks", "media"]));
+
+    // EN and pt-BR aliases & accent-insensitive search.
+    const hits = (q: string, usePt = false) =>
+      filterSlash(q, usePt ? ptLabel : enLabel, "text", usePt ? ptDesc : enDesc).map((item) => item.id);
+
+    expect(hits("callout")).toEqual(["callout", "calloutTip", "calloutWarning", "calloutNote"]);
+    expect(hits("info")).toContain("callout");
+    expect(hits("alerta", true)).toContain("calloutWarning");
+    expect(hits("dica", true)).toContain("calloutTip");
+    expect(hits("nota", true)).toContain("calloutNote");
+    expect(hits("acordeao", true)).toEqual(["toggle"]);
+    expect(hits("acordeão", true)).toEqual(["toggle"]);
+    expect(hits("toggle")).toEqual(["toggle"]);
+    expect(hits("codigo", true)).toEqual(["code"]);
+    expect(hits("checklist")).toEqual(["task"]);
+    expect(hits("tabela", true)).toEqual(["table"]);
+    expect(hits("divisor", true)).toEqual(["divider"]);
+    expect(hits("mermaid")).toEqual(["diagram"]);
+    expect(hits("h2")).toEqual(["h2"]);
+    // Description search works too.
+    expect(hits("collapsible")).toEqual(["toggle"]);
+    expect(hits("recolhivel", true)).toEqual(["toggle"]);
+  });
+
+  test.each([
+    ["callout", "[!info]"],
+    ["calloutTip", "[!tip]"],
+    ["calloutWarning", "[!warning]"],
+    ["calloutNote", "[!note]"],
+  ] as const)(
+    "inserting /%s creates a callout with %s that round-trips idempotently (md1 === md2)",
+    async (id, marker) => {
+      const editor = await Editor.make()
+        .config((ctx) => {
+          ctx.set(rootCtx, document.createElement("div"));
+          ctx.set(defaultValueCtx, "Hello world\n");
+          configureWikiMarkdown(ctx);
+        })
+        .use(wikiMarkdownPlugins)
+        .create();
+      close = () => editor.destroy();
+
+      const result = editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parse = ctx.get(parserCtx);
+        const serialize = ctx.get(serializerCtx);
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+        filterSlash("", enLabel, "text")
+          .find((item) => item.id === id)
+          ?.run(ctx);
+        view.state.doc.check();
+        const md1 = serialize(view.state.doc);
+        const md2 = serialize(parse(md1));
+        return { md1, md2 };
+      });
+
+      expect(result.md1).toBe(`> ${marker} Hello world\n`);
+      expect(result.md1).toBe(result.md2);
+    },
+  );
+
+  test("inserting /toggle creates a toggle with summary + body paragraph and round-trips idempotently", async () => {
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, "Details title\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const result = editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const parse = ctx.get(parserCtx);
+      const serialize = ctx.get(serializerCtx);
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "toggle")
+        ?.run(ctx);
+      view.state.doc.check();
+      const parentName = view.state.selection.$from.parent.type.name;
+      const md1 = serialize(view.state.doc);
+      const md2 = serialize(parse(md1));
+      return { parentName, md1, md2, childCount: view.state.doc.firstChild?.childCount };
+    });
+
+    expect(result.parentName).toBe("toggle_summary");
+    expect(result.childCount).toBe(2);
+    expect(result.md1).toContain("<details><summary>Details title</summary>");
+    expect(result.md1).toBe(result.md2);
   });
 });

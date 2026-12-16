@@ -4,9 +4,9 @@
 // where to go, how to open a menu) comes in through `hooks`.
 
 import { InputRule } from "@milkdown/kit/prose/inputrules";
-import type { ResolvedPos } from "@milkdown/kit/prose/model";
+import type { Node as ProseMirrorNode, ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
-import type { EditorView } from "@milkdown/kit/prose/view";
+import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
 import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
@@ -348,3 +348,103 @@ export const wikiLinkView = (hooks: Hooks) =>
       },
     };
   });
+
+const taskCheckboxKey = new PluginKey<DecorationSet>("wiki-task-checkbox");
+
+const isTaskListItem = (node: ProseMirrorNode | null | undefined): node is ProseMirrorNode =>
+  node != null && node.type.name === "list_item" && node.attrs.checked != null;
+
+function syncCheckboxElement(input: HTMLInputElement, node: ProseMirrorNode, editable: boolean) {
+  input.checked = Boolean(node.attrs.checked);
+  input.disabled = !editable;
+  const label = node.firstChild?.textContent.trim() ?? "";
+  if (label !== "") input.setAttribute("aria-label", label);
+  else input.removeAttribute("aria-label");
+}
+
+function buildTaskDecorations(doc: ProseMirrorNode): DecorationSet {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (!isTaskListItem(node)) return true;
+    decorations.push(
+      Decoration.widget(
+        pos + 1,
+        (view, getPos) => {
+          const itemPos = () => {
+            const at = getPos();
+            return at === undefined ? null : at - 1;
+          };
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.className = "wiki-task-checkbox";
+          input.contentEditable = "false";
+          syncCheckboxElement(input, node, view.editable);
+          input.addEventListener("mousedown", (event) => event.preventDefault());
+          input.addEventListener("click", () => {
+            const at = itemPos();
+            const item = at === null ? null : view.state.doc.nodeAt(at);
+            try {
+              if (at === null || !isTaskListItem(item) || !view.editable) return;
+              const focused = input.ownerDocument.activeElement === input;
+              view.dispatch(
+                view.state.tr.setNodeMarkup(at, undefined, { ...item.attrs, checked: !item.attrs.checked }),
+              );
+              if (focused && input.isConnected) input.focus();
+            } finally {
+              const now = itemPos();
+              const current = now === null ? null : view.state.doc.nodeAt(now);
+              if (isTaskListItem(current)) syncCheckboxElement(input, current, view.editable);
+            }
+          });
+          return input;
+        },
+        {
+          side: -1,
+          key: `task-${pos}`,
+          ignoreSelection: true,
+          stopEvent: () => true,
+        },
+      ),
+    );
+    return true;
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
+/**
+ * Interactive GFM task-list checkboxes as pure decorations (zero Yjs updates on open).
+ * Disabled and strictly non-mutating in read-only mode.
+ */
+export const taskCheckboxes = $prose(
+  () =>
+    new Plugin<DecorationSet>({
+      key: taskCheckboxKey,
+      state: {
+        init: (_, state) => buildTaskDecorations(state.doc),
+        apply: (tr, set) => (tr.docChanged ? buildTaskDecorations(tr.doc) : set),
+      },
+      props: {
+        decorations: (state) => taskCheckboxKey.getState(state) ?? DecorationSet.empty,
+      },
+      view(editorView) {
+        let lastEditable = editorView.editable;
+        const sync = (view: EditorView) => {
+          view.state.doc.descendants((node, pos) => {
+            if (!isTaskListItem(node)) return true;
+            const dom = view.nodeDOM(pos);
+            if (!(dom instanceof HTMLElement)) return true;
+            const input = dom.querySelector<HTMLInputElement>(":scope > input.wiki-task-checkbox");
+            if (input !== null) syncCheckboxElement(input, node, view.editable);
+            return true;
+          });
+        };
+        return {
+          update(view, prevState) {
+            if (view.state.doc === prevState.doc && lastEditable === view.editable) return;
+            lastEditable = view.editable;
+            sync(view);
+          },
+        };
+      },
+    }),
+);

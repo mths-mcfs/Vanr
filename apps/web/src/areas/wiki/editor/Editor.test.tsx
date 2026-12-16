@@ -224,7 +224,11 @@ describe("proposed changes in the live text", () => {
       if (edited) await act(async () => typeAtBlock(theirs, 1, "Really. "));
       const marks = [...text.querySelectorAll(".wiki-proposed__old")];
       for (const each of marks) each.replaceWith(`<${each.textContent}>`);
-      return text.firstElementChild?.textContent?.replace("change p/0", "");
+      const clone = text.firstElementChild?.cloneNode(true) as Element | undefined;
+      if (clone !== undefined) {
+        for (const bar of clone.querySelectorAll(".wiki-code__bar")) bar.remove();
+      }
+      return clone?.textContent?.replace("change p/0", "");
     };
     expect(await struck("Go … … on.", "Go …", "Go")).toBe("Go< …> … on.");
     expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Dry.\n- Wash.", "Dry.")).toBe(
@@ -1938,5 +1942,326 @@ describe("lateral block handle and BlockMenu", () => {
 
     expect(acceptedCases).toBeGreaterThan(100);
     expect(failures).toEqual([]);
+  });
+});
+
+describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and categorized / menu", () => {
+  test("opening a page with callouts, Shiki code blocks, Mermaid, toggle, and checklist emits zero Yjs updates", async () => {
+    const body = [
+      "> [!info] Info callout",
+      "> Useful details.",
+      "",
+      "> [!TIP] Tip callout",
+      "",
+      "> [!WARNING] Watch out",
+      "",
+      "> [!note] Quiet note",
+      "",
+      "> Plain quote without marker.",
+      "",
+      "```ts",
+      'const greeting: string = "hello";',
+      "```",
+      "",
+      "```diff",
+      "-old line",
+      "+new line",
+      "```",
+      "",
+      "```mermaid",
+      "graph LR; A-->B",
+      "```",
+      "",
+      "<details><summary>Expandable FAQ</summary>",
+      "",
+      "- [x] Done item",
+      "- [ ] Open item",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      await waitFor(() =>
+        expect(
+          ed.text.querySelector('.wiki-code[data-lang="typescript"]')?.getAttribute("data-highlighted"),
+        ).toBe("true"),
+      );
+      expect(written).toEqual([]);
+      expect(ed.text.querySelectorAll("blockquote.wiki-callout")).toHaveLength(4);
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="info"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="tip"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="note"]')).not.toBeNull();
+      // Plain blockquote stays a regular quote, never upgraded to a callout.
+      expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
+      expect(ed.text.querySelector(".wiki-diagram")).not.toBeNull();
+      expect(ed.text.querySelector('details.wiki-toggle[data-open="true"]')).not.toBeNull();
+      expect(ed.text.querySelectorAll("input.wiki-task-checkbox")).toHaveLength(2);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("code blocks highlight with CSS variables only, switch language cleanly (including <-> mermaid), copy safely, and keep proposal marks", async () => {
+    const body = "```ts\nconst answer: number = 42;\n```\n\nThe end.\n";
+    const ed = await openInteractive(body, { editable: false });
+    const origClipboard = navigator.clipboard;
+    let copiedText = "";
+    try {
+      const codeEl = ed.text.querySelector<HTMLElement>(".wiki-code");
+      expect(codeEl).not.toBeNull();
+      await waitFor(() => expect(codeEl?.getAttribute("data-highlighted")).toBe("true"));
+
+      const tokens = [...ed.text.querySelectorAll<HTMLElement>(".wiki-code__token")];
+      expect(tokens.length).toBeGreaterThan(2);
+      const literal = /#[0-9a-f]{3,8}\b|\b(rgb|rgba|hsl|hsla|oklch)\(/i;
+      for (const token of tokens) {
+        if (token.style.color !== "") {
+          expect(literal.test(token.style.color)).toBe(false);
+          expect(token.style.color.startsWith("var(--wiki-shiki-")).toBe(true);
+        }
+      }
+
+      // Read-only shows language badge and hides/disables selector.
+      const select = ed.text.querySelector<HTMLSelectElement>(".wiki-code__select");
+      const badge = ed.text.querySelector<HTMLElement>(".wiki-code__lang");
+      expect(select?.hidden).toBe(true);
+      expect(select?.disabled).toBe(true);
+      expect(badge?.hidden).toBe(false);
+      expect(badge?.textContent).toBe("TypeScript");
+
+      // Copy button works in read-only mode and handles clipboard rejection cleanly.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copiedText = text;
+          },
+        },
+      });
+      const copyBtn = within(ed.text).getByRole("button", { name: "Copy code" });
+      await act(async () => fireEvent.click(copyBtn));
+      await waitFor(() => expect(copyBtn.getAttribute("data-copied")).toBe("true"));
+      expect(copiedText).toBe("const answer: number = 42;");
+
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async () => {
+            throw new Error("denied");
+          },
+        },
+      });
+      const origExec = document.execCommand;
+      document.execCommand = () => false;
+      try {
+        await act(async () => fireEvent.click(copyBtn));
+        await waitFor(() => expect(copyBtn.getAttribute("data-failed")).toBe("true"));
+      } finally {
+        document.execCommand = origExec;
+      }
+
+      // Switch to edit mode: selector becomes visible and switches language `ts` -> `python` -> `mermaid`.
+      await ed.setEditable(true);
+      expect(select?.hidden).toBe(false);
+      expect(select?.disabled).toBe(false);
+      expect(badge?.hidden).toBe(true);
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "python" } });
+      });
+      expect(ed.markdown()).toContain("```python\nconst answer: number = 42;\n```");
+      await waitFor(() =>
+        expect(
+          ed.text.querySelector('.wiki-code[data-lang="python"]')?.getAttribute("data-highlighted"),
+        ).toBe("true"),
+      );
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "mermaid" } });
+      });
+      expect(ed.markdown()).toContain("```mermaid\n");
+      expect(ed.text.querySelectorAll(".wiki-diagram")).toHaveLength(1);
+      expect(ed.text.querySelectorAll(".wiki-code")).toHaveLength(0);
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+      ed.unmount();
+    }
+
+    // Proposal decoration on a highlighted TypeScript code block stays intact alongside Shiki tokens.
+    const propBody = "```ts\nconst answer = 42;\n```\n\nThe end.\n";
+    const { mine } = shared(propBody);
+    const propEditor = await open(mine, asksOn(propBody, ["const answer = 42;", "const answer = 99;"]));
+    await waitFor(() =>
+      expect(propEditor.text.querySelector(".wiki-code")?.getAttribute("data-highlighted")).toBe("true"),
+    );
+    expect(propEditor.struck()).toEqual(["42"]);
+  });
+
+  test("callouts preserve wiki_raw in read-only mode, switch types in edit mode, and keep md1 === md2", async () => {
+    const body = "> [!INFO] Check the pressure.\n>\n> Second line.\n\n> Regular quote.\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const callout = ed.text.querySelector<HTMLElement>("blockquote.wiki-callout");
+      expect(callout?.dataset.callout).toBe("info");
+      const select = callout?.querySelector<HTMLSelectElement>(".wiki-callout__select");
+      const title = callout?.querySelector<HTMLElement>(".wiki-callout__title");
+      expect(select?.hidden).toBe(true);
+      expect(title?.hidden).toBe(false);
+      expect(title?.textContent).toBe("Info");
+      expect(written).toEqual([]);
+
+      // Edit mode reveals the compact callout type selector and updates only the wiki_raw atom.
+      await ed.setEditable(true);
+      expect(select?.hidden).toBe(false);
+      expect(title?.hidden).toBe(true);
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "warning" } });
+      });
+      expect(callout?.dataset.callout).toBe("warning");
+      const md1 = ed.markdown();
+      expect(md1).toBe("> [!warning] Check the pressure.\n>\n> Second line.\n\n> Regular quote.\n");
+      expect(serialize(parse(md1))).toBe(md1);
+
+      // Plain blockquote stays untouched.
+      expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("toggle collapses and expands locally via click and keyboard without emitting Yjs updates, and stays inline-editable", async () => {
+    const body = "<details><summary>Release steps</summary>\n\nRun checks.\n\n</details>\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const details = ed.text.querySelector<HTMLElement>("details.wiki-toggle");
+      const trigger = within(ed.text).getByRole("button", { name: "Collapse toggle" });
+      expect(details?.dataset.open).toBe("true");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+      // Read-only: click collapses, Enter expands, Space collapses — all with ZERO Yjs writes.
+      await act(async () => fireEvent.click(trigger));
+      expect(details?.dataset.open).toBe("false");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+      await act(async () => fireEvent.keyDown(trigger, { key: "Enter" }));
+      expect(details?.dataset.open).toBe("true");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+      await act(async () => fireEvent.keyDown(trigger, { key: " " }));
+      expect(details?.dataset.open).toBe("false");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(written).toEqual([]);
+
+      // Switch to edit mode: collapsing/expanding still emits zero Yjs updates.
+      await ed.setEditable(true);
+      await act(async () => fireEvent.click(trigger));
+      expect(details?.dataset.open).toBe("true");
+      expect(written).toEqual([]);
+
+      // Editing inside toggle_summary and pressing Enter into body works cleanly.
+      await ed.selectSubstring("steps");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        ed.ref.current?.insertText(" v2");
+      });
+      expect(ed.markdown()).toContain("<details><summary>Release steps v2</summary>");
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+      await act(async () => {
+        ed.ref.current?.insertText("New first step.");
+      });
+      const md1 = ed.markdown();
+      expect(md1).toContain("New first step.");
+      expect(serialize(parse(md1))).toBe(md1);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("GFM checkboxes toggle cleanly in edit mode and are disabled without mutating Y.Doc in read-only mode", async () => {
+    const body = "- [ ] First task\n- [x] Second task\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const boxes = () => [...ed.text.querySelectorAll<HTMLInputElement>("input.wiki-task-checkbox")];
+      expect(boxes()).toHaveLength(2);
+      expect(boxes()[0]?.checked).toBe(false);
+      expect(boxes()[0]?.disabled).toBe(true);
+      expect(boxes()[1]?.checked).toBe(true);
+      expect(boxes()[1]?.disabled).toBe(true);
+
+      // Clicking a read-only checkbox emits zero Yjs updates and never mutates the document.
+      await act(async () => {
+        fireEvent.click(boxes()[0] as HTMLInputElement);
+      });
+      expect(written).toEqual([]);
+      expect(ed.markdown()).toBe(body);
+
+      // Switching to edit mode enables checkboxes and toggling updates Markdown.
+      await ed.setEditable(true);
+      expect(boxes()[0]?.disabled).toBe(false);
+      await act(async () => {
+        fireEvent.click(boxes()[0] as HTMLInputElement);
+      });
+      expect(ed.markdown()).toBe("- [x] First task\n- [x] Second task\n");
+      expect(boxes()[0]?.checked).toBe(true);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("categorized / menu shows section headings and inserts callouts and toggles from the UI", async () => {
+    const ed = await openInteractive("Start.\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
+      expect(within(listbox).getByText("Text", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Lists", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Rich blocks", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Tables & diagrams", { selector: ".wiki-menu__group" })).toBeDefined();
+
+      // Insert a Warning callout from the slash menu.
+      const warningOpt = within(listbox).getByRole("option", { name: "Warning callout" });
+      await act(async () => fireEvent.mouseDown(warningOpt));
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
+      expect(ed.markdown()).toContain("> [!warning]");
+
+      // Insert a Toggle from the slash menu.
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const toggleOpt = within(ed.container).getByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      expect(ed.text.querySelector("details.wiki-toggle")).not.toBeNull();
+      expect(ed.markdown()).toContain("<details><summary></summary>");
+    } finally {
+      ed.unmount();
+    }
   });
 });
