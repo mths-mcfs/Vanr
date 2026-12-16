@@ -3029,7 +3029,7 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
     }
   });
 
-  test("S4: ArrowUp in / menu scrolls the 17th option into view while keeping focus in the editor", async () => {
+  test("S4: ArrowUp in / menu scrolls the 18th option into view while keeping focus in the editor", async () => {
     const ed = await openInteractive("Start.\n", { editable: true });
     try {
       await act(async () => {
@@ -3040,10 +3040,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       );
       const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
       const options = within(listbox).getAllByRole("option");
-      expect(options).toHaveLength(17);
+      expect(options).toHaveLength(18);
 
       const scrolled: unknown[] = [];
-      const lastOption = options[16] as HTMLElement;
+      const lastOption = options[17] as HTMLElement;
       lastOption.scrollIntoView = ((arg?: unknown) => {
         scrolled.push(arg);
       }) as typeof lastOption.scrollIntoView;
@@ -3273,6 +3273,73 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       } finally {
         edTurn.unmount();
       }
+    }
+  });
+
+  test("base embed blocks mount portals with zero Yjs writes, switch languages cleanly, and lock down on 4409", async () => {
+    const body = '```base\n{\n  "baseId": "db_0001",\n  "viewId": "bv_0001"\n}\n```\n';
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (update: Uint8Array) => written.push(update));
+
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      await waitFor(() => expect(ed.text.querySelectorAll(".wiki-base-embed__host")).toHaveLength(1));
+      const host = ed.text.querySelector<HTMLElement>(".wiki-base-embed__host");
+      expect(host?.textContent).toContain("Base embeds are unavailable outside a workspace.");
+
+      // In read-only mode, language selector and source toggle are hidden and disabled.
+      const select = ed.text.querySelector<HTMLSelectElement>(".wiki-base-embed__bar select");
+      const sourceBtn = ed.text.querySelector<HTMLButtonElement>(".wiki-base-embed__bar button");
+      expect(select?.hidden).toBe(true);
+      expect(select?.disabled).toBe(true);
+      expect(sourceBtn?.hidden).toBe(true);
+      expect(sourceBtn?.disabled).toBe(true);
+      expect(written).toHaveLength(0);
+
+      // Entering edit mode exposes controls without writing to Yjs.
+      await ed.setEditable(true);
+      expect(select?.hidden).toBe(false);
+      expect(select?.disabled).toBe(false);
+      expect(select?.value).toBe("base");
+      expect(sourceBtn?.hidden).toBe(false);
+      expect(sourceBtn?.disabled).toBe(false);
+      expect(written).toHaveLength(0);
+
+      // Toggling source visibility is local UI state and emits zero Yjs updates.
+      await act(async () => fireEvent.click(sourceBtn as HTMLButtonElement));
+      expect(ed.text.querySelector<HTMLElement>(".wiki-base-embed")?.dataset.source).toBe("open");
+      expect(written).toHaveLength(0);
+
+      // Simulate 4409 lock (editable drops to false): controls hide, source collapses, stale events write nothing.
+      await ed.setEditable(false);
+      expect(ed.text.querySelector<HTMLElement>(".wiki-base-embed")?.dataset.source).toBe("closed");
+      expect(select?.hidden).toBe(true);
+      expect(select?.disabled).toBe(true);
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "typescript" } });
+      });
+      expect(written).toHaveLength(0);
+      expect(markdownOf(mine)).toBe(body);
+
+      // Back in edit mode, switching language `base` -> `typescript` unmounts the portal cleanly.
+      await ed.setEditable(true);
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "typescript" } });
+      });
+      expect(ed.text.querySelectorAll(".wiki-base-embed")).toHaveLength(0);
+      expect(ed.text.querySelectorAll(".wiki-code")).toHaveLength(1);
+      expect(ed.markdown()).toContain("```typescript\n");
+
+      // Switching `typescript` -> `base` remounts the base embed portal.
+      const codeSelect = within(ed.text).getByRole("combobox", {
+        name: "Code language",
+      }) as HTMLSelectElement;
+      await act(async () => fireEvent.change(codeSelect, { target: { value: "base" } }));
+      await waitFor(() => expect(ed.text.querySelectorAll(".wiki-base-embed__host")).toHaveLength(1));
+      expect(ed.markdown()).toContain("```base\n");
+    } finally {
+      ed.unmount();
     }
   });
 });

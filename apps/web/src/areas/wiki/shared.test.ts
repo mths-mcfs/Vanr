@@ -77,6 +77,7 @@ describe("the wiki's pieces", () => {
     expect(filterSlash("tabela", label).map((item) => item.id)).toEqual(["table"]);
     expect(filterSlash("CÓDIGO", label).map((item) => item.id)).toEqual(["code"]);
     expect(filterSlash("fluxograma", label).map((item) => item.id)).toEqual(["diagram"]);
-    expect(filterSlash("", label)).toHaveLength(17);
+    expect(filterSlash("visao", label).map((item) => item.id)).toEqual(["base"]);
+    expect(filterSlash("", label)).toHaveLength(18);
   });
 });
