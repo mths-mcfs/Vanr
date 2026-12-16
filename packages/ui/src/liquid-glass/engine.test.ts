@@ -10,6 +10,7 @@ import {
   createGlassEngine,
   type GlassLens,
   type GlassView,
+  getGlassEngine,
   parseAbsoluteRgba,
   selectCohesionNeighbors,
   smooth,
@@ -245,6 +246,11 @@ type MockEngineOptions = {
   initialGlW?: number;
   initialGlH?: number;
   dpr?: number;
+  parallelCompile?: boolean;
+  initialCompletion?: boolean;
+  initialLinkStatus?: boolean;
+  allowNullEngine?: boolean;
+  useSingleton?: boolean;
 };
 
 function setupMockGlEngine(opts: MockEngineOptions = {}) {
@@ -283,6 +289,34 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   let lastReadPboId = 0;
   let batchReadIndex = 0;
   const queuedBatchDiffs: number[][] = [];
+  const COMPLETION_STATUS_KHR = 0x91b1;
+  const completionByKind = new Map<string, boolean>();
+  const linkStatusByKind = new Map<string, boolean>();
+  let defaultCompletion = opts.initialCompletion ?? true;
+  let defaultLinkStatus = opts.initialLinkStatus ?? true;
+  let glContextLost = false;
+  let linkStatusChecks = 0;
+  let completionChecks = 0;
+  let uniformLocationCalls = 0;
+  let attribLocationCalls = 0;
+  let deletedShaders = 0;
+  let deletedPrograms = 0;
+  const bindAttribCalls: { program: string; index: number; name: string }[] = [];
+  let activeTexUnit = 0;
+  const boundTexByUnit: number[] = [];
+  let fboColorTexId = 0;
+  const texSubImageUnits: number[] = [];
+  const mixShares: number[] = [];
+  const mixCalls: {
+    dx: number;
+    dy: number;
+    share: number;
+    wasTex: number;
+    nextTex: number;
+    picTex: number;
+  }[] = [];
+  const canvasFill = new WeakMap<object, [number, number, number, number]>();
+  let failCreateProgram = false;
 
   const GL_CONSTS = {
     VERTEX_SHADER: 0x8b31,
@@ -331,7 +365,13 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
 
   const mockGl: Record<string, unknown> = {
     ...GL_CONSTS,
-    getExtension: () => null,
+    getExtension: (name: string) => {
+      if (name === "KHR_parallel_shader_compile" && opts.parallelCompile) {
+        return { COMPLETION_STATUS_KHR };
+      }
+      return null;
+    },
+    isContextLost: () => glContextLost,
     getParameter: (p: number) => {
       if (p === GL_CONSTS.RENDERER) return opts.renderer ?? "Mock GPU";
       if (p === GL_CONSTS.MAX_TEXTURE_SIZE) return opts.maxTexSize ?? 2048;
@@ -349,7 +389,11 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     compileShader: () => {},
     getShaderParameter: () => true,
     getShaderInfoLog: () => "",
+    deleteShader: () => {
+      deletedShaders++;
+    },
     createProgram: () => {
+      if (failCreateProgram) return null;
       const p = { id: nextProgId++ };
       programNames.set(p, `prog-${p.id}`);
       return p;
@@ -358,13 +402,28 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       const k = shaderKind.get(s);
       if (k) programNames.set(p, k);
     },
-    bindAttribLocation: () => {},
+    bindAttribLocation: (p: object, index: number, name: string) => {
+      bindAttribCalls.push({ program: programNames.get(p) ?? "", index, name });
+    },
     linkProgram: () => {},
-    getProgramParameter: () => true,
+    getProgramParameter: (p: object, pname: number) => {
+      const kind = programNames.get(p) ?? "";
+      if (pname === COMPLETION_STATUS_KHR) {
+        completionChecks++;
+        return completionByKind.get(kind) ?? defaultCompletion;
+      }
+      if (pname === GL_CONSTS.LINK_STATUS) {
+        linkStatusChecks++;
+        return linkStatusByKind.get(kind) ?? defaultLinkStatus;
+      }
+      return true;
+    },
     useProgram: (p: object | null) => {
       activeProgram = p ? (programNames.get(p) ?? "") : "";
     },
-    deleteProgram: () => {},
+    deleteProgram: () => {
+      deletedPrograms++;
+    },
     createBuffer: () => {
       const b = { id: nextBufId++ };
       pboIds.set(b, b.id);
@@ -377,18 +436,27 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       if (target === GL_CONSTS.PIXEL_PACK_BUFFER) pboBufferCount++;
     },
     deleteBuffer: () => {},
-    getAttribLocation: () => 0,
+    getAttribLocation: () => {
+      attribLocationCalls++;
+      return 0;
+    },
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
     createTexture: () => ({ id: nextTexId++ }),
-    activeTexture: () => {},
-    bindTexture: () => {},
+    activeTexture: (unit: number) => {
+      activeTexUnit = unit - GL_CONSTS.TEXTURE0;
+    },
+    bindTexture: (_target: number, tex: { id?: number } | null) => {
+      boundTexByUnit[activeTexUnit] = tex?.id ?? 0;
+    },
     texParameteri: () => {},
     texImage2D: () => {},
     texStorage2D: (_t: number, _l: number, _fmt: number, w: number, h: number) => {
       texStorages.push({ w, h });
     },
-    texSubImage2D: () => {},
+    texSubImage2D: () => {
+      texSubImageUnits.push(activeTexUnit);
+    },
     generateMipmap: () => {},
     deleteTexture: () => {},
     createFramebuffer: () => {
@@ -399,11 +467,16 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     bindFramebuffer: (_t: number, f: object | null) => {
       activeFbo = f ? (fboNames.get(f) ?? "fbo") : null;
     },
-    framebufferTexture2D: () => {},
+    framebufferTexture2D: (_t: number, _att: number, _tt: number, tex: { id?: number } | null) => {
+      fboColorTexId = tex?.id ?? 0;
+    },
     checkFramebufferStatus: () => GL_CONSTS.FRAMEBUFFER_COMPLETE,
     invalidateFramebuffer: () => {},
     deleteFramebuffer: () => {},
-    getUniformLocation: (_p: object, name: string) => ({ name }),
+    getUniformLocation: (_p: object, name: string) => {
+      uniformLocationCalls++;
+      return { name };
+    },
     uniform1i: () => {},
     uniform1f: () => {},
     uniform2f: (loc: { name: string } | null, x: number, y: number) => {
@@ -412,6 +485,17 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     uniform3f: () => {},
     uniform4f: (loc: { name: string } | null, a: number, b: number, c: number, d: number) => {
       if (loc?.name === "uFrostPass") currentFrostPass = [a, b, c, d];
+      if (loc?.name === "uMix") {
+        mixShares.push(c);
+        mixCalls.push({
+          dx: a,
+          dy: b,
+          share: c,
+          wasTex: boundTexByUnit[4] ?? 0,
+          nextTex: boundTexByUnit[5] ?? 0,
+          picTex: fboColorTexId,
+        });
+      }
     },
     pixelStorei: () => {},
     viewport: (x: number, y: number, w: number, h: number) => {
@@ -495,20 +579,32 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     },
   };
 
-  const makeMock2dCtx = (viewName?: string, trackGlance = false, canvas?: HTMLCanvasElement) =>
-    ({
+  const makeMock2dCtx = (viewName?: string, trackGlance = false, canvas?: HTMLCanvasElement) => {
+    const ctx = {
       canvas,
       globalCompositeOperation: "source-over",
       imageSmoothingEnabled: true,
       imageSmoothingQuality: "low",
       fillStyle: "",
       setTransform: () => {},
-      fillRect: () => {},
+      fillRect: () => {
+        if (!canvas || typeof ctx.fillStyle !== "string") return;
+        const rgba = parseAbsoluteRgba(ctx.fillStyle);
+        if (rgba) {
+          canvasFill.set(canvas, [
+            Math.round(rgba[0] * 255),
+            Math.round(rgba[1] * 255),
+            Math.round(rgba[2] * 255),
+            Math.round(rgba[3] * 255),
+          ]);
+        }
+      },
       clearRect: (x: number, y: number, w: number, h: number) => {
+        if (canvas) canvasFill.delete(canvas);
         if (viewName) events.push({ kind: "clearRect", view: viewName, args: [x, y, w, h] });
       },
       drawImage: (
-        _src: unknown,
+        src: unknown,
         sx: number,
         sy: number,
         sw: number,
@@ -518,6 +614,11 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
         dw?: number,
         dh?: number,
       ) => {
+        if (canvas && src && typeof src === "object") {
+          const filled = canvasFill.get(src);
+          if (filled) canvasFill.set(canvas, filled);
+          else canvasFill.delete(canvas);
+        }
         if (viewName && dx !== undefined && dy !== undefined && dw !== undefined && dh !== undefined) {
           events.push({
             kind: "drawImage",
@@ -532,25 +633,43 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       getImageData: (_x: number, _y: number, w: number, h: number) => {
         if (trackGlance) glanceGetImageDataCalls++;
         const data = new Uint8ClampedArray(w * h * 4);
-        data.fill(glanceImageByte);
+        const filled = canvas ? canvasFill.get(canvas) : undefined;
+        if (filled) {
+          for (let i = 0; i < data.length; i += 4) {
+            data[i] = filled[0];
+            data[i + 1] = filled[1];
+            data[i + 2] = filled[2];
+            data[i + 3] = filled[3];
+          }
+        } else {
+          data.fill(glanceImageByte);
+        }
         return { data };
       },
-    }) as unknown as CanvasRenderingContext2D;
+    };
+    return ctx as unknown as CanvasRenderingContext2D;
+  };
 
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   const origRaf = window.requestAnimationFrame;
+  const origCancelRaf = window.cancelAnimationFrame;
   const origNow = performance.now;
   const origDprDesc = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
 
   let nowMs = 1000;
   let rafId = 0;
-  const rafQueue: FrameRequestCallback[] = [];
+  const rafQueue: { id: number; cb: FrameRequestCallback }[] = [];
   let createdCanvases = 0;
 
   window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    rafQueue.push(cb);
-    return ++rafId;
+    const id = ++rafId;
+    rafQueue.push({ id, cb });
+    return id;
   }) as typeof window.requestAnimationFrame;
+  window.cancelAnimationFrame = ((id: number) => {
+    const idx = rafQueue.findIndex((item) => item.id === id);
+    if (idx !== -1) rafQueue.splice(idx, 1);
+  }) as typeof window.cancelAnimationFrame;
   performance.now = () => nowMs;
   Object.defineProperty(window, "devicePixelRatio", {
     configurable: true,
@@ -588,11 +707,11 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     createdCanvases++;
     // The 5th 2D canvas created during createGlassEngine is the CPU glance canvas (after strip, back, front, around, probeCanvas is 6th).
     const trackGlance = createdCanvases === 5;
-    return makeMock2dCtx(undefined, trackGlance);
+    return makeMock2dCtx(undefined, trackGlance, this);
   } as typeof HTMLCanvasElement.prototype.getContext;
 
-  const engine = createGlassEngine();
-  if (!engine) throw new Error("createGlassEngine returned null");
+  const engine = opts.useSingleton ? getGlassEngine() : createGlassEngine();
+  if (!engine && !opts.allowNullEngine) throw new Error("createGlassEngine returned null");
 
   const makeView = (name: string, lensFn: (refresh: boolean) => GlassLens | null): GlassView => {
     const host = document.createElement("div");
@@ -617,20 +736,28 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   const stepFrame = (advanceMs = 16) => {
     nowMs += advanceMs;
     const batch = rafQueue.splice(0);
-    for (const cb of batch) cb(nowMs);
+    for (const item of batch) item.cb(nowMs);
     return batch.length;
   };
 
   const cleanup = () => {
     glCanvasRef?.dispatchEvent(new Event("webglcontextlost"));
+    if (opts.useSingleton) {
+      // Force restore failure so the module singleton is released cleanly between tests.
+      failCreateProgram = true;
+      glCanvasRef?.dispatchEvent(new Event("webglcontextrestored"));
+      failCreateProgram = false;
+    }
     HTMLCanvasElement.prototype.getContext = origGetContext;
     window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancelRaf;
     performance.now = origNow;
     if (origDprDesc) Object.defineProperty(window, "devicePixelRatio", origDprDesc);
   };
 
   return {
-    engine,
+    engine: engine!,
+    rawEngine: engine,
     events,
     shaderSources,
     texStorages,
@@ -638,6 +765,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     syncResults,
     activeSyncs,
     GL_CONSTS,
+    bindAttribCalls,
     makeView,
     stepFrame,
     cleanup,
@@ -662,6 +790,41 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     get pendingRafCount() {
       return rafQueue.length;
     },
+    get linkStatusChecks() {
+      return linkStatusChecks;
+    },
+    get completionChecks() {
+      return completionChecks;
+    },
+    get uniformLocationCalls() {
+      return uniformLocationCalls;
+    },
+    get attribLocationCalls() {
+      return attribLocationCalls;
+    },
+    get deletedShaders() {
+      return deletedShaders;
+    },
+    get deletedPrograms() {
+      return deletedPrograms;
+    },
+    setCompletion(done: boolean, kind?: string) {
+      if (kind === undefined) defaultCompletion = done;
+      else completionByKind.set(kind, done);
+    },
+    setLinkStatus(ok: boolean, kind?: string) {
+      if (kind === undefined) defaultLinkStatus = ok;
+      else linkStatusByKind.set(kind, ok);
+    },
+    setContextLost(lost: boolean) {
+      glContextLost = lost;
+    },
+    setFailCreateProgram(fail: boolean) {
+      failCreateProgram = fail;
+    },
+    texSubImageUnits,
+    mixShares,
+    mixCalls,
   };
 }
 
@@ -1580,6 +1743,809 @@ describe("frame-scoped dom-snapshot cache lifecycle in engine", () => {
       expect(seenLefts).toEqual([0, 140]);
     } finally {
       h.cleanup();
+    }
+  });
+});
+
+describe("non-blocking KHR_parallel_shader_compile boot", () => {
+  test("returns live engine immediately without sync link/uniform stalls, waits while compiling, and draws on completion", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      // Phase 3 Guard: never returns null while COMPLETION_STATUS_KHR is false.
+      expect(h.rawEngine).not.toBeNull();
+      // Zero synchronous compile/link/attrib/uniform queries at boot.
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.uniformLocationCalls).toBe(0);
+      expect(h.attribLocationCalls).toBe(0);
+      expect(h.bindAttribCalls).toContainEqual({ program: "lens", index: 0, name: "a" });
+      expect(h.pendingRafCount).toBe(0);
+
+      const v = h.makeView("async-v", () => makeLens({ width: 120, height: 60 }));
+      h.engine.add(v);
+      // Light/drive/lit calls while compiling must not throw or resolve uniforms prematurely.
+      h.engine.light(v);
+      let driverCalls = 0;
+      const stopDrive = h.engine.drive(() => {
+        driverCalls++;
+        return driverCalls < 2;
+      });
+      expect(h.uniformLocationCalls).toBe(0);
+
+      // Frame 1 & 2 while COMPLETION_STATUS_KHR === false: poll only, no draws or drawn() callbacks.
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.uniformLocationCalls).toBe(0);
+      expect(h.events.filter((e) => e.kind === "draw")).toEqual([]);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h.pendingRafCount).toBe(1);
+      expect(driverCalls).toBe(1);
+
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(2);
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h.pendingRafCount).toBe(1);
+      stopDrive();
+
+      // Once COMPLETION_STATUS_KHR flips true: check LINK_STATUS, delete shaders, resolve uniforms, draw + drawn() on the same frame.
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.deletedShaders).toBe(2);
+      expect(h.uniformLocationCalls).toBeGreaterThan(0);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "lens").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "drawImage" && e.view === "async-v").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "async-v").length).toBe(1);
+      expect(h.attribLocationCalls).toBe(0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("compiles MIX and GLANCE_DIFF asynchronously when KHR_parallel_shader_compile is available", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = h.makeView("reflected-async", () =>
+        makeLens({
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: { paint: () => {}, height: 50 },
+        }),
+      );
+      h.engine.add(v);
+
+      // Main lens completes; MIX and GLANCE_DIFF remain compiling on Frame 1.
+      h.setCompletion(true, "lens");
+      h.setCompletion(false, "mix");
+      h.setCompletion(false, "glanceDiff");
+      h.stepFrame(16);
+
+      // Main lens linked (1 LINK_STATUS check); MIX and GLANCE_DIFF kicked off without sync LINK_STATUS checks.
+      // Frame 1 takes one CPU glance fingerprint while GLANCE_DIFF compiles; once ready on Frame 2, GPU glanceProbe takes over.
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.glanceGetImageDataCalls).toBe(1);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "reflected-async").length).toBe(1);
+
+      // Once MIX and GLANCE_DIFF finish compiling, Frame 2 uses coalesced GPU glanceProbe cleanly with no further CPU glance calls.
+      h.setCompletion(true, "mix");
+      h.setCompletion(true, "glanceDiff");
+      h.queuedBatchDiffs.push([25]);
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+
+      expect(h.linkStatusChecks).toBe(3);
+      expect(h.glanceGetImageDataCalls).toBe(1);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "readPixels").length).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("notifies views via lost(), cleans up resources, and stops drawing on async link failure", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+      initialLinkStatus: false,
+    });
+    try {
+      let lostCount = 0;
+      const v = h.makeView("fail-v", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        lostCount++;
+      };
+      h.engine.add(v);
+
+      // Still compiling: lost() must not fire.
+      h.stepFrame(16);
+      expect(lostCount).toBe(0);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Compilation finishes with LINK_STATUS === false.
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(lostCount).toBe(1);
+      expect(h.deletedPrograms).toBe(1);
+      expect(h.deletedShaders).toBe(2);
+      expect(h.events.filter((e) => e.kind === "clearRect" && e.view === "fail-v").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "draw")).toEqual([]);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Subsequent wakes and frames do nothing.
+      h.events.length = 0;
+      v.dirty = true;
+      h.engine.wake();
+      expect(h.pendingRafCount).toBe(0);
+      h.stepFrame(16);
+      expect(h.events).toEqual([]);
+      expect(lostCount).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("stops polling rAF with zero views while compiling and resumes when a view is re-added", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v1 = h.makeView("v1", () => makeLens({ width: 100, height: 50 }));
+      h.engine.add(v1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.pendingRafCount).toBe(1);
+
+      // Removing all views stops the polling loop on the next frame and prevents wake() from re-arming it.
+      h.engine.remove(v1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.pendingRafCount).toBe(0);
+
+      h.engine.wake();
+      expect(h.pendingRafCount).toBe(0);
+      expect(h.completionChecks).toBe(1);
+
+      // Re-adding a view resumes polling and draws once compilation completes.
+      const v2 = h.makeView("v2", () => makeLens({ width: 100, height: 50 }));
+      h.engine.add(v2);
+      expect(h.pendingRafCount).toBe(1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(2);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "v2").length).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("handles webglcontextlost mid-compile and webglcontextrestored recovery without throwing or prematurely calling drawn()", () => {
+    // Case 1: view remains registered across context loss and restore.
+    const h1 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      let lostCount = 0;
+      const v = h1.makeView("mid-compile", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        lostCount++;
+      };
+      h1.engine.add(v);
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Context lost while compiling.
+      h1.setContextLost(true);
+      h1.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      expect(lostCount).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Stepping while lost does not throw or draw.
+      h1.events.length = 0;
+      h1.engine.wake();
+      h1.stepFrame(16);
+      expect(h1.events).toEqual([]);
+
+      // Context restored: restarts async compile cleanly without throwing or calling drawn() while still compiling.
+      h1.setContextLost(false);
+      h1.setCompletion(false);
+      h1.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h1.pendingRafCount).toBe(1);
+
+      // Once restored compile finishes, view draws cleanly.
+      h1.setCompletion(true);
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "mid-compile").length).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "mid-compile").length).toBe(1);
+    } finally {
+      h1.cleanup();
+    }
+
+    // Case 2: view unmounts in response to lost() mid-compile -> restore neither throws, calls drawn(), nor busy-loops.
+    const h2 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = h2.makeView("unmount-on-lost", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        h2.engine.remove(v);
+      };
+      h2.engine.add(v);
+      h2.stepFrame(16);
+
+      h2.setContextLost(true);
+      h2.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      h2.setContextLost(false);
+      h2.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h2.stepFrame(16);
+      expect(h2.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h2.pendingRafCount).toBe(0);
+    } finally {
+      h2.cleanup();
+    }
+  });
+
+  test("preserves synchronous LINK_STATUS === false null return when KHR_parallel_shader_compile is unavailable", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: false,
+      initialLinkStatus: false,
+      allowNullEngine: true,
+    });
+    try {
+      expect(h.rawEngine).toBeNull();
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.deletedPrograms).toBe(1);
+      expect(h.deletedShaders).toBe(2);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("S1: stops coasting drivers on mid-compile webglcontextrestored so drivers never double-step", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const stepsPerFrame: number[] = [];
+      let countThisFrame = 0;
+      const stopDriver = h.engine.drive(() => {
+        countThisFrame++;
+        return true;
+      });
+
+      const v = h.makeView("s1-view", () => makeLens({ width: 100, height: 50 }));
+      h.engine.add(v);
+
+      // Step 1 while compiling: driver runs once.
+      countThisFrame = 0;
+      h.stepFrame(16.7);
+      expect(countThisFrame).toBe(1);
+
+      // Lose context mid-compile -> starts coast loop.
+      h.setContextLost(true);
+      h.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      countThisFrame = 0;
+      h.stepFrame(16.7);
+      expect(countThisFrame).toBe(1);
+
+      // Restore context while coast rAF is queued, without calling cancelAnimationFrame (also tests guard inside coast).
+      const origCancel = window.cancelAnimationFrame;
+      window.cancelAnimationFrame = (() => {}) as typeof window.cancelAnimationFrame;
+      try {
+        h.setContextLost(false);
+        h.setCompletion(false);
+        h.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+
+        // Step 3 frames while still re-compiling, then 3 frames after compile finishes: ALWAYS 1 step per frame.
+        for (let i = 0; i < 6; i++) {
+          if (i === 3) h.setCompletion(true);
+          countThisFrame = 0;
+          h.stepFrame(16.7);
+          stepsPerFrame.push(countThisFrame);
+        }
+        expect(stepsPerFrame).toEqual([1, 1, 1, 1, 1, 1]);
+      } finally {
+        window.cancelAnimationFrame = origCancel;
+        stopDriver();
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("S2: keeps singleton intact across recoverable context loss for cohesion and never promotes standalone createGlassEngine()", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+      useSingleton: true,
+    });
+    try {
+      const b1 = h.makeView("b1", () =>
+        makeLens({ width: 100, height: 40, cx: 50, cy: 20, hx: 46, hy: 18, screenX: 50, screenY: 20 }),
+      );
+      b1.button = true;
+      h.engine.add(b1);
+      h.stepFrame(16);
+
+      // Context lost while compiling: getGlassEngine() must return the SAME singleton, not create a second context.
+      h.setContextLost(true);
+      h.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      const duringLoss = getGlassEngine();
+      expect(duringLoss).toBe(h.engine);
+
+      // Mount second button 1 px from b1 between webglcontextlost and webglcontextrestored.
+      const b2 = h.makeView("b2", () =>
+        makeLens({ width: 100, height: 40, cx: 50, cy: 20, hx: 46, hy: 18, screenX: 143, screenY: 20 }),
+      );
+      b2.button = true;
+      duringLoss!.add(b2);
+
+      // Restore context and complete compilation -> both buttons share the engine and detect each other as cohesion neighbors.
+      h.setContextLost(false);
+      h.setCompletion(true);
+      h.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h.stepFrame(16);
+
+      expect(b1.near).toEqual([b2.canvas.parentElement!]);
+      expect(b2.near).toEqual([b1.canvas.parentElement!]);
+
+      // Failed restore releases the singleton so a later standalone createGlassEngine() is NOT promoted on its own restore.
+      h.setContextLost(true);
+      h.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      h.setContextLost(false);
+      h.setFailCreateProgram(true);
+      h.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h.setFailCreateProgram(false);
+
+      // Create a standalone engine (not via getGlassEngine), lose + restore it -> getGlassEngine() must create its own distinct singleton.
+      const standalone = createGlassEngine();
+      expect(standalone).not.toBeNull();
+      const standaloneCanvas = h.glCanvas;
+      standaloneCanvas.dispatchEvent(new Event("webglcontextlost"));
+      standaloneCanvas.dispatchEvent(new Event("webglcontextrestored"));
+
+      const freshSingleton = getGlassEngine();
+      expect(freshSingleton).not.toBeNull();
+      expect(freshSingleton).not.toBe(standalone);
+      // Clean up freshSingleton via failed restore so module state stays clean.
+      const freshCanvas = h.glCanvas;
+      freshCanvas.dispatchEvent(new Event("webglcontextlost"));
+      h.setFailCreateProgram(true);
+      freshCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h.setFailCreateProgram(false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("S4: avoids abrupt mirror jump when only GLANCE_DIFF or only MIX is still compiling asynchronously", () => {
+    const reflectedLens = () =>
+      makeLens({
+        width: 100,
+        height: 50,
+        refraction: {
+          paint: () => {},
+          refract: 8,
+          magnify: 0,
+          dispersion: 0,
+          blurCenter: 0,
+          blurEdge: 0,
+          frost: 0,
+        },
+        reflection: { paint: () => {}, height: 50 },
+      });
+
+    // Sub-case A: GLANCE_DIFF stays compiling while MIX is ready -> S4 (red -> cyan fade) + S5 (identical cyan recapture with lens shift preserves deadline).
+    const hA = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      let aroundColor = "#ff0000";
+      let lensLeft = 0;
+      let lensTop = 0;
+      const v = hA.makeView("s4-glance-pending", () =>
+        makeLens({
+          left: lensLeft,
+          top: lensTop,
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: {
+            paint: (ctx, reach) => {
+              ctx.fillStyle = aroundColor;
+              ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+            },
+            height: 50,
+          },
+        }),
+      );
+      hA.engine.add(v);
+      hA.setCompletion(true, "lens");
+      hA.setCompletion(true, "mix");
+      hA.setCompletion(false, "glanceDiff");
+
+      // Frame 1: initial red capture uploads to TEXTURE2 (pic) and saves CPU glance fingerprint.
+      hA.stepFrame(16);
+      expect(hA.texSubImageUnits).toContain(2);
+
+      // Frame 2 (+450 ms): switch to cyan while MIX is ready and GLANCE_DIFF is still compiling -> uploads to TEXTURE5 (next) and starts MIX at share = 0.
+      aroundColor = "#00ffff";
+      hA.events.length = 0;
+      hA.texSubImageUnits.length = 0;
+      hA.mixShares.length = 0;
+      hA.mixCalls.length = 0;
+      v.dirty = true;
+      hA.engine.wake();
+      hA.stepFrame(450);
+
+      expect(hA.texSubImageUnits).not.toContain(2);
+      expect(hA.texSubImageUnits).toContain(5);
+      expect(hA.mixShares).toEqual([0]);
+      expect(hA.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff")).toEqual([]);
+      expect(hA.pendingRafCount).toBe(1);
+      const initialWasTex = hA.mixCalls[0]!.wasTex;
+
+      // Frame 3 (+20 ms): continues smooth transition (0 < share < 0.05).
+      hA.mixShares.length = 0;
+      hA.stepFrame(20);
+      expect(hA.mixShares.length).toBe(1);
+      expect(hA.mixShares[0]!).toBeGreaterThan(0);
+      expect(hA.mixShares[0]!).toBeLessThan(0.05);
+
+      // S5: identical cyan recapture at +380 ms (400 ms into the 600 ms fade) with 4 px lens shift preserves deadline and accumulates dx/dy.
+      lensLeft = 4;
+      lensTop = 4;
+      hA.texSubImageUnits.length = 0;
+      hA.mixShares.length = 0;
+      hA.mixCalls.length = 0;
+      v.dirty = true;
+      hA.engine.wake();
+      hA.stepFrame(380);
+      expect(hA.texSubImageUnits).not.toContain(2);
+      expect(hA.texSubImageUnits).toContain(5);
+      expect(hA.mixShares.length).toBe(1);
+      expect(hA.mixShares[0]!).toBeCloseTo(0.75, 5);
+      expect(hA.mixCalls[0]!.wasTex).toBe(initialWasTex);
+      expect(hA.mixCalls[0]!.dx).toBeGreaterThan(0);
+      expect(hA.mixCalls[0]!.dy).toBeLessThan(0);
+
+      // +200 ms later (600 ms total since fade start): fade settles on its original 600 ms deadline (0 further mix draws, idles).
+      hA.setCompletion(true, "glanceDiff");
+      hA.mixShares.length = 0;
+      hA.stepFrame(200);
+      expect(hA.mixShares).toEqual([]);
+      expect(hA.pendingRafCount).toBe(0);
+    } finally {
+      hA.cleanup();
+    }
+
+    // Sub-case A2 (S6): red -> cyan (+450 ms) -> BACK to red (+400 ms) while only GLANCE_DIFF is compiling ->
+    // smoothly redirects from the blended `pic` ([pic, was] swapped, uMix.z = 0) over a fresh 600 ms fade.
+    const hS6 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      let aroundColor = "#ff0000";
+      const v = hS6.makeView("s6-redirect-glance-pending", () =>
+        makeLens({
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: {
+            paint: (ctx, reach) => {
+              ctx.fillStyle = aroundColor;
+              ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+            },
+            height: 50,
+          },
+        }),
+      );
+      hS6.engine.add(v);
+      hS6.setCompletion(true, "lens");
+      hS6.setCompletion(true, "mix");
+      hS6.setCompletion(false, "glanceDiff");
+
+      // Capture 0: red.
+      hS6.stepFrame(16);
+
+      // Capture 1 (+450 ms): switch to cyan -> starts smooth 600 ms fade.
+      aroundColor = "#00ffff";
+      hS6.mixCalls.length = 0;
+      v.dirty = true;
+      hS6.engine.wake();
+      hS6.stepFrame(450);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBe(0);
+
+      // Advance 380 ms into fade (19 x 20 ms steps) so `pic` holds the ~70% cyan blend.
+      for (let i = 0; i < 19; i++) hS6.stepFrame(20);
+      const preRedirectMix = hS6.mixCalls[hS6.mixCalls.length - 1]!;
+      expect(preRedirectMix.share).toBeGreaterThan(0.7);
+      expect(preRedirectMix.share).toBeLessThan(0.75);
+
+      // Capture 2 (+20 ms = 400 ms into fade): switch BACK to red while GLANCE_DIFF is still compiling ->
+      // swaps blended `pic` into `was`, uploads red into `next`, and starts redirect at share = 0 (zero jump).
+      aroundColor = "#ff0000";
+      hS6.texSubImageUnits.length = 0;
+      hS6.mixCalls.length = 0;
+      v.dirty = true;
+      hS6.engine.wake();
+      hS6.stepFrame(20);
+      expect(hS6.texSubImageUnits).not.toContain(2);
+      expect(hS6.texSubImageUnits).toContain(5);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBe(0);
+      expect(hS6.mixCalls[0]!.wasTex).toBe(preRedirectMix.picTex);
+      expect(hS6.mixCalls[0]!.wasTex).not.toBe(preRedirectMix.wasTex);
+      expect(hS6.pendingRafCount).toBe(1);
+
+      // Release GLANCE_DIFF right after recapture -> redirect completes smoothly over the full 600 ms.
+      hS6.setCompletion(true, "glanceDiff");
+      hS6.mixCalls.length = 0;
+      hS6.stepFrame(200);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBeCloseTo(0.25, 5);
+      expect(hS6.pendingRafCount).toBe(1);
+
+      hS6.mixCalls.length = 0;
+      hS6.stepFrame(400);
+      expect(hS6.mixCalls).toEqual([]);
+      expect(hS6.pendingRafCount).toBe(0);
+    } finally {
+      hS6.cleanup();
+    }
+
+    // Sub-case A3: BOTH MIX and GLANCE_DIFF compiling initially -> MIX finishes first while GLANCE_DIFF stays compiling ->
+    // subsequent identical recapture preserves deadline and back-to-red recapture redirects cleanly with zero jump.
+    for (const recaptureBackToRed of [false, true]) {
+      const hBoth = setupMockGlEngine({
+        initialGlW: 512,
+        initialGlH: 256,
+        dpr: 1,
+        parallelCompile: true,
+        initialCompletion: false,
+      });
+      try {
+        let aroundColor = "#ff0000";
+        const v = hBoth.makeView(`s6-both-pending-${recaptureBackToRed ? "redirect" : "same"}`, () =>
+          makeLens({
+            width: 100,
+            height: 50,
+            refraction: {
+              paint: () => {},
+              refract: 8,
+              magnify: 0,
+              dispersion: 0,
+              blurCenter: 0,
+              blurEdge: 0,
+              frost: 0,
+            },
+            reflection: {
+              paint: (ctx, reach) => {
+                ctx.fillStyle = aroundColor;
+                ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+              },
+              height: 50,
+            },
+          }),
+        );
+        hBoth.engine.add(v);
+        hBoth.setCompletion(true, "lens");
+        hBoth.setCompletion(false, "mix");
+        hBoth.setCompletion(false, "glanceDiff");
+
+        // Capture 0: red.
+        hBoth.stepFrame(16);
+
+        // Capture 1 (+450 ms): switch to cyan while BOTH MIX and GLANCE_DIFF are compiling -> stages into TEXTURE5.
+        aroundColor = "#00ffff";
+        hBoth.texSubImageUnits.length = 0;
+        hBoth.mixCalls.length = 0;
+        v.dirty = true;
+        hBoth.engine.wake();
+        hBoth.stepFrame(450);
+        expect(hBoth.texSubImageUnits).not.toContain(2);
+        expect(hBoth.texSubImageUnits).toContain(5);
+        expect(hBoth.mixCalls).toEqual([]);
+
+        // +20 ms: MIX completes while GLANCE_DIFF stays compiling -> promotes smooth fade at share = 0.
+        hBoth.setCompletion(true, "mix");
+        hBoth.stepFrame(20);
+        expect(hBoth.mixCalls.length).toBe(1);
+        expect(hBoth.mixCalls[0]!.share).toBe(0);
+
+        // Advance 380 ms into fade (19 x 20 ms steps).
+        for (let i = 0; i < 19; i++) hBoth.stepFrame(20);
+        const preRecapture = hBoth.mixCalls[hBoth.mixCalls.length - 1]!;
+
+        // +20 ms (400 ms into fade, GLANCE_DIFF still compiling): dirty recapture.
+        if (recaptureBackToRed) aroundColor = "#ff0000";
+        hBoth.mixCalls.length = 0;
+        v.dirty = true;
+        hBoth.engine.wake();
+        hBoth.stepFrame(20);
+        expect(hBoth.mixCalls.length).toBe(1);
+        if (recaptureBackToRed) {
+          expect(hBoth.mixCalls[0]!.share).toBe(0);
+          expect(hBoth.mixCalls[0]!.wasTex).toBe(preRecapture.picTex);
+          expect(hBoth.pendingRafCount).toBe(1);
+        } else {
+          expect(hBoth.mixCalls[0]!.share).toBeCloseTo(0.75, 5);
+          expect(hBoth.mixCalls[0]!.wasTex).toBe(preRecapture.wasTex);
+          hBoth.mixCalls.length = 0;
+          hBoth.stepFrame(200);
+          expect(hBoth.mixCalls).toEqual([]);
+          expect(hBoth.pendingRafCount).toBe(0);
+        }
+      } finally {
+        hBoth.cleanup();
+      }
+    }
+
+    // Sub-case B: MIX stays compiling while GLANCE_DIFF is ready -> stages capture into TEXTURE5, keeps pic intact, and starts smooth MIX once ready.
+    const hB = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = hB.makeView("s4-mix-pending", reflectedLens);
+      hB.engine.add(v);
+      hB.setCompletion(true, "lens");
+      hB.setCompletion(false, "mix");
+      hB.setCompletion(true, "glanceDiff");
+
+      // Frame 1: initial capture uploads to TEXTURE2 (pic).
+      hB.stepFrame(16);
+      expect(hB.texSubImageUnits).toContain(2);
+
+      // Frame 2 (+500 ms): MIX is still compiling -> must stage into TEXTURE5 without overwriting TEXTURE2, keep waking frames.
+      hB.events.length = 0;
+      hB.texSubImageUnits.length = 0;
+      hB.mixShares.length = 0;
+      v.dirty = true;
+      hB.engine.wake();
+      hB.stepFrame(500);
+
+      expect(hB.texSubImageUnits).not.toContain(2);
+      expect(hB.texSubImageUnits).toContain(5);
+      expect(hB.mixShares).toEqual([]);
+      expect(hB.pendingRafCount).toBe(1);
+
+      // Frame 3 (+16 ms): MIX still compiling -> keeps polling cleanly without overwriting pic or drawing mix.
+      hB.texSubImageUnits.length = 0;
+      hB.stepFrame(16);
+      expect(hB.texSubImageUnits).toEqual([]);
+      expect(hB.mixShares).toEqual([]);
+      expect(hB.pendingRafCount).toBe(1);
+
+      // Frame 4 (+16 ms): MIX finishes compiling -> promotes staged next into smooth fade starting at share = 0 and queues glanceDiff probe.
+      hB.setCompletion(true, "mix");
+      hB.queuedBatchDiffs.push([40]);
+      hB.stepFrame(16);
+      expect(hB.mixShares).toEqual([0]);
+      expect(hB.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff").length).toBe(1);
+      expect(hB.pendingRafCount).toBe(1);
+
+      // Frame 5 (+16 ms): smooth cosine step > 0 and < 0.05.
+      hB.mixShares.length = 0;
+      hB.stepFrame(16);
+      expect(hB.mixShares.length).toBe(1);
+      expect(hB.mixShares[0]!).toBeGreaterThan(0);
+      expect(hB.mixShares[0]!).toBeLessThan(0.05);
+    } finally {
+      hB.cleanup();
+    }
+
+    // Sub-case C: MIX fails permanently while a capture is staged -> promotes staged picture cleanly and stops polling.
+    const hC = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = hC.makeView("s4-mix-fail", reflectedLens);
+      hC.engine.add(v);
+      hC.setCompletion(true, "lens");
+      hC.setCompletion(false, "mix");
+      hC.setLinkStatus(false, "mix");
+      hC.setCompletion(true, "glanceDiff");
+
+      hC.stepFrame(16);
+      v.dirty = true;
+      hC.engine.wake();
+      hC.stepFrame(500);
+      expect(hC.pendingRafCount).toBe(1);
+
+      // MIX completes with LINK_STATUS === false -> fallback promotes staged next and idles.
+      hC.setCompletion(true, "mix");
+      hC.events.length = 0;
+      hC.stepFrame(16);
+      expect(hC.mixShares).toEqual([]);
+      expect(hC.events.filter((e) => e.kind === "drawImage" && e.view === "s4-mix-fail").length).toBe(1);
+      expect(hC.pendingRafCount).toBe(0);
+    } finally {
+      hC.cleanup();
     }
   });
 });

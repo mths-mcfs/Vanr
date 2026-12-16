@@ -498,7 +498,18 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       },
       // The flat highlight hides only once the lens has drawn its first frame.
       drawn: () => {
-        if (!active || "glassMoving" in root.dataset) return;
+        if (!active) return;
+        if (apart && !fade && !leaving) {
+          // 140 ms: the highlight is gone, and on the way out back, before the glass has grown or gone.
+          const hl = root.querySelector("[data-glass-highlight]");
+          fade =
+            hl?.animate([{ opacity: getComputedStyle(hl).opacity }, { opacity: 0 }], {
+              duration: 140,
+              easing: "ease-out",
+              fill: "both",
+            }) ?? null;
+        }
+        if ("glassMoving" in root.dataset) return;
         root.dataset.glassMoving = "";
         root.dataset.glassTraveling = "";
         invalidateDomSnapshotCache();
@@ -599,20 +610,16 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       apart = active = true;
       dragX = x;
       dragY = y;
-      // 140 ms: the highlight is gone, and on the way out back, before the glass has grown or gone.
-      const hl = root.querySelector("[data-glass-highlight]");
-      fade =
-        hl?.animate([{ opacity: getComputedStyle(hl).opacity }, { opacity: 0 }], {
-          duration: 140,
-          easing: "ease-out",
-          fill: "both",
-        }) ?? null;
       engine.wake();
     };
     // The press chose nothing: the glass goes back into the point it grew from, and the highlight returns.
     const leave = () => {
       graceTimer = 0;
       if (!apart || pressed) return;
+      if (!("glassMoving" in root.dataset)) {
+        stop();
+        return;
+      }
       leaving = true;
       fade?.reverse();
       engine.wake();
@@ -651,7 +658,8 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       // Let go where it appeared: the click that follows chooses the option. A press that is
       // cancelled, or one no click follows, chooses nothing.
       if (apart) {
-        if (e.type === "pointercancel") leave();
+        if (!("glassMoving" in root.dataset)) stop();
+        else if (e.type === "pointercancel") leave();
         else graceTimer = window.setTimeout(leave, GRACE);
       }
       dragX = dragY = null;

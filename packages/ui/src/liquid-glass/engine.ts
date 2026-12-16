@@ -1221,16 +1221,25 @@ vec3 around(vec2 d, float spread) {
 // Frosted glass: the backdrop under a gaussian blur of deviation sigma (design units),
 // gathered from 32 taps on a golden-angle spiral out to 2.5 deviations. Each tap reads a
 // mip about as wide as the gap between taps, so the frost stays smooth while the backdrop moves.
-vec3 frosted(vec2 p, float sigma) {
+vec3 frosted(vec2 p, float sigma, vec2 shift, bool split) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
-  for (int i = 0; i < 32; i++) {
+  // Uniform-derived trip count prevents Mesa NIR from statically unrolling 32-tap loops.
+  int taps = 32 + min(int(uSize.x), 0);
+  for (int i = 0; i < taps; i++) {
     float f = float(i) + 0.5;
     float r = sqrt(f / 32.0) * 2.5 * sigma;
     float a = f * 2.39996323;
     float w = exp(-0.5 * r * r / (sigma * sigma));
-    sum += backdrop(toUv(p + r * vec2(cos(a), sin(a))), lod) * w;
+    vec2 at = p + r * vec2(cos(a), sin(a));
+    vec3 c = split
+      ? vec3(
+          backdrop(toUv(at + shift), lod).r,
+          backdrop(toUv(at), lod).g,
+          backdrop(toUv(at - shift), lod).b)
+      : backdrop(toUv(at), lod);
+    sum += c * w;
     total += w;
   }
   return sum / total;
@@ -1265,8 +1274,8 @@ float bodyShape(vec2 p) {
     body = mix(d, body, h) - k * h * (1.0 - h);
   }
   // A row of droplets: each melts into the body and the droplets before it, so they leave as a chain.
-  for (int i = 0; i < 4; i++) {
-    if (float(i) >= uDropCount) break;
+  int dropCount = clamp(int(uDropCount), 0, 4);
+  for (int i = 0; i < dropCount; i++) {
     body = melt(length(p - uDrops[i].xy) - uDrops[i].z, body, max(uDrops[i].w, 1e-3));
   }
   return body;
@@ -1300,22 +1309,29 @@ float nearBox(int i, vec2 p) {
 // The shape: its own, melted into every glass within reach.
 float shape(vec2 p) {
   float s = selfShape(p);
-  for (int i = 0; i < 4; i++) {
-    if (float(i) >= uNearCount) break;
+  int nearCount = clamp(int(uNearCount), 0, 4);
+  for (int i = 0; i < nearCount; i++) {
     s = melt(nearBox(i, p), s, max(uNearShape[i].z, 1e-3));
   }
   return s;
 }
 // What casts the drop shadow: the body alone once a blob has a glass of its own.
 float caster(vec2 p) {
-  return uBlobShape.y > 0.0 && uBlobLine.z > 0.5 ? bodyShape(p) : shape(p);
+  float s = bodyShape(p);
+  if (uBlobShape.y > 0.0 && uBlobLine.z > 0.5) return s;
+  if (uBlobShape.y > 0.0) s = melt(roundRect(p - uBlob.xy, uBlob.zw, uBlobShape.x), s, blobSoft(p));
+  int nearCount = clamp(int(uNearCount), 0, 4);
+  for (int i = 0; i < nearCount; i++) {
+    s = melt(nearBox(i, p), s, max(uNearShape[i].z, 1e-3));
+  }
+  return s;
 }
 // The body with corners at least as round as the bend is deep (see uBand in main).
 float field(vec2 p) {
   float f = bodyRect(p - vec2(uBodyX, 0.0), uFieldCorners);
   if (uBlobShape.y > 0.0) f = melt(roundRect(p - uBlob.xy, uBlob.zw, uBlobShape.x), f, blobSoft(p));
-  for (int i = 0; i < 4; i++) {
-    if (float(i) >= uNearCount) break;
+  int nearCount = clamp(int(uNearCount), 0, 4);
+  for (int i = 0; i < nearCount; i++) {
     f = melt(roundRect(p - uNear[i].xy, uNear[i].zw, uNearShape[i].y), f, max(uNearShape[i].z, 1e-3));
   }
   return f;
@@ -1323,8 +1339,8 @@ float field(vec2 p) {
 // The reference darkens linear colour; on sRGB values the same factor is k^(1/2.2).
 float dim(float k) { return pow(clamp(k, 0.0, 1.0), 1.0 / 2.2); }
 vec3 dim(vec3 k) { return pow(clamp(k, 0.0, 1.0), vec3(1.0 / 2.2)); }
-float height(vec2 p, float bevel) {
-  float t = pow(clamp(-shape(p) / bevel, 0.0, 1.0), 1.0 / 1.4);
+float heightAt(float d, float bevel) {
+  float t = pow(clamp(-d / bevel, 0.0, 1.0), 1.0 / 1.4);
   return sqrt(1.0 - (1.0 - t) * (1.0 - t));
 }
 // Radial bend (the SVG card's): towards the centre, strongest at the rim, fading over the
@@ -1344,7 +1360,8 @@ vec3 frostedRadial(vec2 q, float dq, float sigma) {
   float lod = max(log2(sigma * 0.8 * uUnit) - 0.5, 0.0);
   vec3 sum = vec3(0.0);
   float total = 0.0;
-  for (int i = 0; i < 32; i++) {
+  int taps = 32 + min(int(uSize.x), 0);
+  for (int i = 0; i < taps; i++) {
     float f = float(i) + 0.5;
     float r = sqrt(f / 32.0) * 2.5 * sigma;
     float a = f * 2.39996323;
@@ -1378,7 +1395,8 @@ void main() {
   float frostReach = pre ? 1.0 + 2.0 * uFrostPass.y * uDevicePx : 1.0;
   vec2 px = vec2(fc.x, uSize.y - fc.y);
   vec2 local = px / uUnit - uCenter;
-  float dist = shape(local);
+  float mine = selfShape(local);
+  float dist = mine;
 
   // Melted into other glass (COHESION), both canvases draw one body: each its own side of the line
   // where the two glasses are as near (side: how much nearer the nearest neighbour is here). What
@@ -1387,7 +1405,6 @@ void main() {
   // the same values on the line, so it does not show. Without neighbours, each is this glass's own.
   float side = -1.0;
   float share = 1.0;
-  float mine = dist;
   float nearTotal = 1.0;
   float nearT[4] = float[4](0.0, 0.0, 0.0, 0.0);
   float nearD[4] = float[4](0.0, 0.0, 0.0, 0.0);
@@ -1409,8 +1426,8 @@ void main() {
   float glowNear = 0.0;
   float lightNear = 0.0;
   float ownLight = 1.0;
-  if (uNearCount > 0.0) {
-    mine = selfShape(local);
+  int nearCount = clamp(int(uNearCount), 0, 4);
+  if (nearCount > 0) {
     float nearest = 1e9;
     float sumScale = 1.0;
     float sumBevel = uBevel;
@@ -1425,9 +1442,9 @@ void main() {
     float apartAll = 0.0;
     float glowJoined = 0.0;
     float lightJoined = 0.0;
-    for (int i = 0; i < 4; i++) {
-      if (float(i) >= uNearCount) break;
+    for (int i = 0; i < nearCount; i++) {
       float d = nearBox(i, local);
+      dist = melt(d, dist, max(uNearShape[i].z, 1e-3));
       nearD[i] = d;
       nearest = min(nearest, d);
       // How far this point has gone over to the neighbour: 0 to 1 across the bridge's softness.
@@ -1500,9 +1517,8 @@ void main() {
   // sides of the line, as two that have not melted do (see share below). stacked: 0 for glasses
   // side by side, where nothing of this is done, to 1 for one right over the other.
   float stacked = 0.0;
-  if (uNearCount > 0.0) {
-    for (int i = 0; i < 4; i++) {
-      if (float(i) >= uNearCount) break;
+  if (nearCount > 0) {
+    for (int i = 0; i < nearCount; i++) {
       vec4 n = uNear[i];
       float gapX = abs(n.x - uBodyX) - uHalf.x - n.z;
       float gapY = abs(n.y) - uHalf.y - n.w;
@@ -1550,12 +1566,11 @@ void main() {
   // what little the two pictures differ by (each blurs its own picture of the page) does not show
   // as a line. cover: how much of the glass this canvas draws here.
   float cover = 1.0;
-  if (uNearCount > 0.0) {
+  if (nearCount > 0) {
     // (Stacked, each casts its own shadow on both sides: see stacked above.)
     outsideCol *= stacked > 0.0 ? mix(share, 1.0, stacked) : share;
     float fade = 4.0 * uCssPx;
-    for (int i = 0; i < 4; i++) {
-      if (float(i) >= uNearCount) break;
+    for (int i = 0; i < nearCount; i++) {
       float s = mine - nearD[i];
       if (uNearPair[i].x > 0.5) cover *= step(s, fade + 2.0 * uDevicePx);
       else cover *= smoothstep(fade, -fade, s);
@@ -1583,12 +1598,14 @@ void main() {
 
   // Surface normal from the bevel height field.
   float e = 1.25 * scale;
-  float h = height(local, bevel);
-  vec2 grad = vec2(height(local + vec2(e, 0.0), bevel) - h, height(local + vec2(0.0, e), bevel) - h) / e;
+  float shapeX = shape(local + vec2(e, 0.0));
+  float shapeY = shape(local + vec2(0.0, e));
+  float h = heightAt(dist, bevel);
+  vec2 grad = vec2(heightAt(shapeX, bevel) - h, heightAt(shapeY, bevel) - h) / e;
   vec3 normal = normalize(vec3(-grad * 42.0 * scale, 1.0));
   float depth = clamp(1.0 - h, 0.0, 1.0);
   float edge = 1.0 - smoothstep(0.0, bevel * edgeBand, -dist);
-  vec2 dir = normalize(vec2(shape(local + vec2(e, 0.0)) - dist, shape(local + vec2(0.0, e)) - dist) + 1e-6);
+  vec2 dir = normalize(vec2(shapeX - dist, shapeY - dist) + 1e-6);
 
   vec3 glass;
   if (uTextured > 0.5 && uBezel.x > 0.0) {
@@ -1611,9 +1628,7 @@ void main() {
       float deep = frostDeep(dist);
       vec3 frost = deep > 0.0 ? frostPicture() : vec3(0.0);
       if (deep < 1.0) {
-        vec3 here = split
-          ? vec3(frosted(base + spread * 0.7778, frostBlur).r, frosted(base, frostBlur).g, frosted(base - spread * 0.7778, frostBlur).b)
-          : frosted(base, frostBlur);
+        vec3 here = frosted(base, frostBlur, spread * 0.7778, split);
         frost = mix(here, frost, deep);
       }
       if (pre) {
@@ -1679,7 +1694,7 @@ void main() {
       // colour split, so one bent point is enough; uFrostMix lets the sharp bend show through.
       float deep = frostDeep(dist);
       vec3 frost = deep > 0.0 ? frostPicture() : vec3(0.0);
-      if (deep < 1.0) frost = mix(frosted(at + bend, frostBlur * mix(1.0, uFrostEdge, pow(bendEdge, 1.3))), frost, deep);
+      if (deep < 1.0) frost = mix(frosted(at + bend, frostBlur * mix(1.0, uFrostEdge, pow(bendEdge, 1.3)), vec2(0.0), false), frost, deep);
       if (pre) {
         outColor = vec4(frost, 1.0);
         return;
@@ -1714,12 +1729,11 @@ void main() {
   // bridge. Clear glass beside tinted turns all the way by the line, for the tinted side cannot
   // draw what lies behind: that one keeps its own look, and the clear side meets it there.
   float mirrorShare = 1.0;
-  if (uNearCount > 0.0) {
+  if (nearCount > 0) {
     vec3 sumLook = glass;
     float sumW = 1.0;
     float sumMirrors = 1.0;
-    for (int i = 0; i < 4; i++) {
-      if (float(i) >= uNearCount) break;
+    for (int i = 0; i < nearCount; i++) {
       bool clearNear = uNearLook[i].y > 0.5;
       float t = clearNear == (uTextured > 0.5) ? nearT[i] : (clearNear ? 0.0 : min(1.0, 2.0 * nearT[i]));
       float w = t / max(1.0 - t, 1e-4);
@@ -1733,8 +1747,7 @@ void main() {
     // out. Each canvas mirrors its own picture of the surroundings, so the mirror fades out across
     // the bridge too, to nothing on the line: the middle of one body mirrors nothing anyway.
     mirrorShare = sumMirrors / sumW;
-    for (int i = 0; i < 4; i++) {
-      if (float(i) >= uNearCount) break;
+    for (int i = 0; i < nearCount; i++) {
       mirrorShare *= 1.0 - 4.0 * nearT[i] * (1.0 - nearT[i]);
     }
   }
@@ -1786,7 +1799,8 @@ void main() {
   float inside = min(uHalf.x, uHalf.y);
   vec3 seen = vec3(0.0);
   vec3 under = mirrors ? vec3(0.0) : uSurface;
-  for (int i = 0; i < 3; i++) {
+  int mirrorSteps = 3 + min(int(uSize.x), 0);
+  for (int i = 0; i < mirrorSteps; i++) {
     float ahead = look * (0.4 + 0.3 * float(i));
     vec2 at = rimAt + dir * ahead;
     seen += (around(at, mirrorShape.z) * 0.4 + around(at + across, mirrorShape.z) * 0.3 + around(at - across, mirrorShape.z) * 0.3) * uSeen[i];
@@ -1967,6 +1981,22 @@ export function createGlassEngine(): GlassEngine | null {
     maxTexDim,
     vpDims && typeof vpDims[1] === "number" && vpDims[1] > 0 ? vpDims[1] : maxTexDim,
   );
+  type ParallelCompileExt = { COMPLETION_STATUS_KHR: number };
+  const attr = 0;
+  let parallel: ParallelCompileExt | null = null;
+  let completionStatus = 0x91b1;
+  let vs: WebGLShader | null = null;
+  let fs: WebGLShader | null = null;
+  let program: WebGLProgram | null = null;
+  let quadBuf: WebGLBuffer | null = null;
+  let compiling = false;
+  let contextLost = false;
+  let frostPassAt: WebGLUniformLocation | null = null;
+  let originAt: WebGLUniformLocation | null = null;
+  const blank: { back: WebGLTexture | null; front: WebGLTexture | null } = { back: null, front: null };
+  const deleteShaderSafe = (s: WebGLShader | null) => {
+    if (s && typeof gl.deleteShader === "function") gl.deleteShader(s);
+  };
   const compile = (type: number, src: string) => {
     const s = gl.createShader(type);
     if (!s) return null;
@@ -1974,27 +2004,6 @@ export function createGlassEngine(): GlassEngine | null {
     gl.compileShader(s);
     return s;
   };
-  const vs = compile(gl.VERTEX_SHADER, VERTEX);
-  const fs = compile(gl.FRAGMENT_SHADER, softwareGl ? FRAGMENT_LITE : FRAGMENT);
-  const program = gl.createProgram();
-  if (!vs || !fs || !program) return null;
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  // A shader's own status is asked for only when linking fails: every such question waits for
-  // the GPU, and a program that linked has answered it.
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    for (const s of [vs, fs])
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
-        console.warn("[liquid-glass] shader failed to compile", gl.getShaderInfoLog(s));
-    return null;
-  }
-  gl.useProgram(program);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const attr = gl.getAttribLocation(program, "a");
-  gl.enableVertexAttribArray(attr);
-  gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0);
 
   // Shared canvases for textured lenses: what lies beneath, and what rides on top.
   // Each view keeps its own pair of textures, so a frame that only moves the light re-uses them.
@@ -2199,6 +2208,16 @@ export function createGlassEngine(): GlassEngine | null {
     dy: number;
     glance: Uint8ClampedArray | null;
     probe: GlanceProbe | null;
+    pendingMix: {
+      over: number;
+      even: boolean;
+      dx: number;
+      dy: number;
+      left: number;
+      top: number;
+      probe: boolean;
+      glance: Uint8ClampedArray | null;
+    } | null;
     w: number;
     h: number;
     at: number;
@@ -2250,58 +2269,109 @@ export function createGlassEngine(): GlassEngine | null {
    * such a picture: a program of a few lines and the framebuffer it draws through. null = it could not be
    * made, and a new picture takes the old one's place at once, as it did.
    */
-  let mixer:
-    | { program: WebGLProgram; at: WebGLUniformLocation | null; fbo: WebGLFramebuffer; sure: boolean }
-    | null
-    | undefined;
-  const mixerOf = () => {
-    if (mixer !== undefined) return mixer;
-    mixer = null;
-    const shader = compile(gl.FRAGMENT_SHADER, MIX);
+  type ReadyMixer = {
+    state: "ready";
+    program: WebGLProgram;
+    at: WebGLUniformLocation | null;
+    fbo: WebGLFramebuffer;
+    sure: boolean;
+  };
+  type PendingMixer = {
+    state: "compiling";
+    program: WebGLProgram;
+    vs: WebGLShader;
+    fs: WebGLShader;
+    fbo: WebGLFramebuffer;
+  };
+  let mixer: ReadyMixer | PendingMixer | null | undefined;
+  const finishMixer = (m: PendingMixer): ReadyMixer | null => {
+    if (!gl.getProgramParameter(m.program, gl.LINK_STATUS)) {
+      deleteShaderSafe(m.vs);
+      deleteShaderSafe(m.fs);
+      gl.deleteProgram(m.program);
+      gl.deleteFramebuffer(m.fbo);
+      mixer = null;
+      return null;
+    }
+    deleteShaderSafe(m.vs);
+    deleteShaderSafe(m.fs);
+    gl.useProgram(m.program);
+    gl.uniform1i(gl.getUniformLocation(m.program, "uWas"), 4);
+    gl.uniform1i(gl.getUniformLocation(m.program, "uNext"), 5);
+    const at = gl.getUniformLocation(m.program, "uMix");
+    if (program && !compiling) gl.useProgram(program);
+    const ready: ReadyMixer = { state: "ready", program: m.program, at, fbo: m.fbo, sure: false };
+    mixer = ready;
+    return ready;
+  };
+  const mixerOf = (): ReadyMixer | null => {
+    if (mixer === null) return null;
+    if (mixer?.state === "ready") return mixer;
+    if (mixer?.state === "compiling") {
+      if (!gl.getProgramParameter(mixer.program, completionStatus)) return null;
+      return finishMixer(mixer);
+    }
+    const mvs = compile(gl.VERTEX_SHADER, VERTEX);
+    const mfs = compile(gl.FRAGMENT_SHADER, MIX);
     const mixing = gl.createProgram();
     const fbo = gl.createFramebuffer();
-    if (!shader || !mixing || !fbo) return null;
-    gl.attachShader(mixing, vs);
-    gl.attachShader(mixing, shader);
+    if (!mvs || !mfs || !mixing || !fbo) {
+      deleteShaderSafe(mvs);
+      deleteShaderSafe(mfs);
+      if (mixing) gl.deleteProgram(mixing);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      mixer = null;
+      return null;
+    }
+    gl.attachShader(mixing, mvs);
+    gl.attachShader(mixing, mfs);
     // The one triangle both programs draw is read from the same place.
     gl.bindAttribLocation(mixing, attr, "a");
     gl.linkProgram(mixing);
-    if (!gl.getProgramParameter(mixing, gl.LINK_STATUS)) return null;
-    gl.useProgram(mixing);
-    gl.uniform1i(gl.getUniformLocation(mixing, "uWas"), 4);
-    gl.uniform1i(gl.getUniformLocation(mixing, "uNext"), 5);
-    gl.useProgram(program);
-    return (mixer = { program: mixing, at: gl.getUniformLocation(mixing, "uMix"), fbo, sure: false });
+    const pending: PendingMixer = { state: "compiling", program: mixing, vs: mvs, fs: mfs, fbo };
+    if (parallel) {
+      mixer = pending;
+      return null;
+    }
+    return finishMixer(pending);
   };
-  let glanceDiff:
-    | { program: WebGLProgram; lod: WebGLUniformLocation | null; fbo: WebGLFramebuffer; tex: WebGLTexture }
-    | null
-    | undefined;
+  type ReadyGlanceDiff = {
+    state: "ready";
+    program: WebGLProgram;
+    lod: WebGLUniformLocation | null;
+    fbo: WebGLFramebuffer;
+    tex: WebGLTexture;
+  };
+  type PendingGlanceDiff = {
+    state: "compiling";
+    program: WebGLProgram;
+    vs: WebGLShader;
+    fs: WebGLShader;
+  };
+  let glanceDiff: ReadyGlanceDiff | PendingGlanceDiff | null | undefined;
   const glanceStripBytes = new Uint8Array(GLANCE_STRIP_WIDTH * 4);
   const openProbes: GlanceProbe[] = [];
   const inFlightGlanceBatches: GlanceBatch[] = [];
   const glancePboPool: WebGLBuffer[] = [];
-  const glanceDiffOf = () => {
-    if (glanceDiff !== undefined) return glanceDiff;
-    glanceDiff = null;
-    if (
-      softwareGl ||
-      !gl.PIXEL_PACK_BUFFER ||
-      typeof gl.getBufferSubData !== "function" ||
-      typeof gl.fenceSync !== "function" ||
-      typeof gl.clientWaitSync !== "function"
-    )
+  const finishGlanceDiff = (g: PendingGlanceDiff): ReadyGlanceDiff | null => {
+    if (!gl.getProgramParameter(g.program, gl.LINK_STATUS)) {
+      deleteShaderSafe(g.vs);
+      deleteShaderSafe(g.fs);
+      gl.deleteProgram(g.program);
+      glanceDiff = null;
       return null;
-    const shader = compile(gl.FRAGMENT_SHADER, GLANCE_DIFF);
-    const prog = gl.createProgram();
+    }
+    deleteShaderSafe(g.vs);
+    deleteShaderSafe(g.fs);
     const fbo = gl.createFramebuffer();
     const tex = gl.createTexture();
-    if (!shader || !prog || !fbo || !tex) return null;
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, shader);
-    gl.bindAttribLocation(prog, attr, "a");
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    if (!fbo || !tex) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      gl.deleteProgram(g.program);
+      glanceDiff = null;
+      return null;
+    }
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     filters(false);
@@ -2314,14 +2384,56 @@ export function createGlassEngine(): GlassEngine | null {
     if (!ok) {
       gl.deleteTexture(tex);
       gl.deleteFramebuffer(fbo);
-      gl.deleteProgram(prog);
+      gl.deleteProgram(g.program);
+      glanceDiff = null;
       return null;
     }
-    gl.useProgram(prog);
-    gl.uniform1i(gl.getUniformLocation(prog, "uWas"), 4);
-    gl.uniform1i(gl.getUniformLocation(prog, "uNext"), 5);
-    gl.useProgram(program);
-    return (glanceDiff = { program: prog, lod: gl.getUniformLocation(prog, "uLod"), fbo, tex });
+    gl.useProgram(g.program);
+    gl.uniform1i(gl.getUniformLocation(g.program, "uWas"), 4);
+    gl.uniform1i(gl.getUniformLocation(g.program, "uNext"), 5);
+    const lod = gl.getUniformLocation(g.program, "uLod");
+    if (program && !compiling) gl.useProgram(program);
+    const ready: ReadyGlanceDiff = { state: "ready", program: g.program, lod, fbo, tex };
+    glanceDiff = ready;
+    return ready;
+  };
+  const glanceDiffOf = (): ReadyGlanceDiff | null => {
+    if (glanceDiff === null) return null;
+    if (glanceDiff?.state === "ready") return glanceDiff;
+    if (glanceDiff?.state === "compiling") {
+      if (!gl.getProgramParameter(glanceDiff.program, completionStatus)) return null;
+      return finishGlanceDiff(glanceDiff);
+    }
+    if (
+      softwareGl ||
+      !gl.PIXEL_PACK_BUFFER ||
+      typeof gl.getBufferSubData !== "function" ||
+      typeof gl.fenceSync !== "function" ||
+      typeof gl.clientWaitSync !== "function"
+    ) {
+      glanceDiff = null;
+      return null;
+    }
+    const gvs = compile(gl.VERTEX_SHADER, VERTEX);
+    const gfs = compile(gl.FRAGMENT_SHADER, GLANCE_DIFF);
+    const prog = gl.createProgram();
+    if (!gvs || !gfs || !prog) {
+      deleteShaderSafe(gvs);
+      deleteShaderSafe(gfs);
+      if (prog) gl.deleteProgram(prog);
+      glanceDiff = null;
+      return null;
+    }
+    gl.attachShader(prog, gvs);
+    gl.attachShader(prog, gfs);
+    gl.bindAttribLocation(prog, attr, "a");
+    gl.linkProgram(prog);
+    const pending: PendingGlanceDiff = { state: "compiling", program: prog, vs: gvs, fs: gfs };
+    if (parallel) {
+      glanceDiff = pending;
+      return null;
+    }
+    return finishGlanceDiff(pending);
   };
   const acquireGlancePbo = () => {
     const reused = glancePboPool.pop();
@@ -2472,7 +2584,7 @@ export function createGlassEngine(): GlassEngine | null {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.useProgram(program);
+    if (program) gl.useProgram(program);
     const entry: GlanceProbe = { owner: a, view: v, batch: null, slot, cancelled: false, ...info };
     openProbes.push(entry);
     a.probe = entry;
@@ -2544,6 +2656,7 @@ export function createGlassEngine(): GlassEngine | null {
   /** A fade that has run its time: the new picture is the one the glass reads. */
   const settle = (a: Mirrored) => {
     dropProbe(a);
+    a.pendingMix = null;
     [a.pic, a.next] = [a.next, a.pic];
     a.since = 0;
   };
@@ -2577,7 +2690,7 @@ export function createGlassEngine(): GlassEngine | null {
     gl.uniform4f(m.at, a.dx, a.dy, share, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.useProgram(program);
+    if (program) gl.useProgram(program);
     gl.generateMipmap(gl.TEXTURE_2D);
   };
   /** It is taken again this often, at most (ms). */
@@ -2591,12 +2704,6 @@ export function createGlassEngine(): GlassEngine | null {
   /** Something on the page moved or was lit on the last frame, or so far on this one. */
   let busy = false;
   let ranLast = false;
-  // What a lens without layers samples (and ignores): a texture unit is never left empty.
-  const blank = { back: texture(true), front: texture(false) };
-  // (The frost's picture has a texture unit of its own, never left empty either.)
-  gl.activeTexture(gl.TEXTURE3);
-  gl.bindTexture(gl.TEXTURE_2D, blank.front);
-  gl.activeTexture(gl.TEXTURE0);
   /** The page behind a still lens is read again this often while only the light moves (ms). */
   const REPAINT_EVERY = 120;
   /**
@@ -2606,11 +2713,6 @@ export function createGlassEngine(): GlassEngine | null {
    * (ms: a hover's way out, once the pointer has gone).
    */
   const POINTER_NEAR = { reach: 48, after: 600 };
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-  gl.uniform1i(gl.getUniformLocation(program, "uBack"), 0);
-  gl.uniform1i(gl.getUniformLocation(program, "uFront"), 1);
-  gl.uniform1i(gl.getUniformLocation(program, "uAround"), 2);
   /**
    * The frost's own pass. Frost is 32 readings of the page for every pixel of the glass, most of
    * what the GPU does for a frosted card. From `area` device px of glass up, and where the frost
@@ -2623,9 +2725,6 @@ export function createGlassEngine(): GlassEngine | null {
    * frosts by a different amount at every point, and keeps the one pass too.
    */
   const FROST_PASS = { area: 150_000, sigma: 5, texel: 2.5, most: 3 };
-  gl.uniform1i(gl.getUniformLocation(program, "uFrostPic"), 3);
-  const frostPassAt = gl.getUniformLocation(program, "uFrostPass");
-  const originAt = gl.getUniformLocation(program, "uOrigin");
   let originHeldX = Number.NaN;
   let originHeldY = Number.NaN;
   const setOrigin = (x: number, y: number) => {
@@ -2805,7 +2904,7 @@ export function createGlassEngine(): GlassEngine | null {
   };
   const locations = new Map<string, WebGLUniformLocation | null>();
   const u = (name: string) => {
-    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(program, name));
+    if (!locations.has(name)) locations.set(name, program ? gl.getUniformLocation(program, name) : null);
     return locations.get(name) ?? null;
   };
   // Every uniform of a frame goes through `set`, which keeps the values: a view whose frame
@@ -2846,6 +2945,102 @@ export function createGlassEngine(): GlassEngine | null {
   const views = new Set<GlassView>();
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
   let dead = false;
+
+  const completeMainLink = (): boolean => {
+    if (!program) return false;
+    // A shader's own status is asked for only when linking fails: every such question waits for
+    // the GPU, and a program that linked has answered it.
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      for (const s of [vs, fs]) {
+        if (s && !gl.getShaderParameter(s, gl.COMPILE_STATUS))
+          console.warn("[liquid-glass] shader failed to compile", gl.getShaderInfoLog(s));
+      }
+      deleteShaderSafe(vs);
+      deleteShaderSafe(fs);
+      vs = null;
+      fs = null;
+      gl.deleteProgram(program);
+      program = null;
+      return false;
+    }
+    deleteShaderSafe(vs);
+    deleteShaderSafe(fs);
+    vs = null;
+    fs = null;
+    compiling = false;
+    locations.clear();
+    held.clear();
+    originHeldX = Number.NaN;
+    originHeldY = Number.NaN;
+    frostPassHeld = 0;
+    gl.useProgram(program);
+    gl.uniform1i(gl.getUniformLocation(program, "uBack"), 0);
+    gl.uniform1i(gl.getUniformLocation(program, "uFront"), 1);
+    gl.uniform1i(gl.getUniformLocation(program, "uAround"), 2);
+    gl.uniform1i(gl.getUniformLocation(program, "uFrostPic"), 3);
+    frostPassAt = gl.getUniformLocation(program, "uFrostPass");
+    originAt = gl.getUniformLocation(program, "uOrigin");
+    return true;
+  };
+  const initContext = (): boolean => {
+    parallel = gl.getExtension("KHR_parallel_shader_compile") as ParallelCompileExt | null;
+    completionStatus =
+      parallel && typeof parallel.COMPLETION_STATUS_KHR === "number"
+        ? parallel.COMPLETION_STATUS_KHR
+        : 0x91b1;
+    vs = compile(gl.VERTEX_SHADER, VERTEX);
+    fs = compile(gl.FRAGMENT_SHADER, softwareGl ? FRAGMENT_LITE : FRAGMENT);
+    program = gl.createProgram();
+    if (!vs || !fs || !program) {
+      deleteShaderSafe(vs);
+      deleteShaderSafe(fs);
+      if (program) gl.deleteProgram(program);
+      vs = null;
+      fs = null;
+      program = null;
+      return false;
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    // Explicit location 0 prevents getAttribLocation from forcing a synchronous compile stall.
+    gl.bindAttribLocation(program, attr, "a");
+    gl.linkProgram(program);
+    quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(attr);
+    gl.vertexAttribPointer(attr, 2, gl.FLOAT, false, 0, 0);
+    // What a lens without layers samples (and ignores): a texture unit is never left empty.
+    blank.back = texture(true);
+    blank.front = texture(false);
+    // (The frost's picture has a texture unit of its own, never left empty either.)
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, blank.front);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    if (parallel) {
+      compiling = true;
+      return true;
+    }
+    if (!completeMainLink()) {
+      if (quadBuf) {
+        gl.deleteBuffer(quadBuf);
+        quadBuf = null;
+      }
+      if (blank.back) {
+        gl.deleteTexture(blank.back);
+        blank.back = null;
+      }
+      if (blank.front) {
+        gl.deleteTexture(blank.front);
+        blank.front = null;
+      }
+      return false;
+    }
+    return true;
+  };
+  if (!initContext()) return null;
 
   // Colour resolving: paint any CSS colour into a 1×1 canvas and read it back.
   const probeCanvas = document.createElement("canvas");
@@ -3766,6 +3961,8 @@ export function createGlassEngine(): GlassEngine | null {
     let picture: Mirrored | undefined;
     /** That picture shows something new: the rim goes over to it from this frame on (MIRROR.fade). */
     let begun = false;
+    let stagedPendingMix = false;
+    let promotePendingMix: Mirrored["pendingMix"] = null;
     let pendingProbe: GlanceProbeInfo | null = null;
     /** The surroundings this view has, and how much of the new picture is in them on this frame (-1 = all of it, as ever). */
     let seen: Mirrored | undefined;
@@ -3792,6 +3989,7 @@ export function createGlassEngine(): GlassEngine | null {
             dy: 0,
             glance: null,
             probe: null,
+            pendingMix: null,
             w: 0,
             h: 0,
             at: 0,
@@ -3853,9 +4051,34 @@ export function createGlassEngine(): GlassEngine | null {
         const same = a.pic.tex !== null && a.w === aw && a.h === ah && a.reach === reach;
         const dx = ((m.left - a.left) * AROUND_SCALE) / aw;
         const dy = (-(m.top - a.top) * AROUND_SCALE) / ah;
-        if (over > 0 && glanceDiffOf()) {
+        const gd = over > 0 ? glanceDiffOf() : null;
+        const mx = over > 0 && same ? mixerOf() : null;
+        const glanced = over > 0 && !gd ? glanceOf(around.canvas) : null;
+        if (
+          over > 0 &&
+          same &&
+          !mx &&
+          mixer?.state === "compiling" &&
+          (!glanced || !a.glance || unlike(glanced, a.glance))
+        ) {
+          // MIX is still compiling asynchronously: stage the capture into `next` without overwriting `pic`.
           dropProbe(a);
-          if (same && mixerOf()) {
+          a.pendingMix = {
+            over,
+            even: !!f.live,
+            dx,
+            dy,
+            left: m.left,
+            top: m.top,
+            probe: gd !== null || glanceDiff?.state === "compiling",
+            glance: glanced,
+          };
+          stagedPendingMix = true;
+          turning.add(v);
+        } else if (over > 0 && gd) {
+          a.pendingMix = null;
+          dropProbe(a);
+          if (same && mx) {
             const redirect = a.since > 0;
             if (!redirect) {
               begun = true;
@@ -3871,25 +4094,59 @@ export function createGlassEngine(): GlassEngine | null {
           }
           a.glance = null;
         } else {
-          const glanced = over > 0 ? glanceOf(around.canvas) : null;
-          if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
+          a.pendingMix = null;
+          dropProbe(a);
+          if (same && mx && glanced && a.glance && unlike(glanced, a.glance)) {
             begun = true;
             a.since = now;
             a.over = over;
             a.even = !!f.live;
             a.dx = dx;
             a.dy = dy;
-          } else if (!same) a.since = 0;
+          } else if (same && a.since > 0) {
+            a.dx += dx;
+            a.dy += dy;
+          } else if (!same) {
+            a.since = 0;
+          }
           a.glance = glanced;
         }
         a.w = aw;
         a.h = ah;
         a.at = now;
-        a.left = m.left;
-        a.top = m.top;
+        if (!stagedPendingMix) {
+          a.left = m.left;
+          a.top = m.top;
+        }
         a.reach = reach;
         pictured.push(a);
         fresh = false;
+      } else if (a.pendingMix) {
+        const mx = mixerOf();
+        if (mx) {
+          promotePendingMix = a.pendingMix;
+          a.pendingMix = null;
+          a.since = now;
+          a.over = promotePendingMix.over;
+          a.even = promotePendingMix.even;
+          a.dx = promotePendingMix.dx;
+          a.dy = promotePendingMix.dy;
+          a.left = promotePendingMix.left;
+          a.top = promotePendingMix.top;
+          a.glance = glanceDiffOf() ? null : promotePendingMix.glance;
+          fresh = false;
+        } else if (mixer?.state === "compiling") {
+          turning.add(v);
+        } else {
+          const pm = a.pendingMix;
+          a.pendingMix = null;
+          if (a.next.tex) [a.pic, a.next] = [a.next, a.pic];
+          a.left = pm.left;
+          a.top = pm.top;
+          a.glance = glanceDiffOf() ? null : pm.glance;
+          a.since = 0;
+          fresh = false;
+        }
       }
       // On its way to a new picture: this frame is drawn, and the next one too.
       if (a.since) {
@@ -4172,9 +4429,26 @@ export function createGlassEngine(): GlassEngine | null {
         applyRedirect(picture, staged, pendingProbe);
         share = 0;
       }
+    } else if (picture && stagedPendingMix) {
+      gl.activeTexture(gl.TEXTURE5);
+      upload(picture.next, around.canvas, true);
     } else if (picture) {
       gl.activeTexture(picture.since ? gl.TEXTURE5 : gl.TEXTURE2);
       upload(picture.since ? picture.next : picture.pic, around.canvas, true);
+    }
+    if (promotePendingMix && seen) {
+      [seen.pic, seen.was] = [seen.was, seen.pic];
+      if (promotePendingMix.probe && glanceDiffOf() && seen.was.tex && seen.next.tex) {
+        queueGlanceProbe(v, seen, seen.was.tex, seen.next.tex, {
+          redirect: false,
+          staged: null,
+          now: seen.since,
+          over: seen.over,
+          even: seen.even,
+          dx: seen.dx,
+          dy: seen.dy,
+        });
+      }
     }
     if (seen?.since && !seen.probe?.redirect) {
       if (share >= 1) settle(seen);
@@ -4248,17 +4522,111 @@ export function createGlassEngine(): GlassEngine | null {
   // draws, but the hosts still have to get where they were going.
   let coasting = false;
   let coastedAt = 0;
+  let coastRaf = 0;
+  const stopCoast = () => {
+    if (coastRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(coastRaf);
+    coastRaf = 0;
+    coasting = false;
+    coastedAt = 0;
+  };
   const coast = (now: number) => {
+    coastRaf = 0;
+    if (!dead) {
+      coasting = false;
+      coastedAt = 0;
+      return;
+    }
     const dt = coastedAt ? Math.min((now - coastedAt) / 1000, 1 / 30) : 1 / 60;
     coastedAt = now;
     coasting = stepDrivers(dt);
-    if (coasting) requestAnimationFrame(coast);
+    if (coasting && dead) coastRaf = requestAnimationFrame(coast);
     else coastedAt = 0;
   };
   const startCoast = () => {
     if (coasting || !drivers.size) return;
     coasting = true;
-    requestAnimationFrame(coast);
+    coastRaf = requestAnimationFrame(coast);
+  };
+
+  const releaseAuxPrograms = (deleteGl: boolean) => {
+    if (mixer) {
+      if (deleteGl) {
+        if (mixer.state === "compiling") {
+          deleteShaderSafe(mixer.vs);
+          deleteShaderSafe(mixer.fs);
+        }
+        gl.deleteProgram(mixer.program);
+        gl.deleteFramebuffer(mixer.fbo);
+      }
+    }
+    mixer = undefined;
+    if (glanceDiff) {
+      if (deleteGl) {
+        if (glanceDiff.state === "compiling") {
+          deleteShaderSafe(glanceDiff.vs);
+          deleteShaderSafe(glanceDiff.fs);
+        } else {
+          gl.deleteTexture(glanceDiff.tex);
+          gl.deleteFramebuffer(glanceDiff.fbo);
+        }
+        gl.deleteProgram(glanceDiff.program);
+      }
+    }
+    glanceDiff = undefined;
+  };
+  const failMainProgram = () => {
+    compiling = false;
+    dead = true;
+    resetBatch();
+    for (const a of mirrored.values()) {
+      dropProbe(a);
+      a.pendingMix = null;
+      clearTimeout(a.timer);
+      a.timer = 0;
+    }
+    mirrored.clear();
+    turning.clear();
+    painted.clear();
+    openProbes.length = 0;
+    inFlightGlanceBatches.length = 0;
+    for (const pbo of glancePboPool) gl.deleteBuffer(pbo);
+    glancePboPool.length = 0;
+    releaseAuxPrograms(true);
+    if (frostPic.tex) {
+      gl.deleteTexture(frostPic.tex);
+      frostPic.tex = null;
+    }
+    if (frostPic.fbo) {
+      gl.deleteFramebuffer(frostPic.fbo);
+      frostPic.fbo = null;
+    }
+    frostPic.w = frostPic.h = 0;
+    frostPic.broken = false;
+    if (quadBuf) {
+      gl.deleteBuffer(quadBuf);
+      quadBuf = null;
+    }
+    if (blank.back) {
+      gl.deleteTexture(blank.back);
+      blank.back = null;
+    }
+    if (blank.front) {
+      gl.deleteTexture(blank.front);
+      blank.front = null;
+    }
+    for (const v of views) {
+      v.lost();
+      v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
+    }
+    for (const [v, p] of pulls) {
+      const host = hostOf(v);
+      v.held = false;
+      if (host && p.moved) host.style.translate = "";
+      if (host && p.scaled) host.style.scale = "";
+    }
+    pulls.clear();
+    startCoast();
+    if (engine === inst) engine = null;
   };
 
   let raf = 0;
@@ -4266,6 +4634,24 @@ export function createGlassEngine(): GlassEngine | null {
   const frame = (now: number) => {
     raf = 0;
     if (dead) return;
+    if (compiling) {
+      if (!views.size && !drivers.size) return;
+      if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+      if (!program || !gl.getProgramParameter(program, completionStatus)) {
+        if (drivers.size) {
+          const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
+          last = now;
+          stepDrivers(dt);
+        }
+        if (views.size || drivers.size) wake();
+        return;
+      }
+      if (!completeMainLink()) {
+        if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+        failMainProgram();
+        return;
+      }
+    }
     frameResolved = new Map();
     const endSnapshotFrame = beginDomSnapshotFrame();
     try {
@@ -4401,7 +4787,9 @@ export function createGlassEngine(): GlassEngine | null {
     if (turning.size || waiting || inFlightGlanceBatches.length) wake();
   };
   const wake = () => {
-    if (!raf && !dead) raf = requestAnimationFrame(frame);
+    if (raf || dead) return;
+    if (compiling && !views.size && !drivers.size) return;
+    raf = requestAnimationFrame(frame);
   };
   const invalidateAll = () => {
     for (const v of views) v.dirty = true;
@@ -4740,14 +5128,47 @@ export function createGlassEngine(): GlassEngine | null {
   darkScheme.addEventListener("change", invalidateAll);
   // A radial bend scales with the viewport.
   window.addEventListener("resize", invalidateAll, { passive: true });
-  glCanvas.addEventListener("webglcontextlost", () => {
+  glCanvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    if (contextLost || dead) return;
+    contextLost = true;
     dead = true;
+    compiling = false;
     resetBatch();
-    for (const a of mirrored.values()) a.probe = null;
+    for (const a of mirrored.values()) {
+      clearTimeout(a.timer);
+      a.timer = 0;
+      a.probe = null;
+      a.pendingMix = null;
+    }
+    mirrored.clear();
+    turning.clear();
+    painted.clear();
     openProbes.length = 0;
     inFlightGlanceBatches.length = 0;
     glancePboPool.length = 0;
+    releaseAuxPrograms(false);
+    vs = null;
+    fs = null;
+    program = null;
+    quadBuf = null;
+    blank.back = null;
+    blank.front = null;
+    frostPassAt = null;
+    originAt = null;
+    originHeldX = Number.NaN;
+    originHeldY = Number.NaN;
+    frostPassHeld = 0;
+    frostPic.tex = null;
+    frostPic.fbo = null;
+    frostPic.w = frostPic.h = 0;
+    frostPic.broken = false;
+    locations.clear();
+    held.clear();
+    nears.clear();
+    shownButtons.clear();
     for (const v of views) {
+      v.near = undefined;
       v.lost();
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
     }
@@ -4760,7 +5181,28 @@ export function createGlassEngine(): GlassEngine | null {
     }
     pulls.clear();
     startCoast();
-    if (engine === inst) engine = undefined;
+  });
+  glCanvas.addEventListener("webglcontextrestored", () => {
+    if (!contextLost) return;
+    contextLost = false;
+    if (!initContext()) {
+      dead = true;
+      for (const v of views) {
+        v.lost();
+        v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
+      }
+      if (engine === inst) engine = undefined;
+      return;
+    }
+    stopCoast();
+    dead = false;
+    last = 0;
+    for (const v of views) {
+      v.dirty = true;
+      shown.delete(v);
+    }
+    meltsChanged = true;
+    wake();
   });
 
   const inst: GlassEngine = {
@@ -4801,18 +5243,23 @@ export function createGlassEngine(): GlassEngine | null {
       const a = mirrored.get(v);
       if (a) {
         dropProbe(a);
+        a.pendingMix = null;
         mirrored.delete(v);
         turning.delete(v);
         clearTimeout(a.timer);
-        gl.deleteTexture(a.pic.tex);
-        gl.deleteTexture(a.was.tex);
-        gl.deleteTexture(a.next.tex);
+        if (!dead) {
+          gl.deleteTexture(a.pic.tex);
+          gl.deleteTexture(a.was.tex);
+          gl.deleteTexture(a.next.tex);
+        }
       }
       const p = painted.get(v);
       if (!p) return;
       painted.delete(v);
-      gl.deleteTexture(p.back.tex);
-      gl.deleteTexture(p.front.tex);
+      if (!dead) {
+        gl.deleteTexture(p.back.tex);
+        gl.deleteTexture(p.front.tex);
+      }
     },
     wake,
     light: (v, how) => {
