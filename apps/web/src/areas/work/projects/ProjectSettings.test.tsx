@@ -1,0 +1,343 @@
+import { describe, expect, test } from "bun:test";
+import { screen, waitFor, within } from "@testing-library/react";
+import { type App, newServer, renderApp } from "../../../../test/app.tsx";
+
+const HOME = "/workspace/workspace_birchwood";
+const AT = "2026-11-14T10:00:00.000Z";
+
+function withSectors(sectors: { id: string; name: string }[]) {
+  const server = newServer();
+  const baseFetch = server.fetch.bind(server);
+  const body = sectors.map((sector) => ({
+    id: sector.id,
+    archivedAt: null,
+    budgetPerMonthUsd: null,
+    createdAt: AT,
+    description: "",
+    executionProfile: {},
+    name: sector.name,
+    pausedAt: null,
+    pausedReason: null,
+    policy: {},
+    slug: sector.id,
+    status: "active",
+    updatedAt: AT,
+  }));
+  server.fetch = (jar) => {
+    const send = baseFetch(jar);
+    return async (url, init) => {
+      const response = await send(url, init);
+      const parsed = new URL(url, "http://vanr.test");
+      if (parsed.pathname.endsWith("/sectors") && response.ok) {
+        return Response.json({ sectors: body });
+      }
+      return response;
+    };
+  };
+  return server;
+}
+
+async function openSelect(app: App, combobox: HTMLElement) {
+  await app.user.click(combobox);
+}
+
+async function pickOption(app: App, combobox: HTMLElement, optionName: string | RegExp) {
+  await openSelect(app, combobox);
+  const option = await screen.findByRole("option", { name: optionName });
+  await app.user.click(option);
+}
+
+describe("NewProjectDialog and WorkColumn integration", () => {
+  test("opens from the Work sidebar + button, enforces D1 visibility defaults, and navigates to the new project", async () => {
+    const server = withSectors([{ id: "sec_print", name: "Print room" }]);
+    const app = await renderApp({ path: `${HOME}/issues`, signedInAs: "usr_ana", server });
+
+    const sidebar = await screen.findByRole("complementary", { name: "Workspace sidebar" });
+    await app.user.click(within(sidebar).getByRole("button", { name: "New project" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "New project" });
+    const visibilitySelect = within(dialog).getByRole("combobox", { name: "Visibility" });
+    const sectorSelect = within(dialog).getByRole("combobox", { name: "Sector" });
+
+    // General (no sector): defaults to Workspace, and Sector visibility is disabled.
+    expect(visibilitySelect.textContent).toBe("Workspace");
+    await openSelect(app, visibilitySelect);
+    const disabledSectorOpt = await screen.findByRole("option", { name: "Sector" });
+    expect(disabledSectorOpt.hasAttribute("data-disabled")).toBe(true);
+    await app.user.keyboard("{Escape}");
+
+    // D1: selecting a sector automatically switches default visibility to Sector.
+    await pickOption(app, sectorSelect, "Print room");
+    expect(visibilitySelect.textContent).toBe("Sector");
+
+    // Clearing the sector while untouched returns visibility to Workspace.
+    await pickOption(app, sectorSelect, "General (no sector)");
+    expect(visibilitySelect.textContent).toBe("Workspace");
+
+    // Choosing a sector again sets Sector; manual override to Private is preserved.
+    await pickOption(app, sectorSelect, "Print room");
+    expect(visibilitySelect.textContent).toBe("Sector");
+    await pickOption(app, visibilitySelect, "Private");
+    expect(visibilitySelect.textContent).toBe("Private");
+
+    // Fill name, description, color, and default view, then create.
+    await app.user.type(within(dialog).getByRole("textbox", { name: /Name/ }), "Summer launch");
+    await app.user.type(
+      within(dialog).getByRole("textbox", { name: "Description" }),
+      "Print and press launch plan.",
+    );
+    await app.user.click(within(dialog).getByRole("button", { name: "Rose" }));
+    await pickOption(app, within(dialog).getByRole("combobox", { name: "Default view" }), "Board");
+    await app.user.click(within(dialog).getByRole("button", { name: "Create project" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await screen.findByRole("heading", { level: 1, name: "Summer launch" });
+    const created = server.work.projects.find((project) => project.name === "Summer launch");
+    expect(created).toBeDefined();
+    expect(created?.sectorId).toBe("sec_print");
+    expect(created?.visibility).toBe("private");
+    expect(created?.color).toBe("rose");
+    expect(created?.defaultView).toBe("board");
+    expect(app.address()).toBe(`${HOME}/projects/${created?.id}`);
+  });
+});
+
+describe("ProjectSettingsDialog", () => {
+  test("edits metadata, archives/restores, blocks delete on 409 project.has_items, and deletes empty projects", async () => {
+    const server = withSectors([{ id: "sec_print", name: "Print room" }]);
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first !== undefined) {
+      first.projectId = "prj_catalogue";
+      first.columnId = "col_prj_catalogue_todo";
+    }
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+
+    // D6: workspace project must not call member endpoints.
+    expect(server.calls.filter((call) => call.method === "listProjectMembers")).toHaveLength(0);
+    expect(within(dialog).queryByRole("heading", { name: "Members" }) === null).toBe(true);
+
+    // Edit metadata.
+    const nameInput = within(dialog).getByRole("textbox", { name: /Name/ });
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Spring catalogue 2027");
+    await app.user.click(within(dialog).getByRole("button", { name: "Teal" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(server.work.projects.find((p) => p.id === "prj_catalogue")?.name).toBe("Spring catalogue 2027"),
+    );
+    expect(server.work.projects.find((p) => p.id === "prj_catalogue")?.color).toBe("teal");
+
+    // Archive and restore.
+    await app.user.click(within(dialog).getByRole("button", { name: "Archive" }));
+    expect(await within(dialog).findByText("This project is archived.")).toBeDefined();
+    expect(server.work.projects.find((p) => p.id === "prj_catalogue")?.archivedAt).not.toBeNull();
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() =>
+      expect(server.work.projects.find((p) => p.id === "prj_catalogue")?.archivedAt).toBeNull(),
+    );
+
+    // Deleting while task #1 is linked fails cleanly with 409 project.has_items.
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete project" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+    expect(
+      await within(dialog).findByText(
+        "This project still has linked tasks or files. Move or remove them first, or archive the project instead.",
+      ),
+    ).toBeDefined();
+    expect(server.work.projects.some((p) => p.id === "prj_catalogue")).toBe(true);
+
+    // Unlink task #1 and delete again: removes project and navigates to /issues.
+    if (first !== undefined) first.projectId = null;
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/issues`));
+    expect(server.work.projects.some((p) => p.id === "prj_catalogue")).toBe(false);
+  });
+
+  test("handles workspace -> private transition (D5/D6), member management with editor default (D2), and 409 project.last_manager", async () => {
+    const server = withSectors([{ id: "sec_print", name: "Print room" }]);
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+
+    // Before saving as private, no member calls are made.
+    expect(server.calls.filter((call) => call.method === "listProjectMembers")).toHaveLength(0);
+
+    // Switch visibility to Private: shows D5/D6 notice before saving.
+    await pickOption(app, within(dialog).getByRole("combobox", { name: "Visibility" }), "Private");
+    expect(
+      within(dialog).getByText(
+        "Changing to private makes you the initial manager and removes other access. You can add members right after saving.",
+      ),
+    ).toBeDefined();
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+
+    // After saving, Members section appears with Ana as manager.
+    const membersList = await within(dialog).findByRole("list", { name: "Members" });
+    expect(within(membersList).getByText("Ana Beatriz Souza")).toBeDefined();
+
+    // Trying to remove the sole manager shows 409 project.last_manager without breaking state.
+    await app.user.click(within(membersList).getByRole("button", { name: "Remove Ana Beatriz Souza" }));
+    expect(await within(dialog).findByText("A private project needs at least one manager.")).toBeDefined();
+
+    // D2: add-member role selector defaults to Editor.
+    const addForm = within(dialog).getByRole("form", { name: "Add member" });
+    expect(within(addForm).getByRole("combobox", { name: "Role" }).textContent).toBe("Editor");
+
+    await pickOption(app, within(addForm).getByRole("combobox", { name: "Person" }), /Jonas/);
+    await app.user.click(within(addForm).getByRole("button", { name: "Add member" }));
+
+    await waitFor(() => expect(within(membersList).getByText(/Jonas/)).toBeDefined());
+    expect(
+      server.work.projectMembers.find((m) => m.projectId === "prj_catalogue" && m.userId === "usr_jonas")
+        ?.role,
+    ).toBe("editor");
+
+    // Change Jonas's role from Editor to Viewer.
+    const jonasRole = within(membersList).getByRole("combobox", { name: /Role of Jonas/ });
+    await pickOption(app, jonasRole, "Viewer");
+    await waitFor(() =>
+      expect(
+        server.work.projectMembers.find((m) => m.projectId === "prj_catalogue" && m.userId === "usr_jonas")
+          ?.role,
+      ).toBe("viewer"),
+    );
+
+    // Remove Jonas.
+    await app.user.click(within(membersList).getByRole("button", { name: /Remove Jonas/ }));
+    await waitFor(() => expect(within(membersList).queryByText(/Jonas/) === null).toBe(true));
+  });
+
+  test("hides management buttons in ProjectShell for a private project viewer (D3)", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "viewer",
+      createdAt: AT,
+    });
+
+    await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    await waitFor(() => expect(server.calls.some((call) => call.method === "listProjectMembers")).toBe(true));
+    expect(screen.queryByRole("button", { name: "Settings" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Statuses" }) === null).toBe(true);
+  });
+});
+
+describe("StatusManagerDialog", () => {
+  test("creates, renames, recolors, and reorders custom project statuses", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Statuses" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manage statuses" });
+
+    // Create a new status "Approval" in stage "In review" with color "Violet".
+    const addForm = within(dialog).getByRole("form", { name: "Add status" });
+    await app.user.type(within(addForm).getByRole("textbox", { name: "Status name" }), "Approval");
+    await pickOption(app, within(addForm).getByRole("combobox", { name: "Stage" }), "In review");
+    await pickOption(app, within(addForm).getByRole("combobox", { name: "Color" }), "Violet");
+    await app.user.click(within(addForm).getByRole("button", { name: "Add status" }));
+
+    const approvalInput = await within(dialog).findByRole("textbox", { name: "Name of Approval" });
+    expect((approvalInput as HTMLInputElement).value).toBe("Approval");
+
+    // Rename "Approval" to "Client approval" and change its color to "Rose".
+    await app.user.clear(approvalInput);
+    await app.user.type(approvalInput, "Client approval{Enter}");
+    await within(dialog).findByRole("textbox", { name: "Name of Client approval" });
+
+    await pickOption(app, within(dialog).getByRole("combobox", { name: "Color of Client approval" }), "Rose");
+    await waitFor(() =>
+      expect(
+        server.work.projectStatuses.find(
+          (st) => st.projectId === "prj_catalogue" && st.name === "Client approval",
+        )?.color,
+      ).toBe("rose"),
+    );
+
+    // Reorder: move "Client approval" up ahead of "In review" within the reviewing stage, then back down.
+    const approvalStatus = server.work.projectStatuses.find(
+      (st) => st.projectId === "prj_catalogue" && st.name === "Client approval",
+    );
+    const inReviewStatus = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_reviewing");
+    expect(approvalStatus).toBeDefined();
+    expect(inReviewStatus).toBeDefined();
+    expect((approvalStatus?.position ?? 0) > (inReviewStatus?.position ?? 0)).toBe(true);
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Move Client approval up" }));
+    await waitFor(() => {
+      const updatedApproval = server.work.projectStatuses.find((st) => st.id === approvalStatus?.id);
+      const updatedReview = server.work.projectStatuses.find((st) => st.id === inReviewStatus?.id);
+      expect((updatedApproval?.position ?? 99) < (updatedReview?.position ?? 0)).toBe(true);
+    });
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Move Client approval down" }));
+    await waitFor(() => {
+      const updatedApproval = server.work.projectStatuses.find((st) => st.id === approvalStatus?.id);
+      const updatedReview = server.work.projectStatuses.find((st) => st.id === inReviewStatus?.id);
+      expect((updatedApproval?.position ?? 0) > (updatedReview?.position ?? 99)).toBe(true);
+    });
+  });
+
+  test("deletes a status reassigning tasks via moveTo and surfaces 409 issue.column_last_of_stage", async () => {
+    const server = newServer();
+    server.work.projectStatuses.push({
+      id: "col_prj_catalogue_approval",
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_catalogue",
+      name: "Approval",
+      stage: "reviewing",
+      color: "violet",
+      position: 3,
+      agentId: null,
+    });
+    const done = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_done");
+    const canceled = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_canceled");
+    if (done !== undefined) done.position = 4;
+    if (canceled !== undefined) canceled.position = 5;
+
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected seeded issue #1");
+    issue.projectId = "prj_catalogue";
+    issue.columnId = "col_prj_catalogue_reviewing";
+    issue.status = "reviewing";
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Statuses" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manage statuses" });
+
+    // Attempting to delete "To do" (sole status of stage todo) shows 409 issue.column_last_of_stage.
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete To do" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
+    expect(await within(dialog).findByText("Each stage keeps at least one status.")).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    // Delete "In review" (which holds issue #1) moving existing tasks to "Approval".
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete In review" }));
+    const moveToSelect = within(dialog).getByRole("combobox", { name: "Move existing tasks to" });
+    expect(moveToSelect.textContent).toBe("Approval");
+    await app.user.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
+
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("textbox", { name: "Name of In review" }) === null).toBe(true),
+    );
+    expect(server.work.issues.find((each) => each.number === 1)?.columnId).toBe("col_prj_catalogue_approval");
+  });
+});

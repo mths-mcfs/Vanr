@@ -5,9 +5,11 @@ import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueStage, Project, ProjectStatus, ProjectTone, ProjectViewType } from "@vanr/contract";
 import {
+  Button,
   Callout,
   EmptyState,
   Group,
+  Icon,
   IdentityRow,
   Row,
   Screen,
@@ -17,16 +19,34 @@ import {
   TabsTrigger,
   Tile,
 } from "@vanr/ui";
-import { FolderKanban, Lock } from "lucide-react";
-import { type ComponentType, createContext, Suspense, useCallback, useContext, useMemo } from "react";
+import { FolderKanban, Lock, Settings, SlidersHorizontal } from "lucide-react";
+import {
+  type ComponentType,
+  createContext,
+  Suspense,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+} from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
-import { ISSUES_REFRESH_MS, isClosed, SEARCH_MAX, useActors, useColumnName } from "../issues/shared.tsx";
+import {
+  ISSUES_REFRESH_MS,
+  isClosed,
+  SEARCH_MAX,
+  useActors,
+  useColumnName,
+  useConfigures,
+  useMyId,
+} from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog.tsx";
+import { StatusManagerDialog } from "./StatusManagerDialog.tsx";
 import { TaskPeek } from "./TaskPeek.tsx";
 
 export const PROJECT_VIEWS = [
@@ -285,7 +305,7 @@ export function ProjectShell({
         : state.q === "" && (data.openIssueCount ?? 0) > 0 && projectIssues.length === 0
           ? "incomplete"
           : null;
-  const HeaderActions = slots?.headerActions;
+  const HeaderActions = slots?.headerActions ?? DefaultProjectHeaderActions;
   const Toolbar = slots?.toolbar;
   const ActiveView = mountedViews.find((entry) => entry.id === activeView)?.component;
   const peeking = state.task !== undefined;
@@ -318,9 +338,7 @@ export function ProjectShell({
             nameAs="h1"
             {...(data.description !== null &&
               data.description.trim() !== "" && { description: data.description })}
-            trailing={
-              HeaderActions !== undefined ? <HeaderActions workspaceId={workspaceId} project={data} /> : null
-            }
+            trailing={<HeaderActions workspaceId={workspaceId} project={data} />}
           />
           <div className="project-head__meta">
             {sector !== null && (
@@ -336,7 +354,11 @@ export function ProjectShell({
               {data.visibility === "private" && <Lock size={12} aria-hidden="true" />}
               {t(`project.visibility.${data.visibility}`)}
             </span>
-            {data.archivedAt !== null && <span className="project-head__badge">{t("project.archived")}</span>}
+            {data.archivedAt !== null && (
+              <span className="project-head__badge project-head__badge--archived">
+                {t("project.archived")}
+              </span>
+            )}
             <span className="project-head__count">{t("project.openCount", { count: openCount })}</span>
           </div>
         </Group>
@@ -380,6 +402,68 @@ export function ProjectShell({
         </div>
       </Screen>
     </ProjectShellContext.Provider>
+  );
+}
+
+/** Default header actions for managing a project's statuses and settings (D3). */
+export function DefaultProjectHeaderActions({
+  workspaceId,
+  project,
+}: {
+  workspaceId: string;
+  project: Project;
+}) {
+  const t = useMessages("work");
+  const isAdmin = useConfigures(workspaceId);
+  const myId = useMyId();
+  const [dialog, setDialog] = useState<"settings" | "statuses" | null>(null);
+  // D6: never query project members on workspace/sector projects.
+  const members = useApiQuery(
+    "listProjectMembers",
+    { workspaceId, projectId: project.id },
+    { enabled: project.visibility === "private" && !isAdmin },
+  );
+
+  // For private projects, non-admins see management actions only when their explicit role is manager.
+  // For workspace/sector projects, the Project contract does not expose a canManage flag (sector leads
+  // can also manage), so we show the buttons and surface 403 clearly inside the dialogs if denied.
+  const canManage =
+    isAdmin ||
+    project.visibility !== "private" ||
+    (members.data?.some((member) => member.userId === myId && member.role === "manager") ?? false);
+
+  if (!canManage) return null;
+
+  return (
+    <div className="project-head__actions">
+      <Button
+        variant="secondary"
+        size="sm"
+        icon={<Icon icon={SlidersHorizontal} size="sm" />}
+        onClick={() => setDialog("statuses")}
+      >
+        {t("project.statuses.action")}
+      </Button>
+      <Button
+        variant="secondary"
+        size="sm"
+        icon={<Icon icon={Settings} size="sm" />}
+        onClick={() => setDialog("settings")}
+      >
+        {t("project.settings.action")}
+      </Button>
+      {dialog === "statuses" && (
+        <StatusManagerDialog
+          workspaceId={workspaceId}
+          projectId={project.id}
+          {...(project.statuses !== undefined && { initialStatuses: project.statuses })}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === "settings" && (
+        <ProjectSettingsDialog workspaceId={workspaceId} project={project} onClose={() => setDialog(null)} />
+      )}
+    </div>
   );
 }
 
