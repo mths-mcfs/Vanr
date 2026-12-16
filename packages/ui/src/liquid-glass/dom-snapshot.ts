@@ -925,47 +925,48 @@ function overlapsClip(
   );
 }
 
-function collectEarlierSiblingOverlays(
+function collectSiblingOverlays(
   rootSib: Element,
   rootSibEntry: CachedStyle,
   parentInFlexOrGrid: boolean,
   curLayer: number,
   curZ: number,
+  paintsAfter: boolean,
   clip: { left: number; top: number; right: number; bottom: number },
   styleEntryOf: (el: Element) => CachedStyle,
   rectOf: (el: Element) => DOMRect,
   overlays: Element[],
 ) {
-  const visit = (el: Element, entry: CachedStyle, trapped: boolean) => {
+  const visit = (el: Element, entry: CachedStyle, trapped: boolean, aboveCur: boolean) => {
     const inFG = /flex|grid/.test(entry.display);
     for (const child of Array.from(el.children)) {
       if (child.hasAttribute("data-glass-skip")) continue;
       const ce = styleEntryOf(child);
-      if (
-        ce.display === "none" ||
-        ce.visibility === "hidden" ||
-        (ce.style.opacity !== "" && Number(ce.style.opacity) < 0.01)
-      ) {
+      if (ce.display === "none" || (ce.style.opacity !== "" && Number(ce.style.opacity) < 0.01)) {
         continue;
       }
-      if (ce.position === "fixed" || ce.position === "sticky") {
-        if (overlapsClip(rectOf(child), clip)) overlays.push(child);
-        continue;
-      }
-      if (!trapped) {
+      const visible = ce.visibility !== "hidden";
+      const isPinned = ce.position === "fixed" || ce.position === "sticky";
+      let childAbove = aboveCur || isPinned;
+      if (!childAbove && !trapped) {
         const [cl, cz] = layerOf(ce.style, inFG);
-        if (cl > curLayer || (cl === curLayer && cz > curZ)) {
-          if (ce.display !== "contents" && overlapsClip(rectOf(child), clip)) {
-            overlays.push(child);
-            continue;
-          }
-        }
+        if (cl > curLayer || (cl === curLayer && cz > curZ)) childAbove = true;
       }
-      if (ce.display !== "contents" && !overlapsClip(rectOf(child), clip)) continue;
-      visit(child, ce, trapped || createsStackingContext(ce, inFG));
+      if (childAbove && visible && ce.display !== "contents" && overlapsClip(rectOf(child), clip)) {
+        overlays.push(child);
+      }
+      visit(child, ce, trapped || createsStackingContext(ce, inFG), childAbove);
     }
   };
-  visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid));
+  if (
+    paintsAfter &&
+    rootSibEntry.visibility !== "hidden" &&
+    rootSibEntry.display !== "contents" &&
+    overlapsClip(rectOf(rootSib), clip)
+  ) {
+    overlays.push(rootSib);
+  }
+  visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid), paintsAfter);
 }
 
 /**
@@ -1045,8 +1046,8 @@ export function inspectScrollbox(
         clip.bottom = Math.min(clip.bottom, ar.bottom);
       }
     }
-    // Collect any sibling (or fixed/sticky/higher-stacking descendant of an overlapping earlier sibling)
-    // painted above scrollbox along the path to root that overlaps clip.
+    // Collect any sibling or nested fixed/sticky/higher-stacking descendant along the path to root
+    // that paints above scrollbox and overlaps clip (without pruning subtrees by ancestor rect).
     for (
       let cur: Element | null = scrollbox;
       cur && cur !== root && cur.parentElement;
@@ -1067,40 +1068,28 @@ export function inspectScrollbox(
         const sibEntry = styleEntryOf(sib);
         if (
           sibEntry.display === "none" ||
-          sibEntry.visibility === "hidden" ||
           (sibEntry.style.opacity !== "" && Number(sibEntry.style.opacity) < 0.01)
         )
           continue;
-        if (sibEntry.position === "fixed" || sibEntry.position === "sticky") {
-          if (overlapsClip(rectOf(sib), clip)) overlays.push(sib);
-          continue;
-        }
-        const [sibLayer, sibZ] = layerOf(sibEntry.style, inFlexOrGrid);
+        const isPinned = sibEntry.position === "fixed" || sibEntry.position === "sticky";
+        const [sibLayer, sibZ] = isPinned ? [4, 0] : layerOf(sibEntry.style, inFlexOrGrid);
         const paintsAfter =
-          sibLayer > curLayer || (sibLayer === curLayer && (sibZ > curZ || (sibZ === curZ && seenCur)));
-        if (!paintsAfter) {
-          if (sibEntry.display === "contents" || overlapsClip(rectOf(sib), clip)) {
-            collectEarlierSiblingOverlays(
-              sib,
-              sibEntry,
-              inFlexOrGrid,
-              curLayer,
-              curZ,
-              clip,
-              styleEntryOf,
-              rectOf,
-              overlays,
-            );
-          }
-          continue;
-        }
-        if (sibEntry.display === "contents") {
-          opaque = false;
-          break;
-        }
-        if (overlapsClip(rectOf(sib), clip)) overlays.push(sib);
+          isPinned ||
+          sibLayer > curLayer ||
+          (sibLayer === curLayer && (sibZ > curZ || (sibZ === curZ && seenCur)));
+        collectSiblingOverlays(
+          sib,
+          sibEntry,
+          inFlexOrGrid,
+          curLayer,
+          curZ,
+          paintsAfter,
+          clip,
+          styleEntryOf,
+          rectOf,
+          overlays,
+        );
       }
-      if (!opaque) break;
     }
   }
 

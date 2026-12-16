@@ -1262,4 +1262,198 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
         ),
     ).toBe(true);
   });
+
+  test("S4: inspects non-overlapping earlier and later sibling subtrees for nested fixed, sticky, visibility-override, and overflowing overlays", () => {
+    const resolve = (css: string) => engineMod.parseAbsoluteRgba(css) ?? [1, 1, 1, 1];
+    const rootEl = document.createElement("div");
+    rootEl.getBoundingClientRect = () => makeRect(0, 0, 500, 400);
+
+    // Earlier sibling outside clip [0..400] (at left: -10, width: 10) with nested fixed, sticky,
+    // an extra non-overlapping wrapper level, and a visibility:hidden wrapper with visible fixed child.
+    const earlierOffClip = document.createElement("div");
+    earlierOffClip.style.position = "absolute";
+    earlierOffClip.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+
+    const fixedChild = document.createElement("div");
+    fixedChild.style.position = "fixed";
+    fixedChild.style.zIndex = "99";
+    fixedChild.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+
+    const stickyChild = document.createElement("div");
+    stickyChild.style.position = "sticky";
+    stickyChild.getBoundingClientRect = () => makeRect(0, 10, 200, 60);
+
+    const extraWrapper = document.createElement("div");
+    extraWrapper.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+    const deepFixed = document.createElement("div");
+    deepFixed.style.position = "fixed";
+    deepFixed.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    extraWrapper.append(deepFixed);
+
+    const hiddenWrapper = document.createElement("div");
+    hiddenWrapper.style.visibility = "hidden";
+    hiddenWrapper.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+    const visibleInsideHidden = document.createElement("div");
+    visibleInsideHidden.style.visibility = "visible";
+    visibleInsideHidden.style.position = "fixed";
+    visibleInsideHidden.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    hiddenWrapper.append(visibleInsideHidden);
+
+    earlierOffClip.append(fixedChild, stickyChild, extraWrapper, hiddenWrapper);
+
+    const scrollbox = document.createElement("div");
+    scrollbox.style.overflowY = "auto";
+    scrollbox.style.backgroundColor = "rgb(255, 255, 255)";
+    scrollbox.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+
+    // Later paintsAfter sibling outside clip containing an overflowing child that overlaps clip.
+    const laterOffClip = document.createElement("div");
+    laterOffClip.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+    const laterOverflowingChild = document.createElement("div");
+    laterOverflowingChild.style.position = "absolute";
+    laterOverflowingChild.getBoundingClientRect = () => makeRect(20, 20, 150, 80);
+    laterOffClip.append(laterOverflowingChild);
+
+    rootEl.append(earlierOffClip, scrollbox, laterOffClip);
+    document.body.append(rootEl);
+
+    const info = inspectScrollbox(scrollbox, rootEl, resolve);
+    expect(info.overlays).toContain(fixedChild);
+    expect(info.overlays).toContain(stickyChild);
+    expect(info.overlays).toContain(deepFixed);
+    expect(info.overlays).toContain(visibleInsideHidden);
+    expect(info.overlays).toContain(laterOverflowingChild);
+  });
+
+  test("S5: suspends scrollbox riding while CSS transitions run, resumes after end, and removes all listeners on unmount", async () => {
+    const state = { scrollTop: 0, hostBaseTop: 120 };
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          "div",
+          {
+            id: "scrollbox",
+            tabIndex: 0,
+            style: { overflowY: "auto", backgroundColor: "rgb(255, 255, 255)" },
+          },
+          React.createElement(
+            "button",
+            { id: "host", type: "button", "data-glass-host": "" },
+            React.createElement(GlassLayer, { material: "clear" }),
+          ),
+        ),
+      );
+    });
+
+    const scrollbox = document.getElementById("scrollbox") as HTMLElement;
+    const host = document.getElementById("host") as HTMLElement;
+    setupScrollboxGeometry(scrollbox, host, state);
+
+    // Track addEventListener / removeEventListener on scrollbox to verify zero leaks on unmount.
+    const activeListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const origAdd = scrollbox.addEventListener.bind(scrollbox);
+    const origRemove = scrollbox.removeEventListener.bind(scrollbox);
+    scrollbox.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => {
+      let set = activeListeners.get(type);
+      if (!set) activeListeners.set(type, (set = new Set()));
+      set.add(listener);
+      origAdd(type, listener, options);
+    }) as typeof scrollbox.addEventListener;
+    scrollbox.removeEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ) => {
+      activeListeners.get(type)?.delete(listener);
+      origRemove(type, listener, options);
+    }) as typeof scrollbox.removeEventListener;
+
+    let running = false;
+    let getAnimCalls = 0;
+    scrollbox.getAnimations = (() => {
+      getAnimCalls++;
+      return running ? [{ playState: "running" } as Animation] : [];
+    }) as typeof scrollbox.getAnimations;
+
+    const view = views[0]!;
+    view.canvas.width = 160;
+    view.canvas.height = 100;
+    triggerIO(host, true);
+    view.dirty = false;
+    const back = makeBackTarget();
+    const paint = () =>
+      view
+        .lens(false)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        );
+
+    expect(
+      view
+        .lens(true)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(true);
+
+    // Idle riding does NOT call getAnimations().
+    getAnimCalls = 0;
+    state.scrollTop = 10;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(false);
+    expect(getAnimCalls).toBe(0);
+
+    // Focus triggers a running CSS transition: riding suspends across every scroll frame.
+    running = true;
+    scrollbox.dispatchEvent(new Event("focusin"));
+    scrollbox.dispatchEvent(new Event("transitionstart"));
+    for (let i = 1; i <= 4; i++) {
+      state.scrollTop = 10 + i * 2;
+      scrollbox.dispatchEvent(new Event("scroll"));
+      expect(paint()).toBe(true);
+    }
+
+    // Transition finishes via transitionend: next frame captures final state, then riding resumes with 0 getAnimations calls.
+    running = false;
+    scrollbox.dispatchEvent(new Event("transitionend"));
+    state.scrollTop = 20;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(true);
+
+    getAnimCalls = 0;
+    state.scrollTop = 22;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(false);
+    expect(getAnimCalls).toBe(0);
+
+    // Self-heal if animated element vanishes before transitionend fires.
+    running = true;
+    scrollbox.dispatchEvent(new Event("transitionstart"));
+    state.scrollTop = 24;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(true);
+    running = false; // no transitionend fired
+    state.scrollTop = 26;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(true); // captures final resting frame
+    getAnimCalls = 0;
+    state.scrollTop = 28;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(paint()).toBe(false); // riding resumed cleanly
+    expect(getAnimCalls).toBe(0);
+
+    // Unmount cleans up all scrollbox listeners with zero leaks.
+    await act(async () => {
+      root?.unmount();
+      root = null;
+    });
+    const remaining = [...activeListeners.values()].reduce((sum, set) => sum + set.size, 0);
+    expect(remaining).toBe(0);
+  });
 });

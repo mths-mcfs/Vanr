@@ -536,6 +536,8 @@ const followed = new WeakSet<Element>();
 
 type ScrollboxWatch = {
   gen: number;
+  animating: boolean;
+  checkAnim: boolean;
   listeners: Set<() => void>;
   ro: ResizeObserver;
   mo: MutationObserver;
@@ -543,14 +545,22 @@ type ScrollboxWatch = {
 };
 
 const scrollboxWatches = new WeakMap<Element, ScrollboxWatch>();
-const SCROLLBOX_INVALIDATE_EVENTS = [
-  "focusin",
-  "focusout",
-  "mouseover",
-  "mouseout",
-  "animationstart",
-  "transitionstart",
+const SCROLLBOX_TRIGGER_EVENTS = ["focusin", "focusout", "mouseover", "mouseout"] as const;
+const SCROLLBOX_ANIM_START_EVENTS = ["transitionstart", "animationstart"] as const;
+const SCROLLBOX_ANIM_END_EVENTS = [
+  "transitionend",
+  "transitioncancel",
+  "animationend",
+  "animationcancel",
 ] as const;
+
+function hasRunningAnimations(sc: Element): boolean {
+  if (typeof sc.getAnimations !== "function") return false;
+  for (const anim of sc.getAnimations({ subtree: true })) {
+    if (anim.playState === "running") return true;
+  }
+  return false;
+}
 
 function isGlassInternalMutation(record: MutationRecord): boolean {
   if (record.type !== "attributes") return false;
@@ -574,11 +584,28 @@ function subscribeScrollbox(sc: Element, onInvalidate: () => void): () => void {
       watch.gen++;
       for (const notify of listeners) notify();
     };
+    const onTrigger = () => {
+      if (!watch) return;
+      watch.checkAnim = true;
+      invalidate();
+    };
+    const onAnimStart = () => {
+      if (!watch) return;
+      watch.animating = true;
+      watch.checkAnim = false;
+      invalidate();
+    };
+    const onAnimEnd = () => {
+      if (!watch) return;
+      watch.animating = hasRunningAnimations(sc);
+      watch.checkAnim = false;
+      invalidate();
+    };
     const ro = new ResizeObserver(invalidate);
     ro.observe(sc);
     const mo = new MutationObserver((records) => {
       if (records.every(isGlassInternalMutation)) return;
-      invalidate();
+      onTrigger();
     });
     mo.observe(sc, {
       childList: true,
@@ -586,15 +613,35 @@ function subscribeScrollbox(sc: Element, onInvalidate: () => void): () => void {
       characterData: true,
       attributes: true,
     });
-    for (const type of SCROLLBOX_INVALIDATE_EVENTS) {
-      sc.addEventListener(type, invalidate, { passive: true });
+    for (const type of SCROLLBOX_TRIGGER_EVENTS) {
+      sc.addEventListener(type, onTrigger, { passive: true });
+    }
+    for (const type of SCROLLBOX_ANIM_START_EVENTS) {
+      sc.addEventListener(type, onAnimStart, { passive: true });
+    }
+    for (const type of SCROLLBOX_ANIM_END_EVENTS) {
+      sc.addEventListener(type, onAnimEnd, { passive: true });
     }
     const cleanupEvents = () => {
-      for (const type of SCROLLBOX_INVALIDATE_EVENTS) {
-        sc.removeEventListener(type, invalidate);
+      for (const type of SCROLLBOX_TRIGGER_EVENTS) {
+        sc.removeEventListener(type, onTrigger);
+      }
+      for (const type of SCROLLBOX_ANIM_START_EVENTS) {
+        sc.removeEventListener(type, onAnimStart);
+      }
+      for (const type of SCROLLBOX_ANIM_END_EVENTS) {
+        sc.removeEventListener(type, onAnimEnd);
       }
     };
-    watch = { gen: 0, listeners, ro, mo, cleanupEvents };
+    watch = {
+      gen: 0,
+      animating: hasRunningAnimations(sc),
+      checkAnim: false,
+      listeners,
+      ro,
+      mo,
+      cleanupEvents,
+    };
     scrollboxWatches.set(sc, watch);
   }
   watch.listeners.add(onInvalidate);
@@ -1387,6 +1434,15 @@ export function GlassLayer({
                     page.scrollbox?.isConnected && page.scrollbox.contains(host) ? page.scrollbox : null;
                   const scInfo = sc ? inspectScrollbox(sc, root, engine.resolveColor) : null;
                   const scWatch = sc ? scrollboxWatches.get(sc) : undefined;
+                  let scAnimating = false;
+                  if (sc && scWatch?.animating) {
+                    if (hasRunningAnimations(sc)) {
+                      scAnimating = true;
+                    } else {
+                      scWatch.animating = false;
+                      page.stale = true;
+                    }
+                  }
                   const scx = sc ? sc.scrollLeft : 0;
                   const scy = sc ? sc.scrollTop : 0;
                   const key = `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}:${Math.round(scrollX)}:${Math.round(scrollY)}:${Math.round(scx)}:${Math.round(scy)}`;
@@ -1405,6 +1461,7 @@ export function GlassLayer({
                     !sc ||
                     (!!scInfo?.opaque &&
                       page.scRiding &&
+                      !scAnimating &&
                       !hasSkippedAncestor(sc, root, shouldSkip) &&
                       sc.clientWidth === page.sccw &&
                       sc.clientHeight === page.scch &&
@@ -1501,7 +1558,9 @@ export function GlassLayer({
                   const carried = rides && byScroll;
                   const again =
                     !!page.ctx &&
-                    (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)));
+                    (page.stale ||
+                      scAnimating ||
+                      (holds ? recoloured : (moved && !rides) || (aged && !carried)));
                   clearTimeout(page.timer);
                   page.timer = 0;
                   if (page.ctx && again) {
@@ -1600,6 +1659,13 @@ export function GlassLayer({
                     });
                     page.pinned = found.pinned;
                     page.rigid = !found.loose;
+                    if (ridingSc) {
+                      const nextWatch = scrollboxWatches.get(ridingSc);
+                      if (nextWatch?.checkAnim) {
+                        nextWatch.checkAnim = false;
+                        if (hasRunningAnimations(ridingSc)) nextWatch.animating = true;
+                      }
+                    }
                     page.painted = [];
                     page.pins = [];
                     for (const el of found.touched ? found.pinned : []) {
