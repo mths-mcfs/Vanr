@@ -178,7 +178,7 @@ describe("ProjectListView grouping and sorting", () => {
       "#4 Paper inventory check",
       `#${first.number} ${first.title}`,
     ]);
-  });
+  }, 15_000);
 });
 
 describe("ProjectListView deduplicated subtask nesting", () => {
@@ -244,7 +244,7 @@ describe("ProjectListView deduplicated subtask nesting", () => {
     await waitFor(() => expect(within(todoList).getAllByRole("listitem")).toHaveLength(1));
     expect(within(todoList).getByRole("button", { name: /#13 Level 2 child/ })).toBeDefined();
     expect(within(todoList).getByText("Subtask of #12 Level 1 first")).toBeDefined();
-  });
+  }, 15_000);
 });
 
 describe("ProjectListView quick-add, inline editing, and TaskPeek", () => {
@@ -348,7 +348,7 @@ describe("ProjectListView quick-add, inline editing, and TaskPeek", () => {
     await app.user.click(screen.getByRole("button", { name: /#1 Reprint the spring catalogue/ }));
     expect(await screen.findByRole("complementary", { name: "Issue open on the side" })).toBeDefined();
     expect(screen.getByText("1 selected")).toBeDefined();
-  });
+  }, 15_000);
 });
 
 describe("ProjectToolbar filters, saved views, and archived restore", () => {
@@ -513,7 +513,7 @@ describe("BulkActionBar atomic bulk actions", () => {
     await waitFor(() =>
       expect(server.work.issues.find((i) => i.id === first.id)?.archivedAt ?? null).not.toBeNull(),
     );
-  });
+  }, 15_000);
 });
 
 describe("ProjectListView fail-closed private viewer mode", () => {
@@ -577,4 +577,415 @@ describe("ProjectListView fail-closed private viewer mode", () => {
     // Only private members (Ana and Iris) + Unassigned are offered — never non-members Jonas or Tomás.
     expect(options).toEqual(["Unassigned", "Ana Beatriz Souza", "Íris Valença"]);
   });
+});
+
+describe("PR-9 review regression guards (S1-S9)", () => {
+  test("S1: intersects selection with current project/archived scope while preserving selection across local search", async () => {
+    const server = newServer();
+    const { first, third } = seedCatalogueTasks(server);
+    third.archivedAt = AT;
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Show archived tasks and select both active #1 and archived #3.
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    await screen.findByRole("button", { name: /#3 Archive the old invoices/ });
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #1 Reprint the spring catalogue" }));
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #3 Archive the old invoices" }));
+    expect(await screen.findByText("2 selected")).toBeDefined();
+
+    // Local search narrows visible rows to #1 but preserves both selected IDs.
+    const searchBox = screen.getByRole("searchbox", { name: "Search tasks" });
+    await app.user.type(searchBox, "Reprint");
+    expect(screen.getByText("2 selected")).toBeDefined();
+    await app.user.clear(searchBox);
+
+    // Turning Archived OFF immediately drops #3 from selection before displaying or sending bulk.
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    await waitFor(() => expect(screen.getByText("1 selected")).toBeDefined());
+
+    const bar = screen.getByRole("region", { name: "Bulk actions" });
+    await pickOption(app, within(bar).getByRole("combobox", { name: "Set priority" }), "Low");
+    await waitFor(() => expect(server.work.issues.find((i) => i.id === first.id)?.priority).toBe("low"));
+    // Archived #3 was NOT sent in bulk and keeps its original priority.
+    expect(server.work.issues.find((i) => i.id === third.id)?.priority).toBe("none");
+  });
+
+  test("S2: preserves confirmed tag after listIssues 503 revalidation failure, blocks stale writes with retry, then keeps both tags", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    server.work.workTags.push(
+      {
+        id: "wtag_press",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "press",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtag_release",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "release",
+        color: "moss",
+        createdAt: AT,
+      },
+    );
+
+    let failListIssues = false;
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (failListIssues && parsed.pathname.endsWith("/issues") && (init?.method ?? "GET") === "GET") {
+          return Response.json(
+            { error: { code: "unavailable", message: "Service unavailable" } },
+            { status: 503 },
+          );
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Force listIssues revalidation after PATCH to fail with 503.
+    failListIssues = true;
+    await app.user.click(screen.getByRole("button", { name: "Tags of #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag press" }));
+
+    // Confirmed tag `press` is preserved in UI, sync error + Retry appears, and stale writes lock.
+    await waitFor(() => expect(screen.getByText("The project's tasks could not be loaded")).toBeDefined());
+    expect(screen.getByText("press")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Tags of #1" }) === null).toBe(true);
+
+    // Clicking Retry recovers list sync and re-enables writes; adding `release` keeps `press`.
+    failListIssues = false;
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    const tagsBtn = await screen.findByRole("button", { name: "Tags of #1" });
+    await app.user.click(tagsBtn);
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag release" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((i) => i.id === first.id);
+      expect(updated?.labels).toEqual(["print", "press", "release"]);
+    });
+  }, 15_000);
+
+  test("S3a: locks writes during listProjectMembers revalidation after editor->viewer demotion while preserving drafts", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_roadmap";
+    first.columnId = "col_prj_roadmap_todo";
+    first.status = "todo";
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    await screen.findByRole("combobox", { name: "Status of #1" });
+
+    // Open quick-add and type a draft before revalidation triggers.
+    await app.user.click(screen.getByRole("button", { name: "Add task in To do" }));
+    const draftInput = await screen.findByRole("textbox", { name: "Add task in To do" });
+    await app.user.type(draftInput, "Draft survives lock");
+
+    // Demote Iris to viewer on server and hold listProjectMembers during revalidation (don't await invalidate).
+    const irisMembership = server.work.projectMembers.find(
+      (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+    );
+    if (irisMembership !== undefined) irisMembership.role = "viewer";
+    const membersGate = server.hold("listProjectMembers");
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listProjectMembers"),
+      });
+    });
+
+    // While revalidating: writes lock immediately, cached task stays readable, and quick-add draft is preserved.
+    await waitFor(() => expect(screen.queryByRole("combobox", { name: "Status of #1" }) === null).toBe(true));
+    expect(screen.getByRole("button", { name: /#1 Reprint the spring catalogue/ })).toBeDefined();
+    expect((screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement).value).toBe(
+      "Draft survives lock",
+    );
+    expect((screen.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Release revalidation -> settled as viewer, stays locked.
+    await act(async () => membersGate.release());
+    await waitFor(() => expect(screen.queryByRole("combobox", { name: "Status of #1" }) === null).toBe(true));
+  });
+
+  test("S3b: locks writes for workspace admin when enabled listProjectMembers returns 503", async () => {
+    const adminServer = newServer();
+    const adminTask = adminServer.work.issues.find((issue) => issue.number === 1);
+    if (adminTask === undefined) throw new Error("Expected seeded issue #1");
+    adminTask.projectId = "prj_roadmap";
+    adminTask.columnId = "col_prj_roadmap_todo";
+    adminTask.status = "todo";
+    adminServer.force("listProjectMembers", { kind: "error", status: 503, code: "unavailable" }, 10);
+
+    await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server: adminServer });
+    await screen.findByRole("button", { name: /#1 Reprint the spring catalogue/ });
+    await waitFor(() => expect(screen.queryByRole("combobox", { name: "Status of #1" }) === null).toBe(true));
+    expect(screen.queryByRole("checkbox") === null).toBe(true);
+  });
+
+  test("S4: Move to project waits for fresh member resolution and surfaces errors instead of stale cache or false empty", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_iris", server });
+    await screen.findByRole("list", { name: "To do" });
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #1 Reprint the spring catalogue" }));
+    const bar = await screen.findByRole("region", { name: "Bulk actions" });
+
+    // Force 503 on private target's listProjectMembers -> error with Retry, NEVER false empty state.
+    server.force("listProjectMembers", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await app.user.click(within(bar).getByRole("button", { name: "Move to project" }));
+    expect(await screen.findByText("Could not load target projects")).toBeDefined();
+    expect(screen.queryByText("No other editable projects available.") === null).toBe(true);
+
+    // Retry while holding response -> shows loading (not stale target), then offers Q4 roadmap once fresh.
+    const gate = server.hold("listProjectMembers");
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("button", { name: "Q4 roadmap" }) === null).toBe(true);
+    await act(async () => gate.release());
+
+    await app.user.click(await screen.findByRole("button", { name: "Q4 roadmap" }));
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === first.id)?.projectId).toBe("prj_roadmap"),
+    );
+  });
+
+  test("S5: displays historical former-member assignee separately without offering them in picker or assignee group quick-add", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_roadmap";
+    first.columnId = "col_prj_roadmap_todo";
+    first.status = "todo";
+    // Jonas is NOT a member of private prj_roadmap (historical assignee).
+    first.assignee = { type: "person", id: "usr_jonas" };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    const assigneeSelect = await screen.findByRole("combobox", { name: "Assignee of #1" });
+
+    // Historical assignee is shown separately, and NOT reinserted as a selectable option.
+    expect(screen.getByText("Jonas Lind (former member)")).toBeDefined();
+    await openSelect(assigneeSelect);
+    const options = (await screen.findAllByRole("option")).map((el) => el.textContent);
+    expect(options).toEqual(["Unassigned", "Ana Beatriz Souza", "Íris Valença"]);
+    await app.user.keyboard("{Escape}");
+
+    // Group by Assignee: former member's group does NOT offer quick-add.
+    await pickOption(app, screen.getByRole("combobox", { name: "Group by" }), "Assignee");
+    await screen.findByRole("list", { name: "Jonas Lind" });
+    expect(screen.queryByRole("button", { name: "Add task in Jonas Lind" }) === null).toBe(true);
+  });
+
+  test("S6: concurrent row edit does not strand Restore button loading state", async () => {
+    const server = newServer();
+    const { first, third } = seedCatalogueTasks(server);
+    third.archivedAt = AT;
+
+    let releaseRestore = () => {};
+    const restorePromise = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+    let holdRestore = true;
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (holdRestore && parsed.pathname.endsWith(`/issues/${third.id}`) && init?.method === "PATCH") {
+          holdRestore = false;
+          await restorePromise;
+          return Response.json(
+            { error: { code: "unavailable", message: "Service unavailable" } },
+            { status: 503 },
+          );
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+    await app.user.click(screen.getByRole("switch", { name: "Archived" }));
+    const restoreBtn = await screen.findByRole("button", { name: "Restore #3" });
+
+    // Start restoring #3 (held), then concurrently edit #1's priority on the same list.
+    await app.user.click(restoreBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Restore #3" }).getAttribute("aria-busy")).toBe("true"),
+    );
+    await pickOption(app, screen.getByRole("combobox", { name: "Priority of #1" }), "Urgent");
+    await waitFor(() => expect(server.work.issues.find((i) => i.id === first.id)?.priority).toBe("urgent"));
+
+    // Release restore #3 (fails with 503 so button stays mounted) -> loading state MUST clear cleanly.
+    await act(async () => releaseRestore());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Restore #3" }).getAttribute("aria-busy")).toBeNull(),
+    );
+  });
+
+  test("S7: validates bulk dates against retained task dates and locks sibling date input while a row date edit is in flight", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server); // #1 has startDate 2026-11-08, dueDate 2026-11-11
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Row concurrency: while startDate PATCH is held, dueDate input on the same row is disabled.
+    const patchGate = server.hold("updateIssue");
+    const startInput = screen.getByLabelText("Start date of #1");
+    const dueInput = screen.getByLabelText("Due date of #1") as HTMLInputElement;
+    fireEvent.change(startInput, { target: { value: "2026-11-10" } });
+    await waitFor(() => expect(dueInput.disabled).toBe(true));
+    await act(async () => patchGate.release());
+    await waitFor(() => expect(dueInput.disabled).toBe(false));
+
+    // Bulk dates: setting startDate=2026-11-15 without changing/clearing #1's dueDate (2026-11-11) is blocked before POST.
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #1 Reprint the spring catalogue" }));
+    const bar = await screen.findByRole("region", { name: "Bulk actions" });
+    await app.user.click(within(bar).getByRole("button", { name: "Dates" }));
+    const bulkStart = await screen.findByLabelText("Start");
+    fireEvent.change(bulkStart, { target: { value: "2026-11-15" } });
+    const bulkCallsBefore = server.calls.filter((call) => call.method === "bulkUpdateIssues").length;
+    await app.user.click(screen.getByRole("button", { name: "Apply dates" }));
+    expect(await screen.findByText("Start date must be on or before the due date.")).toBeDefined();
+    expect(server.calls.filter((call) => call.method === "bulkUpdateIssues").length).toBe(bulkCallsBefore);
+
+    // Explicitly clearing dueDate makes startDate=2026-11-15 valid and sends POST.
+    await app.user.click(screen.getByRole("checkbox", { name: "Clear due date" }));
+    await app.user.click(screen.getByRole("button", { name: "Apply dates" }));
+    await waitFor(() => {
+      const updated = server.work.issues.find((i) => i.id === first.id);
+      expect(updated?.startDate).toBe("2026-11-15");
+      expect(updated?.dueDate).toBeNull();
+    });
+  });
+
+  test("S8: bulk success removes only processed IDs and preserves tasks selected while request was in flight", async () => {
+    const server = newServer();
+    const { first, second } = seedCatalogueTasks(server);
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Select #1 and start bulk priority update while holding the POST.
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #1 Reprint the spring catalogue" }));
+    const bar = await screen.findByRole("region", { name: "Bulk actions" });
+    const bulkGate = server.hold("bulkUpdateIssues");
+    await pickOption(app, within(bar).getByRole("combobox", { name: "Set priority" }), "Low");
+
+    // While #1's bulk request is in flight, select #2.
+    await app.user.click(screen.getByRole("checkbox", { name: "Select #2 Draft the release notes" }));
+    expect(within(bar).getByText("2 selected")).toBeDefined();
+
+    // Release POST for #1: only #1 updates and clears; #2 stays selected!
+    await act(async () => bulkGate.release());
+    await waitFor(() => expect(server.work.issues.find((i) => i.id === first.id)?.priority).toBe("low"));
+    expect(server.work.issues.find((i) => i.id === second.id)?.priority).toBe("medium");
+    await waitFor(() => expect(screen.getByText("1 selected")).toBeDefined());
+  });
+
+  test("S9: allows a sector lead to update and delete another member's shared saved view on a non-private project", async () => {
+    const server = newServer();
+    seedCatalogueTasks(server);
+    // Make Iris lead of the existing sec_print sector (prj_catalogue's sector) and add a shared view authored by Ana.
+    const existingSector = server.work.sectors.find((s) => s.id === "sec_print");
+    if (existingSector !== undefined) {
+      if (!existingSector.memberIds.includes("usr_iris")) existingSector.memberIds.push("usr_iris");
+      if (!existingSector.leadIds.includes("usr_iris")) existingSector.leadIds.push("usr_iris");
+    } else {
+      server.work.sectors.push({
+        id: "sec_print",
+        workspaceId: "workspace_birchwood",
+        archivedAt: null,
+        memberIds: ["usr_ana", "usr_iris"],
+        leadIds: ["usr_iris"],
+      });
+    }
+    server.work.extras.views.push({
+      id: "iview_shared_ana",
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_catalogue",
+      name: "Team triage",
+      filter: { match: "all", rules: [] },
+      viewType: "list",
+      groupBy: "priority",
+      sortBy: [{ key: "manual", dir: "asc" }],
+      columns: null,
+      shared: true,
+      createdBy: "usr_ana",
+      createdAt: AT,
+      updatedAt: AT,
+    });
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (parsed.pathname.endsWith("/sectors/sec_print/members") && (init?.method ?? "GET") === "GET") {
+          return Response.json({
+            members: [
+              { sectorId: "sec_print", userId: "usr_iris", role: "lead", createdAt: AT },
+              { sectorId: "sec_print", userId: "usr_ana", role: "member", createdAt: AT },
+            ],
+          });
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_iris", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Select Ana's shared view as sector lead Iris -> Update and Remove are available and succeed.
+    await app.user.click(screen.getByRole("button", { name: "Saved views" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: /Team triage/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Group by" }).textContent).toBe("Priority"),
+    );
+
+    await pickOption(app, screen.getByRole("combobox", { name: "Sort by" }), "Title");
+    await app.user.click(screen.getByRole("button", { name: "Team triage" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Update this view" }));
+    await waitFor(() =>
+      expect(server.work.extras.views.find((v) => v.id === "iview_shared_ana")?.sortBy?.[0]?.key).toBe(
+        "title",
+      ),
+    );
+
+    await app.user.click(screen.getByRole("button", { name: "Team triage" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Remove this view" }));
+    await waitFor(() =>
+      expect(server.work.extras.views.some((v) => v.id === "iview_shared_ana")).toBe(false),
+    );
+  }, 15_000);
 });

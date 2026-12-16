@@ -12,6 +12,8 @@ import { href } from "../routes.ts";
 export function useSession(): {
   me: Me | null | undefined;
   isLoading: boolean;
+  isFetching: boolean;
+  isSuccess: boolean;
   failed: boolean;
   error: unknown;
   retry: () => void;
@@ -23,6 +25,8 @@ export function useSession(): {
   return {
     me: query.data,
     isLoading: query.isPending,
+    isFetching: query.isFetching,
+    isSuccess: query.isSuccess,
     failed: query.isError,
     error: query.error,
     retry: () => void query.refetch(),

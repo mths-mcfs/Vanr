@@ -350,7 +350,7 @@ export function ProjectToolbar({
         </Dialog>
       )}
 
-      {saveDialogOpen && canEdit && (
+      {saveDialogOpen && (
         <Dialog open onOpenChange={(next) => !next && setSaveDialogOpen(false)}>
           <DialogContent
             size="sm"
@@ -364,14 +364,14 @@ export function ProjectToolbar({
                   value={viewName}
                   maxLength={VIEW_NAME_MAX}
                   placeholder={t("project.toolbar.viewNamePlaceholder")}
-                  disabled={createView.isPending}
+                  disabled={!canEdit || createView.isPending}
                   onChange={(event) => setViewName(event.target.value)}
                 />
               </Field>
               <Switch
                 label={t("project.toolbar.viewShared")}
                 checked={viewShared}
-                disabled={createView.isPending}
+                disabled={!canEdit || createView.isPending}
                 onCheckedChange={setViewShared}
               />
               <div className="project-toolbar__view-actions">
@@ -386,7 +386,7 @@ export function ProjectToolbar({
                 <Button
                   type="submit"
                   variant="primary"
-                  disabled={viewName.trim() === "" || createView.isPending}
+                  disabled={!canEdit || viewName.trim() === "" || createView.isPending}
                   loading={createView.isPending}
                 >
                   {t("views.save")}

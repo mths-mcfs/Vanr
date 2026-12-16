@@ -1447,6 +1447,7 @@ export default {
   "project.list.restoreOf": "Restaurar #{number}",
   "project.list.noDate": "—",
   "project.list.readOnly": "Acesso somente leitura",
+  "project.list.formerAssignee": "{name} (ex-membro)",
 
   "project.bulk.label": "Ações em lote",
   "project.bulk.selected": { one: "{count} selecionada", other: "{count} selecionadas" },
@@ -1460,6 +1461,7 @@ export default {
   "project.bulk.clearStart": "Limpar início",
   "project.bulk.clearDue": "Limpar prazo",
   "project.bulk.moveProject": "Mover para projeto",
+  "project.bulk.moveFailed": "Não deu para carregar os projetos de destino",
   "project.bulk.noTargetProjects": "Nenhum outro projeto editável disponível.",
   "project.bulk.archive": "Arquivar",
   "project.bulk.updated": { one: "{count} tarefa atualizada", other: "{count} tarefas atualizadas" },

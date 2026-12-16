@@ -34,6 +34,7 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigati
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
+import { useSession } from "../../../session/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
 import { completeFilter, EMPTY_FILTER, matches, ruleCount } from "../issues/filter.ts";
 import {
@@ -197,6 +198,7 @@ export function ProjectShell({
   const t = useMessages("work");
   const shell = useMessages("shell");
   const go = useGo();
+  const session = useSession();
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
   const actors = useActors(workspaceId);
@@ -253,16 +255,29 @@ export function ProjectShell({
 
   // D6 & S2: never query project members on workspace/sector projects or while leaving private.
   // For admins on an empty private project, defer fetching until tasks exist or settings open.
+  const privateMembersEnabled =
+    ready &&
+    project.data.visibility === "private" &&
+    !leavingPrivate &&
+    (!isAdmin || allProjectIssues.length > 0);
   const privateMembersQuery = useApiQuery(
     "listProjectMembers",
     { workspaceId, projectId },
-    {
-      enabled:
-        ready &&
-        project.data.visibility === "private" &&
-        !leavingPrivate &&
-        (!isAdmin || allProjectIssues.length > 0),
-    },
+    { enabled: privateMembersEnabled },
+  );
+
+  // S9: mirror work-access.ts — sector leads can manage shared views on non-private sector-linked projects.
+  const isProjectCreator = ready && project.data.createdBy !== null && project.data.createdBy === myId;
+  const sectorMembersEnabled =
+    ready &&
+    !isAdmin &&
+    !isProjectCreator &&
+    project.data.visibility !== "private" &&
+    project.data.sectorId !== null;
+  const sectorMembersQuery = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: project.data?.sectorId ?? "" },
+    { enabled: sectorMembersEnabled },
   );
 
   const mountedViews = slots?.views ?? DEFAULT_PROJECT_VIEWS;
@@ -329,11 +344,33 @@ export function ProjectShell({
     [project.data?.statuses],
   );
 
+  const meReady =
+    session.me !== null &&
+    session.me !== undefined &&
+    session.isSuccess &&
+    !session.failed &&
+    !session.isFetching;
+  const projectFresh = project.isSuccess && !project.isError && !project.isFetching;
+  const privateMembersFresh =
+    !privateMembersEnabled ||
+    (privateMembersQuery.isSuccess && !privateMembersQuery.isError && !privateMembersQuery.isFetching);
+  const isSectorLead =
+    sectorMembersEnabled &&
+    sectorMembersQuery.isSuccess &&
+    !sectorMembersQuery.isError &&
+    !sectorMembersQuery.isFetching &&
+    sectorMembersQuery.data.some((member) => member.userId === myId && member.role === "lead");
+
   const { assignablePeople, assignablePeopleReady } = useMemo(() => {
     if (!ready || project.data.visibility !== "private") {
       return { assignablePeople: actors.people, assignablePeopleReady: true };
     }
-    if (privateMembersQuery.isError || privateMembersQuery.data === undefined) {
+    if (
+      !privateMembersQuery.isSuccess ||
+      privateMembersQuery.isError ||
+      privateMembersQuery.isFetching ||
+      privateMembersQuery.data === undefined
+    ) {
       return { assignablePeople: [] as AssignablePerson[], assignablePeopleReady: false };
     }
     const byId = new Map(actors.people.map((person) => [person.id, person]));
@@ -348,17 +385,27 @@ export function ProjectShell({
       })
       .sort((a, b) => a.name.localeCompare(b.name));
     return { assignablePeople: people, assignablePeopleReady: true };
-  }, [actors.people, privateMembersQuery.data, privateMembersQuery.isError, project.data?.visibility, ready]);
+  }, [
+    actors.people,
+    privateMembersQuery.data,
+    privateMembersQuery.isError,
+    privateMembersQuery.isFetching,
+    privateMembersQuery.isSuccess,
+    project.data?.visibility,
+    ready,
+  ]);
 
-  // Fail closed: private projects disable all edits until membership resolves to editor/manager (or admin).
+  // S3 fail closed: separate cached reads from write authorization. Require getMe, getProject, and
+  // (when enabled) listProjectMembers to be resolved cleanly without error or in-flight revalidation,
+  // checked BEFORE the admin shortcut.
   const { canEdit, canManage } = useMemo(() => {
-    if (!ready) return { canEdit: false, canManage: false };
+    if (!ready || !meReady || !projectFresh) return { canEdit: false, canManage: false };
     if (project.data.visibility === "private") {
-      if (isAdmin) return { canEdit: true, canManage: true };
-      if (leavingPrivate || privateMembersQuery.isError || privateMembersQuery.data === undefined) {
+      if (leavingPrivate || !privateMembersFresh) {
         return { canEdit: false, canManage: false };
       }
-      const role = privateMembersQuery.data.find((member) => member.userId === myId)?.role ?? null;
+      if (isAdmin) return { canEdit: true, canManage: true };
+      const role = privateMembersQuery.data?.find((member) => member.userId === myId)?.role ?? null;
       return {
         canEdit: role === "editor" || role === "manager",
         canManage: role === "manager",
@@ -366,16 +413,19 @@ export function ProjectShell({
     }
     return {
       canEdit: true,
-      canManage: isAdmin || (project.data.createdBy !== null && project.data.createdBy === myId),
+      canManage: isAdmin || isProjectCreator || isSectorLead,
     };
   }, [
     isAdmin,
+    isProjectCreator,
+    isSectorLead,
     leavingPrivate,
+    meReady,
     myId,
+    privateMembersFresh,
     privateMembersQuery.data,
-    privateMembersQuery.isError,
-    project.data?.createdBy,
     project.data?.visibility,
+    projectFresh,
     ready,
   ]);
 

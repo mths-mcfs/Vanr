@@ -2,8 +2,9 @@
 // collapsible groups, deduplicated subtask nesting up to 3 levels (keeping orphan subtasks visible
 // with a subtle parent indicator when filtered), inline editable cells, archived badge + restore,
 // quick-add at the end of each group inheriting the group's field, multi-select checkboxes (100 max)
-// with floating BulkActionBar, and fail-closed read-only mode when !canEdit.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+// with floating BulkActionBar, and fail-closed read-only mode when !canEdit or list sync fails.
+import { useQueryClient } from "@tanstack/react-query";
+import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   Issue,
   IssueInput,
@@ -33,6 +34,7 @@ import {
   TaskInlineTagsCell,
   TaskPriorityCell,
   TaskStatusCell,
+  useTaskRowDates,
 } from "./TaskInlineCells.tsx";
 
 const WORKSPACE_ISSUE_LIMIT = 1_000;
@@ -190,6 +192,7 @@ type TaskGroup = {
   readonly tone?: ProjectTone;
   readonly items: readonly Issue[];
   readonly quickAddDefaults: Partial<IssueInput>;
+  readonly allowQuickAdd: boolean;
   readonly collapsible: boolean;
 };
 
@@ -216,13 +219,15 @@ export function ProjectListView({
   const actors = useActors(workspaceId);
   const columnName = useColumnName();
   const outcome = useOutcome();
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
-  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  // Reset selection when switching projects, never when opening TaskPeek or changing filters/grouping.
+  // Reset selection when switching projects, never when opening TaskPeek or changing local search/filters.
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
@@ -230,6 +235,46 @@ export function ProjectListView({
       setSelectedIds(new Set());
     }
   }, [project.id]);
+
+  // S1: intersect selection with current project & includeArchived scope (`allProjectIssues`),
+  // dropping tasks that left the project or were hidden when Archived was turned off, while
+  // preserving selection across local search and FilterBuilder narrowing.
+  const validProjectIssueIds = useMemo(
+    () => new Set(allProjectIssues.map((issue) => issue.id)),
+    [allProjectIssues],
+  );
+
+  useEffect(() => {
+    if (issuesLoading) return;
+    setSelectedIds((current) => {
+      let changed = false;
+      for (const id of current) {
+        if (!validProjectIssueIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return current;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (validProjectIssueIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [issuesLoading, validProjectIssueIds]);
+
+  const effectiveSelectedIds = useMemo(() => {
+    const next = new Set<string>();
+    for (const id of selectedIds) {
+      if (validProjectIssueIds.has(id)) next.add(id);
+    }
+    return next;
+  }, [selectedIds, validProjectIssueIds]);
+
+  const selectedIssues = useMemo(
+    () => allProjectIssues.filter((issue) => effectiveSelectedIds.has(issue.id)),
+    [allProjectIssues, effectiveSelectedIds],
+  );
 
   // Fetch work tags once at list level so rows don't open N subscriptions.
   const tagsQuery = useApiQuery("listWorkTags", {
@@ -243,12 +288,30 @@ export function ProjectListView({
     [project.id, tagsQuery.data],
   );
 
+  // S2: update listIssues and getIssueBySeq caches synchronously BEFORE triggering invalidations
+  // (useApiMutation runs `invalidates` before `onSuccess`, so calling setQueriesData inside a manual
+  // onSuccess first avoids overwriting a failed 503 revalidation back to success).
   const updateIssue = useApiMutation("updateIssue", {
-    invalidates: () => [
-      { method: "listIssues", args: { workspaceId } },
-      { method: "getProject", args: { workspaceId, projectId: project.id } },
-      { method: "getIssueBySeq", args: { workspaceId } },
-    ],
+    onSuccess: (updated) => {
+      queryClient.setQueriesData<Issue[]>(
+        { queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }) },
+        (list) =>
+          Array.isArray(list) ? list.map((each) => (each.id === updated.id ? updated : each)) : list,
+      );
+      queryClient.setQueryData(
+        queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(updated.number) }),
+        updated,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: project.id } }),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "getIssueBySeq", args: { workspaceId } }),
+      });
+    },
   });
 
   const createIssue = useApiMutation("createIssue", {
@@ -264,9 +327,17 @@ export function ProjectListView({
     [updateIssue, workspaceId],
   );
 
+  // S2: block stale writes when listIssues sync failed until Retry succeeds.
+  const effectiveCanEdit = canEdit && issuesError === null;
+
   const defaultColumnId = useMemo(
     () => statuses.find((status) => status.stage === "todo")?.id ?? statuses[0]?.id,
     [statuses],
+  );
+
+  const assignableIds = useMemo(
+    () => new Set(assignablePeople.map((person) => person.id)),
+    [assignablePeople],
   );
 
   const statusCounts = useMemo(() => {
@@ -295,6 +366,7 @@ export function ProjectListView({
           label: project.name,
           items: issues,
           quickAddDefaults: { ...(defaultColumnId !== undefined && { columnId: defaultColumnId }) },
+          allowQuickAdd: true,
           collapsible: false,
         },
       ];
@@ -319,6 +391,7 @@ export function ProjectListView({
           tone: statusTone(status),
           items: byStatus.get(status.id) ?? [],
           quickAddDefaults: { columnId: status.id },
+          allowQuickAdd: true,
           collapsible: true,
         }))
         .filter((group) => !hasActiveFilter || group.items.length > 0);
@@ -348,16 +421,23 @@ export function ProjectListView({
         if (b.personId === null) return -1;
         return a.label.localeCompare(b.label);
       });
-      return entries.map((entry) => ({
-        id: `assignee:${entry.personId ?? "unassigned"}`,
-        label: entry.label,
-        items: entry.items,
-        quickAddDefaults: {
-          ...(defaultColumnId !== undefined && { columnId: defaultColumnId }),
-          assignee: entry.personId === null ? null : { type: "person", id: entry.personId },
-        },
-        collapsible: true,
-      }));
+      return entries.map((entry) => {
+        // S5: never allow quick-add to assign a new task to a former private-project member.
+        const isAssignableMember =
+          entry.personId === null || (assignablePeopleReady && assignableIds.has(entry.personId));
+        return {
+          id: `assignee:${entry.personId ?? "unassigned"}`,
+          label: entry.label,
+          items: entry.items,
+          quickAddDefaults: {
+            ...(defaultColumnId !== undefined && { columnId: defaultColumnId }),
+            assignee:
+              entry.personId !== null && isAssignableMember ? { type: "person", id: entry.personId } : null,
+          },
+          allowQuickAdd: isAssignableMember,
+          collapsible: true,
+        };
+      });
     }
 
     if (state.groupBy === "priority") {
@@ -376,6 +456,7 @@ export function ProjectListView({
           ...(defaultColumnId !== undefined && { columnId: defaultColumnId }),
           priority,
         },
+        allowQuickAdd: true,
         collapsible: true,
       })).filter((group) => group.items.length > 0);
     }
@@ -410,12 +491,15 @@ export function ProjectListView({
           ...(defaultColumnId !== undefined && { columnId: defaultColumnId }),
           dueDate: defaultDueDate,
         },
+        allowQuickAdd: true,
         collapsible: true,
       }))
       .filter((group) => group.items.length > 0);
   }, [
     actors,
+    assignableIds,
     assignablePeople,
+    assignablePeopleReady,
     columnName,
     defaultColumnId,
     hasActiveFilter,
@@ -449,7 +533,10 @@ export function ProjectListView({
 
   const toggleSelectOne = (issueId: string, checked: boolean) => {
     setSelectedIds((current) => {
-      const next = new Set(current);
+      const next = new Set<string>();
+      for (const id of current) {
+        if (validProjectIssueIds.has(id)) next.add(id);
+      }
       if (checked) {
         if (next.size >= BULK_MAX_SELECTION && !next.has(issueId)) {
           toast.push({ tone: "warning", title: t("project.bulk.limit", { max: BULK_MAX_SELECTION }) });
@@ -466,7 +553,10 @@ export function ProjectListView({
   const toggleSelectBatch = (ids: readonly string[], select: boolean) => {
     let capped = false;
     setSelectedIds((current) => {
-      const next = new Set(current);
+      const next = new Set<string>();
+      for (const id of current) {
+        if (validProjectIssueIds.has(id)) next.add(id);
+      }
       if (select) {
         for (const id of ids) {
           if (next.size >= BULK_MAX_SELECTION && !next.has(id)) {
@@ -485,37 +575,60 @@ export function ProjectListView({
     }
   };
 
-  const handleRestore = (issue: Issue) => {
-    if (!canEdit || restoringId !== null) return;
-    setRestoringId(issue.id);
-    updateIssue.mutate(
-      { workspaceId, issueId: issue.id, body: { archived: false } },
-      {
-        onSuccess: () => {
-          outcome.done(t("issue.restoredDone"));
-        },
-        onError: (error) => {
-          outcome.failed(error);
-        },
-        onSettled: () => setRestoringId(null),
-      },
-    );
+  const removeFromSelection = useCallback((ids: readonly string[]) => {
+    const processed = new Set(ids);
+    setSelectedIds((current) => {
+      const next = new Set<string>();
+      for (const id of current) {
+        if (!processed.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  // S6: use mutateAsync + try/finally per call so concurrent edits on other rows never hijack the
+  // observer callback and leave a row stuck in restoring state.
+  const handleRestore = async (issue: Issue) => {
+    if (!effectiveCanEdit || restoringIds.has(issue.id)) return;
+    setRestoringIds((current) => new Set(current).add(issue.id));
+    try {
+      await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body: { archived: false } });
+      outcome.done(t("issue.restoredDone"));
+    } catch (error) {
+      outcome.failed(error);
+    } finally {
+      setRestoringIds((current) => {
+        if (!current.has(issue.id)) return current;
+        const next = new Set(current);
+        next.delete(issue.id);
+        return next;
+      });
+    }
   };
 
   const handleQuickCreate = async (title: string, defaults: Partial<IssueInput>) => {
+    // S5 defense-in-depth: never send an assignee outside assignablePeople on private projects.
+    const safeDefaults: Partial<IssueInput> =
+      project.visibility === "private" &&
+      defaults.assignee !== undefined &&
+      defaults.assignee !== null &&
+      !assignableIds.has(defaults.assignee.id)
+        ? { ...defaults, assignee: null }
+        : defaults;
+
     const created = await createIssue.mutateAsync({
       workspaceId,
       body: {
         title,
         projectId: project.id,
-        ...defaults,
+        ...safeDefaults,
       },
     });
     outcome.done(t("new.created", { number: created.number }));
     return created;
   };
 
-  const canQuickAdd = canEdit && project.archivedAt === null;
+  const canQuickAdd = effectiveCanEdit && project.archivedAt === null;
 
   return (
     <div className="project-overview">
@@ -539,6 +652,10 @@ export function ProjectListView({
         </Callout>
       )}
 
+      {issuesError !== null && allProjectIssues.length > 0 && (
+        <PartError title={t("project.tasks.failed")} error={issuesError} onRetry={onRetryIssues} />
+      )}
+
       {issuesLoading ? (
         <PartLoading />
       ) : issuesError !== null && allProjectIssues.length === 0 ? (
@@ -547,15 +664,14 @@ export function ProjectListView({
         issuesTruncation !== null ? null : (
           <div className="project-list">
             <EmptyState title={t("project.tasks.empty.title")} description={t("project.tasks.empty.body")} />
-            {canQuickAdd && (
-              <div className="project-list__group">
-                <QuickAddFooter
-                  groupLabel={project.name}
-                  defaults={defaultColumnId !== undefined ? { columnId: defaultColumnId } : {}}
-                  onCreate={handleQuickCreate}
-                />
-              </div>
-            )}
+            <div className="project-list__group">
+              <QuickAddFooter
+                groupLabel={project.name}
+                canQuickAdd={canQuickAdd}
+                defaults={defaultColumnId !== undefined ? { columnId: defaultColumnId } : {}}
+                onCreate={handleQuickCreate}
+              />
+            </div>
           </div>
         )
       ) : issues.length === 0 ? (
@@ -566,7 +682,7 @@ export function ProjectListView({
             const collapsed = group.collapsible && collapsedGroups.has(group.id);
             const rows = buildGroupRows(group.items, state.sortBy, collapsedParents);
             const groupIds = group.items.map((item) => item.id);
-            const selectedInGroup = groupIds.filter((id) => selectedIds.has(id)).length;
+            const selectedInGroup = groupIds.filter((id) => effectiveSelectedIds.has(id)).length;
             const groupCheckState =
               groupIds.length > 0 && selectedInGroup === groupIds.length
                 ? true
@@ -578,7 +694,7 @@ export function ProjectListView({
               <section key={group.id} className="project-list__group" aria-label={group.label}>
                 {group.collapsible && (
                   <div className="project-list__group-head">
-                    {canEdit && groupIds.length > 0 && (
+                    {effectiveCanEdit && groupIds.length > 0 && (
                       <div className="project-list__check">
                         <Checkbox
                           label={
@@ -616,10 +732,10 @@ export function ProjectListView({
                   <>
                     <div
                       className="project-list__columns"
-                      aria-hidden={!group.collapsible && canEdit ? undefined : true}
+                      aria-hidden={!group.collapsible && effectiveCanEdit ? undefined : true}
                     >
                       <div className="project-list__task-cell">
-                        {!group.collapsible && canEdit && groupIds.length > 0 && (
+                        {!group.collapsible && effectiveCanEdit && groupIds.length > 0 && (
                           <div className="project-list__check">
                             <Checkbox
                               label={
@@ -651,27 +767,26 @@ export function ProjectListView({
                             assignablePeople={assignablePeople}
                             assignablePeopleReady={assignablePeopleReady}
                             workTags={scopedTags}
-                            canEdit={canEdit}
-                            selected={selectedIds.has(row.issue.id)}
+                            canEdit={effectiveCanEdit}
+                            selected={effectiveSelectedIds.has(row.issue.id)}
                             expanded={!collapsedParents.has(row.issue.id)}
-                            restoring={restoringId === row.issue.id}
+                            restoring={restoringIds.has(row.issue.id)}
                             onToggleSelect={(checked) => toggleSelectOne(row.issue.id, checked)}
                             onToggleExpand={() => toggleParentCollapse(row.issue.id)}
                             onOpen={() => onOpenTask(row.issue.number)}
                             onPatch={patchIssue}
-                            onRestore={() => handleRestore(row.issue)}
+                            onRestore={() => void handleRestore(row.issue)}
                           />
                         ))}
                       </ul>
                     )}
 
-                    {canQuickAdd && (
-                      <QuickAddFooter
-                        groupLabel={group.label}
-                        defaults={group.quickAddDefaults}
-                        onCreate={handleQuickCreate}
-                      />
-                    )}
+                    <QuickAddFooter
+                      groupLabel={group.label}
+                      canQuickAdd={canQuickAdd && group.allowQuickAdd}
+                      defaults={group.quickAddDefaults}
+                      onCreate={handleQuickCreate}
+                    />
                   </>
                 )}
               </section>
@@ -684,11 +799,12 @@ export function ProjectListView({
         workspaceId={workspaceId}
         project={project}
         statuses={statuses}
-        selectedIds={selectedIds}
-        canEdit={canEdit}
+        selectedIssues={selectedIssues}
+        canEdit={effectiveCanEdit}
         assignablePeople={assignablePeople}
         assignablePeopleReady={assignablePeopleReady}
         onClearSelection={() => setSelectedIds(new Set())}
+        onRemoveFromSelection={removeFromSelection}
       />
     </div>
   );
@@ -731,6 +847,7 @@ function ProjectListTaskRow({
   const { issue, depth, directChildCount, isOrphanSubtask } = row;
   const archived = (issue.archivedAt ?? null) !== null;
   const totalSubCount = Math.max(directChildCount, issue.subIssues.length);
+  const dates = useTaskRowDates(issue, onPatch);
 
   return (
     <li className="project-list__item">
@@ -837,15 +954,9 @@ function ProjectListTaskRow({
 
         <TaskPriorityCell issue={issue} canEdit={canEdit} archived={archived} onPatch={onPatch} />
 
-        <TaskDateCell
-          issue={issue}
-          kind="startDate"
-          canEdit={canEdit}
-          archived={archived}
-          onPatch={onPatch}
-        />
+        <TaskDateCell issue={issue} kind="startDate" dates={dates} canEdit={canEdit} archived={archived} />
 
-        <TaskDateCell issue={issue} kind="dueDate" canEdit={canEdit} archived={archived} onPatch={onPatch} />
+        <TaskDateCell issue={issue} kind="dueDate" dates={dates} canEdit={canEdit} archived={archived} />
 
         <TaskInlineTagsCell
           issue={issue}
@@ -859,13 +970,18 @@ function ProjectListTaskRow({
   );
 }
 
-/** Inline quick-add footer at the end of a group: Enter creates a task inheriting the group's field. */
+/**
+ * Inline quick-add footer at the end of a group: Enter creates a task inheriting the group's field.
+ * Stays mounted while open so typed drafts survive transient permission revalidation locks (S3).
+ */
 function QuickAddFooter({
   groupLabel,
+  canQuickAdd,
   defaults,
   onCreate,
 }: {
   groupLabel: string;
+  canQuickAdd: boolean;
   defaults: Partial<IssueInput>;
   onCreate: (title: string, defaults: Partial<IssueInput>) => Promise<Issue>;
 }) {
@@ -878,6 +994,7 @@ function QuickAddFooter({
   const inputRef = useRef<HTMLInputElement>(null);
 
   if (!open) {
+    if (!canQuickAdd) return null;
     return (
       <div className="project-list__quick-add">
         <Button
@@ -896,7 +1013,7 @@ function QuickAddFooter({
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = title.trim();
-    if (trimmed === "" || creating) return;
+    if (!canQuickAdd || trimmed === "" || creating) return;
     setCreating(true);
     void onCreate(trimmed, defaults)
       .then(() => {
@@ -922,7 +1039,7 @@ function QuickAddFooter({
         placeholder={t("project.list.quickAddPlaceholder")}
         value={title}
         maxLength={TITLE_MAX}
-        disabled={creating}
+        disabled={creating || !canQuickAdd}
         onChange={(event) => setTitle(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape" && !creating) {
@@ -936,7 +1053,7 @@ function QuickAddFooter({
         type="submit"
         size="sm"
         variant="primary"
-        disabled={title.trim() === "" || creating}
+        disabled={!canQuickAdd || title.trim() === "" || creating}
         loading={creating}
       >
         {t("form.add")}
