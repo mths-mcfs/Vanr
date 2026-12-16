@@ -1,10 +1,10 @@
 // Discrete metadata strip under the document title: governance status pill,
-// subtle watchers / Knowledge CI indicator (hidden when none are active),
+// subtle watchers / Knowledge CI indicator (hidden when none are active or access is revoked),
 // and an authorship provenance toggle that emits zero Yjs updates.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
-import { AlertTriangle, Archive, BadgeCheck, Clock, FileText, ShieldCheck, Users } from "lucide-react";
+import { Archive, BadgeCheck, Clock, FileText, ShieldCheck, Users } from "lucide-react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { docStatusOf, isInReview, officialVersionOf } from "./Governance.tsx";
 
@@ -12,6 +12,7 @@ export interface PageStatusStripProps {
   workspaceId: string;
   page: WikiPage;
   denied: boolean;
+  isAccessRevoked?: () => boolean;
   showProvenance: boolean;
   provenancePending: boolean;
   provenanceError: boolean;
@@ -33,6 +34,7 @@ export function PageStatusStrip({
   workspaceId,
   page,
   denied,
+  isAccessRevoked,
   showProvenance,
   provenancePending,
   provenanceError,
@@ -44,10 +46,11 @@ export function PageStatusStrip({
 }: PageStatusStripProps) {
   const t = useMessages("wiki");
   const common = useMessages("common");
+  const watchersEnabled = !denied && isAccessRevoked?.() !== true;
   const watchers = useApiQuery(
     "listWikiWatchers",
     { workspaceId, query: { pageId: page.slug } },
-    { enabled: !denied, retry: false },
+    { enabled: watchersEnabled, retry: false },
   );
 
   const docStatus = docStatusOf(page);
@@ -70,8 +73,10 @@ export function PageStatusStrip({
           : t("statusStrip.status.draft");
   const meta = STATUS_META[state];
 
-  const activeWatchers = (watchers.data ?? []).filter((w) => w.status === "active");
-  const challenged = activeWatchers.filter((w) => w.fireCount > 0 || w.lastFiredAt !== null).length;
+  const activeWatchers =
+    watchersEnabled && !watchers.isError && watchers.data !== undefined
+      ? watchers.data.filter((w) => w.status === "active")
+      : [];
 
   return (
     <div className="wiki-status-strip">
@@ -91,16 +96,15 @@ export function PageStatusStrip({
           <button
             type="button"
             className="wiki-status-strip__pill"
-            data-tone={challenged > 0 ? "warning" : "info"}
-            data-watchers={challenged > 0 ? "challenged" : "active"}
-            onClick={(event) => onOpenWatchers(event.currentTarget)}
+            data-tone="neutral"
+            data-watchers="active"
+            onClick={(event) => {
+              if (!watchersEnabled || watchers.isError || isAccessRevoked?.() === true) return;
+              onOpenWatchers(event.currentTarget);
+            }}
           >
-            <Icon icon={challenged > 0 ? AlertTriangle : ShieldCheck} />
-            <span>
-              {challenged > 0
-                ? t("statusStrip.watchersChallenged", { count: challenged })
-                : t("statusStrip.watchersActive", { count: activeWatchers.length })}
-            </span>
+            <Icon icon={ShieldCheck} />
+            <span>{t("statusStrip.watchersActive", { count: activeWatchers.length })}</span>
           </button>
         )}
 

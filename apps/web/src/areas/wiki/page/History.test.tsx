@@ -1,14 +1,17 @@
-// Readable History diffs, bounded DP linear fallback, Human vs Agent revision badges,
-// and safe version restoration (double-click, read-only / 4409 lock, and stale-response guards).
+// Readable History diffs, bounded real-path rendering (150k lines, 700+ changed lines,
+// 2200-char lines with server parts), Human vs Agent revision badges, and safe version
+// restoration (double-click, same-tick 4409 lock, unmount invalidation, and stale-response guards).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { WikiDiff } from "@vanr/contract";
 import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import {
-  computeSafeLineDiff,
   computeSafeWordDiff,
-  MAX_DIFF_CELLS,
+  MAX_INLINE_HIGHLIGHTED_LINES,
+  MAX_INLINE_LINE_CHARS,
   MAX_RENDERED_DIFF_LINES,
+  prepareVisibleDiffRows,
 } from "./History.tsx";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
@@ -26,74 +29,52 @@ afterEach(() => {
   FakeCollabSocket.nextScope = "read-write";
 });
 
-describe("bounded safe diff algorithm", () => {
-  test("computes exact LCS line diff with inline word marks and folded unchanged gaps", () => {
-    const before = [
-      "Line 1",
-      "Line 2",
-      "Line 3",
-      "Line 4",
-      "Line 5",
-      "Old sentence here.",
-      "Line 7",
-      "Line 8",
-      "Line 9",
-      "Line 10",
-      "Line 11",
-    ].join("\n");
-    const after = [
-      "Line 1",
-      "Line 2",
-      "Line 3",
-      "Line 4",
-      "Line 5",
-      "New sentence here.",
-      "Line 7",
-      "Line 8",
-      "Line 9",
-      "Line 10",
-      "Line 11",
-    ].join("\n");
-
-    const result = computeSafeLineDiff(before, after, { context: 1 });
-    expect(result.simplified).toBe(false);
-    expect(result.stats).toEqual({ added: 1, removed: 1 });
-    expect(result.lines[0]).toEqual({ kind: "gap", count: 4 });
-    expect(result.lines.at(-1)).toEqual({ kind: "gap", count: 4 });
-
-    const del = result.lines.find((row) => row.kind === "del");
-    const add = result.lines.find((row) => row.kind === "add");
-    expect(del && del.kind === "del" ? del.parts : undefined).toEqual([
-      { kind: "del", text: "Old" },
-      { kind: "same", text: " sentence here." },
-    ]);
-    expect(add && add.kind === "add" ? add.parts : undefined).toEqual([
-      { kind: "add", text: "New" },
-      { kind: "same", text: " sentence here." },
-    ]);
-  });
-
-  test("falls back linearly on huge documents above MAX_DIFF_CELLS without freezing", () => {
-    const size = 1_200; // 1200 x 1200 = 1,440,000 > MAX_DIFF_CELLS (250,000)
-    expect(size * size).toBeGreaterThan(MAX_DIFF_CELLS);
-    const before = Array.from({ length: size }, (_, i) => `Before line ${i}`).join("\n");
-    const after = Array.from({ length: size }, (_, i) =>
-      i % 2 === 0 ? `Before line ${i}` : `After line ${i}`,
-    ).join("\n");
+describe("bounded real-path diff preparation", () => {
+  test("handles 150,000 removed lines without stack overflow and slices before enriching", () => {
+    const total = 150_000;
+    const hugeRows: WikiDiff["lines"] = Array.from({ length: total }, () => ({
+      kind: "del" as const,
+      text: "x",
+    }));
 
     const started = performance.now();
-    const result = computeSafeLineDiff(before, after);
+    const prepared = prepareVisibleDiffRows(hugeRows, MAX_RENDERED_DIFF_LINES);
     const elapsed = performance.now() - started;
 
-    expect(result.simplified).toBe(true);
-    expect(result.stats.added).toBe(size / 2);
-    expect(result.stats.removed).toBe(size / 2);
-    expect(elapsed).toBeLessThan(500);
+    expect(prepared.rows).toHaveLength(MAX_RENDERED_DIFF_LINES);
+    expect(prepared.remaining).toBe(total - MAX_RENDERED_DIFF_LINES);
+    expect(elapsed).toBeLessThan(250);
   });
 
-  test("skips word-level diff safely on oversized single lines", () => {
-    const huge = "word ".repeat(600); // > 2000 chars
-    expect(computeSafeWordDiff(huge, `${huge}extra`)).toBeNull();
+  test("degrades server-provided parts on 2,200-char dense lines and caps inline marks across 700+ lines", () => {
+    const longText = "a ".repeat(1_100); // 2,200 chars > MAX_INLINE_LINE_CHARS (2,000)
+    expect(longText.length).toBeGreaterThan(MAX_INLINE_LINE_CHARS);
+    expect(computeSafeWordDiff(longText, `${longText}b`)).toBeNull();
+
+    const serverParts = Array.from({ length: 880 }, (_, i) => ({
+      kind: i % 2 === 0 ? ("same" as const) : ("add" as const),
+      text: "x ",
+    }));
+    const preparedLong = prepareVisibleDiffRows([{ kind: "add", text: longText, parts: serverParts }]);
+    expect(preparedLong.simplified).toBe(true);
+    const row = preparedLong.rows[0];
+    expect(row !== undefined && row.kind === "add" ? row.parts : "unexpected").toBeUndefined();
+
+    // 700 server-provided highlighted lines cap inline highlights at MAX_INLINE_HIGHLIGHTED_LINES.
+    const manyServerRows: WikiDiff["lines"] = Array.from({ length: 700 }, (_, i) => ({
+      kind: i % 2 === 0 ? ("del" as const) : ("add" as const),
+      text: `Line ${i} changed`,
+      parts: [
+        { kind: "same" as const, text: `Line ${i} ` },
+        { kind: i % 2 === 0 ? ("del" as const) : ("add" as const), text: "changed" },
+      ],
+    }));
+    const preparedMany = prepareVisibleDiffRows(manyServerRows, MAX_RENDERED_DIFF_LINES);
+    expect(preparedMany.rows).toHaveLength(MAX_RENDERED_DIFF_LINES);
+    expect(preparedMany.remaining).toBe(100);
+    expect(preparedMany.simplified).toBe(true);
+    const withParts = preparedMany.rows.filter((r) => r.kind !== "gap" && r.parts !== undefined).length;
+    expect(withParts).toBe(MAX_INLINE_HIGHLIGHTED_LINES);
   });
 });
 
@@ -127,7 +108,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     const versions = within(dialog).getByRole("list", { name: "Versions" });
 
-    // Human vs Agent badges in the version list.
     const v2Btn = within(versions).getByRole("button", { name: /Version 2/ });
     const v1Btn = within(versions).getByRole("button", { name: /Version 1/ });
     expect(within(v2Btn).getByText("Agent")).toBeDefined();
@@ -135,7 +115,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(within(v1Btn).getByText("Human")).toBeDefined();
     expect(within(v1Btn).getByText("Ana Beatriz Souza")).toBeDefined();
 
-    // Accessible +/- prefixes, +1 / -1 counters, and inline word marks.
     expect(await within(dialog).findByText("+1")).toBeDefined();
     expect(within(dialog).getByText("-1")).toBeDefined();
     const lines = within(dialog).getByRole("list", { name: "Changed lines" });
@@ -146,36 +125,52 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(addLine?.querySelector("mark.wiki-diff__word--add")?.textContent).toContain("synthetic");
   });
 
-  test("caps huge diff rendering at MAX_RENDERED_DIFF_LINES and expands on demand", async () => {
+  test("S3/A4 & S5/A8: renders 150k removed lines and 700+ lines with 2,200-char server parts without overflowing or rendering dense marks", async () => {
     const server = newServer();
-    const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
-    if (page === undefined) throw new Error("missing press-checklist");
-    const total = MAX_RENDERED_DIFF_LINES + 25;
-    page.versions[0] = {
-      version: 1,
-      title: "Press checklist",
-      body: "Initial line",
-      author: { type: "person", id: "usr_ana" },
-      at: "2026-11-12T10:00:00.000Z",
-      note: null,
-    };
-    page.versions[1] = {
-      version: 2,
-      title: "Press checklist",
-      body: Array.from({ length: total }, (_, i) => `Added line ${i}`).join("\n"),
-      author: { type: "person", id: "usr_ana" },
-      at: "2026-11-13T10:00:00.000Z",
-      note: null,
+    const origFetch = server.fetch.bind(server);
+    const longLine = "word ".repeat(440); // 2,200 chars
+    const denseParts = Array.from({ length: 880 }, (_, i) => ({
+      kind: i % 2 === 0 ? ("same" as const) : ("add" as const),
+      text: "w ",
+    }));
+    const serverLines: WikiDiff["lines"] = [
+      { kind: "add", text: longLine, parts: denseParts },
+      ...Array.from({ length: 720 }, (_, i) => ({
+        kind: i % 2 === 0 ? ("del" as const) : ("add" as const),
+        text: `Changed line ${i}`,
+        parts: [
+          { kind: "same" as const, text: "Changed " },
+          { kind: i % 2 === 0 ? ("del" as const) : ("add" as const), text: `line ${i}` },
+        ],
+      })),
+    ];
+    server.fetch = (jar) => {
+      const inner = origFetch(jar);
+      return async (url, init) => {
+        if (String(url).includes("/wiki/pages/press-checklist/diff")) {
+          const base = await (await inner(url, init)).json();
+          return Response.json({
+            ...base,
+            lines: serverLines,
+            stats: { added: 361, removed: 360 },
+          });
+        }
+        return inner(url, init);
+      };
     };
 
     const app = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     const lines = await within(dialog).findByRole("list", { name: "Changed lines" });
     expect(lines.querySelectorAll("li").length).toBe(MAX_RENDERED_DIFF_LINES);
+    expect(within(dialog).getByText("Large comparison: simplified line view.")).toBeDefined();
+    // First row (2,200 chars with 880 parts) degraded to plain text with 0 <mark> elements.
+    expect(lines.querySelector("li")?.querySelectorAll("mark").length).toBe(0);
+    // Total inline highlighted lines stay capped at MAX_INLINE_HIGHLIGHTED_LINES.
+    expect(lines.querySelectorAll("mark").length).toBeLessThanOrEqual(MAX_INLINE_HIGHLIGHTED_LINES);
 
-    const showMore = within(dialog).getByRole("button", { name: /Show 26 remaining lines/ });
-    await app.user.click(showMore);
-    expect(lines.querySelectorAll("li").length).toBe(total + 1);
+    await app.user.click(within(dialog).getByRole("button", { name: /Show 121 remaining lines/ }));
+    expect(lines.querySelectorAll("li").length).toBe(serverLines.length);
   });
 
   test("guards restore against synchronous double clicks", async () => {
@@ -197,7 +192,7 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(server.calls.filter((call) => call.method === "restoreWikiPageVersion")).toHaveLength(1);
   });
 
-  test("blocks restore on read-only pages and immediately when a 4409 lock arrives live", async () => {
+  test("A5: blocks restore on read-only pages and synchronously on same-tick 4409 lock + click", async () => {
     const roServer = newServer();
     const holidays = roServer.wiki.pages.find((each) => each.slug === "holidays");
     if (holidays !== undefined) {
@@ -221,7 +216,7 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(within(roDialog).getByText("Read-only: restoring versions is disabled.")).toBeDefined();
     roApp.unmount();
 
-    // Live 4409 lock while History is open removes Restore immediately.
+    // Same-tick 4409 close + click on Restore must send zero restore requests.
     const liveServer = newServer();
     const app = await renderApp({
       path: `${PAGE}?about=history`,
@@ -232,17 +227,72 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v2)"));
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
     await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
-    expect(within(dialog).getByRole("button", { name: "Restore version 1" })).toBeDefined();
+    const restoreBtn = within(dialog).getByRole("button", { name: "Restore version 1" });
 
     const page = liveServer.wiki.pages.find((each) => each.slug === "press-checklist");
     if (page !== undefined) page.locked = true;
     FakeCollabSocket.nextScope = "readonly";
-    await act(async () => FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only"));
+    await act(async () => {
+      FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only");
+      fireEvent.click(restoreBtn);
+    });
 
+    expect(liveServer.calls.filter((call) => call.method === "restoreWikiPageVersion")).toHaveLength(0);
     await waitFor(() =>
-      expect(within(dialog).queryByRole("button", { name: "Restore version 1" })).toBeNull(),
+      expect(within(dialog).queryByRole("button", { name: "Restore version 1" }) === null).toBe(true),
     );
     expect(within(dialog).getByText("Read-only: restoring versions is disabled.")).toBeDefined();
+  });
+
+  test("S4/A1: closing History with Escape during an in-flight restore still invalidates and refreshes the page", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
+    const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
+
+    await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
+    const heldRestore = server.hold("restoreWikiPageVersion");
+    await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
+    const getCallsBefore = server.calls.filter((call) => call.method === "getWikiPage").length;
+
+    // Close History (unmounts HistoryView) while restore is still in flight.
+    await app.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "History of Press checklist" }) === null).toBe(true),
+    );
+
+    await act(async () => heldRestore.release());
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "getWikiPage").length).toBeGreaterThan(
+        getCallsBefore,
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Text of Press checklist" }).textContent).not.toContain(
+        "Cover the press",
+      ),
+    );
+  });
+
+  test("A6: switching to v2 while v1 restore is in flight keeps History open on v2 while refreshing the page", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
+    const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
+
+    await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
+    const heldRestore = server.hold("restoreWikiPageVersion");
+    await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
+    await app.user.click(within(dialog).getByRole("button", { name: /Version 2/ }));
+
+    await act(async () => heldRestore.release());
+    expect(await screen.findByText("Version 1 is back as version 3.")).toBeDefined();
+    // History stays open on the v2 comparison instead of closing out from under the user.
+    expect(screen.getByRole("dialog", { name: "History of Press checklist" })).toBeDefined();
+    expect(
+      within(dialog)
+        .getByRole("button", { name: /Version 2/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: /Version 3/ })).toBeDefined());
   });
 
   test("ignores stale diff and restore responses after switching revision or page", async () => {
@@ -251,14 +301,12 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     const app = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
 
-    // Switch to Version 1 while Version 2's diff is still in flight, then release Version 2's diff.
     await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
     expect(await within(dialog).findByText("The first version, as it was written:")).toBeDefined();
     await act(async () => heldDiff.release());
     expect(within(dialog).getByText("The first version, as it was written:")).toBeDefined();
     expect(within(dialog).queryByText(/Version 1 → 2/)).toBeNull();
 
-    // Start a failing restore on Version 1, then switch to Version 2 before it rejects: no stale error on v2.
     server.force("restoreWikiPageVersion", { kind: "error", status: 500, code: "internal" }, 1);
     const heldFail = server.hold("restoreWikiPageVersion");
     await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
@@ -267,7 +315,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     await waitFor(() => expect(within(dialog).getByText(/Version 1 → 2/)).toBeDefined());
     expect(within(dialog).queryByText("The version could not be restored")).toBeNull();
 
-    // Start a restore on Version 1, then navigate to another page before it resolves: no stale toast.
     await app.user.click(within(dialog).getByRole("button", { name: /Version 1/ }));
     const heldRestore = server.hold("restoreWikiPageVersion");
     await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));

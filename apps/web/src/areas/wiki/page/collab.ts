@@ -37,6 +37,8 @@ export type Live = {
   provider: HocuspocusProvider;
   /** Synchronous read-only flag updated immediately on 4409/4403/4422/4401/4412/4413/readonly sync. */
   isReadOnly?: () => boolean;
+  /** Synchronous access-revocation flag updated immediately on 4403/4401/auth failure. */
+  isRevoked?: () => boolean;
   /** Subscribes to synchronous read-only transitions before React flushes state updates. */
   onReadOnlyChange?: (listener: (readOnly: boolean) => void) => () => void;
 };
@@ -139,6 +141,7 @@ export function useLive(
     // What the first sync brings is the draft as the page was read; what the server sends after it is new.
     let synced = false;
     let syncReadOnly = false;
+    let syncRevoked = false;
     const readOnlyListeners = new Set<(readOnly: boolean) => void>();
     const setSyncReadOnly = (next: boolean) => {
       if (syncReadOnly === next) return;
@@ -148,6 +151,7 @@ export function useLive(
     /** The server took the page away from this person: stop for good, never reconnect. */
     const deny = () => {
       stopped = true;
+      syncRevoked = true;
       setSyncReadOnly(true);
       setStatus("denied");
       socket.disconnect();
@@ -191,7 +195,11 @@ export function useLive(
       },
       onClose: ({ event }) => {
         if (event.code === WIKI_CLOSE.sessionEnded) {
+          stopped = true;
+          syncRevoked = true;
           setSyncReadOnly(true);
+          setStatus("denied");
+          socket.disconnect();
           gate.ended();
         } else if (
           event.code === WIKI_CLOSE.OUTDATED_SCHEMA ||
@@ -228,6 +236,7 @@ export function useLive(
       doc,
       provider,
       isReadOnly: () => syncReadOnly,
+      isRevoked: () => syncRevoked,
       onReadOnlyChange: (listener) => {
         readOnlyListeners.add(listener);
         return () => {

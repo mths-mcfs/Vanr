@@ -4,7 +4,7 @@
 // answers those, over the fake's own page reads and writes.
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Editor as Milkdown, parserCtx } from "@milkdown/kit/core";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { WikiPromotionReport } from "@vanr/client";
 import type { KnowledgeWatcher, Sector, SectorMember, WikiDraft } from "@vanr/contract";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
@@ -1227,7 +1227,7 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
       const pill = within(strip).getByRole("button", { name: item.label });
       expect(pill.getAttribute("data-status")).toBe(item.state);
       // Pages with no active watchers stay uncluttered.
-      expect(within(strip).queryByRole("button", { name: /premise/i })).toBeNull();
+      expect(within(strip).queryByRole("button", { name: /premise/i }) === null).toBe(true);
       await app.user.click(pill);
       expect(await screen.findByRole("region", { name: "Where this page stands" })).toBeDefined();
       await app.user.keyboard("{Escape}");
@@ -1236,29 +1236,88 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     }
   });
 
-  test("shows subtle watcher indicator only when active or challenged and opens Watchers panel on click", async () => {
-    const activeServer = newServer();
-    governed(activeServer, { watchers: [watcher({ id: "kw_1", fireCount: 0 })] });
-    const activeApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: activeServer });
-    const activeStrip = await screen.findByRole("toolbar", { name: "Page status" });
-    const activeBtn = await within(activeStrip).findByRole("button", { name: "1 watched premise" });
-    expect(activeBtn.getAttribute("data-watchers")).toBe("active");
-    await activeApp.user.click(activeBtn);
+  test("shows neutral active watcher count even with historical fireCount, and hides on 403/4403 revocation", async () => {
+    const server = newServer();
+    governed(server, {
+      watchers: [watcher({ id: "kw_1", fireCount: 2, lastFiredAt: "2026-11-14T12:00:00.000Z" })],
+    });
+    const app = await renderApp({
+      path: PAGE,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    const strip = await screen.findByRole("toolbar", { name: "Page status" });
+    const watcherBtn = await within(strip).findByRole("button", { name: "1 watched premise" });
+    expect(watcherBtn.getAttribute("data-watchers")).toBe("active");
+    expect(within(strip).queryByRole("button", { name: /challenged/i }) === null).toBe(true);
+    await app.user.click(watcherBtn);
     expect(await screen.findByRole("dialog", { name: "Premises watched" })).toBeDefined();
-    activeApp.unmount();
+    await app.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Premises watched" }) === null).toBe(true),
+    );
 
-    const challengedServer = newServer();
-    governed(challengedServer, {
-      watchers: [watcher({ id: "kw_2", fireCount: 2, lastFiredAt: "2026-11-14T12:00:00.000Z" })],
+    // 4403 revocation suppresses click immediately in the same tick and hides the cached pill.
+    const sock = FakeCollabSocket.instances[0];
+    expect(sock).toBeDefined();
+    await act(async () => {
+      sock?.serverClose(4403, "access-revoked");
+      fireEvent.click(watcherBtn);
     });
-    const challengedApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: challengedServer });
-    const challengedStrip = await screen.findByRole("toolbar", { name: "Page status" });
-    const challengedBtn = await within(challengedStrip).findByRole("button", {
-      name: "1 challenged premise",
+    expect(screen.queryByRole("dialog", { name: "Premises watched" }) === null).toBe(true);
+    await waitFor(() =>
+      expect(within(strip).queryByRole("button", { name: /watched premise/i }) === null).toBe(true),
+    );
+    app.unmount();
+
+    // A 403 on watchers refetch must also hide any previously cached watcher pill.
+    const errServer = newServer();
+    governed(errServer, { watchers: [watcher({ id: "kw_2", fireCount: 0 })] });
+    const origFetch = errServer.fetch.bind(errServer);
+    let failWatchers = false;
+    errServer.fetch = (jar) => {
+      const inner = origFetch(jar);
+      return async (url, init) => {
+        if (failWatchers && String(url).includes("/wiki/watchers")) {
+          return Response.json({ error: { code: "forbidden", message: "Denied" } }, { status: 403 });
+        }
+        return inner(url, init);
+      };
+    };
+    const errApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: errServer });
+    const errStrip = await screen.findByRole("toolbar", { name: "Page status" });
+    expect(await within(errStrip).findByRole("button", { name: "1 watched premise" })).toBeDefined();
+    failWatchers = true;
+    await act(async () => {
+      await errApp.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listWikiWatchers"),
+      });
     });
-    expect(challengedBtn.getAttribute("data-watchers")).toBe("challenged");
-    await challengedApp.user.click(challengedBtn);
-    expect(await screen.findByRole("dialog", { name: "Premises watched" })).toBeDefined();
-    challengedApp.unmount();
+    await waitFor(() =>
+      expect(within(errStrip).queryByRole("button", { name: /watched premise/i }) === null).toBe(true),
+    );
+    errApp.unmount();
+  });
+
+  test("A7: regular member cannot restore an official policy even before the collab read-only handshake finishes", async () => {
+    FakeCollabSocket.autoOpen = false;
+    try {
+      const server = newServer();
+      governed(server, { meta: { docKind: "policy", docStatus: "official", officialVersion: 2 } });
+      const app = await renderApp({
+        path: `${PAGE}?about=history`,
+        signedInAs: "usr_iris",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      const history = await screen.findByRole("dialog", { name: "History of Press checklist" });
+      await app.user.click(within(history).getByRole("button", { name: /Version 1/ }));
+      expect(within(history).queryByRole("button", { name: "Restore version 1" }) === null).toBe(true);
+      expect(within(history).getByText("Read-only: restoring versions is disabled.")).toBeDefined();
+      app.unmount();
+    } finally {
+      FakeCollabSocket.autoOpen = true;
+    }
   });
 });

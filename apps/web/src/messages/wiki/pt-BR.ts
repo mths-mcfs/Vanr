@@ -536,10 +536,6 @@ export default {
     one: "{count} premissa vigiada",
     other: "{count} premissas vigiadas",
   },
-  "statusStrip.watchersChallenged": {
-    one: "{count} premissa contestada",
-    other: "{count} premissas contestadas",
-  },
 
   "whiteboard.open": "Quadros brancos",
   "whiteboard.title": "Quadros brancos",

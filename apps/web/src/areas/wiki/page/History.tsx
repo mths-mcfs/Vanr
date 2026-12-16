@@ -1,8 +1,8 @@
 // A page's versions: who wrote each one (a person, an agent, or an agent for a person), when, and the
 // note. The newest is picked at first; the picked one is compared with the one before it or with the
-// current one, with accessible +/- prefixes, bounded inline word diffs, and linear fallback for huge
-// pages. Whoever may edit the page restores an older version, guarded against double clicks,
-// read-only / 4409 locks, and stale responses after switching revision or page.
+// current one, with accessible +/- prefixes and bounded inline word diffs (window-sliced before
+// enrichment and capped per line, including server-provided parts). Whoever may edit the page restores
+// an older version, guarded against double clicks, synchronous 4409/read-only locks, and stale responses.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiDiff, WikiDiffLine, WikiPage, WikiVersion } from "@vanr/contract";
 import { Button, Callout, Icon, Radio, RadioGroup, Spinner } from "@vanr/ui";
@@ -17,19 +17,20 @@ type Against = "previous" | "current" | "full";
 type DiffPart = NonNullable<WikiDiffLine["parts"]>[number];
 type DiffRow = WikiDiff["lines"][number];
 
-/** Caps exact DP matrix size to prevent quadratic freezes on huge pages. */
-export const MAX_DIFF_CELLS = 250_000;
+/** Bounds applied on the real History diff path to prevent quadratic work or DOM stalls. */
 export const MAX_RENDERED_DIFF_LINES = 600;
+export const MAX_INLINE_LINE_CHARS = 2_000;
+export const MAX_INLINE_MARKS_PER_LINE = 64;
+export const MAX_INLINE_PARTS_PER_LINE = 128;
+export const MAX_INLINE_HIGHLIGHTED_LINES = 400;
 const MAX_WORD_DIFF_CELLS = 10_000;
-const MAX_WORD_DIFF_LINE_CHARS = 2_000;
-const MAX_ENRICHED_PAIRS = 200;
 const LINEAR_LOOKAHEAD = 32;
 
-/** Matches equal items via exact LCS within `maxCells`, or O(n) lookahead fallback above it. */
+/** Matches equal tokens via exact LCS within `maxCells`, or O(n) lookahead fallback above it. */
 export function boundedLcsMatches(
   a: readonly string[],
   b: readonly string[],
-  maxCells = MAX_DIFF_CELLS,
+  maxCells = MAX_WORD_DIFF_CELLS,
 ): { pairs: [number, number][]; simplified: boolean } {
   let start = 0;
   let endA = a.length;
@@ -100,7 +101,7 @@ export function computeSafeWordDiff(
   afterLine: string,
   maxCells = MAX_WORD_DIFF_CELLS,
 ): { delParts: DiffPart[]; addParts: DiffPart[] } | null {
-  if (beforeLine.length > MAX_WORD_DIFF_LINE_CHARS || afterLine.length > MAX_WORD_DIFF_LINE_CHARS) {
+  if (beforeLine.length > MAX_INLINE_LINE_CHARS || afterLine.length > MAX_INLINE_LINE_CHARS) {
     return null;
   }
   const beforeTokens = beforeLine.match(/\s+|\w+|[^\s\w]+/g) ?? [];
@@ -125,138 +126,117 @@ export function computeSafeWordDiff(
   return { delParts, addParts };
 }
 
-const splitLines = (value: string) => {
-  if (value === "") return [];
-  const lines = value.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  return lines;
-};
-
-/** Folded line diff with bounded DP and linear fallback for huge documents. */
-export function computeSafeLineDiff(
-  before: string,
-  after: string,
-  options?: { context?: number; maxCells?: number },
-): { lines: DiffRow[]; stats: { added: number; removed: number }; simplified: boolean } {
-  const context = options?.context ?? 3;
-  const beforeLines = splitLines(before);
-  const afterLines = splitLines(after);
-  const { pairs, simplified } = boundedLcsMatches(
-    beforeLines,
-    afterLines,
-    options?.maxCells ?? MAX_DIFF_CELLS,
-  );
-
-  const all: WikiDiffLine[] = [];
-  let added = 0;
-  let removed = 0;
-  let ai = 0;
-  let bi = 0;
-  let enriched = 0;
-
-  const emit = (delSlice: string[], addSlice: string[]) => {
-    removed += delSlice.length;
-    added += addSlice.length;
-    if (
-      !simplified &&
-      delSlice.length > 0 &&
-      delSlice.length === addSlice.length &&
-      enriched + delSlice.length <= MAX_ENRICHED_PAIRS
-    ) {
-      for (let k = 0; k < delSlice.length; k += 1) {
-        const delText = delSlice[k] ?? "";
-        const addText = addSlice[k] ?? "";
-        const words = computeSafeWordDiff(delText, addText);
-        enriched += 1;
-        all.push(
-          words === null
-            ? { kind: "del", text: delText }
-            : { kind: "del", text: delText, parts: words.delParts },
-        );
-        all.push(
-          words === null
-            ? { kind: "add", text: addText }
-            : { kind: "add", text: addText, parts: words.addParts },
-        );
-      }
-      return;
-    }
-    for (const text of delSlice) all.push({ kind: "del", text });
-    for (const text of addSlice) all.push({ kind: "add", text });
-  };
-
-  for (const [mi, mj] of pairs) {
-    if (ai < mi || bi < mj) emit(beforeLines.slice(ai, mi), afterLines.slice(bi, mj));
-    all.push({ kind: "same", text: beforeLines[mi] ?? "" });
-    ai = mi + 1;
-    bi = mj + 1;
-  }
-  if (ai < beforeLines.length || bi < afterLines.length) emit(beforeLines.slice(ai), afterLines.slice(bi));
-
-  const near = new Uint8Array(all.length);
-  for (let i = 0; i < all.length; i += 1) {
-    if (all[i]?.kind === "same") continue;
-    for (let k = Math.max(0, i - context); k <= Math.min(all.length - 1, i + context); k += 1) near[k] = 1;
-  }
-  const lines: DiffRow[] = [];
-  let gap = 0;
-  all.forEach((line, i) => {
-    if (near[i] === 1) {
-      if (gap > 0) lines.push({ kind: "gap", count: gap });
-      gap = 0;
-      lines.push(line);
-    } else gap += 1;
-  });
-  if (gap > 0) lines.push({ kind: "gap", count: gap });
-  return { lines, stats: { added, removed }, simplified };
+function stripParts(line: WikiDiffLine): WikiDiffLine {
+  return line.parts === undefined ? line : { kind: line.kind, text: line.text };
 }
 
-/** Enriches server-returned diff lines with bounded inline word highlights when missing. */
-function enrichDiffLines(rows: readonly DiffRow[]): { rows: DiffRow[]; simplified: boolean } {
+/** Degrades long or mark-dense lines (including server-provided `parts`) to plain line text. */
+function sanitizeLineParts(line: WikiDiffLine): {
+  line: WikiDiffLine;
+  degraded: boolean;
+  hasMarks: boolean;
+} {
+  const parts = line.parts;
+  if (parts === undefined) return { line, degraded: false, hasMarks: false };
+  if (line.text.length > MAX_INLINE_LINE_CHARS || parts.length > MAX_INLINE_PARTS_PER_LINE) {
+    return { line: stripParts(line), degraded: true, hasMarks: false };
+  }
+  let marks = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i]?.kind !== "same") {
+      marks += 1;
+      if (marks > MAX_INLINE_MARKS_PER_LINE) {
+        return { line: stripParts(line), degraded: true, hasMarks: false };
+      }
+    }
+  }
+  return { line, degraded: false, hasMarks: marks > 0 };
+}
+
+/**
+ * Slices the visible diff window BEFORE enriching or sanitizing inline word highlights.
+ * Uses iterative loops only (no array spread) so 150k+ line diffs never overflow the stack.
+ */
+export function prepareVisibleDiffRows(
+  rows: readonly DiffRow[],
+  visibleLimit = MAX_RENDERED_DIFF_LINES,
+): { rows: DiffRow[]; remaining: number; simplified: boolean } {
+  const sliceEnd = Math.min(rows.length, visibleLimit);
   const out: DiffRow[] = [];
-  let enriched = 0;
+  let highlightedLines = 0;
   let simplified = false;
 
-  for (let i = 0; i < rows.length; ) {
+  for (let i = 0; i < sliceEnd; ) {
     const row = rows[i];
     if (row === undefined) break;
-    if (row.kind !== "del" || row.parts !== undefined) {
+    if (row.kind === "gap" || row.kind === "same") {
       out.push(row);
       i += 1;
       continue;
     }
-    const delStart = i;
-    while (i < rows.length && rows[i]?.kind === "del" && (rows[i] as WikiDiffLine).parts === undefined)
-      i += 1;
-    const delRun = rows.slice(delStart, i) as WikiDiffLine[];
-    const addStart = i;
-    while (i < rows.length && rows[i]?.kind === "add" && (rows[i] as WikiDiffLine).parts === undefined)
-      i += 1;
-    const addRun = rows.slice(addStart, i) as WikiDiffLine[];
 
-    if (
-      delRun.length > 0 &&
-      delRun.length === addRun.length &&
-      enriched + delRun.length <= MAX_ENRICHED_PAIRS
-    ) {
-      for (let k = 0; k < delRun.length; k += 1) {
-        const delLine = delRun[k] as WikiDiffLine;
-        const addLine = addRun[k] as WikiDiffLine;
+    if (row.parts !== undefined) {
+      if (highlightedLines >= MAX_INLINE_HIGHLIGHTED_LINES) {
+        simplified = true;
+        out.push(stripParts(row));
+      } else {
+        const checked = sanitizeLineParts(row);
+        if (checked.degraded) simplified = true;
+        else if (checked.hasMarks) highlightedLines += 1;
+        out.push(checked.line);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (row.kind !== "del") {
+      out.push(row);
+      i += 1;
+      continue;
+    }
+
+    const delStart = i;
+    while (i < sliceEnd && rows[i]?.kind === "del" && (rows[i] as WikiDiffLine).parts === undefined) {
+      i += 1;
+    }
+    const delEnd = i;
+    const addStart = i;
+    while (i < sliceEnd && rows[i]?.kind === "add" && (rows[i] as WikiDiffLine).parts === undefined) {
+      i += 1;
+    }
+    const addEnd = i;
+    const delLen = delEnd - delStart;
+    const addLen = addEnd - addStart;
+
+    if (delLen > 0 && delLen === addLen && highlightedLines + delLen * 2 <= MAX_INLINE_HIGHLIGHTED_LINES) {
+      for (let k = 0; k < delLen; k += 1) {
+        const delLine = rows[delStart + k] as WikiDiffLine;
+        const addLine = rows[addStart + k] as WikiDiffLine;
         const words = computeSafeWordDiff(delLine.text, addLine.text);
-        enriched += 1;
         if (words === null) {
           simplified = true;
           out.push(delLine, addLine);
+          continue;
+        }
+        const checkedDel = sanitizeLineParts({ ...delLine, parts: words.delParts });
+        const checkedAdd = sanitizeLineParts({ ...addLine, parts: words.addParts });
+        if (checkedDel.degraded || checkedAdd.degraded) {
+          simplified = true;
+          out.push(delLine, addLine);
         } else {
-          out.push({ ...delLine, parts: words.delParts }, { ...addLine, parts: words.addParts });
+          if (checkedDel.hasMarks) highlightedLines += 1;
+          if (checkedAdd.hasMarks) highlightedLines += 1;
+          out.push(checkedDel.line, checkedAdd.line);
         }
       }
     } else {
-      if (delRun.length > 0 && delRun.length === addRun.length) simplified = true;
-      out.push(...delRun, ...addRun);
+      if (delLen > 0 && delLen === addLen) simplified = true;
+      for (let k = delStart; k < delEnd; k += 1) out.push(rows[k] as WikiDiffLine);
+      for (let k = addStart; k < addEnd; k += 1) out.push(rows[k] as WikiDiffLine);
     }
   }
-  return { rows: out, simplified };
+
+  return { rows: out, remaining: Math.max(0, rows.length - sliceEnd), simplified };
 }
 
 function useAbsoluteTime(): (iso: string) => string {
@@ -314,13 +294,14 @@ function DiffView({ diff }: { diff: WikiDiff }) {
     setVisibleLimit(MAX_RENDERED_DIFF_LINES);
   }, [diff.from.version, diff.to.version]);
 
-  const enriched = useMemo(() => enrichDiffLines(diff.lines), [diff.lines]);
-  const visibleRows = enriched.rows.slice(0, visibleLimit);
-  const remaining = Math.max(0, enriched.rows.length - visibleRows.length);
+  const prepared = useMemo(
+    () => prepareVisibleDiffRows(diff.lines, visibleLimit),
+    [diff.lines, visibleLimit],
+  );
   const hasChanges =
     diff.stats.added > 0 ||
     diff.stats.removed > 0 ||
-    enriched.rows.some((row) => row.kind === "add" || row.kind === "del");
+    prepared.rows.some((row) => row.kind === "add" || row.kind === "del");
 
   if (diff.from.version === diff.to.version) return <p className="page__muted">{t("history.same")}</p>;
   return (
@@ -357,13 +338,13 @@ function DiffView({ diff }: { diff: WikiDiff }) {
           ))}
         </ul>
       )}
-      {enriched.simplified && <p className="wiki-diff__note">{t("history.simplifiedDiff")}</p>}
+      {prepared.simplified && <p className="wiki-diff__note">{t("history.simplifiedDiff")}</p>}
       {!hasChanges ? (
         <p className="page__muted">{t("history.noTextChanges")}</p>
       ) : (
         <>
           <ol className="wiki-diff__lines" aria-label={t("history.lines")}>
-            {visibleRows.map((line, index) =>
+            {prepared.rows.map((line, index) =>
               line.kind === "gap" ? (
                 // biome-ignore lint/suspicious/noArrayIndexKey: the lines of one comparison never move.
                 <li key={index} className="wiki-diff__gap">
@@ -399,14 +380,14 @@ function DiffView({ diff }: { diff: WikiDiff }) {
               ),
             )}
           </ol>
-          {remaining > 0 && (
+          {prepared.remaining > 0 && (
             <div className="wiki-diff__more">
               <Button
                 size="sm"
                 variant="quiet"
                 onClick={() => setVisibleLimit((current) => current + MAX_RENDERED_DIFF_LINES)}
               >
-                {t("history.showMoreLines", { count: remaining })}
+                {t("history.showMoreLines", { count: prepared.remaining })}
               </Button>
             </div>
           )}
@@ -420,13 +401,16 @@ export function HistoryView({
   workspaceId,
   page,
   initialVersion,
+  isLiveReadOnly,
   onRestored,
 }: {
   workspaceId: string;
   page: WikiPage;
   /** Opens directly on this version with its full text (e.g. the pinned official version `vM`). */
   initialVersion?: number;
-  onRestored: (page: WikiPage, from: number) => void;
+  /** Synchronous read-only check updated immediately on 4409/4403/4401 before React flushes. */
+  isLiveReadOnly?: () => boolean;
+  onRestored: (page: WikiPage, from: number, options: { close: boolean }) => void;
 }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
@@ -456,10 +440,12 @@ export function HistoryView({
   const restoringRef = useRef(false);
   const canRestore = page.editable && picked !== page.version;
   const canRestoreRef = useRef(canRestore);
+  const isLiveReadOnlyRef = useRef(isLiveReadOnly);
 
   pageKeyRef.current = pageKey;
   pickedRef.current = picked;
   canRestoreRef.current = canRestore;
+  isLiveReadOnlyRef.current = isLiveReadOnly;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -503,7 +489,20 @@ export function HistoryView({
     { workspaceId, pageId: page.slug, versionId: String(picked) },
     { enabled: showFull },
   );
-  const restore = useApiMutation("restoreWikiPageVersion");
+  // Invalidate on the mutation definition itself so closing the drawer (unmounting HistoryView)
+  // while a restore is in flight still refreshes the original page and its history.
+  const restore = useApiMutation("restoreWikiPageVersion", {
+    invalidates: (args) => [
+      { method: "getWikiPage", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPageHistory", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPageDiff", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPageVersion", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPageProvenance", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPagePanel", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "getWikiPageAnnotations", args: { workspaceId: args.workspaceId, pageId: args.pageId } },
+      { method: "listWikiPages", args: { workspaceId: args.workspaceId } },
+    ],
+  });
 
   const freshDiff =
     diff.data !== undefined && diff.data.from.version === from && diff.data.to.version === to
@@ -522,7 +521,14 @@ export function HistoryView({
         });
 
   const handleRestore = () => {
-    if (!canRestoreRef.current || restoringRef.current || restore.isPending) return;
+    if (
+      !canRestoreRef.current ||
+      isLiveReadOnlyRef.current?.() === true ||
+      restoringRef.current ||
+      restore.isPending
+    ) {
+      return;
+    }
     restoringRef.current = true;
     setRestoreFailure(null);
     const reqPageKey = pageKeyRef.current;
@@ -536,7 +542,9 @@ export function HistoryView({
       },
       {
         onSuccess: (saved) => {
-          if (mountedRef.current && pageKeyRef.current === reqPageKey) onRestored(saved, reqVersion);
+          if (mountedRef.current && pageKeyRef.current === reqPageKey) {
+            onRestored(saved, reqVersion, { close: pickedRef.current === reqVersion });
+          }
         },
         onError: (error) => {
           if (mountedRef.current && pageKeyRef.current === reqPageKey && pickedRef.current === reqVersion) {

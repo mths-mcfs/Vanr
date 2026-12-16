@@ -527,10 +527,6 @@ export default {
     one: "{count} watched premise",
     other: "{count} watched premises",
   },
-  "statusStrip.watchersChallenged": {
-    one: "{count} challenged premise",
-    other: "{count} challenged premises",
-  },
 
   "whiteboard.open": "Whiteboards",
   "whiteboard.title": "Whiteboards",
