@@ -344,11 +344,11 @@ function writeTargets(
 }
 
 /**
- * Acquires `workspaces FOR KEY SHARE` in `COLLATE "C"` order before locking `sectors` or `budget_counters`,
- * matching `DELETE FROM workspaces`'s parent-before-child cascade order so concurrent workspace deletion never
- * deadlocks (`40P01`) with ledger writes. Returns `false` if any workspace was concurrently deleted.
+ * Acquires `workspaces FOR KEY SHARE` in `COLLATE "C"` order before locking `budget_counters`,
+ * matching `DELETE FROM workspaces`'s parent-before-child cascade order so concurrent workspace deletion
+ * never deadlocks (`40P01`) with ledger writes.
  */
-async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]): Promise<boolean> {
+async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]): Promise<void> {
   const ids = [...new Set(workspaceIds)].sort(compareUtf8);
   for (const id of ids) {
     const [row] = await tx
@@ -356,9 +356,13 @@ async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]): Promise<
       .from(workspaces)
       .where(eq(workspaces.id, id))
       .for("key share");
-    if (!row) return false;
+    if (!row) {
+      // Under READ COMMITTED, if a concurrent transaction deleted and recreated this workspace ID
+      // before committing, the first FOR KEY SHARE waits on the deleted tuple and returns 0 rows.
+      // Re-read once on a fresh snapshot so a recreated workspace is still locked before counters.
+      await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, id)).for("key share");
+    }
   }
-  return true;
 }
 
 /**
@@ -515,7 +519,6 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
       const estimate = estimateMicros(estimateUsd);
       const sectorId = oneSector(asked, given);
       return db.transaction(async (tx) => {
-        const wsPresent = await lockWorkspaces(tx, [workspaceId]);
         let scopes = asked;
         if (sectorId) {
           // The sector's cap is the one saved now, not the caller's copy: a cap lowered or set meanwhile holds.
@@ -536,13 +539,13 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
+        // Lock workspaces after sectors and before budget_counters (sectors -> workspaces -> budget_counters).
+        await lockWorkspaces(tx, [workspaceId]);
         // Lock every distinct counter once in COLLATE "C" order, then check every requested scope
         // (preserving tighter limits when a caller passes duplicate `(scope, period)` entries).
         const locked = new Map<string, number>();
-        if (wsPresent) {
-          for (const scope of uniqueByKey(scopes, at)) {
-            locked.set(counterKey(scope, at), await lockCounter(tx, workspaceId, scope, at));
-          }
+        for (const scope of uniqueByKey(scopes, at)) {
+          locked.set(counterKey(scope, at), await lockCounter(tx, workspaceId, scope, at));
         }
         const spentByKey = new Map<string, number>();
         const reservedByKey = new Map<string, number>();
@@ -622,7 +625,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         call.at,
       );
       return db.transaction(async (tx) => {
-        const wsPresent = await lockWorkspaces(tx, [reservation.workspaceId, call.workspaceId]);
+        await lockWorkspaces(tx, [reservation.workspaceId, call.workspaceId]);
         const [claimed] = await tx
           .update(usageReservations)
           .set({ status: "settled" })
@@ -632,9 +635,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         const cost = out.reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
         // Already recorded (or released, or workspace deleted): repeating does not record again.
         if (!claimed) return { costUsd: cost };
-        if (wsPresent) await lockTargets(tx, targets, call.at);
+        await lockTargets(tx, targets, call.at);
         const written = await writeLines(tx, out, reservation, sectorId);
-        if (!wsPresent) await lockTargets(tx, targets, call.at);
         await addSpent(tx, targets, call.workspaceId, sectorId, call.at, written);
         await markRunsLedgered(tx, written.runIds);
         return { costUsd: cost };
@@ -661,10 +663,9 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
         call.at,
       );
       return db.transaction(async (tx) => {
-        const wsPresent = await lockWorkspaces(tx, [call.workspaceId]);
-        if (wsPresent) await lockTargets(tx, targets, call.at);
+        await lockWorkspaces(tx, [call.workspaceId]);
+        await lockTargets(tx, targets, call.at);
         const written = await writeLines(tx, out, null, sectorId);
-        if (!wsPresent) await lockTargets(tx, targets, call.at);
         await addSpent(tx, targets, call.workspaceId, sectorId, call.at, written);
         await markRunsLedgered(tx, written.runIds);
         return { costUsd: written.totalMicros / 1_000_000 };

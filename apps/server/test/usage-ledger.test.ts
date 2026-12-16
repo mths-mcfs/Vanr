@@ -1421,5 +1421,224 @@ if (TEST_POSTGRES_URL) {
         await opened.close();
       }
     }, 30_000);
+
+    test("S2 R6: concurrent workspace delete+recreate in one tx serializes reserve() at cap and never double-counts record() channel counter", async () => {
+      const opened = await openPg("ul_s2_r6_recreate");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+
+        // Part 1: 2 concurrent $0.60 reserves under a $1.00 cap waiting on delete+recreate of workspace o1.
+        {
+          let markLocked!: () => void;
+          let releaseTx!: () => void;
+          const locked = new Promise<void>((r) => {
+            markLocked = r;
+          });
+          const gate = new Promise<void>((r) => {
+            releaseTx = r;
+          });
+
+          const t1 = db.transaction(async (tx) => {
+            await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, "o1"));
+            await tx.insert(schema.workspaces).values({ id: "o1", name: "Workspace Recreated 1" });
+            markLocked();
+            await gate;
+          });
+
+          await locked;
+          const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
+          const r1 = ledger.reserve({ workspaceId: "o1", scopes: [wsCap], estimateUsd: 0.6, at: oct });
+          const r2 = ledger.reserve({ workspaceId: "o1", scopes: [wsCap], estimateUsd: 0.6, at: oct });
+          await Bun.sleep(60);
+          releaseTx();
+          const [, res1, res2] = await Promise.all([t1, r1, r2]);
+
+          const accepted = [res1, res2].filter((r) => r.ok);
+          expect(accepted).toHaveLength(1);
+          const openRows = await db
+            .select({ est: schema.usageReservations.estimateMicros })
+            .from(schema.usageReservations)
+            .where(
+              and(
+                eq(schema.usageReservations.workspaceId, "o1"),
+                eq(schema.usageReservations.status, "open"),
+              ),
+            );
+          expect(openRows.reduce((s, r) => s + r.est, 0)).toBe(600_000);
+        }
+
+        // Part 2: record() with a channel scope waiting on delete+recreate of workspace o1 initializes channel counter before writeLines (400000, never 800000).
+        {
+          let markLocked!: () => void;
+          let releaseTx!: () => void;
+          const locked = new Promise<void>((r) => {
+            markLocked = r;
+          });
+          const gate = new Promise<void>((r) => {
+            releaseTx = r;
+          });
+
+          const t1 = db.transaction(async (tx) => {
+            await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, "o1"));
+            await tx.insert(schema.workspaces).values({ id: "o1", name: "Workspace Recreated 2" });
+            markLocked();
+            await gate;
+          });
+
+          await locked;
+          const chCap: BudgetScope = { kind: "channel", id: "ch_r6", limitUsd: 1, period: "month" };
+          const rec = ledger.record(
+            {
+              workspaceId: "o1",
+              agentId: null,
+              userId: "u1",
+              channelId: "ch_r6",
+              runId: null,
+              source: "chat",
+              model: "m",
+              usage: { inputTokens: 400_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+              at: oct,
+            },
+            [chCap],
+          );
+          await Bun.sleep(60);
+          releaseTx();
+          await Promise.all([t1, rec]);
+
+          const [chCounter] = await db
+            .select({ spent: schema.budgetCounters.spentMicros })
+            .from(schema.budgetCounters)
+            .where(
+              and(
+                eq(schema.budgetCounters.scope, "channel:ch_r6"),
+                eq(schema.budgetCounters.period, "2026-10"),
+              ),
+            );
+          expect(chCounter?.spent).toBe(400_000);
+          const nextRes = await ledger.reserve({
+            workspaceId: "o1",
+            scopes: [chCap],
+            estimateUsd: 0.5,
+            at: oct,
+          });
+          expect(nextRes.ok).toBe(true);
+        }
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 R6: DELETE FROM workspaces vs reserve() returns 23503 and vs settle() is a clean no-op (never 40P01)", async () => {
+      const opened = await openPg("ul_s2_r6_del_ops");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+
+        // reserve() waiting on DELETE FROM workspaces returns 23503 cleanly.
+        {
+          await db.insert(schema.workspaces).values({ id: "ws_del_res", name: "Del Res" });
+          const wsCap: BudgetScope = { kind: "workspace", id: "ws_del_res", limitUsd: 10, period: "month" };
+          await ledger.record(
+            {
+              workspaceId: "ws_del_res",
+              agentId: null,
+              userId: "u1",
+              runId: null,
+              source: "chat",
+              model: "m",
+              usage: { inputTokens: 100_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+              at: oct,
+            },
+            [],
+          );
+
+          let markWsLocked!: () => void;
+          let releaseDelete!: () => void;
+          const wsLocked = new Promise<void>((r) => {
+            markWsLocked = r;
+          });
+          const deleteGate = new Promise<void>((r) => {
+            releaseDelete = r;
+          });
+
+          const t1 = db.transaction(async (tx) => {
+            await tx
+              .select({ id: schema.workspaces.id })
+              .from(schema.workspaces)
+              .where(eq(schema.workspaces.id, "ws_del_res"))
+              .for("update");
+            markWsLocked();
+            await deleteGate;
+            await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, "ws_del_res"));
+          });
+
+          await wsLocked;
+          let resCode: string | undefined;
+          const t2 = ledger
+            .reserve({ workspaceId: "ws_del_res", scopes: [wsCap], estimateUsd: 0.5, at: oct })
+            .catch((err: unknown) => {
+              resCode =
+                (err as { code?: string; cause?: { code?: string } })?.code ??
+                (err as { cause?: { code?: string } })?.cause?.code;
+            });
+          await Bun.sleep(60);
+          releaseDelete();
+          await Promise.all([t1, t2]);
+          expect(resCode).toBe("23503");
+        }
+
+        // settle() waiting on DELETE FROM workspaces is a clean no-op (reservation cascaded away, never 40P01).
+        {
+          await db.insert(schema.workspaces).values({ id: "ws_del_set", name: "Del Settle" });
+          const wsCap: BudgetScope = { kind: "workspace", id: "ws_del_set", limitUsd: 10, period: "month" };
+          const reserved = await ledger.reserve({
+            workspaceId: "ws_del_set",
+            scopes: [wsCap],
+            estimateUsd: 1,
+            at: oct,
+          });
+          if (!reserved.ok) throw new Error("expected reservation");
+
+          let markWsLocked!: () => void;
+          let releaseDelete!: () => void;
+          const wsLocked = new Promise<void>((r) => {
+            markWsLocked = r;
+          });
+          const deleteGate = new Promise<void>((r) => {
+            releaseDelete = r;
+          });
+
+          const t1 = db.transaction(async (tx) => {
+            await tx
+              .select({ id: schema.workspaces.id })
+              .from(schema.workspaces)
+              .where(eq(schema.workspaces.id, "ws_del_set"))
+              .for("update");
+            markWsLocked();
+            await deleteGate;
+            await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, "ws_del_set"));
+          });
+
+          await wsLocked;
+          const t2 = ledger.settle(reserved.reservation, {
+            workspaceId: "ws_del_set",
+            agentId: null,
+            userId: "u1",
+            runId: null,
+            source: "chat",
+            model: "m",
+            usage: { inputTokens: 200_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+            at: oct,
+          });
+          await Bun.sleep(60);
+          releaseDelete();
+          const [, settled] = await Promise.all([t1, t2]);
+          expect(settled.costUsd).toBeCloseTo(0.2, 6);
+        }
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
   });
 } else test.skip(`real Postgres (${NO_POSTGRES})`, () => {});
