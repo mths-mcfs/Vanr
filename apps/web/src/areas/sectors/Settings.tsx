@@ -223,7 +223,6 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const toast = useToast();
   const profile = sector.executionProfile;
   const [draft, setDraft] = useState<ProfileDraft>({});
-  const models = useApiQuery("listModels", {});
   // Only an admin picks among the grants. A lead's summary names the saved runner (any member reads runners) but
   // never asks for the credentials, which only an admin may list.
   const grants = useApiQuery(
@@ -238,6 +237,17 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
       ...(access.admin || profile.runnerId ? ["runner" as const] : []),
     ]),
   );
+  const credentialId = draft.credentialId ?? shown(profile.credentialId);
+  const chosenCredentialId = access.admin ? picked(credentialId) : undefined;
+  const liveCredentials = resources.options("credential");
+  const effectiveCredentialId =
+    chosenCredentialId !== undefined &&
+    (liveCredentials === null || liveCredentials.some((each) => each.id === chosenCredentialId))
+      ? chosenCredentialId
+      : undefined;
+  const models = useApiQuery("listModels", {
+    query: { workspaceId, ...(effectiveCredentialId ? { credentialId: effectiveCredentialId } : {}) },
+  });
   const update = useApiMutation("updateSector", {
     invalidates: () => sectorChanged(workspaceId, sector.id),
   });
@@ -245,7 +255,6 @@ function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const model = draft.model ?? shown(profile.model);
   const fastModel = draft.fastModel ?? shown(profile.fastModel);
   const effort = draft.effort ?? shown(profile.effort);
-  const credentialId = draft.credentialId ?? shown(profile.credentialId);
   const runnerId = draft.runnerId ?? shown(profile.runnerId);
   const maxConcurrency = draft.maxConcurrency ?? concurrencyText(profile.maxConcurrency);
   const concurrency = parseConcurrency(maxConcurrency);

@@ -182,6 +182,7 @@ export default {
   "settings.members": "Membros",
   "settings.storage": "Armazenamento",
   "settings.agent": "Agente Principal",
+  "settings.providers": "Provedores",
   "settings.runners": "Runners",
   "settings.connectors": "Conectores",
   "settings.data-sources": "Fontes de dados",

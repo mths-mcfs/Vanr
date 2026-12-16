@@ -216,6 +216,7 @@ export const SETTINGS_SECTIONS = {
   members: "shell",
   storage: "shell",
   agent: "agents",
+  providers: "agents",
   runners: "agents",
   connectors: "control",
   "data-sources": "control",

@@ -5,11 +5,12 @@
 // server's rules on who may do what; the model's answer is the prompt repeated, as the fake model does.
 // Never part of the production build.
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
-import { findModel } from "@vanr/engine/models/catalog";
+import { CREDENTIAL_PROVIDERS, can } from "@vanr/contract";
+import { findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 export type FakeAgentRow = T.Agent & { workspaceId: string };
+export type FakeCredentialRow = T.Credential & { workspaceId: string };
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   /** The server's agents, the list `listAgents` answers from. */
@@ -18,6 +19,10 @@ type Host = FilesHost & {
   people: (workspaceId: string) => { userId: string; name: string; handle: string }[];
   /** Whether the agent has a run going now (the server's active runs). */
   busy: (agentId: string) => boolean;
+  /** The workspace's primary credential id, if set. */
+  primaryCredentialId: (workspaceId: string) => string | null;
+  /** Clears the workspace's primary credential id when that credential is revoked or purged. */
+  clearPrimaryCredential: (workspaceId: string, credentialId: string) => void;
   /** The agent's test cases, shared with the control center's fake (a proposal runs the same cases). */
   cases: (agentId: string) => T.AgentTestCase[];
   /** Every test run, shared with the control center's fake, oldest first. */
@@ -27,6 +32,7 @@ type Extra = {
   channels: T.AgentChannel[];
   versions: T.InstructionVersion[];
   fallback: boolean;
+  credentialId: string | null;
   skills: Map<string, boolean>;
 };
 /**
@@ -77,13 +83,104 @@ export const FAKE_MODELS: T.Model[] = [
 ];
 
 // The label as the server finds it: its catalog has models the fake's list doesn't offer.
-const named = (id: string) => ({
-  model: id,
-  modelLabel: findModel(id)?.label ?? FAKE_MODELS.find((model) => model.id === id)?.label ?? null,
+const named = (id: string, cred?: FakeCredentialRow) => {
+  const custom = cred?.customModels?.find((model) => model.id === id);
+  return {
+    model: id,
+    modelLabel:
+      custom !== undefined
+        ? (custom.label ?? custom.id)
+        : (findModel(id)?.label ?? FAKE_MODELS.find((model) => model.id === id)?.label ?? null),
+  };
+};
+
+const toCustomModelItem = (spec: T.CustomModelSpec): T.Model => ({
+  id: spec.id,
+  label: spec.label ?? spec.id,
+  advisors: [],
+  available: true,
+  inputPricePerMillion: spec.inputPricePerMillion ?? 0,
+  outputPricePerMillion: spec.outputPricePerMillion ?? 0,
+  provider: "custom",
 });
+
+const modelsForProvider = (provider: Exclude<T.CredentialProvider, "custom">): T.Model[] => {
+  const fake = FAKE_MODELS.filter((model) => model.provider === provider);
+  if (fake.length > 0) return fake;
+  return MODELS.filter((model) => model.provider === provider).map((model) => ({
+    id: model.id,
+    label: model.label,
+    advisors: [],
+    available: true,
+    inputPricePerMillion: 0,
+    outputPricePerMillion: 0,
+    provider: model.provider,
+  }));
+};
+
+const keyPreviewOf = (raw: string | undefined, provider: T.CredentialProvider): string => {
+  const trimmed = (raw ?? "").trim();
+  if (provider === "custom" && trimmed === "") return "none";
+  if (trimmed.length <= 8) return "••••";
+  return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
+};
+
+const parseCustomModels = (raw: unknown): T.CustomModelSpec[] | null => {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50) return null;
+  const seen = new Set<string>();
+  const out: T.CustomModelSpec[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) return null;
+    const rec = entry as Record<string, unknown>;
+    const id = text(rec.id)?.trim() ?? "";
+    if (id === "" || id.length > 120 || seen.has(id)) return null;
+    seen.add(id);
+    const label = text(rec.label)?.trim();
+    const contextWindow = typeof rec.contextWindow === "number" ? rec.contextWindow : undefined;
+    if (
+      contextWindow !== undefined &&
+      (!Number.isInteger(contextWindow) || contextWindow < 1024 || contextWindow > 2_000_000)
+    ) {
+      return null;
+    }
+    const inputPricePerMillion =
+      typeof rec.inputPricePerMillion === "number" ? rec.inputPricePerMillion : undefined;
+    const outputPricePerMillion =
+      typeof rec.outputPricePerMillion === "number" ? rec.outputPricePerMillion : undefined;
+    if (
+      (inputPricePerMillion !== undefined &&
+        (!Number.isFinite(inputPricePerMillion) || inputPricePerMillion < 0)) ||
+      (outputPricePerMillion !== undefined &&
+        (!Number.isFinite(outputPricePerMillion) || outputPricePerMillion < 0))
+    ) {
+      return null;
+    }
+    out.push({
+      id,
+      ...(label ? { label } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(inputPricePerMillion !== undefined ? { inputPricePerMillion } : {}),
+      ...(outputPricePerMillion !== undefined ? { outputPricePerMillion } : {}),
+    });
+  }
+  return out;
+};
+
+const validBaseUrl = (raw: string | undefined): string | null => {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed === "" || trimmed.length > 500) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+};
 
 export class FakeAgents {
   readonly extras = new Map<string, Extra>();
+  credentials: FakeCredentialRow[] = [];
   skills: FakeSkill[] = [];
   /** The runs the lab started, by id. A proposal evaluation has none and is never finished here. */
   readonly labRuns = new Map<string, LabRun>();
@@ -101,11 +198,18 @@ export class FakeAgents {
   clear(): void {
     this.extras.clear();
     this.labRuns.clear();
+    this.credentials = [];
     this.skills = [];
     this.runs = [];
     this.privateRuns = new Set();
     this.privateDrafts.clear();
     this.withoutKey.clear();
+  }
+
+  hasActiveCredential(workspaceId: string, credentialId: string): boolean {
+    return this.credentials.some(
+      (cred) => cred.workspaceId === workspaceId && cred.id === credentialId && cred.revokedAt === null,
+    );
   }
 
   seed(): void {
@@ -191,6 +295,7 @@ export class FakeAgents {
         channels: [{ id: "ch_general", replyMode: "mention", draftFirst: false }],
         versions: [this.version(agent.id, 1, agent.instructions, "initial", null, "")],
         fallback: false,
+        credentialId: null,
         skills: new Map(),
       };
       this.extras.set(agent.id, found);
@@ -250,7 +355,7 @@ export class FakeAgents {
       budgetSpentPct: sees ? 10 : null,
       channels: this.extra(agent).channels,
       costThisMonthUsd: sees ? 5 : null,
-      credentialId: null,
+      credentialId: this.extra(agent).credentialId,
       inheritedBudgetUsd: sees ? 50 : null,
       monthRuns: sees ? this.runs.filter((run) => run.agentId === agent.id).length : null,
       monthTokens: sees ? 1000 : null,
@@ -278,6 +383,22 @@ export class FakeAgents {
     return version;
   }
 
+  private effectiveCredential(agent: FakeAgentRow): FakeCredentialRow | undefined {
+    const direct = this.extra(agent).credentialId;
+    if (direct !== null) {
+      return this.credentials.find(
+        (cred) => cred.workspaceId === agent.workspaceId && cred.id === direct && cred.revokedAt === null,
+      );
+    }
+    const primaryId = this.host.primaryCredentialId(agent.workspaceId);
+    if (primaryId !== null) {
+      return this.credentials.find(
+        (cred) => cred.workspaceId === agent.workspaceId && cred.id === primaryId && cred.revokedAt === null,
+      );
+    }
+    return undefined;
+  }
+
   private harness(agent: FakeAgentRow): T.AgentHarness {
     const remote = (kind: "claude_code" | "codex"): T.HarnessOption => ({
       kind,
@@ -286,7 +407,28 @@ export class FakeAgents {
       defaultModel: "",
       models: [],
     });
-    const provider = FAKE_MODELS.find((model) => model.id === agent.model)?.provider ?? "anthropic";
+    const cred = this.effectiveCredential(agent);
+    let models: { label: string; value: string }[];
+    let defaultModel = "claude-haiku-5-5";
+    if (this.withoutKey.has(agent.id)) {
+      models = [];
+    } else if (cred !== undefined) {
+      if (cred.provider === "custom") {
+        const list = cred.customModels ?? [];
+        models = list.map((model) => ({ label: model.label ?? model.id, value: model.id }));
+        defaultModel = list[0]?.id ?? "";
+      } else {
+        const list = modelsForProvider(cred.provider);
+        models = list.map((model) => ({ label: model.label, value: model.id }));
+        defaultModel = list[0]?.id ?? "claude-haiku-5-5";
+      }
+    } else {
+      const provider = FAKE_MODELS.find((model) => model.id === agent.model)?.provider ?? "anthropic";
+      models = FAKE_MODELS.filter((model) => model.provider === provider).map((model) => ({
+        label: model.label,
+        value: model.id,
+      }));
+    }
     return {
       harness: agent.harness.kind,
       environment: agent.harness.environment,
@@ -297,10 +439,8 @@ export class FakeAgents {
           kind: "model",
           available: true,
           reason: null,
-          defaultModel: "claude-haiku-5-5",
-          models: FAKE_MODELS.filter(
-            (model) => model.provider === provider && !this.withoutKey.has(agent.id),
-          ).map((model) => ({ label: model.label, value: model.id })),
+          defaultModel,
+          models,
         },
         remote("claude_code"),
         remote("codex"),
@@ -368,9 +508,211 @@ export class FakeAgents {
       );
     const asManager = (handler: (scope: Scope, params: Record<string, unknown>) => FilesReply) =>
       within((scope, params) => (can(scope.role, "manage_agents") ? handler(scope, params) : forbidden()));
+    const asCredManager = (handler: (scope: Scope, params: Record<string, unknown>) => FilesReply) =>
+      within((scope, params) =>
+        can(scope.role, "manage_credentials") ? handler(scope, params) : forbidden(),
+      );
+    const plainCredential = ({ workspaceId: _workspace, ...rest }: FakeCredentialRow): T.Credential => rest;
 
     return {
-      listModels: () => reply(200, { models: FAKE_MODELS, defaultModel: "claude-haiku-5-5" }),
+      listModels: (params, session) => {
+        const workspaceId = text(params.workspaceId);
+        const credentialId = text(params.credentialId);
+        if (credentialId !== undefined && workspaceId === undefined) {
+          return fail(400, "invalid_request", "workspaceId is required when filtering by credentialId");
+        }
+        if (workspaceId === undefined) {
+          return reply(200, { models: FAKE_MODELS, defaultModel: "claude-haiku-5-5" });
+        }
+        const scope = this.host.scope({ workspaceId }, session);
+        if ("status" in scope) return scope;
+        const canManage = can(scope.role, "manage_agents") || can(scope.role, "manage_credentials");
+        if (!canManage) {
+          if (credentialId !== undefined) return forbidden();
+          return reply(200, {
+            models: FAKE_MODELS.filter((model) => model.provider === "anthropic"),
+            defaultModel: "claude-haiku-5-5",
+          });
+        }
+        if (credentialId !== undefined) {
+          const cred = this.credentials.find(
+            (each) =>
+              each.workspaceId === scope.workspaceId && each.id === credentialId && each.revokedAt === null,
+          );
+          if (cred === undefined) return notFound("Credential");
+          if (cred.provider === "custom") {
+            const list = cred.customModels ?? [];
+            return reply(200, {
+              models: list.map(toCustomModelItem),
+              defaultModel: list[0]?.id ?? "",
+            });
+          }
+          const list = modelsForProvider(cred.provider);
+          const preferred = utilityModel(cred.provider, "claude-haiku-5-5");
+          const defaultModel = list.some((model) => model.id === preferred)
+            ? preferred
+            : (list[0]?.id ?? "claude-haiku-5-5");
+          return reply(200, { models: list, defaultModel });
+        }
+        const active = this.credentials.filter(
+          (each) => each.workspaceId === scope.workspaceId && each.revokedAt === null,
+        );
+        const primaryId = this.host.primaryCredentialId(scope.workspaceId);
+        const primary = primaryId ? active.find((each) => each.id === primaryId) : undefined;
+        const models: T.Model[] = [];
+        const seen = new Set<string>();
+        const push = (item: T.Model) => {
+          if (seen.has(item.id)) return;
+          seen.add(item.id);
+          models.push(item);
+        };
+        if (primary?.provider === "custom") {
+          for (const spec of primary.customModels ?? []) push(toCustomModelItem(spec));
+        }
+        for (const item of FAKE_MODELS) push(item);
+        for (const cred of active) {
+          if (cred.provider !== "custom") {
+            for (const item of modelsForProvider(cred.provider)) push(item);
+          }
+        }
+        for (const cred of active) {
+          if (cred.provider === "custom" && cred.id !== primary?.id) {
+            for (const spec of cred.customModels ?? []) push(toCustomModelItem(spec));
+          }
+        }
+        let defaultModel = "claude-haiku-5-5";
+        if (primary !== undefined) {
+          if (primary.provider === "custom") {
+            defaultModel = primary.customModels?.[0]?.id ?? "";
+          } else {
+            const list = modelsForProvider(primary.provider);
+            const preferred = utilityModel(primary.provider, "claude-haiku-5-5");
+            defaultModel = list.some((model) => model.id === preferred)
+              ? preferred
+              : (list[0]?.id ?? "claude-haiku-5-5");
+          }
+        }
+        return reply(200, { models, defaultModel });
+      },
+
+      listCredentials: asCredManager((scope) =>
+        reply(200, {
+          credentials: this.credentials
+            .filter((cred) => cred.workspaceId === scope.workspaceId)
+            .map(plainCredential),
+        }),
+      ),
+
+      createCredential: asCredManager((scope, params) => {
+        const label = text(params.label)?.trim() ?? "";
+        const rawProvider = text(params.provider);
+        const provider = CREDENTIAL_PROVIDERS.find((each) => each === rawProvider);
+        if (label === "" || label.length > 60 || provider === undefined) {
+          return fail(400, "invalid_request", "Invalid body");
+        }
+        if (provider === "custom") {
+          const baseUrl = validBaseUrl(text(params.baseUrl));
+          if (baseUrl === null)
+            return fail(400, "invalid_request", "Base URL is required for custom providers");
+          const customModels = parseCustomModels(params.customModels);
+          if (customModels === null) {
+            return fail(400, "invalid_request", "At least one custom model is required");
+          }
+          const row: FakeCredentialRow = {
+            id: this.host.id("cred"),
+            workspaceId: scope.workspaceId,
+            label,
+            provider,
+            keyPreview: keyPreviewOf(text(params.apiKey), provider),
+            baseUrl,
+            customModels,
+            createdAt: this.host.now().toISOString(),
+            revokedAt: null,
+          };
+          this.credentials.push(row);
+          return reply(201, plainCredential(row));
+        }
+        if (params.baseUrl !== undefined || params.customModels !== undefined) {
+          return fail(
+            400,
+            "invalid_request",
+            "Base URL and custom models are only allowed for custom providers",
+          );
+        }
+        const apiKey = text(params.apiKey)?.trim() ?? "";
+        if (apiKey.length < 10 || apiKey.length > 400) {
+          return fail(400, "invalid_request", "API key must be between 10 and 400 characters");
+        }
+        const row: FakeCredentialRow = {
+          id: this.host.id("cred"),
+          workspaceId: scope.workspaceId,
+          label,
+          provider,
+          keyPreview: keyPreviewOf(apiKey, provider),
+          createdAt: this.host.now().toISOString(),
+          revokedAt: null,
+        };
+        this.credentials.push(row);
+        return reply(201, plainCredential(row));
+      }),
+
+      rotateCredential: asCredManager((scope, params) => {
+        const cred = this.credentials.find(
+          (each) => each.workspaceId === scope.workspaceId && each.id === text(params.credentialId),
+        );
+        if (cred === undefined) return notFound("Credential");
+        if (cred.provider === "custom") {
+          if (params.baseUrl !== undefined) {
+            const baseUrl = validBaseUrl(text(params.baseUrl));
+            if (baseUrl === null) return fail(400, "invalid_request", "Invalid base URL");
+            cred.baseUrl = baseUrl;
+          }
+          if (params.customModels !== undefined) {
+            const customModels = parseCustomModels(params.customModels);
+            if (customModels === null) return fail(400, "invalid_request", "Invalid custom models");
+            cred.customModels = customModels;
+          }
+          if (params.apiKey !== undefined) {
+            cred.keyPreview = keyPreviewOf(text(params.apiKey), "custom");
+          }
+          cred.revokedAt = null;
+          return reply(200, plainCredential(cred));
+        }
+        if (params.baseUrl !== undefined || params.customModels !== undefined) {
+          return fail(
+            400,
+            "invalid_request",
+            "Base URL and custom models are only allowed for custom providers",
+          );
+        }
+        const apiKey = text(params.apiKey)?.trim() ?? "";
+        if (apiKey.length < 10 || apiKey.length > 400) {
+          return fail(400, "invalid_request", "API key must be between 10 and 400 characters");
+        }
+        cred.keyPreview = keyPreviewOf(apiKey, cred.provider);
+        cred.revokedAt = null;
+        return reply(200, plainCredential(cred));
+      }),
+
+      deleteCredential: asCredManager((scope, params) => {
+        const cred = this.credentials.find(
+          (each) => each.workspaceId === scope.workspaceId && each.id === text(params.credentialId),
+        );
+        if (cred === undefined) return notFound("Credential");
+        for (const agent of this.host.agents()) {
+          if (agent.workspaceId === scope.workspaceId && this.extra(agent).credentialId === cred.id) {
+            this.extra(agent).credentialId = null;
+          }
+        }
+        this.host.clearPrimaryCredential(scope.workspaceId, cred.id);
+        const purge = params.purge === true || params.purge === "true";
+        if (purge) {
+          this.credentials = this.credentials.filter((each) => each !== cred);
+        } else {
+          cred.revokedAt = this.host.now().toISOString();
+        }
+        return reply(204, null);
+      }),
 
       getTeam: within((scope) => {
         const agents = this.host
@@ -489,6 +831,7 @@ export class FakeAgents {
           "role",
           "instructions",
           "model",
+          "credentialId",
           "ownerUserId",
           "audience",
           "appearance",
@@ -498,6 +841,48 @@ export class FakeAgents {
           keys.some((key) => key !== "appearance" && key !== "audience")
         ) {
           return forbidden();
+        }
+        const nextCredentialId =
+          params.credentialId === undefined
+            ? this.extra(agent).credentialId
+            : params.credentialId === null
+              ? null
+              : (text(params.credentialId) ?? null);
+        let nextCred: FakeCredentialRow | undefined;
+        if (nextCredentialId !== null) {
+          nextCred = this.credentials.find(
+            (cred) =>
+              cred.workspaceId === scope.workspaceId &&
+              cred.id === nextCredentialId &&
+              cred.revokedAt === null,
+          );
+          if (nextCred === undefined) return fail(400, "invalid_request", "Credential not found or revoked");
+        }
+        const nextModel = text(params.model) ?? agent.model;
+        if (params.credentialId !== undefined || params.model !== undefined) {
+          const targetCred =
+            nextCred ??
+            (nextCredentialId === null
+              ? (() => {
+                  const primaryId = this.host.primaryCredentialId(scope.workspaceId);
+                  return primaryId
+                    ? this.credentials.find(
+                        (cred) =>
+                          cred.workspaceId === scope.workspaceId &&
+                          cred.id === primaryId &&
+                          cred.revokedAt === null,
+                      )
+                    : undefined;
+                })()
+              : undefined);
+          if (targetCred !== undefined) {
+            const runs =
+              targetCred.provider === "custom"
+                ? (targetCred.customModels ?? []).some((model) => model.id === nextModel)
+                : modelsForProvider(targetCred.provider).some((model) => model.id === nextModel) ||
+                  findModel(nextModel)?.provider === targetCred.provider;
+            if (!runs) return fail(400, "invalid_request", "The agent's credential does not run this model");
+          }
         }
         const instructions = text(params.instructions);
         if (instructions !== undefined && instructions !== agent.instructions) {
@@ -513,10 +898,13 @@ export class FakeAgents {
         if (text(params.role) !== undefined) agent.role = text(params.role) as T.AgentRole;
         if (text(params.ownerUserId) !== undefined)
           agent.ownerUserId = text(params.ownerUserId) ?? agent.ownerUserId;
-        if (text(params.model) !== undefined) {
-          agent.model = text(params.model) ?? agent.model;
+        if (params.credentialId !== undefined) this.extra(agent).credentialId = nextCredentialId;
+        if (text(params.model) !== undefined || params.credentialId !== undefined) {
+          agent.model = nextModel;
           // As on the server: on the model harness, the answering model and its label follow the agent's model.
-          if (agent.harness.kind === "model") agent.harness = { ...agent.harness, ...named(agent.model) };
+          if (agent.harness.kind === "model") {
+            agent.harness = { ...agent.harness, ...named(agent.model, this.effectiveCredential(agent)) };
+          }
         }
         if (params.audience !== undefined) agent.audience = params.audience as T.AgentAudience;
         if (params.appearance !== undefined) agent.appearance = params.appearance as T.AgentAppearance;
@@ -562,7 +950,7 @@ export class FakeAgents {
         }
         if (manager && model !== undefined) {
           agent.model = model;
-          agent.harness = { ...agent.harness, ...named(model) };
+          agent.harness = { ...agent.harness, ...named(model, this.effectiveCredential(agent)) };
         }
         if (typeof params.fallback === "boolean") this.extra(agent).fallback = params.fallback;
         return reply(200, this.harness(agent));

@@ -477,6 +477,15 @@ describe("how a sector runs", () => {
 
   test("an admin picks the credential and the runner among the ones granted to the sector to use", async () => {
     const { server, sectors } = setup();
+    server.agentWork.credentials.push({
+      id: "cred_print",
+      workspaceId: WORKSPACE,
+      label: "Print key",
+      provider: "anthropic",
+      keyPreview: "sk-p…1234",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      revokedAt: null,
+    });
     sectors.grants.push(
       grant("runner", "rnr_studio", "use"),
       grant("runner", "rnr_shed", "read"),
@@ -494,7 +503,7 @@ describe("how a sector runs", () => {
     expect(await screen.findByRole("option", { name: "None" })).toBeDefined();
     expect(screen.queryByRole("option", { name: "Shed box" }) === null).toBe(true);
     await app.user.click(await screen.findByRole("option", { name: "Studio Mac" }));
-    await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "cred_print");
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "Print key");
     await app.user.click(profile.getByRole("button", { name: "Save how it runs" }));
     await waitFor(() =>
       expect(sectors.sectors[0]?.executionProfile).toEqual({
@@ -506,6 +515,59 @@ describe("how a sector runs", () => {
       credentialId: "cred_print",
       runnerId: "rnr_studio",
     });
+  });
+
+  test("sector model choices filter by workspace and selected credential without leaking other workspaces", async () => {
+    const { server, sectors } = setup();
+    server.agentWork.credentials.push(
+      {
+        id: "cred_ollama_here",
+        workspaceId: WORKSPACE,
+        label: "Birchwood Ollama",
+        provider: "custom",
+        keyPreview: "none",
+        baseUrl: "http://localhost:11434/v1",
+        customModels: [{ id: "llama3.2", label: "Llama 3.2" }],
+        createdAt: "2026-11-01T00:00:00.000Z",
+        revokedAt: null,
+      },
+      {
+        id: "cred_ollama_other",
+        workspaceId: "workspace_nightshift",
+        label: "Other Ollama",
+        provider: "custom",
+        keyPreview: "none",
+        baseUrl: "http://localhost:11434/v1",
+        customModels: [{ id: "secret-other-model", label: "Secret Other Model" }],
+        createdAt: "2026-11-01T00:00:00.000Z",
+        revokedAt: null,
+      },
+    );
+    sectors.grants.push(grant("credential", "cred_ollama_here", "use"));
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const profile = within(await screen.findByRole("form", { name: "How it runs" }));
+
+    // Workspace-scoped list includes this workspace's custom model, never another workspace's.
+    await app.user.click(profile.getByRole("combobox", { name: /^Model/ }));
+    expect(await screen.findByRole("option", { name: "Llama 3.2" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Secret Other Model" })).toBeNull();
+    await app.user.keyboard("{Escape}");
+
+    // Selecting the custom credential scopes listModels to that credential.
+    await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "Birchwood Ollama");
+    await waitFor(() =>
+      expect(
+        server.calls.some(
+          (call) =>
+            call.method === "listModels" &&
+            call.params.workspaceId === WORKSPACE &&
+            call.params.credentialId === "cred_ollama_here",
+        ),
+      ).toBe(true),
+    );
+    await app.user.click(profile.getByRole("combobox", { name: /^Model/ }));
+    expect(await screen.findByRole("option", { name: "Llama 3.2" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Claude Opus 5.5" })).toBeNull();
   });
 
   test("a runner revoked since its grant is never offered, and a saved one still shows so it can be cleared", async () => {

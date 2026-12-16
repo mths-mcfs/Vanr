@@ -139,6 +139,7 @@ export const SETTINGS_SECTION_PERMISSION: { readonly [S in SettingsSection]: Par
   members: "read",
   storage: "configure",
   agent: "manage_agents",
+  providers: "manage_credentials",
   runners: "read",
   connectors: "configure",
   "data-sources": "configure",
@@ -155,6 +156,7 @@ export function canOpenSettingsSection(role: Role, section: SettingsSection): bo
 /** The workspace's settings sections in the order the column lists them, the agent first. */
 const SETTINGS_ORDER: readonly SettingsSection[] = [
   "agent",
+  "providers",
   "general",
   "members",
   "connectors",
