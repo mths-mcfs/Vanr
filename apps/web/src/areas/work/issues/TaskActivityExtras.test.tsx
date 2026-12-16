@@ -1287,4 +1287,43 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
     await app.user.keyboard("{Enter}");
     expect(screen.queryByRole("list", { name: "Referenced Wiki pages" }) === null).toBe(true);
   });
+
+  test("S2/S3 (Round 3): canceling a queued pending link prevents attaching it while disabling Cancel on the in-flight PATCH", async () => {
+    const server = newServer();
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.files = [];
+
+    const heldUpdate = server.hold("updateIssue");
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const input = document.querySelector('input[type="file"][aria-label="Upload file"]');
+    if (!(input instanceof HTMLInputElement)) throw new Error("Expected attachment file input");
+
+    const one = new File(["first"], "one.txt", { type: "text/plain" });
+    const two = new File(["second"], "two.txt", { type: "text/plain" });
+    await app.user.upload(input, [one, two]);
+
+    // Wait for both uploads to finish and for the first PATCH (`one.txt`) to start in flight.
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "completeFileUpload")).toHaveLength(2));
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
+
+    const cancelOne = (await screen.findByRole("button", { name: "Cancel one.txt" })) as HTMLButtonElement;
+    const cancelTwo = (await screen.findByRole("button", { name: "Cancel two.txt" })) as HTMLButtonElement;
+    await waitFor(() => expect(cancelOne.disabled).toBe(true));
+    expect(cancelTwo.disabled).toBe(false);
+
+    // Cancel `two.txt` while `one.txt` PATCH is still in flight -> row disappears immediately.
+    await app.user.click(cancelTwo);
+    expect(screen.queryByRole("button", { name: "Cancel two.txt" }) === null).toBe(true);
+
+    // Release `one.txt` PATCH -> ONLY 1 updateIssue call total and ONLY `one.txt` attached.
+    heldUpdate.release();
+    await waitFor(() => expect(task.files).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel one.txt" }) === null).toBe(true));
+    expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1);
+    const attachedFile = server.files.files.find((f) => f.id === task.files[0]);
+    expect(attachedFile?.title).toBe("one.txt");
+  });
 });

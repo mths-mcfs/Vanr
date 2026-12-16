@@ -171,9 +171,11 @@ export function TaskAttachments({
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
   const [uploadedMap, setUploadedMap] = useState<ReadonlyMap<string, HydratedAttachment>>(() => new Map());
   const [pendingLinks, setPendingLinks] = useState<PendingLink[]>([]);
+  const [inFlightLinkIds, setInFlightLinkIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const flushingLinkIdsRef = useRef(new Set<string>());
+  const activePendingIdsRef = useRef(new Set<string>());
   const mountedRef = useRef(true);
   const taskProjectId = issue.projectId ?? null;
   const taskChannelId = issue.channelId;
@@ -261,6 +263,7 @@ export function TaskAttachments({
         channelId: item.target?.channelId ?? null,
       };
       const summary: HydratedAttachment = { id: detail.id, title: detail.title, kind: detail.kind };
+      activePendingIdsRef.current.add(detail.id);
       setUploadedMap((current) => new Map(current).set(detail.id, summary));
       setPendingLinks((current) =>
         current.some((entry) => entry.file.id === detail.id)
@@ -302,7 +305,7 @@ export function TaskAttachments({
       flushingLinkIdsRef.current.add(entry.file.id);
       patchQueueRef.current = patchQueueRef.current.then(async () => {
         const live = liveRef.current;
-        if (!mountedRef.current) {
+        if (!mountedRef.current || !activePendingIdsRef.current.has(entry.file.id)) {
           flushingLinkIdsRef.current.delete(entry.file.id);
           return;
         }
@@ -312,6 +315,7 @@ export function TaskAttachments({
           live.channelId !== entry.origin.channelId
         ) {
           flushingLinkIdsRef.current.delete(entry.file.id);
+          activePendingIdsRef.current.delete(entry.file.id);
           setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id));
           if (live.issueId === entry.origin.issueId) {
             setScopeNotice(t("attachments.scopeChanged"));
@@ -322,8 +326,10 @@ export function TaskAttachments({
           flushingLinkIdsRef.current.delete(entry.file.id);
           return;
         }
+        setInFlightLinkIds((current) => new Set(current).add(entry.file.id));
         try {
           await onPatchFiles({ addFileIds: [entry.file.id] });
+          activePendingIdsRef.current.delete(entry.file.id);
           if (mountedRef.current) {
             setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id));
             outcome.done(t("attachments.attached", { name: entry.file.title }));
@@ -339,6 +345,14 @@ export function TaskAttachments({
           }
         } finally {
           flushingLinkIdsRef.current.delete(entry.file.id);
+          if (mountedRef.current) {
+            setInFlightLinkIds((current) => {
+              if (!current.has(entry.file.id)) return current;
+              const next = new Set(current);
+              next.delete(entry.file.id);
+              return next;
+            });
+          }
         }
       });
     }
@@ -689,9 +703,12 @@ export function TaskAttachments({
                     variant="ghost"
                     icon={<X size={14} />}
                     aria-label={t("attachments.cancel", { name: entry.file.title })}
-                    onClick={() =>
-                      setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id))
-                    }
+                    disabled={inFlightLinkIds.has(entry.file.id)}
+                    onClick={() => {
+                      if (inFlightLinkIds.has(entry.file.id)) return;
+                      activePendingIdsRef.current.delete(entry.file.id);
+                      setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id));
+                    }}
                   />
                 </li>
               );
