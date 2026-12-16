@@ -585,6 +585,15 @@ export const WikiGitConfig: Schema<C.WikiGitConfig> = s.object({ baseDir: s.stri
 export const WikiGitConfigInput: Schema<C.WikiGitConfigInput> = s.object({ baseDir: s.optional(s.string), branch: s.optional(s.string), remoteUrl: s.string, token: s.optional(s.nullable(s.string)), username: s.optional(s.nullable(s.string)) });
 export const WikiGitSyncInput: Schema<C.WikiGitSyncInput> = s.object({ direction: s.optional(s.literal("both", "pull", "push")), message: s.optional(s.string) });
 export const WikiGitSyncResult: Schema<C.WikiGitSyncResult> = s.object({ config: s.lazy(() => WikiGitConfig), summary: s.lazy(() => WikiGitSyncSummary) });
+export const WikiMentionKind: Schema<C.WikiMentionKind> = s.literal("person", "agent", "sector", "base", "row", "issue");
+export const WikiMentionSearchKind: Schema<C.WikiMentionSearchKind> = s.literal("page", "person", "agent", "sector", "base", "row", "issue");
+export const WikiMentionCandidate: Schema<C.WikiMentionCandidate> = s.object({ folder: s.optional(s.nullable(s.string)), href: s.string, icon: s.optional(s.nullable(s.string)), id: s.string, kind: s.lazy(() => WikiMentionSearchKind), label: s.string, slug: s.optional(s.nullable(s.string)), subtitle: s.optional(s.nullable(s.string)) });
+export const WikiMentionRef: Schema<C.WikiMentionRef> = s.object({ id: s.string, kind: s.lazy(() => WikiMentionKind) });
+export const WikiResolvedMention: Schema<C.WikiResolvedMention> = s.object({ accessible: s.boolean, href: s.nullable(s.string), id: s.string, kind: s.lazy(() => WikiMentionKind), label: s.nullable(s.string), subtitle: s.optional(s.nullable(s.string)) });
+export const WikiMentionsSearchQuery: Schema<C.WikiMentionsSearchQuery> = s.object({ kind: s.optional(s.lazy(() => WikiMentionSearchKind)), limit: s.optional(s.number), q: s.optional(s.string) });
+export const WikiMentionsSearchResult: Schema<C.WikiMentionsSearchResult> = s.object({ items: s.array(s.lazy(() => WikiMentionCandidate)) });
+export const ResolveWikiMentionsInput: Schema<C.ResolveWikiMentionsInput> = s.object({ refs: s.array(s.lazy(() => WikiMentionRef)) });
+export const ResolveWikiMentionsResult: Schema<C.ResolveWikiMentionsResult> = s.object({ mentions: s.array(s.lazy(() => WikiResolvedMention)) });
 export const Role: Schema<C.Role> = s.literal("admin", "member", "owner");
 export const User: Schema<C.User> = s.object({ id: s.string, email: s.string, image: s.nullable(s.string), name: s.string });
 export const WorkspaceSummary: Schema<C.WorkspaceSummary> = s.object({ id: s.string, logo: s.nullable(s.string), name: s.string, role: s.lazy(() => Role) });

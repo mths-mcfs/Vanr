@@ -452,7 +452,8 @@ const fileSafe = (s: string) =>
 /**
  * The vault as a zip, streamed: one note per page the exporter reads (front matter with tags, alternate
  * titles and properties) and the imported attachments, each read and compressed only when the reader asks
- * for more.
+ * for more. Opaque inline entity mentions (`@(vanr:<kind>:<id>)`) in page bodies are always emitted verbatim
+ * and never resolved to entity titles, so restricted titles cannot leak into exported archives.
  */
 export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<ReadableStream<Uint8Array>> {
   const { workspaceId } = viewer;
