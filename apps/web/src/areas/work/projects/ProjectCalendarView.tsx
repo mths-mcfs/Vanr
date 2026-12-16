@@ -223,8 +223,9 @@ export function ProjectCalendarView({
   const invalidatePermissionsOnAuthError = useCallback(
     (error: unknown) => {
       if (!isApiError(error) || (error.status !== 403 && error.status !== 404)) return;
+      const lockSeq = latestSyncSeqRef.current;
       authLockedRef.current = true;
-      setAuthLockSeq((current) => current ?? latestSyncSeqRef.current);
+      setAuthLockSeq((current) => current ?? lockSeq);
       void queryClient.invalidateQueries({ queryKey: queryKey(client, "getMe") });
       void queryClient.invalidateQueries({
         queryKey: prefixKey(client, {

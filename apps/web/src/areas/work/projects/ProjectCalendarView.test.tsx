@@ -394,6 +394,7 @@ describe("ProjectCalendarView", () => {
     ).toBe(true);
 
     // Release 403 while getProject revalidation stays held -> auth lock blocks any second PATCH.
+    const listCallsBefore403 = server.calls.filter((call) => call.method === "listIssues").length;
     heldPatch.release();
     await waitFor(() => {
       expect(
@@ -409,7 +410,24 @@ describe("ProjectCalendarView", () => {
     fireEvent.drop(wedCell, { dataTransfer });
 
     expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+
+    // Wait for listIssues revalidation to finish BEFORE releasing getProject -> once getProject resolves,
+    // editing MUST unlock immediately without needing another listIssues fetch.
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "listIssues").length).toBeGreaterThan(
+        listCallsBefore403,
+      );
+    });
+    const listCallsAfterRevalidate = server.calls.filter((call) => call.method === "listIssues").length;
     heldProject.release();
+    await waitFor(() => {
+      expect(
+        (popover.getByRole("button", { name: "Move #1 one day later" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    expect(server.calls.filter((call) => call.method === "listIssues")).toHaveLength(
+      listCallsAfterRevalidate,
+    );
   });
 
   test("preserves remote changes to untouched date fields when saving from reschedule popover", async () => {
