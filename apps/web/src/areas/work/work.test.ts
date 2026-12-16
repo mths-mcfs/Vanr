@@ -127,7 +127,7 @@ describe("web fake-work template payload validation (S9)", () => {
     });
     expect(rawRes.status).toBe(400);
 
-    // 2. Typed PATCH with whitespace-only `task.title` returns 400 and emits nothing.
+    // 2. Typed PATCH with whitespace-only `task.title` returns 400 invalid_request and emits nothing.
     const blankPatch = await api
       .updateWorkTemplate({
         workspaceId,
@@ -135,16 +135,56 @@ describe("web fake-work template payload validation (S9)", () => {
         body: { name: "Unexpected", payload: { task: { title: "   " } } },
       })
       .catch((e) => e);
-    expect(blankPatch).toMatchObject({ status: 400, code: "bad_request" });
+    expect(blankPatch).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // 3. Invalid POST with whitespace-only `task.title` returns 400 and emits nothing.
+    // 2b. PATCH with forbidden `kind` key rejects with 400 invalid_request, emits nothing, and preserves original.
+    const kindPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          kind: "task",
+          name: "Unexpected",
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.updateWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(kindPatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // 3. Invalid POST with whitespace-only `task.title`, extra key, or 65-char projectId returns 400 invalid_request.
     const blankCreate = await api
       .createWorkTemplate({
         workspaceId,
         body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
       })
       .catch((e) => e);
-    expect(blankCreate).toMatchObject({ status: 400, code: "bad_request" });
+    expect(blankCreate).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const extraKeyCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Extra key tpl",
+          extra: true,
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.createWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(extraKeyCreate).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const longProjectCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Long project id",
+          projectId: "p".repeat(65),
+          payload: { task: { title: "OK" } },
+        },
+      })
+      .catch((e) => e);
+    expect(longProjectCreate).toMatchObject({ status: 400, code: "invalid_request" });
 
     expect(emitted).toEqual([]);
 

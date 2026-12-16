@@ -116,23 +116,23 @@ function parseTrimmedTemplateText(
   max: number,
   label: string,
 ): ParseResult<string> {
-  if (typeof raw !== "string") return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}`) };
+  if (typeof raw !== "string") return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}`) };
   const trimmed = raw.trim();
   if (trimmed.length < min || trimmed.length > max) {
-    return { ok: false, reply: fail(400, "bad_request", `${label} must be ${min} to ${max} characters`) };
+    return { ok: false, reply: fail(400, "invalid_request", `${label} must be ${min} to ${max} characters`) };
   }
   return { ok: true, value: trimmed };
 }
 
 function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTemplateTask> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}`) };
+    return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}`) };
   }
   const obj = raw as Record<string, unknown>;
   const allowed = ["title", "description", "priority", "labels", "statusName", "subtasks", "checklists"];
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key)) {
-      return { ok: false, reply: fail(400, "bad_request", `Unknown key "${key}" in ${label}`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Unknown key "${key}" in ${label}`) };
     }
   }
   const title = parseTrimmedTemplateText(obj.title, 1, 300, `${label}.title`);
@@ -140,19 +140,19 @@ function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTe
   const out: T.WorkTemplateTask = { title: title.value };
   if (obj.description !== undefined) {
     if (typeof obj.description !== "string" || obj.description.length > 50_000) {
-      return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.description`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.description`) };
     }
     out.description = obj.description;
   }
   if (obj.priority !== undefined) {
     if (typeof obj.priority !== "string" || !PRIORITY_SET.has(obj.priority)) {
-      return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.priority`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.priority`) };
     }
     out.priority = obj.priority as T.IssuePriority;
   }
   if (obj.labels !== undefined) {
     if (!Array.isArray(obj.labels) || obj.labels.length > 20) {
-      return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.labels`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.labels`) };
     }
     const labels: string[] = [];
     for (const [idx, l] of obj.labels.entries()) {
@@ -169,19 +169,19 @@ function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTe
   }
   if (obj.subtasks !== undefined) {
     if (!Array.isArray(obj.subtasks) || obj.subtasks.length > 30) {
-      return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.subtasks`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.subtasks`) };
     }
     const subtasks: NonNullable<T.WorkTemplateTask["subtasks"]> = [];
     for (const [idx, sub] of obj.subtasks.entries()) {
       if (typeof sub !== "object" || sub === null || Array.isArray(sub)) {
-        return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.subtasks[${idx}]`) };
+        return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.subtasks[${idx}]`) };
       }
       const subObj = sub as Record<string, unknown>;
       for (const key of Object.keys(subObj)) {
         if (key !== "title" && key !== "description" && key !== "priority") {
           return {
             ok: false,
-            reply: fail(400, "bad_request", `Unknown key "${key}" in ${label}.subtasks[${idx}]`),
+            reply: fail(400, "invalid_request", `Unknown key "${key}" in ${label}.subtasks[${idx}]`),
           };
         }
       }
@@ -192,14 +192,17 @@ function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTe
         if (typeof subObj.description !== "string" || subObj.description.length > 50_000) {
           return {
             ok: false,
-            reply: fail(400, "bad_request", `Invalid ${label}.subtasks[${idx}].description`),
+            reply: fail(400, "invalid_request", `Invalid ${label}.subtasks[${idx}].description`),
           };
         }
         entry.description = subObj.description;
       }
       if (subObj.priority !== undefined) {
         if (typeof subObj.priority !== "string" || !PRIORITY_SET.has(subObj.priority)) {
-          return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.subtasks[${idx}].priority`) };
+          return {
+            ok: false,
+            reply: fail(400, "invalid_request", `Invalid ${label}.subtasks[${idx}].priority`),
+          };
         }
         entry.priority = subObj.priority as T.IssuePriority;
       }
@@ -209,26 +212,29 @@ function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTe
   }
   if (obj.checklists !== undefined) {
     if (!Array.isArray(obj.checklists) || obj.checklists.length > 20) {
-      return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.checklists`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.checklists`) };
     }
     const checklists: NonNullable<T.WorkTemplateTask["checklists"]> = [];
     for (const [idx, cl] of obj.checklists.entries()) {
       if (typeof cl !== "object" || cl === null || Array.isArray(cl)) {
-        return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.checklists[${idx}]`) };
+        return { ok: false, reply: fail(400, "invalid_request", `Invalid ${label}.checklists[${idx}]`) };
       }
       const clObj = cl as Record<string, unknown>;
       for (const key of Object.keys(clObj)) {
         if (key !== "title" && key !== "items") {
           return {
             ok: false,
-            reply: fail(400, "bad_request", `Unknown key "${key}" in ${label}.checklists[${idx}]`),
+            reply: fail(400, "invalid_request", `Unknown key "${key}" in ${label}.checklists[${idx}]`),
           };
         }
       }
       const clTitle = parseTrimmedTemplateText(clObj.title, 1, 200, `${label}.checklists[${idx}].title`);
       if (!clTitle.ok) return clTitle;
       if (!Array.isArray(clObj.items) || clObj.items.length > 50) {
-        return { ok: false, reply: fail(400, "bad_request", `Invalid ${label}.checklists[${idx}].items`) };
+        return {
+          ok: false,
+          reply: fail(400, "invalid_request", `Invalid ${label}.checklists[${idx}].items`),
+        };
       }
       const items: string[] = [];
       for (const [itemIdx, item] of clObj.items.entries()) {
@@ -257,19 +263,19 @@ function parseWorkTemplatePayload(
   raw: unknown,
 ): ParseResult<T.WorkTemplatePayload> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { ok: false, reply: fail(400, "bad_request", "Invalid payload") };
+    return { ok: false, reply: fail(400, "invalid_request", "Invalid payload") };
   }
   const obj = raw as Record<string, unknown>;
   const allowed = ["color", "icon", "defaultView", "statuses", "tasks", "task"];
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key)) {
-      return { ok: false, reply: fail(400, "bad_request", `Unknown key "${key}" in payload`) };
+      return { ok: false, reply: fail(400, "invalid_request", `Unknown key "${key}" in payload`) };
     }
   }
   const out: T.WorkTemplatePayload = {};
   if (obj.color !== undefined) {
     if (obj.color !== null && (typeof obj.color !== "string" || !PROJECT_TONE_SET.has(obj.color))) {
-      return { ok: false, reply: fail(400, "bad_request", "Invalid payload.color") };
+      return { ok: false, reply: fail(400, "invalid_request", "Invalid payload.color") };
     }
     out.color = obj.color as T.ProjectTone | null;
   }
@@ -283,32 +289,32 @@ function parseWorkTemplatePayload(
   }
   if (obj.defaultView !== undefined) {
     if (typeof obj.defaultView !== "string" || !VIEW_TYPE_SET.has(obj.defaultView)) {
-      return { ok: false, reply: fail(400, "bad_request", "Invalid payload.defaultView") };
+      return { ok: false, reply: fail(400, "invalid_request", "Invalid payload.defaultView") };
     }
     out.defaultView = obj.defaultView as T.ProjectViewType;
   }
   if (obj.statuses !== undefined) {
     if (!Array.isArray(obj.statuses) || obj.statuses.length > 25) {
-      return { ok: false, reply: fail(400, "bad_request", "Invalid payload.statuses") };
+      return { ok: false, reply: fail(400, "invalid_request", "Invalid payload.statuses") };
     }
     const statuses: NonNullable<T.WorkTemplatePayload["statuses"]> = [];
     for (const [idx, st] of obj.statuses.entries()) {
       if (typeof st !== "object" || st === null || Array.isArray(st)) {
-        return { ok: false, reply: fail(400, "bad_request", `Invalid payload.statuses[${idx}]`) };
+        return { ok: false, reply: fail(400, "invalid_request", `Invalid payload.statuses[${idx}]`) };
       }
       const stObj = st as Record<string, unknown>;
       for (const key of Object.keys(stObj)) {
         if (key !== "name" && key !== "stage" && key !== "color") {
           return {
             ok: false,
-            reply: fail(400, "bad_request", `Unknown key "${key}" in payload.statuses[${idx}]`),
+            reply: fail(400, "invalid_request", `Unknown key "${key}" in payload.statuses[${idx}]`),
           };
         }
       }
       const stName = parseTrimmedTemplateText(stObj.name, 1, 40, `payload.statuses[${idx}].name`);
       if (!stName.ok) return stName;
       if (typeof stObj.stage !== "string" || !STAGE_SET.has(stObj.stage)) {
-        return { ok: false, reply: fail(400, "bad_request", `Invalid payload.statuses[${idx}].stage`) };
+        return { ok: false, reply: fail(400, "invalid_request", `Invalid payload.statuses[${idx}].stage`) };
       }
       const entry: NonNullable<T.WorkTemplatePayload["statuses"]>[number] = {
         name: stName.value,
@@ -316,7 +322,7 @@ function parseWorkTemplatePayload(
       };
       if (stObj.color !== undefined) {
         if (stObj.color !== null && (typeof stObj.color !== "string" || !PROJECT_TONE_SET.has(stObj.color))) {
-          return { ok: false, reply: fail(400, "bad_request", `Invalid payload.statuses[${idx}].color`) };
+          return { ok: false, reply: fail(400, "invalid_request", `Invalid payload.statuses[${idx}].color`) };
         }
         entry.color = stObj.color as T.ProjectTone | null;
       }
@@ -328,7 +334,7 @@ function parseWorkTemplatePayload(
     if (!Array.isArray(obj.tasks) || obj.tasks.length > MAX_TEMPLATE_TASKS) {
       return {
         ok: false,
-        reply: fail(400, "bad_request", `At most ${MAX_TEMPLATE_TASKS} root tasks per template`),
+        reply: fail(400, "invalid_request", `At most ${MAX_TEMPLATE_TASKS} root tasks per template`),
       };
     }
     const tasks: T.WorkTemplateTask[] = [];
@@ -347,17 +353,20 @@ function parseWorkTemplatePayload(
 
   if (kind === "task") {
     if (!out.task) {
-      return { ok: false, reply: fail(400, "bad_request", "A task template requires a task definition") };
+      return { ok: false, reply: fail(400, "invalid_request", "A task template requires a task definition") };
     }
     if (out.tasks !== undefined || out.statuses !== undefined) {
       return {
         ok: false,
-        reply: fail(400, "bad_request", "A task template cannot define project tasks or statuses"),
+        reply: fail(400, "invalid_request", "A task template cannot define project tasks or statuses"),
       };
     }
   } else {
     if (out.task !== undefined) {
-      return { ok: false, reply: fail(400, "bad_request", "A project template uses tasks instead of task") };
+      return {
+        ok: false,
+        reply: fail(400, "invalid_request", "A project template uses tasks instead of task"),
+      };
     }
     if (out.statuses && out.statuses.length > 0) {
       const covered = new Set(out.statuses.map((st) => st.stage));
@@ -367,7 +376,7 @@ function parseWorkTemplatePayload(
           ok: false,
           reply: fail(
             400,
-            "bad_request",
+            "invalid_request",
             `Custom project statuses must include at least one status per stage (missing: ${missingStages.join(", ")})`,
           ),
         };
@@ -385,7 +394,11 @@ function parseWorkTemplatePayload(
   if (totalIssues > MAX_TEMPLATE_TOTAL_ISSUES) {
     return {
       ok: false,
-      reply: fail(400, "bad_request", `At most ${MAX_TEMPLATE_TOTAL_ISSUES} tasks and subtasks per template`),
+      reply: fail(
+        400,
+        "invalid_request",
+        `At most ${MAX_TEMPLATE_TOTAL_ISSUES} tasks and subtasks per template`,
+      ),
     };
   }
   if (totalItems > MAX_TEMPLATE_CHECKLIST_ITEMS_TOTAL) {
@@ -393,7 +406,7 @@ function parseWorkTemplatePayload(
       ok: false,
       reply: fail(
         400,
-        "bad_request",
+        "invalid_request",
         `At most ${MAX_TEMPLATE_CHECKLIST_ITEMS_TOTAL} checklist items per template`,
       ),
     };
@@ -3539,20 +3552,36 @@ export class FakeWork {
         });
       }),
       createWorkTemplate: within((scope, params) => {
+        const allowedCreateKeys = ["workspaceId", "kind", "name", "description", "projectId", "payload"];
+        for (const key of Object.keys(params)) {
+          if (!allowedCreateKeys.includes(key)) {
+            return fail(400, "invalid_request", `Unknown key "${key}" in body`);
+          }
+        }
         const kind = text(params.kind) as T.WorkTemplateKind | undefined;
-        if (kind !== "project" && kind !== "task") return fail(400, "bad_request", "Invalid kind");
+        if (kind !== "project" && kind !== "task") return fail(400, "invalid_request", "Invalid kind");
         const parsedName = parseTrimmedTemplateText(params.name, 1, 120, "name");
         if (!parsedName.ok) return parsedName.reply;
         let description: string | null = null;
         if ("description" in params && params.description !== undefined && params.description !== null) {
           if (typeof params.description !== "string" || params.description.length > 4000) {
-            return fail(400, "bad_request", "Template description must be at most 4000 characters");
+            return fail(400, "invalid_request", "Template description must be at most 4000 characters");
           }
           description = params.description;
         }
+        let projectId: string | null = null;
+        if ("projectId" in params && params.projectId !== undefined && params.projectId !== null) {
+          if (
+            typeof params.projectId !== "string" ||
+            params.projectId.length < 1 ||
+            params.projectId.length > 64
+          ) {
+            return fail(400, "invalid_request", "Invalid projectId");
+          }
+          projectId = params.projectId;
+        }
         const parsedPayload = parseWorkTemplatePayload(kind, params.payload);
         if (!parsedPayload.ok) return parsedPayload.reply;
-        const projectId = "projectId" in params ? (text(params.projectId) ?? null) : null;
         if (projectId !== null) {
           const proj = checkProjectAction(scope, projectId, "edit_task");
           if ("status" in proj) return proj;
@@ -3590,6 +3619,12 @@ export class FakeWork {
         return reply(201, { template });
       }),
       updateWorkTemplate: within((scope, params) => {
+        const allowedUpdateKeys = ["workspaceId", "templateId", "name", "description", "payload"];
+        for (const key of Object.keys(params)) {
+          if (!allowedUpdateKeys.includes(key)) {
+            return fail(400, "invalid_request", `Unknown key "${key}" in body`);
+          }
+        }
         const tpl = this.workTemplates.find(
           (t) => t.workspaceId === scope.workspaceId && t.id === params.templateId,
         );
@@ -3615,7 +3650,7 @@ export class FakeWork {
         if ("description" in params && params.description !== undefined) {
           if (params.description !== null) {
             if (typeof params.description !== "string" || params.description.length > 4000) {
-              return fail(400, "bad_request", "Template description must be at most 4000 characters");
+              return fail(400, "invalid_request", "Template description must be at most 4000 characters");
             }
             nextDescription = params.description;
           }

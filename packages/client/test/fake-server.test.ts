@@ -691,7 +691,7 @@ describe("fake server", () => {
         body: { name: "Unexpected", payload: {} },
       })
       .catch((e) => e);
-    expect(badTplPatch).toMatchObject({ status: 400, code: "bad_request" });
+    expect(badTplPatch).toMatchObject({ status: 400, code: "invalid_request" });
 
     const rawEmptyTaskRes = await server.fetch(
       `/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`,
@@ -703,6 +703,45 @@ describe("fake server", () => {
     );
     expect(rawEmptyTaskRes.status).toBe(400);
 
+    const patchWithKind = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          kind: "task",
+          name: "Unexpected",
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.updateWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(patchWithKind).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createWithExtraKey = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Extra key tpl",
+          extra: true,
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.createWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(createWithExtraKey).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createLongProjectId = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Long project id",
+          projectId: "p".repeat(65),
+          payload: { task: { title: "OK" } },
+        },
+      })
+      .catch((e) => e);
+    expect(createLongProjectId).toMatchObject({ status: 400, code: "invalid_request" });
+
     const blankTitlePatch = await api
       .updateWorkTemplate({
         workspaceId,
@@ -710,7 +749,7 @@ describe("fake server", () => {
         body: { name: "Unexpected", payload: { task: { title: "   " } } },
       })
       .catch((e) => e);
-    expect(blankTitlePatch).toMatchObject({ status: 400, code: "bad_request" });
+    expect(blankTitlePatch).toMatchObject({ status: 400, code: "invalid_request" });
 
     const badChecklistPatch = await api
       .updateWorkTemplate({
@@ -722,7 +761,7 @@ describe("fake server", () => {
         },
       })
       .catch((e) => e);
-    expect(badChecklistPatch).toMatchObject({ status: 400, code: "bad_request" });
+    expect(badChecklistPatch).toMatchObject({ status: 400, code: "invalid_request" });
 
     const blankTitleCreate = await api
       .createWorkTemplate({
@@ -730,7 +769,7 @@ describe("fake server", () => {
         body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
       })
       .catch((e) => e);
-    expect(blankTitleCreate).toMatchObject({ status: 400, code: "bad_request" });
+    expect(blankTitleCreate).toMatchObject({ status: 400, code: "invalid_request" });
 
     const templatesAfterBadPatch = await api.listWorkTemplates({ workspaceId });
     expect(templatesAfterBadPatch.find((t) => t.id === taskTpl.id)?.name).toBe(originalTaskName);
@@ -745,7 +784,7 @@ describe("fake server", () => {
         },
       })
       .catch((e) => e);
-    expect(badStageTpl).toMatchObject({ status: 400, code: "bad_request" });
+    expect(badStageTpl).toMatchObject({ status: 400, code: "invalid_request" });
 
     // S10: GET /calendar dueItems interval overlap, closed/archived exclusion, fields, and private ACL.
     const calLeftOverlap = await api.createIssue({
@@ -840,13 +879,19 @@ describe("fake server", () => {
     });
     expect(calOffsetOk.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
 
+    const calLongFractionOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2025-12-31T21:00:00.1234567890Z", to: "2026-01-01T00:00:00Z" },
+    });
+    expect(Array.isArray(calLongFractionOk.dueItems)).toBe(true);
+
     const calMissingOffset = await api
       .getCalendar({
         workspaceId,
         query: { from: "2026-11-10T00:00:00", to: "2026-11-15T23:59:59Z" },
       })
       .catch((e) => e);
-    expect(calMissingOffset).toMatchObject({ status: 400, code: "bad_request" });
+    expect(calMissingOffset).toMatchObject({ status: 400, code: "invalid_request" });
 
     const calDateOnly = await api
       .getCalendar({
@@ -854,7 +899,7 @@ describe("fake server", () => {
         query: { from: "2026-11-10", to: "2026-11-15" },
       })
       .catch((e) => e);
-    expect(calDateOnly).toMatchObject({ status: 400, code: "bad_request" });
+    expect(calDateOnly).toMatchObject({ status: 400, code: "invalid_request" });
 
     const calInverted = await api
       .getCalendar({
