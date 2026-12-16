@@ -186,4 +186,81 @@ describe("wiki anchor TextQuoteSelector locator", () => {
       ),
     ).toBeNull();
   });
+
+  test("A3: unique mode without position short-circuits on the 2nd valid match while preserving the 501-candidate cap", () => {
+    const repeated = "word\n\n".repeat(3000);
+    const sample = anchorAt(repeated, 200 * 6, 4);
+    const { position: _pos, ...withoutPos } = sample;
+
+    // Whole-context loop: returns null immediately on the 2nd valid match instead of validating ~3000 candidates.
+    let wholeCalls = 0;
+    expect(
+      locateAnchor(repeated, withoutPos, {
+        requireUnique: true,
+        isValidCandidate: () => {
+          wholeCalls++;
+          return true;
+        },
+      }),
+    ).toBeNull();
+    expect(wholeCalls).toBe(2);
+
+    // Invalid candidates before the 2nd valid match are skipped, stopping as soon as 2 valid matches are found.
+    let skippedCalls = 0;
+    expect(
+      locateAnchor(repeated, withoutPos, {
+        requireUnique: true,
+        isValidCandidate: () => {
+          skippedCalls++;
+          return skippedCalls > 3;
+        },
+      }),
+    ).toBeNull();
+    expect(skippedCalls).toBe(5);
+
+    // Non-unique mode without position returns immediately on the 1st valid match.
+    let nonUniqueCalls = 0;
+    expect(
+      locateAnchor(repeated, withoutPos, {
+        requireUnique: false,
+        isValidCandidate: () => {
+          nonUniqueCalls++;
+          return true;
+        },
+      }),
+    ).toBe(
+      repeated.indexOf(withoutPos.prefix + withoutPos.quote + withoutPos.suffix) + withoutPos.prefix.length,
+    );
+    expect(nonUniqueCalls).toBe(1);
+
+    // Partial-context loop: avoids validating candidates that cannot beat or break the top tie,
+    // while keeping LOCATE_CANDIDATES and the 501-candidate truncation rule intact.
+    const partialHostile = "e ".repeat(1000);
+    const partialAnchor = { quote: "e", prefix: `x${" e".repeat(15)} `, suffix: ` ${"e ".repeat(15)}y` };
+    let partialValidCalls = 0;
+    const partialStats = { checked: 0 };
+    expect(
+      locateAnchor(partialHostile, partialAnchor, {
+        requireUnique: true,
+        stats: partialStats,
+        isValidCandidate: () => {
+          partialValidCalls++;
+          return true;
+        },
+      }),
+    ).toBeNull();
+    expect(partialStats.checked).toBe(LOCATE_CANDIDATES);
+    expect(partialValidCalls).toBeLessThanOrEqual(20);
+
+    // 501-candidate cap (S7/A4) still rejects under requireUnique with isValidCandidate and resolves under locate().
+    const cappedText = `section 1 done? ${"1 ".repeat(499)}section 1 done?`;
+    const cappedAnchor = { quote: "1", prefix: "section ", suffix: " done!" };
+    expect(
+      locateAnchor(cappedText, cappedAnchor, {
+        requireUnique: true,
+        isValidCandidate: () => true,
+      }),
+    ).toBeNull();
+    expect(locate(cappedText, cappedAnchor)).toBe(cappedText.indexOf("1"));
+  });
 });

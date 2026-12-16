@@ -2578,4 +2578,93 @@ describe("inline comment highlights and heading updates", () => {
       host.remove();
     }
   });
+
+  test("A3 (round 4): typing at pos 1 after 1-2 highlights become unmatched stays fast with minimal doc.nodesBetween calls", async () => {
+    const body = "word\n\n".repeat(3000);
+    const comments: WikiComment[] = [];
+    for (let i = 0; i < 500; i++) {
+      const offset = (i * 5 + 2) * 6;
+      comments.push(makeComment(`ann_miss_${i}`, anchorAt(body, offset, 4), "open"));
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        const loaded = view.state.apply(
+          view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content),
+        );
+        const base = loaded.apply(
+          loaded.tr.setMeta(commentHighlightsKey, { body, comments, activeId: null }),
+        );
+        const countNulls = (state: typeof base) =>
+          [...(commentHighlightsKey.getState(state)?.resolved.values() ?? [])].filter((v) => v === null)
+            .length;
+        expect(countNulls(base)).toBe(0);
+
+        const docProto = Object.getPrototypeOf(base.doc) as {
+          nodesBetween: (...args: unknown[]) => unknown;
+        };
+        const origNodesBetween = docProto.nodesBetween;
+        const measureKeystroke = (state: typeof base, pos: number) => {
+          const warmed = state.apply(state.tr.insertText("a", pos));
+          let topDocCalls = 0;
+          docProto.nodesBetween = function (this: Node, ...args: unknown[]) {
+            if (this.type.name === "doc") topDocCalls++;
+            return origNodesBetween.apply(this, args);
+          };
+          try {
+            const t0 = performance.now();
+            const next = warmed.apply(warmed.tr.insertText("b", pos));
+            return { next, elapsed: performance.now() - t0, topDocCalls };
+          } finally {
+            docProto.nodesBetween = origNodesBetween;
+          }
+        };
+
+        // 1 missing highlight (edit inside quoted block at pos 7515), then type at pos 1.
+        const oneMissing = base.apply(base.tr.insertText("x", 7515));
+        expect(countNulls(oneMissing)).toBe(1);
+        const res1 = measureKeystroke(oneMissing, 1);
+        expect(countNulls(res1.next)).toBe(1);
+        expect(res1.topDocCalls).toBeLessThanOrEqual(10);
+        expect(res1.elapsed).toBeLessThan(100);
+
+        // 2 missing highlights (also edit at pos 3765), then type at pos 1.
+        const twoMissing = oneMissing.apply(oneMissing.tr.insertText("x", 3765));
+        expect(countNulls(twoMissing)).toBe(2);
+        const res2 = measureKeystroke(twoMissing, 1);
+        expect(countNulls(res2.next)).toBe(2);
+        expect(res2.topDocCalls).toBeLessThanOrEqual(12);
+        expect(res2.elapsed).toBeLessThan(100);
+
+        // Editing block 0 so it no longer contains "word" (pos 2) must not expand into neighbor block 1
+        // for single-block missing quotes, avoiding any full-doc canonical index scan.
+        const resNoMatch = measureKeystroke(twoMissing, 2);
+        expect(countNulls(resNoMatch.next)).toBe(2);
+        expect(resNoMatch.topDocCalls).toBeLessThanOrEqual(4);
+        expect(resNoMatch.elapsed).toBeLessThan(100);
+
+        // Continued typing inside the broken quote at pos 7515 also avoids full-doc scans.
+        const resInside = measureKeystroke(oneMissing, 7515);
+        expect(countNulls(resInside.next)).toBe(1);
+        expect(resInside.topDocCalls).toBeLessThanOrEqual(4);
+        expect(resInside.elapsed).toBeLessThan(100);
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+  });
 });

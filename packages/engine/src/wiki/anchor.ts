@@ -99,13 +99,20 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   // One linear pass over the page (at most MAX_BODY): no ceiling, so the passage is never cut off.
   for (let at = text.indexOf(whole); at !== -1; at = text.indexOf(whole, at + 1)) {
     const candidate = at + prefix.length;
+    if (position !== undefined && firstValid !== null && candidate - position > bestDist) {
+      break;
+    }
     if (!valid(candidate)) continue;
     wholeCount++;
     if (firstValid === null) {
+      if (position === undefined && !requireUnique) return candidate;
       firstValid = candidate;
       bestAt = candidate;
       bestDist = position !== undefined ? Math.abs(candidate - position) : 0;
-    } else if (position !== undefined) {
+    } else if (position === undefined) {
+      // Unique mode without a position hint: 2 valid whole-context matches already prove ambiguity.
+      return null;
+    } else {
       const dist = Math.abs(candidate - position);
       if (dist < bestDist) {
         bestAt = candidate;
@@ -121,6 +128,7 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
     if (position === undefined) return requireUnique ? null : firstValid;
     return requireUnique && wholeTied ? null : bestAt;
   }
+  if (prefix.length === 0 && suffix.length === 0) return null;
 
   let best: { at: number; before: number; after: number } | null = null;
   let tied = false;
@@ -128,27 +136,29 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   let at = text.indexOf(quote);
   for (; at !== -1 && seen < LOCATE_CANDIDATES; seen++) {
     if (stats) stats.checked++;
-    if (valid(at)) {
-      const before = tailMatch(text, at, prefix);
-      const after = headMatch(text, at + quote.length, suffix);
-      const score = before + after;
-      const top = best ? best.before + best.after : -1;
-      if (score > top) {
+    const before = tailMatch(text, at, prefix);
+    const after = headMatch(text, at + quote.length, suffix);
+    const score = before + after;
+    const top = best ? best.before + best.after : -1;
+    if (score > top) {
+      if (valid(at)) {
         best = { at, before, after };
         tied = false;
-      } else if (best && score === top) {
-        if (position !== undefined) {
-          const dist = Math.abs(at - position);
-          const bestDist = Math.abs(best.at - position);
-          if (dist < bestDist) {
+      }
+    } else if (best && score === top) {
+      if (position !== undefined) {
+        const dist = Math.abs(at - position);
+        const bestDist = Math.abs(best.at - position);
+        if (dist < bestDist) {
+          if (valid(at)) {
             best = { at, before, after };
             tied = false;
-          } else if (dist === bestDist) {
-            tied = true;
           }
-        } else {
+        } else if (dist === bestDist && !tied && valid(at)) {
           tied = true;
         }
+      } else if (!tied && valid(at)) {
+        tied = true;
       }
     }
     at = text.indexOf(quote, at + 1);

@@ -563,42 +563,47 @@ function updateResolvedOnDocChange(
   tr: Transaction,
   placed: PlacedComments,
   prevResolved: Map<string, LiveRange | null>,
-): Map<string, LiveRange | null> {
+): { resolved: Map<string, LiveRange | null>; rebuildMarks: boolean } {
   const next = new Map<string, LiveRange | null>();
-  if (placed === null || placed.places.length === 0) return next;
+  if (placed === null || placed.places.length === 0) return { resolved: next, rebuildMarks: true };
   const size = tr.doc.content.size;
   if (placed.published.eq(tr.doc)) {
     for (const place of placed.places) {
       const range = { from: place.from, to: place.to };
       next.set(place.id, isValidRange(range, size) ? range : null);
     }
-    return next;
+    return { resolved: next, rebuildMarks: true };
   }
   // Initial Yjs sync populating a previously empty editor: align with the O(blocks) exact matcher.
   if (tr.before.content.size <= 2 && size > 2) {
-    return resolveAllComments(tr.doc, placed);
+    return { resolved: resolveAllComments(tr.doc, placed), rebuildMarks: true };
   }
   let liveIndex: CanonicalIndex | null = null;
-  let dirtyWindow: string | null = null;
-  let maxNullSpan = 1;
-  for (const place of placed.places) {
-    if ((prevResolved.get(place.id) ?? null) === null && place.blockSpan > maxNullSpan) {
-      maxNullSpan = place.blockSpan;
-    }
-  }
+  let touchedBlocks: number[] | null = null;
+  let dirtyWindows: Map<number, string> | null = null;
+  let rebuildMarks = false;
+  const windowForSpan = (blockSpan: number): string => {
+    // Only multiline quotes can cross into neighboring blocks; single-block quotes stay in touched blocks.
+    const padBlocks = blockSpan > 1 ? Math.min(blockSpan - 1, 32) : 0;
+    dirtyWindows ??= new Map<number, string>();
+    const cached = dirtyWindows.get(padBlocks);
+    if (cached !== undefined) return cached;
+    touchedBlocks ??= collectTouchedBlocks(tr);
+    const text = touchedWindowText(tr.doc, touchedBlocks, padBlocks);
+    dirtyWindows.set(padBlocks, text);
+    return text;
+  };
 
   for (const place of placed.places) {
     const prior = prevResolved.get(place.id) ?? null;
     if (prior === null) {
-      // Previously unmatched comment: only scan the full doc if its quote appears in the expanded touched window.
-      if (dirtyWindow === null) {
-        const touched = collectTouchedBlocks(tr);
-        dirtyWindow = touchedWindowText(tr.doc, touched, Math.min(maxNullSpan, 32));
-      }
-      if (dirtyWindow.includes(place.canonicalAnchor.quote)) {
+      // Previously unmatched comment: only scan the full doc if its quote appears in the touched window.
+      if (windowForSpan(place.blockSpan).includes(place.canonicalAnchor.quote)) {
         liveIndex ??= buildCanonicalIndex(tr.doc);
         const found = locateInCanonicalIndex(tr.doc, liveIndex, place);
-        next.set(place.id, isValidRange(found, size) ? found : null);
+        const valid = isValidRange(found, size) ? found : null;
+        if (valid !== null) rebuildMarks = true;
+        next.set(place.id, valid);
       } else {
         next.set(place.id, null);
       }
@@ -611,11 +616,12 @@ function updateResolvedOnDocChange(
       continue;
     }
 
+    rebuildMarks = true;
     liveIndex ??= buildCanonicalIndex(tr.doc);
     const found = locateInCanonicalIndex(tr.doc, liveIndex, place);
     next.set(place.id, isValidRange(found, size) ? found : null);
   }
-  return next;
+  return { resolved: next, rebuildMarks };
 }
 
 type OrderedSpan = {
@@ -746,17 +752,27 @@ export const commentHighlightsPlugin = (onSelect: () => ((annotationId: string) 
                 return { placed, resolved: new Map(), activeId, marks: DecorationSet.empty };
               }
 
-              const resolved = placedChanged
-                ? resolveAllComments(tr.doc, placed)
+              let resolved = prev.resolved;
+              let rebuildMarks = placedChanged || activeId !== prev.activeId;
+              if (placedChanged) {
+                resolved = resolveAllComments(tr.doc, placed);
+              } else if (tr.docChanged) {
+                const updated = updateResolvedOnDocChange(tr, placed, prev.resolved);
+                resolved = updated.resolved;
+                if (updated.rebuildMarks) rebuildMarks = true;
+              }
+
+              const marks = rebuildMarks
+                ? buildDisjointDecorations(tr.doc, placed.places, resolved, activeId)
                 : tr.docChanged
-                  ? updateResolvedOnDocChange(tr, placed, prev.resolved)
-                  : prev.resolved;
+                  ? prev.marks.map(tr.mapping, tr.doc)
+                  : prev.marks;
 
               return {
                 placed,
                 resolved,
                 activeId,
-                marks: buildDisjointDecorations(tr.doc, placed.places, resolved, activeId),
+                marks,
               };
             } catch {
               return {
