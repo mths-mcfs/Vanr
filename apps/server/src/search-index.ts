@@ -767,10 +767,15 @@ function debateChunks(
 async function projectVisibilities(tx: Tx, rows: readonly { projectId: string | null }[]) {
   const projectIds = unique(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
   if (!projectIds.length) return new Map<string, string>();
+  // Lock referenced project rows in ascending ID order with FOR SHARE so a concurrent
+  // `PATCH /projects/:id` visibility restriction (`FOR NO KEY UPDATE` + `unindexMany`)
+  // serializes against reindexing and never leaves stale chunks behind.
   const found = await tx
     .select({ id: projects.id, visibility: projects.visibility })
     .from(projects)
-    .where(inArray(projects.id, projectIds));
+    .where(inArray(projects.id, projectIds))
+    .orderBy(asc(projects.id))
+    .for("share");
   return new Map(found.map((p) => [p.id, p.visibility]));
 }
 

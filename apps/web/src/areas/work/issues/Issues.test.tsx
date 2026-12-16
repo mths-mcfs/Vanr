@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { createClient } from "@vanr/client";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const ISSUES = "/workspace/workspace_birchwood/issues";
@@ -312,5 +313,170 @@ describe("moving cards", () => {
       expect(document.activeElement === screen.getByRole("button", { name: "Move #1" })).toBe(true),
     );
     expect(cardTitles(lane(/^To do/))).toEqual(["Reprint the spring catalogue"]);
+  });
+});
+
+describe("web fake projects parity (S7-S10, D5/D6)", () => {
+  test("filters private realtime events by audience, validates sectors/D4 and preserves status/moveTo order", async () => {
+    const server = newServer();
+    const workspaceId = "workspace_birchwood";
+    const asUser = (userId: string) => {
+      const jar = { session: server.sessionFor(userId) };
+      return {
+        jar,
+        api: createClient({ baseUrl: "http://vanr.test", fetch: server.fetch(jar) }).api,
+      };
+    };
+    const ana = asUser("usr_ana");
+    const iris = asUser("usr_iris");
+    const tomas = asUser("usr_tomas");
+
+    // S9: seeded public project is linked to sec_print; unknown sector returns 404
+    const initial = await ana.api.listProjects({ workspaceId });
+    expect(initial.map((p) => [p.visibility, p.sectorId])).toEqual([
+      ["workspace", "sec_print"],
+      ["private", null],
+    ]);
+    await expect(
+      ana.api.createProject({ workspaceId, body: { name: "Bad", sectorId: "sector_missing" } }),
+    ).rejects.toMatchObject({ status: 404 });
+
+    // S7: audience-filtered realtime on private project create / invite / remove
+    const received: Record<string, string[]> = { usr_ana: [], usr_iris: [], usr_tomas: [] };
+    for (const [uid, actor] of [
+      ["usr_ana", ana],
+      ["usr_iris", iris],
+      ["usr_tomas", tomas],
+    ] as const) {
+      const sock = server.socketFactory(actor.jar)(
+        `ws://vanr.test/api/v1/realtime?workspaceId=${workspaceId}`,
+      );
+      sock.onmessage = (ev) => {
+        const frame = JSON.parse(String(ev.data)) as { type?: string; event?: { type?: string } };
+        if (frame.type === "event" && frame.event?.type?.startsWith("project.")) {
+          received[uid]?.push(frame.event.type);
+        }
+      };
+    }
+    await Promise.resolve();
+
+    const priv = await ana.api.createProject({
+      workspaceId,
+      body: { name: "Secret", visibility: "private" },
+    });
+    expect(received).toEqual({ usr_ana: ["project.updated"], usr_iris: [], usr_tomas: [] });
+
+    await ana.api.addProjectMember({ workspaceId, projectId: priv.id, body: { userId: "usr_iris" } });
+    received.usr_ana = [];
+    received.usr_iris = [];
+    received.usr_tomas = [];
+    await ana.api.removeProjectMember({ workspaceId, projectId: priv.id, userId: "usr_iris" });
+    expect(received).toEqual({
+      usr_ana: ["project.updated"],
+      usr_iris: ["project.deleted"],
+      usr_tomas: [],
+    });
+
+    // S10: D4 rejects agentId on private status (403) and persists it on workspace status
+    const firstPrivStatus = priv.statuses?.[0];
+    if (!firstPrivStatus) throw new Error("Expected statuses");
+    await expect(
+      ana.api.updateProjectStatus({
+        workspaceId,
+        projectId: priv.id,
+        statusId: firstPrivStatus.id,
+        body: { agentId: "agt_scout" },
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    const wsAfterAgent = await ana.api.updateProjectStatus({
+      workspaceId,
+      projectId: "prj_catalogue",
+      statusId: "col_prj_catalogue_todo",
+      body: { agentId: "agt_scout" },
+    });
+    expect(wsAfterAgent.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
+
+    // S12: archived agent returns 404 and out-of-audience agent returns 403, preserving previous agentId
+    const archivedAgent = server.agents.find((a) => a.id === "agt_tally");
+    const restrictedAgent = server.agents.find((a) => a.id === "agt_ledger");
+    if (!archivedAgent || !restrictedAgent) throw new Error("Expected seeded agents");
+    archivedAgent.archivedAt = "2026-11-03T00:00:00.000Z";
+    restrictedAgent.ownerUserId = "usr_jonas";
+    restrictedAgent.audience = { mode: "people", userIds: ["usr_jonas"] };
+
+    await expect(
+      ana.api.updateProjectStatus({
+        workspaceId,
+        projectId: "prj_catalogue",
+        statusId: "col_prj_catalogue_todo",
+        body: { agentId: archivedAgent.id },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    const afterArchived = await ana.api.listProjectStatuses({ workspaceId, projectId: "prj_catalogue" });
+    expect(afterArchived.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
+
+    await expect(
+      ana.api.updateProjectStatus({
+        workspaceId,
+        projectId: "prj_catalogue",
+        statusId: "col_prj_catalogue_todo",
+        body: { agentId: restrictedAgent.id },
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    const afterOutOfAudience = await ana.api.listProjectStatuses({ workspaceId, projectId: "prj_catalogue" });
+    expect(afterOutOfAudience.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
+
+    // S8: moving status right within stage, moving to done without index, and moveTo task order
+    const withSecond = await ana.api.createProjectStatus({
+      workspaceId,
+      projectId: priv.id,
+      body: { name: "Second", stage: "todo" },
+    });
+    const second = withSecond.find((s) => s.name === "Second");
+    if (!second) throw new Error("Expected Second status");
+    const swapped = await ana.api.updateProjectStatus({
+      workspaceId,
+      projectId: priv.id,
+      statusId: firstPrivStatus.id,
+      body: { index: 1 },
+    });
+    expect(swapped.filter((s) => s.stage === "todo").map((s) => s.name)).toEqual(["Second", "To do"]);
+    const toDone = await ana.api.updateProjectStatus({
+      workspaceId,
+      projectId: priv.id,
+      statusId: second.id,
+      body: { stage: "done" },
+    });
+    expect(toDone.filter((s) => s.stage === "done").map((s) => s.name)).toEqual(["Done", "Second"]);
+
+    // Seed 3 tasks in `second` with positions [4, 1, 1] and ascending numbers -> moveTo orders [3rd, 2nd, 1st]
+    const baseIssue = server.work.issues[0];
+    if (!baseIssue) throw new Error("Expected base issue");
+    for (const [n, pos] of [
+      [101, 4],
+      [102, 1],
+      [103, 1],
+    ] as const) {
+      server.work.issues.push({
+        ...baseIssue,
+        id: `iss_order_${n}`,
+        number: n,
+        title: `Task ${n}`,
+        projectId: priv.id,
+        columnId: second.id,
+        boardPosition: pos,
+      });
+    }
+    await ana.api.deleteProjectStatus({
+      workspaceId,
+      projectId: priv.id,
+      statusId: second.id,
+      query: { moveTo: firstPrivStatus.id },
+    });
+    const movedNumbers = server.work.issues
+      .filter((i) => i.projectId === priv.id && i.columnId === firstPrivStatus.id)
+      .sort((a, b) => a.boardPosition - b.boardPosition)
+      .map((i) => i.number);
+    expect(movedNumbers).toEqual([103, 102, 101]);
   });
 });

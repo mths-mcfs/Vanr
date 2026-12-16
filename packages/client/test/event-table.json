@@ -110,6 +110,8 @@
     "person.typing",
     "process.run_updated",
     "process.updated",
+    "project.deleted",
+    "project.updated",
     "proposal.created",
     "proposal.decided",
     "question.closed",
