@@ -100,7 +100,7 @@ describe("access, comments and proposals", () => {
       signedInAs: "usr_ana",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 1 published"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v1)"));
     let text: HTMLElement | undefined;
     await waitFor(() => {
       text = screen.getByRole("textbox", { name: "Text of Ink suppliers" });
@@ -140,7 +140,7 @@ describe("access, comments and proposals", () => {
       signedInAs: "usr_ana",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 1 published"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v1)"));
     const held = app.server.hold("updateWikiPageMeta");
     const field = await screen.findByRole("textbox", { name: "Add to Tags" });
     await app.user.type(field, "a{Enter}");
@@ -170,7 +170,7 @@ describe("access, comments and proposals", () => {
       signedInAs: "usr_ana",
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 1 published"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v1)"));
     // The refetch fails without saying "not found", so the cached page stays on screen to read.
     app.server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
     await act(async () => FakeCollabSocket.instances[0]?.serverClose(4403, "access-revoked"));
@@ -243,7 +243,7 @@ describe("access, comments and proposals", () => {
     });
     const panel = await side();
     const proposals = await within(panel).findByRole("region", { name: "1 proposal to review" });
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 2 published"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v2)"));
     expect(within(proposals).getByRole("button", { name: "Accept" })).toBeDefined();
     // The server reopens the page read only for this person, before the page itself says so.
     FakeCollabSocket.nextScope = "readonly";
@@ -449,7 +449,7 @@ describe("access, comments and proposals", () => {
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
     const panel = await side();
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 2 published"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v2)"));
     const list = await within(panel).findByRole("list", { name: "Comments" });
     await app.user.click(within(list).getByRole("button", { name: "Reply" }));
     await app.user.type(

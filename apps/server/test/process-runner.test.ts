@@ -153,6 +153,7 @@ beforeAll(async () => {
     title: "Code policy",
     docKind: "policy",
     docStatus: "official",
+    officialVersion: 1,
     updatedBy: by() as never,
     policySpec: {
       version: 1,

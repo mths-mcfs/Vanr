@@ -125,6 +125,7 @@ for (const target of TARGETS) {
 
     async function policy(sectorId: string | null, values: Partial<typeof knowledgePages.$inferInsert> = {}) {
       const id = newId("wiki");
+      const docStatus = values.docStatus ?? "official";
       await server.deps.db.insert(knowledgePages).values({
         id,
         workspaceId,
@@ -134,7 +135,8 @@ for (const target of TARGETS) {
         body: "Discounts follow the rules.",
         updatedBy: { type: "person", id: ana.user.id },
         docKind: "policy",
-        docStatus: "official",
+        docStatus,
+        officialVersion: docStatus === "official" ? (values.version ?? 1) : null,
         ...values,
       });
       return id;

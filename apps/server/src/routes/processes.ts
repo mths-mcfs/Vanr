@@ -4,7 +4,7 @@
 // the caller may not see answers 404, like one that doesn't exist.
 import type { ProcessLaunchResult } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
@@ -36,6 +36,14 @@ import {
 } from "../processes/service";
 import { boundedInput, simulateFor } from "../processes/simulate-service";
 import { processChanged, processRunChanged } from "../realtime/signals";
+import {
+  hasActiveOfficialSql,
+  officialColumns,
+  officialDocKindIs,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorScope,
+} from "../wiki";
 import { canReadPage } from "../wiki-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
@@ -375,17 +383,19 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
       .where(and(eq(dbDatabases.workspaceId, me.workspaceId), eq(dbDatabases.sectorId, sectorId)))
       .limit(50),
     db
-      .select({ id: knowledgePages.id, title: knowledgePages.title, access: knowledgePages.access })
+      .select({ id: knowledgePages.id, title: officialColumns.title, access: knowledgePages.access })
       .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
       .where(
         and(
           eq(knowledgePages.workspaceId, me.workspaceId),
-          or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, sectorId)),
-          eq(knowledgePages.docKind, "policy"),
-          eq(knowledgePages.docStatus, "official"),
+          officialSectorScope(sectorId),
+          officialDocKindIs("policy"),
+          hasActiveOfficialSql(),
           isNull(knowledgePages.deletedAt),
         ),
       )
+      .orderBy(asc(officialColumns.title), asc(knowledgePages.id))
       .limit(100),
     db
       .select({ connector: connections.connector })

@@ -14,6 +14,7 @@ import type {
   WikiDocKind,
   WikiDocStatus,
   WikiPolicySpec,
+  WikiPromotionMeta,
 } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
@@ -235,6 +236,8 @@ export const knowledgePages = pgTable(
       .$type<WikiDocStatus>()
       .notNull()
       .default("draft"),
+    /** Pinned official version currently in effect (`= version` when official, `< version` while under review). */
+    officialVersion: integer("official_version"),
     /** Sector the page belongs to; null = global to the workspace. */
     sectorId: text("sector_id"),
     /** Machine-checkable limits of a `policy` page. */
@@ -278,6 +281,10 @@ export const knowledgePages = pgTable(
     }).onDelete("restrict"),
     check("knowledge_pages_doc_kind_chk", sql`${t.docKind} in ('doc', 'policy', 'faq_external')`),
     check("knowledge_pages_doc_status_chk", sql`${t.docStatus} in ('draft', 'official', 'archived')`),
+    check(
+      "knowledge_pages_official_version_chk",
+      sql`(${t.docStatus} = 'official' and ${t.officialVersion} is not null and ${t.officialVersion} = ${t.version}) or (${t.docStatus} = 'archived' and ${t.officialVersion} is null) or (${t.docStatus} = 'draft' and (${t.officialVersion} is null or (${t.officialVersion} >= 1 and ${t.officialVersion} < ${t.version})))`,
+    ),
   ],
 );
 
@@ -292,11 +299,25 @@ export const pageRevisions = pgTable(
     body: text("body").notNull(),
     /** Properties at this version (restoring brings back body, title and properties). */
     props: jsonb("props").$type<Props>(),
+    /** Document kind at this version (read by official consumers when this version is pinned). */
+    docKind: text("doc_kind", { enum: ["doc", "policy", "faq_external"] }).$type<WikiDocKind>(),
+    /** Sector at this version (null = global to the workspace). */
+    sectorId: text("sector_id"),
+    /** Machine-checkable limits of a `policy` page at this version. */
+    policySpec: jsonb("policy_spec_json").$type<WikiPolicySpec>(),
+    /** Promotion and exception record when this version was made official. */
+    promotionMeta: jsonb("promotion_meta").$type<WikiPromotionMeta>(),
     author: jsonb("author").$type<Actor & { actingFor?: string }>().notNull(),
     note: text("note"),
     createdAt: createdAt(),
   },
-  (t) => [primaryKey({ columns: [t.pageId, t.version] })],
+  (t) => [
+    primaryKey({ columns: [t.pageId, t.version] }),
+    check(
+      "page_revisions_doc_kind_chk",
+      sql`${t.docKind} is null or ${t.docKind} in ('doc', 'policy', 'faq_external')`,
+    ),
+  ],
 );
 
 /**

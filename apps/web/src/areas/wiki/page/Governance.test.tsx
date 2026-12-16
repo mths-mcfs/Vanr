@@ -34,6 +34,8 @@ const sector = (id: string, name: string): Sector => ({
 });
 const SECTORS = [sector("sec_ops", "Operations"), sector("sec_sales", "Sales")];
 
+const HASH = "a".repeat(64);
+
 const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport => ({
   pageId: "kp_press",
   version: 2,
@@ -46,6 +48,7 @@ const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport =>
   modelChecked: true,
   uncheckedNeighbors: 0,
   officialSnapshot: "snap",
+  reportHash: HASH,
   outOfBudget: false,
   testModel: false,
   ...over,
@@ -53,7 +56,7 @@ const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport =>
 const CONFLICT = report({
   contradictions: [
     {
-      page: { slug: "ink-suppliers", title: "Ink suppliers" },
+      page: { slug: "ink-suppliers", title: "Ink suppliers", version: 1 },
       summary: "Ink suppliers says rollers are cleaned weekly; this page says daily.",
     },
   ],
@@ -63,7 +66,7 @@ const CONFLICT = report({
 type Call = { verb: string; path: string; body: Record<string, unknown> };
 type Answer = { status?: number; body: unknown };
 type Options = {
-  meta?: { docKind?: string; docStatus?: string; sectorId?: string | null };
+  meta?: { docKind?: string; docStatus?: string; officialVersion?: number | null; sectorId?: string | null };
   /** Overrides the page version returned by `GET /wiki/pages/press-checklist` (for preflight mismatch tests). */
   version?: number;
   /** Overrides the page Markdown body returned by `GET /wiki/pages/press-checklist`. */
@@ -87,7 +90,13 @@ type Options = {
 
 /** Answers what the fake server doesn't keep, and records each such call. */
 function governed(server: FakeServer, options: Options = {}) {
-  const meta = { docKind: "doc", docStatus: "draft", sectorId: null as string | null, ...options.meta };
+  const meta = {
+    docKind: "doc",
+    docStatus: "draft",
+    officialVersion: options.meta?.docStatus === "official" ? (options.version ?? 2) : null,
+    sectorId: null as string | null,
+    ...options.meta,
+  };
   const watchers = [...(options.watchers ?? [])];
   const calls: Call[] = [];
   let checks = 0;
@@ -131,6 +140,7 @@ function governed(server: FakeServer, options: Options = {}) {
         if (!res.ok) return res;
         for (const key of ["docKind", "docStatus", "sectorId"] as const)
           if (key in body) Object.assign(meta, { [key]: body[key] });
+        if (body.docStatus === "draft" || body.docStatus === "archived") meta.officialVersion = null;
         return json({ body: await readPage(pageUrl) });
       }
       if (verb === "GET" && path === "/sectors") return json({ body: { sectors: SECTORS } });
@@ -153,6 +163,7 @@ function governed(server: FakeServer, options: Options = {}) {
           body,
           async () => {
             meta.docStatus = "official";
+            meta.officialVersion = options.version ?? 2;
             return readPage(pageUrl);
           },
         );
@@ -227,7 +238,14 @@ async function open(options: Options = {}, signedInAs = "usr_ana", view: "page" 
     ...(options.live && { wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket }),
   });
   if (view === "page") await screen.findByRole("region", { name: "Where this page stands" });
-  if (options.live) await screen.findByText("Version 2 published");
+  if (options.live) {
+    const label = options.draft?.dirty
+      ? "Unpublished changes"
+      : options.meta?.docStatus === "official"
+        ? "Official (v2)"
+        : "Published (v2)";
+    await screen.findAllByText(label);
+  }
   return { app, bar, ...state };
 }
 
@@ -308,7 +326,7 @@ async function startPromotion(app: App, bar: ReturnType<typeof within>) {
 describe("where a wiki page stands", () => {
   test("a draft is put in a sector and made a policy, each a write over the version read", async () => {
     const { app, bar, calls } = await open();
-    expect(bar.getByRole("note").textContent).toBe("Draft");
+    expect(bar.getByRole("note").textContent).toBe("Not official");
     await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
     await waitFor(() =>
       expect(calls.find((call) => call.verb === "PATCH")?.body).toEqual({
@@ -337,8 +355,8 @@ describe("where a wiki page stands", () => {
     expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
     await app.user.click(confirm.getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Archived"));
-    await app.user.click(bar.getByRole("button", { name: "Back to draft" }));
-    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Draft"));
+    await app.user.click(bar.getByRole("button", { name: "Restore from archive" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Not official"));
     expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body.docStatus)).toEqual([
       "archived",
       "draft",
@@ -367,10 +385,10 @@ describe("where a wiki page stands", () => {
       { meta: { sectorId: "sec_ops", docStatus: "official", docKind: "policy" }, members: [member] },
       "usr_iris",
     );
-    expect(official.bar.getByRole("note").textContent).toBe("Official");
+    expect(official.bar.getByRole("note").textContent).toBe("Official (v2)");
     // Not the governor: no fields to change and no way back to draft.
     expect(official.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
-    expect(official.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
+    expect(official.bar.queryByRole("button", { name: "Remove official status" }) === null).toBe(true);
     expect(official.bar.getByText("Policy")).toBeDefined();
     expect(official.bar.getByText("Operations")).toBeDefined();
   });
@@ -393,7 +411,7 @@ describe("who changes where a page stands", () => {
       "usr_iris",
     );
     expect(archived.bar.getByRole("note").textContent).toBe("Archived");
-    expect(archived.bar.queryByRole("button", { name: "Back to draft" }) === null).toBe(true);
+    expect(archived.bar.queryByRole("button", { name: "Restore from archive" }) === null).toBe(true);
     expect(archived.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
     expect(archived.bar.getByText("Policy")).toBeDefined();
   });
@@ -414,16 +432,18 @@ describe("who changes where a page stands", () => {
     const ask = within(
       await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
     );
-    expect(ask.getByText(/It becomes a Document/)).toBeDefined();
+    expect(ask.getByText(/The new version becomes a Document in review/)).toBeDefined();
+    expect(ask.getByText(/remains active in Business CI and the customer FAQ/)).toBeDefined();
+    expect(ask.queryByText(/at once/) === null).toBe(true);
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
     expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
 
-    await app.user.click(bar.getByRole("button", { name: "Back to draft" }));
+    await app.user.click(bar.getByRole("button", { name: "Remove official status" }));
     const demote = within(
-      await screen.findByRole("alertdialog", { name: "Take Press checklist back to draft?" }),
+      await screen.findByRole("alertdialog", { name: "Remove official status from Press checklist?" }),
     );
-    await app.user.click(demote.getByRole("button", { name: "Back to draft" }));
-    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Draft"));
+    await app.user.click(demote.getByRole("button", { name: "Remove official status" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Not official"));
     expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body)).toEqual([
       { parentVersion: 2, docStatus: "draft" },
     ]);
@@ -604,6 +624,8 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const ask = within(
       await screen.findByRole("alertdialog", { name: "Change the archived page Press checklist?" }),
     );
+    expect(ask.getByText(/It becomes a Policy, still archived\./)).toBeDefined();
+    expect(ask.queryByText(/remains active|in review/) === null).toBe(true);
     expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
     await app.user.click(ask.getByRole("button", { name: "Change it" }));
     await waitFor(() =>
@@ -611,6 +633,13 @@ describe("where a page stands waits for everyone's unpublished text", () => {
         { parentVersion: 2, docKind: "policy" },
       ]),
     );
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    const askScope = within(
+      await screen.findByRole("alertdialog", { name: "Change the archived page Press checklist?" }),
+    );
+    expect(askScope.getByText(/It will belong to Operations, still archived\./)).toBeDefined();
+    expect(askScope.queryByText(/remains active|in review/) === null).toBe(true);
+    await app.user.click(askScope.getByRole("button", { name: "Cancel" }));
   });
 
   test("a confirmation open when someone else changes the page closes, and nothing is written", async () => {
@@ -623,10 +652,11 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     if (page === undefined || last === undefined) throw new Error("no page");
     page.versions.push({ ...last, version: 3, author: { type: "person", id: "usr_jonas" } });
     meta.docStatus = "official";
+    meta.officialVersion = 3;
     await act(async () =>
       FakeCollabSocket.instances.at(-1)?.pushStateless(DOC_NAME, { type: "published", version: 3 }),
     );
-    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official"));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official (v3)"));
     expect(screen.queryByRole("alertdialog", { name: "Archive Press checklist?" }) === null).toBe(true);
     expect(
       bar.getByText("Someone changed the page meanwhile. Look at where it stands now and choose again."),
@@ -651,8 +681,11 @@ describe("making a page official", () => {
     expect(drawer.getByText("Nothing blocks it")).toBeDefined();
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await screen.findByText("Press checklist is official")).toBeDefined();
-    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({ parentVersion: 2 });
-    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official"));
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({
+      parentVersion: 2,
+      expect: { reportHash: HASH },
+    });
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official (v2)"));
     expect(screen.queryByRole("dialog", { name: "Make Press checklist official" }) === null).toBe(true);
   });
 
@@ -674,7 +707,7 @@ describe("making a page official", () => {
       parentVersion: 2,
       resolution: "cancel",
     });
-    expect(bar.getByRole("note").textContent).toBe("Draft");
+    expect(bar.getByRole("note").textContent).toBe("Not official");
   });
 
   test("promoted over its conflicts only with a reason, as an exception", async () => {
@@ -698,6 +731,7 @@ describe("making a page official", () => {
       parentVersion: 2,
       resolution: "override",
       reason: "The supplier page is outdated.",
+      expect: { reportHash: HASH },
     });
   });
 
@@ -730,6 +764,7 @@ describe("making a page official", () => {
       proposals: [
         {
           slug: "ink-suppliers",
+          targetVersion: 1,
           note: "Matches the press checklist",
           edits: [
             { oldStr: "cleaned weekly", newStr: "cleaned daily" },
@@ -737,8 +772,9 @@ describe("making a page official", () => {
           ],
         },
       ],
+      expect: { reportHash: HASH },
     });
-    expect(bar.getByRole("note").textContent).toBe("Draft");
+    expect(bar.getByRole("note").textContent).toBe("Not official");
   });
 
   test("a newer version saved meanwhile asks for the check again, on the page as it is now", async () => {
@@ -1003,5 +1039,155 @@ describe("editing a watched premise", () => {
     );
     expect(await item.findByRole("button", { name: "Edit Few open tasks" })).toBeDefined();
     expect(item.getByRole("button", { name: "Delete Few open tasks" })).toBeDefined();
+  });
+});
+
+describe("official version pinning, simulated Wiki CI and history exception card (i411 PR 1)", () => {
+  test("testModel=true shows a simulated check warning, never 'Nothing blocks it', and asks for human review", async () => {
+    const { app, bar, calls } = await open({
+      check: () => report({ testModel: true, modelChecked: false }),
+      promote: (_body, page) => ({
+        body: page().then((read) => ({
+          outcome: "promoted",
+          report: report({ testModel: true, modelChecked: false }),
+          exception: false,
+          page: read,
+        })),
+      }),
+    });
+    await app.user.click(bar.getByRole("button", { name: "Make official" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Make Press checklist official" }));
+    expect(await drawer.findByText("Simulated check")).toBeDefined();
+    expect(drawer.queryByText("Nothing blocks it") === null).toBe(true);
+    expect(drawer.queryByText(/Version 2 checked against/) === null).toBe(true);
+    expect(drawer.getByText(/Simulated check of version 2/)).toBeDefined();
+    await app.user.click(drawer.getByRole("button", { name: "Confirm review and make official" }));
+    expect(await screen.findByText("Press checklist is official")).toBeDefined();
+    expect(calls.some((call) => call.path.endsWith("/promote"))).toBe(true);
+  });
+
+  test("an in-review page shows 'In review · Official: v1', links to ?about=history&version=1 full text, and lets governors remove official status", async () => {
+    const { app, bar, calls } = await open({
+      meta: { docStatus: "draft", officialVersion: 1, docKind: "policy" },
+    });
+    expect(bar.getByRole("note").textContent).toBe("In review · Official: v1");
+    await app.user.click(bar.getByRole("button", { name: "Official: v1" }));
+    await waitFor(() => expect(app.address()).toBe(`${PAGE}?about=history&version=1`));
+    const history = within(await screen.findByRole("dialog", { name: "History of Press checklist" }));
+    expect(await history.findByText(/Clean the rollers\./)).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Back to About this page" }));
+    await screen.findByRole("region", { name: "Where this page stands" });
+    await app.user.click(bar.getByRole("button", { name: "Remove official status" }));
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Remove official status from Press checklist?" }),
+    );
+    await app.user.click(ask.getByRole("button", { name: "Remove official status" }));
+    await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Not official"));
+    expect(calls.filter((call) => call.verb === "PATCH").map((call) => call.body)).toEqual([
+      { parentVersion: 2, docStatus: "draft" },
+    ]);
+  });
+
+  test("a non-governor cannot edit kind/scope or remove official status on an in-review policy", async () => {
+    const { bar } = await open(
+      {
+        meta: { docStatus: "draft", officialVersion: 1, docKind: "policy", sectorId: "sec_ops" },
+        members: [member("sec_ops", "usr_iris", "member")],
+      },
+      "usr_iris",
+    );
+    expect(bar.getByRole("note").textContent).toBe("In review · Official: v1");
+    expect(bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
+    expect(bar.queryByRole("button", { name: "Remove official status" }) === null).toBe(true);
+  });
+
+  test("history shows the dedicated exception card outside the diff even when the promoted version has 0 lines changed", async () => {
+    const server = newServer();
+    const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
+    const last = page?.versions.at(-1);
+    if (page === undefined || last === undefined) throw new Error("no page");
+    page.versions.push({
+      ...last,
+      version: 3,
+      note: "promoted with an exception",
+      promotion: {
+        exception: true,
+        reason: "Approved during Q4 audit despite missing link",
+        brokenLinks: 1,
+        contradictions: 0,
+        uncheckedNeighbors: 0,
+        testModel: true,
+      },
+    });
+    page.docStatus = "official";
+    page.officialVersion = 3;
+    governed(server, { meta: { docStatus: "official", officialVersion: 3 }, version: 3 });
+    await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
+    const history = within(await screen.findByRole("dialog", { name: "History of Press checklist" }));
+    expect(await history.findByText("Reason: Approved during Q4 audit despite missing link")).toBeDefined();
+    expect(history.getByText(/1 broken link/)).toBeDefined();
+    expect(history.getByText("Check ran in simulation (test model).")).toBeDefined();
+    // Note in version list is translated, not raw English key string.
+    expect(history.getAllByText("Made official with an exception").length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("exiting edit mode with dirty changes keeps Publish visible in the header", async () => {
+    const { app } = await open({ draft: DIRTY, live: true });
+    await app.user.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Exit editing" })).toBeDefined());
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDefined();
+    await app.user.click(screen.getByRole("button", { name: "Exit editing" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeDefined());
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDefined();
+  });
+
+  test("S7: diverged conflict links to the compared official version in history and warns that proposals target the current version", async () => {
+    const diverged = report({
+      contradictions: [
+        {
+          page: { slug: "ink-suppliers", title: "Ink suppliers", version: 2, currentVersion: 3 },
+          summary: "Official v2 says 48h; candidate says 120h.",
+        },
+      ],
+    });
+    const { app, bar, calls } = await open({
+      check: () => diverged,
+      promote: () => ({
+        body: { outcome: "proposed", report: diverged, proposals: [{ slug: "ink-suppliers", id: "ann_1" }] },
+      }),
+    });
+    const drawer = await startPromotion(app, bar);
+    const conflictLink = drawer.getByRole("link", { name: "Ink suppliers" });
+    expect(conflictLink.getAttribute("href")).toContain("/wiki/ink-suppliers?about=history&version=2");
+    expect(drawer.getByText("(Official v2)")).toBeDefined();
+    expect(drawer.getByText(/Conflict comes from official v2; proposals apply to current v3/)).toBeDefined();
+    const currentLinks = drawer.getAllByRole("link", { name: "Open current v3" });
+    expect(currentLinks[0]?.getAttribute("href")).toContain("/wiki/ink-suppliers");
+    expect(currentLinks[0]?.getAttribute("href")).not.toContain("about=history");
+    await app.user.click(drawer.getByRole("radio", { name: "Propose fixes to the pages in conflict" }));
+    const fix = within(drawer.getByRole("group", { name: "Change to Ink suppliers" }));
+    expect(fix.getByText(/Conflict comes from official v2; proposals apply to current v3/)).toBeDefined();
+    await app.user.type(fix.getByRole("textbox", { name: "Passage to replace (1)" }), "48h");
+    await app.user.type(fix.getByRole("textbox", { name: "Replace with (1)" }), "120h");
+    await app.user.click(drawer.getByRole("button", { name: "Propose changes to 1 page" }));
+    expect(await screen.findByText("Changes proposed to 1 page")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toMatchObject({
+      resolution: "propose",
+      proposals: [{ slug: "ink-suppliers", targetVersion: 3 }],
+    });
+  });
+
+  test("S9: changing scope of an official page clarifies that the previous official version stays active until promoted", async () => {
+    const { app, bar } = await open({ meta: { docStatus: "official", docKind: "policy" } });
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
+    );
+    expect(
+      ask.getByText(
+        /The new version will belong to Operations in review\. The previous official version remains active in Business CI under its previous scope/,
+      ),
+    ).toBeDefined();
+    expect(ask.queryByText(/at once/) === null).toBe(true);
   });
 });

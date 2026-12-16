@@ -28,11 +28,15 @@ import { log } from "./logger";
 import {
   type Author,
   bypassesLock,
+  governedText,
+  hasActiveOfficial,
   MAX_BODY,
   mayWriteText,
   pageBySlug,
   pageLock,
+  pinnedOfficialMeta,
   readProvenanceSidecar,
+  requirePageGovernor,
   requireReader,
   requireWriter,
   type SaveOrigin,
@@ -600,11 +604,14 @@ export function createWikiCollab(
     // is gone for this connection, like a deleted one.
     const pages = await db
       .select({
+        id: knowledgePages.id,
+        version: knowledgePages.version,
         workspaceId: knowledgePages.workspaceId,
         slug: knowledgePages.slug,
         locked: knowledgePages.locked,
         docKind: knowledgePages.docKind,
         docStatus: knowledgePages.docStatus,
+        officialVersion: knowledgePages.officialVersion,
         sectorId: knowledgePages.sectorId,
         deletedAt: knowledgePages.deletedAt,
       })
@@ -820,8 +827,9 @@ export function createWikiCollab(
     let target = row.body;
     if (s.dirty && current !== s.baseBody) {
       let allowDirtyMerge = true;
-      if (row.docKind === "policy" && row.docStatus !== "draft") {
-        const db = getDeps().db;
+      const db = getDeps().db;
+      const pinned = hasActiveOfficial(row) ? await pinnedOfficialMeta(db, row) : null;
+      if (governedText(row, pinned)) {
         if (s.editors.length === 0) allowDirtyMerge = false;
         else {
           for (const editor of s.editors) {
@@ -956,6 +964,8 @@ export function createWikiCollab(
       await persist({ ...s, ...clean }, doc, async (tx, locked) => {
         if (locked.locked && !(opts.canBypassLock && (await bypassesLock(tx, locked.workspaceId, by))))
           throw new HttpError(403, "wiki.page_locked", "This page is locked");
+        const pinned = hasActiveOfficial(locked) ? await pinnedOfficialMeta(tx, locked) : null;
+        if (governedText(locked, pinned)) await requirePageGovernor(tx, locked, by, pinned);
       });
       // Clean only if nothing changed since the snapshot saved (the change counter); otherwise the draft
       // stays dirty with what came after, on the published version.
@@ -1510,10 +1520,13 @@ export function createWikiCollab(
       if (closing || !m) return;
       const pages = await db
         .select({
+          id: knowledgePages.id,
+          version: knowledgePages.version,
           workspaceId: knowledgePages.workspaceId,
           locked: knowledgePages.locked,
           docKind: knowledgePages.docKind,
           docStatus: knowledgePages.docStatus,
+          officialVersion: knowledgePages.officialVersion,
           sectorId: knowledgePages.sectorId,
         })
         .from(knowledgePages)
@@ -1621,6 +1634,8 @@ export function createWikiCollab(
                 await requireReader(tx, page, by);
                 if (page.locked && !(canBypassLock && (await bypassesLock(tx, page.workspaceId, by))))
                   throw new HttpError(403, "wiki.page_locked", "This page is locked");
+                const pinned = hasActiveOfficial(page) ? await pinnedOfficialMeta(tx, page) : null;
+                if (governedText(page, pinned)) await requirePageGovernor(tx, page, by, pinned);
                 m.replaceYContent(copy, page.body, "wiki-server");
                 reset.parentVersion = page.version;
                 reset.baseBody = page.body;

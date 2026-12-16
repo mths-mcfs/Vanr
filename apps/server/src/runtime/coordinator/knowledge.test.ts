@@ -6,7 +6,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { gate } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { emptyUsage } from "@vanr/engine/models/types";
+import { and, eq, sql } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { call as route } from "../../../test/route-calls";
 import { memberOf, type Person, seedWorkspace } from "../../../test/seed";
@@ -89,7 +90,7 @@ const baseId = (text: string) => /Base (dbs_\w+)/.exec(text)?.[1] ?? "";
 const official = (workspaceId: string, slug: string) =>
   db()
     .update(knowledgePages)
-    .set({ docStatus: "official" })
+    .set({ docStatus: "official", officialVersion: sql`${knowledgePages.version}` })
     .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.slug, slug)));
 const pageRow = async (workspaceId: string, slug: string) => {
   const [p] = await db()
@@ -537,7 +538,8 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         rule: null,
         effect: "K2",
       });
-      expect(asked[0]?.preview.body).toContain("Check found no conflicts.");
+      expect(asked[0]?.preview.body).toContain("Simulated check");
+      expect(asked[0]?.preview.body).not.toContain("No conflicts found");
       expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");
 
       const promoted = await call("promote_wiki_page", { page: clean }, over("approved"));
@@ -813,6 +815,45 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       const lead = await beto.call("promote_wiki_page", { page: salesPage }, approve);
       expect(lead.isError).toBe(false);
       expect((await pageRow(w.workspaceId, salesPage)).docStatus).toBe("official");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "with a real model (testModel=false), preview reports no conflicts found instead of simulated check",
+    async () => {
+      const w = await world();
+      const clean = await cleanDraft(w);
+      const { ctx } = await w.session(w.ana);
+      const tool = toolNamed(w, "promote_wiki_page");
+      const realDeps: RunningServer["deps"] = {
+        ...server.deps,
+        testModelFor: async () => () => false,
+        runtime: {
+          ...server.deps.runtime,
+          providerForWorkspace: async () => ({
+            kind: "anthropic",
+            async *stream() {
+              yield {
+                type: "turn",
+                content: [{ type: "text", text: "NONE" }],
+                raw: null,
+                stop: "end_turn",
+                usage: emptyUsage(),
+              };
+            },
+          }),
+        },
+      };
+      const plan = await planOf(ctx({ deps: realDeps }), tool, { page: clean });
+      expect(plan.preview.body).toContain("Check found no conflicts.");
+      expect(plan.preview.body).toContain("No conflicts found:");
+      expect(plan.preview.body).not.toContain("Simulated check");
+
+      // S5: if the workspace falls back to testModel=true between plan and run, commit is refused.
+      const switched = await tool.run(ctx(), { page: clean }, { payload: plan.payload, approved: true });
+      expect(typeof switched === "string" ? false : switched.isError).toBe(true);
+      expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");
     },
     SERVER_TEST_MS,
   );

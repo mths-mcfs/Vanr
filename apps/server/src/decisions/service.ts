@@ -40,6 +40,7 @@ import {
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { actorName } from "../messages";
+import { governs } from "../wiki";
 import { readablePagesSql } from "../wiki-access";
 import { approvalStatus, type DecisionInput, type DecisionRow, toDecisionItem } from "./projectors";
 
@@ -508,6 +509,33 @@ export async function resolveDecision(
     const after: (() => Promise<void>)[] = [];
     const resolution: DecisionResolution = { choice, note: input.note };
     if (input.wiki) {
+      // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
+      // under the wiki's own governor check, so the check that waits on it reads it. Approving a decision that
+      // edits a clean official page keeps it official only when the resolver governs that page; rejecting or
+      // editing without authority writes a draft revision while preserving the previous official version.
+      let keepOfficial = false;
+      if (input.wiki.pageId !== null && choice === "approve") {
+        const [existing] = await tx
+          .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.id, input.wiki.pageId),
+              eq(knowledgePages.workspaceId, me.workspaceId),
+              isNull(knowledgePages.deletedAt),
+            ),
+          )
+          .for("update");
+        keepOfficial =
+          existing?.docStatus === "official" && (await governs(tx, me.workspaceId, actor, existing.sectorId));
+      }
+      const makeOfficial =
+        keepOfficial ||
+        (stepCheck(locked) &&
+          locked.kind === "knowledge_gap" &&
+          choice === "approve" &&
+          input.wiki.docKind === "policy" &&
+          input.wiki.pageId === null);
       const page = await ports.wiki.writePage(tx, {
         actor,
         workspaceId: me.workspaceId,
@@ -516,15 +544,7 @@ export async function resolveDecision(
         title: input.wiki.title,
         body: input.wiki.body,
         ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
-        // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
-        // under the wiki's own governor check, so the check that waits on it reads it. An edit keeps its status.
-        ...(stepCheck(locked) &&
-        locked.kind === "knowledge_gap" &&
-        choice === "approve" &&
-        input.wiki.docKind === "policy" &&
-        input.wiki.pageId === null
-          ? { docStatus: "official" as const }
-          : {}),
+        ...(makeOfficial ? { docStatus: "official" as const } : {}),
         ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
       });
       after.push(page.afterCommit);

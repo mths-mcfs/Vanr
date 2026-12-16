@@ -135,6 +135,7 @@ beforeAll(async () => {
     title: "Refund policy",
     docKind: "policy",
     docStatus: "official",
+    officialVersion: 1,
     sectorId: sector,
     updatedBy: { type: "person", id: ana.id } as never,
     policySpec: {
@@ -1116,13 +1117,15 @@ async function resolveWait(id: string, status: "resolved" | "dismissed", choice?
 }
 
 async function policyPage(id: string, spec: unknown, extra: Record<string, unknown> = {}) {
+  const docStatus = (extra.docStatus as "draft" | "official" | "archived" | undefined) ?? "official";
   await deps.db.insert(schema.knowledgePages).values({
     id,
     workspaceId: ws,
     slug: id,
     title: `Policy ${id}`,
     docKind: "policy",
-    docStatus: "official",
+    docStatus,
+    officialVersion: docStatus === "official" ? ((extra.version as number | undefined) ?? 1) : null,
     sectorId: sector,
     updatedBy: { type: "person", id: ana.id } as never,
     policySpec: spec as never,

@@ -92,6 +92,15 @@ import type { BusEvent, Subscriber, WakeTarget } from "../events/bus";
 import { conflict } from "../http";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
+import {
+  hasActiveOfficialSql,
+  officialColumns,
+  officialDocKindIs,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorScope,
+  parsePolicySpec,
+} from "../wiki";
 import { canReadPage, type WikiViewer } from "../wiki-access";
 import {
   type CheckRun,
@@ -939,14 +948,14 @@ async function scoped(
   return out;
 }
 
-/** Only official, live policy pages of the run's sector or of the whole workspace count. */
+/** Only official, live policy pages of the run's sector or of the whole workspace count (evaluated against pinned official revision). */
 const officialPolicyIn = (scope: Scope) =>
   and(
     eq(knowledgePages.workspaceId, scope.workspaceId),
-    eq(knowledgePages.docKind, "policy"),
-    eq(knowledgePages.docStatus, "official"),
+    hasActiveOfficialSql(),
+    officialDocKindIs("policy"),
     isNull(knowledgePages.deletedAt),
-    or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, scope.sectorId)),
+    officialSectorScope(scope.sectorId),
   );
 
 /**
@@ -973,10 +982,16 @@ async function policiesById(
 ): Promise<ScopedPolicy[]> {
   if (ids.length === 0) return [];
   const rows = await db
-    .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, access: knowledgePages.access })
+    .select({ id: knowledgePages.id, spec: officialColumns.policySpec, access: knowledgePages.access })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(and(officialPolicyIn(scope), inArray(knowledgePages.id, [...new Set(ids)])));
-  return scoped(db, scope.workspaceId, rows, viewer);
+  return scoped(
+    db,
+    scope.workspaceId,
+    rows.map((r) => ({ ...r, spec: parsePolicySpec(r.spec) })),
+    viewer,
+  );
 }
 
 /** The tools of the spec's effect steps. */
@@ -998,19 +1013,25 @@ export async function toolPoliciesFor(
 ): Promise<ScopedPolicy[]> {
   if (tools.length === 0) return [];
   const rows = await db
-    .select({ id: knowledgePages.id, spec: knowledgePages.policySpec, access: knowledgePages.access })
+    .select({ id: knowledgePages.id, spec: officialColumns.policySpec, access: knowledgePages.access })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(
       and(
         officialPolicyIn(scope),
         or(
           ...tools.map(
-            (t) => sql`${knowledgePages.policySpec}->'appliesTo'->'tools' @> ${JSON.stringify([t])}::jsonb`,
+            (t) => sql`${officialColumns.policySpec}->'appliesTo'->'tools' @> ${JSON.stringify([t])}::jsonb`,
           ),
         ),
       ),
     );
-  const policies = await scoped(db, scope.workspaceId, rows, viewer);
+  const policies = await scoped(
+    db,
+    scope.workspaceId,
+    rows.map((r) => ({ ...r, spec: parsePolicySpec(r.spec) })),
+    viewer,
+  );
   return policies.filter((p) => tools.some((t) => appliesToTool(p, t)));
 }
 
@@ -1912,6 +1933,7 @@ async function approvedGap(deps: AppDeps, run: RunRow, row: StepRow): Promise<st
   const pages = await deps.db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(and(officialPolicyIn(run), eq(knowledgePages.id, written)));
   return pages.map((p) => p.id);
 }

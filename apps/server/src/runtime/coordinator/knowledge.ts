@@ -22,7 +22,7 @@ import type { DatabaseRow, TableRow } from "../../bases/core";
 import { createDatabase, createView, newOptionId, newPropId, saveSchema } from "../../bases/write";
 import type { WorkspaceMember } from "../../context";
 import { HttpError } from "../../http";
-import { viewerOf, type WikiRow } from "../../wiki";
+import { isTipOfficial, viewerOf, type WikiRow } from "../../wiki";
 import { canReadPage, readablePagesSql } from "../../wiki-access";
 import {
   blocksPromotion,
@@ -373,6 +373,7 @@ type PlannedPromotion =
       pageId: string;
       version: number;
       officialSnapshot: string;
+      reportHash: string;
       brokenLinks: PromotionReport["brokenLinks"];
       contradictionSlugs: string[];
       uncheckedNeighbors: number;
@@ -423,8 +424,7 @@ async function planPromotion(
     const r = await coordinatorRequester(ctx);
     const me = await memberOf(ctx, r);
     const page = await readablePage(ctx, r, input.page);
-    if (page.docStatus === "official")
-      return { payload: { refused: `"${page.title}" is already official.` } };
+    if (isTipOfficial(page)) return { payload: { refused: `"${page.title}" is already official.` } };
     if (input.override && !input.reason)
       return { payload: { refused: "Say why the page is promoted over its conflicts (reason)." } };
     // A governor only: nobody else gets as far as a request, nor pays for the check. A locked page stays as it is
@@ -451,6 +451,7 @@ async function planPromotion(
       pageId: page.id,
       version: page.version,
       officialSnapshot: report.officialSnapshot,
+      reportHash: report.reportHash,
       brokenLinks: report.brokenLinks,
       contradictionSlugs: report.contradictions.map((c) => c.page.slug).sort(),
       uncheckedNeighbors: report.uncheckedNeighbors,
@@ -477,20 +478,34 @@ export const promoteWikiPage = () =>
       if ("refused" in payload || !page || !report)
         return { effect: "K0", destination: { kind: "none" }, payload };
       const findings = reportLines(report);
+      const simulated = report.testModel;
+      const summaryLines = findings.length
+        ? [
+            ...(simulated
+              ? [
+                  "Simulated check: no real model key is configured, so contradictions were not evaluated by a real model.",
+                ]
+              : []),
+            "Check found:",
+            ...findings,
+          ]
+        : simulated
+          ? [
+              "Simulated check: links were checked, but contradictions were not evaluated by a real model (no model key configured).",
+            ]
+          : ["Check found no conflicts."];
       const outcome = payload.override
         ? `Promoted over the conflicts, with the reason: ${payload.reason}`
-        : "No conflicts found: it becomes official.";
+        : simulated
+          ? "Requires human review before becoming official (simulated check only)."
+          : "No conflicts found: it becomes official.";
       return {
         // Official policy changes production: a person approves every time, and the request is never remembered.
         policy: "ask",
         payload,
         preview: {
           title: `Make "${page.title}" official (v${page.version}) for ${scope}`,
-          body: [
-            `Kind: ${page.docKind} · applies to ${scope}`,
-            ...(findings.length ? ["Check found:", ...findings] : ["Check found no conflicts."]),
-            outcome,
-          ].join("\n"),
+          body: [`Kind: ${page.docKind} · applies to ${scope}`, ...summaryLines, outcome].join("\n"),
         },
       };
     },
@@ -514,17 +529,12 @@ export const promoteWikiPage = () =>
           row: page,
           me,
           parentVersion: payload.version,
-          // An override covers only what the person approved: the same check, up to the commit.
+          // Always bind commit to the exact report (findings + check mode) the person approved.
+          expect: { reportHash: payload.reportHash },
           ...(payload.override
             ? {
                 resolution: "override" as const,
                 reason: payload.reason ?? "",
-                expect: {
-                  officialSnapshot: payload.officialSnapshot,
-                  brokenLinks: payload.brokenLinks,
-                  contradictionSlugs: payload.contradictionSlugs,
-                  uncheckedNeighbors: payload.uncheckedNeighbors,
-                },
               }
             : {}),
         });

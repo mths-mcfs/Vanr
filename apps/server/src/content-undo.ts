@@ -493,6 +493,10 @@ export const CONTENT_UNDOERS: Record<
             title: p.title,
             body: p.body,
             props: p.props,
+            docKind: "doc",
+            sectorId: null,
+            policySpec: null,
+            promotionMeta: null,
             author,
             createdAt: at,
           });
