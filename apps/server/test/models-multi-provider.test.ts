@@ -87,6 +87,7 @@ const calls = (name: string, args: object) => {
 
 let api: ReturnType<typeof Bun.serve>;
 let server: RunningServer;
+let frozenNow: Date | null = null;
 const serverKey = process.env.OPENAI_API_KEY;
 beforeAll(async () => {
   process.env.OPENAI_API_KEY = "sk-installation";
@@ -108,6 +109,7 @@ beforeAll(async () => {
   });
   server = await startTestServer({
     realModels: true,
+    now: () => frozenNow ?? new Date(),
     env: { ANTHROPIC_API_KEY: "sk-ant-installation" },
     modelBaseUrls: {
       openai: api.url.origin,
@@ -129,6 +131,7 @@ afterAll(async () => {
   await server?.stop();
 }, SERVER_TEST_MS);
 beforeEach(() => {
+  frozenNow = null;
   sent.length = 0;
   script = [];
 });
@@ -879,6 +882,7 @@ describe("native API providers (xAI, DeepSeek, Mistral, Kimi, Inception, Muse)",
   test(
     "registers credentials, runs real turns with tools and records exact ledger cost for all 6 providers",
     async () => {
+      frozenNow = new Date("2026-12-16T13:00:00Z");
       const { client, workspaceId, key, post, support } = await team();
       const { db } = server.deps;
       const cases = [

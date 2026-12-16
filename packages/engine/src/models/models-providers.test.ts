@@ -1,7 +1,8 @@
 // Catalog, pricing and wire-level checks for the six added native API providers: xAI, DeepSeek, Mistral, Kimi,
 // Inception and Muse.
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { CREDENTIAL_PROVIDERS } from "@vanr/contract";
+import { costUsd } from "../usage";
 import { callCostUsd, contextWindowOf, findModel, MODELS, utilityModel } from "./catalog";
 import { type PiProviderKind, piProvider } from "./pi-provider";
 import { PRICE_LIST, PRICES } from "./prices";
@@ -224,15 +225,19 @@ describe("catalog and pricing", () => {
       version: "mercury-2.5@2026-01-01",
     });
     expect(PRICES.at("mercury-3", now)).toMatchObject({
-      input: 0.2,
-      output: 0.7,
-      cacheRead: 0.02,
+      input: 0.1,
+      output: 0.35,
+      cacheRead: 0.01,
       version: "mercury-3@2026-01-01",
     });
     expect(PRICES.at("muse-ember-1.0", now)).toMatchObject({
       input: 0.1,
       output: 0.5,
       cacheRead: 0.004,
+      longPrompt: {
+        above: 200_000,
+        price: { input: 0.3, output: 1.5, cacheRead: 0.012, cacheWrite5m: 0.375, cacheWrite1h: 0.6 },
+      },
       version: "muse-ember-1.0@2026-01-01",
     });
     expect(PRICES.at("grok-4.7", now)?.version).toBe(`grok-4.7@${PRICE_LIST}`);
@@ -240,6 +245,52 @@ describe("catalog and pricing", () => {
     expect(PRICES.at("mistral-small-latest", now)?.version).toBe(`mistral-small-latest@${PRICE_LIST}`);
     expect(PRICES.at("kimi-k2.6", now)?.version).toBe(`kimi-k2.6@${PRICE_LIST}`);
     expect(PRICES.at("muse-spark-1.2", now)?.version).toBe(`muse-spark-1.2@${PRICE_LIST}`);
+  });
+
+  test("muse-ember-1.0 switches to the long-prompt tier above 200,000 tokens", () => {
+    const at = new Date("2026-12-16T13:00:00Z");
+    const base = costUsd(PRICES, {
+      model: "muse-ember-1.0",
+      at,
+      usage: { inputTokens: 150_000, cachedTokens: 50_000, cacheWriteTokens: 0, outputTokens: 1_000 },
+    });
+    const long = costUsd(PRICES, {
+      model: "muse-ember-1.0",
+      at,
+      usage: { inputTokens: 150_001, cachedTokens: 50_000, cacheWriteTokens: 0, outputTokens: 1_000 },
+    });
+    expect(base).toBeCloseTo(0.0157, 10);
+    expect(long).toBeCloseTo(0.0471003, 10);
+  });
+
+  test("DeepSeek applies weekday peak/off-peak windows and Beijing weekend off-peak rates", () => {
+    const peak = new Date("2026-12-16T02:00:00Z");
+    const offPeak = new Date("2026-12-16T13:00:00Z");
+    const weekend = new Date("2026-12-19T02:00:00Z");
+
+    expect(PRICES.at("deepseek-flash", peak)).toMatchObject({ input: 0.3, output: 1.2, cacheRead: 0.006 });
+    expect(PRICES.at("deepseek-flash", offPeak)).toMatchObject({
+      input: 0.15,
+      output: 0.6,
+      cacheRead: 0.003,
+    });
+    expect(PRICES.at("deepseek-flash", weekend)).toMatchObject({
+      input: 0.15,
+      output: 0.6,
+      cacheRead: 0.003,
+    });
+
+    expect(PRICES.at("deepseek-v4-pro", peak)).toMatchObject({ input: 1.32, output: 3.96, cacheRead: 0.044 });
+    expect(PRICES.at("deepseek-v4-pro", offPeak)).toMatchObject({
+      input: 0.66,
+      output: 1.98,
+      cacheRead: 0.022,
+    });
+    expect(PRICES.at("deepseek-v4-pro", weekend)).toMatchObject({
+      input: 0.66,
+      output: 1.98,
+      cacheRead: 0.022,
+    });
   });
 });
 
@@ -314,15 +365,20 @@ describe("piProvider wire behavior for the 6 new providers", () => {
       const streamEvents =
         c.protocol === "responses" ? responsesText(`hello ${c.kind}`) : completionsText(`hello ${c.kind}`);
       answers = [() => sse(streamEvents)];
-      const { events, turn } = await run(c.kind, request(c.model), `  sk-${c.kind}-key  `);
+      setSystemTime(new Date("2026-12-16T13:00:00Z"));
+      try {
+        const { events, turn } = await run(c.kind, request(c.model), `  sk-${c.kind}-key  `);
 
-      expect(events[0]).toEqual({ type: "text", text: `hello ${c.kind}` });
-      expect(turn).toMatchObject({
-        stop: "end_turn",
-        content: [{ type: "text", text: `hello ${c.kind}` }],
-        usage: { inputTokens: 1000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
-      });
-      expect(callCostUsd(c.model, turn.usage)).toBeCloseTo(c.expectedCostUsd, 10);
+        expect(events[0]).toEqual({ type: "text", text: `hello ${c.kind}` });
+        expect(turn).toMatchObject({
+          stop: "end_turn",
+          content: [{ type: "text", text: `hello ${c.kind}` }],
+          usage: { inputTokens: 1000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
+        });
+        expect(callCostUsd(c.model, turn.usage)).toBeCloseTo(c.expectedCostUsd, 10);
+      } finally {
+        setSystemTime();
+      }
 
       expect(sent).toHaveLength(1);
       expect(sent[0]?.path).toBe(c.path);

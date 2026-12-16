@@ -79,9 +79,9 @@ const INCEPTION_MODELS: Readonly<Record<string, Model<"openai-completions">>> = 
     cacheRead: 0.02,
   }),
   "mercury-3": inceptionModel("mercury-3", "Mercury 3", 1_000_000, {
-    input: 0.2,
-    output: 0.7,
-    cacheRead: 0.02,
+    input: 0.1,
+    output: 0.35,
+    cacheRead: 0.01,
   }),
 };
 

@@ -35,8 +35,15 @@ export const PRICE_TABLE: readonly DatedPrice[] = [
   { model: "claude-opus-5-5", from: FIRST, price: { ...tokens(4, 20, 0.2), fast: 2, usGeo: 1.1 } },
   { model: "mercury-2", from: FIRST, price: tokens(0.25, 0.75, 0.025) },
   { model: "mercury-2.5", from: FIRST, price: tokens(0.2, 0.75, 0.02) },
-  { model: "mercury-3", from: FIRST, price: tokens(0.2, 0.7, 0.02) },
-  { model: "muse-ember-1.0", from: FIRST, price: tokens(0.1, 0.5, 0.004) },
+  { model: "mercury-3", from: FIRST, price: tokens(0.1, 0.35, 0.01) },
+  {
+    model: "muse-ember-1.0",
+    from: FIRST,
+    price: {
+      ...tokens(0.1, 0.5, 0.004),
+      longPrompt: { above: 200_000, price: tokens(0.3, 1.5, 0.012) },
+    },
+  },
   // Search embeddings (Voyage): input only. https://www.mongodb.com/docs/voyageai/management/billing/
   { model: "voyage-4", from: FIRST, price: tokens(0.06, 0, 0) },
   // The offline embedder of dev and tests costs nothing.
@@ -89,13 +96,23 @@ function listedPrice(list: ModelPrice): Omit<Price, "version"> | null {
 }
 
 const table = datedPriceBook(PRICE_TABLE);
+const DEEPSEEK_OFF_PEAK_MODELS = new Set(["deepseek-flash", "deepseek-v4-pro"]);
+const BEIJING_OFFSET_MS = 8 * 3_600_000;
+
+/** DeepSeek charges off-peak rates on Beijing weekends (UTC+8); genai-prices only models time-of-day. */
+function listedTimestamp(providerId: string, model: string, at: Date): Date {
+  if (providerId !== "deepseek" || !DEEPSEEK_OFF_PEAK_MODELS.has(model)) return at;
+  const beijingDay = new Date(at.getTime() + BEIJING_OFFSET_MS).getUTCDay();
+  if (beijingDay !== 0 && beijingDay !== 6) return at;
+  return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate(), 13));
+}
 
 export const PRICES: PriceBook = {
   at(model, at) {
     const own = table.at(model, at);
     if (own) return own;
     for (const providerId of LISTED_PROVIDERS) {
-      const hit = calcPrice({}, model, { providerId, timestamp: at });
+      const hit = calcPrice({}, model, { providerId, timestamp: listedTimestamp(providerId, model, at) });
       // The list also matches by pattern and falls back to other providers: only the very model counts.
       if (hit?.model.id !== model || hit.provider.id !== providerId) continue;
       const price = listedPrice(hit.model_price);
