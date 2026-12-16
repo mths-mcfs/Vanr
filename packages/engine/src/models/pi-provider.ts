@@ -1,4 +1,4 @@
-// OpenAI, Google and OpenRouter through `pi-ai`, each on the workspace's own key. Anthropic has its own provider
+// Non-Anthropic API providers through `pi-ai`, each on the workspace's own key. Anthropic has its own provider
 // (anthropic.ts): prompt caching, the advisor, the API's memory and computer tools and the native citations are only
 // there. Here a tool goes with its whole definition and a search result goes as text.
 
@@ -13,11 +13,17 @@ import type {
   TextContent,
 } from "@earendil-works/pi-ai";
 import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+import { mistralConversationsApi } from "@earendil-works/pi-ai/api/mistral-conversations.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
+import { META_MODELS } from "@earendil-works/pi-ai/providers/meta.models";
+import { MISTRAL_MODELS } from "@earendil-works/pi-ai/providers/mistral.models";
+import { MOONSHOTAI_MODELS } from "@earendil-works/pi-ai/providers/moonshotai.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
+import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { CredentialProvider } from "@vanr/contract";
 import { z } from "zod";
@@ -38,10 +44,57 @@ import {
 
 export type PiProviderKind = Exclude<CredentialProvider, "anthropic">;
 
+const INCEPTION_BASE_URL = "https://api.inceptionlabs.ai/v1";
+
+function inceptionModel(
+  id: string,
+  name: string,
+  contextWindow: number,
+  cost: { input: number; output: number; cacheRead: number },
+): Model<"openai-completions"> {
+  return {
+    id,
+    name,
+    api: "openai-completions",
+    provider: "inception",
+    baseUrl: INCEPTION_BASE_URL,
+    reasoning: false,
+    input: ["text"],
+    cost: { ...cost, cacheWrite: cost.input * 1.25 },
+    contextWindow,
+    maxTokens: 32_768,
+    compat: { supportsStore: false, maxTokensField: "max_tokens", supportsStrictMode: false },
+  };
+}
+
+const INCEPTION_MODELS: Readonly<Record<string, Model<"openai-completions">>> = {
+  "mercury-2": inceptionModel("mercury-2", "Mercury 2", 128_000, {
+    input: 0.25,
+    output: 0.75,
+    cacheRead: 0.025,
+  }),
+  "mercury-2.5": inceptionModel("mercury-2.5", "Mercury 2.5", 260_000, {
+    input: 0.2,
+    output: 0.75,
+    cacheRead: 0.02,
+  }),
+  "mercury-3": inceptionModel("mercury-3", "Mercury 3", 1_000_000, {
+    input: 0.1,
+    output: 0.35,
+    cacheRead: 0.01,
+  }),
+};
+
 const APIS: Record<PiProviderKind, { api: ProviderStreams; models: Readonly<Record<string, Model<Api>>> }> = {
   openai: { api: openAIResponsesApi(), models: OPENAI_MODELS },
   google: { api: googleGenerativeAIApi(), models: GOOGLE_MODELS },
   openrouter: { api: openAICompletionsApi(), models: OPENROUTER_MODELS },
+  xai: { api: openAIResponsesApi(), models: XAI_MODELS },
+  deepseek: { api: openAICompletionsApi(), models: DEEPSEEK_MODELS },
+  mistral: { api: mistralConversationsApi(), models: MISTRAL_MODELS },
+  kimi: { api: openAICompletionsApi(), models: MOONSHOTAI_MODELS },
+  inception: { api: openAICompletionsApi(), models: INCEPTION_MODELS },
+  muse: { api: openAIResponsesApi(), models: META_MODELS },
 };
 
 const RETRIES = 2;
