@@ -664,7 +664,10 @@ describe("one conversation, one admission", () => {
               const value = Reflect.get(target, prop, target);
               if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
               return async (fn: Any, ...rest: unknown[]) => {
-                if (!held && String(fn).includes("refuseParentCycle")) {
+                if (
+                  !held &&
+                  (String(fn).includes("updateIssueTx") || String(fn).includes("refuseParentCycle"))
+                ) {
                   held = true;
                   reached.open();
                   await release.opened;

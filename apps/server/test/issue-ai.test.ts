@@ -674,24 +674,37 @@ describe("triage with a suggestion and its reason", () => {
         };
       };
       try {
-        for (const [idx, item] of seeded.entries()) {
+        for (const item of seeded) {
+          if (!item.allowsAgent) {
+            const before = prompts.length;
+            expect(await failed(api(ana).triage(item.issueId, lia))).toEqual({
+              status: 403,
+              code: "forbidden",
+            });
+            expect(prompts.length).toBe(before);
+            continue;
+          }
+          if (item.visibility === "sector") {
+            const before = prompts.length;
+            expect(await failed(api(ana).triage(item.issueId, lia))).toEqual({
+              status: 403,
+              code: "forbidden",
+            });
+            expect(prompts.length).toBe(before);
+            await ok<Issue>(api(ana).update(item.issueId, { delegate: { type: "agent", id: lia } }));
+          }
           const triaged = await ok<Issue>(api(ana).triage(item.issueId, lia));
-          const prompt = prompts[idx] ?? "";
+          const prompt = prompts.at(-1) ?? "";
           const colsLine = prompt.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
           const agentsLine = prompt.split("\n").find((l) => l.startsWith("Agents:")) ?? "";
           expect(colsLine).toContain(item.todo.id);
           expect(colsLine).toContain(item.doing.id);
           expect(colsLine).not.toContain(wsIssue.columnId);
           expect(triaged.triage?.suggestion.columnId).toBe(item.todo.id);
-          if (item.allowsAgent) {
-            expect(agentsLine).toContain(lia);
-            expect(triaged.triage?.suggestion.delegate).toBe(lia);
-          } else {
-            expect(agentsLine).toBe("Agents: (none)");
-            expect(triaged.triage?.suggestion.delegate).toBeUndefined();
-          }
+          expect(agentsLine).toContain(lia);
+          expect(triaged.triage?.suggestion.delegate).toBe(lia);
 
-          // Applying the entire triage suggestion (as the web's triagePatch does) succeeds with 200 in every case.
+          // Applying the entire triage suggestion (as the web's triagePatch does) succeeds with 200.
           const suggestion = triaged.triage?.suggestion;
           const patch = {
             triage: "accepted",
@@ -701,7 +714,7 @@ describe("triage with a suggestion and its reason", () => {
           const accepted = await ok<Issue>(api(ana).update(item.issueId, patch));
           expect(accepted.status).toBe("todo");
           expect(accepted.columnId).toBe(item.todo.id);
-          expect(accepted.delegate).toEqual(item.allowsAgent ? { type: "agent", id: lia } : null);
+          expect(accepted.delegate).toEqual({ type: "agent", id: lia });
         }
 
         // Private project labels must not leak into a workspace issue's triage prompt.

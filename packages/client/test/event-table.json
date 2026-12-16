@@ -152,6 +152,7 @@
     "thread.not_moved",
     "thread.started",
     "turn.completed",
-    "turn.failed"
+    "turn.failed",
+    "work_tag.list_updated"
   ]
 }

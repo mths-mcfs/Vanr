@@ -485,6 +485,40 @@ function allowsTaskActionOnProject(access: ProjectAccess, action: TaskAction): b
   }
 }
 
+/** Validates visibility (404) and capability (403) against an already-loaded (or locked) task row. */
+export async function assertTaskAccess(
+  db: Db,
+  viewer: WorkViewer,
+  issue: WorkIssueRow,
+  action: TaskAction = "view",
+): Promise<ProjectAccess | null> {
+  if (issue.workspaceId !== viewer.workspaceId) throw notFound("Issue not found");
+  const member = viewer.userId ? await workspaceMemberOf(db, viewer.workspaceId, viewer.userId) : null;
+  if (viewer.userId && !member) throw notFound("Issue not found");
+  const project = issue.projectId ? await resolveIssueProjectAccess(db, viewer, issue) : null;
+  if (issue.projectId && !project?.canView) throw notFound("Issue not found");
+  if (!(await seesIssueChannel(db, issue.workspaceId, issue.channelId, viewer))) {
+    throw notFound("Issue not found");
+  }
+  if (action === "view") return project;
+  if (project) {
+    if (!allowsTaskActionOnProject(project, action)) {
+      throw forbidden("You don't have permission for this task action");
+    }
+    return project;
+  }
+  if (!viewer.userId && !viewer.agentId) {
+    throw forbidden("You don't have permission for this task action");
+  }
+  if (action === "delete") {
+    const isAdmin = member ? can(member.role, "configure") : false;
+    const isCreator =
+      member !== null && issue.createdBy.type === "person" && issue.createdBy.id === member.userId;
+    if (!isAdmin && !isCreator) throw forbidden("You don't have permission to delete this task");
+  }
+  return null;
+}
+
 /** 404 when the task is missing or invisible; 403 when visible but `action` is denied (e.g. private `viewer`). */
 export async function requireTaskAccess(
   db: Db,
@@ -497,30 +531,8 @@ export async function requireTaskAccess(
     .from(issues)
     .where(and(eq(issues.id, issueId), eq(issues.workspaceId, viewer.workspaceId)));
   if (!issue) throw notFound("Issue not found");
-  const member = viewer.userId ? await workspaceMemberOf(db, viewer.workspaceId, viewer.userId) : null;
-  if (viewer.userId && !member) throw notFound("Issue not found");
-  const project = issue.projectId ? await resolveIssueProjectAccess(db, viewer, issue) : null;
-  if (issue.projectId && !project?.canView) throw notFound("Issue not found");
-  if (!(await seesIssueChannel(db, issue.workspaceId, issue.channelId, viewer))) {
-    throw notFound("Issue not found");
-  }
-  if (action === "view") return { issue, project };
-  if (project) {
-    if (!allowsTaskActionOnProject(project, action)) {
-      throw forbidden("You don't have permission for this task action");
-    }
-    return { issue, project };
-  }
-  if (!viewer.userId && !viewer.agentId) {
-    throw forbidden("You don't have permission for this task action");
-  }
-  if (action === "delete") {
-    const isAdmin = member ? can(member.role, "configure") : false;
-    const isCreator =
-      member !== null && issue.createdBy.type === "person" && issue.createdBy.id === member.userId;
-    if (!isAdmin && !isCreator) throw forbidden("You don't have permission to delete this task");
-  }
-  return { issue, project: null };
+  const project = await assertTaskAccess(db, viewer, issue, action);
+  return { issue, project };
 }
 
 /**

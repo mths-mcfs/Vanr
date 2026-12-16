@@ -765,8 +765,14 @@ describe("an issue of a private channel and its sessions", () => {
       });
       const hidden = await api(ana).create({ title: "Layoffs plan", channelId: secret });
       const open = await api(ana).create({ title: "Open one" });
-      // The private issue under the open one, and blocking it.
-      await api(ana).update(hidden.id, { parentId: open.id });
+      // Cross-channel reparenting is refused by S6; seed the legacy parent link directly to verify read-side filtering.
+      expect(
+        (await failed(call(ana, workspaceId, "PATCH", `/issues/${hidden.id}`, { parentId: open.id }))).status,
+      ).toBe(400);
+      await server.deps.db
+        .update(schema.issues)
+        .set({ parentId: open.id })
+        .where(eq(schema.issues.id, hidden.id));
       await ok(api(ana).block(open.id, hidden.id));
       // Sent again: the block is already there, so no second event.
       await ok(api(ana).block(open.id, hidden.id));
