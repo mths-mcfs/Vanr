@@ -90,6 +90,7 @@ import {
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
 import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
+import { PageStatusStrip } from "./PageStatusStrip.tsx";
 import {
   extractTocHeadingsFromMarkdown,
   PageToc,
@@ -751,6 +752,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // A read the live document revoked counts at once, even before (or if never) the page reads again.
   const denied = live.status === "denied";
   const outdated = live.status === "outdated";
+  useEffect(() => {
+    if (!gone && !denied) return;
+    queries.removeQueries({
+      queryKey: prefixKey(client, {
+        method: "listWikiWatchers",
+        args: { workspaceId, query: { pageId: slug } },
+      } as KeyPrefix),
+    });
+  }, [client, denied, gone, queries, slug, workspaceId]);
   // Offline, the live document still takes edits: they wait in it and sync on reconnect.
   // One rule for every write control: the page says this person may edit it, and the live document has
   // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
@@ -1409,25 +1419,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   {t("draft.readOnlyBody")}
                 </p>
               )}
-              {showProvenance && (
-                <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
-                  {provenanceQuery.isPending ? (
-                    <span>{common("state.loading")}</span>
-                  ) : provenanceQuery.isError ? (
-                    <span>{t("provenance.failed")}</span>
-                  ) : provenanceCounts !== null ? (
-                    <>
-                      <span className="wiki-provenance__count wiki-provenance__count--person">
-                        {t("provenance.humanCount", { count: provenanceCounts.human })}
-                      </span>
-                      <span className="wiki-provenance__count wiki-provenance__count--agent">
-                        {t("provenance.agentCount", { count: provenanceCounts.agent })}
-                      </span>
-                      {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
-                    </>
-                  ) : null}
-                </section>
-              )}
               <PageHeader
                 workspaceId={workspaceId}
                 page={p}
@@ -1469,6 +1460,22 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               ) : (
                 <h1 className="wiki-doc__title">{p.title}</h1>
               )}
+              <PageStatusStrip
+                workspaceId={workspaceId}
+                page={p}
+                denied={denied}
+                isAccessRevoked={() => live.live?.isRevoked?.() === true}
+                showProvenance={showProvenance}
+                provenancePending={provenanceQuery.isPending}
+                provenanceError={provenanceQuery.isError}
+                provenanceCounts={provenanceCounts}
+                provenanceHasLiveEdits={provenanceData?.hasLiveEdits === true}
+                onToggleProvenance={() => setShowProvenance((current) => !current)}
+                onOpenGovernance={(opener) => openAboutFrom("page", opener)}
+                onOpenWatchers={(opener) => {
+                  if (!denied && live.live?.isRevoked?.() !== true) openAboutFrom("watchers", opener);
+                }}
+              />
               {source !== null && source.kind === "static" && p.body.trim() === "" ? (
                 <p className="wiki-doc__empty">{t("page.empty")}</p>
               ) : (
@@ -1621,10 +1628,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           ) : view === "history" ? (
             <HistoryView
               workspaceId={workspaceId}
-              page={{ ...p, editable: canWrite }}
+              page={{ ...p, editable: canEditMeta }}
               initialVersion={address.version}
-              onRestored={(saved, from) => {
-                openAbout(undefined);
+              isLiveReadOnly={() => live.live?.isReadOnly?.() === true}
+              onRestored={(saved, from, options) => {
+                if (options.close) openAbout(undefined);
                 toast.push({
                   tone: "success",
                   title: t("history.restored", { from, version: saved.version }),

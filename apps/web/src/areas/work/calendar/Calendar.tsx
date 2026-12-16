@@ -33,7 +33,7 @@ import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../i
 import { PartError, PartLoading } from "../parts.tsx";
 import { addDays, dayKey } from "../time.ts";
 import { ConnectView } from "./Connect.tsx";
-import { DayEntry, EntryMark, markOf, type SectorOf, useSectorOf } from "./Entry.tsx";
+import { DayEntry, dueEntryLabel, EntryMark, markOf, type SectorOf, useSectorOf } from "./Entry.tsx";
 import { EventDialog } from "./EventDialog.tsx";
 import {
   type Day,
@@ -663,20 +663,13 @@ function AgendaRow({
     );
   switch (entry.kind) {
     case "due": {
-      const { due } = entry;
+      const { due, span } = entry;
       const agent = due.delegate?.type === "agent" ? due.delegate.id : undefined;
+      const agentName = agent === undefined ? undefined : actors.name({ type: "agent", id: agent });
       return (
         <Row
           {...(leading !== undefined && { leading })}
-          title={
-            agent === undefined
-              ? t("week.dueOn", { number: due.number, title: due.title })
-              : t("cal.dueBy", {
-                  number: due.number,
-                  title: due.title,
-                  agent: actors.name({ type: "agent", id: agent }),
-                })
-          }
+          title={dueEntryLabel(t, due, span, agentName)}
           link={<AppLink route="issue" params={{ workspaceId, issueSeq: String(due.number) }} />}
         />
       );

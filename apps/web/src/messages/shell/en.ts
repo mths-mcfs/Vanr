@@ -156,6 +156,7 @@ export default {
   "route.bases": "Bases",
   "route.base": "Base",
   "route.baseRow": "Row",
+  "route.myWork": "My Work",
   "route.assignments": "Assignments",
   "route.assignment": "Assignment",
   "route.issues": "Issues",

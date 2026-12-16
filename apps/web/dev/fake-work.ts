@@ -8,6 +8,7 @@
 import type * as T from "@vanr/contract";
 import { nextRuns, occurrences } from "@vanr/engine/recurrence";
 import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
+import { parseMentions } from "@vanr/engine/text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
@@ -25,8 +26,16 @@ type Host = FilesHost & {
   ) => void;
   /** Whether the person reads the channel: one of the workspace, public or one they are in. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
+  /** Whether the agent is a member of `channelId` in `workspaceId`. */
+  agentInChannel?: (agentId: string, channelId: string, workspaceId: string) => boolean;
   /** Whether the person can open a non-deleted Drive file in the workspace. */
   canSeeFile?: (userId: string, fileId: string, workspaceId: string) => boolean;
+  /** Returns `{ projectId, channelId }` for a visible, non-deleted Drive file (null when invisible/missing). */
+  getVisibleFile?: (
+    userId: string,
+    fileId: string,
+    workspaceId: string,
+  ) => { projectId: string | null; channelId: string | null } | null;
   /** Resolves an active, readable Wiki page for `scope` (null when deleted or inaccessible). */
   resolveWikiPage?: (scope: Scope, pageId: string) => T.IssuePageRef | null;
   /** Resolves an active, readable Base for `scope` (null when missing or inaccessible). */
@@ -1284,6 +1293,50 @@ export class FakeWork {
     return null;
   }
 
+  /** Validates that an issue exists, is writable by `scope`, and currently matches `(projectId, channelId)`. */
+  checkIssueUploadScope(
+    scope: Scope,
+    issueId: string,
+    expected: { projectId: string | null; channelId: string | null },
+  ): FilesReply | null {
+    const issue = this.issues.find((each) => each.id === issueId && this.sees(scope, each));
+    if (!issue) return missing();
+    if (issue.projectId) {
+      const denied = this.checkProjectUpload(scope, issue.projectId);
+      if (denied) return denied;
+    }
+    if ((issue.projectId ?? null) !== expected.projectId || issue.channelId !== expected.channelId) {
+      return fail(409, "issue.scope_changed", "This task changed project or channel; retry your upload");
+    }
+    return null;
+  }
+
+  private checkFileAttachment(
+    scope: Scope,
+    fileId: string,
+    target: { projectId: string | null; channelId: string | null },
+  ): FilesReply | null {
+    if (this.host.getVisibleFile) {
+      const file = this.host.getVisibleFile(scope.user.id, fileId, scope.workspaceId);
+      if (!file) return fail(404, "not_found", "File not found");
+      if (
+        (file.projectId !== null && file.projectId !== target.projectId) ||
+        (file.channelId !== null && file.channelId !== target.channelId)
+      ) {
+        return fail(
+          400,
+          "invalid_request",
+          "This file belongs to a different project or channel than the task",
+        );
+      }
+      return null;
+    }
+    if (this.host.canSeeFile && !this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
+      return fail(404, "not_found", "File not found");
+    }
+    return null;
+  }
+
   private hydrateActivity(scope: Scope, entry: FakeActivity): T.IssueActivity {
     const { issueId: _, ...rest } = entry;
     const attachments = this.host.canSeeFile
@@ -2322,12 +2375,10 @@ export class FakeWork {
           if (secErr !== null) return secErr;
         }
         const fileIds = Array.isArray(params.fileIds) ? [...new Set(params.fileIds.map(String))] : [];
-        if (this.host.canSeeFile) {
-          for (const fileId of fileIds) {
-            if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
-              return fail(404, "not_found", "File not found");
-            }
-          }
+        if (fileIds.length > 50) return fail(400, "invalid_request", "At most 50 files per issue");
+        for (const fileId of fileIds) {
+          const fileErr = this.checkFileAttachment(scope, fileId, { projectId, channelId });
+          if (fileErr !== null) return fileErr;
         }
         const { assignee, delegate } = people(params);
         if (delegate !== null) {
@@ -2425,14 +2476,65 @@ export class FakeWork {
             if (secErr !== null) return secErr;
           }
         }
+        const hasFileIds = "fileIds" in params && params.fileIds !== undefined;
+        const hasAddFiles = "addFileIds" in params && params.addFileIds !== undefined;
+        const hasRemoveFiles = "removeFileIds" in params && params.removeFileIds !== undefined;
+        if (hasFileIds && (hasAddFiles || hasRemoveFiles)) {
+          return fail(400, "invalid_request", "Cannot combine fileIds with addFileIds or removeFileIds");
+        }
         let nextFiles: string[] | undefined;
-        if ("fileIds" in params && Array.isArray(params.fileIds)) {
+        if (hasAddFiles || hasRemoveFiles) {
+          const toAdd = Array.isArray(params.addFileIds) ? [...new Set(params.addFileIds.map(String))] : [];
+          const toRemove = Array.isArray(params.removeFileIds)
+            ? [...new Set(params.removeFileIds.map(String))]
+            : [];
+          for (const fileId of toAdd) {
+            const fileErr = this.checkFileAttachment(scope, fileId, {
+              projectId: nextProjectId,
+              channelId: issue.channelId,
+            });
+            if (fileErr !== null) return fileErr;
+          }
+          const currentSet = new Set(issue.files);
+          for (const fileId of toRemove) {
+            if (
+              currentSet.has(fileId) &&
+              this.host.canSeeFile &&
+              !this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)
+            ) {
+              return fail(404, "not_found", "File not found");
+            }
+          }
+          const removeSet = new Set(toRemove);
+          const merged: string[] = [];
+          const seen = new Set<string>();
+          for (const id of issue.files) {
+            if (removeSet.has(id) || seen.has(id)) continue;
+            seen.add(id);
+            merged.push(id);
+          }
+          for (const id of toAdd) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            merged.push(id);
+          }
+          if (merged.length > 50) return fail(400, "invalid_request", "At most 50 files per issue");
+          nextFiles = merged;
+        } else if (hasFileIds && Array.isArray(params.fileIds)) {
           nextFiles = [...new Set(params.fileIds.map(String))];
-          if (this.host.canSeeFile) {
-            for (const fileId of nextFiles) {
-              if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
+          if (nextFiles.length > 50) return fail(400, "invalid_request", "At most 50 files per issue");
+          const existingSet = new Set(issue.files);
+          for (const fileId of nextFiles) {
+            if (existingSet.has(fileId)) {
+              if (this.host.canSeeFile && !this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
                 return fail(404, "not_found", "File not found");
               }
+            } else {
+              const fileErr = this.checkFileAttachment(scope, fileId, {
+                projectId: nextProjectId,
+                channelId: issue.channelId,
+              });
+              if (fileErr !== null) return fileErr;
             }
           }
         }
@@ -2656,12 +2758,12 @@ export class FakeWork {
           return fail(400, "invalid_request", `At most ${COMMENT_PAGE_REFS_MAX} page references per comment`);
         }
         const attachments = [...new Set(rawAttached.map(String))];
-        if (this.host.canSeeFile) {
-          for (const fileId of attachments) {
-            if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
-              return fail(404, "not_found", "File not found");
-            }
-          }
+        for (const fileId of attachments) {
+          const fileErr = this.checkFileAttachment(scope, fileId, {
+            projectId: issue.projectId ?? null,
+            channelId: issue.channelId,
+          });
+          if (fileErr !== null) return fileErr;
         }
         const pageRefs: T.IssuePageRef[] = [];
         if (rawPageRefs.length > 0) {
@@ -2689,6 +2791,36 @@ export class FakeWork {
           textVars: null,
         };
         this.activity.push(entry);
+        const targetProject =
+          issue.projectId != null
+            ? this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === issue.projectId)
+            : undefined;
+        const allowsAgents = targetProject === undefined || this.projectAllowsAgent(targetProject);
+        // Mirror routes/issues.ts + work-access.ts + issue-sessions.ts: only eligible `@agent` handles in
+        // plain `said` start a mention session; `pageRefs`, private projects, closed issues, agents outside
+        // the task's channel, and non-delegated agents in sector projects never start a session.
+        if (allowsAgents && !isClosed(issue.status)) {
+          const handles = parseMentions(said);
+          if (handles.length > 0) {
+            const visibleAgents = this.host.agents(scope.workspaceId, scope.user.id);
+            const isSectorProject = targetProject?.visibility === "sector";
+            for (const agent of visibleAgents) {
+              if (agent.archivedAt !== null || !agent.reachable) continue;
+              if (!handles.includes(agent.handle.toLowerCase())) continue;
+              if (
+                issue.channelId !== null &&
+                this.host.agentInChannel &&
+                !this.host.agentInChannel(agent.id, issue.channelId, scope.workspaceId)
+              ) {
+                continue;
+              }
+              if (isSectorProject && !(issue.delegate?.type === "agent" && issue.delegate.id === agent.id)) {
+                continue;
+              }
+              extras.start(this.kit, scope, issue, agent.id, "mention", issue.delegation);
+            }
+          }
+        }
         this.emitIssueUpdated(issue);
         return reply(201, this.hydrateActivity(scope, entry));
       }),

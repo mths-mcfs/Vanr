@@ -347,6 +347,8 @@ export interface IssueInput {
 
 /** Body of `updateIssue`. */
 export interface IssuePatch {
+  /** Additive attachments to link to this issue (cannot be combined with `fileIds`). */
+  addFileIds?: string[];
   /** Right under this issue of the column (`null` = on top); the server works out the position. */
   after?: string | null;
   archived?: boolean;
@@ -365,6 +367,8 @@ export interface IssuePatch {
   parentId?: string | null;
   priority?: IssuePriority;
   projectId?: string | null;
+  /** Attachments to unlink from this issue without deleting them from Drive (cannot be combined with `fileIds`). */
+  removeFileIds?: string[];
   sessionCapUsd?: number | null;
   startDate?: string | null;
   subtaskPosition?: number | null;
