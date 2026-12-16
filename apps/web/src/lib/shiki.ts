@@ -206,14 +206,14 @@ export function normalizeLanguage(raw: string | undefined): string | null {
   if (raw === undefined) return null;
   const cleaned = raw.trim().toLowerCase();
   if (cleaned === "") return null;
-  const canonical = LANG_ALIASES[cleaned] ?? cleaned;
-  if (canonical === "diff" || canonical in LANG_LOADERS) return canonical;
+  const canonical = Object.hasOwn(LANG_ALIASES, cleaned) ? (LANG_ALIASES[cleaned] ?? cleaned) : cleaned;
+  if (canonical === "diff" || Object.hasOwn(LANG_LOADERS, canonical)) return canonical;
   return null;
 }
 
 /** Whether `lang` is a canonical grammar supported by Shiki highlighting (excluding unified `diff`). */
 export function isHighlightableLanguage(lang: string | null): lang is string {
-  return lang !== null && lang !== "diff" && lang in LANG_LOADERS;
+  return lang !== null && lang !== "diff" && Object.hasOwn(LANG_LOADERS, lang);
 }
 
 /** Escapes raw text for safe HTML fallback when needed. */
@@ -324,6 +324,18 @@ export function tokenizeIfLoaded(
     return tokens;
   } catch {
     return null;
+  }
+}
+
+/** Lazily loads @shikijs/core and the grammar for `lang` so subsequent calls can tokenize synchronously. */
+export async function loadLanguage(lang: string): Promise<boolean> {
+  if (!isHighlightableLanguage(lang)) return false;
+  try {
+    const hl = await getHighlighter();
+    await ensureLanguage(hl, lang);
+    return true;
+  } catch {
+    return false;
   }
 }
 

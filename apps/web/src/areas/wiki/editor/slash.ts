@@ -1,7 +1,7 @@
 // The items of the editor's `/` menu, grouped by category (basic text, lists, rich blocks,
 // tables & diagrams; and table controls when the cursor is inside a table). Search reads the
 // localized label, optional description, and English + Portuguese keywords without accents.
-import { type CmdKey, commandsCtx, editorViewCtx } from "@milkdown/kit/core";
+import { type CmdKey, commandsCtx, editorViewCtx, parserCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Ctx } from "@milkdown/kit/ctx";
 import {
   createCodeBlockCommand,
@@ -21,7 +21,7 @@ import {
 } from "@milkdown/kit/preset/gfm";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { deleteColumn, deleteRow, deleteTable, selectedRect } from "@milkdown/kit/prose/tables";
-import { toggleNode, toggleSummaryNode, wikiRawNode } from "@vanr/engine/wiki/milkdown";
+import { wikiRawNode } from "@vanr/engine/wiki/milkdown";
 import {
   AlertTriangle,
   AlignCenter,
@@ -48,6 +48,7 @@ import {
   Trash2,
   Workflow,
 } from "lucide-react";
+import { resolveBlockTarget, turnBlockInto } from "./blockOps.ts";
 import { type CalloutKind, calloutOfBlockquote } from "./callout.ts";
 
 export type SlashId =
@@ -141,35 +142,19 @@ const insertCallout = (kind: CalloutKind) => (ctx: Ctx) => {
   updated.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret)));
 };
 
-/** A toggle: `<details><summary>...</summary>\n\n...\n\n</details>`, with caret ready in the summary. */
+/** A toggle: converts the targeted block via `blockOps` so sibling items and inline atoms survive. */
 function insertToggle(ctx: Ctx) {
   const view = ctx.get(editorViewCtx);
-  const { state } = view;
-  const { $from } = state.selection;
-  const toggleType = toggleNode.type(ctx);
-  const summaryType = toggleSummaryNode.type(ctx);
-  const paragraphType = state.schema.nodes.paragraph;
-  if (paragraphType === undefined) return;
-
-  // Find the nearest replaceable block ancestor (skipping `toggle_summary` itself).
-  for (let depth = $from.depth; depth >= 1; depth--) {
-    const node = $from.node(depth);
-    if (node.type.name === "toggle_summary") continue;
-    const parent = $from.node(depth - 1);
-    const index = $from.index(depth - 1);
-    if (!parent.canReplaceWith(index, index + 1, toggleType)) continue;
-    const from = $from.before(depth);
-    const to = $from.after(depth);
-    const existingText = node.isTextblock ? node.textContent : "";
-    const summary = summaryType.create(null, existingText !== "" ? [state.schema.text(existingText)] : []);
-    const body = paragraphType.create();
-    const created = toggleType.create(null, [summary, body]);
-    const tr = state.tr.replaceWith(from, to, created);
-    // Position inside `toggle_summary` (+1 into toggle, +1 into summary, +existingText.length).
-    const caret = from + 2 + existingText.length;
-    view.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret)).scrollIntoView());
-    return;
-  }
+  if (!view.editable) return;
+  const { $from } = view.state.selection;
+  // Never wipe or replace an existing toggle when invoked inside its summary.
+  if ($from.parent.type.name === "toggle_summary") return;
+  const target = resolveBlockTarget(view.state);
+  if (target === null || !target.allowedTurnInto.has("toggle")) return;
+  turnBlockInto(view, target.pos, "toggle", undefined, {
+    parse: ctx.get(parserCtx),
+    serialize: ctx.get(serializerCtx),
+  });
 }
 
 /** Aligns the cursor's whole column, as Markdown keeps it, and leaves the cursor where it was. */

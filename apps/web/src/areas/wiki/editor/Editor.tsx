@@ -307,6 +307,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const gripButtonRef = useRef<HTMLButtonElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const keyboardMenuNavRef = useRef(false);
   const blockProviderRef = useRef<BlockProvider | null>(null);
   const draggedRef = useRef(false);
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
@@ -362,9 +364,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     menuKey: (key) => {
       const open = menu.current;
       if (open.items.length === 0) return false;
-      if (key === "ArrowDown") setActive((index) => (index + 1) % open.items.length);
-      else if (key === "ArrowUp") setActive((index) => (index - 1 + open.items.length) % open.items.length);
-      else {
+      if (key === "ArrowDown") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index + 1) % open.items.length);
+      } else if (key === "ArrowUp") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index - 1 + open.items.length) % open.items.length);
+      } else {
         const item = open.items[open.active];
         if (item !== undefined) open.pick(item);
       }
@@ -894,6 +900,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   // biome-ignore lint/correctness/useExhaustiveDependencies: the menu goes back to its first item when it changes.
   useEffect(() => setActive(0), [trigger?.kind, trigger?.from, trigger?.query]);
 
+  // Keep the keyboard-selected `/` or `[[` menu item scrolled into view without moving focus off the editor.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll whenever keyboard navigation updates `active`.
+  useEffect(() => {
+    if (!keyboardMenuNavRef.current) return;
+    keyboardMenuNavRef.current = false;
+    const selected = menuRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+    if (typeof selected?.scrollIntoView === "function") {
+      selected.scrollIntoView({ block: "nearest" });
+    }
+  }, [active, trigger]);
+
   const pick = (item: MenuItem) => {
     const editor = editorRef.current;
     const open = trigger;
@@ -1245,6 +1262,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       )}
       {props.editable && at !== null && (
         <div
+          ref={menuRef}
           className="wiki-menu"
           role="listbox"
           aria-label={

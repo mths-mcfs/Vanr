@@ -1335,6 +1335,18 @@
   }
 
   /* A diagram: its code folds away once drawn, and opens under its button. */
+  .wiki-diagram__bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    margin-block-end: var(--vr-space-1);
+    white-space: normal;
+  }
+
+  .wiki-diagram__bar[hidden] {
+    display: none;
+  }
+
   .wiki-diagram__drawn {
     display: flex;
     flex-direction: column;

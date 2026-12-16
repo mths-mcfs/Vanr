@@ -16,9 +16,9 @@ import {
   FONT_BOLD,
   FONT_ITALIC,
   FONT_UNDERLINE,
-  highlightCode,
   isHighlightableLanguage,
   LANGUAGE_LABELS,
+  loadLanguage,
   MAX_HIGHLIGHT_CHARS,
   normalizeLanguage,
   SELECTABLE_LANGUAGES,
@@ -55,6 +55,8 @@ export type CodeBlocksOptions = {
   code: () => CodeBlockText;
   diagram: () => DiagramText;
   drawDiagram?: typeof drawDiagram;
+  /** Optional grammar loader override (primarily for deterministic tests). */
+  loadGrammar?: (lang: string) => Promise<boolean>;
   /** Additional specialized code-block renderers keyed by lowercase language tag (e.g. `base`). */
   extensions?: Readonly<Record<string, CodeBlockRenderer>>;
 };
@@ -94,9 +96,49 @@ function displayLanguage(raw: string, text: CodeBlockText): string {
   if (trimmed === "") return text.plain;
   const canonical = normalizeLanguage(trimmed);
   if (canonical === "diff") return text.diff;
-  if (canonical !== null && canonical in LANGUAGE_LABELS) return LANGUAGE_LABELS[canonical] ?? trimmed;
+  if (canonical !== null && Object.hasOwn(LANGUAGE_LABELS, canonical)) {
+    return LANGUAGE_LABELS[canonical] ?? trimmed;
+  }
   if (trimmed.toLowerCase() === "mermaid") return text.mermaid;
   return trimmed;
+}
+
+function populateLanguageSelect(select: HTMLSelectElement, labels: CodeBlockText) {
+  const plain = document.createElement("option");
+  plain.value = "";
+  plain.textContent = labels.plain;
+  select.append(plain);
+
+  for (const { value, label } of SELECTABLE_LANGUAGES) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value === "diff" ? labels.diff : label;
+    select.append(option);
+  }
+
+  const mermaid = document.createElement("option");
+  mermaid.value = "mermaid";
+  mermaid.textContent = labels.mermaid;
+  select.append(mermaid);
+}
+
+function createStandaloneLanguageSelect(
+  text: () => CodeBlockText,
+  initialValue: string,
+  onChange: (nextLanguage: string) => void,
+) {
+  const labels = text();
+  const select = document.createElement("select");
+  select.className = "wiki-code__select";
+  select.setAttribute("aria-label", labels.languageLabel);
+  populateLanguageSelect(select, labels);
+  select.value = initialValue;
+  const listener = () => onChange(select.value);
+  select.addEventListener("change", listener);
+  return {
+    select,
+    destroy: () => select.removeEventListener("change", listener),
+  };
 }
 
 function normalizedSelectValue(raw: string): string {
@@ -165,23 +207,7 @@ class CodeBlockView implements NodeView {
   }
 
   #populateOptions() {
-    const labels = this.text();
-    const plain = document.createElement("option");
-    plain.value = "";
-    plain.textContent = labels.plain;
-    this.#select.append(plain);
-
-    for (const { value, label } of SELECTABLE_LANGUAGES) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = value === "diff" ? labels.diff : label;
-      this.#select.append(option);
-    }
-
-    const mermaid = document.createElement("option");
-    mermaid.value = "mermaid";
-    mermaid.textContent = labels.mermaid;
-    this.#select.append(mermaid);
+    populateLanguageSelect(this.#select, this.text());
   }
 
   #syncLanguage() {
@@ -299,10 +325,9 @@ class CodeBlockView implements NodeView {
   }
 }
 
-type PendingHighlight = { code: string; lang: string };
 type HighlightPluginState = {
   decorations: DecorationSet;
-  pending: readonly PendingHighlight[];
+  pendingLangs: readonly string[];
 };
 
 const codeHighlightKey = new PluginKey<HighlightPluginState>("wiki-code-highlight");
@@ -351,7 +376,7 @@ function buildHighlights(
   isSpecialized: (lang: string) => boolean,
 ): HighlightPluginState {
   const decorations: Decoration[] = [];
-  const pending: PendingHighlight[] = [];
+  const pendingLangs: string[] = [];
   const seenPending = new Set<string>();
 
   doc.descendants((node, pos) => {
@@ -377,19 +402,16 @@ function buildHighlights(
     if (tokens !== null) {
       pushTokenDecorations(decorations, pos, code.length, tokens);
       decorations.push(Decoration.node(pos, pos + node.nodeSize, { "data-highlighted": "true" }));
-    } else {
-      const key = `${canonical}\0${code}`;
-      if (!seenPending.has(key)) {
-        seenPending.add(key);
-        pending.push({ code, lang: canonical });
-      }
+    } else if (!seenPending.has(canonical)) {
+      seenPending.add(canonical);
+      pendingLangs.push(canonical);
     }
     return false;
   });
 
   return {
     decorations: DecorationSet.create(doc, decorations),
-    pending,
+    pendingLangs,
   };
 }
 
@@ -401,13 +423,18 @@ export function codeBlocks(options: CodeBlocksOptions): MilkdownPlugin[] {
   const editableListeners = new Set<() => void>();
   const extensions = options.extensions ?? {};
   const draw = options.drawDiagram ?? drawDiagram;
+  const loadGrammar = options.loadGrammar ?? loadLanguage;
 
   const rendererFor = (lang: string): CodeBlockRenderer | null => {
     const key = lang.trim().toLowerCase();
     if (key === "mermaid") {
-      return (node, view, getPos) => createDiagramView(node, view, getPos, options.diagram, draw);
+      return (node, view, getPos) =>
+        createDiagramView(node, view, getPos, options.diagram, draw, {
+          createSelect: (onChange) => createStandaloneLanguageSelect(options.code, "mermaid", onChange),
+          editableListeners,
+        });
     }
-    return extensions[key] ?? null;
+    return Object.hasOwn(extensions, key) ? (extensions[key] ?? null) : null;
   };
 
   const isSpecialized = (lang: string): boolean => rendererFor(lang) !== null;
@@ -437,18 +464,39 @@ export function codeBlocks(options: CodeBlocksOptions): MilkdownPlugin[] {
         view(editorView) {
           let destroyed = false;
           let lastEditable = editorView.editable;
-          const inFlight = new Set<string>();
+          let flushScheduled = false;
+          const inFlightLangs = new Set<string>();
+          const resolvedLangs = new Set<string>();
+
+          const flush = (view: EditorView) => {
+            flushScheduled = false;
+            if (destroyed || resolvedLangs.size === 0) {
+              resolvedLangs.clear();
+              return;
+            }
+            const pendingNow = codeHighlightKey.getState(view.state)?.pendingLangs ?? [];
+            const stillRelevant = pendingNow.some((lang) => resolvedLangs.has(lang));
+            resolvedLangs.clear();
+            if (!stillRelevant) return;
+            view.dispatch(view.state.tr.setMeta(codeHighlightKey, "refresh"));
+          };
+
+          const scheduleFlush = (view: EditorView, lang: string) => {
+            resolvedLangs.add(lang);
+            if (flushScheduled) return;
+            flushScheduled = true;
+            queueMicrotask(() => flush(view));
+          };
 
           const requestPending = (view: EditorView) => {
-            const pending = codeHighlightKey.getState(view.state)?.pending ?? [];
-            for (const { code, lang } of pending) {
-              const key = `${lang}\0${code}`;
-              if (inFlight.has(key)) continue;
-              inFlight.add(key);
-              void highlightCode(code, lang, SHIKI_THEME_WIKI).then((tokens) => {
-                inFlight.delete(key);
-                if (destroyed || tokens === null) return;
-                view.dispatch(view.state.tr.setMeta(codeHighlightKey, "refresh"));
+            const pendingLangs = codeHighlightKey.getState(view.state)?.pendingLangs ?? [];
+            for (const lang of pendingLangs) {
+              if (inFlightLangs.has(lang)) continue;
+              inFlightLangs.add(lang);
+              void loadGrammar(lang).then((loaded) => {
+                inFlightLangs.delete(lang);
+                if (destroyed || !loaded) return;
+                scheduleFlush(view, lang);
               });
             }
           };
@@ -465,7 +513,8 @@ export function codeBlocks(options: CodeBlocksOptions): MilkdownPlugin[] {
             },
             destroy() {
               destroyed = true;
-              inFlight.clear();
+              inFlightLangs.clear();
+              resolvedLangs.clear();
             },
           };
         },

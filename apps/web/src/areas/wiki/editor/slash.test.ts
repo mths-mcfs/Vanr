@@ -181,7 +181,7 @@ describe("the categorized / menu in prose", () => {
     },
   );
 
-  test("inserting /toggle creates a toggle with summary + body paragraph and round-trips idempotently", async () => {
+  test("inserting /toggle converts a paragraph via blockOps and round-trips idempotently", async () => {
     const editor = await Editor.make()
       .config((ctx) => {
         ctx.set(rootCtx, document.createElement("div"));
@@ -204,12 +204,102 @@ describe("the categorized / menu in prose", () => {
       const parentName = view.state.selection.$from.parent.type.name;
       const md1 = serialize(view.state.doc);
       const md2 = serialize(parse(md1));
-      return { parentName, md1, md2, childCount: view.state.doc.firstChild?.childCount };
+      return { parentName, md1, md2 };
     });
 
     expect(result.parentName).toBe("toggle_summary");
-    expect(result.childCount).toBe(2);
-    expect(result.md1).toContain("<details><summary>Details title</summary>");
+    expect(result.md1).toBe("<details><summary>Details title</summary>\n\n</details>\n");
     expect(result.md1).toBe(result.md2);
+  });
+
+  test("inserting /toggle preserves wiki links, mentions, tags, and images (S2/A2)", async () => {
+    const source = "[[Plan]] and @(vanr:person:usr_1) #tag ![chart](https://example.com/chart.png)\n";
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, source);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const result = editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const parse = ctx.get(parserCtx);
+      const serialize = ctx.get(serializerCtx);
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "toggle")
+        ?.run(ctx);
+      view.state.doc.check();
+      const md1 = serialize(view.state.doc);
+      const md2 = serialize(parse(md1));
+      return { md1, md2 };
+    });
+
+    expect(result.md1).toContain("[[Plan]]");
+    expect(result.md1).toContain("@(vanr:person:usr_1)");
+    expect(result.md1).toContain("#tag");
+    expect(result.md1).toContain("![chart](https://example.com/chart.png)");
+    expect(result.md1).toBe(result.md2);
+  });
+
+  test("inserting /toggle inside a multi-item list converts only that item and preserves siblings (S1/A1)", async () => {
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, "- Alpha\n- Beta\n- Gamma\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const result = editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const parse = ctx.get(parserCtx);
+      const serialize = ctx.get(serializerCtx);
+      let betaEnd = -1;
+      view.state.doc.descendants((node: Node, pos: number) => {
+        if (node.isText && node.text === "Beta") betaEnd = pos + node.text.length;
+      });
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, betaEnd)));
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "toggle")
+        ?.run(ctx);
+      view.state.doc.check();
+      const md1 = serialize(view.state.doc);
+      const md2 = serialize(parse(md1));
+      return { md1, md2 };
+    });
+
+    expect(result.md1).toBe("- Alpha\n\n<details><summary>Beta</summary>\n\n</details>\n\n- Gamma\n");
+    expect(result.md1).toBe(result.md2);
+  });
+
+  test("inserting /toggle inside an existing toggle_summary never wipes its body (S1/A1)", async () => {
+    const original = "<details><summary>Existing</summary>\n\nBody must survive.\n\n</details>\n";
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, original);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const md = editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 2)));
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "toggle")
+        ?.run(ctx);
+      view.state.doc.check();
+      return ctx.get(serializerCtx)(view.state.doc);
+    });
+
+    expect(md).toBe(original);
   });
 });

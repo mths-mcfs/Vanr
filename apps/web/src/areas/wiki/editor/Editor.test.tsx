@@ -2264,4 +2264,137 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       ed.unmount();
     }
   });
+
+  test("S3: language picker switches typescript -> mermaid -> typescript via UI and hides in read-only mode", async () => {
+    const ed = await openInteractive("```ts\ngraph LR; A-->B\n```\n", { editable: true });
+    try {
+      const codeSelect = within(ed.text).getByRole("combobox", {
+        name: "Code language",
+      }) as HTMLSelectElement;
+      expect(codeSelect.value).toBe("typescript");
+
+      await act(async () => fireEvent.change(codeSelect, { target: { value: "mermaid" } }));
+      expect(ed.text.querySelector(".wiki-diagram")).not.toBeNull();
+      expect(ed.text.querySelector(".wiki-code")).toBeNull();
+      expect(ed.markdown()).toContain("```mermaid\n");
+
+      const mermaidSelect = within(ed.text).getByRole("combobox", {
+        name: "Code language",
+      }) as HTMLSelectElement;
+      expect(mermaidSelect.value).toBe("mermaid");
+      expect(mermaidSelect.hidden).toBe(false);
+
+      // Read-only hides and disables the Mermaid language picker.
+      await ed.setEditable(false);
+      expect(mermaidSelect.hidden).toBe(true);
+      expect(mermaidSelect.disabled).toBe(true);
+
+      // Edit mode restores it and lets the user switch back to typescript via UI.
+      await ed.setEditable(true);
+      expect(mermaidSelect.hidden).toBe(false);
+      await act(async () => fireEvent.change(mermaidSelect, { target: { value: "typescript" } }));
+      expect(ed.text.querySelector(".wiki-diagram")).toBeNull();
+      expect(ed.text.querySelector('.wiki-code[data-lang="typescript"]')).not.toBeNull();
+      expect(ed.markdown()).toContain("```typescript\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S4: ArrowUp in / menu scrolls the 17th option into view while keeping focus in the editor", async () => {
+    const ed = await openInteractive("Start.\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
+      const options = within(listbox).getAllByRole("option");
+      expect(options).toHaveLength(17);
+
+      const scrolled: unknown[] = [];
+      const lastOption = options[16] as HTMLElement;
+      lastOption.scrollIntoView = ((arg?: unknown) => {
+        scrolled.push(arg);
+      }) as typeof lastOption.scrollIntoView;
+
+      ed.text.focus();
+      await act(async () => fireEvent.keyDown(ed.text, { key: "ArrowUp" }));
+
+      expect(lastOption.getAttribute("aria-selected")).toBe("true");
+      expect(scrolled).toEqual([{ block: "nearest" }]);
+      expect(document.activeElement).toBe(ed.text);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A1 & S2/A2: /toggle splits lists across synced Y.Docs, preserves toggle bodies, and keeps inline atoms", async () => {
+    const { mine, theirs } = shared("- Alpha\n- Beta\n- Gamma\n");
+    const ed = await openInteractive("- Alpha\n- Beta\n- Gamma\n", { editable: true, doc: mine });
+    try {
+      await ed.selectSubstring("Beta");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        ed.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(ed.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+
+      expect(markdownOf(mine)).toContain("- Alpha");
+      expect(markdownOf(mine)).toContain("<details><summary>Beta");
+      expect(markdownOf(mine)).toContain("- Gamma");
+      expect(markdownOf(theirs)).toBe(markdownOf(mine));
+    } finally {
+      ed.unmount();
+    }
+
+    // Invoking /toggle inside an existing toggle_summary keeps the toggle body intact.
+    const existing = "<details><summary>Keep</summary>\n\nBody paragraph.\n\n</details>\n";
+    const edToggle = await openInteractive(existing, { editable: true });
+    try {
+      await edToggle.selectSubstring("Keep");
+      await act(async () => {
+        const sel = edToggle.ref.current?.readSelection();
+        if (sel) edToggle.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        edToggle.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(edToggle.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      expect(edToggle.markdown()).toContain("Body paragraph.");
+    } finally {
+      edToggle.unmount();
+    }
+
+    // Invoking /toggle on a paragraph with link, mention, tag, and image preserves all of them.
+    const atomsBody = "[[Plan]] and @(vanr:person:usr_1) #tag ![pic](https://example.com/p.png)\n";
+    const edAtoms = await openInteractive(atomsBody, { editable: true });
+    try {
+      await edAtoms.selectSubstring("and");
+      await act(async () => {
+        const sel = edAtoms.ref.current?.readSelection();
+        if (sel) edAtoms.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        edAtoms.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(edAtoms.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      const md = edAtoms.markdown();
+      expect(md).toContain("[[Plan]]");
+      expect(md).toContain("@(vanr:person:usr_1)");
+      expect(md).toContain("#tag");
+      expect(md).toContain("![pic](https://example.com/p.png)");
+      expect(serialize(parse(md))).toBe(md);
+    } finally {
+      edAtoms.unmount();
+    }
+  });
 });
