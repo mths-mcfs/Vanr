@@ -138,6 +138,10 @@ describe("the categorized / menu in prose", () => {
     expect(hits("tabela", true)).toEqual(["table"]);
     expect(hits("divisor", true)).toEqual(["divider"]);
     expect(hits("mermaid")).toEqual(["diagram"]);
+    expect(hits("image")).toEqual(["image"]);
+    expect(hits("imagem", true)).toEqual(["image"]);
+    expect(hits("attachment")).toEqual(["attachment"]);
+    expect(hits("anexo", true)).toEqual(["attachment"]);
     expect(hits("base")).toEqual(["base"]);
     expect(hits("visao", true)).toEqual(["base"]);
     expect(hits("h2")).toEqual(["h2"]);
@@ -446,6 +450,42 @@ describe("the categorized / menu in prose", () => {
     });
 
     expect(md).toBe(original);
+  });
+
+  test("invoking /image and /attachment delegates to pickUpload only when editable", async () => {
+    let editable = true;
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, document.createElement("div"));
+        ctx.set(defaultValueCtx, "Hello\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+    close = () => editor.destroy();
+
+    const picked: string[] = [];
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.setProps({ editable: () => editable });
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "image")
+        ?.run(ctx, { pickUpload: (kind) => picked.push(kind) });
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "attachment")
+        ?.run(ctx, { pickUpload: (kind) => picked.push(kind) });
+
+      editable = false;
+      view.setProps({ editable: () => editable });
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "image")
+        ?.run(ctx, { pickUpload: (kind) => picked.push(kind) });
+      filterSlash("", enLabel, "text")
+        .find((item) => item.id === "attachment")
+        ?.run(ctx, { pickUpload: (kind) => picked.push(kind) });
+    });
+
+    expect(picked).toEqual(["image", "attachment"]);
   });
 
   test("inserting /base creates a fenced base code block that round-trips idempotently", async () => {

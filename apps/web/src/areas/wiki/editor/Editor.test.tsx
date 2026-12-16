@@ -2972,7 +2972,9 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(within(listbox).getByText("Text", { selector: ".wiki-menu__group" })).toBeDefined();
       expect(within(listbox).getByText("Lists", { selector: ".wiki-menu__group" })).toBeDefined();
       expect(within(listbox).getByText("Rich blocks", { selector: ".wiki-menu__group" })).toBeDefined();
-      expect(within(listbox).getByText("Tables & diagrams", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Media & tables", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByRole("option", { name: "Image" })).toBeDefined();
+      expect(within(listbox).getByRole("option", { name: "Attachment" })).toBeDefined();
 
       // Insert a Warning callout from the slash menu.
       const warningOpt = within(listbox).getByRole("option", { name: "Warning callout" });
@@ -3029,7 +3031,7 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
     }
   });
 
-  test("S4: ArrowUp in / menu scrolls the 18th option into view while keeping focus in the editor", async () => {
+  test("S4: ArrowUp in / menu scrolls the last option into view while keeping focus in the editor", async () => {
     const ed = await openInteractive("Start.\n", { editable: true });
     try {
       await act(async () => {
@@ -3040,10 +3042,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       );
       const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
       const options = within(listbox).getAllByRole("option");
-      expect(options).toHaveLength(18);
+      expect(options).toHaveLength(20);
 
       const scrolled: unknown[] = [];
-      const lastOption = options[17] as HTMLElement;
+      const lastOption = options[19] as HTMLElement;
       lastOption.scrollIntoView = ((arg?: unknown) => {
         scrolled.push(arg);
       }) as typeof lastOption.scrollIntoView;

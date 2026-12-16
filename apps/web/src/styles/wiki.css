@@ -896,6 +896,31 @@
     position: relative;
   }
 
+  .wiki-editor[data-drop-active="true"] {
+    border-radius: var(--vr-radius-2);
+    outline: var(--vr-ring) dashed var(--vr-accent);
+    outline-offset: var(--vr-space-2);
+    background: var(--vr-accent-wash);
+  }
+
+  .wiki-upload__status {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-bottom: var(--vr-space-3);
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-raised);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .wiki-upload__error {
+    margin-bottom: var(--vr-space-3);
+  }
+
   .wiki-editor__handle {
     position: absolute;
     z-index: var(--vr-z-raised);
@@ -1854,6 +1879,42 @@
   .wiki-embed--failed {
     min-height: var(--vr-space-8);
     background: var(--vr-bg-sunken);
+  }
+
+  .wiki-prose img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin-block: var(--vr-space-2);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+  }
+
+  .wiki-prose a[href^="/api/v1/workspaces/"][href*="/files/"][href*="/blob"] {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    max-width: 100%;
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    text-decoration: none;
+    vertical-align: middle;
+  }
+
+  .wiki-prose a[href^="/api/v1/workspaces/"][href*="/files/"][href*="/blob"]:hover {
+    background: var(--vr-bg-hover);
+    border-color: var(--vr-line-control);
+  }
+
+  .wiki-prose a[href^="/api/v1/workspaces/"][href*="/files/"][href*="/blob"]:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 2px;
   }
 
   .wiki-raw {

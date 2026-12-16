@@ -53,6 +53,7 @@ import type { CommentHighlights } from "../editor/comments-plugin.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
+import { createWikiFileUploader, type WikiUploadAccess } from "../editor/upload.ts";
 import {
   consumeNewlyCreated,
   linkResolver,
@@ -158,6 +159,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const goToAddress = useGoToAddress();
   const toast = useToast();
   const { api } = useVanrClient();
+  const uploadInlineFile = useMemo(() => createWikiFileUploader(api), [api]);
+  const resolveUploadAccess = useCallback(
+    async (signal?: AbortSignal): Promise<WikiUploadAccess> => {
+      const fresh = await api.getWikiPage(
+        { workspaceId, pageId: slug },
+        signal !== undefined ? { signal } : undefined,
+      );
+      if (!fresh.editable) throw new Error("upload.readOnly");
+      return fresh.access;
+    },
+    [api, slug, workspaceId],
+  );
   const { role, userId } = useRole(workspaceId);
   const refresh = useWikiRefresh(workspaceId);
   const page = useApiQuery("getWikiPage", { workspaceId, pageId: slug }, { refetchOnMount: "always" });
@@ -352,7 +365,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
-        // A1: revoke editability synchronously in the same tick as 4409/4403 before React flushes effects.
+        // A1/A4: revoke editability and uploads synchronously in the same tick as 4409/4403 before React flushes effects.
         mayWrite.current = false;
         editableRef.current = false;
         editorEditableRef.current = false;
@@ -1479,6 +1492,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     proposed={proposed}
                     commentHighlights={commentHighlights}
                     provenance={provenanceOverlay}
+                    pageId={slug}
+                    access={p.access}
+                    onUploadFile={uploadInlineFile}
+                    onResolveAccess={resolveUploadAccess}
                     renderChange={(change, edited) => (
                       <ProposedChangeCard
                         workspaceId={workspaceId}
