@@ -2398,7 +2398,7 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
     }
   });
 
-  test("S2/A2: /toggle and turnBlockInto preserve image alt, spaced URL, and title across both synced Y.Docs", async () => {
+  test("S2/A2: /toggle and turnBlockInto preserve image and link multiline/escaped titles across both synced Y.Docs", async () => {
     const extractFirstImage = (summaryMarkdown: string) => {
       const images: { alt: string; src: string; title: string }[] = [];
       parse(`${summaryMarkdown}\n`).descendants((node) => {
@@ -2413,20 +2413,77 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       return images[0] ?? null;
     };
 
+    const extractFirstLink = (summaryMarkdown: string) => {
+      const links: { text: string; href: string; title: string }[] = [];
+      parse(`${summaryMarkdown}\n`).descendants((node) => {
+        if (node.isText) {
+          const linkMark = node.marks.find((mark) => mark.type.name === "link");
+          if (linkMark) {
+            links.push({
+              text: node.text ?? "",
+              href: String(linkMark.attrs.href ?? ""),
+              title: String(linkMark.attrs.title ?? ""),
+            });
+          }
+        }
+      });
+      return links[0] ?? null;
+    };
+
     const cases = [
       {
+        kind: "image" as const,
         body: 'See [[Guide]] ![chart](<https://example.com/report Q1.png> "Trend for Q1") $x^2$\n',
         expected: { alt: "chart", src: "https://example.com/report Q1.png", title: "Trend for Q1" },
         hasGuideAndMath: true,
       },
       {
+        kind: "image" as const,
         body: '![chart](https://example.com/chart.png "Trend for Q1")\n',
         expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for Q1" },
         hasGuideAndMath: false,
       },
-    ] as const;
+      {
+        kind: "image" as const,
+        body: '![chart](https://example.com/chart.png "Trend for\nQ1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "image" as const,
+        body: '![chart](https://example.com/chart.png "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "R&D &amp; &#10;\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "link" as const,
+        body: '[report](https://example.com/report "Trend for\nQ1")\n',
+        expected: { text: "report", href: "https://example.com/report", title: "Trend for\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "link" as const,
+        body: '[report](https://example.com/report "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: { text: "report", href: "https://example.com/report", title: "R&D &amp; &#10;\nQ1" },
+        hasGuideAndMath: false,
+      },
+    ];
 
-    for (const { body, expected, hasGuideAndMath } of cases) {
+    for (const testCase of cases) {
+      const { body, hasGuideAndMath } = testCase;
+
+      const assertSummary = (summaryText: string) => {
+        if (testCase.kind === "image") {
+          expect(extractFirstImage(summaryText)).toEqual(testCase.expected);
+        } else {
+          expect(extractFirstLink(summaryText)).toEqual(testCase.expected);
+        }
+        if (hasGuideAndMath) {
+          expect(summaryText).toContain("[[Guide]]");
+          expect(summaryText).toContain("$x^2$");
+        }
+      };
+
       // 1) Via typing `/toggle` at the start of the line and pressing Enter across synced Y.Docs.
       const { mine, theirs } = shared(body);
       const ed = await openInteractive(body, { editable: true, doc: mine });
@@ -2450,14 +2507,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         for (const peerDoc of [mine, theirs]) {
           const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
           pmDoc.check();
+          expect(pmDoc.firstChild?.childCount).toBe(1);
           const summary = pmDoc.firstChild?.firstChild;
           expect(summary?.type.name).toBe("toggle_summary");
-          const summaryText = summary?.textContent ?? "";
-          expect(extractFirstImage(summaryText)).toEqual(expected);
-          if (hasGuideAndMath) {
-            expect(summaryText).toContain("[[Guide]]");
-            expect(summaryText).toContain("$x^2$");
-          }
+          assertSummary(summary?.textContent ?? "");
         }
       } finally {
         ed.unmount();
@@ -2484,8 +2537,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         for (const peerDoc of [pair.mine, pair.theirs]) {
           const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
           pmDoc.check();
-          const summaryText = pmDoc.firstChild?.firstChild?.textContent ?? "";
-          expect(extractFirstImage(summaryText)).toEqual(expected);
+          expect(pmDoc.firstChild?.childCount).toBe(1);
+          const summary = pmDoc.firstChild?.firstChild;
+          expect(summary?.type.name).toBe("toggle_summary");
+          assertSummary(summary?.textContent ?? "");
         }
       } finally {
         edTurn.unmount();

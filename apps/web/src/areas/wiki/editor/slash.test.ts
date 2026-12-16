@@ -245,7 +245,7 @@ describe("the categorized / menu in prose", () => {
     expect(result.md1).toBe(result.md2);
   });
 
-  test("inserting /toggle preserves image title, spaced/unbalanced URLs, escaped alt, and quoted titles when reparsed (S2/A2)", async () => {
+  test("inserting /toggle preserves image title, spaced/unbalanced URLs, escaped alt, and quoted/multiline titles when reparsed (S2/A2)", async () => {
     const cases = [
       {
         md: 'See [[Guide]] ![chart](<https://example.com/report Q1.png> "Trend for Q1") $x^2$\n',
@@ -261,6 +261,18 @@ describe("the categorized / menu in prose", () => {
           alt: "chart [Q1]",
           src: "https://example.com/report (Q1.png",
           title: 'Trend "Q1" (final)',
+        },
+      },
+      {
+        md: '![chart](https://example.com/chart.png "Trend for\nQ1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for\nQ1" },
+      },
+      {
+        md: '![chart\nQ1](https://example.com/chart.png "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: {
+          alt: "chart\nQ1",
+          src: "https://example.com/chart.png",
+          title: "R&D &amp; &#10;\nQ1",
         },
       },
     ] as const;
@@ -285,6 +297,7 @@ describe("the categorized / menu in prose", () => {
           .find((item) => item.id === "toggle")
           ?.run(ctx);
         view.state.doc.check();
+        const toggleChildCount = view.state.doc.firstChild?.childCount ?? 0;
         const summaryText = view.state.doc.firstChild?.firstChild?.textContent ?? "";
         const md1 = serialize(view.state.doc);
         const md2 = serialize(parse(md1));
@@ -299,10 +312,76 @@ describe("the categorized / menu in prose", () => {
             });
           }
         });
-        return { summaryText, md1, md2, imageAttrs: images[0] ?? null };
+        return { toggleChildCount, summaryText, md1, md2, imageAttrs: images[0] ?? null };
       });
 
+      expect(result.toggleChildCount).toBe(1);
       expect(result.imageAttrs).toEqual(expected);
+      expect(result.md1).toBe(result.md2);
+      await close();
+      close = undefined;
+    }
+  });
+
+  test("inserting /toggle preserves link multiline and ampersand titles when reparsed (S2/A2)", async () => {
+    const cases = [
+      {
+        md: '[report](https://example.com/report "Trend for\nQ1")\n',
+        expected: { text: "report", href: "https://example.com/report", title: "Trend for\nQ1" },
+      },
+      {
+        md: '[report](https://example.com/report "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: {
+          text: "report",
+          href: "https://example.com/report",
+          title: "R&D &amp; &#10;\nQ1",
+        },
+      },
+    ] as const;
+
+    for (const { md, expected } of cases) {
+      const editor = await Editor.make()
+        .config((ctx) => {
+          ctx.set(rootCtx, document.createElement("div"));
+          ctx.set(defaultValueCtx, md);
+          configureWikiMarkdown(ctx);
+        })
+        .use(wikiMarkdownPlugins)
+        .create();
+      close = () => editor.destroy();
+
+      const result = editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parse = ctx.get(parserCtx);
+        const serialize = ctx.get(serializerCtx);
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+        filterSlash("", enLabel, "text")
+          .find((item) => item.id === "toggle")
+          ?.run(ctx);
+        view.state.doc.check();
+        const toggleChildCount = view.state.doc.firstChild?.childCount ?? 0;
+        const summaryText = view.state.doc.firstChild?.firstChild?.textContent ?? "";
+        const md1 = serialize(view.state.doc);
+        const md2 = serialize(parse(md1));
+        const reparsedSummary = parse(`${summaryText}\n`);
+        const links: { text: string; href: string; title: string }[] = [];
+        reparsedSummary.descendants((node: Node) => {
+          if (node.isText) {
+            const linkMark = node.marks.find((mark) => mark.type.name === "link");
+            if (linkMark) {
+              links.push({
+                text: node.text ?? "",
+                href: String(linkMark.attrs.href ?? ""),
+                title: String(linkMark.attrs.title ?? ""),
+              });
+            }
+          }
+        });
+        return { toggleChildCount, md1, md2, linkAttrs: links[0] ?? null };
+      });
+
+      expect(result.toggleChildCount).toBe(1);
+      expect(result.linkAttrs).toEqual(expected);
       expect(result.md1).toBe(result.md2);
       await close();
       close = undefined;

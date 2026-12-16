@@ -572,7 +572,10 @@ function paragraphFromText(schema: Schema, text: string): ProseMirrorNode {
 }
 
 function escapeMarkdownAlt(alt: string): string {
-  return alt.replace(/([\\[\]])/g, "\\$1");
+  return alt
+    .replace(/([\\[\]])/g, "\\$1")
+    .replace(/&/g, "&amp;")
+    .replace(/\r\n|\r|\n/g, "&#10;");
 }
 
 function hasBalancedParens(text: string): boolean {
@@ -601,12 +604,15 @@ function formatMarkdownDestination(dest: string): string {
     dest.includes("\\") ||
     !hasBalancedParens(dest);
   if (!needsAngleBrackets) return dest;
-  const escaped = dest.replace(/([\\<>])/g, "\\$1").replace(/\r?\n/g, "%0A");
+  const escaped = dest.replace(/([\\<>])/g, "\\$1").replace(/\r\n|\r|\n/g, "%0A");
   return `<${escaped}>`;
 }
 
 function escapeMarkdownTitle(title: string): string {
-  return title.replace(/([\\"])/g, "\\$1");
+  return title
+    .replace(/([\\"])/g, "\\$1")
+    .replace(/&/g, "&amp;")
+    .replace(/\r\n|\r|\n/g, "&#10;");
 }
 
 function formatMarkdownImage(src: string, alt: string, title: string): string {
