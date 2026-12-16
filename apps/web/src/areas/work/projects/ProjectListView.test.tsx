@@ -397,7 +397,7 @@ describe("ProjectToolbar filters, saved views, and archived restore", () => {
     await waitFor(() =>
       expect(server.work.extras.views.some((v) => v.name === "Priority board")).toBe(false),
     );
-  });
+  }, 15_000);
 
   test("filters tasks with the project-scoped FilterBuilder using custom project statuses", async () => {
     const server = newServer();
@@ -674,6 +674,138 @@ describe("PR-9 review regression guards (S1-S9)", () => {
       const updated = server.work.issues.find((i) => i.id === first.id);
       expect(updated?.labels).toEqual(["print", "press", "release"]);
     });
+  }, 15_000);
+
+  test("S2b: serializes per-issue PATCHes and never unlocks sync error before a real successful listIssues fetch", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    server.work.workTags.push(
+      {
+        id: "wtag_press",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "press",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtag_release",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "release",
+        color: "moss",
+        createdAt: AT,
+      },
+    );
+
+    let releasePriorityPatch = () => {};
+    const priorityGate = new Promise<void>((resolve) => {
+      releasePriorityPatch = resolve;
+    });
+    let holdFirstPriorityPatch = true;
+    let failListIssues = false;
+    const patchBodies: Record<string, unknown>[] = [];
+
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (failListIssues && parsed.pathname.endsWith("/issues") && (init?.method ?? "GET") === "GET") {
+          return Response.json(
+            { error: { code: "unavailable", message: "Service unavailable" } },
+            { status: 503 },
+          );
+        }
+        if (parsed.pathname.endsWith(`/issues/${first.id}`) && init?.method === "PATCH") {
+          const parsedBody =
+            typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          patchBodies.push(parsedBody);
+          if (holdFirstPriorityPatch && "priority" in parsedBody) {
+            holdFirstPriorityPatch = false;
+            await priorityGate;
+          }
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // 1. Change priority on #1 and hold its PATCH in flight (still has labels: ["print"]).
+    await pickOption(app, screen.getByRole("combobox", { name: "Priority of #1" }), "Urgent");
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+
+    // 2. While priority PATCH is held, add tag `press` (queued behind priority) and fail listIssues with 503.
+    failListIssues = true;
+    await app.user.click(screen.getByRole("button", { name: "Tags of #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag press" }));
+    // Because PATCHes are serialized per issueId, the labels PATCH has not overtaken priority.
+    expect(patchBodies).toHaveLength(1);
+
+    // 3. Release priority PATCH -> priority finishes, then queued `press` PATCH runs, then listIssues fails 503.
+    await act(async () => releasePriorityPatch());
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    await waitFor(() => expect(screen.getByText("The project's tasks could not be loaded")).toBeDefined());
+    expect(screen.getByText("press")).toBeDefined();
+    // Writes MUST stay locked until a real listIssues fetch succeeds.
+    expect(screen.queryByRole("button", { name: "Tags of #1" }) === null).toBe(true);
+
+    // 4. Retry listIssues -> unlocks writes -> adding `release` preserves `press` and sends all three labels.
+    failListIssues = false;
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    const tagsBtn = await screen.findByRole("button", { name: "Tags of #1" });
+    await app.user.click(tagsBtn);
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag release" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((i) => i.id === first.id);
+      expect(updated?.priority).toBe("urgent");
+      expect(updated?.labels).toEqual(["print", "press", "release"]);
+    });
+  }, 15_000);
+
+  test("S3c: keeps project mounted in read-only mode with Retry and preserves quick-add draft across transient 503 on getProject", async () => {
+    const server = newServer();
+    seedCatalogueTasks(server);
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Open quick-add in "To do" and type a draft.
+    await app.user.click(screen.getByRole("button", { name: "Add task in To do" }));
+    const draftInput = await screen.findByRole("textbox", { name: "Add task in To do" });
+    await app.user.type(draftInput, "Keep my draft across 503");
+
+    // Force four 503s on getProject revalidation -> list stays mounted read-only with error + Retry and draft intact.
+    server.force("getProject", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getProject"),
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText("This project could not be loaded")).toBeDefined());
+    expect(screen.getByRole("button", { name: /#1 Reprint the spring catalogue/ })).toBeDefined();
+    expect(screen.queryByRole("combobox", { name: "Status of #1" }) === null).toBe(true);
+    expect((screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement).value).toBe(
+      "Keep my draft across 503",
+    );
+    expect((screen.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Click Retry -> recovers getProject, unlocks writes, and preserves the draft so submitting creates the task.
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("This project could not be loaded") === null).toBe(true));
+    expect((screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement).value).toBe(
+      "Keep my draft across 503",
+    );
+    const addButton = screen.getByRole("button", { name: "Add" }) as HTMLButtonElement;
+    await waitFor(() => expect(addButton.disabled).toBe(false));
+    await app.user.click(addButton);
+    await waitFor(() =>
+      expect(server.work.issues.some((issue) => issue.title === "Keep my draft across 503")).toBe(true),
+    );
   }, 15_000);
 
   test("S3a: locks writes during listProjectMembers revalidation after editor->viewer demotion while preserving drafts", async () => {

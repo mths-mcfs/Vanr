@@ -12,6 +12,27 @@ import { href } from "../routes.ts";
 export function useSession(): {
   me: Me | null | undefined;
   isLoading: boolean;
+  failed: boolean;
+  error: unknown;
+  retry: () => void;
+} {
+  const { session } = useRuntime();
+  // The options follow the session generation; reading the client re-renders this when it changes.
+  useVanrClient();
+  const query = useQuery(session.options);
+  return {
+    me: query.data,
+    isLoading: query.isPending,
+    failed: query.isError,
+    error: query.error,
+    retry: () => void query.refetch(),
+  };
+}
+
+/** Opt-in session hook that also subscribes to background revalidation (`isFetching` / `isSuccess`). */
+export function useLiveSession(): {
+  me: Me | null | undefined;
+  isLoading: boolean;
   isFetching: boolean;
   isSuccess: boolean;
   failed: boolean;
@@ -19,7 +40,6 @@ export function useSession(): {
   retry: () => void;
 } {
   const { session } = useRuntime();
-  // The options follow the session generation; reading the client re-renders this when it changes.
   useVanrClient();
   const query = useQuery(session.options);
   return {

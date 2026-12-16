@@ -1,8 +1,9 @@
 // One project's screen: owns the project's shared query-string state (view, search, grouping,
 // sorting, archived toggle and side-peek task), filter + saved view state, fail-closed project
 // permissions, and mount slots for header actions, toolbar and views loaded on demand.
+import { hashKey, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiQuery } from "@vanr/client/react";
+import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Issue, IssueFilter, Project, ProjectStatus, ProjectViewType } from "@vanr/contract";
 import {
   Button,
@@ -34,7 +35,7 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigati
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
-import { useSession } from "../../../session/react.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
 import { completeFilter, EMPTY_FILTER, matches, ruleCount } from "../issues/filter.ts";
 import {
@@ -45,7 +46,7 @@ import {
   useConfigures,
   useMyId,
 } from "../issues/shared.tsx";
-import { PartLoading } from "../parts.tsx";
+import { PartError, PartLoading } from "../parts.tsx";
 import { ProjectListView } from "./ProjectListView.tsx";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog.tsx";
 import { ProjectToolbar } from "./ProjectToolbar.tsx";
@@ -106,6 +107,7 @@ export type ProjectViewProps = {
   readonly allProjectIssues: readonly Issue[];
   readonly issuesLoading: boolean;
   readonly issuesError: unknown;
+  readonly issuesSyncSeq: number;
   readonly issuesTruncation: ProjectTasksTruncation;
   readonly onRetryIssues: () => void;
   readonly state: ProjectQueryState;
@@ -198,7 +200,7 @@ export function ProjectShell({
   const t = useMessages("work");
   const shell = useMessages("shell");
   const go = useGo();
-  const session = useSession();
+  const session = useLiveSession();
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
   const actors = useActors(workspaceId);
@@ -211,11 +213,34 @@ export function ProjectShell({
   useInvalidateOn("issue.created", { method: "getProject", args: { workspaceId, projectId } });
   useInvalidateOn("issue.updated", { method: "getProject", args: { workspaceId, projectId } });
 
+  // S3: track 403/404 revocation across subsequent revalidation errors so a later 5xx never
+  // resurrects cached project data, while transient 5xx/network revalidation errors on a loaded
+  // project keep the tree mounted in read-only mode so open drafts survive Retry.
+  const revokedRef = useRef(false);
+  const scopeKeyRef = useRef(`${workspaceId}/${projectId}`);
+  const currentScopeKey = `${workspaceId}/${projectId}`;
+  if (scopeKeyRef.current !== currentScopeKey) {
+    scopeKeyRef.current = currentScopeKey;
+    revokedRef.current = false;
+  }
+
   const missing =
     project.isError &&
     isApiError(project.error) &&
     (project.error.status === 404 || project.error.status === 403);
-  const ready = !project.isError && project.data !== undefined;
+  if (missing) {
+    revokedRef.current = true;
+  } else if (project.isSuccess && !project.isError && project.data !== undefined) {
+    revokedRef.current = false;
+  }
+
+  const transientProjectError =
+    project.isError && !missing && !revokedRef.current && project.data !== undefined ? project.error : null;
+  const ready =
+    !missing &&
+    !revokedRef.current &&
+    project.data !== undefined &&
+    (!project.isError || transientProjectError !== null);
   useDocumentTitle(ready ? project.data.name : shell("route.project"));
 
   useEffect(() => {
@@ -229,21 +254,35 @@ export function ProjectShell({
   );
 
   const showArchived = address.showArchived !== undefined;
-  const issuesQuery = useApiQuery(
-    "listIssues",
-    {
+  const issuesArgs = useMemo(
+    () => ({
       workspaceId,
       query: {
         projectId,
         ...(showArchived && { includeArchived: true }),
       },
-    },
-    {
-      enabled: ready,
-      refetchInterval: ISSUES_REFRESH_MS,
-      placeholderData: (previous) => previous,
-    },
+    }),
+    [projectId, showArchived, workspaceId],
   );
+  const issuesQuery = useApiQuery("listIssues", issuesArgs, {
+    enabled: ready,
+    refetchInterval: ISSUES_REFRESH_MS,
+    placeholderData: (previous) => previous,
+  });
+
+  // S2: monotonic counter incremented ONLY when a real (non-manual) listIssues fetch resolves cleanly.
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
+  const [issuesSyncSeq, setIssuesSyncSeq] = useState(0);
+  useEffect(() => {
+    const targetHash = hashKey(queryKey(client, "listIssues", issuesArgs));
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.query.queryHash !== targetHash) return;
+      if (event.action.type === "success" && event.action.manual !== true) {
+        setIssuesSyncSeq((n) => n + 1);
+      }
+    });
+  }, [client, issuesArgs, queryClient]);
 
   const allProjectIssues = useMemo(
     () =>
@@ -438,7 +477,7 @@ export function ProjectShell({
     );
   }
   if (missing) return <MissingProject workspaceId={workspaceId} />;
-  if (project.isError) {
+  if (project.isError && transientProjectError === null) {
     return (
       <>
         <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
@@ -448,6 +487,14 @@ export function ProjectShell({
           onRetry={() => void project.refetch()}
           namespace="work"
         />
+      </>
+    );
+  }
+  if (project.data === undefined) {
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
+        <ScreenLoading />
       </>
     );
   }
@@ -482,6 +529,7 @@ export function ProjectShell({
     allProjectIssues,
     issuesLoading: issuesQuery.isPending,
     issuesError: issuesQuery.isError ? issuesQuery.error : null,
+    issuesSyncSeq,
     issuesTruncation,
     onRetryIssues: () => void issuesQuery.refetch(),
     state,
@@ -572,6 +620,14 @@ export function ProjectShell({
               </TabsList>
             </Tabs>
           </div>
+        )}
+
+        {transientProjectError !== null && (
+          <PartError
+            title={t("project.failed")}
+            error={transientProjectError}
+            onRetry={() => void project.refetch()}
+          />
         )}
 
         <Toolbar {...viewProps} />

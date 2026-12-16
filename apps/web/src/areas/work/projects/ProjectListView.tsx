@@ -204,6 +204,7 @@ export function ProjectListView({
   allProjectIssues,
   issuesLoading,
   issuesError,
+  issuesSyncSeq,
   issuesTruncation,
   onRetryIssues,
   state,
@@ -226,22 +227,68 @@ export function ProjectListView({
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  // S2: keep confirmed PATCH results in a local overlay (never calling setQueriesData on listIssues,
+  // which would erase listIssues's error state) and serialize PATCHes per issueId so out-of-order
+  // responses can never overwrite newer confirmed fields.
+  const [confirmedIssues, setConfirmedIssues] = useState<ReadonlyMap<string, Issue>>(() => new Map());
+  const issuePatchQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const pendingPatchCountsRef = useRef<Map<string, number>>(new Map());
+  const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
 
-  // Reset selection when switching projects, never when opening TaskPeek or changing local search/filters.
+  // Reset selection and local confirmed overlays when switching projects.
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
       prevProjectIdRef.current = project.id;
       setSelectedIds(new Set());
+      setConfirmedIssues(new Map());
+      setSyncLockSeq(null);
     }
   }, [project.id]);
+
+  // S2: explicit sync lock engages on listIssues error and clears ONLY when a real successful
+  // listIssues fetch completes (`issuesError === null` and monotonic `issuesSyncSeq` advances).
+  useEffect(() => {
+    if (issuesError !== null) {
+      setSyncLockSeq((current) => current ?? issuesSyncSeq);
+    } else if (syncLockSeq !== null && issuesSyncSeq > syncLockSeq) {
+      setSyncLockSeq(null);
+    }
+  }, [issuesError, issuesSyncSeq, syncLockSeq]);
+
+  // Drop confirmed overlay entries once a real successful listIssues fetch settles with no in-flight patches for them.
+  useEffect(() => {
+    if (issuesError !== null || issuesSyncSeq === 0) return;
+    setConfirmedIssues((current) => {
+      if (current.size === 0) return current;
+      const next = new Map<string, Issue>();
+      for (const [id, issue] of current) {
+        if ((pendingPatchCountsRef.current.get(id) ?? 0) > 0) next.set(id, issue);
+      }
+      return next.size === current.size ? current : next;
+    });
+  }, [issuesError, issuesSyncSeq]);
+
+  const effectiveAllProjectIssues = useMemo(
+    () =>
+      confirmedIssues.size === 0
+        ? allProjectIssues
+        : allProjectIssues.map((issue) => confirmedIssues.get(issue.id) ?? issue),
+    [allProjectIssues, confirmedIssues],
+  );
+
+  const effectiveIssues = useMemo(
+    () =>
+      confirmedIssues.size === 0 ? issues : issues.map((issue) => confirmedIssues.get(issue.id) ?? issue),
+    [confirmedIssues, issues],
+  );
 
   // S1: intersect selection with current project & includeArchived scope (`allProjectIssues`),
   // dropping tasks that left the project or were hidden when Archived was turned off, while
   // preserving selection across local search and FilterBuilder narrowing.
   const validProjectIssueIds = useMemo(
-    () => new Set(allProjectIssues.map((issue) => issue.id)),
-    [allProjectIssues],
+    () => new Set(effectiveAllProjectIssues.map((issue) => issue.id)),
+    [effectiveAllProjectIssues],
   );
 
   useEffect(() => {
@@ -272,8 +319,8 @@ export function ProjectListView({
   }, [selectedIds, validProjectIssueIds]);
 
   const selectedIssues = useMemo(
-    () => allProjectIssues.filter((issue) => effectiveSelectedIds.has(issue.id)),
-    [allProjectIssues, effectiveSelectedIds],
+    () => effectiveAllProjectIssues.filter((issue) => effectiveSelectedIds.has(issue.id)),
+    [effectiveAllProjectIssues, effectiveSelectedIds],
   );
 
   // Fetch work tags once at list level so rows don't open N subscriptions.
@@ -288,16 +335,15 @@ export function ProjectListView({
     [project.id, tagsQuery.data],
   );
 
-  // S2: update listIssues and getIssueBySeq caches synchronously BEFORE triggering invalidations
-  // (useApiMutation runs `invalidates` before `onSuccess`, so calling setQueriesData inside a manual
-  // onSuccess first avoids overwriting a failed 503 revalidation back to success).
+  // S2: never call setQueriesData on listIssues (so a mutation never clears listIssues's error state).
+  // Instead store the confirmed response in `confirmedIssues` and invalidate queries afterward.
   const updateIssue = useApiMutation("updateIssue", {
     onSuccess: (updated) => {
-      queryClient.setQueriesData<Issue[]>(
-        { queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }) },
-        (list) =>
-          Array.isArray(list) ? list.map((each) => (each.id === updated.id ? updated : each)) : list,
-      );
+      setConfirmedIssues((current) => {
+        const next = new Map(current);
+        next.set(updated.id, updated);
+        return next;
+      });
       queryClient.setQueryData(
         queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(updated.number) }),
         updated,
@@ -322,13 +368,37 @@ export function ProjectListView({
     ],
   });
 
+  // S2: serialize PATCHes per issueId so two edits on the same task never race or settle out of order.
   const patchIssue: PatchIssueFn = useCallback(
-    (issueId: string, body: IssuePatch) => updateIssue.mutateAsync({ workspaceId, issueId, body }),
+    (issueId: string, body: IssuePatch) => {
+      const prev = issuePatchQueuesRef.current.get(issueId) ?? Promise.resolve();
+      pendingPatchCountsRef.current.set(issueId, (pendingPatchCountsRef.current.get(issueId) ?? 0) + 1);
+      const task = prev
+        .catch(() => {})
+        .then(() => updateIssue.mutateAsync({ workspaceId, issueId, body }))
+        .finally(() => {
+          const left = (pendingPatchCountsRef.current.get(issueId) ?? 1) - 1;
+          if (left <= 0) pendingPatchCountsRef.current.delete(issueId);
+          else pendingPatchCountsRef.current.set(issueId, left);
+        });
+      const tail = task.then(
+        () => {},
+        () => {},
+      );
+      issuePatchQueuesRef.current.set(issueId, tail);
+      void tail.finally(() => {
+        if (issuePatchQueuesRef.current.get(issueId) === tail) {
+          issuePatchQueuesRef.current.delete(issueId);
+        }
+      });
+      return task;
+    },
     [updateIssue, workspaceId],
   );
 
-  // S2: block stale writes when listIssues sync failed until Retry succeeds.
-  const effectiveCanEdit = canEdit && issuesError === null;
+  // S2: block stale writes when listIssues sync failed until a real listIssues read succeeds.
+  const syncLocked = issuesError !== null || syncLockSeq !== null;
+  const effectiveCanEdit = canEdit && !syncLocked;
 
   const defaultColumnId = useMemo(
     () => statuses.find((status) => status.stage === "todo")?.id ?? statuses[0]?.id,
@@ -343,7 +413,7 @@ export function ProjectListView({
   const statusCounts = useMemo(() => {
     const counts = new Map<string, number>();
     const known = new Set(statuses.map((status) => status.id));
-    for (const issue of issues) {
+    for (const issue of effectiveIssues) {
       const targetId = known.has(issue.columnId)
         ? issue.columnId
         : (statuses.find((status) => status.stage === issue.status)?.id ?? statuses[0]?.id);
@@ -351,7 +421,7 @@ export function ProjectListView({
       counts.set(targetId, (counts.get(targetId) ?? 0) + 1);
     }
     return counts;
-  }, [issues, statuses]);
+  }, [effectiveIssues, statuses]);
 
   const nowDate = new Date(clock.now());
   const todayIso = toLocalIsoDate(nowDate);
@@ -364,7 +434,7 @@ export function ProjectListView({
         {
           id: "flat",
           label: project.name,
-          items: issues,
+          items: effectiveIssues,
           quickAddDefaults: { ...(defaultColumnId !== undefined && { columnId: defaultColumnId }) },
           allowQuickAdd: true,
           collapsible: false,
@@ -375,7 +445,7 @@ export function ProjectListView({
     if (state.groupBy === "status") {
       const byStatus = new Map<string, Issue[]>();
       const known = new Set(statuses.map((status) => status.id));
-      for (const issue of issues) {
+      for (const issue of effectiveIssues) {
         const targetId = known.has(issue.columnId)
           ? issue.columnId
           : (statuses.find((status) => status.stage === issue.status)?.id ?? statuses[0]?.id);
@@ -399,7 +469,7 @@ export function ProjectListView({
 
     if (state.groupBy === "assignee") {
       const byAssignee = new Map<string, { label: string; personId: string | null; items: Issue[] }>();
-      for (const issue of issues) {
+      for (const issue of effectiveIssues) {
         if (issue.assignee?.type === "person") {
           const personId = issue.assignee.id;
           const existing = byAssignee.get(personId);
@@ -442,7 +512,7 @@ export function ProjectListView({
 
     if (state.groupBy === "priority") {
       const byPriority = new Map<IssuePriority, Issue[]>();
-      for (const issue of issues) {
+      for (const issue of effectiveIssues) {
         const list = byPriority.get(issue.priority);
         if (list === undefined) byPriority.set(issue.priority, [issue]);
         else list.push(issue);
@@ -468,7 +538,7 @@ export function ProjectListView({
       upcoming: [],
       noDate: [],
     };
-    for (const issue of issues) {
+    for (const issue of effectiveIssues) {
       const due = issue.dueDate ? issue.dueDate.slice(0, 10) : null;
       if (due === null) buckets.noDate.push(issue);
       else if (due < todayIso) buckets.overdue.push(issue);
@@ -502,8 +572,8 @@ export function ProjectListView({
     assignablePeopleReady,
     columnName,
     defaultColumnId,
+    effectiveIssues,
     hasActiveFilter,
-    issues,
     project.name,
     state.groupBy,
     statuses,
@@ -586,13 +656,13 @@ export function ProjectListView({
     });
   }, []);
 
-  // S6: use mutateAsync + try/finally per call so concurrent edits on other rows never hijack the
-  // observer callback and leave a row stuck in restoring state.
+  // S6: use per-issue queued mutateAsync + try/finally so concurrent edits on other rows never
+  // hijack the observer callback and leave a row stuck in restoring state.
   const handleRestore = async (issue: Issue) => {
     if (!effectiveCanEdit || restoringIds.has(issue.id)) return;
     setRestoringIds((current) => new Set(current).add(issue.id));
     try {
-      await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body: { archived: false } });
+      await patchIssue(issue.id, { archived: false });
       outcome.done(t("issue.restoredDone"));
     } catch (error) {
       outcome.failed(error);
