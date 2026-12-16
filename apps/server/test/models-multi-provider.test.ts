@@ -18,6 +18,7 @@ import { memberOf, type Person, seedWorkspace } from "./seed";
 const { agents, credentials, members, messages, runners, runs, usageLines, usageReservations } = schema;
 
 interface Sent {
+  path: string;
   key: string | null;
   /** Google's own key header: a Google call must send its key here, not as `authorization`. */
   googleKey: string | null;
@@ -93,7 +94,12 @@ beforeAll(async () => {
     port: 0,
     async fetch(req) {
       const key = req.headers.get("authorization");
-      sent.push({ key, googleKey: req.headers.get("x-goog-api-key"), body: await req.json() });
+      sent.push({
+        path: new URL(req.url).pathname,
+        key,
+        googleKey: req.headers.get("x-goog-api-key"),
+        body: await req.json(),
+      });
       const events = script.shift() ?? says("NONE");
       return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
         headers: { "content-type": "text/event-stream" },
@@ -103,7 +109,17 @@ beforeAll(async () => {
   server = await startTestServer({
     realModels: true,
     env: { ANTHROPIC_API_KEY: "sk-ant-installation" },
-    modelBaseUrls: { openai: api.url.origin, google: api.url.origin, openrouter: api.url.origin },
+    modelBaseUrls: {
+      openai: api.url.origin,
+      google: api.url.origin,
+      openrouter: api.url.origin,
+      xai: api.url.origin,
+      deepseek: api.url.origin,
+      mistral: api.url.origin,
+      kimi: api.url.origin,
+      inception: api.url.origin,
+      muse: api.url.origin,
+    },
   });
 }, SERVER_TEST_MS);
 afterAll(async () => {
@@ -130,6 +146,12 @@ const KEY_DEFAULT: Record<CredentialProvider, string> = {
   openai: "gpt-6-luna",
   google: "gemini-3.8-flash",
   openrouter: "openai/gpt-6-luna",
+  xai: "grok-4.3",
+  deepseek: "deepseek-flash",
+  mistral: "mistral-small-latest",
+  kimi: "kimi-k2.6",
+  inception: "mercury-2",
+  muse: "muse-ember-1.0",
 };
 
 async function team() {
@@ -782,6 +804,192 @@ describe("the product's own calls", () => {
           expect((await post("@principal hi"))?.status).toBe("done");
         }),
       ).toEqual([own]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("native API providers (xAI, DeepSeek, Mistral, Kimi, Inception, Muse)", () => {
+  const simpleUsage = { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 };
+  const responsesEnded = {
+    type: "response.completed",
+    response: { id: "resp_n", status: "completed", usage: simpleUsage },
+  };
+  const responsesReply = (text: string) => [
+    {
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "message", id: "msg_n", role: "assistant", content: [] },
+    },
+    {
+      type: "response.content_part.added",
+      output_index: 0,
+      content_index: 0,
+      part: { type: "output_text", text: "" },
+    },
+    { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+    {
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { type: "message", id: "msg_n", role: "assistant", content: [{ type: "output_text", text }] },
+    },
+    responsesEnded,
+  ];
+  const responsesTool = (name: string, args: object) => {
+    const item = {
+      type: "function_call",
+      id: "fc_n",
+      call_id: "call_0",
+      name,
+      arguments: JSON.stringify(args),
+    };
+    return [
+      { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+      { type: "response.output_item.done", output_index: 0, item },
+      responsesEnded,
+    ];
+  };
+  const completionsReply = (text: string) => [
+    { id: "chat_n", choices: [{ index: 0, delta: { content: text }, finish_reason: "stop" }] },
+    { id: "chat_n", choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } },
+  ];
+  const completionsTool = (name: string, args: object) => [
+    {
+      id: "chat_n",
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "abc123def",
+                type: "function",
+                function: { name, arguments: JSON.stringify(args) },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    },
+    { id: "chat_n", choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 } },
+  ];
+
+  test(
+    "registers credentials, runs real turns with tools and records exact ledger cost for all 6 providers",
+    async () => {
+      const { client, workspaceId, key, post, support } = await team();
+      const { db } = server.deps;
+      const cases = [
+        {
+          provider: "xai",
+          model: "grok-4.7",
+          path: "/responses",
+          protocol: "responses",
+          costMicros: 2600,
+          priceVersion: `grok-4.7@${PRICE_LIST}`,
+        },
+        {
+          provider: "deepseek",
+          model: "deepseek-flash",
+          path: "/chat/completions",
+          protocol: "completions",
+          costMicros: 210,
+          priceVersion: `deepseek-flash@${PRICE_LIST}`,
+        },
+        {
+          provider: "mistral",
+          model: "mistral-small-latest",
+          path: "/v1/chat/completions",
+          protocol: "completions",
+          costMicros: 210,
+          priceVersion: `mistral-small-latest@${PRICE_LIST}`,
+        },
+        {
+          provider: "kimi",
+          model: "kimi-k2.6",
+          path: "/chat/completions",
+          protocol: "completions",
+          costMicros: 1350,
+          priceVersion: `kimi-k2.6@${PRICE_LIST}`,
+        },
+        {
+          provider: "inception",
+          model: "mercury-2",
+          path: "/chat/completions",
+          protocol: "completions",
+          costMicros: 325,
+          priceVersion: "mercury-2@2026-01-01",
+        },
+        {
+          provider: "muse",
+          model: "muse-ember-1.0",
+          path: "/responses",
+          protocol: "responses",
+          costMicros: 150,
+          priceVersion: "muse-ember-1.0@2026-01-01",
+        },
+      ] as const;
+
+      for (const c of cases) {
+        const credential = await key(c.provider);
+        expect(credential).toMatchObject({ provider: c.provider, revokedAt: null });
+        const offered = (await client.listModels()).models;
+        expect(offered.filter((m) => m.provider === c.provider).map((m) => m.id)).toContain(c.model);
+
+        const agent = await support(`agent-${c.provider}`, {
+          model: c.model,
+          credentialId: credential.id,
+        });
+        sent.length = 0;
+        script =
+          c.protocol === "responses"
+            ? [responsesTool("react", { emoji: "👍" }), responsesReply(`ok ${c.provider}`)]
+            : [completionsTool("react", { emoji: "👍" }), completionsReply(`ok ${c.provider}`)];
+
+        const run = await post(`@principal hello ${c.provider}`);
+        expect([run?.status, run?.errorCode, run?.model]).toEqual(["done", null, c.model]);
+
+        const [reply] = await db
+          .select()
+          .from(messages)
+          .where(and(eq(messages.runId, run?.id ?? ""), eq(messages.authorKind, "agent")));
+        expect(reply?.body).toBe(`ok ${c.provider}`);
+
+        expect(sent.map((s) => [s.path, s.key, s.body.model])).toEqual([
+          [c.path, `Bearer sk-workspace-${c.provider}`, c.model],
+          [c.path, `Bearer sk-workspace-${c.provider}`, c.model],
+        ]);
+        if (c.protocol === "responses") {
+          expect(sent[0]?.body.service_tier).toBeUndefined();
+        }
+
+        const lines = await db
+          .select()
+          .from(usageLines)
+          .where(eq(usageLines.runId, run?.id ?? ""));
+        expect(lines.map((l) => [l.model, l.costMicros, l.keySource, l.priceVersion])).toEqual([
+          [c.model, c.costMicros, "workspace", c.priceVersion],
+          [c.model, c.costMicros, "workspace", c.priceVersion],
+        ]);
+        expect(agent.model).toBe(c.model);
+      }
+
+      // A workspace with Mistral as its primary credential runs product utility calls on mistral-small-latest.
+      const mistralCred = (await client.listCredentials({ workspaceId })).find(
+        (c) => c.provider === "mistral",
+      );
+      if (!mistralCred) throw new Error("missing mistral credential");
+      await client.updateSettings({ workspaceId, body: { primaryCredentialId: mistralCred.id } });
+      expect((await client.listModels()).defaultModel).toBe("mistral-small-latest");
+      sent.length = 0;
+      script = [completionsReply("Answer [1].")];
+      const answer = await client.askSearch({ workspaceId, body: { q: "hello" } });
+      expect(answer.blocks).toEqual([{ text: "Answer [1].", sources: [] }]);
+      expect(sent.map((s) => [s.path, s.key, s.body.model])).toEqual([
+        ["/v1/chat/completions", "Bearer sk-workspace-mistral", "mistral-small-latest"],
+      ]);
     },
     SERVER_TEST_MS,
   );

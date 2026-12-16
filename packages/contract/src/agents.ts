@@ -127,12 +127,28 @@ export interface AgentHarness {
 }
 
 /** Whose API a credential opens, and whose models it runs. */
-export type CredentialProvider = "anthropic" | "openai" | "google" | "openrouter";
+export type CredentialProvider =
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "openrouter"
+  | "xai"
+  | "deepseek"
+  | "mistral"
+  | "kimi"
+  | "inception"
+  | "muse";
 export const CREDENTIAL_PROVIDERS = [
   "anthropic",
   "openai",
   "google",
   "openrouter",
+  "xai",
+  "deepseek",
+  "mistral",
+  "kimi",
+  "inception",
+  "muse",
 ] as const satisfies readonly CredentialProvider[];
 
 export interface Model {

@@ -5,8 +5,8 @@
 // Cache: a 5 min write = 1.25x the input, a 1 h write = 2x; a read = `cacheRead`. Batch: half. Fast mode
 // (Opus 5.5): 2x. US-only inference (`inference_geo: us`): 1.1x.
 //
-// OpenAI, Google and OpenRouter models are priced by the list bundled in `@pydantic/genai-prices`, which also
-// dates its changes. A model in neither has no price, and a call on it is refused (usage.ts).
+// Non-Anthropic models are priced by the list bundled in `@pydantic/genai-prices` when present, or by dated rows
+// in `PRICE_TABLE` above. A model in neither has no price, and a call on it is refused (usage.ts).
 import { calcPrice, type ModelPrice } from "@pydantic/genai-prices";
 import { type DatedPrice, datedPriceBook, type Price, type PriceBook, type TokenPrice } from "../usage";
 
@@ -33,6 +33,10 @@ export const PRICE_TABLE: readonly DatedPrice[] = [
   },
   { model: "claude-sonnet-5-5", from: FIRST, price: { ...tokens(2, 10, 0.1), usGeo: 1.1 } },
   { model: "claude-opus-5-5", from: FIRST, price: { ...tokens(4, 20, 0.2), fast: 2, usGeo: 1.1 } },
+  { model: "mercury-2", from: FIRST, price: tokens(0.25, 0.75, 0.025) },
+  { model: "mercury-2.5", from: FIRST, price: tokens(0.2, 0.75, 0.02) },
+  { model: "mercury-3", from: FIRST, price: tokens(0.2, 0.7, 0.02) },
+  { model: "muse-ember-1.0", from: FIRST, price: tokens(0.1, 0.5, 0.004) },
   // Search embeddings (Voyage): input only. https://www.mongodb.com/docs/voyageai/management/billing/
   { model: "voyage-4", from: FIRST, price: tokens(0.06, 0, 0) },
   // The offline embedder of dev and tests costs nothing.
@@ -41,7 +45,16 @@ export const PRICE_TABLE: readonly DatedPrice[] = [
 
 /** The installed version of the list: goes to the ledger with the model, to recompute a call. */
 export const PRICE_LIST = "genai-prices-0.2.5";
-const LISTED_PROVIDERS = ["openai", "google", "openrouter"];
+const LISTED_PROVIDERS = [
+  "openai",
+  "google",
+  "openrouter",
+  "x-ai",
+  "deepseek",
+  "mistral",
+  "moonshotai",
+  "meta",
+];
 
 /**
  * The list's price in the ledger's shape. Cache tokens with no price of their own are charged as input. Null when the

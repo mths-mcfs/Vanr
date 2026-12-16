@@ -203,14 +203,15 @@ describe("table versioned by date", () => {
     expect(book.at("m", new Date("2026-11-02T00:00:00Z"))?.version).toBe("m@2026-11-01");
   });
 
-  test("every catalog model has a price, and Claude's come from our own table", () => {
+  test("every catalog model has a price, and own-table models come from PRICE_TABLE", () => {
     for (const m of MODELS) {
       const p = PRICES.at(m.id, new Date("2100-01-01T00:00:00Z"));
       expect(p?.input).toBeGreaterThan(0);
       expect(p?.output).toBeGreaterThan(0);
       // The reservation counts the whole prompt as a cache write: it has to be the dearest input.
       expect(p?.cacheWrite5m).toBeGreaterThanOrEqual(p?.input ?? Number.POSITIVE_INFINITY);
-      expect(PRICE_TABLE.some((r) => r.model === m.id)).toBe(m.provider === "anthropic");
+      const ownTable = m.provider === "anthropic" || m.provider === "inception" || m.id === "muse-ember-1.0";
+      expect(PRICE_TABLE.some((r) => r.model === m.id)).toBe(ownTable);
     }
   });
 });
