@@ -27,9 +27,12 @@ import {
   type IssueChange,
   type IssueRow,
   type IssueViewer,
+  lockProjectsShare,
+  ProjectLockRetryError,
   peopleOf,
   publishIssue,
   seesIssue,
+  type UpdateIssueOptions,
   updateIssue,
   visibleIssuesSql,
 } from "./issues";
@@ -113,18 +116,47 @@ type Locked = { opened: SessionRow; saved: IssueRow; brief: Record<string, strin
 export async function startSession(deps: AppDeps, input: SessionInput): Promise<SessionRow | null> {
   const { issue, agent } = input;
   const plan = await planSession(deps, input, issue.columnId);
-  const locked = await deps.db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
-    const [saved] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("no key update");
-    if (!saved) throw notFound("Issue not found");
-    // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
-    if (
-      input.trigger !== "mention" &&
-      (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
-    )
-      return null;
-    return openLocked(tx, deps, plan, saved);
-  });
+  let hintProjectIds: string[] = [];
+  let locked: Locked | null = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [probe] = await deps.db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.id, issue.id), eq(issues.workspaceId, issue.workspaceId)));
+    const lockProjectIds = [
+      ...new Set([
+        ...hintProjectIds,
+        ...(probe?.projectId ? [probe.projectId] : []),
+        ...(issue.projectId ? [issue.projectId] : []),
+      ]),
+    ].sort();
+    try {
+      locked = await deps.db.transaction(async (tx) => {
+        // Canonical lock order: projects (asc id FOR SHARE) -> issue-session -> issues (FOR NO KEY UPDATE).
+        const lockedProjects = await lockProjectsShare(tx, issue.workspaceId, lockProjectIds);
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-session:${issue.id}`}))`);
+        const [saved] = await tx.select().from(issues).where(eq(issues.id, issue.id)).for("no key update");
+        if (!saved) throw notFound("Issue not found");
+        if (saved.projectId !== null && !lockedProjects.has(saved.projectId)) {
+          throw new ProjectLockRetryError([...lockedProjects, saved.projectId]);
+        }
+        // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
+        if (
+          input.trigger !== "mention" &&
+          (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
+        )
+          return null;
+        return openLocked(tx, deps, plan, saved);
+      });
+      break;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError && attempt < 4) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
   return locked ? deliverSession(deps, plan, locked) : null;
 }
 
@@ -138,6 +170,7 @@ export async function updateAndStartSession(
   change: IssueChange,
   author: ActorRef,
   input: Omit<SessionInput, "issue" | "run">,
+  updateOpts?: Omit<UpdateIssueOptions, "within" | "viewer">,
 ): Promise<IssueRow> {
   const targetProjectId = change.projectId !== undefined ? change.projectId : row.projectId;
   let targetColumnId = change.columnId ?? row.columnId;
@@ -165,7 +198,10 @@ export async function updateAndStartSession(
     async (tx, saved, current) => {
       locked = await openLocked(tx, deps, plan, saved, current);
     },
-    input.by ? { viewer: input.by } : undefined,
+    {
+      ...updateOpts,
+      ...(input.by ? { viewer: input.by } : {}),
+    },
   );
   if (locked) await deliverSession(deps, plan, locked);
   return updated;

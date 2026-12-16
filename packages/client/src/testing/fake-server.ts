@@ -1352,7 +1352,12 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       for (const fileId of fileIds) {
         if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
       }
-      const delegate = input.delegate ?? (input.assignee?.type === "agent" ? input.assignee : null);
+      const delegate =
+        input.delegate !== undefined
+          ? input.delegate
+          : input.assignee?.type === "agent"
+            ? input.assignee
+            : null;
       if (delegate !== null && projectId !== null) {
         const proj = state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === projectId);
         if (proj && !projectAllowsAgent(proj)) {

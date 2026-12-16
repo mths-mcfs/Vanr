@@ -828,6 +828,11 @@ export class FakeWork {
     );
   }
 
+  /** Whether an issue with `issueId` exists in `workspaceId` regardless of reader visibility (S21). */
+  issueExists(workspaceId: string, issueId: string): boolean {
+    return this.issues.some((each) => each.workspaceId === workspaceId && each.id === issueId);
+  }
+
   /** Looks up an issue visible to `scope` with its project restriction and audience, for `FakeDebates`. */
   issueForDebate(
     scope: Scope,
@@ -1004,7 +1009,10 @@ export class FakeWork {
       const assignee = params.assignee as T.ActorRef | null | undefined;
       const delegate = params.delegate as T.ActorRef | null | undefined;
       if (assignee?.type === "agent")
-        return { assignee: issue?.assignee ?? null, delegate: delegate ?? assignee };
+        return {
+          assignee: issue?.assignee ?? null,
+          delegate: delegate !== undefined ? delegate : assignee,
+        };
       return {
         assignee: assignee === undefined ? (issue?.assignee ?? null) : assignee,
         delegate: delegate === undefined ? (issue?.delegate ?? null) : delegate,

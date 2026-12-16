@@ -495,24 +495,27 @@ export async function updateProject(
         });
       }
 
-      // S4 (D4): when restricting visibility (to private, or workspace -> sector / sector change), enforce
-      // D4 on existing project tasks and open sessions preserving lock order: projects -> issues -> issue_sessions.
+      // S4/S16/S18 (D4): when restricting visibility (to private, or workspace -> sector / sector change), enforce
+      // D4 on existing project tasks and open sessions preserving canonical lock order:
+      // projects (FOR NO KEY UPDATE) -> board_columns -> issues (asc id FOR UPDATE) -> issue_sessions.
       const restrictedForAgents =
         (current.visibility !== "private" && nextVisibility === "private") ||
         (current.visibility === "workspace" && nextVisibility === "sector") ||
         (nextVisibility === "sector" && current.sectorId !== next.sectorId);
       if (restrictedForAgents) {
-        const projectIssues = await tx
-          .select()
-          .from(issues)
-          .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.projectId, projectId)))
-          .orderBy(asc(issues.id))
-          .for("no key update");
         if (!projectAllowsAgentDelegation(next)) {
           await tx
             .update(boardColumns)
             .set({ agentId: null })
             .where(and(eq(boardColumns.workspaceId, me.workspaceId), eq(boardColumns.projectId, projectId)));
+        }
+        const projectIssues = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.projectId, projectId)))
+          .orderBy(asc(issues.id))
+          .for("update");
+        if (!projectAllowsAgentDelegation(next)) {
           for (const iss of projectIssues) {
             if (iss.delegate !== null || iss.assignee?.type === "agent") {
               await tx
@@ -542,27 +545,34 @@ export async function updateProject(
           }
         } else if (nextVisibility === "sector") {
           for (const iss of projectIssues) {
-            const eff = iss.delegate ?? (iss.assignee?.type === "agent" ? iss.assignee : null);
+            // S16: D4 in work-access.ts grants sector read access strictly via persisted `delegate`, never via
+            // legacy `assignee.type === "agent"`. Only keep sessions for an authorized persisted `delegate`.
+            const storedDelegate = iss.delegate?.type === "agent" ? iss.delegate : null;
             let allowedAgentId: string | null = null;
-            if (eff !== null) {
+            let clearDelegate = false;
+            if (storedDelegate !== null) {
               const ok = await canDelegateToAgent(
                 txDb,
                 { workspaceId: me.workspaceId, projectId: next.id, channelId: iss.channelId },
-                eff.id,
+                storedDelegate.id,
               );
               if (ok) {
-                allowedAgentId = eff.id;
+                allowedAgentId = storedDelegate.id;
               } else {
-                await tx
-                  .update(issues)
-                  .set({
-                    delegate: null,
-                    delegationRev: iss.delegationRev + 1,
-                    ...(iss.assignee?.type === "agent" ? { assignee: null } : {}),
-                    updatedAt: at,
-                  })
-                  .where(eq(issues.id, iss.id));
+                clearDelegate = true;
               }
+            }
+            const clearLegacyAssignee = iss.assignee?.type === "agent" && iss.assignee.id !== allowedAgentId;
+            if (clearDelegate || clearLegacyAssignee) {
+              await tx
+                .update(issues)
+                .set({
+                  ...(clearDelegate ? { delegate: null } : {}),
+                  ...(clearLegacyAssignee ? { assignee: null } : {}),
+                  delegationRev: iss.delegationRev + 1,
+                  updatedAt: at,
+                })
+                .where(eq(issues.id, iss.id));
             }
             await tx
               .update(issueSessions)
@@ -933,8 +943,8 @@ export async function createProjectStatus(
 ): Promise<{ status: ProjectStatus; statuses: ProjectStatus[] }> {
   const viewer = viewerOf(me);
   const { project, createdId, rows } = await deps.db.transaction(async (tx) => {
-    await lockColumns(tx, me.workspaceId);
     const current = await requireLockedProject(tx, viewer, projectId, "share", "manage_statuses");
+    await lockColumns(tx, me.workspaceId);
 
     const cols = await projectStatusesIn(tx, me.workspaceId, projectId);
     const after = input.afterId ? cols.find((x) => x.id === input.afterId) : undefined;
@@ -993,10 +1003,10 @@ export async function updateProjectStatus(
   }
 
   const { project, rows } = await deps.db.transaction(async (tx) => {
-    // Follow global lock order: `issue-board` before `board-columns` whenever issues may be updated.
+    // Canonical lock order: `projects FOR SHARE` -> `issue-board` -> `board-columns` -> `issues`.
+    const current = await requireLockedProject(tx, viewer, projectId, "share", "manage_statuses");
     if (input.stage !== undefined) await lockBoard(tx, me.workspaceId);
     await lockColumns(tx, me.workspaceId);
-    const current = await requireLockedProject(tx, viewer, projectId, "share", "manage_statuses");
 
     if (input.agentId && !projectAllowsAgentDelegation(current)) {
       throw forbidden("Agents cannot be assigned to statuses in a private project");
@@ -1097,9 +1107,9 @@ export async function deleteProjectStatus(
   const viewer = viewerOf(me);
   const at = deps.now();
   const { project, rows } = await deps.db.transaction(async (tx) => {
+    const current = await requireLockedProject(tx, viewer, projectId, "share", "manage_statuses");
     await lockBoard(tx, me.workspaceId);
     await lockColumns(tx, me.workspaceId);
-    const current = await requireLockedProject(tx, viewer, projectId, "share", "manage_statuses");
 
     const cols = await projectStatusesIn(tx, me.workspaceId, projectId);
     const col = cols.find((x) => x.id === statusId);

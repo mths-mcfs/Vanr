@@ -44,6 +44,8 @@ type Host = FilesHost & {
         projectAudience: "workspace" | string[];
       }
     | undefined;
+  /** Whether an issue exists in the workspace regardless of caller visibility, for S21 scope checks. */
+  issueExists?: (workspaceId: string, issueId: string) => boolean;
   /** Channel visibility and member ids, for validating restricted-project debate channels. */
   channelInfo?: (
     workspaceId: string,
@@ -510,13 +512,13 @@ export class FakeDebates {
   }
 
   /** The list's shape: what `toDebate` sends, without the detail's fields. */
-  summary(row: StoredDebate): T.Debate {
+  summary(row: StoredDebate, scope?: Scope): T.Debate {
     const {
       workspaceId: _workspace,
       spent: _spent,
       letters,
       sealed: _sealedPosts,
-      sourceIssueId: _sourceIssueId,
+      sourceIssueId,
       issues: _issues,
       posts: _posts,
       sealedCount: _sealed,
@@ -535,7 +537,19 @@ export class FakeDebates {
     const stallInfo = (
       stall === null ? null : { ...stall, pseudonym: stall.pseudonym ?? null }
     ) as T.Debate["stallInfo"];
-    return { ...debate, stallInfo, anonymous: blind, pseudonyms: blind ? null : letters };
+    // S21: strip `origin.issueSeq` when the referenced source issue is invisible (or missing) for `scope`.
+    let origin = debate.origin;
+    if (
+      scope !== undefined &&
+      origin?.kind === "issue" &&
+      sourceIssueId !== undefined &&
+      sourceIssueId !== null &&
+      this.host.issue(scope.workspaceId, scope.user.id, sourceIssueId) === undefined
+    ) {
+      const { issueSeq: _hiddenSeq, ...restOrigin } = origin;
+      origin = restOrigin;
+    }
+    return { ...debate, origin, stallInfo, anonymous: blind, pseudonyms: blind ? null : letters };
   }
 
   /**
@@ -550,7 +564,7 @@ export class FakeDebates {
         : post,
     );
     return {
-      ...this.summary(row),
+      ...this.summary(row, scope),
       posts,
       issues: row.issues,
       sealedCount: row.sealedCount,
@@ -831,10 +845,19 @@ export class FakeDebates {
           if ([...(text(item.step) ?? "")].length > 500) return invalid("A step of up to 500 characters");
         }
         // The issues live where the debate lives and inherit the origin issue's project/compatible parent.
+        // S21: if the origin issue still exists in the workspace but is inaccessible to the actor, refuse with 403.
         const originIssue =
           row.sourceIssueId !== undefined && row.sourceIssueId !== null
             ? this.host.issue(scope.workspaceId, scope.user.id, row.sourceIssueId)
             : undefined;
+        if (
+          row.sourceIssueId !== undefined &&
+          row.sourceIssueId !== null &&
+          originIssue === undefined &&
+          this.host.issueExists?.(scope.workspaceId, row.sourceIssueId)
+        ) {
+          return fail(403, "forbidden", "You don't have access to the source task's scope");
+        }
         const targetChannelId = row.channelId ?? originIssue?.channelId ?? null;
         const targetProjectId = originIssue?.projectId ?? null;
         const targetParentId =
@@ -887,7 +910,7 @@ export class FakeDebates {
         reply(200, {
           debates: visible(scope)
             .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-            .map((row) => this.summary(row)),
+            .map((row) => this.summary(row, scope)),
         }),
       ),
       getDebate: within((scope, params) => {

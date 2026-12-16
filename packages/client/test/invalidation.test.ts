@@ -202,6 +202,8 @@ describe("invalidation table", () => {
         ["listWorkTags", { workspaceId: "w" }],
         ["listIssues", { workspaceId: "w" }],
         ["listIssueChecklists", { workspaceId: "w" }],
+        ["listIssueSessions", { workspaceId: "w" }],
+        ["listMyIssueSessions", { workspaceId: "w" }],
         ["getIssueBySeq", { workspaceId: "w" }],
       ]);
     }
@@ -229,6 +231,8 @@ describe("invalidation table", () => {
     expect(sectorKeys).toContain("getProject");
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listIssueChecklists");
+    expect(sectorKeys).toContain("listIssueSessions");
+    expect(sectorKeys).toContain("listMyIssueSessions");
   });
 });
 

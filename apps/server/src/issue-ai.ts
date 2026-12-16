@@ -11,7 +11,7 @@ import type {
   IssueSpecInput,
   IssueTriage,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -24,7 +24,7 @@ import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
-import { canDelegateToAgent, seesIssue } from "./work-access";
+import { canDelegateToAgent, requireTaskAccess, seesIssue } from "./work-access";
 
 const { messages, members, users, agents } = schema;
 
@@ -33,10 +33,10 @@ const fence = (s: string) => s.replace(/<(\/?\s*(?:conversation|evidence|issue)\
 const cut = (s: string, n: number) => fence(s.length > n ? `${s.slice(0, n)} …` : s);
 
 /** An active agent of the workspace the person may talk to: the one that does an AI job on an issue. */
-async function consultable(deps: AppDeps, me: WorkspaceMember, agentId: string) {
-  const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
+async function consultable(deps: AppDeps, me: WorkspaceMember, agentId: string, db: Db = deps.db) {
+  const agent = await agentInWorkspace(db, me.workspaceId, agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
-  await requireCanTalk(deps.db, agent, me.userId);
+  await requireCanTalk(db, agent, me.userId);
   return agent;
 }
 
@@ -49,11 +49,12 @@ export async function requireIssueAiAgent(
   me: WorkspaceMember,
   issue: IssueRow,
   agentId: string,
+  db: Db = deps.db,
 ): Promise<void> {
-  await consultable(deps, me, agentId);
+  await consultable(deps, me, agentId, db);
   if (!issue.projectId) return;
   const canDelegate = await canDelegateToAgent(
-    deps.db,
+    db,
     { workspaceId: issue.workspaceId, projectId: issue.projectId, channelId: issue.channelId },
     agentId,
     me.userId,
@@ -61,7 +62,7 @@ export async function requireIssueAiAgent(
   if (!canDelegate) {
     throw forbidden("This agent cannot run AI actions on this project's task");
   }
-  const canSee = await seesIssue(deps.db, issue, {
+  const canSee = await seesIssue(db, issue, {
     workspaceId: issue.workspaceId,
     userId: me.userId,
     agentId,
@@ -69,6 +70,18 @@ export async function requireIssueAiAgent(
   if (!canSee) {
     throw forbidden("This agent is not allowed on this task under project access rules");
   }
+}
+
+/** Re-reads the live issue and revalidates both person edit access and D4 executor access before calling the model. */
+async function revalidateLiveIssueAi(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  issueId: string,
+  agentId: string,
+): Promise<IssueRow> {
+  const { issue: live } = await requireTaskAccess(deps.db, me, issueId, "edit");
+  await requireIssueAiAgent(deps, me, live, agentId);
+  return live;
 }
 
 /** The answer's first JSON object (the model sometimes writes around it). */
@@ -370,6 +383,8 @@ export async function checkCriteria(
       }
       blocks.push(`## Criterion ${c.id}: ${fence(c.text)}\n<evidence>\n${ev.join("\n\n")}\n</evidence>`);
     }
+    // Revalidate live task scope and executor immediately before invoking the model (S15).
+    await revalidateLiveIssueAi(deps, me, issue.id, agentId);
     const { checks } = await callJson(deps, me, agentId, {
       system: CHECK_SYSTEM,
       prompt: [`<issue>#${issue.number} ${fence(issue.title)}</issue>`, ...blocks].join("\n\n"),
@@ -491,6 +506,8 @@ export async function suggestTriage(
     `Agents: ${team.map((a) => `${a.id} (${fence(a.name)}, ${fence(a.role)})`).join(", ") || "(none)"}`,
     `Columns: ${cols.map((c) => `${c.id} (${c.stage}${c.name ? `, ${fence(c.name)}` : ""})`).join(", ")}`,
   ].join("\n");
+  // Revalidate live task scope and executor immediately before invoking the model (S15).
+  await revalidateLiveIssueAi(deps, me, issue.id, agentId);
   const { triage } = await callJson(deps, me, agentId, {
     system: TRIAGE_SYSTEM,
     prompt: `${allowed}\n\n<issue>\n#${issue.number} ${fence(issue.title)}\n\n${cut(issue.description, 8000)}\nLabels: ${issue.labels.map(fence).join(", ") || "(none)"}\n</issue>`,

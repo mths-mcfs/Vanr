@@ -459,5 +459,38 @@ describe("fake server", () => {
         })
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S22: explicit delegate: null overrides legacy agent assignee on create in both private and workspace projects
+    const privExplicitNull = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Private explicit null delegate",
+        projectId: "prj_board",
+        assignee: { type: "agent", id: "agt_1" },
+        delegate: null,
+      },
+    });
+    expect(privExplicitNull.delegate).toBeNull();
+    expect(privExplicitNull.assignee).toBeNull();
+    const wsExplicitNull = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Workspace explicit null delegate",
+        projectId: "prj_firmware",
+        assignee: { type: "agent", id: "agt_1" },
+        delegate: null,
+      },
+    });
+    expect(wsExplicitNull.delegate).toBeNull();
+    expect(wsExplicitNull.assignee).toBeNull();
+    const wsLegacyFallback = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Workspace legacy fallback",
+        projectId: "prj_firmware",
+        assignee: { type: "agent", id: "agt_1" },
+      },
+    });
+    expect(wsLegacyFallback.delegate).toEqual({ type: "agent", id: "agt_1" });
   });
 });

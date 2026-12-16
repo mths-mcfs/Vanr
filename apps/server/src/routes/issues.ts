@@ -39,6 +39,7 @@ import {
   addColumn,
   addComment,
   assertParentScope,
+  ColumnAgentChangedError,
   changeColumn,
   checkParent,
   columnsForBoard,
@@ -354,97 +355,125 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.patch(`${WORKSPACE}/issues/:issueId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const { issue: row, project } = await requireTaskAccess(deps.db, me, param(c, "issueId"), "edit");
+    const issueId = param(c, "issueId");
+    const initial = await requireTaskAccess(deps.db, me, issueId, "edit");
     const input = await readJson(c, updateIssueBody);
     const { delegation: rawDelegation, fields: rawFields, triage: closeTriage, ...rest } = input;
-    if (closeTriage && row.triage?.state !== "pending")
-      throw conflict("issue.triage_closed", "There's no pending suggestion");
     const { assignee, delegate: asked } = splitPeople(input);
-    const targetProjectId = input.projectId !== undefined ? input.projectId : row.projectId;
-    const projectChanged = targetProjectId !== row.projectId;
-    const targetProject = projectChanged
-      ? targetProjectId !== null
-        ? await requireProjectAccess(deps.db, me, targetProjectId, "edit_task")
-        : null
-      : project;
-    if (input.parentId) {
-      const parent = await checkParent(deps.db, me, input.parentId);
-      assertParentScope(parent, { projectId: targetProjectId, channelId: row.channelId });
-    }
-    const targetCols = await columnsForBoard(deps.db, me.workspaceId, targetProjectId);
-    let target = input.columnId ? targetCols.find((x) => x.id === input.columnId) : undefined;
-    if (input.columnId === undefined) {
-      if (projectChanged) {
-        const prevCols = await columnsForBoard(deps.db, me.workspaceId, row.projectId);
-        const prevCol = prevCols.find((x) => x.id === row.columnId);
-        target =
-          targetCols.find((x) => x.stage === (prevCol?.stage ?? "todo")) ??
-          targetCols.find((x) => x.stage === "todo") ??
-          targetCols[0];
-      } else {
-        target = targetCols.find((x) => x.id === row.columnId);
+    const fieldPatch =
+      rawFields !== undefined ? await checkFieldPatch(deps.db, me.workspaceId, rawFields) : undefined;
+    const { assignee: _legacy, delegate: _asked, ...plain } = rest;
+
+    // S19: re-plan if the destination column's auto-delegation agent changes between pre-tx read and `lockColumns`.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { issue: row, project } =
+        attempt === 0 ? initial : await requireTaskAccess(deps.db, me, issueId, "edit");
+      if (closeTriage && row.triage?.state !== "pending")
+        throw conflict("issue.triage_closed", "There's no pending suggestion");
+      const targetProjectId = input.projectId !== undefined ? input.projectId : row.projectId;
+      const projectChanged = targetProjectId !== row.projectId;
+      const targetProject = projectChanged
+        ? targetProjectId !== null
+          ? await requireProjectAccess(deps.db, me, targetProjectId, "edit_task")
+          : null
+        : project;
+      if (input.parentId) {
+        const parent = await checkParent(deps.db, me, input.parentId);
+        assertParentScope(parent, { projectId: targetProjectId, channelId: row.channelId });
+      }
+      const targetCols = await columnsForBoard(deps.db, me.workspaceId, targetProjectId);
+      let target = input.columnId ? targetCols.find((x) => x.id === input.columnId) : undefined;
+      if (input.columnId === undefined) {
+        if (projectChanged) {
+          const prevCols = await columnsForBoard(deps.db, me.workspaceId, row.projectId);
+          const prevCol = prevCols.find((x) => x.id === row.columnId);
+          target =
+            targetCols.find((x) => x.stage === (prevCol?.stage ?? "todo")) ??
+            targetCols.find((x) => x.stage === "todo") ??
+            targetCols[0];
+        } else {
+          target = targetCols.find((x) => x.id === row.columnId);
+        }
+      }
+      if (!target) throw notFound("Column not found");
+      const current = peopleOf(row).delegate;
+      const targetAllowsAgents =
+        targetProject === null || projectAllowsAgentDelegation(targetProject.project);
+      // The column's trigger: entering another open column with an agent delegates to it (including stage-remapped
+      // columns on project move), unless the edit picked another delegate or the destination forbids agents (D4).
+      const fromColumn =
+        asked === undefined &&
+        targetAllowsAgents &&
+        (!targetProject || targetProject.canDelegate) &&
+        target.id !== row.columnId &&
+        target.agentId &&
+        !closedStage(target.stage)
+          ? ({ type: "agent", id: target.agentId } as const)
+          : undefined;
+      const delegate = asked !== undefined ? asked : fromColumn;
+      if (delegate && targetProject && !targetProject.canDelegate) {
+        throw forbidden("You don't have permission to delegate tasks in this project");
+      }
+      const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
+      // Asking again for the agent already delegated starts its session if it has none open.
+      const agent =
+        delegate && (changesAgent || fromColumn || asked !== undefined)
+          ? await checkDelegate(deps, me, delegate.id, {
+              channelId: row.channelId,
+              projectId: targetProjectId,
+            })
+          : null;
+      // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
+      if (agent && closedStage(target.stage)) throw closedForAgent();
+      const change: IssueChange = {
+        ...plain,
+        ...(assignee !== undefined ? { assignee } : {}),
+        ...(delegate !== undefined ? { delegate } : {}),
+        ...(rawDelegation !== undefined ? { delegation: cleanDelegation(rawDelegation) } : {}),
+        ...(fieldPatch !== undefined ? { fieldPatch } : {}),
+      };
+      if (closeTriage && row.triage) change.triage = { ...row.triage, state: closeTriage };
+      // Delegated with no assignee: whoever delegated becomes the assignee.
+      if (agent && !peopleOf(row).assignee && change.assignee === undefined) change.assignee = me$(me);
+      // An issue from before the delegate keeps its agent in the assignee's place: taking the delegate off takes
+      // that agent off too, or it would read as the delegate again.
+      if (delegate === null && change.assignee === undefined && row.assignee?.type === "agent")
+        change.assignee = null;
+      const expectedColumnAgentId =
+        asked === undefined && (projectChanged || input.columnId !== undefined)
+          ? (fromColumn?.id ?? null)
+          : undefined;
+      try {
+        // A delegation commits with its session, in the edit's transaction: refused there (closed), nothing is saved.
+        // The same agent already working on it (moved to the column again) keeps its session.
+        const updated = agent
+          ? await updateAndStartSession(
+              deps,
+              row,
+              change,
+              me$(me),
+              {
+                agent,
+                trigger: asked !== undefined ? "assign" : "column",
+                by: me,
+                keepOpen: !changesAgent,
+              },
+              { expectedColumnAgentId },
+            )
+          : await updateIssue(deps, row, change, me$(me), undefined, {
+              viewer: me,
+              expectedColumnAgentId,
+            });
+        // Ending the old sessions happens under the issue's lock: an edit that lost a race to a newer delegation ends
+        // nothing of it.
+        if (delegate === null) await endSessionsIfUndelegated(deps, updated);
+        return reply(c, me, updated);
+      } catch (err) {
+        if (err instanceof ColumnAgentChangedError && attempt < 3) continue;
+        throw err;
       }
     }
-    if (!target) throw notFound("Column not found");
-    const current = peopleOf(row).delegate;
-    const targetAllowsAgents = targetProject === null || projectAllowsAgentDelegation(targetProject.project);
-    // The column's trigger: entering another open column with an agent delegates to it (including stage-remapped
-    // columns on project move), unless the edit picked another delegate or the destination forbids agents (D4).
-    const fromColumn =
-      asked === undefined &&
-      targetAllowsAgents &&
-      target.id !== row.columnId &&
-      target.agentId &&
-      !closedStage(target.stage)
-        ? ({ type: "agent", id: target.agentId } as const)
-        : undefined;
-    const delegate = asked !== undefined ? asked : fromColumn;
-    if (delegate && targetProject && !targetProject.canDelegate) {
-      throw forbidden("You don't have permission to delegate tasks in this project");
-    }
-    const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
-    // Asking again for the agent already delegated starts its session if it has none open.
-    const agent =
-      delegate && (changesAgent || fromColumn || asked !== undefined)
-        ? await checkDelegate(deps, me, delegate.id, {
-            channelId: row.channelId,
-            projectId: targetProjectId,
-          })
-        : null;
-    // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
-    if (agent && closedStage(target.stage)) throw closedForAgent();
-    const { assignee: _legacy, delegate: _asked, ...plain } = rest;
-    const change: IssueChange = {
-      ...plain,
-      // When a project move's remapped column triggered delegation, pin that columnId so the saved row matches.
-      ...(fromColumn && input.columnId === undefined ? { columnId: target.id } : {}),
-      ...(assignee !== undefined ? { assignee } : {}),
-      ...(delegate !== undefined ? { delegate } : {}),
-      ...(rawDelegation !== undefined ? { delegation: cleanDelegation(rawDelegation) } : {}),
-    };
-    if (closeTriage && row.triage) change.triage = { ...row.triage, state: closeTriage };
-    // Delegated with no assignee: whoever delegated becomes the assignee.
-    if (agent && !peopleOf(row).assignee && change.assignee === undefined) change.assignee = me$(me);
-    // An issue from before the delegate keeps its agent in the assignee's place: taking the delegate off takes
-    // that agent off too, or it would read as the delegate again.
-    if (delegate === null && change.assignee === undefined && row.assignee?.type === "agent")
-      change.assignee = null;
-    if (rawFields !== undefined)
-      change.fieldPatch = await checkFieldPatch(deps.db, me.workspaceId, rawFields);
-    // A delegation commits with its session, in the edit's transaction: refused there (closed), nothing is saved.
-    // The same agent already working on it (moved to the column again) keeps its session.
-    const updated = agent
-      ? await updateAndStartSession(deps, row, change, me$(me), {
-          agent,
-          trigger: asked !== undefined ? "assign" : "column",
-          by: me,
-          keepOpen: !changesAgent,
-        })
-      : await updateIssue(deps, row, change, me$(me), undefined, { viewer: me });
-    // Ending the old sessions happens under the issue's lock: an edit that lost a race to a newer delegation ends
-    // nothing of it.
-    if (delegate === null) await endSessionsIfUndelegated(deps, updated);
-    return reply(c, me, updated);
+    throw conflict("issue.column_changed", "The destination column changed concurrently; try again");
   });
 
   app.put(`${WORKSPACE}/issues/:issueId/criteria/:criterionId`, async (c) => {

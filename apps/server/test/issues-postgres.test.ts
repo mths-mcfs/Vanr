@@ -21,7 +21,9 @@ import { HttpError } from "../src/http";
 import { addColumn, columnsOf, createIssue, setCriterion, updateIssue } from "../src/issues";
 import { applyConsolidation, normalizeItems } from "../src/memory-consolidation";
 import { approveReview, queueMemoryReview } from "../src/memory-reviews";
+import { createProject, updateProject } from "../src/projects";
 import { saveSkill } from "../src/routes/skills";
+import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, gate, instrumented, outcome, sqlText, WAIT_MS } from "./lock-double";
@@ -541,6 +543,396 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const want = { a: "applied", b: "memory_consolidation.closed", merged: 1 };
       outcome("consolidation-apply", got, want);
       expect(got).toEqual(want);
+    });
+  }, 60_000);
+
+  test("restricting a project and reindexing its issue concurrently finish without deadlock", async () => {
+    await withServer("prj_reindex", async (server, admin, { workspaceId, userId }) => {
+      const { db } = server.deps;
+      const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
+      const by = { type: "person" as const, id: userId };
+
+      const waitForLockOrDone = async (pids: Set<number>, isDone: () => boolean, label: string) => {
+        const deadline = Date.now() + WAIT_MS;
+        while (!isDone()) {
+          const list = [...pids];
+          if (list.length > 0) {
+            const rows = await admin<{ wait_event_type: string | null }[]>`
+              select wait_event_type from pg_stat_activity where pid = any(${admin.array(list)}::int[])`;
+            if (rows.some((r) => r.wait_event_type === "Lock")) return;
+          }
+          if (Date.now() > deadline) throw new Error(`${label} neither finished nor waited on a lock`);
+          await Bun.sleep(25);
+        }
+      };
+
+      // Interleaving 1: updateProject holds projects FOR NO KEY UPDATE; concurrent reindex waits on projects FOR SHARE.
+      const { project: p1 } = await createProject(server.deps, me, {
+        name: "Reindex race 1",
+        visibility: "workspace",
+      });
+      const iss1 = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p1.id,
+        title: "Secret alpha",
+        author: by,
+        viewer: me,
+      });
+      await reindex(server.deps, { kind: "issue", id: iss1.id });
+      const held1 = gate();
+      const release1 = gate();
+      const pending1: Promise<unknown>[] = [];
+      try {
+        const restricting = updateProject(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "projects"',
+              run: async () => {
+                held1.open();
+                await release1.opened;
+              },
+            },
+          }),
+          me,
+          p1.id,
+          { visibility: "private" },
+        );
+        pending1.push(restricting);
+        await held1.opened;
+        const pids = new Set<number>();
+        let done = false;
+        const reindexing = reindex(withDb(server.deps, { pids }), { kind: "issue", id: iss1.id }).finally(
+          () => {
+            done = true;
+          },
+        );
+        pending1.push(reindexing);
+        await waitForLockOrDone(pids, () => done, "reindex");
+        release1.open();
+        await Promise.all([restricting, reindexing]);
+        const chunks = await db
+          .select()
+          .from(schema.searchChunks)
+          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, iss1.id)));
+        expect(chunks).toHaveLength(0);
+      } finally {
+        release1.open();
+        await Promise.allSettled(pending1);
+      }
+
+      // Interleaving 2: reindex holds projects FOR SHARE then issues FOR SHARE; concurrent updateProject waits on projects.
+      const { project: p2 } = await createProject(server.deps, me, {
+        name: "Reindex race 2",
+        visibility: "workspace",
+      });
+      const iss2 = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p2.id,
+        title: "Secret beta",
+        author: by,
+        viewer: me,
+      });
+      const held2 = gate();
+      const release2 = gate();
+      const pending2: Promise<unknown>[] = [];
+      try {
+        const reindexing = reindex(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                held2.open();
+                await release2.opened;
+              },
+            },
+          }),
+          { kind: "issue", id: iss2.id },
+        );
+        pending2.push(reindexing);
+        await held2.opened;
+        const pids = new Set<number>();
+        let done = false;
+        const restricting = updateProject(withDb(server.deps, { pids }), me, p2.id, {
+          visibility: "private",
+        }).finally(() => {
+          done = true;
+        });
+        pending2.push(restricting);
+        await waitForLockOrDone(pids, () => done, "updateProject");
+        release2.open();
+        await Promise.all([reindexing, restricting]);
+        const chunks = await db
+          .select()
+          .from(schema.searchChunks)
+          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, iss2.id)));
+        expect(chunks).toHaveLength(0);
+      } finally {
+        release2.open();
+        await Promise.allSettled(pending2);
+      }
+    });
+  }, 60_000);
+
+  test("restricting a project to private serializes with concurrent delegated task creation and transfer", async () => {
+    await withServer("prj_priv_d4", async (server, admin, { workspaceId, userId }) => {
+      const { db } = server.deps;
+      const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
+      const by = { type: "person" as const, id: userId };
+      const agent = await swapPrincipal(db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Lia",
+        handle: "lia",
+        model: "claude-haiku-5-5",
+        ownerUserId: userId,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      if (!agent) throw new Error("no agent");
+
+      const { project: srcProj } = await createProject(server.deps, me, {
+        name: "Source workspace",
+        visibility: "workspace",
+      });
+      const waitForLockOrDone = async (pids: Set<number>, isDone: () => boolean, label: string) => {
+        const deadline = Date.now() + WAIT_MS;
+        while (!isDone()) {
+          const list = [...pids];
+          if (list.length > 0) {
+            const rows = await admin<{ wait_event_type: string | null }[]>`
+              select wait_event_type from pg_stat_activity where pid = any(${admin.array(list)}::int[])`;
+            if (rows.some((r) => r.wait_event_type === "Lock")) return;
+          }
+          if (Date.now() > deadline) throw new Error(`${label} neither finished nor waited on a lock`);
+          await Bun.sleep(25);
+        }
+      };
+
+      // Order 1: updateProject commits private first while delegated transfer + delegated create wait on projects lock.
+      const { project: dst1 } = await createProject(server.deps, me, {
+        name: "Dest order 1",
+        visibility: "workspace",
+      });
+      const task1 = await createIssue(server.deps, {
+        workspaceId,
+        projectId: srcProj.id,
+        title: "Delegated transfer 1",
+        delegate: { type: "agent", id: agent.id },
+        author: by,
+        viewer: me,
+      });
+      const at = server.deps.now();
+      await db.insert(schema.issueSessions).values({
+        id: newId("ises"),
+        workspaceId,
+        issueId: task1.id,
+        agentId: agent.id,
+        state: "active",
+        trigger: "assign",
+        requestedBy: userId,
+        createdAt: at,
+        updatedAt: at,
+      });
+      const held1 = gate();
+      const release1 = gate();
+      const pending1: Promise<unknown>[] = [];
+      try {
+        const restricting = updateProject(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "projects"',
+              run: async () => {
+                held1.open();
+                await release1.opened;
+              },
+            },
+          }),
+          me,
+          dst1.id,
+          { visibility: "private" },
+        );
+        pending1.push(restricting);
+        await held1.opened;
+
+        const movePids = new Set<number>();
+        let moveDone = false;
+        const moving = updateIssue(
+          withDb(server.deps, { pids: movePids }),
+          task1,
+          { projectId: dst1.id },
+          by,
+          undefined,
+          { viewer: me },
+        ).finally(() => {
+          moveDone = true;
+        });
+        const createPids = new Set<number>();
+        let createDone = false;
+        const creating = createIssue(withDb(server.deps, { pids: createPids }), {
+          workspaceId,
+          projectId: dst1.id,
+          title: "Explicit delegate race",
+          delegate: { type: "agent", id: agent.id },
+          author: by,
+          viewer: me,
+        })
+          .then(
+            () => "ok",
+            (err: unknown) => {
+              if (err instanceof HttpError) return err.status;
+              throw err;
+            },
+          )
+          .finally(() => {
+            createDone = true;
+          });
+        pending1.push(moving, creating);
+        await waitForLockOrDone(movePids, () => moveDone, "updateIssue");
+        await waitForLockOrDone(createPids, () => createDone, "createIssue");
+        release1.open();
+        const [, moved, createdStatus] = await Promise.all([restricting, moving, creating]);
+        expect(createdStatus).toBe(403);
+        expect(moved.projectId).toBe(dst1.id);
+        expect(moved.delegate).toBeNull();
+        const sess1 = await db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, task1.id));
+        expect(sess1.map((s) => s.state)).toEqual(["canceled"]);
+      } finally {
+        release1.open();
+        await Promise.allSettled(pending1);
+      }
+
+      // Order 2a: delegated transfer acquires projects FOR SHARE first, updateProject waits then cleans up the moved task.
+      const { project: dst2 } = await createProject(server.deps, me, {
+        name: "Dest order 2a",
+        visibility: "workspace",
+      });
+      const task2 = await createIssue(server.deps, {
+        workspaceId,
+        projectId: srcProj.id,
+        title: "Delegated transfer 2",
+        delegate: { type: "agent", id: agent.id },
+        author: by,
+        viewer: me,
+      });
+      await db.insert(schema.issueSessions).values({
+        id: newId("ises"),
+        workspaceId,
+        issueId: task2.id,
+        agentId: agent.id,
+        state: "active",
+        trigger: "assign",
+        requestedBy: userId,
+        createdAt: at,
+        updatedAt: at,
+      });
+      const held2 = gate();
+      const release2 = gate();
+      const pending2: Promise<unknown>[] = [];
+      try {
+        const moving = updateIssue(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "projects"',
+              run: async () => {
+                held2.open();
+                await release2.opened;
+              },
+            },
+          }),
+          task2,
+          { projectId: dst2.id },
+          by,
+          undefined,
+          { viewer: me },
+        );
+        pending2.push(moving);
+        await held2.opened;
+
+        const restrictPids = new Set<number>();
+        let restrictDone = false;
+        const restricting = updateProject(withDb(server.deps, { pids: restrictPids }), me, dst2.id, {
+          visibility: "private",
+        }).finally(() => {
+          restrictDone = true;
+        });
+        pending2.push(restricting);
+        await waitForLockOrDone(restrictPids, () => restrictDone, "updateProject after transfer");
+        release2.open();
+        await Promise.all([moving, restricting]);
+        const [finalTask2] = await db.select().from(schema.issues).where(eq(schema.issues.id, task2.id));
+        expect(finalTask2?.projectId).toBe(dst2.id);
+        expect(finalTask2?.delegate).toBeNull();
+        const sess2 = await db
+          .select()
+          .from(schema.issueSessions)
+          .where(eq(schema.issueSessions.issueId, task2.id));
+        expect(sess2.map((s) => s.state)).toEqual(["canceled"]);
+      } finally {
+        release2.open();
+        await Promise.allSettled(pending2);
+      }
+
+      // Order 2b: delegated create acquires projects FOR SHARE first, updateProject waits then cleans up the created task.
+      const { project: dst3 } = await createProject(server.deps, me, {
+        name: "Dest order 2b",
+        visibility: "workspace",
+      });
+      const held3 = gate();
+      const release3 = gate();
+      const pending3: Promise<unknown>[] = [];
+      try {
+        const creating = createIssue(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "projects"',
+              run: async () => {
+                held3.open();
+                await release3.opened;
+              },
+            },
+          }),
+          {
+            workspaceId,
+            projectId: dst3.id,
+            title: "Delegated create 3",
+            delegate: { type: "agent", id: agent.id },
+            author: by,
+            viewer: me,
+          },
+        );
+        pending3.push(creating);
+        await held3.opened;
+
+        const restrictPids = new Set<number>();
+        let restrictDone = false;
+        const restricting = updateProject(withDb(server.deps, { pids: restrictPids }), me, dst3.id, {
+          visibility: "private",
+        }).finally(() => {
+          restrictDone = true;
+        });
+        pending3.push(restricting);
+        await waitForLockOrDone(restrictPids, () => restrictDone, "updateProject after create");
+        release3.open();
+        const [created3] = await Promise.all([creating, restricting]);
+        const [finalTask3] = await db.select().from(schema.issues).where(eq(schema.issues.id, created3.id));
+        expect(finalTask3?.projectId).toBe(dst3.id);
+        expect(finalTask3?.delegate).toBeNull();
+      } finally {
+        release3.open();
+        await Promise.allSettled(pending3);
+      }
     });
   }, 60_000);
 });

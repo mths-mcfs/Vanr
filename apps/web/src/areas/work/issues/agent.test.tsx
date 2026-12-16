@@ -1129,5 +1129,59 @@ describe("the fake server's rules for issues", () => {
       issues: { title: string }[];
     };
     expect(listed.issues.map((i) => i.title)).toEqual(["B", "C", "A"]);
+
+    // S21: after source task's project turns private, outsiders lose origin.issueSeq and createDebateIssue returns 403
+    const openProj = (await post("usr_ana", "/projects", { name: "Will restrict", visibility: "workspace" }))
+      .body as { project: { id: string } };
+    const srcTask = (
+      await post("usr_iris", "/issues", { title: "Source for debate", projectId: openProj.project.id })
+    ).body as { id: string; number: number };
+    const irisDebate = (
+      await post("usr_iris", "/debates", {
+        title: "Open debate before restriction",
+        goal: "Decide plan",
+        agentIds: ["agt_scout"],
+        sourceIssueId: srcTask.id,
+      })
+    ).body as { id: string; origin: { kind: string; issueSeq?: number } | null };
+    expect(irisDebate.origin?.issueSeq).toBe(srcTask.number);
+    expect(
+      (await post("usr_ana", `/projects/${openProj.project.id}`, { visibility: "private" }, "PATCH")).status,
+    ).toBe(200);
+    const irisDetail = (await post("usr_iris", `/debates/${irisDebate.id}`, undefined, "GET")).body as {
+      origin: { kind: string; issueSeq?: number } | null;
+    };
+    expect(irisDetail.origin).toEqual({ kind: "issue" });
+    const irisList = (await post("usr_iris", "/debates", undefined, "GET")).body as {
+      debates: { id: string; origin: { kind: string; issueSeq?: number } | null }[];
+    };
+    expect(irisList.debates.find((d) => d.id === irisDebate.id)?.origin).toEqual({ kind: "issue" });
+    const anaDetail = (await post("usr_ana", `/debates/${irisDebate.id}`, undefined, "GET")).body as {
+      origin: { kind: string; issueSeq?: number } | null;
+    };
+    expect(anaDetail.origin?.issueSeq).toBe(srcTask.number);
+    const blockedConvert = await post("usr_iris", `/debates/${irisDebate.id}/issues`, {
+      items: [{ title: "Should fail 403" }],
+    });
+    expect(blockedConvert.status).toBe(403);
+
+    // S22: explicit delegate: null overrides legacy agent assignee on create in both private and workspace projects
+    const privNoDel = await post("usr_ana", "/issues", {
+      title: "Private explicit null delegate",
+      projectId: "prj_roadmap",
+      assignee: { type: "agent", id: "agt_scout" },
+      delegate: null,
+    });
+    expect(privNoDel.status).toBe(201);
+    expect((privNoDel.body as { delegate: unknown; assignee: unknown }).delegate).toBeNull();
+    expect((privNoDel.body as { delegate: unknown; assignee: unknown }).assignee).toBeNull();
+    const wsNoDel = await post("usr_ana", "/issues", {
+      title: "Workspace explicit null delegate",
+      projectId: "prj_catalogue",
+      assignee: { type: "agent", id: "agt_scout" },
+      delegate: null,
+    });
+    expect(wsNoDel.status).toBe(201);
+    expect((wsNoDel.body as { delegate: unknown; assignee: unknown }).delegate).toBeNull();
   });
 });

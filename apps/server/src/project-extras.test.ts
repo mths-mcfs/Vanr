@@ -15,13 +15,14 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
+import { sqlText, wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { createFile } from "./drive";
-import { columnsOf, issueById, updateIssueTx } from "./issues";
+import { columnsOf, issueById, seesIssue, updateIssueTx } from "./issues";
 import type { RunningServer } from "./server";
 
-const { sectors, sectorMembers, issueSessions } = schema;
+const { sectors, sectorMembers, issueSessions, issueTimeline } = schema;
 
 let server: RunningServer;
 let owner: Person;
@@ -1249,5 +1250,419 @@ describe("Round 1 review hardening (S2-S7)", () => {
       .from(issueSessions)
       .where(eq(issueSessions.issueId, task.id));
     expect(sessions.some((s) => s.agentId === agentId && s.trigger === "column")).toBe(true);
+  });
+});
+
+describe("Round 2 review hardening (S15, S16, S19)", () => {
+  test("S15: triage and criteria/check revalidate live scope before runtime.complete and under lock on write", async () => {
+    const origComplete = server.deps.runtime.complete;
+    const origDb = server.deps.db;
+    let modelCalls = 0;
+
+    // 1a. Triage: task moves to private project during labels query (before runtime.complete) -> 403, 0 model calls.
+    const triageBeforeTask = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", { title: "Race before triage model", projectId: wsProj.project.id }),
+      ),
+    );
+    let movedOnLabels = false;
+    server.deps.runtime.complete = async () => {
+      modelCalls += 1;
+      return {
+        ok: true,
+        text: JSON.stringify({ triage: { priority: "high", reason: "Should not run" } }),
+        runId: newId("run"),
+      };
+    };
+    server.deps.db = new Proxy(origDb, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "execute") return typeof value === "function" ? value.bind(target) : value;
+        return async (query: unknown, ...rest: unknown[]) => {
+          const text = sqlText(query);
+          const result = await (value as (...a: unknown[]) => Promise<unknown>).call(target, query, ...rest);
+          if (!movedOnLabels && text.includes("jsonb_array_elements_text")) {
+            movedOnLabels = true;
+            server.deps.db = origDb;
+            await api(
+              ana,
+              `/issues/${triageBeforeTask.id}`,
+              jsonInit("PATCH", { projectId: privProj.project.id }),
+            );
+          }
+          return result;
+        };
+      },
+    });
+    try {
+      const res = await api(ana, `/issues/${triageBeforeTask.id}/triage`, jsonInit("POST", { agentId }));
+      expect(res.status).toBe(403);
+      expect(movedOnLabels).toBe(true);
+      expect(modelCalls).toBe(0);
+      const [row] = await origDb
+        .select()
+        .from(schema.issues)
+        .where(eq(schema.issues.id, triageBeforeTask.id));
+      expect(row?.triage).toBeNull();
+    } finally {
+      server.deps.db = origDb;
+      server.deps.runtime.complete = origComplete;
+    }
+
+    // 1b. Criteria check: task moves to private project while loading screenshot (before runtime.complete) -> 403, 0 model calls.
+    const { row: imgFile } = await createFile(server.deps, {
+      workspaceId,
+      title: "Proof",
+      content: { kind: "document", markdown: "proof" },
+      author: { type: "person", id: ana.user.id },
+    });
+    const critBeforeTask = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Race before criteria model",
+          projectId: wsProj.project.id,
+          criteria: ["Ship cleanly"],
+        }),
+      ),
+    );
+    const critBeforeId = must(critBeforeTask.criteria[0], "criterion").id;
+    expect(
+      (
+        await api(
+          ana,
+          `/issues/${critBeforeTask.id}/criteria/${critBeforeId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "image", text: "Shot", fileId: imgFile.id }] }),
+        )
+      ).status,
+    ).toBe(200);
+    let movedOnScreenshot = false;
+    modelCalls = 0;
+    server.deps.runtime.complete = async () => {
+      modelCalls += 1;
+      return {
+        ok: true,
+        text: JSON.stringify({ checks: [{ id: critBeforeId, passes: true, reason: "Should not run" }] }),
+        runId: newId("run"),
+      };
+    };
+    server.deps.db = new Proxy(origDb, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "select") return typeof value === "function" ? value.bind(target) : value;
+        return (...args: unknown[]) =>
+          wrapQuery((value as (...a: unknown[]) => unknown).apply(target, args), async (query) => {
+            if (!movedOnScreenshot && query?.toSQL?.().sql?.includes('from "file_versions"')) {
+              movedOnScreenshot = true;
+              server.deps.db = origDb;
+              await api(
+                ana,
+                `/issues/${critBeforeTask.id}`,
+                jsonInit("PATCH", { projectId: privProj.project.id }),
+              );
+            }
+          });
+      },
+    });
+    try {
+      const res = await api(
+        ana,
+        `/issues/${critBeforeTask.id}/criteria/check`,
+        jsonInit("POST", { agentId }),
+      );
+      expect(res.status).toBe(403);
+      expect(movedOnScreenshot).toBe(true);
+      expect(modelCalls).toBe(0);
+      const events = await origDb
+        .select()
+        .from(issueTimeline)
+        .where(eq(issueTimeline.issueId, critBeforeTask.id));
+      expect(events.some((e) => e.event === "criteria_checked")).toBe(false);
+    } finally {
+      server.deps.db = origDb;
+      server.deps.runtime.complete = origComplete;
+    }
+
+    // 2. Both triage and criteria/check: task moves to private project DURING runtime.complete -> 403, nothing saved, no criteria_checked.
+    const triageDuring = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", { title: "Move during triage", projectId: wsProj.project.id }),
+      ),
+    );
+    const critDuring = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Move during criteria",
+          projectId: wsProj.project.id,
+          criteria: ["Passes tests"],
+        }),
+      ),
+    );
+    const critDuringId = must(critDuring.criteria[0], "criterion").id;
+    expect(
+      (
+        await api(
+          ana,
+          `/issues/${critDuring.id}/criteria/${critDuringId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "test", text: "all green" }] }),
+        )
+      ).status,
+    ).toBe(200);
+    server.deps.runtime.complete = async (req) => {
+      if (req.what?.startsWith("triage")) {
+        await api(ana, `/issues/${triageDuring.id}`, jsonInit("PATCH", { projectId: privProj.project.id }));
+        return {
+          ok: true,
+          text: JSON.stringify({ triage: { priority: "urgent", reason: "Must be discarded" } }),
+          runId: newId("run"),
+        };
+      }
+      await api(ana, `/issues/${critDuring.id}`, jsonInit("PATCH", { projectId: privProj.project.id }));
+      return {
+        ok: true,
+        text: JSON.stringify({ checks: [{ id: critDuringId, passes: true, reason: "Must be discarded" }] }),
+        runId: newId("run"),
+      };
+    };
+    try {
+      const triageRes = await api(ana, `/issues/${triageDuring.id}/triage`, jsonInit("POST", { agentId }));
+      expect(triageRes.status).toBe(403);
+      const [triageRow] = await origDb
+        .select()
+        .from(schema.issues)
+        .where(eq(schema.issues.id, triageDuring.id));
+      expect(triageRow?.triage).toBeNull();
+
+      const critRes = await api(
+        ana,
+        `/issues/${critDuring.id}/criteria/check`,
+        jsonInit("POST", { agentId }),
+      );
+      expect(critRes.status).toBe(403);
+      const [critRow] = await origDb.select().from(schema.issues).where(eq(schema.issues.id, critDuring.id));
+      expect(critRow?.criteria[0]?.done).toBe(false);
+      expect(critRow?.criteria[0]?.check).toBeUndefined();
+      const events = await origDb
+        .select()
+        .from(issueTimeline)
+        .where(eq(issueTimeline.issueId, critDuring.id));
+      expect(events.some((e) => e.event === "criteria_checked")).toBe(false);
+    } finally {
+      server.deps.runtime.complete = origComplete;
+    }
+  });
+
+  test("S16: legacy agent assignee with delegate null cancels mention sessions on sector move and project restriction", async () => {
+    const secProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Sector S16 dest", sectorId: activeSectorId, visibility: "sector" }),
+      ),
+    );
+    const at = server.deps.now();
+
+    // Case 1: task with legacy assignee={type:"agent"} + delegate=null + active mention session -> moved into sector project.
+    const movedTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", { title: "Legacy agent moved to sector", projectId: wsProj.project.id }),
+      ),
+    );
+    await server.deps.db
+      .update(schema.issues)
+      .set({ assignee: { type: "agent", id: agentId }, delegate: null })
+      .where(eq(schema.issues.id, movedTask.id));
+    await server.deps.db.insert(issueSessions).values({
+      id: newId("ises"),
+      workspaceId,
+      issueId: movedTask.id,
+      agentId,
+      state: "active",
+      trigger: "mention",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (await api(owner, `/issues/${movedTask.id}`, jsonInit("PATCH", { projectId: secProj.project.id })))
+        .status,
+    ).toBe(200);
+    const [movedRow] = await server.deps.db
+      .select()
+      .from(schema.issues)
+      .where(eq(schema.issues.id, movedTask.id));
+    expect(movedRow?.delegate).toBeNull();
+    expect(movedRow?.assignee).toBeNull();
+    expect(await seesIssue(server.deps.db, must(movedRow, "movedRow"), { workspaceId, agentId })).toBe(false);
+    const movedSessions = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, movedTask.id));
+    expect(movedSessions.map((s) => s.state)).toEqual(["canceled"]);
+
+    // Case 2: workspace project restricted to sector with legacy agent assignee + delegate=null + active mention session.
+    const restrictingProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", {
+          name: "Sector S16 restrict",
+          sectorId: activeSectorId,
+          visibility: "workspace",
+        }),
+      ),
+    );
+    const restrictedTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "Legacy agent in restricted project",
+          projectId: restrictingProj.project.id,
+        }),
+      ),
+    );
+    await server.deps.db
+      .update(schema.issues)
+      .set({ assignee: { type: "agent", id: agentId }, delegate: null })
+      .where(eq(schema.issues.id, restrictedTask.id));
+    await server.deps.db.insert(issueSessions).values({
+      id: newId("ises"),
+      workspaceId,
+      issueId: restrictedTask.id,
+      agentId,
+      state: "active",
+      trigger: "mention",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (
+        await api(
+          owner,
+          `/projects/${restrictingProj.project.id}`,
+          jsonInit("PATCH", { visibility: "sector", sectorId: activeSectorId }),
+        )
+      ).status,
+    ).toBe(200);
+    const [restrictedRow] = await server.deps.db
+      .select()
+      .from(schema.issues)
+      .where(eq(schema.issues.id, restrictedTask.id));
+    expect(restrictedRow?.delegate).toBeNull();
+    expect(restrictedRow?.assignee).toBeNull();
+    expect(
+      await seesIssue(server.deps.db, must(restrictedRow, "restrictedRow"), { workspaceId, agentId }),
+    ).toBe(false);
+    const restrictedSessions = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, restrictedTask.id));
+    expect(restrictedSessions.map((s) => s.state)).toEqual(["canceled"]);
+  });
+
+  test("S19: PATCH { projectId } re-plans column auto-delegation when destination status agent changes before lock", async () => {
+    const destProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S19 race dest", visibility: "workspace" })),
+    );
+    const destTodo = statusOf(destProj.statuses, "todo");
+    const origDb = server.deps.db;
+
+    const pauseBeforeFirstUpdateIssueTx = (onPaused: () => Promise<void>) => {
+      let intercepted = false;
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+          return async (fn: unknown, ...rest: unknown[]) => {
+            if (!intercepted && String(fn).includes("updateIssueTx")) {
+              intercepted = true;
+              // Restore DB before running the concurrent HTTP status update so it commits normally.
+              server.deps.db = origDb;
+              await onPaused();
+            }
+            return (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+          };
+        },
+      });
+    };
+
+    // Sub-case 1: destination todo has agent -> removed via HTTP right before updateIssueTx -> no delegate, no session.
+    expect(
+      (
+        await api(
+          owner,
+          `/projects/${destProj.project.id}/statuses/${destTodo.id}`,
+          jsonInit("PATCH", { agentId }),
+        )
+      ).status,
+    ).toBe(200);
+    const taskRemove = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "S19 remove agent race" })),
+    );
+    pauseBeforeFirstUpdateIssueTx(async () => {
+      const clearRes = await api(
+        owner,
+        `/projects/${destProj.project.id}/statuses/${destTodo.id}`,
+        jsonInit("PATCH", { agentId: null }),
+      );
+      expect(clearRes.status).toBe(200);
+    });
+    try {
+      const res = await api(
+        owner,
+        `/issues/${taskRemove.id}`,
+        jsonInit("PATCH", { projectId: destProj.project.id }),
+      );
+      expect(res.status).toBe(200);
+      const moved = await readJson<Issue>(res);
+      expect(moved.columnId).toBe(destTodo.id);
+      expect(moved.delegate).toBeNull();
+      const sessions = await origDb
+        .select()
+        .from(issueSessions)
+        .where(eq(issueSessions.issueId, taskRemove.id));
+      expect(sessions).toHaveLength(0);
+    } finally {
+      server.deps.db = origDb;
+    }
+
+    // Sub-case 2: destination todo has no agent -> added via HTTP right before updateIssueTx -> delegates & opens column session.
+    const taskAdd = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "S19 add agent race" })),
+    );
+    pauseBeforeFirstUpdateIssueTx(async () => {
+      const addRes = await api(
+        owner,
+        `/projects/${destProj.project.id}/statuses/${destTodo.id}`,
+        jsonInit("PATCH", { agentId }),
+      );
+      expect(addRes.status).toBe(200);
+    });
+    try {
+      const res = await api(
+        owner,
+        `/issues/${taskAdd.id}`,
+        jsonInit("PATCH", { projectId: destProj.project.id }),
+      );
+      expect(res.status).toBe(200);
+      const moved = await readJson<Issue>(res);
+      expect(moved.columnId).toBe(destTodo.id);
+      expect(moved.delegate).toEqual({ type: "agent", id: agentId });
+      const sessions = await origDb.select().from(issueSessions).where(eq(issueSessions.issueId, taskAdd.id));
+      expect(sessions.some((s) => s.agentId === agentId && s.trigger === "column")).toBe(true);
+    } finally {
+      server.deps.db = origDb;
+    }
   });
 });

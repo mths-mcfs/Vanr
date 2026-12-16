@@ -42,6 +42,7 @@ const {
   agents,
   files,
   processRuns,
+  projects,
   sectors,
 } = schema;
 export type IssueRow = typeof issues.$inferSelect;
@@ -823,8 +824,41 @@ function changedFields(before: IssueRow, after: IssueRow): string[] {
 }
 
 /** An event on the timeline: a translatable key and its variables, with the English text as the fallback. */
-export async function logEvent(deps: AppDeps, input: TimelineEvent) {
-  await deps.db.insert(issueTimeline).values(eventValues(deps.now(), input));
+export async function logEvent(deps: AppDeps, input: TimelineEvent, db: Db = deps.db) {
+  await db.insert(issueTimeline).values(eventValues(deps.now(), input));
+}
+
+export class ProjectLockRetryError extends Error {
+  constructor(readonly projectIds: string[]) {
+    super("project_lock_retry");
+  }
+}
+
+export class ColumnAgentChangedError extends Error {
+  constructor(readonly agentId: string | null) {
+    super("column_agent_changed");
+  }
+}
+
+/**
+ * Locks referenced project rows in ascending `id` order (`FOR SHARE`) before acquiring board, column, parent, or
+ * issue locks so all writes obey the canonical `projects -> issue-board -> board-columns -> issues` lock order (S18).
+ */
+export async function lockProjectsShare(
+  tx: Tx,
+  workspaceId: string,
+  projectIds: readonly string[],
+): Promise<Set<string>> {
+  const sorted = [...new Set(projectIds)].sort();
+  if (sorted.length > 0) {
+    await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.workspaceId, workspaceId), inArray(projects.id, sorted)))
+      .orderBy(asc(projects.id))
+      .for("share");
+  }
+  return new Set(sorted);
 }
 
 interface NewIssue {
@@ -1055,14 +1089,37 @@ async function placeIn(
  * another, without a repeat or a hole, and positions that don't repeat; a creation that fails takes no number.
  */
 export async function createIssue(deps: AppDeps, input: NewIssue): Promise<IssueRow> {
-  let afterCommit: () => Promise<void> = async () => {};
-  const row = await deps.db.transaction(async (tx) => {
-    const created = await createIssueTx(deps, tx, input);
-    afterCommit = created.afterCommit;
-    return created.row;
-  });
-  await afterCommit();
-  return row;
+  let hintProjectIds: string[] = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const candidateIds = [...hintProjectIds];
+    if (input.projectId) {
+      candidateIds.push(input.projectId);
+    } else if (input.projectId === undefined && input.parentId) {
+      const [parentRow] = await deps.db
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(and(eq(issues.id, input.parentId), eq(issues.workspaceId, input.workspaceId)));
+      if (parentRow?.projectId) candidateIds.push(parentRow.projectId);
+    }
+    const lockProjectIds = [...new Set(candidateIds)].sort();
+    let afterCommit: () => Promise<void> = async () => {};
+    try {
+      const row = await deps.db.transaction(async (tx) => {
+        const created = await createIssueTx(deps, tx, input, { lockProjectIds });
+        afterCommit = created.afterCommit;
+        return created.row;
+      });
+      await afterCommit();
+      return row;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError && attempt < 4) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("createIssue exhausted project lock retries");
 }
 
 /**
@@ -1075,8 +1132,12 @@ export async function createIssueTx(
   deps: AppDeps,
   tx: Tx,
   input: NewIssue & { processRunId?: string },
+  txOpts: { lockProjectIds?: readonly string[] } = {},
 ): Promise<{ row: IssueRow; afterCommit: () => Promise<void> }> {
-  // Global lock order: issue-board -> board-columns -> issue-parents -> row locks.
+  // Canonical lock order: projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents -> row locks.
+  const prelockIds =
+    txOpts.lockProjectIds !== undefined ? txOpts.lockProjectIds : input.projectId ? [input.projectId] : [];
+  const lockedProjects = await lockProjectsShare(tx, input.workspaceId, prelockIds);
   await lockBoard(tx, input.workspaceId);
   await lockColumns(tx, input.workspaceId);
   if (input.parentId) await lockParents(tx, input.workspaceId);
@@ -1101,6 +1162,9 @@ export async function createIssueTx(
     projectId = input.projectId === undefined ? parent.projectId : input.projectId;
     channelId = input.channelId === undefined ? parent.channelId : input.channelId;
     assertParentScope(parent, { projectId, channelId });
+  }
+  if (projectId !== null && !lockedProjects.has(projectId)) {
+    throw new ProjectLockRetryError([...lockedProjects, projectId]);
   }
 
   assertDateRange(input.startDate ?? null, input.dueDate ?? null);
@@ -1511,6 +1575,13 @@ export interface UpdateIssueOptions {
   columnsLocked?: boolean;
   /** Caller already holds `lockParents(tx, workspaceId)`. */
   parentsLocked?: boolean;
+  /** Pre-collected project IDs to lock `FOR SHARE` first before board/column/issue locks (S18). */
+  lockProjectIds?: readonly string[];
+  /**
+   * When defined, revalidated against the resolved destination column's `agentId` under `lockColumns` before
+   * writing; throws `ColumnAgentChangedError` on mismatch so `PATCH /issues/:issueId` re-plans cleanly (S19).
+   */
+  expectedColumnAgentId?: string | null;
   /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>;
 }
@@ -1523,13 +1594,13 @@ const sameActor = (a: ActorRef | null | undefined, b: ActorRef | null | undefine
  * returns `{ row, before, afterCommit }`. Run `afterCommit` only after the transaction commits so notifications,
  * realtime events and search reindexing never leak rolled-back writes.
  *
- * Lock order matches the workspace-wide hierarchy: `issue-board` -> `board-columns` -> `issue-parents` -> row lock
- * (`FOR NO KEY UPDATE` on `issues`).
+ * Canonical lock order: `projects (asc id FOR SHARE)` -> `issue-board` -> `board-columns` -> `issue-parents`
+ * -> row lock (`FOR NO KEY UPDATE` on `issues`) -> `issue_sessions`.
  */
 export async function updateIssueTx(
   deps: AppDeps,
   tx: Tx,
-  row: Pick<IssueRow, "id" | "workspaceId">,
+  row: Pick<IssueRow, "id" | "workspaceId"> & { projectId?: string | null },
   change: IssueChange,
   by: ActorRef,
   opts: UpdateIssueOptions = {},
@@ -1544,6 +1615,12 @@ export async function updateIssueTx(
   const touchesColumns = change.columnId !== undefined || change.projectId !== undefined;
   const touchesParents = change.parentId !== undefined || change.projectId !== undefined;
 
+  const prelockIds =
+    opts.lockProjectIds !== undefined
+      ? opts.lockProjectIds
+      : [...(row.projectId ? [row.projectId] : []), ...(change.projectId ? [change.projectId] : [])];
+  const lockedProjects = await lockProjectsShare(tx, row.workspaceId, prelockIds);
+
   if (places && !opts.boardLocked) await lockBoard(tx, row.workspaceId);
   if (touchesColumns && !opts.columnsLocked) await lockColumns(tx, row.workspaceId);
   if (touchesParents && !opts.parentsLocked) await lockParents(tx, row.workspaceId);
@@ -1555,11 +1632,16 @@ export async function updateIssueTx(
     .for("no key update");
   if (!current) throw notFound("Issue not found");
 
+  const nextProjectId = change.projectId !== undefined ? change.projectId : current.projectId;
+  const neededProjects = [current.projectId, nextProjectId].filter((id): id is string => id !== null);
+  if (neededProjects.some((id) => !lockedProjects.has(id))) {
+    throw new ProjectLockRetryError([...lockedProjects, ...neededProjects]);
+  }
+
   const txDb = tx as unknown as Db;
   const viewer = opts.viewer ?? viewerFromActor(current.workspaceId, by);
   const currentProjectAccess = await assertTaskAccess(txDb, viewer, current, "edit");
 
-  const nextProjectId = change.projectId !== undefined ? change.projectId : current.projectId;
   const projectChanged = nextProjectId !== current.projectId;
   let targetProjectAccess: ProjectAccess | null = currentProjectAccess;
   if (projectChanged) {
@@ -1638,6 +1720,26 @@ export async function updateIssueTx(
   }
   const columnId = toCol?.id ?? current.columnId;
 
+  const targetProject = targetProjectAccess?.project ?? null;
+  const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
+  // S19: under `projects FOR SHARE -> lockColumns -> issues FOR NO KEY UPDATE`, verify the resolved column's
+  // auto-delegation agent still matches what the route planned before checking delegate or writing anything.
+  if (opts.expectedColumnAgentId !== undefined) {
+    const liveColumnAgentId =
+      toCol &&
+      toCol.id !== current.columnId &&
+      toCol.agentId &&
+      toCol.stage !== "done" &&
+      toCol.stage !== "canceled" &&
+      !targetForbidsAllAgents &&
+      (!targetProjectAccess || targetProjectAccess.canDelegate)
+        ? toCol.agentId
+        : null;
+    if (liveColumnAgentId !== opts.expectedColumnAgentId) {
+      throw new ColumnAgentChangedError(liveColumnAgentId);
+    }
+  }
+
   const dedupedFileIds = change.fileIds !== undefined ? [...new Set(change.fileIds)] : undefined;
   await checkLinks(
     tx,
@@ -1664,33 +1766,42 @@ export async function updateIssueTx(
   }
 
   // Enforce D4 on delegate & open sessions (including @mention sessions) when moving to a restricted project.
-  const targetProject = targetProjectAccess?.project ?? null;
-  const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
+  // S16: D4 in work-access.ts grants sector read access strictly via persisted `delegate`, never via legacy
+  // `assignee.type === "agent"`. Only preserve sessions for an authorized persisted `delegate`.
   const targetIsSector =
     targetProject !== null && targetProject.visibility === "sector" && !targetForbidsAllAgents;
-  const existingDelegate = peopleOf(current).delegate;
+  const storedDelegate = current.delegate?.type === "agent" ? current.delegate : null;
   let clearedDelegateForScope = false;
+  let clearedLegacyAgentAssignee = false;
   let allowedSessionAgentId: string | null | undefined;
   if (projectChanged && targetForbidsAllAgents) {
-    clearedDelegateForScope = change.delegate === undefined && existingDelegate !== null;
+    clearedDelegateForScope = change.delegate === undefined && storedDelegate !== null;
+    clearedLegacyAgentAssignee = change.assignee === undefined && current.assignee?.type === "agent";
     allowedSessionAgentId = null;
   } else if (projectChanged && targetIsSector) {
     if (change.delegate !== undefined) {
-      allowedSessionAgentId = change.delegate?.id ?? null;
-    } else if (existingDelegate !== null) {
+      allowedSessionAgentId = change.delegate?.type === "agent" ? change.delegate.id : null;
+    } else if (storedDelegate !== null) {
       const ok = await canDelegateToAgent(
         txDb,
         { workspaceId: current.workspaceId, projectId: nextProjectId, channelId: current.channelId },
-        existingDelegate.id,
+        storedDelegate.id,
       );
       if (ok) {
-        allowedSessionAgentId = existingDelegate.id;
+        allowedSessionAgentId = storedDelegate.id;
       } else {
         clearedDelegateForScope = true;
         allowedSessionAgentId = null;
       }
     } else {
       allowedSessionAgentId = null;
+    }
+    if (
+      change.assignee === undefined &&
+      current.assignee?.type === "agent" &&
+      current.assignee.id !== allowedSessionAgentId
+    ) {
+      clearedLegacyAgentAssignee = true;
     }
   }
 
@@ -1707,22 +1818,24 @@ export async function updateIssueTx(
       : current.boardPosition;
 
   // An issue from before the delegate kept its agent in the assignee's place: a new assignee moves that
-  // agent to the delegate instead of dropping it.
+  // agent to the delegate instead of dropping it (except when entering a restricted project where D4 applies).
   const keeps =
     change.assignee !== undefined &&
     change.delegate === undefined &&
     !clearedDelegateForScope &&
+    !(projectChanged && (targetForbidsAllAgents || targetIsSector)) &&
     current.delegate === null &&
     current.assignee?.type === "agent"
       ? { delegate: current.assignee }
       : {};
-  const clearScopeDelegate = clearedDelegateForScope
-    ? {
-        delegate: null,
-        delegationRev: current.delegationRev + 1,
-        ...(change.assignee === undefined && current.assignee?.type === "agent" ? { assignee: null } : {}),
-      }
-    : {};
+  const clearScopeDelegate =
+    clearedDelegateForScope || clearedLegacyAgentAssignee
+      ? {
+          ...(clearedDelegateForScope ? { delegate: null } : {}),
+          ...(clearedLegacyAgentAssignee ? { assignee: null } : {}),
+          delegationRev: current.delegationRev + 1,
+        }
+      : {};
 
   const values = fieldPatch && patchFields(current.fields, fieldPatch.values);
   const fieldNames = fieldPatch
@@ -1801,7 +1914,10 @@ export async function updateIssueTx(
   }
   const prevDelegate = peopleOf(current).delegate;
   const nextDelegate = peopleOf(next).delegate;
-  if ((change.delegate !== undefined || clearedDelegateForScope) && !sameActor(nextDelegate, prevDelegate)) {
+  if (
+    (change.delegate !== undefined || clearedDelegateForScope || clearedLegacyAgentAssignee) &&
+    !sameActor(nextDelegate, prevDelegate)
+  ) {
     if (nextDelegate)
       record("delegated", "delegated the issue to an agent", {
         type: nextDelegate.type,
@@ -1898,10 +2014,37 @@ export async function updateIssue(
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>,
   opts?: Omit<UpdateIssueOptions, "within">,
 ): Promise<IssueRow> {
-  const { updated, afterCommit } = await deps.db.transaction(async (tx) => {
-    const res = await updateIssueTx(deps, tx, row, change, by, { ...opts, within });
-    return { updated: res.row, afterCommit: res.afterCommit };
-  });
-  await afterCommit();
-  return updated;
+  let hintProjectIds: string[] = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [probe] = await deps.db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)));
+    const lockProjectIds = [
+      ...new Set([
+        ...hintProjectIds,
+        ...(probe?.projectId ? [probe.projectId] : []),
+        ...(change.projectId ? [change.projectId] : []),
+      ]),
+    ].sort();
+    try {
+      const { updated, afterCommit } = await deps.db.transaction(async (tx) => {
+        const res = await updateIssueTx(deps, tx, row, change, by, {
+          ...opts,
+          lockProjectIds,
+          within,
+        });
+        return { updated: res.row, afterCommit: res.afterCommit };
+      });
+      await afterCommit();
+      return updated;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError && attempt < 4) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("updateIssue exhausted project lock retries");
 }

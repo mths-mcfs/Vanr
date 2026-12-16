@@ -553,6 +553,7 @@ export class FakeServer {
           publicChannel: channel?.visibility === "public",
         };
       },
+      issueExists: (workspaceId, issueId) => this.work.issueExists(workspaceId, issueId),
       channelInfo: (workspaceId, channelId) => {
         const channel = this.state.channels.find(
           (candidate) => candidate.id === channelId && candidate.workspaceId === workspaceId,
