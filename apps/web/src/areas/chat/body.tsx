@@ -42,14 +42,12 @@ function hasControlChar(text: string): boolean {
 function findClosingBackticks(text: string, from: number, tickLen: number): number {
   let i = from;
   while (i < text.length) {
-    if (text[i] === "`") {
-      let run = 0;
-      while (i + run < text.length && text[i + run] === "`") run += 1;
-      if (run === tickLen) return i;
-      i += run;
-      continue;
-    }
-    i += 1;
+    const idx = text.indexOf("`", i);
+    if (idx === -1) return -1;
+    let run = 1;
+    while (idx + run < text.length && text.charCodeAt(idx + run) === 96) run += 1;
+    if (run === tickLen) return idx;
+    i = idx + run;
   }
   return -1;
 }
@@ -276,77 +274,175 @@ export type Inline =
   | { kind: "link"; href: string; children: Inline[] }
   | { kind: "mention"; handle: string };
 
-// The first of these to match at a position wins; backtick code spans are parsed first in inlineOf.
-const INLINE: { pattern: RegExp; make: (match: RegExpExecArray) => Inline }[] = [
-  {
-    pattern: /\[([^\]\n]+)\]\(([^)\s]+)\)/y,
-    make: (m) => ({ kind: "link", href: m[2] ?? "", children: inlineOf(m[1] ?? "") }),
-  },
-  {
-    pattern: /\*\*(?=\S)([^\n]*?\S)\*\*/y,
-    make: (m) => ({ kind: "strong", children: inlineOf(m[1] ?? "") }),
-  },
-  { pattern: /~~(?=\S)([^\n]*?\S)~~/y, make: (m) => ({ kind: "strike", children: inlineOf(m[1] ?? "") }) },
-  { pattern: /[*_](?=\S)([^*_\n]*?\S)[*_]/y, make: (m) => ({ kind: "em", children: inlineOf(m[1] ?? "") }) },
-  {
-    pattern: /https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/y,
-    make: (m) => ({ kind: "link", href: m[0], children: [{ kind: "text", text: m[0] }] }),
-  },
-  {
-    pattern: /@([A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9_]|[A-Za-z0-9])/y,
-    make: (m) => ({ kind: "mention", handle: m[1] ?? "" }),
-  },
-];
+const LINK_PATTERN = /\[([^\]\n]+)\]\(([^)\s]+)\)/y;
+const STRONG_PATTERN = /\*\*(?=\S)([^\n]*?\S)\*\*/y;
+const STRIKE_PATTERN = /~~(?=\S)([^\n]*?\S)~~/y;
+const EM_PATTERN = /[*_](?=\S)([^*_\n]*?\S)[*_]/y;
+const URL_PATTERN = /https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/y;
+const MENTION_PATTERN = /@([A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9_]|[A-Za-z0-9])/y;
+
+// Fast-skip scanner: jumps directly to the next character that can start an inline construct,
+// including bare http:// and https:// URLs.
+const INLINE_TRIGGER = /[`[*_~@]|https?:\/\//g;
+const STARTS_WORD_BEFORE = /[\s([{>"'*_~]/;
 
 /** Whether the character before `at` lets an emphasis or a mention start there. */
-const startsWord = (text: string, at: number) => at === 0 || /[\s([{>"'*_~]/.test(text[at - 1] ?? "");
+const startsWord = (text: string, at: number) => {
+  if (at === 0) return true;
+  const prev = text.charCodeAt(at - 1);
+  if (prev === 32 || prev === 9 || prev === 10) return true;
+  return STARTS_WORD_BEFORE.test(text[at - 1] ?? "");
+};
 
 /** The inline pieces of one line. */
 export function inlineOf(text: string): Inline[] {
+  const len = text.length;
+  if (len === 0) return [];
   const out: Inline[] = [];
-  let plain = "";
+  let plainStart = 0;
   let at = 0;
-  const flush = () => {
-    if (plain !== "") out.push({ kind: "text", text: plain });
-    plain = "";
+  const flushPlain = (end: number) => {
+    if (end > plainStart) out.push({ kind: "text", text: text.slice(plainStart, end) });
   };
-  outer: while (at < text.length) {
-    if (text[at] === "`") {
-      let tickLen = 0;
-      while (at + tickLen < text.length && text[at + tickLen] === "`") tickLen += 1;
+
+  while (at < len) {
+    INLINE_TRIGGER.lastIndex = at;
+    const hit = INLINE_TRIGGER.exec(text);
+    if (hit === null) break;
+    at = hit.index;
+    const code = text.charCodeAt(at);
+
+    if (code === 96) {
+      let tickLen = 1;
+      while (at + tickLen < len && text.charCodeAt(at + tickLen) === 96) tickLen += 1;
       const closeAt = findClosingBackticks(text, at + tickLen, tickLen);
       if (closeAt !== -1) {
-        flush();
+        flushPlain(at);
         let inner = text.slice(at + tickLen, closeAt);
         if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim() !== "") {
           inner = inner.slice(1, -1);
         }
         out.push({ kind: "code", text: inner });
         at = closeAt + tickLen;
+        plainStart = at;
         continue;
       }
-      plain += text.slice(at, at + tickLen);
       at += tickLen;
       continue;
     }
-    for (const { pattern, make } of INLINE) {
-      const char = text[at];
-      const wordy = char === "@" || char === "*" || char === "_" || char === "~";
-      if (wordy && !startsWord(text, at)) continue;
-      pattern.lastIndex = at;
-      const match = pattern.exec(text);
-      if (match === null) continue;
-      flush();
-      // The end is read before `make`: building the inside parses again with the same patterns.
-      const end = at + match[0].length;
-      out.push(make(match));
-      at = end;
-      continue outer;
+
+    if (code === 91) {
+      LINK_PATTERN.lastIndex = at;
+      const match = LINK_PATTERN.exec(text);
+      if (match !== null) {
+        flushPlain(at);
+        // The end is read before recursing: building the inside reuses the same regexes.
+        const end = at + match[0].length;
+        out.push({ kind: "link", href: match[2] ?? "", children: inlineOf(match[1] ?? "") });
+        at = end;
+        plainStart = end;
+        continue;
+      }
+      at += 1;
+      continue;
     }
-    plain += text[at];
+
+    if (code === 42) {
+      if (startsWord(text, at)) {
+        if (text.charCodeAt(at + 1) === 42) {
+          STRONG_PATTERN.lastIndex = at;
+          const match = STRONG_PATTERN.exec(text);
+          if (match !== null) {
+            flushPlain(at);
+            const end = at + match[0].length;
+            out.push({ kind: "strong", children: inlineOf(match[1] ?? "") });
+            at = end;
+            plainStart = end;
+            continue;
+          }
+        }
+        EM_PATTERN.lastIndex = at;
+        const match = EM_PATTERN.exec(text);
+        if (match !== null) {
+          flushPlain(at);
+          const end = at + match[0].length;
+          out.push({ kind: "em", children: inlineOf(match[1] ?? "") });
+          at = end;
+          plainStart = end;
+          continue;
+        }
+      }
+      at += 1;
+      continue;
+    }
+
+    if (code === 95) {
+      if (startsWord(text, at)) {
+        EM_PATTERN.lastIndex = at;
+        const match = EM_PATTERN.exec(text);
+        if (match !== null) {
+          flushPlain(at);
+          const end = at + match[0].length;
+          out.push({ kind: "em", children: inlineOf(match[1] ?? "") });
+          at = end;
+          plainStart = end;
+          continue;
+        }
+      }
+      at += 1;
+      continue;
+    }
+
+    if (code === 126) {
+      if (text.charCodeAt(at + 1) === 126 && startsWord(text, at)) {
+        STRIKE_PATTERN.lastIndex = at;
+        const match = STRIKE_PATTERN.exec(text);
+        if (match !== null) {
+          flushPlain(at);
+          const end = at + match[0].length;
+          out.push({ kind: "strike", children: inlineOf(match[1] ?? "") });
+          at = end;
+          plainStart = end;
+          continue;
+        }
+      }
+      at += 1;
+      continue;
+    }
+
+    if (code === 64) {
+      if (startsWord(text, at)) {
+        MENTION_PATTERN.lastIndex = at;
+        const match = MENTION_PATTERN.exec(text);
+        if (match !== null) {
+          flushPlain(at);
+          const end = at + match[0].length;
+          out.push({ kind: "mention", handle: match[1] ?? "" });
+          at = end;
+          plainStart = end;
+          continue;
+        }
+      }
+      at += 1;
+      continue;
+    }
+
+    URL_PATTERN.lastIndex = at;
+    const match = URL_PATTERN.exec(text);
+    if (match !== null) {
+      flushPlain(at);
+      const url = match[0];
+      const end = at + url.length;
+      out.push({ kind: "link", href: url, children: [{ kind: "text", text: url }] });
+      at = end;
+      plainStart = end;
+      continue;
+    }
     at += 1;
   }
-  flush();
+
+  if (plainStart === 0) out.push({ kind: "text", text });
+  else if (plainStart < len) out.push({ kind: "text", text: text.slice(plainStart) });
   return out;
 }
 

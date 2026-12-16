@@ -14,9 +14,9 @@ import type { FileRef, Message } from "@vanr/contract";
 import { type UIEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useClock } from "../../platform/clock.tsx";
 import { forgetChannelQueries } from "../../realtime/react.tsx";
-import type { LiveRun } from "./live.ts";
+import { LANDING_MS, type LiveRun } from "./live.ts";
 import { NEAR_END_PX } from "./MessageLog.tsx";
-import { channelRuns, forgetChannelRuns } from "./runs-store.ts";
+import { type ChannelRuns, channelRuns, forgetChannelRuns } from "./runs-store.ts";
 
 /** One page of history, as the server sends it at most. */
 export const PAGE = 100;
@@ -452,12 +452,11 @@ export function useHistory(workspaceId: string, channelId: string, authorId: str
   return { latest, messages, send, retry, canLoadOlder, loadOlder, loadingOlder, olderError, lost };
 }
 
-/** The live runs of a conversation: the server's list, kept current by the run events. */
-export function useLiveRuns(workspaceId: string, channelId: string) {
+function useChannelRunsStore(workspaceId: string, channelId: string): ChannelRuns | null {
   const realtime = useRealtime();
   const clock = useClock();
   const client = useVanrClient();
-  const store = useMemo(
+  return useMemo(
     () =>
       realtime === null
         ? null
@@ -469,11 +468,115 @@ export function useLiveRuns(workspaceId: string, channelId: string) {
           ),
     [realtime, channelId, clock, client, workspaceId],
   );
-  const runs = useSyncExternalStore(
-    store?.subscribe ?? noSubscription,
-    store?.snapshot ?? noRuns,
-    store?.snapshot ?? noRuns,
+}
+
+function useLiveRunsSelector<T>(
+  workspaceId: string,
+  channelId: string,
+  select: (runs: readonly LiveRun[]) => T,
+  equal: (a: T, b: T) => boolean,
+  enabled = true,
+): T {
+  const store = useChannelRunsStore(workspaceId, channelId);
+  const cache = useRef<{
+    runs: readonly LiveRun[] | null;
+    select: (runs: readonly LiveRun[]) => T;
+    value: T;
+    initialized: boolean;
+  }>({
+    runs: null,
+    select,
+    value: undefined as T,
+    initialized: false,
+  });
+
+  const getSnapshot = useCallback(() => {
+    const runs = enabled ? (store?.snapshot() ?? NO_RUNS) : NO_RUNS;
+    const entry = cache.current;
+    if (entry.initialized && entry.runs === runs && entry.select === select) return entry.value;
+    const next = select(runs);
+    if (entry.initialized && equal(entry.value, next)) {
+      entry.runs = runs;
+      entry.select = select;
+      return entry.value;
+    }
+    entry.runs = runs;
+    entry.select = select;
+    entry.value = next;
+    entry.initialized = true;
+    return next;
+  }, [enabled, store, select, equal]);
+
+  return useSyncExternalStore(
+    enabled ? (store?.subscribe ?? noSubscription) : noSubscription,
+    getSnapshot,
+    getSnapshot,
   );
+}
+
+function sameRunRefs(a: readonly LiveRun[], b: readonly LiveRun[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const EMPTY_LIVE_AGENTS: ReadonlySet<string> = new Set();
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
+
+export type WorkingRuns = { count: number; agentIds: readonly string[] };
+const NO_WORKING: WorkingRuns = { count: 0, agentIds: [] };
+
+function selectWorkingRuns(runs: readonly LiveRun[]): WorkingRuns {
+  let count = 0;
+  let agentIds: string[] | null = null;
+  for (const run of runs) {
+    if (run.endedAt === null && run.threadId === null) {
+      count += 1;
+      agentIds ??= [];
+      if (!agentIds.includes(run.agentId)) agentIds.push(run.agentId);
+    }
+  }
+  return count === 0 ? NO_WORKING : { count, agentIds: agentIds ?? [] };
+}
+
+function sameWorkingRuns(a: WorkingRuns, b: WorkingRuns): boolean {
+  if (a === b) return true;
+  if (a.count !== b.count || a.agentIds.length !== b.agentIds.length) return false;
+  for (let i = 0; i < a.agentIds.length; i += 1) {
+    if (a.agentIds[i] !== b.agentIds[i]) return false;
+  }
+  return true;
+}
+
+const selectDisabledUntil = (): number | null => null;
+const selectVisibleUntil = (runs: readonly LiveRun[]): number | null => {
+  let maxUntil: number | null = null;
+  for (const run of runs) {
+    if (run.endedAt === null) return Number.POSITIVE_INFINITY;
+    const until = run.endedAt + LANDING_MS;
+    if (maxUntil === null || until > maxUntil) maxUntil = until;
+  }
+  return maxUntil;
+};
+
+/**
+ * Keeps the channel's active-run store hydrated from `listChannelActiveRuns` without subscribing
+ * the caller to per-token run updates.
+ */
+export function useChannelRunsHydration(workspaceId: string, channelId: string) {
+  const clock = useClock();
+  const store = useChannelRunsStore(workspaceId, channelId);
   // Every answer is a new value, even one equal to the last: an empty list read again after a
   // reconnect still ends the runs heard of in between.
   const active = useApiQuery(
@@ -490,11 +593,120 @@ export function useLiveRuns(workspaceId: string, channelId: string) {
   useEffect(() => {
     if (data != null) store?.list(data, askedAt.current);
   }, [data, store]);
+  return active;
+}
+
+/**
+ * Subscribes to the channel's already-hydrated live-run store without mounting a duplicate
+ * `listChannelActiveRuns` query observer. Returns `refetch` to force a fresh server read on demand.
+ */
+export function useSubscribedRuns(workspaceId: string, channelId: string, threadId?: string) {
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  const select = useCallback(
+    (runs: readonly LiveRun[]): readonly LiveRun[] => {
+      if (threadId === undefined) return runs;
+      let matched: LiveRun[] | null = null;
+      for (const run of runs) {
+        if (run.threadId === threadId) {
+          matched ??= [];
+          matched.push(run);
+        }
+      }
+      return matched ?? NO_RUNS;
+    },
+    [threadId],
+  );
+  const runs = useLiveRunsSelector(workspaceId, channelId, select, sameRunRefs);
+  const refetch = useCallback(
+    () =>
+      queryClient.refetchQueries({
+        queryKey: prefixKey(client, { method: "listChannelActiveRuns", args: { workspaceId, channelId } }),
+      }),
+    [queryClient, client, workspaceId, channelId],
+  );
+  return { runs, refetch };
+}
+
+/**
+ * The live runs of a conversation: the server's list, kept current by the run events.
+ * When `threadId` is given, only runs belonging to that thread trigger re-renders.
+ */
+export function useLiveRuns(workspaceId: string, channelId: string, threadId?: string) {
+  const select = useCallback(
+    (runs: readonly LiveRun[]): readonly LiveRun[] => {
+      if (threadId === undefined) return runs;
+      let matched: LiveRun[] | null = null;
+      for (const run of runs) {
+        if (run.threadId === threadId) {
+          matched ??= [];
+          matched.push(run);
+        }
+      }
+      return matched ?? NO_RUNS;
+    },
+    [threadId],
+  );
+  const runs = useLiveRunsSelector(workspaceId, channelId, select, sameRunRefs);
+  const active = useChannelRunsHydration(workspaceId, channelId);
   return { runs, active };
 }
 
+/**
+ * The agents with an active run in this conversation (`threadId === null`) or thread.
+ * Stable across streaming deltas; updates immediately when runs start, end, or change thread.
+ */
+export function useLiveAgents(
+  workspaceId: string,
+  channelId: string,
+  threadId: string | null,
+): ReadonlySet<string> {
+  const select = useCallback(
+    (runs: readonly LiveRun[]): ReadonlySet<string> => {
+      let set: Set<string> | null = null;
+      for (const run of runs) {
+        if (run.endedAt === null && run.threadId === threadId) {
+          set ??= new Set();
+          set.add(run.agentId);
+        }
+      }
+      return set ?? EMPTY_LIVE_AGENTS;
+    },
+    [threadId],
+  );
+  return useLiveRunsSelector(workspaceId, channelId, select, sameStringSet);
+}
+
+/** Active non-thread runs in this channel, for the notice above the composer. */
+export function useWorkingRuns(workspaceId: string, channelId: string): WorkingRuns {
+  return useLiveRunsSelector(workspaceId, channelId, selectWorkingRuns, sameWorkingRuns);
+}
+
+/**
+ * Whether any run is active or still in its post-end landing window.
+ * Used when a conversation has no messages yet, staying stable across streaming deltas.
+ */
+export function useHasShowingRuns(workspaceId: string, channelId: string, enabled: boolean): boolean {
+  const clock = useClock();
+  const [, setTick] = useState(0);
+  const until = useLiveRunsSelector(
+    workspaceId,
+    channelId,
+    enabled ? selectVisibleUntil : selectDisabledUntil,
+    Object.is,
+    enabled,
+  );
+  const now = clock.now();
+  const remaining = until === null || until === Number.POSITIVE_INFINITY ? null : until - now;
+  useEffect(() => {
+    if (!enabled || remaining === null || remaining <= 0) return;
+    return clock.setTimer(() => setTick((n) => n + 1), remaining);
+  }, [enabled, remaining, clock]);
+  if (!enabled || until === null) return false;
+  return until === Number.POSITIVE_INFINITY || now < until;
+}
+
 const NO_RUNS: readonly LiveRun[] = [];
-const noRuns = () => NO_RUNS;
 const noSubscription = () => () => {};
 
 /**

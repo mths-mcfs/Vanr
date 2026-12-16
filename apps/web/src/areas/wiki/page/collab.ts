@@ -27,6 +27,8 @@ export type LiveEvent =
   | { type: "discarded"; version: number }
   | { type: "publish_failed" }
   | { type: "draft_save_failed" }
+  | { type: "annotations_changed"; action?: string; annotationId?: string }
+  | { type: "synced" }
   /** The server changed what this person may do on the page (a lock, a revoked read): read it again. */
   | { type: "rights" };
 
@@ -61,6 +63,16 @@ function parseEvent(payload: string): LiveEvent | null {
     const version = "version" in event && typeof event.version === "number" ? event.version : 0;
     if (type === "published" || type === "conflict" || type === "discarded") return { type, version };
     if (type === "publish_failed" || type === "draft_save_failed") return { type };
+    if (type === "annotations_changed") {
+      const action = "action" in event && typeof event.action === "string" ? event.action : undefined;
+      const annotationId =
+        "annotationId" in event && typeof event.annotationId === "string" ? event.annotationId : undefined;
+      return {
+        type,
+        ...(action !== undefined && { action }),
+        ...(annotationId !== undefined && { annotationId }),
+      };
+    }
     return null;
   } catch {
     return null;
@@ -149,6 +161,7 @@ export function useLive(
         setStatus("synced");
         setReady(true);
         setReadOnly(provider.authorizedScope === "readonly");
+        handler.current({ type: "synced" });
       },
       onAuthenticationFailed: deny,
       onStatus: ({ status: next }) => {

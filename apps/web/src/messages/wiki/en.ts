@@ -129,6 +129,9 @@ export default {
   "comments.delete": "Delete comment",
   "comments.orphan": "This passage is no longer in the page.",
   "comments.resolvedBy": "Resolved by {who}",
+  "comments.deletedDraftTitle": "This comment thread was deleted. Your unsent reply was kept below.",
+  "comments.copyDraft": "Copy reply",
+  "comments.discardDraft": "Discard",
 
   "proposals.title": { one: "{count} proposal to review", other: "{count} proposals to review" },
   "proposals.by": "Proposed by {who}",

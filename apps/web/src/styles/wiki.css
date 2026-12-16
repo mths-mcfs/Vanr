@@ -164,18 +164,21 @@
 
   /* ---------- page ---------- */
 
-  /* A page of the wiki is its document: a quiet bar on top of the sheet, then the text in a reading
-     column. Everything else about the page is in its drawer. */
+  /* A page of the wiki is its document beside its inline side panel: the bar and reading column share
+     the main pane so the panel never lies over the page's actions or text. */
   .wiki-page {
     container-type: inline-size;
-    min-height: 100%;
+    position: relative;
+    display: flex;
+    height: 100%;
+    min-height: 0;
   }
 
-  /* With the drawer open on a narrow view, the text stays beside it rather than under it. */
-  @container (min-width: 40rem) {
-    .wiki-page[data-drawer="narrow"] .wiki-page__column.vr-screen {
-      margin-inline-end: calc(27rem + var(--vr-space-3));
-    }
+  .wiki-page__main {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .wiki-page__bar {
@@ -245,8 +248,11 @@
 
   .wiki-page__actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: var(--vr-space-2);
+    max-width: 100%;
     margin-inline-start: auto;
   }
 
@@ -257,6 +263,7 @@
   }
 
   .wiki-page__column.vr-screen {
+    min-width: 0;
     padding-top: var(--vr-space-6);
   }
 
@@ -325,14 +332,41 @@
 
   /* ---------- the page's drawer ---------- */
 
-  .wiki-about.vr-drawer {
-    width: min(27rem, calc(100vw - 2 * var(--_gap)));
+  .wiki-about {
+    container-type: inline-size;
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    width: min(26rem, 48%);
+    min-width: 0;
+    min-height: 0;
     padding: 0 var(--vr-space-4) var(--vr-space-6);
+    overflow-y: auto;
+    border-inline-start: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-overlay);
+    background-image: var(--vr-grain-float);
+    color: var(--vr-fg);
   }
 
-  .wiki-about[data-view="history"].vr-drawer,
-  .wiki-about[data-view="promotion"].vr-drawer {
-    width: min(46rem, calc(100vw - 2 * var(--_gap)));
+  .wiki-about:focus-visible {
+    outline: none;
+  }
+
+  .wiki-about[data-view="history"],
+  .wiki-about[data-view="promotion"] {
+    width: min(44rem, 55%);
+  }
+
+  @container (max-width: 39.999rem) {
+    .wiki-about,
+    .wiki-about[data-view="history"],
+    .wiki-about[data-view="promotion"] {
+      position: absolute;
+      inset: 0;
+      z-index: var(--vr-z-raised);
+      width: 100%;
+      border-inline-start: 0;
+    }
   }
 
   .wiki-about__head {
@@ -1172,6 +1206,17 @@
     grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr);
     gap: var(--vr-space-4);
     align-items: start;
+  }
+
+  @container (max-width: 32rem) {
+    .wiki-history {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .wiki-history__versions {
+      max-height: 30vh;
+      overflow-y: auto;
+    }
   }
 
   /* The versions are one group, a row each. */

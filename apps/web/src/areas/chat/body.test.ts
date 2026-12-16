@@ -233,6 +233,86 @@ describe("a message's text", () => {
     ]);
   });
 
+  test("fast-skip scanner detects bare http and https URLs inside plain spans and next to punctuation", () => {
+    expect(
+      inlineOf(
+        "plain prose with https://vanr.test/a, (http://localhost:3000/b?x=1&y=2), <https://vanr.test/c> and http://(https://vanr.test/d)!",
+      ),
+    ).toEqual([
+      { kind: "text", text: "plain prose with " },
+      {
+        kind: "link",
+        href: "https://vanr.test/a",
+        children: [{ kind: "text", text: "https://vanr.test/a" }],
+      },
+      { kind: "text", text: ", (" },
+      {
+        kind: "link",
+        href: "http://localhost:3000/b?x=1&y=2",
+        children: [{ kind: "text", text: "http://localhost:3000/b?x=1&y=2" }],
+      },
+      { kind: "text", text: "), <" },
+      {
+        kind: "link",
+        href: "https://vanr.test/c",
+        children: [{ kind: "text", text: "https://vanr.test/c" }],
+      },
+      { kind: "text", text: "> and http://(" },
+      {
+        kind: "link",
+        href: "https://vanr.test/d",
+        children: [{ kind: "text", text: "https://vanr.test/d" }],
+      },
+      { kind: "text", text: ")!" },
+    ]);
+    // Words containing "http"/"https" without a valid URL stay plain text.
+    expect(inlineOf("hello http https http:// https://. plain")).toEqual([
+      { kind: "text", text: "hello http https http:// https://. plain" },
+    ]);
+  });
+
+  test("fast-skip scanner preserves inline parity for code spans, mentions, wikilinks, escapes and emphasis", () => {
+    expect(inlineOf("")).toEqual([]);
+    expect(
+      inlineOf(
+        "Check [[Kiln Runbook]] with (@scout) and ana@birchwood.example, mid*word*not, **bold _em_ ~~s~~**, `unclosed and \\*raw\\*",
+      ),
+    ).toEqual([
+      { kind: "text", text: "Check [[Kiln Runbook]] with (" },
+      { kind: "mention", handle: "scout" },
+      { kind: "text", text: ") and ana@birchwood.example, mid*word*not, " },
+      {
+        kind: "strong",
+        children: [
+          { kind: "text", text: "bold " },
+          { kind: "em", children: [{ kind: "text", text: "em" }] },
+          { kind: "text", text: " " },
+          { kind: "strike", children: [{ kind: "text", text: "s" }] },
+        ],
+      },
+      { kind: "text", text: ", `unclosed and \\*raw\\*" },
+    ]);
+    // Nested link labels still parse inline marks and bare URLs recursively without corrupting outer state.
+    expect(inlineOf("[**docs** @scout](https://vanr.test/out) then https://vanr.test/after.")).toEqual([
+      {
+        kind: "link",
+        href: "https://vanr.test/out",
+        children: [
+          { kind: "strong", children: [{ kind: "text", text: "docs" }] },
+          { kind: "text", text: " " },
+          { kind: "mention", handle: "scout" },
+        ],
+      },
+      { kind: "text", text: " then " },
+      {
+        kind: "link",
+        href: "https://vanr.test/after",
+        children: [{ kind: "text", text: "https://vanr.test/after" }],
+      },
+      { kind: "text", text: "." },
+    ]);
+  });
+
   test("URL allowlist permits only http, https and mailto and rejects XSS schemes", () => {
     expect(isSafeHref("https://vanr.test/docs")).toBe(true);
     expect(isSafeHref("http://localhost:3000")).toBe(true);

@@ -1,7 +1,7 @@
 // Calendar events and proposals.
 
 import type { ActorRef } from "./common.ts";
-import type { IssueSessionState } from "./issues.ts";
+import type { IssuePriority, IssueSessionState } from "./issues.ts";
 import type { RecurrenceRule, RoutineEstimate, RoutineTarget } from "./routines.ts";
 
 export interface CalendarEvent {
@@ -60,17 +60,22 @@ export interface CalendarRoutineRun {
   target: RoutineTarget;
 }
 
+export interface CalendarDueItem {
+  assignee: ActorRef | null;
+  date: string;
+  delegate: ActorRef | null;
+  issueId: string;
+  number: number;
+  priority?: IssuePriority | null;
+  projectId?: string | null;
+  startDate?: string | null;
+  title: string;
+}
+
 export interface CalendarRange {
   /** Busy times from the person's own outside calendars (incoming ICS), without titles. */
   busy: { end: string; start: string }[];
-  dueItems: {
-    assignee: ActorRef | null;
-    date: string;
-    delegate: ActorRef | null;
-    issueId: string;
-    number: number;
-    title: string;
-  }[];
+  dueItems: CalendarDueItem[];
   /** Routines without a time: they run when something happens (event, webhook, email). */
   eventRoutines: {
     agentId: string | null;

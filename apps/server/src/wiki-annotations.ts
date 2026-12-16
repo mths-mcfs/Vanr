@@ -273,9 +273,10 @@ export async function createComment(
         .set({ status: "open", handledBy: null, handledAt: null, updatedAt: at })
         .where(eq(pageAnnotations.id, root.id));
     await logChange(tx, { page: locked, action: "comment", author, at });
-    return { created, body: locked.body };
+    return { created, page: locked };
   });
-  return toComment(row.created, row.body);
+  deps.wikiLive.annotationsChanged(row.page, { action: "comment_created", annotationId: row.created.id });
+  return toComment(row.created, row.page.body);
 }
 
 /**
@@ -310,7 +311,7 @@ export async function resolveComment(
   if (!mine && !canEditPage(page, me)) throw forbidden("Only who commented or an editor can resolve");
   const at = deps.now();
   // The read is checked again on the locked page: a restriction that landed after the check above wins.
-  const { saved, body } = await writeTx(deps.db, async (tx) => {
+  const { saved, target } = await writeTx(deps.db, async (tx) => {
     const locked = await readableLocked(tx, page, me);
     const [saved] = await tx
       .update(pageAnnotations)
@@ -321,10 +322,14 @@ export async function resolveComment(
       )
       .where(eq(pageAnnotations.id, row.id))
       .returning();
-    return { saved, body: locked.body };
+    return { saved, target: locked };
   });
   if (!saved) throw notFound("Comment not found");
-  return toComment(saved, body);
+  deps.wikiLive.annotationsChanged(target, {
+    action: resolved ? "comment_resolved" : "comment_reopened",
+    annotationId: saved.id,
+  });
+  return toComment(saved, target.body);
 }
 
 /** Deletes a comment: who wrote it or an admin. Deleting the thread's first comment takes its replies along. */
@@ -333,11 +338,13 @@ export async function deleteComment(deps: AppDeps, me: WorkspaceMember, id: stri
   if (row.kind !== "comment") throw notFound("Comment not found");
   const mine = row.author.type === "person" && row.author.id === me.userId;
   if (!mine && !can(me.role, "configure")) throw forbidden("Only who wrote it or an admin can delete it");
-  await writeTx(deps.db, async (tx) => {
-    await readableLocked(tx, page, me);
+  const target = await writeTx(deps.db, async (tx) => {
+    const locked = await readableLocked(tx, page, me);
     await tx.delete(pageAnnotations).where(eq(pageAnnotations.parentId, row.id));
     await tx.delete(pageAnnotations).where(eq(pageAnnotations.id, row.id));
+    return locked;
   });
+  deps.wikiLive.annotationsChanged(target, { action: "comment_deleted", annotationId: row.id });
 }
 
 /**
@@ -369,7 +376,7 @@ export async function createProposal(
     status: "pending",
   }));
   const warnings: string[] = [];
-  const row = await writeTx(deps.db, async (tx) => {
+  const created = await writeTx(deps.db, async (tx) => {
     // Checked on the page's locked row: the changes hold on the text published now, and the version stored
     // is the one they were checked against.
     const locked = await pageLock.row(tx, page.id);
@@ -389,7 +396,7 @@ export async function createProposal(
       throw new HttpError(400, "wiki.too_large", `The page would pass ${MAX_BODY} characters`, {
         max: MAX_BODY,
       });
-    const [created] = await tx
+    const [inserted] = await tx
       .insert(pageAnnotations)
       .values({
         id: newId("ann"),
@@ -405,7 +412,7 @@ export async function createProposal(
         updatedAt: at,
       })
       .returning();
-    if (!created) throw new Error("proposal insert failed");
+    if (!inserted) throw new Error("proposal insert failed");
     await logChange(tx, {
       page: locked,
       action: "proposal",
@@ -413,9 +420,13 @@ export async function createProposal(
       at,
       detail: `${hunks.length} changes`,
     });
-    return created;
+    return { row: inserted, target: locked };
   });
-  return { row, warnings };
+  deps.wikiLive.annotationsChanged(created.target, {
+    action: "proposal_created",
+    annotationId: created.row.id,
+  });
+  return { row: created.row, warnings };
 }
 
 /**
@@ -495,5 +506,6 @@ export async function decideProposal(
     },
   });
   if (!decided.row) throw notFound("Proposal not found");
+  deps.wikiLive.annotationsChanged(saved, { action: "proposal_decided", annotationId: decided.row.id });
   return { proposal: toProposal(decided.row), page: saved };
 }

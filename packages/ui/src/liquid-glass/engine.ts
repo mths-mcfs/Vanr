@@ -1130,7 +1130,7 @@ void main() {
 
 const FRAGMENT = `#version 300 es
 precision highp float;
-uniform vec2 uSize, uCenter, uHalf, uLightDir;
+uniform vec2 uSize, uOrigin, uCenter, uHalf, uLightDir;
 uniform float uUnit, uDevicePx, uRadius, uBevel, uBodyX, uBand, uFieldRadius;
 // The body's four corners, where they differ (GlassLens.corners): top left, top right, bottom
 // right, bottom left. uCorners is their radius, uFieldCorners the radius the bend follows at each
@@ -1361,14 +1361,15 @@ float frostDeep(float d) {
   return 1.0 - smoothstep(-band, -0.5 * band, d);
 }
 vec3 frostPicture() {
-  return texture(uFrostPic, gl_FragCoord.xy * uFrostPass.zw).rgb;
+  return texture(uFrostPic, (gl_FragCoord.xy - uOrigin) * uFrostPass.zw).rgb;
 }
 
 void main() {
   // The frost's own pass draws one texel for every uFrostPass.y pixels each way, and a little
   // past the rim, so that a pixel on the rim finds its neighbours in the picture.
   bool pre = uFrostPass.x > 0.5 && uFrostPass.x < 1.5;
-  vec2 fc = pre ? gl_FragCoord.xy * uFrostPass.y : gl_FragCoord.xy;
+  vec2 frag = gl_FragCoord.xy - uOrigin;
+  vec2 fc = pre ? frag * uFrostPass.y : frag;
   float frostReach = pre ? 1.0 + 2.0 * uFrostPass.y * uDevicePx : 1.0;
   vec2 px = vec2(fc.x, uSize.y - fc.y);
   vec2 local = px / uUnit - uCenter;
@@ -1852,7 +1853,7 @@ void main() {
   glass = mix(glass, vec3(uBlobLine.w), smoothstep(-uBlobLine.x - aa, -uBlobLine.x + aa, dist) * uBlobLine.y * own);
   vec4 col = mix(outsideCol, vec4(clamp(glass, 0.0, 1.0), 1.0), mask * cover);
   // Front layer (selected labels) sits on the frosted pill and fades as the lens clears.
-  vec4 fg = texture(uFront, gl_FragCoord.xy / uSize) * mask * cover * uFrost * step(0.5, uTextured);
+  vec4 fg = texture(uFront, frag / uSize) * mask * cover * uFrost * step(0.5, uTextured);
   outColor = fg + col * (1.0 - fg.a);
 }
 `;
@@ -1863,7 +1864,7 @@ void main() {
 const FRAGMENT_LITE = `#version 300 es
 precision highp float;
 uniform sampler2D uBack, uFront;
-uniform vec2 uSize, uCenter, uHalf, uLightDir;
+uniform vec2 uSize, uOrigin, uCenter, uHalf, uLightDir;
 uniform float uUnit, uDevicePx, uBodyX, uBevel, uTextured, uRefract, uBlurCenter, uBlurEdge, uBlurShift;
 uniform float uFrost, uBackSkip, uFrostBlur, uSaturation, uRim, uRimWidth, uInner, uTopRefl, uTopBase;
 uniform float uShadow, uShadowSoft, uShadowOffset, uShadowFlush, uEdgeClear;
@@ -1888,7 +1889,8 @@ float bodyRect(vec2 p, vec4 r) {
 float dim(float k) { return pow(max(k, 0.0), 0.45454545454545453); }
 
 void main() {
-  vec2 px = vec2(gl_FragCoord.x, uSize.y - gl_FragCoord.y);
+  vec2 frag = gl_FragCoord.xy - uOrigin;
+  vec2 px = vec2(frag.x, uSize.y - frag.y);
   vec2 local = px / uUnit - uCenter;
   vec2 body = local - vec2(uBodyX, 0.0);
   float dist = bodyRect(body, uCorners);
@@ -1935,16 +1937,31 @@ void main() {
     glass = mix(glass, uOutline.rgb, smoothstep(-uOutlineWidth - aa, -uOutlineWidth + aa, dist) * uOutline.a);
   }
   vec4 col = mix(outsideCol, vec4(clamp(glass, 0.0, 1.0), 1.0), mask);
-  vec4 fg = texture(uFront, gl_FragCoord.xy / uSize) * mask * uFrost * step(0.5, uTextured);
+  vec4 fg = texture(uFront, frag / uSize) * mask * uFrost * step(0.5, uTextured);
   outColor = fg + col * (1.0 - fg.a);
 }
 `;
 
-function createEngine(): GlassEngine | null {
+export function createGlassEngine(): GlassEngine | null {
   const glCanvas = document.createElement("canvas");
   const gl = glCanvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false });
   if (!gl) return null;
   const softwareGl = isSoftwareWebGL(gl);
+  const MAX_BATCH_DIM = 2048;
+  const glLimit = (p: number) => {
+    const v = gl.getParameter(p);
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : MAX_BATCH_DIM;
+  };
+  const maxTexDim = Math.min(MAX_BATCH_DIM, glLimit(gl.MAX_TEXTURE_SIZE), glLimit(gl.MAX_RENDERBUFFER_SIZE));
+  const vpDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
+  const maxBatchW = Math.min(
+    maxTexDim,
+    vpDims && typeof vpDims[0] === "number" && vpDims[0] > 0 ? vpDims[0] : maxTexDim,
+  );
+  const maxBatchH = Math.min(
+    maxTexDim,
+    vpDims && typeof vpDims[1] === "number" && vpDims[1] > 0 ? vpDims[1] : maxTexDim,
+  );
   const compile = (type: number, src: string) => {
     const s = gl.createShader(type);
     if (!s) return null;
@@ -2133,9 +2150,8 @@ function createEngine(): GlassEngine | null {
   // where the picture was taken (the canvas's box then, CSS px) and how far past it it reaches.
   const around = layer();
   if (!around.ctx) return null;
-  type GlanceProbe = {
-    pbo: WebGLBuffer;
-    sync: WebGLSync;
+  const GLANCE_STRIP_WIDTH = 64;
+  type GlanceProbeInfo = {
     redirect: boolean;
     staged: Picture | null;
     now: number;
@@ -2143,6 +2159,20 @@ function createEngine(): GlassEngine | null {
     even: boolean;
     dx: number;
     dy: number;
+  };
+  type GlanceProbe = GlanceProbeInfo & {
+    owner: Mirrored | null;
+    view: GlassView | null;
+    batch: GlanceBatch | null;
+    slot: number;
+    cancelled: boolean;
+  };
+  type GlanceBatch = {
+    pbo: WebGLBuffer;
+    sync: WebGLSync;
+    count: number;
+    active: number;
+    probes: (GlanceProbe | null)[];
   };
   /**
    * `busy`: a picture is due (or was taken) while something on the page moved or was lit: it is taken once all is still.
@@ -2242,11 +2272,21 @@ function createEngine(): GlassEngine | null {
     | { program: WebGLProgram; lod: WebGLUniformLocation | null; fbo: WebGLFramebuffer; tex: WebGLTexture }
     | null
     | undefined;
-  const glanceByte = new Uint8Array(4);
+  const glanceStripBytes = new Uint8Array(GLANCE_STRIP_WIDTH * 4);
+  const openProbes: GlanceProbe[] = [];
+  const inFlightGlanceBatches: GlanceBatch[] = [];
+  const glancePboPool: WebGLBuffer[] = [];
   const glanceDiffOf = () => {
     if (glanceDiff !== undefined) return glanceDiff;
     glanceDiff = null;
-    if (softwareGl) return null;
+    if (
+      softwareGl ||
+      !gl.PIXEL_PACK_BUFFER ||
+      typeof gl.getBufferSubData !== "function" ||
+      typeof gl.fenceSync !== "function" ||
+      typeof gl.clientWaitSync !== "function"
+    )
+      return null;
     const shader = compile(gl.FRAGMENT_SHADER, GLANCE_DIFF);
     const prog = gl.createProgram();
     const fbo = gl.createFramebuffer();
@@ -2260,7 +2300,8 @@ function createEngine(): GlassEngine | null {
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     filters(false);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, GLANCE_STRIP_WIDTH, 1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
@@ -2277,59 +2318,50 @@ function createEngine(): GlassEngine | null {
     gl.useProgram(program);
     return (glanceDiff = { program: prog, lod: gl.getUniformLocation(prog, "uLod"), fbo, tex });
   };
-  const dropProbe = (a: Mirrored) => {
-    if (!a.probe) return;
-    gl.deleteSync(a.probe.sync);
-    gl.deleteBuffer(a.probe.pbo);
-    if (a.probe.staged?.tex) gl.deleteTexture(a.probe.staged.tex);
-    a.probe = null;
-  };
-  const startGlanceProbe = (
-    a: Mirrored,
-    wasTex: WebGLTexture,
-    nextTex: WebGLTexture,
-    devW: number,
-    devH: number,
-    info: Omit<GlanceProbe, "pbo" | "sync">,
-  ) => {
-    const gd = glanceDiffOf();
-    if (!gd) return false;
-    const lod = Math.min(2, Math.floor(Math.log2(Math.max(a.w, a.h))));
-    const mw = Math.max(1, a.w >> lod);
-    const mh = Math.max(1, a.h >> lod);
-    // Preserve the fade if the compared mip exceeds full-coverage loop bounds.
-    if (mw > 256 || mh > 256 || mw * mh > 16384) return false;
-    dropProbe(a);
+  const acquireGlancePbo = () => {
+    const reused = glancePboPool.pop();
+    if (reused) return reused;
     const pbo = gl.createBuffer();
-    if (!pbo) return false;
+    if (!pbo) return null;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-    gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, wasTex);
-    gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, nextTex);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, gd.fbo);
-    gl.viewport(0, 0, 1, 1);
-    gl.useProgram(gd.program);
-    gl.uniform1i(gd.lod, lod);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, GLANCE_STRIP_WIDTH * 4, gl.STREAM_READ);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.useProgram(program);
-    gl.viewport(0, 0, devW, devH);
-    if (!sync) {
-      gl.deleteBuffer(pbo);
-      return false;
+    return pbo;
+  };
+  const recycleGlancePbo = (pbo: WebGLBuffer) => {
+    if (glancePboPool.length < 4) glancePboPool.push(pbo);
+    else gl.deleteBuffer(pbo);
+  };
+  const releaseGlanceBatch = (batch: GlanceBatch) => {
+    const idx = inFlightGlanceBatches.indexOf(batch);
+    if (idx !== -1) inFlightGlanceBatches.splice(idx, 1);
+    gl.deleteSync(batch.sync);
+    recycleGlancePbo(batch.pbo);
+    batch.probes.length = 0;
+  };
+  const dropProbe = (a: Mirrored) => {
+    const p = a.probe;
+    if (!p) return;
+    a.probe = null;
+    p.cancelled = true;
+    p.owner = null;
+    p.view = null;
+    if (p.staged?.tex) {
+      gl.deleteTexture(p.staged.tex);
+      p.staged = null;
     }
-    a.probe = { pbo, sync, ...info };
-    return true;
+    const batch = p.batch;
+    p.batch = null;
+    if (batch) {
+      batch.probes[p.slot] = null;
+      batch.active -= 1;
+      if (batch.active <= 0) releaseGlanceBatch(batch);
+    }
   };
   const applyRedirect = (
     a: Mirrored,
     staged: Picture,
-    info: Pick<GlanceProbe, "now" | "over" | "even" | "dx" | "dy">,
+    info: Pick<GlanceProbeInfo, "now" | "over" | "even" | "dx" | "dy">,
   ) => {
     [a.pic, a.was] = [a.was, a.pic];
     if (a.next.tex) gl.deleteTexture(a.next.tex);
@@ -2340,35 +2372,169 @@ function createEngine(): GlassEngine | null {
     a.dx = info.dx;
     a.dy = info.dy;
   };
-  const pollGlanceProbe = (a: Mirrored): boolean => {
-    const p = a.probe;
-    if (!p) return false;
-    const status = gl.clientWaitSync(p.sync, 0, 0);
-    if (status === gl.TIMEOUT_EXPIRED) return false;
-    let diff = GLANCE_APART + 1;
-    if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, p.pbo);
-      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, glanceByte);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      diff = glanceByte[0]!;
-    }
-    if (p.redirect) {
+  const abortOpenProbes = (probes: (GlanceProbe | null)[]) => {
+    for (const p of probes) {
+      if (!p) continue;
+      const owner = p.owner;
+      const view = p.view;
+      p.owner = null;
+      p.view = null;
+      p.batch = null;
+      if (p.cancelled || !owner || !view || owner.probe !== p) {
+        if (p.staged?.tex) {
+          gl.deleteTexture(p.staged.tex);
+          p.staged = null;
+        }
+        continue;
+      }
       const staged = p.staged;
       p.staged = null;
-      dropProbe(a);
-      if (diff > GLANCE_APART && staged?.tex) {
-        applyRedirect(a, staged, p);
-        return true;
+      owner.probe = null;
+      if (p.redirect && staged?.tex) {
+        applyRedirect(owner, staged, p);
+        const s = shown.get(view);
+        if (s) s.sent.length = 0;
+        turning.add(view);
+      } else if (staged?.tex) {
+        gl.deleteTexture(staged.tex);
       }
-      if (staged?.tex) gl.deleteTexture(staged.tex);
-      return false;
     }
+  };
+  const commitGlanceBatch = () => {
+    if (!openProbes.length) return;
+    const raw = openProbes.splice(0);
+    const probes: (GlanceProbe | null)[] = new Array(raw.length);
+    let active = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const p = raw[i]!;
+      if (!p.cancelled && p.owner && p.view && p.owner.probe === p) {
+        probes[i] = p;
+        active++;
+      } else {
+        probes[i] = null;
+      }
+    }
+    if (!active) return;
+    const gd = glanceDiffOf();
+    const pbo = gd ? acquireGlancePbo() : null;
+    if (!gd || !pbo) {
+      abortOpenProbes(probes);
+      return;
+    }
+    const count = probes.length;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gd.fbo);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+    gl.readPixels(0, 0, count, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!sync) {
+      recycleGlancePbo(pbo);
+      abortOpenProbes(probes);
+      return;
+    }
+    const batch: GlanceBatch = { pbo, sync, count, active, probes };
+    for (const p of probes) if (p) p.batch = batch;
+    inFlightGlanceBatches.push(batch);
+  };
+  const queueGlanceProbe = (
+    v: GlassView,
+    a: Mirrored,
+    wasTex: WebGLTexture,
+    nextTex: WebGLTexture,
+    info: GlanceProbeInfo,
+  ) => {
+    const gd = glanceDiffOf();
+    if (!gd) return false;
+    const lod = Math.min(2, Math.floor(Math.log2(Math.max(a.w, a.h))));
+    const mw = Math.max(1, a.w >> lod);
+    const mh = Math.max(1, a.h >> lod);
+    // Preserve the fade if the compared mip exceeds full-coverage loop bounds.
+    if (mw > 256 || mh > 256 || mw * mh > 16384) return false;
     dropProbe(a);
-    if (diff <= GLANCE_APART) {
-      settle(a);
-      return true;
+    if (openProbes.length >= GLANCE_STRIP_WIDTH) commitGlanceBatch();
+    const slot = openProbes.length;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, wasTex);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, nextTex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gd.fbo);
+    gl.viewport(slot, 0, 1, 1);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(slot, 0, 1, 1);
+    gl.useProgram(gd.program);
+    gl.uniform1i(gd.lod, lod);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(program);
+    const entry: GlanceProbe = { owner: a, view: v, batch: null, slot, cancelled: false, ...info };
+    openProbes.push(entry);
+    a.probe = entry;
+    return true;
+  };
+  const pollGlanceBatches = () => {
+    if (!inFlightGlanceBatches.length) return;
+    let write = 0;
+    for (let i = 0; i < inFlightGlanceBatches.length; i++) {
+      const batch = inFlightGlanceBatches[i]!;
+      if (batch.active <= 0) {
+        gl.deleteSync(batch.sync);
+        recycleGlancePbo(batch.pbo);
+        batch.probes.length = 0;
+        continue;
+      }
+      const status = gl.clientWaitSync(batch.sync, 0, 0);
+      if (status === gl.TIMEOUT_EXPIRED) {
+        inFlightGlanceBatches[write++] = batch;
+        continue;
+      }
+      const ready = status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED;
+      if (ready) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, batch.pbo);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, glanceStripBytes.subarray(0, batch.count * 4));
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      }
+      gl.deleteSync(batch.sync);
+      recycleGlancePbo(batch.pbo);
+      const probes = batch.probes.splice(0);
+      batch.active = 0;
+      for (const p of probes) {
+        if (!p) continue;
+        const owner = p.owner;
+        const view = p.view;
+        p.owner = null;
+        p.view = null;
+        p.batch = null;
+        if (p.cancelled || !owner || !view || owner.probe !== p) {
+          if (p.staged?.tex) {
+            gl.deleteTexture(p.staged.tex);
+            p.staged = null;
+          }
+          continue;
+        }
+        const diff = ready ? glanceStripBytes[p.slot * 4]! : GLANCE_APART + 1;
+        owner.probe = null;
+        if (p.redirect) {
+          const staged = p.staged;
+          p.staged = null;
+          if (diff > GLANCE_APART && staged?.tex) {
+            applyRedirect(owner, staged, p);
+            const s = shown.get(view);
+            if (s) s.sent.length = 0;
+            turning.add(view);
+          } else if (staged?.tex) {
+            gl.deleteTexture(staged.tex);
+          }
+        } else if (diff <= GLANCE_APART) {
+          settle(owner);
+          const s = shown.get(view);
+          if (s) s.sent.length = 0;
+          turning.add(view);
+        }
+      }
     }
-    return false;
+    inFlightGlanceBatches.length = write;
   };
   /** A fade that has run its time: the new picture is the one the glass reads. */
   const settle = (a: Mirrored) => {
@@ -2381,7 +2547,7 @@ function createEngine(): GlassEngine | null {
    * it bound on the texture unit of the surroundings. The pictures are a few thousand texels:
    * this is the whole cost of a frame of the fade, whatever the size of the glass.
    */
-  const mix = (a: Mirrored, share: number, devW: number, devH: number) => {
+  const mix = (a: Mirrored, share: number) => {
     const m = mixerOf();
     if (!m) return settle(a);
     gl.activeTexture(gl.TEXTURE4);
@@ -2407,7 +2573,6 @@ function createEngine(): GlassEngine | null {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(program);
-    gl.viewport(0, 0, devW, devH);
     gl.generateMipmap(gl.TEXTURE_2D);
   };
   /** It is taken again this often, at most (ms). */
@@ -2455,6 +2620,150 @@ function createEngine(): GlassEngine | null {
   const FROST_PASS = { area: 150_000, sigma: 5, texel: 2.5, most: 3 };
   gl.uniform1i(gl.getUniformLocation(program, "uFrostPic"), 3);
   const frostPassAt = gl.getUniformLocation(program, "uFrostPass");
+  const originAt = gl.getUniformLocation(program, "uOrigin");
+  let originHeldX = Number.NaN;
+  let originHeldY = Number.NaN;
+  const setOrigin = (x: number, y: number) => {
+    if (originHeldX === x && originHeldY === y) return;
+    originHeldX = x;
+    originHeldY = y;
+    gl.uniform2f(originAt, x, y);
+  };
+  type BlitJob = {
+    v: GlassView;
+    tileX: number;
+    tileY: number;
+    tileW: number;
+    tileH: number;
+    dstX: number;
+    dstY: number;
+    devW: number;
+    devH: number;
+    cancelled: boolean;
+  };
+  const blits: BlitJob[] = [];
+  let shelfX = 0;
+  let shelfY = 0;
+  let shelfH = 0;
+  let batchCleared = false;
+  const resetBatch = () => {
+    blits.length = 0;
+    shelfX = 0;
+    shelfY = 0;
+    shelfH = 0;
+    batchCleared = false;
+  };
+  const blitTile = (job: BlitJob) => {
+    const srcY = glCanvas.height - job.tileY - job.tileH;
+    job.v.ctx.clearRect(0, 0, job.devW, job.devH);
+    job.v.ctx.drawImage(
+      glCanvas,
+      job.tileX,
+      srcY,
+      job.tileW,
+      job.tileH,
+      job.dstX,
+      job.dstY,
+      job.tileW,
+      job.tileH,
+    );
+  };
+  const canBlit = (job: BlitJob) => {
+    if (job.cancelled || !views.has(job.v)) return false;
+    const canvas = job.v.ctx.canvas ?? job.v.canvas;
+    return canvas.width === job.devW && canvas.height === job.devH;
+  };
+  let flushingBlits: BlitJob[] | null = null;
+  const flushBlits = () => {
+    if (!blits.length) return;
+    const jobs = blits.splice(0);
+    shelfX = 0;
+    shelfY = 0;
+    shelfH = 0;
+    batchCleared = false;
+    if (dead) {
+      for (const job of jobs) shown.delete(job.v);
+      return;
+    }
+    const prev = flushingBlits;
+    flushingBlits = jobs;
+    try {
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i]!;
+        if (dead) {
+          for (let j = i; j < jobs.length; j++) shown.delete(jobs[j]!.v);
+          return;
+        }
+        if (!canBlit(job)) {
+          shown.delete(job.v);
+          continue;
+        }
+        blitTile(job);
+        job.v.drawn?.();
+      }
+    } finally {
+      flushingBlits = prev;
+    }
+  };
+  const clearBatchBuffer = () => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  };
+  const allocTile = (tileW: number, tileH: number) => {
+    if (tileW > maxBatchW || tileH > maxBatchH) {
+      flushBlits();
+      if (glCanvas.width < tileW || glCanvas.height < tileH) {
+        glCanvas.width = Math.max(glCanvas.width, tileW);
+        glCanvas.height = Math.max(glCanvas.height, tileH);
+      }
+      clearBatchBuffer();
+      return { tileX: 0, tileY: 0, oversized: true };
+    }
+    const packW = Math.min(glCanvas.width, maxBatchW);
+    const packH = Math.min(glCanvas.height, maxBatchH);
+    if (shelfX + tileW <= packW && shelfY + Math.max(shelfH, tileH) <= packH) {
+      const tileX = shelfX;
+      const tileY = shelfY;
+      // Keep tile origins even so 2x2 GPU derivative quads (fwidth) match unbatched draws bit-for-bit.
+      shelfX = (shelfX + tileW + 1) & ~1;
+      if (tileH > shelfH) shelfH = tileH;
+      return { tileX, tileY, oversized: false };
+    }
+    const nextShelfY = (shelfY + shelfH + 1) & ~1;
+    if (shelfX > 0 && tileW <= packW && nextShelfY + tileH <= packH) {
+      shelfY = nextShelfY;
+      shelfX = (tileW + 1) & ~1;
+      shelfH = tileH;
+      return { tileX: 0, tileY: shelfY, oversized: false };
+    }
+    const hadBlits = blits.length > 0;
+    flushBlits();
+    if (hadBlits) {
+      const nextW = Math.min(
+        maxBatchW,
+        Math.max(glCanvas.width, tileW, glCanvas.width < maxBatchW ? Math.max(256, glCanvas.width * 2) : 0),
+      );
+      const nextH = Math.min(
+        maxBatchH,
+        Math.max(
+          glCanvas.height,
+          tileH,
+          glCanvas.height < maxBatchH ? Math.max(256, glCanvas.height * 2) : 0,
+        ),
+      );
+      if (nextW > glCanvas.width) glCanvas.width = nextW;
+      if (nextH > glCanvas.height) glCanvas.height = nextH;
+    } else {
+      if (glCanvas.width < tileW) glCanvas.width = tileW;
+      if (glCanvas.height < tileH) glCanvas.height = tileH;
+    }
+    shelfX = (tileW + 1) & ~1;
+    shelfY = 0;
+    shelfH = tileH;
+    return { tileX: 0, tileY: 0, oversized: false };
+  };
   /** What uFrostPass.x holds now. */
   let frostPassHeld = 0;
   const frostPic = {
@@ -3302,10 +3611,11 @@ function createEngine(): GlassEngine | null {
     const k = unit * dpr;
     const cx = (m.cx + m.bodyX) / unit;
     const cy = m.cy / unit;
-    const x0 = Math.max(0, Math.floor((cx - side) * k) - SHOWN.pad);
+    const x0 = Math.max(0, Math.floor((cx - side) * k) - SHOWN.pad) & ~1;
     const x1 = Math.min(devW, Math.ceil((cx + side) * k) + SHOWN.pad);
     const y0 = Math.max(0, Math.floor((cy - up) * k) - SHOWN.pad);
-    const y1 = Math.min(devH, Math.ceil((cy + down) * k) + SHOWN.pad);
+    let y1 = Math.min(devH, Math.ceil((cy + down) * k) + SHOWN.pad);
+    if ((devH - y1) & 1) y1 += 1;
     if (!(x1 > x0 && y1 > y0)) return null;
     return (x1 - x0) * (y1 - y0) < SHOWN.most * devW * devH ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
   };
@@ -3441,7 +3751,7 @@ function createEngine(): GlassEngine | null {
     let picture: Mirrored | undefined;
     /** That picture shows something new: the rim goes over to it from this frame on (MIRROR.fade). */
     let begun = false;
-    let pendingProbe: Omit<GlanceProbe, "pbo" | "sync"> | null = null;
+    let pendingProbe: GlanceProbeInfo | null = null;
     /** The surroundings this view has, and how much of the new picture is in them on this frame (-1 = all of it, as ever). */
     let seen: Mirrored | undefined;
     let share = -1;
@@ -3480,7 +3790,6 @@ function createEngine(): GlassEngine | null {
         );
       }
       seen = a;
-      if (pollGlanceProbe(a)) fresh = false;
       const taken = a;
       const reach = clamp(
         f.height * MIRROR.reach,
@@ -3808,12 +4117,17 @@ function createEngine(): GlassEngine | null {
     // The same layers and the same uniforms as the frame on the canvas: nothing to draw.
     if (fresh && on.sent.length === sent.length && sent.every((value, i) => value === on.sent[i])) return;
     on.sent = sent.slice();
-    // The shared GL canvas only grows; each view is drawn into its bottom-left corner.
-    if (glCanvas.width < devW || glCanvas.height < devH) {
-      glCanvas.width = Math.max(glCanvas.width, devW);
-      glCanvas.height = Math.max(glCanvas.height, devH);
+    // Only where this frame is anything but empty (see `shownOf`): the rest of the canvas is cleared.
+    const only = shownOf(m, dpr, devW, devH, count, !!glow?.halo);
+    const dstX = only ? only.x : 0;
+    const dstY = only ? only.y : 0;
+    const tileW = only ? only.w : devW;
+    const tileH = only ? only.h : devH;
+    const { tileX, tileY, oversized } = allocTile(tileW, tileH);
+    if (!oversized && !batchCleared) {
+      clearBatchBuffer();
+      batchCleared = true;
     }
-    gl.viewport(0, 0, devW, devH);
     // What lies beneath, what rides on top and what surrounds the glass: the pictures taken on
     // this frame are uploaded, the others are the ones this view already has.
     gl.activeTexture(gl.TEXTURE0);
@@ -3830,7 +4144,7 @@ function createEngine(): GlassEngine | null {
       gl.activeTexture(gl.TEXTURE5);
       upload(picture.next, around.canvas, true);
       if (pendingProbe && picture.was.tex && picture.next.tex) {
-        startGlanceProbe(picture, picture.was.tex, picture.next.tex, devW, devH, pendingProbe);
+        queueGlanceProbe(v, picture, picture.was.tex, picture.next.tex, pendingProbe);
       }
     } else if (picture && pendingProbe?.redirect && picture.next.tex) {
       const staged: Picture = { tex: null, w: 0, h: 0 };
@@ -3838,7 +4152,7 @@ function createEngine(): GlassEngine | null {
       upload(staged, around.canvas, true);
       if (
         staged.tex &&
-        !startGlanceProbe(picture, picture.next.tex, staged.tex, devW, devH, { ...pendingProbe, staged })
+        !queueGlanceProbe(v, picture, picture.next.tex, staged.tex, { ...pendingProbe, staged })
       ) {
         applyRedirect(picture, staged, pendingProbe);
         share = 0;
@@ -3849,7 +4163,7 @@ function createEngine(): GlassEngine | null {
     }
     if (seen?.since && !seen.probe?.redirect) {
       if (share >= 1) settle(seen);
-      else mix(seen, share, devW, devH);
+      else mix(seen, share);
     }
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, seen?.pic.tex || blank.back);
@@ -3876,10 +4190,10 @@ function createEngine(): GlassEngine | null {
       // Nothing of what it held is kept: a GPU that draws in tiles need not load it back.
       gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
       gl.viewport(0, 0, fw, fh);
+      setOrigin(0, 0);
       gl.uniform4f(frostPassAt, 1, texel, sx, sy);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, devW, devH);
       gl.bindTexture(gl.TEXTURE_2D, frostPic.tex);
       gl.uniform4f(frostPassAt, 2, texel, sx, sy);
       frostPassHeld = 2;
@@ -3887,29 +4201,19 @@ function createEngine(): GlassEngine | null {
       gl.uniform4f(frostPassAt, 0, 1, 0, 0);
       frostPassHeld = 0;
     }
-    // Only where this frame is anything but empty (see `shownOf`): the rest of the canvas is cleared.
-    const only = shownOf(m, dpr, devW, devH, count, !!glow?.halo);
-    if (only) {
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(only.x, devH - only.y - only.h, only.w, only.h);
-    }
+    setOrigin(tileX - dstX, tileY - (devH - dstY - tileH));
+    gl.viewport(tileX, tileY, tileW, tileH);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(tileX, tileY, tileW, tileH);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    v.ctx.clearRect(0, 0, devW, devH);
-    if (only) {
-      gl.disable(gl.SCISSOR_TEST);
-      v.ctx.drawImage(
-        glCanvas,
-        only.x,
-        glCanvas.height - devH + only.y,
-        only.w,
-        only.h,
-        only.x,
-        only.y,
-        only.w,
-        only.h,
-      );
-    } else v.ctx.drawImage(glCanvas, 0, glCanvas.height - devH, devW, devH, 0, 0, devW, devH);
-    v.drawn?.();
+    gl.disable(gl.SCISSOR_TEST);
+    const job: BlitJob = { v, tileX, tileY, tileW, tileH, dstX, dstY, devW, devH, cancelled: false };
+    if (oversized) {
+      blitTile(job);
+      v.drawn?.();
+    } else {
+      blits.push(job);
+    }
   };
 
   /** Motion handed over from outside (see `drive` on GlassEngine): stepped first on every frame, until it rests. */
@@ -3948,10 +4252,12 @@ function createEngine(): GlassEngine | null {
     try {
       runFrame(now);
     } finally {
+      if (blits.length) resetBatch();
       frameResolved = null;
     }
   };
   const runFrame = (now: number) => {
+    pollGlanceBatches();
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
     last = now;
     const still = softwareGl || isReducedMotion(reduced);
@@ -4042,6 +4348,8 @@ function createEngine(): GlassEngine | null {
       for (const v of changed)
         if (v.visible && !due.some((d) => d.v === v)) draw(v, false, regrouped.has(v), lensOf.get(v));
     }
+    flushBlits();
+    commitGlanceBatch();
     // A view may have woken the engine during this frame (a popup that has just gone back in
     // does): the next frame is then already asked for, and asking again would start a second
     // loop beside this one, for as long as anything on the page moves.
@@ -4068,9 +4376,9 @@ function createEngine(): GlassEngine | null {
       }
       if (again) wake();
     }
-    // A fade of the surroundings asks for the next frame and for nothing else: it is no motion on
-    // the page, and no picture waits for it to end.
-    if (turning.size || waiting) wake();
+    // A fade of the surroundings (or an in-flight glance probe batch) asks for the next frame and
+    // for nothing else: it is no motion on the page, and no picture waits for it to end.
+    if (turning.size || waiting || inFlightGlanceBatches.length) wake();
   };
   const wake = () => {
     if (!raf && !dead) raf = requestAnimationFrame(frame);
@@ -4414,6 +4722,11 @@ function createEngine(): GlassEngine | null {
   window.addEventListener("resize", invalidateAll, { passive: true });
   glCanvas.addEventListener("webglcontextlost", () => {
     dead = true;
+    resetBatch();
+    for (const a of mirrored.values()) a.probe = null;
+    openProbes.length = 0;
+    inFlightGlanceBatches.length = 0;
+    glancePboPool.length = 0;
     for (const v of views) {
       v.lost();
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
@@ -4427,10 +4740,10 @@ function createEngine(): GlassEngine | null {
     }
     pulls.clear();
     startCoast();
-    engine = undefined;
+    if (engine === inst) engine = undefined;
   });
 
-  return {
+  const inst: GlassEngine = {
     add: (v) => {
       views.add(v);
       meltsChanged = true;
@@ -4438,6 +4751,15 @@ function createEngine(): GlassEngine | null {
     },
     remove: (v) => {
       views.delete(v);
+      shown.delete(v);
+      for (const job of blits) {
+        if (job.v === v) job.cancelled = true;
+      }
+      if (flushingBlits) {
+        for (const job of flushingBlits) {
+          if (job.v === v) job.cancelled = true;
+        }
+      }
       lights.delete(v);
       flashes.delete(v);
       // The glass that melted into it lets go.
@@ -4496,6 +4818,7 @@ function createEngine(): GlassEngine | null {
     },
     resolveColor,
   };
+  return inst;
 }
 
 let engine: GlassEngine | null | undefined;
@@ -4503,6 +4826,6 @@ let engine: GlassEngine | null | undefined;
 /** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
 export function getGlassEngine(): GlassEngine | null {
   if (typeof window === "undefined") return null;
-  if (engine === undefined) engine = createEngine();
+  if (engine === undefined) engine = createGlassEngine();
   return engine;
 }

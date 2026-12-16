@@ -134,6 +134,9 @@ export default {
   "comments.delete": "Apagar comentário",
   "comments.orphan": "Este trecho não está mais na página.",
   "comments.resolvedBy": "Resolvido por {who}",
+  "comments.deletedDraftTitle": "Esta conversa foi apagada. Sua resposta não enviada foi mantida abaixo.",
+  "comments.copyDraft": "Copiar resposta",
+  "comments.discardDraft": "Descartar",
 
   "proposals.title": { one: "{count} proposta para revisar", other: "{count} propostas para revisar" },
   "proposals.by": "Proposta de {who}",
