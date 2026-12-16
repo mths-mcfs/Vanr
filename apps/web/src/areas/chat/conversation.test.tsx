@@ -775,4 +775,145 @@ describe("live run streaming isolation and delivery updates", () => {
       memoItem.type = origItem;
     }
   });
+
+  test("hydrates active runs in parallel with slow channel history so Composer delivery is ready immediately", async () => {
+    const server = newServer();
+    server.state.messages = [
+      message({ id: "msg_slow_1", body: "Channel history loaded", createdAt: at(-5) }),
+    ];
+    server.chat.startRun({
+      workspaceId: WS,
+      runId: "run_parallel",
+      agentId: "agt_scout",
+      channelId: "ch_general",
+      initiatedBy: "usr_ana",
+    });
+    // Hold listChannelMessages so listChannelActiveRuns completes while history is still loading.
+    const historyGate = server.delay("listChannelMessages");
+    const app = await open("/channel/ch_general", "usr_ana", server);
+
+    // Active runs must start and settle in parallel before listChannelMessages resolves.
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "listChannelActiveRuns")).toHaveLength(1),
+    );
+    await act(async () => {});
+    expect(screen.queryByRole("textbox", { name: "Write in #general" })).toBeNull();
+
+    // Release history: Composer immediately has liveAgents hydrated with no duplicate active-runs fetch.
+    await act(async () => {
+      historyGate.release();
+    });
+    const field = await screen.findByRole("textbox", { name: "Write in #general" });
+    fireEvent.change(field, { target: { value: "@scout check immediately" } });
+
+    const queueRadio = screen.getByRole("radio", { name: "After it finishes" });
+    await app.user.click(queueRadio);
+    await app.user.click(screen.getByRole("button", { name: "Send after it finishes" }));
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(1),
+    );
+    expect(server.calls.find((call) => call.method === "createChannelMessage")?.params.delivery).toBe(
+      "queue",
+    );
+    expect(server.calls.filter((call) => call.method === "listChannelActiveRuns")).toHaveLength(1);
+  });
+
+  test("non-virtualized older-page prepend excludes prior live-run scrollHeight growth", async () => {
+    const memoLog = MessageLog as unknown as { type: (...args: unknown[]) => unknown };
+    const origLog = memoLog.type;
+    let messageLogRenders = 0;
+    memoLog.type = function countedPrependLog(...args: unknown[]) {
+      messageLogRenders += 1;
+      return origLog.apply(this, args);
+    };
+    let rectCalls = 0;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+
+    try {
+      const server = newServer();
+      server.state.messages = [];
+      for (let i = 1; i <= 101; i += 1) {
+        server.state.messages.push(
+          message({
+            id: `msg_p_${i}`,
+            body: `History line ${i}`,
+            createdAt: at(-200 + i),
+          }),
+        );
+      }
+      server.chat.startRun({
+        workspaceId: WS,
+        runId: "run_prepend_s2",
+        agentId: "agt_scout",
+        channelId: "ch_general",
+        initiatedBy: "usr_ana",
+      });
+
+      const app = await open("/channel/ch_general", "usr_ana", server);
+      await screen.findByText("History line 101");
+      await screen.findByRole("region", { name: "Scout at work" });
+      const box = document.querySelector<HTMLDivElement>(".chat__scroll");
+      if (box === null) throw new Error("missing .chat__scroll");
+
+      // Unvirtualized (happy-dom clientHeight === 0): baseline scrollHeight=1000, scrollTop=40.
+      let boxHeight = 1000;
+      let boxTop = 40;
+      Object.defineProperty(box, "scrollHeight", { get: () => boxHeight, configurable: true });
+      Object.defineProperty(box, "scrollTop", {
+        get: () => boxTop,
+        set: (v: number) => {
+          boxTop = v;
+        },
+        configurable: true,
+      });
+
+      // Sync MessageLog's lastMetrics to scrollHeight=1000, scrollTop=40.
+      await act(async () => {
+        server.emit(
+          WS,
+          {
+            type: "message.updated",
+            message: message({ id: "msg_p_101", body: "History line 101 (synced)", createdAt: at(-99) }),
+          },
+          "ch_general",
+        );
+      });
+      await screen.findByText("History line 101 (synced)");
+      fireEvent.scroll(box);
+
+      // Live run grows scrollHeight 1000 -> 1200 below MessageLog with 0 MessageLog renders and 0 reflows.
+      messageLogRenders = 0;
+      rectCalls = 0;
+      HTMLElement.prototype.getBoundingClientRect = function countedRect(...args) {
+        rectCalls += 1;
+        return origRect.apply(this, args);
+      };
+      const base = { runId: "run_prepend_s2", agentId: "agt_scout", channelId: "ch_general", threadId: null };
+      for (let seq = 0; seq < 10; seq += 1) {
+        boxHeight = 1000 + (seq + 1) * 20;
+        act(() => {
+          server.emit(WS, { type: "run.text_delta", ...base, seq, text: `line${seq} ` }, "ch_general");
+        });
+      }
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+      expect(boxHeight).toBe(1200);
+      expect(messageLogRenders).toBe(0);
+      expect(rectCalls).toBe(0);
+
+      // Load older messages: captures live scrollHeight=1200, then +300px of older rows arrive -> 1500.
+      const olderGate = server.delay("listChannelMessages");
+      await app.user.click(screen.getByRole("button", { name: "Show earlier messages" }));
+      boxHeight = 1500;
+      await act(async () => {
+        olderGate.release();
+      });
+      await screen.findByText("History line 1");
+
+      // Compensates only the +300px prepend (40 + 300 = 340), excluding the prior +200px live-run growth.
+      expect(boxTop).toBe(340);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+      memoLog.type = origLog;
+    }
+  });
 });

@@ -571,27 +571,12 @@ const selectVisibleUntil = (runs: readonly LiveRun[]): number | null => {
 };
 
 /**
- * The live runs of a conversation: the server's list, kept current by the run events.
- * When `threadId` is given, only runs belonging to that thread trigger re-renders.
+ * Keeps the channel's active-run store hydrated from `listChannelActiveRuns` without subscribing
+ * the caller to per-token run updates.
  */
-export function useLiveRuns(workspaceId: string, channelId: string, threadId?: string) {
+export function useChannelRunsHydration(workspaceId: string, channelId: string) {
   const clock = useClock();
   const store = useChannelRunsStore(workspaceId, channelId);
-  const select = useCallback(
-    (runs: readonly LiveRun[]): readonly LiveRun[] => {
-      if (threadId === undefined) return runs;
-      let matched: LiveRun[] | null = null;
-      for (const run of runs) {
-        if (run.threadId === threadId) {
-          matched ??= [];
-          matched.push(run);
-        }
-      }
-      return matched ?? NO_RUNS;
-    },
-    [threadId],
-  );
-  const runs = useLiveRunsSelector(workspaceId, channelId, select, sameRunRefs);
   // Every answer is a new value, even one equal to the last: an empty list read again after a
   // reconnect still ends the runs heard of in between.
   const active = useApiQuery(
@@ -608,6 +593,62 @@ export function useLiveRuns(workspaceId: string, channelId: string, threadId?: s
   useEffect(() => {
     if (data != null) store?.list(data, askedAt.current);
   }, [data, store]);
+  return active;
+}
+
+/**
+ * Subscribes to the channel's already-hydrated live-run store without mounting a duplicate
+ * `listChannelActiveRuns` query observer. Returns `refetch` to force a fresh server read on demand.
+ */
+export function useSubscribedRuns(workspaceId: string, channelId: string, threadId?: string) {
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  const select = useCallback(
+    (runs: readonly LiveRun[]): readonly LiveRun[] => {
+      if (threadId === undefined) return runs;
+      let matched: LiveRun[] | null = null;
+      for (const run of runs) {
+        if (run.threadId === threadId) {
+          matched ??= [];
+          matched.push(run);
+        }
+      }
+      return matched ?? NO_RUNS;
+    },
+    [threadId],
+  );
+  const runs = useLiveRunsSelector(workspaceId, channelId, select, sameRunRefs);
+  const refetch = useCallback(
+    () =>
+      queryClient.refetchQueries({
+        queryKey: prefixKey(client, { method: "listChannelActiveRuns", args: { workspaceId, channelId } }),
+      }),
+    [queryClient, client, workspaceId, channelId],
+  );
+  return { runs, refetch };
+}
+
+/**
+ * The live runs of a conversation: the server's list, kept current by the run events.
+ * When `threadId` is given, only runs belonging to that thread trigger re-renders.
+ */
+export function useLiveRuns(workspaceId: string, channelId: string, threadId?: string) {
+  const select = useCallback(
+    (runs: readonly LiveRun[]): readonly LiveRun[] => {
+      if (threadId === undefined) return runs;
+      let matched: LiveRun[] | null = null;
+      for (const run of runs) {
+        if (run.threadId === threadId) {
+          matched ??= [];
+          matched.push(run);
+        }
+      }
+      return matched ?? NO_RUNS;
+    },
+    [threadId],
+  );
+  const runs = useLiveRunsSelector(workspaceId, channelId, select, sameRunRefs);
+  const active = useChannelRunsHydration(workspaceId, channelId);
   return { runs, active };
 }
 

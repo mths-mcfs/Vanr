@@ -81,12 +81,19 @@ export function rowsOf(messages: readonly Message[], newFrom: string | null): Ro
   return rows;
 }
 
+export type PrependAnchor = {
+  firstId: string | undefined;
+  scrollHeight: number;
+  scrollTop: number;
+};
+
 export const MessageLog = memo(function MessageLog({
   messages,
   unreadAtOpen,
   scroller,
   atEnd,
   prepending,
+  prependSnapshot,
   focus,
   label,
   hasHeader = false,
@@ -102,6 +109,8 @@ export const MessageLog = memo(function MessageLog({
   atEnd: RefObject<boolean>;
   /** Set while older messages are being added at the start. */
   prepending: RefObject<boolean>;
+  /** Live scroll geometry captured at the exact moment an older-page load started. */
+  prependSnapshot?: RefObject<PrependAnchor | null>;
   /** A message to bring on screen (a recap's source); `at` changes on every request. */
   focus: { id: string; at: number } | null;
   label: string;
@@ -168,11 +177,7 @@ export const MessageLog = memo(function MessageLog({
   // Detect an older-page prepend even if the parent cleared `prepending` on `loadingOlder` before rows landed.
   const firstId = messages[0]?.id;
   const tailId = messages.at(-1)?.id;
-  const prependAnchor = useRef<{
-    firstId: string | undefined;
-    scrollHeight: number;
-    scrollTop: number;
-  } | null>(null);
+  const prependAnchor = useRef<PrependAnchor | null>(null);
   const lastMetrics = useRef<{
     firstId: string | undefined;
     tailId: string | undefined;
@@ -195,6 +200,7 @@ export const MessageLog = memo(function MessageLog({
     if (shifting) {
       setScrollPrepending(box, true);
       const anchor =
+        prependSnapshot?.current ??
         prependAnchor.current ??
         (prepended && lastMetrics.current !== null
           ? {
@@ -212,10 +218,15 @@ export const MessageLog = memo(function MessageLog({
         }
         syncScrollOwner(box);
         prependAnchor.current = null;
+        if (prependSnapshot !== undefined) prependSnapshot.current = null;
         setScrollPrepending(box, false);
+      } else if (anchor !== null && firstId === anchor.firstId && box !== null) {
+        anchor.scrollHeight = box.scrollHeight;
+        anchor.scrollTop = box.scrollTop;
       }
     } else {
       prependAnchor.current = null;
+      if (prependSnapshot !== undefined) prependSnapshot.current = null;
       setScrollPrepending(box, false);
     }
     if (box !== null) {
@@ -227,7 +238,7 @@ export const MessageLog = memo(function MessageLog({
         scrollTop: box.scrollTop,
       };
     }
-  }, [scroller, shifting, prepended, firstId, tailId, messages, virtual]);
+  }, [scroller, shifting, prepended, firstId, tailId, messages, virtual, prependSnapshot]);
 
   // The first place: the "New" line near the top of the screen, else the end.
   const placed = useRef(false);
@@ -260,11 +271,12 @@ export const MessageLog = memo(function MessageLog({
     const onScroll = () => {
       if (lastMetrics.current !== null) lastMetrics.current.scrollTop = element.scrollTop;
       if (prependAnchor.current !== null) prependAnchor.current.scrollTop = element.scrollTop;
+      if (prependSnapshot?.current != null) prependSnapshot.current.scrollTop = element.scrollTop;
       if (element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END_PX) setUnseen(0);
     };
     element.addEventListener("scroll", onScroll, { passive: true });
     return () => element.removeEventListener("scroll", onScroll);
-  }, [scroller]);
+  }, [scroller, prependSnapshot]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a new request moves the list.
   useEffect(() => {

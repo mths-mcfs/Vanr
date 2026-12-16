@@ -23,13 +23,15 @@ import { Composer } from "./Composer.tsx";
 import { ConversationProvider, useConversation } from "./context.tsx";
 import { Drafts } from "./Drafts.tsx";
 import {
+  setScrollPrepending,
+  useChannelRunsHydration,
   useFollowEnd,
   useForgetChannel,
   useHasShowingRuns,
   useHistory,
   useLiveAgents,
-  useLiveRuns,
   useMarkRead,
+  useSubscribedRuns,
   useTicker,
   useTypingPeople,
   useTypingSignal,
@@ -38,7 +40,7 @@ import {
 import { LiveRuns } from "./LiveRuns.tsx";
 import { LANDING_MS, showing } from "./live.ts";
 import { MessageItem } from "./Message.tsx";
-import { dayKey, MessageLog } from "./MessageLog.tsx";
+import { dayKey, MessageLog, type PrependAnchor } from "./MessageLog.tsx";
 import { AgentNotices } from "./Notices.tsx";
 import { RecapButton } from "./Recap.tsx";
 import { SectorCue } from "./sector.tsx";
@@ -100,6 +102,12 @@ function useMidnight(): number {
   return noon.getTime();
 }
 
+/** Hydrates the channel's active-run store immediately on open, in parallel with history, without re-rendering siblings. */
+function ChannelRunsHydrator({ workspaceId, channelId }: { workspaceId: string; channelId: string }) {
+  useChannelRunsHydration(workspaceId, channelId);
+  return null;
+}
+
 /** Subscribes to streaming run updates and the 1s elapsed ticker in isolation from History/MessageLog/Composer. */
 function ChannelLiveRuns({
   workspaceId,
@@ -114,13 +122,13 @@ function ChannelLiveRuns({
   scope: RefObject<HTMLDivElement | null>;
   shownApprovalIds: ReadonlySet<string>;
 }) {
-  const { runs, active } = useLiveRuns(workspaceId, channelId);
+  const { runs, refetch } = useSubscribedRuns(workspaceId, channelId);
   // The clock ticks only while a run is live or has just ended: an idle conversation stays still.
   const clockNow = useClock().now();
   const moving = runs.some((run) => run.endedAt === null || clockNow - run.endedAt < LANDING_MS);
   const now = useTicker(moving, 1000);
   const live = showing(runs, answers, now);
-  const onCheck = useCallback(() => void active.refetch(), [active]);
+  const onCheck = useCallback(() => void refetch(), [refetch]);
   return (
     <LiveRuns runs={live} now={now} onCheck={onCheck} scope={scope} shownApprovalIds={shownApprovalIds} />
   );
@@ -225,6 +233,7 @@ function History({
   const root = useRef<HTMLDivElement>(null);
   // Older messages are on their way in at the start: the list keeps the place from its end.
   const prepending = useRef(false);
+  const prependSnapshot = useRef<PrependAnchor | null>(null);
   const [unread] = useState(unreadAtOpen);
 
   const { messages } = history;
@@ -254,13 +263,26 @@ function History({
     root.current?.querySelector(".chat-live")?.scrollIntoView({ block: "nearest" });
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: once the first message changed, the older ones are in.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once older loading settles, clear any pending prepend state.
   useLayoutEffect(() => {
-    prepending.current = false;
-  }, [messages[0]?.id, history.loadingOlder]);
+    if (!history.loadingOlder) {
+      prepending.current = false;
+      prependSnapshot.current = null;
+      setScrollPrepending(scroller.current, false);
+    }
+  }, [messages[0]?.id, history.loadingOlder, scroller]);
 
   const loadOlder = () => {
     prepending.current = true;
+    const box = scroller.current;
+    if (box !== null) {
+      setScrollPrepending(box, true);
+      prependSnapshot.current = {
+        firstId: messages[0]?.id,
+        scrollHeight: box.scrollHeight,
+        scrollTop: box.scrollTop,
+      };
+    }
     void history.loadOlder();
   };
 
@@ -342,6 +364,7 @@ function History({
               scroller={scroller}
               atEnd={atEnd}
               prepending={prepending}
+              prependSnapshot={prependSnapshot}
               focus={focus}
               label={t("history.label")}
               hasHeader={history.canLoadOlder}
@@ -427,6 +450,7 @@ function ConversationView({
   if (lost) return <Forgotten workspaceId={workspaceId} channelId={channelId} />;
   return (
     <ConversationProvider workspaceId={workspaceId} channelId={channelId} member={member}>
+      <ChannelRunsHydrator workspaceId={workspaceId} channelId={channelId} />
       <div className="chat" data-thread={thread !== undefined || undefined}>
         <div className="chat__main">
           <Header target={target} onFocus={onFocus} />
