@@ -77,7 +77,7 @@ export const PLACES: readonly Place[] = [
     id: "work",
     icon: ListChecks,
     route: "issues",
-    inside: ["issues", "issue", "assignments", "assignment", "calendar"],
+    inside: ["issues", "issue", "project", "assignments", "assignment", "calendar"],
   },
   {
     id: "knowledge",

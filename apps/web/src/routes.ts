@@ -162,6 +162,7 @@ export const ROUTES = {
   assignment: inWorkspace("/assignments/$assignmentId", "work"),
   issues: inWorkspace("/issues", "work"),
   issue: inWorkspace("/issues/$issueSeq", "work"),
+  project: inWorkspace("/projects/$projectId", "work"),
   routines: inWorkspace("/routines", "work"),
   calendar: inWorkspace("/calendar", "work"),
 
