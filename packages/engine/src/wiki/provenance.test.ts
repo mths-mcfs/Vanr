@@ -645,9 +645,34 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       "==[[A]]==\n\n==@(vanr:person:usr_1)==\n\n[@(vanr:person:usr_1)](https://example.org)\n\n==a $math$ b==",
       "**==bold==**s\n\n==**bold**==s\n\npré==-pago==\n\n==https://example.com==\n\n==https://example.com==.",
       `${"<details><summary>A</summary>\n\n".repeat(20)}X\n\n${"</details>\n\n".repeat(20)}`,
+      // Round 3 parity checks: S4 literal '=' adjacent to '==', S7 styled autolinks, S11 multi-line opaque blockquote, S12 #tag/block-id boundaries.
+      "==x=42==\n\nx==\\=42==\n\n==x==\\===42==\n\n==x\\===42\n\nx\\===42==\n\n==x==\\=42",
+      "==**https://example.com**==\n\n==*https://example.com*==\n\n==_https://example.com_==\n\n==~~https://example.com~~==\n\n==**_https://example.com_**==",
+      "> **Review\n> @(vanr:person:usr_1)** today.\n\n> > **Review\n> > @(vanr:person:usr_1)** today.",
+      "==**#bug**==\n\n==`#bug`==\n\n==`code`#bug==\n\n==foo#bug==\n\n==*foo*#bug==\n\n==[#bug](https://example.com)==\n\n==[x](https://example.com)#bug==\n\n==**foo ^b1**==",
     ]) {
       assertMatchesMilkdown(sample);
     }
+
+    // S12: human `==**#bug**==` followed by agent `#bug` keeps distinct hashes and authorship.
+    const prov = deriveWikiProvenance([
+      {
+        version: 1,
+        body: "==**#bug**==",
+        author: { type: "person", id: "u1" },
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        version: 2,
+        body: "==**#bug**==\n\n#bug",
+        author: { type: "agent", id: "a1" },
+        createdAt: "2026-01-02T00:00:00Z",
+      },
+    ]);
+    expect(prov.blocks).toHaveLength(2);
+    expect(prov.blocks[0]?.author).toEqual({ type: "person", id: "u1" });
+    expect(prov.blocks[1]?.author).toEqual({ type: "agent", id: "a1" });
+    expect(prov.blocks[0]?.textHash).not.toBe(prov.blocks[1]?.textHash);
   });
 
   test("stays linear on adversarial emphasis and link reference definition inputs", () => {
@@ -675,6 +700,15 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     const refMs = performance.now() - tRef;
     expect(refBlocks).toHaveLength(8000);
     expect(refMs).toBeLessThan(50);
+
+    // A7: alternating images and links scale linearly instead of scanning all prior atoms per link.
+    splitMarkdownBlocks("![i](p) [a](b) ".repeat(256));
+    const linkAtomInput = "![i](p) [a](b) ".repeat(16000);
+    const tLink = performance.now();
+    const linkBlocks = splitMarkdownBlocks(linkAtomInput);
+    const linkMs = performance.now() - tLink;
+    expect(linkBlocks).toHaveLength(1);
+    expect(linkMs).toBeLessThan(250);
   });
 
   test("preserves Object.prototype entity names without throwing and handles deeply nested blockquotes without stack overflow", () => {

@@ -16,8 +16,9 @@ import {
   tableCellSchema,
   tableHeaderSchema,
 } from "@milkdown/kit/preset/gfm";
+import { Plugin } from "@milkdown/kit/prose/state";
 import type { RemarkPluginRaw } from "@milkdown/kit/transformer";
-import { $markSchema, $nodeSchema, $remark, type GetNodeSchema } from "@milkdown/kit/utils";
+import { $markSchema, $nodeSchema, $prose, $remark, type GetNodeSchema } from "@milkdown/kit/utils";
 import { parseLinkInner } from "./links";
 import { formatWikiMention, isValidMentionId, isWikiMentionKind, parseWikiMention } from "./mentions";
 import {
@@ -230,20 +231,87 @@ function resolveAllHighlight(events: MicromarkEvent[], context: MicromarkContext
           (innerTok.end._index === innerTok.start._index ||
             (innerTok.end._index === innerTok.start._index + 1 && innerTok.end._bufferIndex === -1));
         if (sameChunk && raw.endsWith("==") && !raw.endsWith("===")) {
-          const trimmed = raw.slice(0, -2);
+          const topOpen = openers[openers.length - 1] ?? -1;
+          // Collect unmatched inner emphasis/strikethrough openers inside the active highlight so
+          // `==**https://example.com**==` splits both `**` and `==` off the autolink URL.
+          const innerOpeners: {
+            type: "attentionSequence" | "strikethroughSequenceTemporary";
+            text: string;
+          }[] = [];
+          for (let k = topOpen + 1; k < out.length; k++) {
+            const prevEv = out[k];
+            if (prevEv?.[0] !== "exit") continue;
+            const prevType = prevEv[1].type;
+            if (prevType === "attentionSequence" || prevType === "strikethroughSequenceTemporary") {
+              const seq = context.sliceSerialize(prevEv[1]);
+              if (
+                prevEv[1]._close &&
+                innerOpeners.length > 0 &&
+                innerOpeners[innerOpeners.length - 1]?.text === seq
+              ) {
+                innerOpeners.pop();
+              } else if (prevEv[1]._open) {
+                innerOpeners.push({ type: prevType, text: seq });
+              }
+            }
+          }
+
+          let trimmed = raw.slice(0, -2);
+          const innerClosers: {
+            type: "attentionSequence" | "strikethroughSequenceTemporary";
+            startOffset: number;
+            endOffset: number;
+          }[] = [];
+          while (innerOpeners.length > 0) {
+            let matchedIdx = -1;
+            for (let idx = 0; idx < innerOpeners.length; idx++) {
+              const candidate = innerOpeners[idx];
+              if (
+                !candidate ||
+                trimmed.length <= candidate.text.length ||
+                !trimmed.endsWith(candidate.text)
+              ) {
+                continue;
+              }
+              const beforeIdx = trimmed.length - candidate.text.length - 1;
+              if (beforeIdx >= 0 && trimmed.charCodeAt(beforeIdx) === candidate.text.charCodeAt(0)) continue;
+              matchedIdx = idx;
+              break;
+            }
+            if (matchedIdx < 0) break;
+            const matched = innerOpeners.splice(matchedIdx, 1)[0];
+            if (!matched) break;
+            const endOffset = trimmed.length;
+            const startOffset = endOffset - matched.text.length;
+            innerClosers.push({ type: matched.type, startOffset, endOffset });
+            trimmed = trimmed.slice(0, startOffset);
+          }
+          innerClosers.reverse();
+
           const validTrimmed =
             innerTok.type === "literalAutolinkHttp"
               ? trimmed.indexOf("://") >= 0 && trimmed.indexOf("://") + 3 < trimmed.length
               : trimmed.length > 4;
           if (validTrimmed) {
             const oldEnd = { ...innerTok.end };
-            const newEnd = advancePointInChunk(innerTok.start, trimmed.length);
-            innerTok.end = { ...newEnd };
-            ev[1].end = { ...newEnd };
+            const urlEnd = advancePointInChunk(innerTok.start, trimmed.length);
+            const hlStart = advancePointInChunk(innerTok.start, raw.length - 2);
+            innerTok.end = { ...urlEnd };
+            ev[1].end = { ...urlEnd };
             out.push(ev, innerEnter, innerExit, outerExit);
+            for (const closer of innerClosers) {
+              const delimTok: MicromarkToken = {
+                type: closer.type,
+                start: advancePointInChunk(innerTok.start, closer.startOffset),
+                end: advancePointInChunk(innerTok.start, closer.endOffset),
+                _close: true,
+                _open: false,
+              };
+              out.push(["enter", delimTok, context], ["exit", delimTok, context]);
+            }
             closeHighlight({
               type: "wikiHighlightSequence",
-              start: { ...newEnd },
+              start: hlStart,
               end: oldEnd,
               _close: true,
             });
@@ -306,7 +374,7 @@ const highlightHandler = Object.assign(
     const open = tracker.move("==");
     const inner = state.containerPhrasing(node, {
       ...tracker.current(),
-      before: open,
+      before: "=",
       after: "=",
     });
     const close = tracker.move("==");
@@ -573,6 +641,18 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
         notInConstruct: CONSTRUCTS_WITHOUT_INLINE,
       },
       {
+        character: "=",
+        before: "^=",
+        inConstruct: "phrasing",
+        notInConstruct: CONSTRUCTS_WITHOUT_INLINE,
+      },
+      {
+        character: "=",
+        after: "=$",
+        inConstruct: "phrasing",
+        notInConstruct: CONSTRUCTS_WITHOUT_INLINE,
+      },
+      {
         character: "@",
         after: "\\(vanr:",
         inConstruct: "phrasing",
@@ -596,9 +676,34 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
     return false;
   };
 
+  type ContainerPrefix = { quotes: number; indent: number };
+  const NO_PREFIX: ContainerPrefix = { quotes: 0, indent: 0 };
+  const containerPrefixOf = (src: string, offset: number): ContainerPrefix => {
+    const lead = src.slice(src.lastIndexOf("\n", offset - 1) + 1, offset);
+    const quotes = lead.match(/>/g)?.length ?? 0;
+    const indent = lead
+      .replace(/[-+*]|\d+[.)]/g, (m) => " ".repeat(m.length))
+      .replace(/[ \t]*>[ \t]?/g, "").length;
+    return { quotes, indent };
+  };
+  const stripContainerContinuation = (slice: string, prefix: ContainerPrefix): string => {
+    if (!slice.includes("\n") || (prefix.quotes === 0 && prefix.indent === 0)) return slice;
+    return slice
+      .split("\n")
+      .map((line, i) => {
+        if (!i) return line;
+        let rest = line;
+        for (let q = 0; q < prefix.quotes; q++) rest = rest.replace(/^[ \t]*>[ \t]?/, "");
+        let removed = 0;
+        while (removed < prefix.indent && rest.charCodeAt(removed) === 32) removed++;
+        return removed > 0 ? rest.slice(removed) : rest;
+      })
+      .join("\n");
+  };
+
   return (tree: unknown, file: unknown) => {
     const src = String(file);
-    const walk = (node: MdNode, toggleDepth = 0) => {
+    const walk = (node: MdNode, toggleDepth = 0, prefix: ContainerPrefix = NO_PREFIX) => {
       if (!node.children) return;
       const canGroupToggles = node.type === "root" || node.type === "blockquote" || node.type === "listItem";
       const flow = canGroupToggles || node.type === "wikiToggle";
@@ -630,21 +735,13 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
         const a = child.position?.start.offset;
         const b = child.position?.end.offset;
         const slice = a !== undefined && b !== undefined ? src.slice(a, b) : null;
+        const childPrefix =
+          (child.type === "paragraph" || child.type === "heading") && a !== undefined
+            ? containerPrefixOf(src, a)
+            : prefix;
         if (slice !== null) {
           if (child.type === "paragraph") {
-            const prefix = a === undefined ? "" : src.slice(src.lastIndexOf("\n", a - 1) + 1, a);
-            const quotes = prefix.match(/>/g)?.length ?? 0;
-            const indent = prefix
-              .replace(/[-+*]|\d+[.)]/g, (m) => " ".repeat(m.length))
-              .replace(/[ \t]*>[ \t]?/g, "").length;
-            const logical = slice
-              .split("\n")
-              .map((line, i) => {
-                if (!i) return line;
-                for (let q = 0; q < quotes; q++) line = line.replace(/^[ \t]*>[ \t]?/, "");
-                return line.slice(indent);
-              })
-              .join("\n");
+            const logical = stripContainerContinuation(slice, childPrefix);
             if (isBlockRaw(logical)) {
               out.push({
                 type: "paragraph",
@@ -660,7 +757,7 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
           }
           // Reference and definition: Milkdown turns them into inline links (remark-inline-links).
           if (child.type === "linkReference" || child.type === "imageReference") {
-            out.push({ type: "wikiRaw", value: slice });
+            out.push({ type: "wikiRaw", value: stripContainerContinuation(slice, prefix) });
             continue;
           }
           if (child.type === "definition") {
@@ -685,7 +782,11 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
             MENTION_WRAPPER_TYPES.has(child.type) &&
             hasDescendant(child, (n) => n.type === "wikiMention")
           ) {
-            out.push({ type: "wikiRaw", value: slice, position: child.position });
+            out.push({
+              type: "wikiRaw",
+              value: stripContainerContinuation(slice, prefix),
+              position: child.position,
+            });
             continue;
           }
         }
@@ -713,7 +814,7 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
           else if (last < child.value.length) out.push({ type: "text", value: child.value.slice(last) });
           continue;
         }
-        walk(child, child.type === "wikiToggle" ? toggleDepth + 1 : toggleDepth);
+        walk(child, child.type === "wikiToggle" ? toggleDepth + 1 : toggleDepth, childPrefix);
         // Keep `==...==` opaque when it wraps any inline atom (wiki_link, wiki_mention, math, image)
         // because y-prosemirror only preserves marks on text nodes.
         if (
@@ -721,7 +822,11 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
           slice !== null &&
           hasDescendant(child, (n) => INLINE_ATOM_TYPES.has(n.type))
         ) {
-          out.push({ type: "wikiRaw", value: slice, position: child.position });
+          out.push({
+            type: "wikiRaw",
+            value: stripContainerContinuation(slice, prefix),
+            position: child.position,
+          });
           continue;
         }
         out.push(child);
@@ -968,6 +1073,73 @@ const alignNull =
     return { ...spec, attrs: { ...spec.attrs, alignment: { ...spec.attrs?.alignment, default: null } } };
   };
 
+const ATOM_NODE_TYPES = new Set(["wiki_mention", "wiki_link", "wiki_raw"]);
+
+/**
+ * Strips marks applied locally to inline atom nodes (`wiki_mention`, `wiki_link`, `wiki_raw`) so a
+ * local editor never diverges from peers: `y-prosemirror` only syncs marks attached to text nodes.
+ */
+const stripMarksOnAtoms = $prose(
+  () =>
+    new Plugin({
+      appendTransaction(transactions, _oldState, newState) {
+        let minPos = Number.POSITIVE_INFINITY;
+        let maxPos = -1;
+        const docSize = newState.doc.content.size;
+        const expand = (from: number, to: number, tIdx: number, startMapIdx: number) => {
+          let a = from;
+          let b = to;
+          const cur = transactions[tIdx];
+          if (cur) {
+            for (let k = startMapIdx; k < cur.mapping.maps.length; k++) {
+              const m = cur.mapping.maps[k];
+              if (!m) continue;
+              a = m.map(a, -1);
+              b = m.map(b, 1);
+            }
+          }
+          for (let j = tIdx + 1; j < transactions.length; j++) {
+            const nextTr = transactions[j];
+            if (!nextTr) continue;
+            a = nextTr.mapping.map(a, -1);
+            b = nextTr.mapping.map(b, 1);
+          }
+          a = Math.max(0, Math.min(docSize, a));
+          b = Math.max(a, Math.min(docSize, b));
+          if (a < minPos) minPos = a;
+          if (b > maxPos) maxPos = b;
+        };
+        for (let t = 0; t < transactions.length; t++) {
+          const tr = transactions[t];
+          if (!tr?.docChanged) continue;
+          for (let s = 0; s < tr.steps.length; s++) {
+            const step = tr.steps[s] as { from?: number; to?: number; pos?: number } | undefined;
+            const map = tr.mapping.maps[s];
+            if (map) {
+              map.forEach((_os, _oe, ns, ne) => {
+                expand(ns, ne, t, s + 1);
+              });
+            }
+            if (typeof step?.from === "number" && typeof step?.to === "number") {
+              expand(step.from, step.to, t, s);
+            } else if (typeof step?.pos === "number") {
+              expand(step.pos, step.pos + 1, t, s);
+            }
+          }
+        }
+        if (maxPos < minPos) return null;
+        let fix = null as typeof newState.tr | null;
+        newState.doc.nodesBetween(minPos, maxPos, (node, pos) => {
+          if (node.isInline && node.marks.length > 0 && ATOM_NODE_TYPES.has(node.type.name)) {
+            fix ??= newState.tr;
+            for (const mark of node.marks) fix.removeMark(pos, pos + node.nodeSize, mark);
+          }
+        });
+        return fix;
+      },
+    }),
+);
+
 /**
  * Plugins in `.use()` order: the wiki syntax before commonmark (to catch references before
  * remark-inline-links), then the presets and the changes to their schema. No plugin here may change
@@ -979,6 +1151,7 @@ export const wikiMarkdownPlugins: MilkdownPlugin[] = [
   wikiLinkNode,
   wikiMentionNode,
   wikiRawNode,
+  stripMarksOnAtoms,
   // Without the automatic heading ids: the browser wrote them into the document when the page opened,
   // and in Yjs that becomes an edit by someone who is only reading (a dirty draft and the wrong author).
   // The table of contents uses the heading position, not the id.

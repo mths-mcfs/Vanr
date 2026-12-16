@@ -11,7 +11,7 @@ import type { RunningServer } from "../src/server";
 import { pageBySlug, savePage } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
 import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
-import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
+import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
@@ -805,6 +805,121 @@ describe("the live session without a test in the origin", () => {
     expect(upgradedDirtyRow?.dirty).toBe(true);
     expect(upgradedDirtyRow?.editors).toEqual([betoActor]);
     d1.close();
+    await unloaded(server);
+  });
+
+  test("preserves v2 CRDT history and escapes across reconnect, upgrades v1 ==x=42== cleanly, and rejects client wiki_meta writes (S2/A6)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const md = await wikiMarkdown();
+
+    // (a) v2 draft with real mention, escaped mention, and escaped mention in code span:
+    // reconnecting a tab with its local Y.Doc history must NOT duplicate content or strip backslashes.
+    const v2Body = [
+      "Mentions: @(vanr:issue:iss_7) e \\@(vanr:issue:iss_7)",
+      "",
+      "Inline code: `\\@(vanr:issue:iss_7)`",
+      "",
+    ].join("\n");
+    const v2Page = await ana.api.wiki.createWikiPage(workspaceId, { title: "V2 reconnect", body: v2Body });
+    const v2Name = `wiki/${workspaceId}/${v2Page.slug}`;
+
+    const tab1Doc = new Y.Doc();
+    const tab1 = connect(server, ana.browser, workspaceId, v2Name, { doc: tab1Doc });
+    await tab1.synced;
+    expect(readSchemaVersion(tab1Doc)).toBe(2);
+    await tab1.edit((cur) => `${cur}\nDraft note.\n`);
+    await until(async () => (await docRow(v2Page.slug, workspaceId))?.dirty === true);
+    tab1.close();
+    await unloaded(server);
+
+    // Reconnect tab1 with the SAME local Y.Doc history and join a second tab concurrently.
+    const tab1Re = connect(server, ana.browser, workspaceId, v2Name, { doc: tab1Doc });
+    const tab2 = connect(server, beto.browser, workspaceId, v2Name);
+    await Promise.all([tab1Re.synced, tab2.synced]);
+    expect(md.fromYDoc(tab1Re.doc).childCount).toBe(3);
+    expect(md.fromYDoc(tab2.doc).childCount).toBe(3);
+    const expectedV2Draft = `${v2Body}\nDraft note.\n`;
+    expect(await tab1Re.md(v2Body)).toBe(expectedV2Draft);
+    expect(await tab2.md(v2Body)).toBe(expectedV2Draft);
+
+    // Client attempting to tamper with server-owned wiki_meta must be rejected (4413).
+    tab2.doc.getMap(YMETA).set("schemaVersion", 1);
+    await until(() => tab2.closeCodes.includes(4413));
+    tab2.close();
+
+    const publishedV2 = await ana.api.wiki.publishWikiPageDraft(workspaceId, v2Page.slug);
+    expect(publishedV2.body).toBe(expectedV2Draft);
+    tab1Re.close();
+    await unloaded(server);
+
+    // Helper building a legacy v1 state (no wiki_meta) where `==x=42==` was stored as plain text.
+    const buildV1EqState = (extraDraft?: string) => {
+      const ydoc = new Y.Doc();
+      const frag = ydoc.getXmlFragment(YFRAGMENT);
+      const p1 = new Y.XmlElement("paragraph");
+      p1.insert(0, [new Y.XmlText("Value ==x=42== and ")]);
+      const code = new Y.XmlText("==x=42==");
+      code.format(0, 8, { inlineCode: {} });
+      p1.insert(1, [code, new Y.XmlText(".")]);
+      const p2 = new Y.XmlElement("paragraph");
+      p2.insert(0, [new Y.XmlText("Trailing.")]);
+      const blocks = [p1, p2];
+      if (extraDraft) {
+        const p3 = new Y.XmlElement("paragraph");
+        p3.insert(0, [new Y.XmlText(extraDraft)]);
+        blocks.push(p3);
+      }
+      frag.push(blocks);
+      const b64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return b64;
+    };
+
+    const eqBody = "Value ==x=42== and `==x=42==`.\n\nTrailing.\n";
+
+    // (b) Clean v1 state with `==x=42==`: rebuilds cleanly from baseBody as real highlight with 0 reader edits.
+    const cleanEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 clean eq", body: eqBody });
+    const cleanEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanEq.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: cleanEqRow.id,
+      state: buildV1EqState(),
+      parentVersion: cleanEqRow.version,
+      dirty: false,
+      editors: [],
+      editedAt: null,
+      updatedAt: new Date(),
+    });
+    const eqCleanClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${cleanEq.slug}`);
+    await eqCleanClient.synced;
+    expect(readSchemaVersion(eqCleanClient.doc)).toBe(2);
+    expect(md.fromYDoc(eqCleanClient.doc).eq(md.parse(eqBody))).toBe(true);
+    expect(JSON.stringify(md.fromYDoc(eqCleanClient.doc).toJSON())).toContain('"type":"highlight"');
+    expect((await docRow(cleanEq.slug, workspaceId))?.dirty).toBe(false);
+    eqCleanClient.close();
+    await unloaded(server);
+
+    // (c) Dirty v1 draft with `==x=42==` + code span + `Draft.`: upgrades once and publishes without `\==`.
+    const dirtyEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 dirty eq", body: eqBody });
+    const dirtyEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyEq.slug);
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-21T12:00:00Z");
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: dirtyEqRow.id,
+      state: buildV1EqState("Draft."),
+      parentVersion: dirtyEqRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const eqDirtyClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${dirtyEq.slug}`);
+    await eqDirtyClient.synced;
+    expect(readSchemaVersion(eqDirtyClient.doc)).toBe(2);
+    expect(JSON.stringify(md.fromYDoc(eqDirtyClient.doc).toJSON())).toContain('"type":"highlight"');
+    const publishedDirtyEq = await ana.api.wiki.publishWikiPageDraft(workspaceId, dirtyEq.slug);
+    expect(publishedDirtyEq.body).toBe(`${eqBody}\nDraft.\n`);
+    expect(publishedDirtyEq.body).not.toContain("\\==");
+    eqDirtyClient.close();
     await unloaded(server);
   });
 });

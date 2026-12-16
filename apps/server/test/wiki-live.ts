@@ -63,7 +63,7 @@ export function connect(
   browser: Browser,
   workspaceId: string,
   name: string,
-  opts: { origin?: string; schemaVersion?: number | null } = {},
+  opts: { origin?: string; schemaVersion?: number | null; doc?: Y.Doc } = {},
 ): Client {
   const cookie = [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
   const origin = opts.origin ?? srv.url;
@@ -80,7 +80,7 @@ export function connect(
     WebSocketPolyfill: CookieSocket,
     maxAttempts: 1,
   });
-  const doc = new Y.Doc();
+  const doc = opts.doc ?? new Y.Doc();
   const stateless: Record<string, unknown>[] = [];
   const syncStatus: boolean[] = [];
   let resolve!: () => void;

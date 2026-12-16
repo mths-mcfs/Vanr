@@ -3,9 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { Fragment, Slice } from "@milkdown/kit/prose/model";
 import { Transform } from "@milkdown/kit/prose/transform";
 import { splitFrontmatter } from "@vanr/engine/wiki/frontmatter";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import { VAULT_NOTES } from "@vanr/engine/wiki/vault-fixture";
 import * as Y from "yjs";
-import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
+import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 
 describe("wiki-md", () => {
   test("creates without leaving window/document in the process", async () => {
@@ -220,5 +221,23 @@ describe("wiki-md schema v2 (toggle, highlight, wiki_mention)", () => {
     expect(save(listToggle)).toBe(listToggle);
     const istanbul = "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>\n";
     expect(save(istanbul)).toBe(istanbul);
+
+    // S2/A6 + S4/S7/S11/S12: toYDoc stamps schemaVersion=2, legacy docs read 1 without mutating doc.share,
+    // and Round 3 edge cases survive Yjs round-trip losslessly.
+    const stamped = md.toYDoc("Hello\n");
+    expect(readSchemaVersion(stamped)).toBe(WIKI_EDITOR_SCHEMA_VERSION);
+    expect(stamped.share.has(YMETA)).toBe(true);
+    const legacy = new Y.Doc();
+    expect(readSchemaVersion(legacy)).toBe(1);
+    expect(legacy.share.has(YMETA)).toBe(false);
+
+    for (const sample of [
+      "x==\\=42==\n",
+      "==**<https://example.com>**==\n",
+      "> **Review\n> @(vanr:person:usr_1)** today.\n",
+      "==**#bug**==\n",
+    ]) {
+      expect(save(sample)).toBe(sample);
+    }
   });
 });

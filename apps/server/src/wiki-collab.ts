@@ -12,16 +12,16 @@
 // transaction, everyone whose edits it carries. An update that would take the page past MAX_BODY is
 // answered with SyncStatus false and never applied, stored or relayed.
 
-import { type Document, Hocuspocus } from "@hocuspocus/server";
-import type { Node as PMNode } from "@milkdown/kit/prose/model";
+import type { Document } from "@hocuspocus/server";
+import { Hocuspocus } from "@hocuspocus/server";
 import type { ActorRef } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { extractWikiMentions } from "@vanr/engine/wiki/mentions";
+import { codeRanges } from "@vanr/engine/wiki/links";
+import { matchWikiMentionAt } from "@vanr/engine/wiki/mentions";
 import { merge3 } from "@vanr/engine/wiki/merge";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
-import { parseToggleEmptyHtml, parseToggleOpenHtml } from "@vanr/engine/wiki/toggle";
 import { and, eq, inArray } from "drizzle-orm";
 import * as Y from "yjs";
 import type { AppDeps } from "./context";
@@ -47,7 +47,7 @@ import {
 } from "./wiki";
 import { readablePagesSql } from "./wiki-access";
 import { checkLinks } from "./wiki-links";
-import { type WikiMarkdown, wikiMarkdown, YFRAGMENT } from "./wiki-md";
+import { readSchemaVersion, type WikiMarkdown, wikiMarkdown, YFRAGMENT, YMETA } from "./wiki-md";
 
 const { knowledgePages, pageRevisions, wikiPageDocs, members, agents, sessions: authSessions } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -702,62 +702,158 @@ export function createWikiCollab(
     );
   }
 
+  function isBackslashEscaped(text: string, pos: number): boolean {
+    let slashes = 0;
+    for (let i = pos - 1; i >= 0 && text.charCodeAt(i) === 92; i--) slashes++;
+    return (slashes & 1) === 1;
+  }
+
   /**
-   * Checks whether a loaded ProseMirror doc may still carry legacy v1 representations of v2 syntax
-   * (`wiki_raw` for `==...==`, raw HTML `<details><summary>`, or plain-text `@(vanr:...)` outside code).
+   * Restores v2 syntax (`@(vanr:<kind>:<id>)` and `==...==`) that v2's serializer escaped solely
+   * because a legacy v1 draft stored those tokens as plain text. Operates per occurrence outside
+   * code spans/fences so deliberate escapes (`\@(vanr:...)`, `\==`) and code examples stay intact.
    */
-  function mayCarryLegacySchemaNodes(doc: PMNode): boolean {
-    let found = false;
-    doc.descendants((node) => {
-      if (found) return false;
-      if (node.type.name === "code_block" || node.type.name === "fence") return false;
-      if (node.type.name === "wiki_raw" && String(node.attrs.raw ?? "").startsWith("==")) {
-        found = true;
-        return false;
+  function upgradeLegacyDraftMarkdown(draftMd: string, baseBody: string): string {
+    const baseCode = codeRanges(baseBody);
+    const inRanges = (ranges: readonly [number, number][], pos: number): boolean => {
+      for (const [a, b] of ranges) {
+        if (pos < a) return false;
+        if (pos < b) return true;
       }
-      if (node.type.name === "html") {
-        const value = String(node.attrs.value ?? "");
-        if (parseToggleOpenHtml(value) !== null || parseToggleEmptyHtml(value) !== null) {
-          found = true;
-          return false;
+      return false;
+    };
+
+    // Collect ordered occurrence flags (`true` = unescaped in baseBody, `false` = escaped) outside code.
+    const mentionQueues = new Map<string, boolean[]>();
+    for (let i = baseBody.indexOf("@(vanr:"); i >= 0; i = baseBody.indexOf("@(vanr:", i + 1)) {
+      if (inRanges(baseCode, i)) continue;
+      const m = matchWikiMentionAt(baseBody, i);
+      if (!m) continue;
+      const q = mentionQueues.get(m.raw) ?? [];
+      q.push(!isBackslashEscaped(baseBody, i));
+      mentionQueues.set(m.raw, q);
+      i = m.end - 1;
+    }
+
+    const eqQueue: boolean[] = [];
+    let eqHasEscaped = false;
+    for (let i = baseBody.indexOf("=="); i >= 0; i = baseBody.indexOf("==", i + 2)) {
+      if (inRanges(baseCode, i)) continue;
+      const prevEq = i > 0 && baseBody.charCodeAt(i - 1) === 61 && !isBackslashEscaped(baseBody, i - 1);
+      const nextEq = baseBody.charCodeAt(i + 2) === 61;
+      if (prevEq || nextEq) {
+        while (baseBody.charCodeAt(i) === 61) i++;
+        i -= 2;
+        continue;
+      }
+      const unescaped = !isBackslashEscaped(baseBody, i);
+      if (!unescaped) eqHasEscaped = true;
+      eqQueue.push(unescaped);
+    }
+
+    if (mentionQueues.size === 0 && eqQueue.length === 0) return draftMd;
+
+    const draftCode = codeRanges(draftMd);
+    const mentionPos = new Map<string, number>();
+    let eqPos = 0;
+    const dropBackslashAt = new Set<number>();
+
+    let i = 0;
+    let rangeIdx = 0;
+    while (i < draftMd.length) {
+      while (rangeIdx < draftCode.length && (draftCode[rangeIdx]?.[1] ?? 0) <= i) rangeIdx++;
+      const range = draftCode[rangeIdx];
+      if (range && i >= range[0] && i < range[1]) {
+        i = range[1];
+        continue;
+      }
+      if (draftMd.startsWith("@(vanr:", i)) {
+        const m = matchWikiMentionAt(draftMd, i);
+        if (m) {
+          const q = mentionQueues.get(m.raw);
+          if (q) {
+            const idx = mentionPos.get(m.raw) ?? 0;
+            mentionPos.set(m.raw, idx + 1);
+            if (isBackslashEscaped(draftMd, i) && q[idx] === true) {
+              dropBackslashAt.add(i - 1);
+            }
+          }
+          i = m.end;
+          continue;
         }
       }
-      if (
-        node.isText &&
-        node.text?.includes("@(vanr:") &&
-        !node.marks.some((mark) => mark.type.name === "inlineCode")
-      ) {
-        found = true;
-        return false;
+      if (draftMd.charCodeAt(i) === 61 && draftMd.charCodeAt(i + 1) === 61) {
+        const prevEq = i > 0 && draftMd.charCodeAt(i - 1) === 61 && !isBackslashEscaped(draftMd, i - 1);
+        const nextEq = draftMd.charCodeAt(i + 2) === 61;
+        if (prevEq || nextEq) {
+          while (draftMd.charCodeAt(i) === 61) i++;
+          continue;
+        }
+        const wasUnescaped = eqHasEscaped ? eqQueue[eqPos++] : eqQueue.length > 0;
+        if (isBackslashEscaped(draftMd, i) && wasUnescaped === true) {
+          dropBackslashAt.add(i - 1);
+        }
+        i += 2;
+        continue;
       }
-      return true;
-    });
-    return found;
+      i++;
+    }
+
+    if (dropBackslashAt.size === 0) return draftMd;
+    let out = "";
+    let last = 0;
+    for (const pos of [...dropBackslashAt].sort((a, b) => a - b)) {
+      out += draftMd.slice(last, pos);
+      last = pos + 1;
+    }
+    return out + draftMd.slice(last);
   }
 
   /**
    * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
-   * types and oversized history, and upgrades legacy v1 drafts containing `==...==` raw atoms, raw
-   * `<details><summary>` HTML blocks, or plain-text `@(vanr:...)` mentions once on load without
-   * changing draft text or attributing an edit to the reader.
+   * types and oversized history, and upgrades legacy v1 states (lacking `wiki_meta.schemaVersion >= 2`)
+   * once on load without touching v2 CRDT history or attributing an edit to the reader.
    */
   async function loadableState(s: Session, state: Uint8Array): Promise<Uint8Array> {
     const doc = new Y.Doc();
     try {
       Y.applyUpdate(doc, state);
+      const legacyV1 = readSchemaVersion(doc) < WIKI_EDITOR_SCHEMA_VERSION;
       let out = state;
       let reseeded = false;
       if (state.byteLength > LIVE_LIMITS.stateBytes || foreignContent(doc)) {
         doc.transact((tr) => {
           for (const [key, type] of doc.share) {
             if (key === YFRAGMENT) continue;
+            if (key === YMETA) {
+              for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
+              for (const [k, item] of type._map) {
+                if (item.deleted) continue;
+                if (k !== "schemaVersion") {
+                  item.delete(tr);
+                } else {
+                  const vals = item.content.getContent();
+                  const v = vals[vals.length - 1];
+                  if (vals.length !== 1 || typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+                    item.delete(tr);
+                  }
+                }
+              }
+              continue;
+            }
             for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
             for (const item of type._map.values()) if (!item.deleted) item.delete(tr);
           }
         });
         out = Y.encodeStateAsUpdate(doc);
         if (out.byteLength > LIVE_LIMITS.stateBytes) {
-          const fresh = (await markdown()).toYDoc(await textOf(s, doc));
+          const m = await markdown();
+          const targetMd = !legacyV1
+            ? await textOf(s, doc)
+            : !s.dirty
+              ? s.baseBody
+              : upgradeLegacyDraftMarkdown(m.serializePreserving(m.fromYDoc(doc), s.baseBody), s.baseBody);
+          const fresh = m.toYDoc(targetMd);
           out = Y.encodeStateAsUpdate(fresh);
           fresh.destroy();
           reseeded = true;
@@ -768,35 +864,20 @@ export function createWikiCollab(
           now: out.byteLength,
         });
       }
-      if (!reseeded) {
+      if (!reseeded && legacyV1) {
         const m = await markdown();
-        const current = m.fromYDoc(doc);
-        if (mayCarryLegacySchemaNodes(current)) {
-          let targetMd: string;
-          if (!s.dirty) {
-            // A clean saved state has no edits over `baseBody`, so re-seeding from `baseBody` upgrades
-            // highlights, toggles, and unescaped mentions while preserving intentional `\@(vanr:...)` escapes.
-            targetMd = s.baseBody;
-          } else {
-            targetMd = m.serializePreserving(current, s.baseBody);
-            // Restore unescaped mentions from `baseBody` that v1 stored as plain text (which v2's serializer escapes).
-            const baseMentions = new Set(extractWikiMentions(s.baseBody).map((item) => item.raw));
-            for (const raw of baseMentions) {
-              if (targetMd.includes(`\\${raw}`)) targetMd = targetMd.replaceAll(`\\${raw}`, raw);
-            }
-          }
-          const upgraded = m.toYDoc(targetMd);
-          try {
-            if (!m.fromYDoc(upgraded).eq(current)) {
-              out = Y.encodeStateAsUpdate(upgraded);
-              log.info("wiki.draft_state_upgraded", {
-                pageId: s.pageId,
-                schemaVersion: WIKI_EDITOR_SCHEMA_VERSION,
-              });
-            }
-          } finally {
-            upgraded.destroy();
-          }
+        const targetMd = !s.dirty
+          ? s.baseBody
+          : upgradeLegacyDraftMarkdown(m.serializePreserving(m.fromYDoc(doc), s.baseBody), s.baseBody);
+        const upgraded = m.toYDoc(targetMd);
+        try {
+          out = Y.encodeStateAsUpdate(upgraded);
+          log.info("wiki.draft_state_upgraded", {
+            pageId: s.pageId,
+            schemaVersion: WIKI_EDITOR_SCHEMA_VERSION,
+          });
+        } finally {
+          upgraded.destroy();
         }
       }
       return out;
@@ -1325,9 +1406,28 @@ export function createWikiCollab(
     });
   }
 
-  /** Whether a shared type other than the editor's fragment holds anything not deleted. */
+  /** Whether `wiki_meta` contains only the server-stamped integer `schemaVersion` key. */
+  const validMeta = (type: { _start: Y.Item | null; _map: Map<string, Y.Item> }) => {
+    for (let item = type._start; item; item = item.right) if (!item.deleted) return false;
+    for (const [key, item] of type._map) {
+      if (item.deleted) continue;
+      if (key !== "schemaVersion") return false;
+      const values = item.content.getContent();
+      const value = values[values.length - 1];
+      if (values.length !== 1 || typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  /** Whether a shared type other than the editor's fragment (or valid `wiki_meta`) holds anything not deleted. */
   const foreignContent = (doc: Y.Doc) =>
-    [...doc.share].some(([key, type]) => key !== YFRAGMENT && liveContent(type));
+    [...doc.share].some(([key, type]) => {
+      if (key === YFRAGMENT) return false;
+      if (key === YMETA) return !validMeta(type);
+      return liveContent(type);
+    });
 
   /** Whether the document holds updates Yjs couldn't apply yet (they miss what they depend on). */
   const hasPending = (doc: Y.Doc) => doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
@@ -1373,8 +1473,14 @@ export function createWikiCollab(
           continue;
         const id = Y.createID(item.id.client, clock);
         if (Y.getItem(probe.store, id).deleted && !Y.isDeleted(decoded.ds, id)) return "out_of_sync";
+        // Clients may not mutate the server-owned `wiki_meta` map.
+        if ((item.parent as unknown) === YMETA) return "too_large";
       }
-      if (foreignContent(probe) || Y.encodeStateAsUpdate(probe).byteLength > LIVE_LIMITS.stateBytes)
+      if (
+        foreignContent(probe) ||
+        readSchemaVersion(probe) !== readSchemaVersion(document) ||
+        Y.encodeStateAsUpdate(probe).byteLength > LIVE_LIMITS.stateBytes
+      )
         return "too_large";
       const text = await textOf(s, probe);
       checkLinks(text);

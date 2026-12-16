@@ -1736,10 +1736,19 @@ interface DelimToken {
   canClose: boolean;
   srcStart: number;
   srcEnd: number;
+  remAfter?: boolean;
 }
 
 type InlineToken = string | DelimToken;
 type AtomKind = "atom" | "mention";
+
+interface InlineAtomTracker {
+  atoms: number[];
+  mentions: number[];
+  tagHighlights: number[];
+  tagCandidates: number[];
+  nonText: Set<number> | null;
+}
 
 interface BracketEntry {
   tokenIdx: number;
@@ -1749,7 +1758,80 @@ interface BracketEntry {
   delimBottom: number;
 }
 
-const INLINE_TAG_RE = /(?:^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*/u;
+const INLINE_TEXT_ATOM_RE = /(?:^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|\s\^[A-Za-z0-9-]+(?=\s*$)/u;
+
+function lowerBound(arr: number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((arr[mid] as number) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function hasInOpenRange(arr: number[], lo: number, hi: number): boolean {
+  if (arr.length === 0 || (arr[arr.length - 1] as number) <= lo) return false;
+  const idx = lowerBound(arr, lo + 1);
+  return idx < arr.length && (arr[idx] as number) < hi;
+}
+
+function pushSorted(arr: number[], idx: number): void {
+  const len = arr.length;
+  if (len === 0 || (arr[len - 1] as number) < idx) {
+    arr.push(idx);
+    return;
+  }
+  const pos = lowerBound(arr, idx);
+  if (arr[pos] !== idx) arr.splice(pos, 0, idx);
+}
+
+function truncateFrom(arr: number[], minIdx: number): void {
+  while (arr.length > 0 && (arr[arr.length - 1] as number) >= minIdx) {
+    arr.pop();
+  }
+}
+
+function hasInlineTextAtom(
+  tokens: InlineToken[],
+  openerTokIdx: number,
+  closerTokIdx: number,
+  nonText: Set<number> | null,
+): boolean {
+  let seg = "";
+  const flush = (): boolean => {
+    if (seg.length > 0) {
+      if ((seg.includes("#") || seg.includes("^")) && INLINE_TEXT_ATOM_RE.test(seg)) return true;
+      seg = "";
+    }
+    return false;
+  };
+  for (let k = openerTokIdx + 1; k < closerTokIdx; k++) {
+    if (nonText?.has(k)) {
+      if (flush()) return true;
+      continue;
+    }
+    const tok = tokens[k];
+    if (typeof tok === "string") {
+      seg += tok;
+      continue;
+    }
+    if (tok === undefined) continue;
+    if (tok.remLen === tok.origLen) {
+      seg += tok.char.repeat(tok.remLen);
+    } else if (tok.remLen === 0) {
+      if (flush()) return true;
+    } else if (tok.remAfter) {
+      if (flush()) return true;
+      seg += tok.char.repeat(tok.remLen);
+    } else {
+      seg += tok.char.repeat(tok.remLen);
+      if (flush()) return true;
+    }
+  }
+  return flush();
+}
 
 /**
  * CommonMark section 6.2 emphasis + GFM strikethrough + wiki highlight delimiter resolution in O(N) time
@@ -1760,7 +1842,7 @@ function processEmphasis(
   delimIndices: number[],
   bottomDelimIdx: number,
   src: string,
-  atomKinds: Map<number, AtomKind> | null,
+  tracker: InlineAtomTracker,
 ): void {
   const count = delimIndices.length - bottomDelimIdx;
   if (count <= 0) return;
@@ -1850,54 +1932,33 @@ function processEmphasis(
     closer.remLen -= useDelims;
     opener.srcEnd -= useDelims;
     closer.srcStart += useDelims;
+    if (closer.remLen > 0) closer.remAfter = true;
 
     // Mirror Milkdown's opaque `wiki_raw` preservation for highlights wrapping inline atoms
     // and emphasis/strong/delete wrapping a `wiki_mention`.
-    let hasAtom = false;
-    let hasMention = false;
-    if (atomKinds !== null && atomKinds.size > 0) {
-      if (atomKinds.size < closerTokIdx - openerTokIdx) {
-        for (const [k, kind] of atomKinds) {
-          if (k > openerTokIdx && k < closerTokIdx) {
-            hasAtom = true;
-            if (kind === "mention") {
-              hasMention = true;
-              break;
-            }
-          }
-        }
-      } else {
-        for (let k = openerTokIdx + 1; k < closerTokIdx; k++) {
-          const kind = atomKinds.get(k);
-          if (kind !== undefined) {
-            hasAtom = true;
-            if (kind === "mention") {
-              hasMention = true;
-              break;
-            }
-          }
-        }
-      }
-    }
-    if (closer.char === "=" && !hasAtom) {
-      const innerSlice = src.slice(rawStart + 2, rawEnd - 2);
-      if (innerSlice.includes("#") && INLINE_TAG_RE.test(innerSlice)) hasAtom = true;
-    }
-    const collapseOpaque = hasMention || (closer.char === "=" && hasAtom);
+    const hasMention = hasInOpenRange(tracker.mentions, openerTokIdx, closerTokIdx);
+    const hasDirectAtom =
+      hasMention ||
+      (closer.char === "=" &&
+        (hasInOpenRange(tracker.atoms, openerTokIdx, closerTokIdx) ||
+          hasInOpenRange(tracker.tagHighlights, openerTokIdx, closerTokIdx)));
+    const hasTagAtom =
+      closer.char === "=" &&
+      !hasDirectAtom &&
+      hasInOpenRange(tracker.tagCandidates, openerTokIdx, closerTokIdx) &&
+      hasInlineTextAtom(tokens, openerTokIdx, closerTokIdx, tracker.nonText);
+    const collapseOpaque = hasMention || (closer.char === "=" && (hasDirectAtom || hasTagAtom));
     if (collapseOpaque) {
-      if (atomKinds !== null) {
-        for (let k = openerTokIdx + 1; k < closerTokIdx; k++) atomKinds.delete(k);
-      }
       for (let k = openerTokIdx + 1; k < closerTokIdx; k++) tokens[k] = "";
       const rawText = src.slice(rawStart, rawEnd);
-      const nextKind: AtomKind = hasMention ? "mention" : "atom";
       if (opener.remLen === 0 && closer.remLen === 0) {
         tokens[openerTokIdx] = rawText;
         tokens[closerTokIdx] = "";
-        atomKinds?.set(openerTokIdx, nextKind);
       } else if (openerTokIdx + 1 < closerTokIdx) {
         tokens[openerTokIdx + 1] = rawText;
-        atomKinds?.set(openerTokIdx + 1, nextKind);
+      }
+      if (hasTagAtom) {
+        pushSorted(tracker.tagHighlights, closerTokIdx);
       }
     }
 
@@ -1946,13 +2007,36 @@ function extractInlineText(
   }
   if (firstSpecial === n) return s;
 
+  const mayTrackAtoms = s.includes("==");
+  const mayTrackNonText = mayTrackAtoms && (s.includes("#") || s.includes("^"));
   const tokens: InlineToken[] = firstSpecial > 0 ? [s.slice(0, firstSpecial)] : [];
   const delimIndices: number[] = [];
   const brackets: BracketEntry[] = [];
-  const atoms: { map: Map<number, AtomKind> | null } = { map: null };
+  const tracker: InlineAtomTracker = {
+    atoms: [],
+    mentions: [],
+    tagHighlights: [],
+    tagCandidates: [],
+    nonText: null,
+  };
+  if (mayTrackNonText && firstSpecial > 0) {
+    const lead = tokens[0] as string;
+    if (lead.includes("#") || lead.includes("^")) tracker.tagCandidates.push(0);
+  }
   const markAtom = (idx: number, kind: AtomKind) => {
-    atoms.map ??= new Map();
-    if (atoms.map.get(idx) !== "mention") atoms.map.set(idx, kind);
+    if (mayTrackAtoms) pushSorted(tracker.atoms, idx);
+    if (kind === "mention") pushSorted(tracker.mentions, idx);
+  };
+  const markNonText = (idx: number) => {
+    if (!mayTrackNonText) return;
+    tracker.nonText ??= new Set();
+    tracker.nonText.add(idx);
+  };
+  const pushPlainText = (text: string) => {
+    if (mayTrackNonText && (text.includes("#") || text.includes("^"))) {
+      tracker.tagCandidates.push(tokens.length);
+    }
+    tokens.push(text);
   };
   let pos = firstSpecial;
 
@@ -1989,6 +2073,7 @@ function extractInlineText(
         ) {
           code = code.slice(1, -1);
         }
+        markNonText(tokens.length);
         tokens.push(code);
         pos = matchedEnd + tickLen;
         continue;
@@ -2029,7 +2114,7 @@ function extractInlineText(
           continue;
         }
         if (next < 128 && ASCII_PUNCT_TABLE[next] === 1) {
-          tokens.push(s[pos + 1] as string);
+          pushPlainText(s[pos + 1] as string);
           pos += 2;
           continue;
         }
@@ -2043,6 +2128,7 @@ function extractInlineText(
     if (c === 60) {
       const uriEnd = matchAutolinkUri(s, pos);
       if (uriEnd > pos) {
+        markNonText(tokens.length);
         tokens.push(s.slice(pos + 1, uriEnd - 1));
         pos = uriEnd;
         continue;
@@ -2050,6 +2136,7 @@ function extractInlineText(
       AUTOLINK_EMAIL_RE.lastIndex = pos;
       const email = AUTOLINK_EMAIL_RE.exec(s);
       if (email?.[1]) {
+        markNonText(tokens.length);
         tokens.push(email[1]);
         pos += email[0].length;
         continue;
@@ -2070,7 +2157,7 @@ function extractInlineText(
     if (c === 38) {
       const ent = decodeEntity(s, pos);
       if (ent !== null) {
-        tokens.push(ent.value);
+        pushPlainText(ent.value);
         pos = ent.end;
         continue;
       }
@@ -2189,37 +2276,46 @@ function extractInlineText(
       }
 
       if (isRefLink) {
-        const atomMap = atoms.map;
-        if (atomMap !== null) {
-          for (let k = opener.tokenIdx; k < tokens.length; k++) atomMap.delete(k);
+        truncateFrom(tracker.atoms, opener.tokenIdx);
+        truncateFrom(tracker.mentions, opener.tokenIdx);
+        truncateFrom(tracker.tagHighlights, opener.tokenIdx);
+        truncateFrom(tracker.tagCandidates, opener.tokenIdx);
+        if (tracker.nonText !== null) {
+          for (let k = opener.tokenIdx; k < tokens.length; k++) tracker.nonText.delete(k);
         }
         tokens.length = opener.tokenIdx;
         delimIndices.length = opener.delimBottom;
         markAtom(tokens.length, "atom");
         tokens.push(s.slice(opener.srcPos, endPos));
       } else {
-        const atomMap = atoms.map;
-        let linkHasMention = false;
-        if (!opener.isImage && atomMap !== null && atomMap.size > 0) {
-          for (const [k, kind] of atomMap) {
-            if (k > opener.tokenIdx && k < tokens.length && kind === "mention") {
-              linkHasMention = true;
-              break;
-            }
-          }
-        }
+        const linkHasMention =
+          !opener.isImage &&
+          tracker.mentions.length > 0 &&
+          (tracker.mentions[tracker.mentions.length - 1] as number) > opener.tokenIdx;
         if (linkHasMention) {
-          if (atomMap !== null) {
-            for (let k = opener.tokenIdx; k < tokens.length; k++) atomMap.delete(k);
+          truncateFrom(tracker.atoms, opener.tokenIdx);
+          truncateFrom(tracker.mentions, opener.tokenIdx);
+          truncateFrom(tracker.tagHighlights, opener.tokenIdx);
+          truncateFrom(tracker.tagCandidates, opener.tokenIdx);
+          if (tracker.nonText !== null) {
+            for (let k = opener.tokenIdx; k < tokens.length; k++) tracker.nonText.delete(k);
           }
           tokens.length = opener.tokenIdx;
           delimIndices.length = opener.delimBottom;
           markAtom(tokens.length, "mention");
           tokens.push(s.slice(opener.srcPos, endPos));
         } else {
-          processEmphasis(tokens, delimIndices, opener.delimBottom, s, atoms.map);
+          processEmphasis(tokens, delimIndices, opener.delimBottom, s, tracker);
           tokens[opener.tokenIdx] = "";
-          if (opener.isImage) markAtom(opener.tokenIdx, "atom");
+          if (mayTrackNonText) {
+            markNonText(opener.tokenIdx);
+            markNonText(tokens.length);
+            tokens.push("");
+          }
+          if (opener.isImage) {
+            truncateFrom(tracker.mentions, opener.tokenIdx);
+            markAtom(tokens.length - 1, "atom");
+          }
         }
       }
 
@@ -2300,10 +2396,10 @@ function extractInlineText(
       if (ch < 128 && INLINE_SPECIAL_TABLE[ch] === 1) break;
       pos++;
     }
-    tokens.push(s.slice(textStart, pos));
+    pushPlainText(s.slice(textStart, pos));
   }
 
-  processEmphasis(tokens, delimIndices, 0, s, atoms.map);
+  processEmphasis(tokens, delimIndices, 0, s, tracker);
 
   if (tokens.length === 1) return tokens[0] as string;
   return (tokens as string[]).join("");

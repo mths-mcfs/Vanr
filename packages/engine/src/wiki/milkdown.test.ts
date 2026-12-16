@@ -374,4 +374,72 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     expect(doc2.firstChild?.firstChild?.textContent).toBe("İstanbul");
     expect(doc2.eq(doc1)).toBe(true);
   });
+
+  test("escapes literal '=' adjacent to '==' on partial highlight removal while keeping plain 'a == b' unescaped (S4)", () => {
+    const doc = parseMd("==x=42==\n");
+    const hl = schema.marks.highlight;
+    expect(hl).toBeDefined();
+    if (!hl) return;
+    for (const [from, to, expected] of [
+      [1, 2, "x==\\=42==\n"],
+      [2, 3, "==x==\\===42==\n"],
+      [3, 5, "==x\\===42\n"],
+      [1, 3, "x\\===42==\n"],
+      [2, 5, "==x==\\=42\n"],
+    ] as const) {
+      const tr = new Transform(doc).removeMark(from, to, hl);
+      const mdOut = serializeMd(tr.doc);
+      expect(mdOut).toBe(expected);
+      const reparsed = parseMd(mdOut);
+      expect(reparsed.eq(tr.doc)).toBe(true);
+      expect(serializeMd(reparsed)).toBe(mdOut);
+    }
+    expect(serializeMd(parseMd("a == b\n"))).toBe("a == b\n");
+  });
+
+  test("splits inner emphasis/strike closers before trailing '==' on highlighted GFM autolinks (S7)", () => {
+    for (const [input, expectedMarks] of [
+      ["==**https://example.com**==\n", ["highlight", "strong", "link"]],
+      ["==*https://example.com*==\n", ["highlight", "emphasis", "link"]],
+      ["==_https://example.com_==\n", ["highlight", "emphasis", "link"]],
+      ["==~~https://example.com~~==\n", ["highlight", "link", "strike_through"]],
+      ["==**_https://example.com_**==\n", ["highlight", "emphasis", "strong", "link"]],
+    ] as const) {
+      const doc = parseMd(input);
+      const links: { text: string | undefined; href: unknown; marks: string[] }[] = [];
+      doc.descendants((node) => {
+        const link = node.marks.find((m) => m.type.name === "link");
+        if (link) {
+          links.push({
+            text: node.text,
+            href: link.attrs.href,
+            marks: node.marks.map((m) => m.type.name),
+          });
+        }
+      });
+      expect(links).toEqual([
+        {
+          text: "https://example.com",
+          href: "https://example.com",
+          marks: [...expectedMarks],
+        },
+      ]);
+      const ser = serializeMd(doc);
+      expect(parseMd(ser).eq(doc)).toBe(true);
+      expect(serializeMd(parseMd(ser))).toBe(ser);
+    }
+  });
+
+  test("strips container continuation prefixes when opaque atom wrappers span multiple lines (S11)", () => {
+    for (const raw of [
+      "> **Review\n> @(vanr:person:usr_1)** today.\n",
+      "> > **Review\n> > @(vanr:person:usr_1)** today.\n",
+      "- **Review\n  @(vanr:person:usr_1)** today.\n",
+    ]) {
+      const doc = parseMd(raw);
+      const ser = serializeMd(doc);
+      expect(ser).toBe(raw);
+      expect(parseMd(ser).eq(doc)).toBe(true);
+    }
+  });
 });
