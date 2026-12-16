@@ -323,7 +323,7 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
     ).toBe(true);
   });
 
-  test("runner Harnesses.turn rejects disabled registered ACP executors with not_allowed and unimplemented executors with unsupported", async () => {
+  test("runner Harnesses.turn rejects all disabled registered ACP executors with not_allowed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "acp-guard-"));
     tempDirs.push(dir);
     const bridge = new McpBridge(join(dir, "home"));
@@ -349,9 +349,9 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
         ["acp", "not_allowed"],
         ["opencode", "not_allowed"],
         ["cursor", "not_allowed"],
-        ["cline", "unsupported"],
-        ["copilot", "unsupported"],
-        ["hermes", "unsupported"],
+        ["cline", "not_allowed"],
+        ["copilot", "not_allowed"],
+        ["hermes", "not_allowed"],
       ] as const;
       for (const [executor, code] of expected) {
         const err = await harnesses

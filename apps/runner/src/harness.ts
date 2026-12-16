@@ -535,6 +535,7 @@ export class Harnesses {
         prompt: args.prompt,
         ...(args.model ? { model: args.model } : {}),
         env: acpState.env,
+        blockedEnv: preset.blockedEnv,
         mcp: {
           command: this.opts.mcpCommand,
           token: bridge.token,

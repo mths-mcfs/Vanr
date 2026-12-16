@@ -28,7 +28,7 @@ import {
 } from "node:fs";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerSandbox } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { agentDir, inside, type Principal, protectedUnder, RunnerError } from "./access";
@@ -181,38 +181,59 @@ export class NetworkModes {
 }
 
 /** Domains the CLI itself uses to think (the plan login and the API). */
-export const CLI_DOMAINS: Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string[]> =
-  {
-    claude_code: [
-      "api.anthropic.com",
-      "*.anthropic.com",
-      "claude.ai",
-      "*.claude.ai",
-      "claude.com",
-      "*.claude.com",
-    ],
-    codex: ["chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com"],
-    antigravity: [
-      "*.googleapis.com",
-      "googleapis.com",
-      "daily-cloudcode-pa.googleapis.com",
-      "cloudcode-pa.googleapis.com",
-      "accounts.google.com",
-      "oauth2.googleapis.com",
-    ],
-    opencode: [
-      "api.anthropic.com",
-      "api.openai.com",
-      "chatgpt.com",
-      "generativelanguage.googleapis.com",
-      "cloudcode-pa.googleapis.com",
-      "opencode.ai",
-      "*.opencode.ai",
-      "models.dev",
-      "api.githubcopilot.com",
-    ],
-    cursor: ["cursor.sh", "*.cursor.sh", "api2.cursor.sh", "cursor.com", "*.cursor.com"],
-  };
+export const CLI_DOMAINS: Record<
+  "claude_code" | "codex" | "antigravity" | "opencode" | "cursor" | "cline" | "copilot" | "hermes",
+  string[]
+> = {
+  claude_code: [
+    "api.anthropic.com",
+    "*.anthropic.com",
+    "claude.ai",
+    "*.claude.ai",
+    "claude.com",
+    "*.claude.com",
+  ],
+  codex: ["chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com"],
+  antigravity: [
+    "*.googleapis.com",
+    "googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+  ],
+  opencode: [
+    "api.anthropic.com",
+    "api.openai.com",
+    "chatgpt.com",
+    "generativelanguage.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "opencode.ai",
+    "*.opencode.ai",
+    "models.dev",
+    "api.githubcopilot.com",
+  ],
+  cursor: ["cursor.sh", "*.cursor.sh", "api2.cursor.sh", "cursor.com", "*.cursor.com"],
+  cline: ["api.cline.bot", "*.cline.bot", "app.cline.bot"],
+  copilot: [
+    "api.githubcopilot.com",
+    "*.githubcopilot.com",
+    "api.github.com",
+    "copilot-proxy.githubusercontent.com",
+  ],
+  hermes: [
+    "api.anthropic.com",
+    "api.openai.com",
+    "openrouter.ai",
+    "generativelanguage.googleapis.com",
+    "api.deepseek.com",
+    "api.x.ai",
+    "api.mistral.ai",
+    "api.moonshot.ai",
+    "api.nousresearch.com",
+    "*.nousresearch.com",
+  ],
+};
 
 /** Known Unix sockets outside the home: the user bus, Docker, X11, key agents. */
 const SOCKET_DIRS = (uid: number) => [
@@ -252,13 +273,17 @@ export interface PolicyContext {
   uid: number;
   /** The runner's PATH (its folders inside the home come back for reading, minus the sensitive ones). */
   path: string;
-  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `XDG_DATA_HOME`, `CURSOR_CONFIG_DIR`/`XDG_CONFIG_HOME`); else under the home. */
-  cliDirs?: Partial<Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string>>;
+  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `XDG_DATA_HOME`, `CURSOR_CONFIG_DIR`/`XDG_CONFIG_HOME`, `CLINE_DIR`, `COPILOT_HOME`, `HERMES_HOME`); else under the home. */
+  cliDirs?: Partial<
+    Record<
+      "claude_code" | "codex" | "antigravity" | "opencode" | "cursor" | "cline" | "copilot" | "hermes",
+      string
+    >
+  >;
 }
 
 export const defaultPolicyContext = (runnerHome: string): PolicyContext => {
-  const cliDirs: Partial<Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string>> =
-    {};
+  const cliDirs: NonNullable<PolicyContext["cliDirs"]> = {};
   if (process.env.CLAUDE_CONFIG_DIR) cliDirs.claude_code = resolve(process.env.CLAUDE_CONFIG_DIR);
   if (process.env.CODEX_HOME) cliDirs.codex = resolve(process.env.CODEX_HOME);
   if (process.env.ANTIGRAVITY_APP_DATA_DIR)
@@ -266,6 +291,9 @@ export const defaultPolicyContext = (runnerHome: string): PolicyContext => {
   if (process.env.XDG_DATA_HOME) cliDirs.opencode = join(resolve(process.env.XDG_DATA_HOME), "opencode");
   if (process.env.CURSOR_CONFIG_DIR) cliDirs.cursor = resolve(process.env.CURSOR_CONFIG_DIR);
   else if (process.env.XDG_CONFIG_HOME) cliDirs.cursor = join(resolve(process.env.XDG_CONFIG_HOME), "cursor");
+  if (process.env.CLINE_DIR) cliDirs.cline = resolve(process.env.CLINE_DIR);
+  if (process.env.COPILOT_HOME) cliDirs.copilot = resolve(process.env.COPILOT_HOME);
+  if (process.env.HERMES_HOME) cliDirs.hermes = resolve(process.env.HERMES_HOME);
   return {
     home: homedir(),
     runnerHome,
@@ -576,6 +604,35 @@ export function personalCursorDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">)
   ];
 }
 
+/** Candidate personal Cline folders denied for reading in the sandbox. */
+export function personalClineDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  return [
+    ...new Set([
+      ...(ctx.cliDirs?.cline ? [resolve(ctx.cliDirs.cline)] : []),
+      join(ctx.home, ".cline"),
+      join(ctx.home, ".config", "cline"),
+    ]),
+  ];
+}
+
+/** Candidate personal GitHub Copilot folders denied for reading in the sandbox. */
+export function personalCopilotDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  return [
+    ...new Set([
+      ...(ctx.cliDirs?.copilot ? [resolve(ctx.cliDirs.copilot)] : []),
+      join(ctx.home, ".copilot"),
+      join(ctx.home, ".config", "github-copilot"),
+    ]),
+  ];
+}
+
+/** Candidate personal Hermes folders denied for reading in the sandbox. */
+export function personalHermesDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  return [
+    ...new Set([...(ctx.cliDirs?.hermes ? [resolve(ctx.cliDirs.hermes)] : []), join(ctx.home, ".hermes")]),
+  ];
+}
+
 function readJsonAuthObject(path: string): { real: string; obj: Record<string, unknown> } | null {
   let real: string;
   try {
@@ -731,6 +788,443 @@ export function findCursorAuthFile(input: {
 
 export const noCursorLoginFile = () =>
   "Cursor has no OAuth auth.json file in this environment; sign in with your subscription account so agent sessions can read it in isolation.";
+
+export interface ClineAuthFileMatch extends AuthFileMatch {
+  /** Path relative to the Cline state directory (e.g. `data/secrets.json` or `secrets.json`). */
+  relPath: string;
+  /** Sanitized OAuth-only credential content (omits all third-party/provider API keys). */
+  sanitizedContent?: string;
+}
+
+const CLINE_AUTH_REL_PATHS = [
+  "data/secrets.json",
+  "secrets.json",
+  "auth.json",
+  "config.json",
+  "auth",
+] as const;
+const CLINE_OAUTH_TOKEN_KEYS = [
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "idToken",
+  "id_token",
+  "oauthToken",
+  "oauth_token",
+  "authToken",
+  "auth_token",
+] as const;
+const CLINE_ACCOUNT_KEYS = ["cline:clineAccountId", "clineAccountId", "cline_account_id"] as const;
+const CLINE_EXPIRY_KEYS = ["expiresAt", "expires_at", "expiry_date", "expires"] as const;
+const CLINE_METHOD_KEYS = ["authMethod", "auth_method", "authType", "auth_type", "method", "type"] as const;
+const CLINE_API_KEY_NAME_RE =
+  /(?:api[_-]?key|^key$|(?:openrouter|anthropic|openai|gemini|google|deepseek|xai|mistral|groq|bedrock|vertex|litellm|together|fireworks|aws|azure|cline).*key)/i;
+const CLINE_SENSITIVE_KEY_RE = /(?:api[_-]?key|secret|password|private[_-]?key)/i;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeClineOAuthObject(
+  obj: Record<string, unknown>,
+  now: number,
+): { sanitized: Record<string, unknown> | null; hasApiKey: boolean } {
+  let hasApiKey = false;
+  const method = nonEmptyField(obj, CLINE_METHOD_KEYS)?.toLowerCase();
+  if (method === "api_key" || method === "api-key" || method === "api" || method === "key") {
+    return { sanitized: null, hasApiKey: true };
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (CLINE_API_KEY_NAME_RE.test(k) && typeof v === "string" && v.trim().length > 0) {
+      hasApiKey = true;
+    }
+  }
+  const hasToken =
+    nonEmptyField(obj, [...CLINE_OAUTH_TOKEN_KEYS, "token", "accountId", "account_id"]) !== null;
+  if (!hasToken) return { sanitized: null, hasApiKey };
+  const hasRefresh = nonEmptyField(obj, ["refreshToken", "refresh_token"]) !== null;
+  if (!hasRefresh && isExpiredToken(obj, now)) return { sanitized: null, hasApiKey };
+
+  const sanitized: Record<string, unknown> = {};
+  for (const key of [...CLINE_OAUTH_TOKEN_KEYS, "token", "accountId", "account_id", ...CLINE_EXPIRY_KEYS]) {
+    const val = obj[key];
+    if (
+      (typeof val === "string" && val.trim().length > 0) ||
+      (typeof val === "number" && Number.isFinite(val))
+    ) {
+      sanitized[key] = val;
+    }
+  }
+  if (method === "oauth" || method === "subscription" || method === "cline" || method === "account") {
+    for (const key of CLINE_METHOD_KEYS) {
+      if (typeof obj[key] === "string" && obj[key].trim().length > 0) sanitized[key] = obj[key];
+    }
+  }
+  return { sanitized, hasApiKey };
+}
+
+function sanitizeClineUserInfo(value: unknown): Record<string, unknown> | null {
+  if (!isRecord(value)) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (CLINE_SENSITIVE_KEY_RE.test(k)) continue;
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function classifyClineAuthObject(
+  obj: Record<string, unknown>,
+  real: string,
+  relPath: string,
+  now: number,
+): ClineAuthFileMatch | null {
+  const filename = basename(relPath);
+  const rootMethod = nonEmptyField(obj, CLINE_METHOD_KEYS)?.toLowerCase();
+  if (rootMethod === "api_key" || rootMethod === "api-key" || rootMethod === "api" || rootMethod === "key") {
+    return { kind: "api_key", path: real, filename, relPath };
+  }
+
+  let hasApiKey = false;
+  for (const [k, v] of Object.entries(obj)) {
+    if (CLINE_API_KEY_NAME_RE.test(k) && typeof v === "string" && v.trim().length > 0) {
+      hasApiKey = true;
+    }
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  let hasOAuth = false;
+
+  // 1. Cline account credentials (`cline:clineAccountId` / `clineAccountId`)
+  for (const key of CLINE_ACCOUNT_KEYS) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      const trimmed = val.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (isRecord(parsed)) {
+            const inner = sanitizeClineOAuthObject(parsed, now);
+            if (inner.hasApiKey) hasApiKey = true;
+            if (inner.sanitized) {
+              sanitized[key] = JSON.stringify(inner.sanitized);
+              hasOAuth = true;
+            }
+          }
+        } catch {
+          // ignore malformed JSON account payload
+        }
+      } else {
+        sanitized[key] = val;
+        hasOAuth = true;
+      }
+    } else if (isRecord(val)) {
+      const inner = sanitizeClineOAuthObject(val, now);
+      if (inner.hasApiKey) hasApiKey = true;
+      if (inner.sanitized) {
+        sanitized[key] = inner.sanitized;
+        hasOAuth = true;
+      }
+    }
+  }
+
+  // 2. Top-level OAuth token fields
+  const hasRootToken = nonEmptyField(obj, CLINE_OAUTH_TOKEN_KEYS) !== null;
+  if (hasRootToken) {
+    const hasRefresh = nonEmptyField(obj, ["refreshToken", "refresh_token"]) !== null;
+    if (hasRefresh || !isExpiredToken(obj, now)) {
+      for (const key of CLINE_OAUTH_TOKEN_KEYS) {
+        const val = obj[key];
+        if (typeof val === "string" && val.trim().length > 0) sanitized[key] = val;
+      }
+      hasOAuth = true;
+    }
+  }
+
+  // 3. Nested OAuth/account containers (`oauth`, `account`, `cline`)
+  for (const key of ["oauth", "account", "cline"]) {
+    const val = obj[key];
+    if (!isRecord(val)) continue;
+    const inner = sanitizeClineOAuthObject(val, now);
+    if (inner.hasApiKey) hasApiKey = true;
+    if (inner.sanitized) {
+      sanitized[key] = inner.sanitized;
+      hasOAuth = true;
+    }
+  }
+
+  if (hasOAuth) {
+    for (const key of CLINE_EXPIRY_KEYS) {
+      const val = obj[key];
+      if (
+        (typeof val === "string" && val.trim().length > 0) ||
+        (typeof val === "number" && Number.isFinite(val))
+      ) {
+        sanitized[key] = val;
+      }
+    }
+    if (
+      rootMethod === "oauth" ||
+      rootMethod === "subscription" ||
+      rootMethod === "cline" ||
+      rootMethod === "account"
+    ) {
+      for (const key of CLINE_METHOD_KEYS) {
+        if (typeof obj[key] === "string" && obj[key].trim().length > 0) sanitized[key] = obj[key];
+      }
+    }
+    for (const key of ["cline:userInfo", "userInfo", "user_info"]) {
+      const safeInfo = sanitizeClineUserInfo(obj[key]);
+      if (safeInfo) sanitized[key] = safeInfo;
+    }
+    return {
+      kind: "subscription",
+      path: real,
+      filename,
+      relPath,
+      sanitizedContent: JSON.stringify(sanitized),
+    };
+  }
+  if (hasApiKey) return { kind: "api_key", path: real, filename, relPath };
+  return null;
+}
+
+function classifyClineAuthFile(path: string, relPath: string, now: number): ClineAuthFileMatch | null {
+  let real: string;
+  try {
+    real = realpathSync(path);
+    const st = statSync(real);
+    if (!st.isFile() || st.size === 0 || st.size > ANTIGRAVITY_TOKEN_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  let text: string;
+  try {
+    text = readFileSync(real, "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!text) return null;
+  if (text.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isRecord(parsed)) return null;
+    return classifyClineAuthObject(parsed, real, relPath, now);
+  }
+  if (relPath === "auth" && RAW_TOKEN_RE.test(text)) {
+    return { kind: "subscription", path: real, filename: "auth", relPath, sanitizedContent: text };
+  }
+  return null;
+}
+
+/** Finds a Cline OAuth (or API-key) credential file under `$CLINE_DIR` or `~/.cline`. */
+export function findClineAuthFile(input: {
+  home: string;
+  clineDir?: string | null;
+  now?: number;
+}): ClineAuthFileMatch | null {
+  const dirs = input.clineDir
+    ? [resolve(input.clineDir)]
+    : [join(input.home, ".cline"), join(input.home, ".config", "cline")];
+  const now = input.now ?? Date.now();
+  let apiKeyMatch: ClineAuthFileMatch | null = null;
+  for (const dir of dirs) {
+    for (const relPath of CLINE_AUTH_REL_PATHS) {
+      const match = classifyClineAuthFile(join(dir, relPath), relPath, now);
+      if (match?.kind === "subscription") return match;
+      if (match?.kind === "api_key" && !apiKeyMatch) apiKeyMatch = match;
+    }
+  }
+  return apiKeyMatch;
+}
+
+export const noClineLoginFile = () =>
+  "Cline has no OAuth credential file in this environment; sign in with your Cline account so agent sessions can read it in isolation.";
+
+export interface CopilotAuthFilesMatch {
+  kind: "subscription" | "api_key";
+  dir: string;
+  files: { filename: string; path: string }[];
+}
+
+const COPILOT_AUTH_FILES = ["hosts.json", "apps.json", "config.json"] as const;
+const COPILOT_TOKEN_KEYS = [
+  "oauth_token",
+  "oauthToken",
+  "access_token",
+  "accessToken",
+  "refresh_token",
+  "refreshToken",
+  "token",
+] as const;
+
+function classifyCopilotEntry(obj: Record<string, unknown>, now: number): "subscription" | "api_key" | null {
+  const method = nonEmptyField(obj, CLINE_METHOD_KEYS)?.toLowerCase();
+  if (method === "api_key" || method === "api-key" || method === "api") return "api_key";
+  const hasToken = nonEmptyField(obj, COPILOT_TOKEN_KEYS) !== null;
+  if (hasToken) {
+    const hasRefresh = nonEmptyField(obj, ["refresh_token", "refreshToken"]) !== null;
+    if (!hasRefresh && isExpiredToken(obj, now)) return null;
+    return "subscription";
+  }
+  if (nonEmptyField(obj, ["api_key", "apiKey"]) !== null) return "api_key";
+  return null;
+}
+
+function classifyCopilotJsonFile(
+  obj: Record<string, unknown>,
+  filename: (typeof COPILOT_AUTH_FILES)[number],
+  now: number,
+): "subscription" | "api_key" | null {
+  const direct = classifyCopilotEntry(obj, now);
+  if (direct) return direct;
+  if (filename === "config.json") {
+    const users = obj.logged_in_users ?? obj.loggedInUsers;
+    if (
+      Array.isArray(users) &&
+      users.some(
+        (u) =>
+          isRecord(u) &&
+          nonEmptyField(u, ["login", "user", "username", "host", "oauth_token", "token"]) !== null,
+      )
+    ) {
+      return "subscription";
+    }
+    const lastUser = obj.last_logged_in_user ?? obj.lastLoggedInUser;
+    if (isRecord(lastUser) && nonEmptyField(lastUser, ["login", "user", "username"]) !== null) {
+      return "subscription";
+    }
+  }
+  let hasApiKey = false;
+  for (const val of Object.values(obj)) {
+    if (!isRecord(val)) continue;
+    const nested = classifyCopilotEntry(val, now);
+    if (nested === "subscription") return "subscription";
+    if (nested === "api_key") hasApiKey = true;
+  }
+  return hasApiKey ? "api_key" : null;
+}
+
+/** Finds GitHub Copilot auth files (`hosts.json`, `apps.json`, `config.json`) under `$COPILOT_HOME`, `~/.copilot`, or `~/.config/github-copilot`. */
+export function findCopilotAuthFiles(input: {
+  home: string;
+  copilotHome?: string | null;
+  now?: number;
+}): CopilotAuthFilesMatch | null {
+  const dirs = input.copilotHome
+    ? [resolve(input.copilotHome)]
+    : [join(input.home, ".copilot"), join(input.home, ".config", "github-copilot")];
+  const now = input.now ?? Date.now();
+  let apiKeyMatch: CopilotAuthFilesMatch | null = null;
+  for (const dir of dirs) {
+    const files: { filename: string; path: string }[] = [];
+    let hasSubscription = false;
+    let hasApiKey = false;
+    for (const filename of COPILOT_AUTH_FILES) {
+      const loaded = readJsonAuthObject(join(dir, filename));
+      if (!loaded) continue;
+      const kind = classifyCopilotJsonFile(loaded.obj, filename, now);
+      if (kind === "subscription") {
+        hasSubscription = true;
+        files.push({ filename, path: loaded.real });
+      } else if (kind === "api_key") {
+        hasApiKey = true;
+      } else {
+        files.push({ filename, path: loaded.real });
+      }
+    }
+    if (hasSubscription && files.length > 0) return { kind: "subscription", dir, files };
+    if (hasApiKey && !apiKeyMatch) {
+      apiKeyMatch = { kind: "api_key", dir, files };
+    }
+  }
+  return apiKeyMatch;
+}
+
+export const noCopilotLoginFile = () =>
+  "GitHub Copilot has no local authentication file in this environment; sign in with your Copilot account so agent sessions can read it in isolation.";
+
+export interface HermesConfigFilesMatch {
+  dir: string;
+  files: { filename: string; path: string }[];
+}
+
+const HERMES_CONFIG_FILES = ["config.yaml", "config.yml", "config.json", ".env"] as const;
+
+function isValidHermesConfigFile(
+  path: string,
+  filename: (typeof HERMES_CONFIG_FILES)[number],
+): string | null {
+  let real: string;
+  try {
+    real = realpathSync(path);
+    const st = statSync(real);
+    if (!st.isFile() || st.size === 0 || st.size > ANTIGRAVITY_TOKEN_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  let text: string;
+  try {
+    text = readFileSync(real, "utf8");
+  } catch {
+    return null;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (filename === "config.json") {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!isRecord(parsed) || Object.keys(parsed).length === 0) return null;
+      return real;
+    } catch {
+      return null;
+    }
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
+  if (lines.length === 0) return null;
+  if (filename === ".env") {
+    const hasEntry = lines.some((l) => /^[A-Za-z_][A-Za-z0-9_]*=\S+/.test(l));
+    return hasEntry ? real : null;
+  }
+  return real;
+}
+
+/** Finds valid local Hermes configuration files (`config.yaml`, `config.yml`, `config.json`, `.env`) under `$HERMES_HOME` or `~/.hermes`. */
+export function findHermesConfigFiles(input: {
+  home: string;
+  hermesHome?: string | null;
+}): HermesConfigFilesMatch | null {
+  const dir = input.hermesHome ? resolve(input.hermesHome) : join(input.home, ".hermes");
+  const files: { filename: string; path: string }[] = [];
+  for (const filename of HERMES_CONFIG_FILES) {
+    const real = isValidHermesConfigFile(join(dir, filename), filename);
+    if (real) files.push({ filename, path: real });
+  }
+  return files.length > 0 ? { dir, files } : null;
+}
+
+export const noHermesConfigFile = () =>
+  "Hermes is not configured in this environment; add a valid config file under ~/.hermes/ so agent sessions can read it in isolation.";
+
+function writeIsolatedFile(dest: string, content: string | Buffer): void {
+  mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+  const tmp = `${dest}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, dest);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
 
 /** Live sessions per login link: the link goes away with the last one. */
 const loginUsers = new Map<string, number>();
@@ -1064,6 +1558,175 @@ export function agentAcpState(
       },
     };
   }
+  if (executor === "cline") {
+    const token = findClineAuthFile({
+      home: ctx.home,
+      clineDir: ctx.cliDirs?.cline,
+    });
+    if (token?.kind !== "subscription" || !token.sanitizedContent) {
+      throw new RunnerError(
+        "not_logged_in",
+        token?.kind === "api_key"
+          ? "Cline in this environment uses an API key, not a plan; log in with your subscription"
+          : noClineLoginFile(),
+      );
+    }
+    const baseStateDir = agentCliStateDir(ctx, agent, "cline");
+    mkdirSync(baseStateDir, { recursive: true, mode: 0o700 });
+    const turnDir = mkdtempSync(join(baseStateDir, "turn-"));
+    chmodSync(turnDir, 0o700);
+    const clineDir = join(turnDir, "cline");
+    const configDir = join(turnDir, "config");
+    const dataDir = join(turnDir, "data");
+    const cacheDir = join(turnDir, "cache");
+    const stateHomeDir = join(turnDir, "state");
+    const tokenDest = join(clineDir, token.relPath);
+    try {
+      for (const d of [clineDir, configDir, dataDir, cacheDir, stateHomeDir]) {
+        mkdirSync(d, { recursive: true, mode: 0o700 });
+      }
+      writeIsolatedFile(tokenDest, token.sanitizedContent);
+    } catch (err) {
+      rmSync(turnDir, { recursive: true, force: true });
+      const code = err instanceof Error && "code" in err ? String(err.code) : "error";
+      throw new RunnerError(
+        "not_logged_in",
+        `The Cline OAuth token could not be isolated for agent sessions (${code})`,
+      );
+    }
+    let released = false;
+    return {
+      stateDir: turnDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite: [tokenDest],
+      innerWrite: [turnDir],
+      env: {
+        CLINE_DIR: clineDir,
+        XDG_CONFIG_HOME: configDir,
+        XDG_DATA_HOME: dataDir,
+        XDG_CACHE_HOME: cacheDir,
+        XDG_STATE_HOME: stateHomeDir,
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        rmSync(turnDir, { recursive: true, force: true });
+      },
+    };
+  }
+  if (executor === "copilot") {
+    const auth = findCopilotAuthFiles({
+      home: ctx.home,
+      copilotHome: ctx.cliDirs?.copilot,
+    });
+    if (auth?.kind !== "subscription") {
+      throw new RunnerError(
+        "not_logged_in",
+        auth?.kind === "api_key"
+          ? "GitHub Copilot in this environment uses an API key, not a plan; log in with your subscription"
+          : noCopilotLoginFile(),
+      );
+    }
+    const baseStateDir = agentCliStateDir(ctx, agent, "copilot");
+    mkdirSync(baseStateDir, { recursive: true, mode: 0o700 });
+    const turnDir = mkdtempSync(join(baseStateDir, "turn-"));
+    chmodSync(turnDir, 0o700);
+    const copilotDir = join(turnDir, "copilot");
+    const configDir = join(turnDir, "config");
+    const ghCopilotDir = join(configDir, "github-copilot");
+    const dataDir = join(turnDir, "data");
+    const stateHomeDir = join(turnDir, "state");
+    const cacheDir = join(turnDir, "cache");
+    const denyWrite: string[] = [];
+    try {
+      for (const d of [copilotDir, ghCopilotDir, dataDir, stateHomeDir, cacheDir]) {
+        mkdirSync(d, { recursive: true, mode: 0o700 });
+      }
+      for (const file of auth.files) {
+        const bytes = readFileSync(file.path);
+        const destCopilot = join(copilotDir, file.filename);
+        const destXdg = join(ghCopilotDir, file.filename);
+        writeIsolatedFile(destCopilot, bytes);
+        writeIsolatedFile(destXdg, bytes);
+        denyWrite.push(destCopilot, destXdg);
+      }
+    } catch (err) {
+      rmSync(turnDir, { recursive: true, force: true });
+      const code = err instanceof Error && "code" in err ? String(err.code) : "error";
+      throw new RunnerError(
+        "not_logged_in",
+        `The GitHub Copilot auth files could not be isolated for agent sessions (${code})`,
+      );
+    }
+    let released = false;
+    return {
+      stateDir: turnDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite,
+      innerWrite: [turnDir],
+      env: {
+        COPILOT_HOME: copilotDir,
+        XDG_CONFIG_HOME: configDir,
+        XDG_DATA_HOME: dataDir,
+        XDG_STATE_HOME: stateHomeDir,
+        XDG_CACHE_HOME: cacheDir,
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        rmSync(turnDir, { recursive: true, force: true });
+      },
+    };
+  }
+  if (executor === "hermes") {
+    const cfg = findHermesConfigFiles({
+      home: ctx.home,
+      hermesHome: ctx.cliDirs?.hermes,
+    });
+    if (!cfg) {
+      throw new RunnerError("not_logged_in", noHermesConfigFile());
+    }
+    const baseStateDir = agentCliStateDir(ctx, agent, "hermes");
+    mkdirSync(baseStateDir, { recursive: true, mode: 0o700 });
+    const turnDir = mkdtempSync(join(baseStateDir, "turn-"));
+    chmodSync(turnDir, 0o700);
+    const hermesDir = join(turnDir, "hermes");
+    const denyWrite: string[] = [];
+    try {
+      mkdirSync(hermesDir, { recursive: true, mode: 0o700 });
+      for (const file of cfg.files) {
+        const dest = join(hermesDir, file.filename);
+        writeIsolatedFile(dest, readFileSync(file.path));
+        denyWrite.push(dest);
+      }
+    } catch (err) {
+      rmSync(turnDir, { recursive: true, force: true });
+      const code = err instanceof Error && "code" in err ? String(err.code) : "error";
+      throw new RunnerError(
+        "not_logged_in",
+        `The Hermes configuration could not be isolated for agent sessions (${code})`,
+      );
+    }
+    let released = false;
+    return {
+      stateDir: turnDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite,
+      innerWrite: [turnDir],
+      env: { HERMES_HOME: hermesDir },
+      release: () => {
+        if (released) return;
+        released = true;
+        rmSync(turnDir, { recursive: true, force: true });
+      },
+    };
+  }
   const stateDir = agentCliStateDir(ctx, agent, executor);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   return {
@@ -1117,6 +1780,9 @@ export function fsPolicy(
     ...personalAntigravityDirs(ctx),
     ...personalOpencodeDirs(ctx),
     ...personalCursorDirs(ctx),
+    ...personalClineDirs(ctx),
+    ...personalCopilotDirs(ctx),
+    ...personalHermesDirs(ctx),
   ];
   return {
     denyRead: existing([

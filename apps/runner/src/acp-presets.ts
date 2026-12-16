@@ -1,12 +1,18 @@
 // Declarative registry of ACP harness presets for the runner.
 // Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
 // blocked/reserved environment variables, and clean login/configuration detection.
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
 import { DOMAIN_RE, type RunnerTool } from "@vanr/engine/runner-protocol";
 import type { AcpConfig } from "./config";
-import { CLI_DOMAINS, findAntigravityTokenFile } from "./sandbox";
+import {
+  CLI_DOMAINS,
+  findAntigravityTokenFile,
+  findClineAuthFile,
+  findCopilotAuthFiles,
+  findHermesConfigFiles,
+} from "./sandbox";
 
 export type AcpExecutor = Exclude<HarnessExecutor, "claude_code" | "codex">;
 export type AcpAuthMode = "subscription" | "configured";
@@ -379,11 +385,206 @@ const cursorPreset: AcpPreset = {
   },
 };
 
+function parseAuthStatusOutput(r: {
+  status: number | null;
+  stdout: string;
+  stderr?: string;
+  error?: Error;
+}): {
+  recognized: boolean;
+  login: "subscription" | "api_key" | "none";
+} {
+  if (r.error) return { recognized: false, login: "none" };
+  const combined = `${r.stdout}\n${r.stderr ?? ""}`.trim();
+  if (!combined) return { recognized: false, login: "none" };
+  const jsonStart = r.stdout.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(r.stdout.slice(jsonStart).trim()) as unknown;
+      if (isPlainRecord(parsed)) {
+        const hasAuthShape =
+          typeof parsed.isAuthenticated === "boolean" ||
+          typeof parsed.loggedIn === "boolean" ||
+          parsed.status === "authenticated" ||
+          parsed.status === "unauthenticated" ||
+          parsed.status === "logged_out";
+        if (hasAuthShape) {
+          const mode = extractCredentialMode(parsed);
+          if (mode === "api_key" || mode === "api-key" || mode === "api" || mode === "key") {
+            return { recognized: true, login: "api_key" };
+          }
+          if (
+            parsed.isAuthenticated === false ||
+            parsed.loggedIn === false ||
+            parsed.status === "unauthenticated" ||
+            parsed.status === "logged_out"
+          ) {
+            return { recognized: true, login: "none" };
+          }
+          if (
+            parsed.isAuthenticated === true ||
+            parsed.loggedIn === true ||
+            parsed.status === "authenticated"
+          ) {
+            return { recognized: true, login: "subscription" };
+          }
+          return { recognized: true, login: "none" };
+        }
+      }
+    } catch {
+      // fall through to text parsing
+    }
+  }
+
+  // Always check negative states before positives so "Not logged in" never matches "logged in".
+  if (
+    /not (logged|signed) in|not authenticated|unauthenticated|logged out|no (active )?(account|auth|credentials|login)/i.test(
+      combined,
+    )
+  ) {
+    return { recognized: true, login: "none" };
+  }
+  if (/api[\s_-]?key|using (environment|env) token|token from env/i.test(combined)) {
+    return { recognized: true, login: "api_key" };
+  }
+  if (r.status === 0 && /(logged in|signed in|authenticated)/i.test(combined)) {
+    return { recognized: true, login: "subscription" };
+  }
+  return { recognized: false, login: "none" };
+}
+
+function cleanGhEnv(
+  env: Record<string, string | undefined>,
+  home: string,
+  blocked: readonly string[],
+): Record<string, string> {
+  const skip = new Set(blocked);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && !skip.has(k)) out[k] = v;
+  }
+  out.HOME = home;
+  out.GH_CONFIG_DIR = join(home, ".config", "gh");
+  return out;
+}
+
+const clinePreset: AcpPreset = {
+  executor: "cline",
+  name: "Cline",
+  tool: "cline",
+  authMode: "subscription",
+  defaultBin: "cline",
+  blockedEnv: [
+    "CLINE_API_KEY",
+    "CLINE_API_KEY_FILE",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+  ],
+  reservedEnv: ["CLINE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"],
+  resolveBin: (ctx) => {
+    const explicit = ctx.bins?.cline?.trim();
+    if (explicit) return explicit;
+    return resolveExecutable("cline", ctx.env, ctx.which);
+  },
+  acpArgs: () => ["--acp"],
+  domains: () => [...CLI_DOMAINS.cline],
+  detect: ({ bin, run, home, env, now }) => {
+    const version = versionOf(run, bin);
+    if (!version) return null;
+    if (env.CLINE_API_KEY?.trim() || env.CLINE_API_KEY_FILE?.trim()) {
+      return { version, login: "api_key", plan: null };
+    }
+    const token = findClineAuthFile({ home, clineDir: env.CLINE_DIR, now });
+    if (token?.kind === "subscription") return { version, login: "subscription", plan: null };
+    if (token?.kind === "api_key") return { version, login: "api_key", plan: null };
+
+    const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
+    return { version, login: parseAuthStatusOutput(status).login, plan: null };
+  },
+};
+
+const copilotPreset: AcpPreset = {
+  executor: "copilot",
+  name: "GitHub Copilot",
+  tool: "copilot",
+  authMode: "subscription",
+  defaultBin: "copilot",
+  blockedEnv: ["COPILOT_GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+  reservedEnv: ["COPILOT_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"],
+  resolveBin: (ctx) => {
+    const explicit = ctx.bins?.copilot?.trim();
+    if (explicit) return explicit;
+    return resolveExecutable("copilot", ctx.env, ctx.which);
+  },
+  acpArgs: () => ["--acp"],
+  domains: () => [...CLI_DOMAINS.copilot],
+  detect: ({ bin, run, home, env, which, now }) => {
+    const version = versionOf(run, bin);
+    if (!version) return null;
+    const auth = findCopilotAuthFiles({ home, copilotHome: env.COPILOT_HOME, now });
+    if (auth?.kind === "subscription") return { version, login: "subscription", plan: null };
+    if (auth?.kind === "api_key") return { version, login: "api_key", plan: null };
+    if (env.COPILOT_GITHUB_TOKEN?.trim() || env.GITHUB_COPILOT_TOKEN?.trim()) {
+      return { version, login: "api_key", plan: null };
+    }
+
+    const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
+    const parsed = parseAuthStatusOutput(status);
+    if (parsed.recognized) return { version, login: parsed.login, plan: null };
+
+    if (existsSync(join(home, ".config", "gh", "hosts.yml"))) {
+      const ghBin = resolveExecutable("gh", env, which);
+      if (ghBin) {
+        const ghStatus = run(ghBin, ["auth", "status"], {
+          timeoutMs: 4000,
+          env: cleanGhEnv(env, home, copilotPreset.blockedEnv),
+        });
+        const ghParsed = parseAuthStatusOutput(ghStatus);
+        if (ghParsed.recognized) return { version, login: ghParsed.login, plan: null };
+      }
+    }
+    return { version, login: "none", plan: null };
+  },
+};
+
+// Hermes operates under the "configured" model: local configuration controlled by the machine owner in ~/.hermes/.
+const hermesPreset: AcpPreset = {
+  executor: "hermes",
+  name: "Hermes",
+  tool: "hermes",
+  authMode: "configured",
+  defaultBin: "hermes",
+  blockedEnv: [],
+  reservedEnv: ["HERMES_HOME"],
+  resolveBin: (ctx) => {
+    const explicit = ctx.bins?.hermes?.trim();
+    if (explicit) return explicit;
+    return resolveExecutable("hermes", ctx.env, ctx.which);
+  },
+  acpArgs: () => ["acp"],
+  domains: () => [...CLI_DOMAINS.hermes],
+  detect: ({ bin, run, home, env }) => {
+    const version = versionOf(run, bin);
+    if (!version) return null;
+    const cfg = findHermesConfigFiles({ home, hermesHome: env.HERMES_HOME });
+    return { version, login: cfg ? "configured" : "none", plan: null };
+  },
+};
+
 export const ACP_PRESETS: readonly AcpPreset[] = [
   antigravityPreset,
   genericAcpPreset,
   opencodePreset,
   cursorPreset,
+  clinePreset,
+  copilotPreset,
+  hermesPreset,
 ];
 
 const PRESETS_BY_EXECUTOR = new Map<string, AcpPreset>(ACP_PRESETS.map((p) => [p.executor, p]));
@@ -404,6 +605,14 @@ export function detectAcpExecutors(ctx: AcpResolveContext): AcpExecutor[] {
   return found;
 }
 
-export const ACP_BLOCKED_ENV: ReadonlySet<string> = new Set(ACP_PRESETS.flatMap((p) => p.blockedEnv));
+/**
+ * Env vars stripped only for presets that declare them (e.g. `copilot`), never blocked globally
+ * so ordinary agents can still store and use `GITHUB_TOKEN`/`GH_TOKEN` secrets.
+ */
+const PRESET_SCOPED_BLOCKED_ENV: ReadonlySet<string> = new Set(["GH_TOKEN", "GITHUB_TOKEN"]);
+
+export const ACP_BLOCKED_ENV: ReadonlySet<string> = new Set(
+  ACP_PRESETS.flatMap((p) => p.blockedEnv).filter((name) => !PRESET_SCOPED_BLOCKED_ENV.has(name)),
+);
 
 export const ACP_RESERVED_ENV: ReadonlySet<string> = new Set(ACP_PRESETS.flatMap((p) => p.reservedEnv));
