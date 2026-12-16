@@ -428,17 +428,37 @@ export class FakeWiki {
         const rawTitle = text(params.title)?.trim() ?? "";
         const title = rawTitle === "" ? "Untitled" : rawTitle;
         const slug = this.freeSlug(scope.workspaceId, title);
+        const parentId = typeof params.parentId === "string" ? params.parentId : null;
+        let parent: FakePage | undefined;
+        if (parentId !== null) {
+          parent = this.live(scope.workspaceId).find(
+            (other) => (other.id ?? `pg_${other.slug}`) === parentId,
+          );
+          if (parent === undefined) return notFound();
+        }
         const rawAccess = params.access as T.WikiAccessInput | undefined;
-        const access: FakePage["access"] =
-          rawAccess === undefined || rawAccess === null
-            ? null
-            : rawAccess.kind === "channel"
-              ? rawAccess
+        let access: FakePage["access"] = null;
+        if (rawAccess !== undefined) {
+          access =
+            rawAccess === null
+              ? null
+              : rawAccess.kind === "channel"
+                ? { kind: "channel", channelId: rawAccess.channelId }
+                : {
+                    kind: "private",
+                    userIds: [...new Set([...rawAccess.userIds, scope.user.id])],
+                    agentIds: [...rawAccess.agentIds],
+                  };
+        } else if (params.inheritParentAccess === true && parent?.access != null) {
+          access =
+            parent.access.kind === "channel"
+              ? { kind: "channel", channelId: parent.access.channelId }
               : {
                   kind: "private",
-                  userIds: [...new Set([...rawAccess.userIds, scope.user.id])],
-                  agentIds: rawAccess.agentIds,
+                  userIds: [...parent.access.userIds],
+                  agentIds: [...parent.access.agentIds],
                 };
+        }
         const page: FakePage = {
           workspaceId: scope.workspaceId,
           slug,
@@ -450,7 +470,7 @@ export class FakeWiki {
           pinned: false,
           locked: false,
           access,
-          parentId: typeof params.parentId === "string" ? params.parentId : null,
+          parentId,
           sortOrder: typeof params.sortOrder === "number" ? params.sortOrder : null,
           icon: typeof params.icon === "string" ? params.icon.trim() || null : null,
           cover:

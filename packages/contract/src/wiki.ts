@@ -175,6 +175,29 @@ export type WikiAccess =
       people: { id: string; name: string | null }[];
     };
 
+/** The body of `createWikiPage`. */
+export interface CreateWikiPageInput {
+  access?: WikiAccessInput;
+  altTitles?: string[];
+  body?: string;
+  cover?: WikiCover | null;
+  /** A new page is a draft whatever its kind: official only through `promoteWikiPage`. */
+  docKind?: WikiDocKind;
+  folder?: string;
+  fromTemplateId?: string;
+  icon?: string | null;
+  /** When true with `parentId` and no explicit `access`, copy the parent's current access inside the creation transaction. */
+  inheritParentAccess?: boolean;
+  isTemplate?: boolean;
+  parentId?: string | null;
+  policySpec?: WikiPolicySpec | null;
+  props?: Record<string, unknown>;
+  sectorId?: string | null;
+  sortOrder?: number | null;
+  tags?: string[];
+  title?: string;
+}
+
 /** The body of `moveWikiPage`: change folder, parent page (`null` moves to root), and/or sibling sort order. */
 export interface WikiMoveInput {
   folder?: string;

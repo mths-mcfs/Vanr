@@ -1,22 +1,18 @@
 // Notion-style wiki sidebar tree rendered inside the Knowledge column:
-// inline quick filter, deduplicated favorites & pinned section, nested page hierarchy with
-// workspace-scoped localStorage expansion persistence, active-page ancestor auto-expansion,
-// instant `+` creation (root, folder, and subpage with restricted access inheritance), and
-// `@dnd-kit/react` drag-and-drop nesting, unnesting, and sibling reordering with optimistic
-// updates and rollback on error.
+// inline quick filter, deduplicated favorites & pinned section, virtualized nested page hierarchy
+// with workspace-scoped localStorage expansion persistence, active-page ancestor auto-expansion,
+// instant `+` creation (root, folder, and subpage with transactional parent access inheritance),
+// and `@dnd-kit/react` drag-and-drop nesting, unnesting, and sibling reordering with optimistic
+// updates and atomic rollback on failure.
 //
 // Invariant (#386): must NOT import Milkdown, ProseMirror, Yjs, Hocuspocus, Page.tsx, or Editor.tsx.
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, useDraggable, useDroppable } from "@dnd-kit/react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { ApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import {
-  can,
-  type WikiAccess,
-  type WikiAccessInput,
-  type WikiMoveInput,
-  type WikiPageSummary,
-} from "@vanr/contract";
+import { can, type WikiMoveInput, type WikiPageSummary } from "@vanr/contract";
 import { Icon, Skeleton } from "@vanr/ui";
 import {
   ChevronDown,
@@ -30,7 +26,18 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { type ComponentProps, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  memo,
+  type MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
@@ -43,11 +50,12 @@ import {
   buildPageTree,
   canMoveUnder,
   comparePages,
+  type FlatTreeRow,
   filterPageTree,
   findPageAncestorIds,
+  flattenVisibleTree,
   folderNodeId,
   type PageTreeFolderNode,
-  type PageTreeNode,
   type PageTreePageNode,
   pageIdOf,
   planSiblingReorder,
@@ -57,6 +65,11 @@ import {
 const MAX_DEPTH = 6;
 const EMPTY_PAGES: readonly WikiPageSummary[] = [];
 const ROOT_DROP_ID = "wiki-root";
+const ROW_HEIGHT = 31;
+const OVERSCAN = 8;
+const FALLBACK_VIEWPORT_HEIGHT = 600;
+const FALLBACK_VIEWPORT_WIDTH = 240;
+const CREATE_COOLDOWN_MS = 400;
 const ExpandedSchema = z.array(z.string());
 
 const SENSORS = [
@@ -89,18 +102,14 @@ type DropTarget =
       readonly folder: string;
     };
 
-function accessInputFrom(access: WikiAccess | null): WikiAccessInput | undefined {
-  if (access === null) return undefined;
-  if (access.kind === "channel") return { kind: "channel", channelId: access.channelId };
-  return {
-    kind: "private",
-    userIds: access.people.map((person) => person.id),
-    agentIds: access.agents.map((agent) => agent.id),
-  };
-}
-
 function expandedStorageKey(workspaceId: string): string {
   return `${STORAGE_KEYS.wikiTreeExpanded}.${workspaceId}`;
+}
+
+function createTargetKey(target?: { parent?: WikiPageSummary; folder?: string }): string {
+  if (target?.parent !== undefined) return `parent:${pageIdOf(target.parent)}`;
+  if (target?.folder !== undefined) return `folder:${target.folder}`;
+  return "root";
 }
 
 export function WikiSidebar() {
@@ -111,7 +120,7 @@ export function WikiSidebar() {
 function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("wiki");
   const describe = useErrorMessage("wiki");
-  const { store } = useRuntime();
+  const { router, store } = useRuntime();
   const client = useVanrClient();
   const queries = useQueryClient();
   const go = useGo();
@@ -129,7 +138,22 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
+  const lastCreateRef = useRef<{ key: string; at: number; startAddress: string } | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
+
+  const currentAddress = useCallback(
+    () => `${router.state.location.pathname}${router.state.location.searchStr}`,
+    [router],
+  );
+
+  const navKey = `${routeId ?? ""}\0${pageIdParam ?? ""}`;
+  const lastNavKeyRef = useRef(navKey);
+  useEffect(() => {
+    if (lastNavKeyRef.current !== navKey) {
+      lastNavKeyRef.current = navKey;
+      lastCreateRef.current = null;
+    }
+  }, [navKey]);
 
   const storageKey = expandedStorageKey(workspaceId);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
@@ -189,6 +213,10 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     () => (filtering ? filterPageTree(fullTree, query) : fullTree),
     [filtering, fullTree, query],
   );
+  const flatRows = useMemo(
+    () => flattenVisibleTree(visibleTree, expanded, filtering),
+    [visibleTree, expanded, filtering],
+  );
 
   // Auto-expand ancestors of the active page whenever the active page or its path changes,
   // without fighting manual collapse afterwards.
@@ -227,40 +255,61 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   );
 
   const createPage = useCallback(
-    async (target?: { parent?: WikiPageSummary; folder?: string }) => {
+    async (
+      target?: { parent?: WikiPageSummary; folder?: string },
+      event?: ReactMouseEvent<HTMLButtonElement>,
+    ) => {
       if (!canWrite || creatingRef.current) return;
+      if (event !== undefined && event.detail > 1) return;
       if (target?.parent?.locked && !isAdmin) return;
+      const startAddress = currentAddress();
+      const targetKey = createTargetKey(target);
+      const now = Date.now();
+      const recent = lastCreateRef.current;
+      if (
+        recent !== null &&
+        recent.key === targetKey &&
+        recent.startAddress === startAddress &&
+        now - recent.at < CREATE_COOLDOWN_MS
+      ) {
+        return;
+      }
+
       creatingRef.current = true;
+      lastCreateRef.current = { key: targetKey, at: now, startAddress };
       setCreating(true);
       setActionError(null);
       try {
-        let access: WikiAccessInput | undefined;
-        if (target?.parent?.restricted) {
-          const detail = await client.api.getWikiPage({ workspaceId, pageId: target.parent.slug });
-          access = accessInputFrom(detail.access);
-        }
         const folder = target?.parent !== undefined ? target.parent.folder : target?.folder;
         const created = await client.api.createWikiPage({
           workspaceId,
           body: {
-            ...(target?.parent !== undefined && { parentId: pageIdOf(target.parent) }),
+            ...(target?.parent !== undefined && {
+              parentId: pageIdOf(target.parent),
+              inheritParentAccess: true,
+            }),
             ...(folder !== undefined && folder !== "" && { folder }),
-            ...(access !== undefined && { access }),
           },
         });
         if (target?.parent !== undefined) ensureExpanded([pageIdOf(target.parent)]);
         else if (folder !== undefined && folder !== "") ensureExpanded([folderNodeId(folder)]);
-        await queries.invalidateQueries({ queryKey: pagesKey });
-        markNewlyCreated(workspaceId, created.slug);
-        void go("wikiPage", { workspaceId, pageId: created.slug }, { search: { mode: "edit" } });
+        // Refresh the sidebar list in the background without delaying or hijacking navigation.
+        void queries.invalidateQueries({ queryKey: pagesKey });
+        if (currentAddress() === startAddress) {
+          markNewlyCreated(workspaceId, created.slug);
+          await go("wikiPage", { workspaceId, pageId: created.slug }, { search: { mode: "edit" } });
+        } else {
+          lastCreateRef.current = null;
+        }
       } catch (error) {
+        lastCreateRef.current = null;
         setActionError(error);
       } finally {
         creatingRef.current = false;
         setCreating(false);
       }
     },
-    [canWrite, client.api, ensureExpanded, go, isAdmin, pagesKey, queries, workspaceId],
+    [canWrite, client.api, currentAddress, ensureExpanded, go, isAdmin, pagesKey, queries, workspaceId],
   );
 
   // ---------- Drag and drop ----------
@@ -350,9 +399,15 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     async (draggedId: string, target: DropTarget) => {
       const dragged = pagesById.get(draggedId);
       if (dragged === undefined) return;
-      if (dragged.locked && !isAdmin) return;
+      if (dragged.locked && !isAdmin) {
+        setActionError(
+          new ApiError({ status: 403, code: "wiki.page_locked", message: "This page is locked" }),
+        );
+        return;
+      }
 
-      let nextParentId: string | null = null;
+      const draggedVisibleParentId = effectiveParentById.get(draggedId) ?? null;
+      let nextParentId: string | null | undefined;
       let nextFolder: string | undefined;
       let moveBody: WikiMoveInput;
       let siblingUpdates: readonly {
@@ -362,27 +417,32 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
       }[] = [];
 
       if (target.kind === "root") {
+        // Only detach to root when leaving a visible parent or folder; never strip an invisible parent.
+        if (draggedVisibleParentId === null && dragged.folder === "") return;
         nextParentId = null;
         nextFolder = "";
-        if ((dragged.parentId ?? null) === null && dragged.folder === "") return;
         moveBody = {
-          parentId: null,
+          ...(draggedVisibleParentId !== null && { parentId: null }),
           ...(dragged.folder !== "" && { folder: "" }),
         };
       } else if (target.kind === "folder") {
-        nextParentId = null;
+        if (draggedVisibleParentId === null && dragged.folder === target.path) return;
+        nextParentId = draggedVisibleParentId !== null ? null : undefined;
         nextFolder = target.path;
-        if ((dragged.parentId ?? null) === null && dragged.folder === target.path) return;
-        moveBody = { parentId: null, folder: target.path };
+        moveBody = {
+          ...(draggedVisibleParentId !== null && { parentId: null }),
+          folder: target.path,
+        };
       } else if (target.position === "inside") {
         if (!canMoveUnder(pages, draggedId, target.targetId)) return;
-        if ((dragged.parentId ?? null) === target.targetId) return;
+        if (draggedVisibleParentId === target.targetId) return;
         nextParentId = target.targetId;
         moveBody = { parentId: target.targetId };
       } else {
         if (!canMoveUnder(pages, draggedId, target.parentId)) return;
-        nextParentId = target.parentId;
-        if (target.parentId === null) nextFolder = target.folder;
+        const sameVisibleGroup =
+          target.parentId === draggedVisibleParentId &&
+          (target.parentId !== null || dragged.folder === target.folder);
         const siblings = pages
           .filter((each) => {
             const eachParent = effectiveParentById.get(pageIdOf(each)) ?? null;
@@ -400,18 +460,64 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
               : anchorIndex + 1;
         const plan = planSiblingReorder(siblings, dragged, insertIndex);
         siblingUpdates = plan.siblingUpdates;
-        moveBody = {
-          parentId: target.parentId,
-          ...(target.parentId === null && dragged.folder !== target.folder && { folder: target.folder }),
-          sortOrder: plan.sortOrder,
-        };
+        if (sameVisibleGroup) {
+          // Omit `parentId` and `folder` so pages with a hidden/restricted parent stay attached.
+          moveBody = { sortOrder: plan.sortOrder };
+        } else {
+          nextParentId = target.parentId;
+          if (target.parentId === null) nextFolder = target.folder;
+          moveBody = {
+            parentId: target.parentId,
+            ...(target.parentId === null && dragged.folder !== target.folder && { folder: target.folder }),
+            sortOrder: plan.sortOrder,
+          };
+        }
       }
+
+      // Pre-flight permission check: if any sibling whose sortOrder must be written is locked for
+      // a non-admin, abort before firing any write so no partial reorder is persisted.
+      const siblingPages: { page: WikiPageSummary; sortOrder: number }[] = [];
+      for (const update of siblingUpdates) {
+        const sibling = pagesById.get(update.id);
+        if (sibling === undefined) continue;
+        if (sibling.locked && !isAdmin) {
+          setActionError(
+            new ApiError({ status: 403, code: "wiki.page_locked", message: "This page is locked" }),
+          );
+          return;
+        }
+        siblingPages.push({ page: sibling, sortOrder: update.sortOrder });
+      }
+
+      type PlannedWrite = {
+        readonly page: WikiPageSummary;
+        readonly body: WikiMoveInput;
+        readonly prevBody: WikiMoveInput;
+      };
+      const writes: PlannedWrite[] = [
+        {
+          page: dragged,
+          body: moveBody,
+          prevBody: {
+            ...(moveBody.parentId !== undefined && { parentId: dragged.parentId ?? null }),
+            ...(moveBody.folder !== undefined && { folder: dragged.folder }),
+            ...(moveBody.sortOrder !== undefined && { sortOrder: dragged.sortOrder ?? null }),
+          },
+        },
+        ...siblingPages.map(({ page, sortOrder }) => ({
+          page,
+          body: { sortOrder },
+          prevBody: { sortOrder: page.sortOrder ?? null },
+        })),
+      ];
 
       setActionError(null);
       await queries.cancelQueries({ queryKey: pagesKey });
       const previous = queries.getQueriesData<WikiPageSummary[]>({ queryKey: pagesKey });
 
-      const siblingOrderById = new Map(siblingUpdates.map((u) => [u.id, u.sortOrder]));
+      const siblingOrderById = new Map(
+        siblingPages.map(({ page, sortOrder }) => [pageIdOf(page), sortOrder]),
+      );
       queries.setQueriesData<WikiPageSummary[]>({ queryKey: pagesKey }, (old) => {
         if (old === undefined) return old;
         return old.map((each) => {
@@ -419,7 +525,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
           if (id === draggedId) {
             return {
               ...each,
-              parentId: nextParentId,
+              ...(nextParentId !== undefined && { parentId: nextParentId }),
               ...(nextFolder !== undefined && { folder: nextFolder }),
               ...(moveBody.sortOrder !== undefined && { sortOrder: moveBody.sortOrder }),
             };
@@ -435,51 +541,154 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         ensureExpanded([folderNodeId(target.path)]);
       }
 
-      try {
-        await client.api.moveWikiPage({
-          workspaceId,
-          pageId: dragged.slug,
-          body: moveBody,
-        });
-        if (siblingUpdates.length > 0) {
+      const results = await Promise.allSettled(
+        writes.map((write) =>
+          client.api.moveWikiPage({
+            workspaceId,
+            pageId: write.page.slug,
+            body: write.body,
+          }),
+        ),
+      );
+
+      const firstFailure = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstFailure !== undefined) {
+        const succeeded = writes.filter((_, index) => results[index]?.status === "fulfilled");
+        if (succeeded.length > 0) {
           await Promise.allSettled(
-            siblingUpdates
-              .filter((u) => {
-                const sibling = pagesById.get(u.id);
-                return sibling !== undefined && (!sibling.locked || isAdmin);
-              })
-              .map((u) =>
-                client.api.moveWikiPage({
-                  workspaceId,
-                  pageId: u.slug,
-                  body: { sortOrder: u.sortOrder },
-                }),
-              ),
+            succeeded.map((write) =>
+              client.api.moveWikiPage({
+                workspaceId,
+                pageId: write.page.slug,
+                body: write.prevBody,
+              }),
+            ),
           );
         }
-        await Promise.all([
-          queries.invalidateQueries({ queryKey: pagesKey }),
-          queries.invalidateQueries({
-            queryKey: prefixKey(client, {
-              method: "getWikiPage",
-              args: { workspaceId, pageId: dragged.slug },
-            } as KeyPrefix),
-          }),
-        ]);
-      } catch (error) {
         for (const [key, data] of previous) queries.setQueryData(key, data);
-        setActionError(error);
+        setActionError(firstFailure.reason);
         void queries.invalidateQueries({ queryKey: pagesKey });
+        return;
       }
+
+      await Promise.all([
+        queries.invalidateQueries({ queryKey: pagesKey }),
+        queries.invalidateQueries({
+          queryKey: prefixKey(client, {
+            method: "getWikiPage",
+            args: { workspaceId, pageId: dragged.slug },
+          } as KeyPrefix),
+        }),
+      ]);
     },
     [client, effectiveParentById, ensureExpanded, isAdmin, pages, pagesById, pagesKey, queries, workspaceId],
   );
+
+  // ---------- Virtualized tree rows ----------
+  const listRef = useRef<HTMLUListElement>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+
+  const getScrollElement = useCallback(
+    () => listRef.current?.closest<HTMLElement>(".frame__column, .frame__drawer > .col") ?? null,
+    [],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: flatRows.length,
+    getScrollElement,
+    getItemKey: (index) => flatRows[index]?.id ?? index,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: OVERSCAN,
+    scrollMargin,
+    initialRect: { width: FALLBACK_VIEWPORT_WIDTH, height: FALLBACK_VIEWPORT_HEIGHT },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement;
+      if (!el) return;
+      const report = () => {
+        const rect = el.getBoundingClientRect();
+        const height =
+          rect.height > 0 ? rect.height : el.clientHeight > 0 ? el.clientHeight : FALLBACK_VIEWPORT_HEIGHT;
+        const width =
+          rect.width > 0 ? rect.width : el.clientWidth > 0 ? el.clientWidth : FALLBACK_VIEWPORT_WIDTH;
+        cb({ width, height });
+      };
+      report();
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(report);
+      observer.observe(el);
+      return () => observer.disconnect();
+    },
+  });
+
+  useLayoutEffect(() => {
+    const box = getScrollElement();
+    const listEl = listRef.current;
+    if (box === null || listEl === null) return;
+    const boxRect = box.getBoundingClientRect();
+    if (boxRect.height <= 0) {
+      if (scrollMargin !== 0) setScrollMargin(0);
+      return;
+    }
+    const next = listEl.getBoundingClientRect().top - boxRect.top + box.scrollTop;
+    if (Math.abs(next - scrollMargin) >= 1) setScrollMargin(next);
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const firstItem = virtualItems[0];
+  const lastItem = virtualItems[virtualItems.length - 1];
+  const appliedMargin = virtualizer.options.scrollMargin;
+  const totalSize = virtualizer.getTotalSize();
+  const topPad = firstItem !== undefined ? Math.max(0, firstItem.start - appliedMargin) : totalSize;
+  const bottomPad = lastItem !== undefined ? Math.max(0, totalSize - (lastItem.end - appliedMargin)) : 0;
+
+  // Keep the actively dragged row mounted even if scrolled past the virtual window mid-drag.
+  const draggingOffWindowRow = useMemo(() => {
+    if (draggingId === null) return null;
+    const mounted = new Set(virtualItems.map((item) => flatRows[item.index]?.id));
+    if (mounted.has(draggingId)) return null;
+    return flatRows.find((row) => row.id === draggingId) ?? null;
+  }, [draggingId, flatRows, virtualItems]);
 
   const favHeadingId = useId();
   const pagesHeadingId = useId();
 
   // Keep the column quiet when listWikiPages fails: the screen beside it shows the error and retry.
   if (list.isError && list.data === undefined) return null;
+
+  const renderFlatRow = (row: FlatTreeRow<WikiPageSummary>, offWindow = false) =>
+    row.kind === "folder" ? (
+      <FolderNodeRow
+        key={row.id}
+        node={row.node}
+        depth={row.depth}
+        isOpen={row.isOpen}
+        canWrite={canWrite}
+        creating={creating}
+        dropTarget={dropTarget}
+        onToggle={toggleExpand}
+        onCreateInFolder={(folder, event) => void createPage({ folder }, event)}
+      />
+    ) : (
+      <PageNodeRow
+        key={row.id}
+        node={row.node}
+        depth={row.depth}
+        hasChildren={row.hasChildren}
+        isOpen={row.isOpen}
+        workspaceId={workspaceId}
+        activeSlug={activeSlug}
+        canWrite={canWrite}
+        isAdmin={isAdmin}
+        creating={creating}
+        draggingId={draggingId}
+        dropTarget={dropTarget}
+        offWindow={offWindow}
+        onToggle={toggleExpand}
+        onCreateSubpage={(parent, event) => void createPage({ parent }, event)}
+      />
+    );
 
   return (
     <div className="wiki-side">
@@ -577,14 +786,14 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
                   className="wiki-side__icon-btn"
                   aria-label={t("sidebar.newPage")}
                   disabled={creating}
-                  onClick={() => void createPage()}
+                  onClick={(event) => void createPage(undefined, event)}
                 >
                   <Icon icon={Plus} size="sm" />
                 </button>
               )}
             </div>
 
-            {filtering && visibleTree.length === 0 ? (
+            {filtering && flatRows.length === 0 ? (
               <p className="side__quiet">{t("sidebar.noMatches")}</p>
             ) : (
               <DragDropProvider
@@ -623,26 +832,22 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
                 }}
               >
                 {draggingId !== null && <RootDropZone active={dropTarget?.kind === "root"} />}
-                <ul className="wiki-side__list">
-                  {visibleTree.map((node) => (
-                    <TreeNodeItem
-                      key={node.id}
-                      node={node}
-                      depth={0}
-                      workspaceId={workspaceId}
-                      activeSlug={activeSlug}
-                      expanded={expanded}
-                      forceExpanded={filtering}
-                      canWrite={canWrite}
-                      isAdmin={isAdmin}
-                      creating={creating}
-                      draggingId={draggingId}
-                      dropTarget={dropTarget}
-                      onToggle={toggleExpand}
-                      onCreateSubpage={(parent) => void createPage({ parent })}
-                      onCreateInFolder={(folder) => void createPage({ folder })}
+                <ul ref={listRef} className="wiki-side__list">
+                  {topPad > 0 && (
+                    <li key="__top" aria-hidden="true" style={{ height: topPad, pointerEvents: "none" }} />
+                  )}
+                  {virtualItems.map((item) => {
+                    const row = flatRows[item.index];
+                    return row === undefined ? null : renderFlatRow(row);
+                  })}
+                  {draggingOffWindowRow !== null && renderFlatRow(draggingOffWindowRow, true)}
+                  {bottomPad > 0 && (
+                    <li
+                      key="__bottom"
+                      aria-hidden="true"
+                      style={{ height: bottomPad, pointerEvents: "none" }}
                     />
-                  ))}
+                  )}
                 </ul>
               </DragDropProvider>
             )}
@@ -669,48 +874,26 @@ function RootDropZone({ active }: { active: boolean }) {
   );
 }
 
-type TreeNodeItemProps = {
-  node: PageTreeNode<WikiPageSummary>;
-  depth: number;
-  workspaceId: string;
-  activeSlug: string | undefined;
-  expanded: ReadonlySet<string>;
-  forceExpanded: boolean;
-  canWrite: boolean;
-  isAdmin: boolean;
-  creating: boolean;
-  draggingId: string | null;
-  dropTarget: DropTarget | null;
-  onToggle: (nodeId: string) => void;
-  onCreateSubpage: (parent: WikiPageSummary) => void;
-  onCreateInFolder: (folder: string) => void;
-};
-
-const TreeNodeItem = memo(function TreeNodeItem(props: TreeNodeItemProps) {
-  if (props.node.kind === "folder") {
-    return <FolderNodeRow {...props} node={props.node} />;
-  }
-  return <PageNodeRow {...props} node={props.node} />;
-});
-
-function FolderNodeRow({
+const FolderNodeRow = memo(function FolderNodeRow({
   node,
   depth,
-  workspaceId,
-  activeSlug,
-  expanded,
-  forceExpanded,
+  isOpen,
   canWrite,
-  isAdmin,
   creating,
-  draggingId,
   dropTarget,
   onToggle,
-  onCreateSubpage,
   onCreateInFolder,
-}: Omit<TreeNodeItemProps, "node"> & { node: PageTreeFolderNode<WikiPageSummary> }) {
+}: {
+  node: PageTreeFolderNode<WikiPageSummary>;
+  depth: number;
+  isOpen: boolean;
+  canWrite: boolean;
+  creating: boolean;
+  dropTarget: DropTarget | null;
+  onToggle: (nodeId: string) => void;
+  onCreateInFolder: (folder: string, event: ReactMouseEvent<HTMLButtonElement>) => void;
+}) {
   const t = useMessages("wiki");
-  const isOpen = forceExpanded || expanded.has(node.id);
   const { ref } = useDroppable({ id: node.id, disabled: !canWrite });
   const isDropInside = dropTarget?.kind === "folder" && dropTarget.path === node.path;
 
@@ -747,60 +930,50 @@ function FolderNodeRow({
               className="wiki-side__icon-btn"
               aria-label={t("sidebar.newInFolder", { folder: node.name })}
               disabled={creating}
-              onClick={() => onCreateInFolder(node.path)}
+              onClick={(event) => onCreateInFolder(node.path, event)}
             >
               <Icon icon={Plus} size="sm" />
             </button>
           </span>
         )}
       </div>
-      {isOpen && node.children.length > 0 && (
-        <ul className="wiki-side__list">
-          {node.children.map((child) => (
-            <TreeNodeItem
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              workspaceId={workspaceId}
-              activeSlug={activeSlug}
-              expanded={expanded}
-              forceExpanded={forceExpanded}
-              canWrite={canWrite}
-              isAdmin={isAdmin}
-              creating={creating}
-              draggingId={draggingId}
-              dropTarget={dropTarget}
-              onToggle={onToggle}
-              onCreateSubpage={onCreateSubpage}
-              onCreateInFolder={onCreateInFolder}
-            />
-          ))}
-        </ul>
-      )}
     </li>
   );
-}
+});
 
-function PageNodeRow({
+const PageNodeRow = memo(function PageNodeRow({
   node,
   depth,
+  hasChildren,
+  isOpen,
   workspaceId,
   activeSlug,
-  expanded,
-  forceExpanded,
   canWrite,
   isAdmin,
   creating,
   draggingId,
   dropTarget,
+  offWindow,
   onToggle,
   onCreateSubpage,
-  onCreateInFolder,
-}: Omit<TreeNodeItemProps, "node"> & { node: PageTreePageNode<WikiPageSummary> }) {
+}: {
+  node: PageTreePageNode<WikiPageSummary>;
+  depth: number;
+  hasChildren: boolean;
+  isOpen: boolean;
+  workspaceId: string;
+  activeSlug: string | undefined;
+  canWrite: boolean;
+  isAdmin: boolean;
+  creating: boolean;
+  draggingId: string | null;
+  dropTarget: DropTarget | null;
+  offWindow: boolean;
+  onToggle: (nodeId: string) => void;
+  onCreateSubpage: (parent: WikiPageSummary, event: ReactMouseEvent<HTMLButtonElement>) => void;
+}) {
   const t = useMessages("wiki");
   const { page } = node;
-  const hasChildren = node.children.length > 0;
-  const isOpen = forceExpanded || expanded.has(node.id);
   const isCurrent = activeSlug === page.slug;
   const canMutateRow = canWrite && (!page.locked || isAdmin);
 
@@ -814,7 +987,7 @@ function PageNodeRow({
   });
   const { ref: dropRef } = useDroppable({
     id: `page:${node.id}`,
-    disabled: !canWrite,
+    disabled: !canWrite || offWindow,
   });
 
   const rowRef = useCallback(
@@ -826,14 +999,16 @@ function PageNodeRow({
   );
 
   const dropPosition =
-    dropTarget?.kind === "page" && dropTarget.targetId === node.id ? dropTarget.position : undefined;
+    !offWindow && dropTarget?.kind === "page" && dropTarget.targetId === node.id
+      ? dropTarget.position
+      : undefined;
 
   return (
-    <li className="wiki-side__item">
+    <li className={offWindow ? "vr-visually-hidden" : "wiki-side__item"}>
       <div
         ref={rowRef}
         className={`wiki-side__row wiki-side__row--d${Math.min(depth, MAX_DEPTH)}`}
-        data-wiki-drop="page"
+        data-wiki-drop={offWindow ? undefined : "page"}
         data-wiki-page-id={node.id}
         data-wiki-slug={page.slug}
         data-current={isCurrent || undefined}
@@ -891,37 +1066,13 @@ function PageNodeRow({
               className="wiki-side__icon-btn"
               aria-label={t("sidebar.newSubpage", { title: page.title })}
               disabled={creating}
-              onClick={() => onCreateSubpage(page)}
+              onClick={(event) => onCreateSubpage(page, event)}
             >
               <Icon icon={Plus} size="sm" />
             </button>
           </span>
         )}
       </div>
-
-      {hasChildren && isOpen && (
-        <ul className="wiki-side__list">
-          {node.children.map((child) => (
-            <TreeNodeItem
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              workspaceId={workspaceId}
-              activeSlug={activeSlug}
-              expanded={expanded}
-              forceExpanded={forceExpanded}
-              canWrite={canWrite}
-              isAdmin={isAdmin}
-              creating={creating}
-              draggingId={draggingId}
-              dropTarget={dropTarget}
-              onToggle={onToggle}
-              onCreateSubpage={onCreateSubpage}
-              onCreateInFolder={onCreateInFolder}
-            />
-          ))}
-        </ul>
-      )}
     </li>
   );
-}
+});

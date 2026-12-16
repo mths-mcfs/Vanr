@@ -785,4 +785,68 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       await server.deps.wikiLive.settled();
     }
   });
+
+  test("inheritParentAccess copies the parent's current channel or private access inside the transaction (A1)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const privCh = await ana.api.createChannel({
+      workspaceId,
+      body: { name: "founders-wiki", visibility: "private" },
+    });
+    const parent = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Roadmap", body: "Initial" },
+    });
+
+    // Restrict parent to the private channel after initial creation.
+    const restrictedParent = await ana.api.setWikiPageAccess({
+      workspaceId,
+      pageId: parent.slug,
+      body: { access: { kind: "channel", channelId: privCh.id } },
+    });
+
+    // Subpage with inheritParentAccess copies the live channel access atomically.
+    const channelChild = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Q4 Plan", parentId: restrictedParent.id, inheritParentAccess: true },
+    });
+    expect(channelChild.restricted).toBe(true);
+    expect(channelChild.access).toEqual({
+      kind: "channel",
+      channelId: privCh.id,
+      channelName: "founders-wiki",
+    });
+    expect((await clientError(beto.api.getWikiPage({ workspaceId, pageId: channelChild.slug }))).status).toBe(
+      404,
+    );
+    expect((await beto.api.listWikiPages({ workspaceId })).some((p) => p.slug === channelChild.slug)).toBe(
+      false,
+    );
+
+    // Restrict parent to private (Ana only) and verify private access inheritance.
+    const privateParent = await ana.api.setWikiPageAccess({
+      workspaceId,
+      pageId: restrictedParent.slug,
+      body: { access: { kind: "private", userIds: [ana.user.id], agentIds: [] } },
+    });
+    const privateChild = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Board Memo", parentId: privateParent.id, inheritParentAccess: true },
+    });
+    expect(privateChild.restricted).toBe(true);
+    expect(privateChild.access?.kind).toBe("private");
+    expect((await clientError(beto.api.getWikiPage({ workspaceId, pageId: privateChild.slug }))).status).toBe(
+      404,
+    );
+
+    // Callers that omit inheritParentAccess keep the default workspace-wide behavior.
+    const defaultChild = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Public Subpage", parentId: privateParent.id },
+    });
+    expect(defaultChild.restricted).toBe(false);
+    expect(defaultChild.access).toBeNull();
+    expect((await beto.api.getWikiPage({ workspaceId, pageId: defaultChild.slug })).title).toBe(
+      "Public Subpage",
+    );
+  });
 });

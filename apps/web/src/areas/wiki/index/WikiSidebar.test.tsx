@@ -219,6 +219,100 @@ describe("WikiSidebar", () => {
     expect(createdChild?.folder).toBe("Private");
     expect(createdChild?.access).toEqual({ kind: "private", userIds: ["usr_ana"], agentIds: [] });
   });
+
+  test("dblClick on root, folder, and subpage + buttons creates only one page even on fast responses (S1)", async () => {
+    const server = serverWithHierarchy();
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: /Handbook/ });
+
+    // Root + dblClick (no hold)
+    await app.user.dblClick(within(pagesRegion).getByRole("button", { name: "New wiki page" }));
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled?mode=edit`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+
+    // Folder + dblClick (no hold)
+    await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
+    const folderBtn = await within(pagesRegion).findByRole("button", { name: "Add page in Private" });
+    await app.user.dblClick(folderBtn);
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled-2?mode=edit`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(2);
+
+    // Subpage + dblClick (no hold)
+    await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
+    const subBtn = await within(pagesRegion).findByRole("button", { name: "Add subpage to Handbook" });
+    await app.user.dblClick(subBtn);
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled-3?mode=edit`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(3);
+  });
+
+  test("navigating away while createWikiPage is pending prevents navigation hijack, and list refetch does not block navigation (S3)", async () => {
+    const server = serverWithHierarchy();
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: /Handbook/ });
+
+    // User clicks + then navigates to Files while createWikiPage is still pending.
+    const heldCreate = server.hold("createWikiPage");
+    await app.user.click(within(pagesRegion).getByRole("button", { name: "New wiki page" }));
+    await act(() => app.runtime.router.navigate({ to: `${HOME}/files` as "/" }));
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/files`));
+    heldCreate.release();
+    await act(() => Bun.sleep(30));
+    expect(server.wiki.pages.some((page) => page.slug === "untitled")).toBe(true);
+    expect(app.address()).toBe(`${HOME}/files`);
+
+    // Holding listWikiPages refetch after createWikiPage does NOT delay navigation to the new page.
+    await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
+    await waitFor(() => expect(app.address()).toBe(WIKI));
+    const heldList = server.hold("listWikiPages");
+    await app.user.click(within(pagesRegion).getByRole("button", { name: "New wiki page" }));
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled-2?mode=edit`));
+    heldList.release();
+  });
+
+  test("creating a subpage inherits channel access added to the parent after the sidebar list loaded (A1)", async () => {
+    const server = serverWithHierarchy();
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: /Handbook/ });
+
+    // Parent changes from workspace-wide to channel-restricted on the server after initial list load.
+    const handbook = server.wiki.pages.find((page) => page.id === "pg_handbook");
+    expect(handbook).toBeDefined();
+    if (handbook !== undefined) handbook.access = { kind: "channel", channelId: "ch_founders" };
+
+    await app.user.click(within(pagesRegion).getByRole("button", { name: "Add subpage to Handbook" }));
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled?mode=edit`));
+    const created = server.wiki.pages.find((page) => page.slug === "untitled");
+    expect(created?.parentId).toBe("pg_handbook");
+    expect(created?.access).toEqual({ kind: "channel", channelId: "ch_founders" });
+  });
+
+  test("virtualizes 1,000 root pages so mounted links stay bounded below 80 and quick filter still finds deep matches (S4)", async () => {
+    const server = newServer();
+    server.wiki.pages = Array.from({ length: 1000 }, (_, index) =>
+      makePage({
+        id: `pg_bulk_${String(index).padStart(4, "0")}`,
+        slug: `bulk-page-${String(index).padStart(4, "0")}`,
+        title: `Bulk page ${String(index).padStart(4, "0")}`,
+        sortOrder: (index + 1) * 1000,
+      }),
+    );
+
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
+    const slot = await wikiSlot();
+    const pagesRegion = await within(slot).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: "Bulk page 0000" });
+    const mounted = within(pagesRegion).getAllByRole("link");
+    expect(mounted.length).toBeGreaterThan(0);
+    expect(mounted.length).toBeLessThan(80);
+
+    // Quick filter finds the 999th page immediately even when it was outside the virtual window.
+    await app.user.type(within(slot).getByRole("searchbox", { name: "Filter pages" }), "0999");
+    expect(await within(pagesRegion).findByRole("link", { name: "Bulk page 0999" })).toBeDefined();
+    expect(within(pagesRegion).getAllByRole("link")).toHaveLength(1);
+  });
 });
 
 describe("WikiSidebar drag and drop", () => {
@@ -329,5 +423,135 @@ describe("WikiSidebar drag and drop", () => {
     expect(server.wiki.pages.find((page) => page.slug === "policies")?.parentId).toBeNull();
     await app.user.click(within(alert).getByRole("button", { name: "Dismiss error" }));
     expect(within(slot).queryByRole("alert")).toBeNull();
+  });
+
+  test("reordering a page with a hidden parent inside the same root group sends only sortOrder and preserves the hidden parent (A2)", async () => {
+    const server = newServer();
+    server.wiki.pages = [
+      makePage({
+        id: "pg_secret_parent",
+        slug: "secret-parent",
+        title: "Secret parent",
+        access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      }),
+      makePage({
+        id: "pg_alpha",
+        slug: "alpha",
+        title: "Alpha",
+        sortOrder: 1000,
+      }),
+      makePage({
+        id: "pg_child_of_secret",
+        slug: "public-child",
+        title: "Public child",
+        parentId: "pg_secret_parent",
+        sortOrder: 2000,
+      }),
+    ];
+
+    // Iris cannot see Secret parent, so Public child is projected with parentId: null at root.
+    await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: "Public child" });
+
+    const childGrip = within(pagesRegion).getByRole("button", { name: "Move Public child" });
+    const alphaRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_alpha"]');
+    expect(alphaRow).not.toBeNull();
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this === alphaRow) return new DOMRect(0, 20, 200, 40);
+      return origRect.call(this);
+    };
+
+    // Drop Public child before Alpha (top 25% of Alpha row).
+    await dragGripTo(childGrip, alphaRow as HTMLElement, { x: 50, y: 22 });
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(1),
+    );
+
+    const moveCall = server.calls.find((call) => call.method === "moveWikiPage");
+    expect(moveCall?.params.parentId).toBeUndefined();
+    expect(moveCall?.params.folder).toBeUndefined();
+    expect(typeof moveCall?.params.sortOrder).toBe("number");
+    // The hidden parentId on the server was never cleared.
+    expect(server.wiki.pages.find((page) => page.slug === "public-child")?.parentId).toBe("pg_secret_parent");
+  });
+
+  test("rejects reordering past a locked unnumbered sibling before firing any moveWikiPage call (S2/A3)", async () => {
+    const server = newServer();
+    server.wiki.pages = [
+      makePage({ id: "pg_a", slug: "alpha", title: "Alpha", sortOrder: null }),
+      makePage({ id: "pg_b", slug: "beta", title: "Beta", sortOrder: null, locked: true }),
+      makePage({ id: "pg_c", slug: "gamma", title: "Gamma", sortOrder: null }),
+    ];
+
+    await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
+    const slot = await wikiSlot();
+    const pagesRegion = await within(slot).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: "Alpha" });
+
+    const alphaGrip = within(pagesRegion).getByRole("button", { name: "Move Alpha" });
+    const betaRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_b"]');
+    expect(betaRow).not.toBeNull();
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this === betaRow) return new DOMRect(0, 20, 200, 40);
+      return origRect.call(this);
+    };
+
+    // Drop Alpha after locked Beta (bottom 25% of Beta row): needs to number Beta, so rejected upfront.
+    await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
+    const alert = await within(slot).findByRole("alert");
+    expect(alert.textContent).toContain("This page is locked");
+    expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(0);
+    expect(server.wiki.pages.find((page) => page.slug === "alpha")?.sortOrder).toBeNull();
+  });
+
+  test("reverts partial multi-page reorder and shows an alert when a sibling moveWikiPage fails with 403 (S2/A3)", async () => {
+    const server = newServer();
+    server.wiki.pages = [
+      makePage({ id: "pg_a", slug: "alpha", title: "Alpha", sortOrder: null }),
+      makePage({ id: "pg_b", slug: "beta", title: "Beta", sortOrder: null }),
+      makePage({ id: "pg_c", slug: "gamma", title: "Gamma", sortOrder: null }),
+    ];
+
+    // Intercept moveWikiPage to fail with 403 ONLY for beta while alpha succeeds.
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = origFetch(jar);
+      return async (url, init) => {
+        if (typeof url === "string" && url.includes("/wiki/pages/beta/move")) {
+          return Response.json(
+            { error: { code: "wiki.page_locked", message: "This page is locked" } },
+            { status: 403 },
+          );
+        }
+        return send(url, init);
+      };
+    };
+
+    await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
+    const slot = await wikiSlot();
+    const pagesRegion = await within(slot).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: "Alpha" });
+
+    const alphaGrip = within(pagesRegion).getByRole("button", { name: "Move Alpha" });
+    const betaRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_b"]');
+    expect(betaRow).not.toBeNull();
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this === betaRow) return new DOMRect(0, 20, 200, 40);
+      return origRect.call(this);
+    };
+
+    // Drag Alpha after Beta -> writes Alpha=2000 and Beta=1000; Beta 403 triggers best-effort rollback of Alpha.
+    await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
+    const alert = await within(slot).findByRole("alert");
+    expect(alert.textContent).toContain("This page is locked");
+    await waitFor(() =>
+      expect(server.wiki.pages.find((page) => page.slug === "alpha")?.sortOrder).toBeNull(),
+    );
+    expect(server.wiki.pages.find((page) => page.slug === "beta")?.sortOrder).toBeNull();
+    const titles = within(pagesRegion)
+      .getAllByRole("link")
+      .map((link) => link.textContent);
+    expect(titles).toEqual(["Alpha", "Beta", "Gamma"]);
   });
 });

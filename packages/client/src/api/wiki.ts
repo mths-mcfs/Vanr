@@ -50,25 +50,11 @@ export const wiki = {
   listWikiPages: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages", Pages),
   getWikiSearch: e("GET", "/api/v1/workspaces/:workspaceId/wiki/search", Pages).query<{ q: string }>(),
   getWikiPage: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage),
-  createWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages", C.WikiPage).body<{
-    title?: string;
-    folder?: string;
-    body?: string;
-    tags?: string[];
-    altTitles?: string[];
-    props?: Record<string, unknown>;
-    /** A new page is a draft whatever its kind: official only through `promoteWikiPage`. */
-    docKind?: T.WikiDocKind;
-    sectorId?: string | null;
-    policySpec?: T.WikiPolicySpec | null;
-    parentId?: string | null;
-    sortOrder?: number | null;
-    icon?: string | null;
-    cover?: T.WikiCover | null;
-    isTemplate?: boolean;
-    fromTemplateId?: string;
-    access?: T.WikiAccessInput;
-  }>(),
+  createWikiPage: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages",
+    C.WikiPage,
+  ).body<T.CreateWikiPageInput>(),
   replaceWikiPage: e("PUT", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage).body<{
     body: string;
     /** The version the edit started from; a newer one fails with `page_changed`. */

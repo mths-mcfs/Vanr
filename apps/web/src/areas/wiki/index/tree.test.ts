@@ -7,6 +7,7 @@ import {
   comparePages,
   filterPageTree,
   findPageAncestorIds,
+  flattenVisibleTree,
   folderNodeId,
   type PageTreeInput,
   type PageTreeNode,
@@ -241,5 +242,40 @@ describe("planSiblingReorder", () => {
 
     const updated = [{ ...a, sortOrder: plan.sortOrder }, { ...b, sortOrder: 1000 }, c].sort(comparePages);
     expect(updated.map((each) => each.id)).toEqual(["b", "a", "c"]);
+  });
+});
+
+describe("flattenVisibleTree", () => {
+  const pages = [
+    item({ id: "p_root", slug: "handbook", title: "Handbook", folder: "Company" }),
+    item({ id: "p_child", slug: "benefits", title: "Benefits", parentId: "p_root" }),
+    item({ id: "p_leaf", slug: "dental", title: "Dental plan", parentId: "p_child" }),
+    item({ id: "p_other", slug: "holidays", title: "Holidays" }),
+  ];
+  const tree = buildPageTree(pages);
+
+  test("omits descendants of collapsed folders and pages and emits depths in display order", () => {
+    const collapsed = flattenVisibleTree(tree, new Set());
+    expect(collapsed.map((row) => [row.kind, row.id, row.depth])).toEqual([
+      ["folder", folderNodeId("Company"), 0],
+      ["page", "p_other", 0],
+    ]);
+
+    const partial = flattenVisibleTree(tree, new Set([folderNodeId("Company"), "p_root"]));
+    expect(partial.map((row) => [row.kind, row.id, row.depth])).toEqual([
+      ["folder", folderNodeId("Company"), 0],
+      ["page", "p_root", 1],
+      ["page", "p_child", 2],
+      ["page", "p_other", 0],
+    ]);
+
+    const forced = flattenVisibleTree(tree, new Set(), true);
+    expect(forced.map((row) => [row.kind, row.id, row.depth])).toEqual([
+      ["folder", folderNodeId("Company"), 0],
+      ["page", "p_root", 1],
+      ["page", "p_child", 2],
+      ["page", "p_leaf", 3],
+      ["page", "p_other", 0],
+    ]);
   });
 });

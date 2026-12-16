@@ -1251,6 +1251,7 @@ export interface CreateRoutePageInput {
   cover?: WikiCover | null;
   isTemplate?: boolean;
   fromTemplateId?: string;
+  inheritParentAccess?: boolean;
   access?: WikiAccessInput;
 }
 
@@ -1280,9 +1281,10 @@ export async function createPageFromRoute(
     await checkDoc(tx);
     const viewer = viewerOf(me);
 
+    let parentAccess: WikiAccess | null = null;
     if (input.parentId) {
       const [parent] = await tx
-        .select({ id: knowledgePages.id })
+        .select({ id: knowledgePages.id, access: knowledgePages.access })
         .from(knowledgePages)
         .where(
           and(
@@ -1294,6 +1296,7 @@ export async function createPageFromRoute(
         )
         .for("share");
       if (!parent) throw notFound("Parent page not found");
+      parentAccess = parent.access;
     }
 
     if (input.cover !== undefined) {
@@ -1345,6 +1348,8 @@ export async function createPageFromRoute(
       }
     } else if (input.access !== undefined) {
       resolvedAccess = await parseAccess(tx, me, input.access);
+    } else if (input.inheritParentAccess === true && input.parentId) {
+      resolvedAccess = parentAccess;
     }
 
     return insertPage(

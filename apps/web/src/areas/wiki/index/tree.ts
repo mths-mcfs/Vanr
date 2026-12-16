@@ -299,6 +299,51 @@ export function findPageAncestorIds<P extends PageTreeInput>(
   return walk(nodes, []) ?? [];
 }
 
+export type FlatTreeRow<P extends PageTreeInput = PageTreeInput> =
+  | {
+      readonly kind: "folder";
+      readonly id: string;
+      readonly node: PageTreeFolderNode<P>;
+      readonly depth: number;
+      readonly isOpen: boolean;
+    }
+  | {
+      readonly kind: "page";
+      readonly id: string;
+      readonly node: PageTreePageNode<P>;
+      readonly depth: number;
+      readonly hasChildren: boolean;
+      readonly isOpen: boolean;
+    };
+
+/**
+ * Flattens the currently visible (expanded) page tree into a linear list of rows with depth,
+ * suitable for virtualized rendering in the sidebar without mounting collapsed subtrees.
+ */
+export function flattenVisibleTree<P extends PageTreeInput>(
+  nodes: readonly PageTreeNode<P>[],
+  expanded: ReadonlySet<string>,
+  forceExpanded = false,
+): FlatTreeRow<P>[] {
+  const rows: FlatTreeRow<P>[] = [];
+  const walk = (list: readonly PageTreeNode<P>[], depth: number) => {
+    for (const item of list) {
+      if (item.kind === "folder") {
+        const isOpen = forceExpanded || expanded.has(item.id);
+        rows.push({ kind: "folder", id: item.id, node: item, depth, isOpen });
+        if (isOpen && item.children.length > 0) walk(item.children, depth + 1);
+      } else {
+        const hasChildren = item.children.length > 0;
+        const isOpen = hasChildren && (forceExpanded || expanded.has(item.id));
+        rows.push({ kind: "page", id: item.id, node: item, depth, hasChildren, isOpen });
+        if (isOpen) walk(item.children, depth + 1);
+      }
+    }
+  };
+  walk(nodes, 0);
+  return rows;
+}
+
 const ORDER_STEP = 1000;
 const ORDER_EPSILON = 1e-6;
 
