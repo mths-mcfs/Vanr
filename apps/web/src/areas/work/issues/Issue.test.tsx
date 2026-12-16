@@ -1139,4 +1139,46 @@ describe("human task detail (PR-13)", () => {
       );
     });
   });
+
+  test("S6 (remount mid-flight): returning to A before createIssueChecklist resolves keeps submit blocked and avoids duplicate checklists", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const checklistsA = () => screen.getByRole("region", { name: "Checklists" });
+
+    await app.user.click(within(checklistsA()).getByRole("button", { name: "Add checklist" }));
+    const createInput = within(checklistsA()).getByRole("textbox", { name: "Checklist name" });
+    const heldCreate = server.hold("createIssueChecklist");
+    await app.user.type(createInput, "My list{Enter}");
+    expect((createInput as HTMLInputElement).disabled).toBe(true);
+
+    // Navigate to B and back to A BEFORE releasing the in-flight createIssueChecklist.
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("2") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("1") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const remountedInput = within(checklistsA()).getByRole("textbox", {
+      name: "Checklist name",
+    }) as HTMLInputElement;
+    expect(remountedInput.value).toBe("My list");
+    expect(remountedInput.disabled).toBe(true);
+
+    // Attempting to submit again while still pending must NOT send a duplicate request.
+    fireEvent.submit(remountedInput.form as HTMLFormElement);
+    expect(server.calls.filter((c) => c.method === "createIssueChecklist").length).toBe(1);
+
+    await act(async () => heldCreate.release());
+    expect(await within(checklistsA()).findByText("My list")).toBeDefined();
+    await waitFor(() =>
+      expect(within(checklistsA()).queryByRole("textbox", { name: "Checklist name" }) === null).toBe(true),
+    );
+    expect(server.calls.filter((c) => c.method === "createIssueChecklist").length).toBe(1);
+    expect(server.work.checklists.filter((c) => c.title === "My list").length).toBe(1);
+  });
 });

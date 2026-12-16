@@ -34,6 +34,45 @@ function notifyChecklistDrafts() {
   for (const listener of checklistDraftListeners) listener();
 }
 
+const pendingDraftMutations = new WeakMap<DraftStore, Map<string, number>>();
+function getPendingMap(drafts: DraftStore): Map<string, number> {
+  let map = pendingDraftMutations.get(drafts);
+  if (map === undefined) {
+    map = new Map();
+    pendingDraftMutations.set(drafts, map);
+  }
+  return map;
+}
+function adjustDraftPending(drafts: DraftStore, key: string, delta: 1 | -1) {
+  const map = getPendingMap(drafts);
+  const next = (map.get(key) ?? 0) + delta;
+  if (next <= 0) map.delete(key);
+  else map.set(key, next);
+  notifyChecklistDrafts();
+}
+function isDraftPending(drafts: DraftStore, key: string): boolean {
+  return (pendingDraftMutations.get(drafts)?.get(key) ?? 0) > 0;
+}
+
+function useDraftPending(key: string): boolean {
+  const { drafts } = useRuntime();
+  const [pending, setPending] = useState<boolean>(() => isDraftPending(drafts, key));
+  const [trackedKey, setTrackedKey] = useState(key);
+  if (trackedKey !== key) {
+    setTrackedKey(key);
+    setPending(isDraftPending(drafts, key));
+  }
+  useEffect(() => {
+    const sync = () => setPending(isDraftPending(drafts, key));
+    checklistDraftListeners.add(sync);
+    sync();
+    return () => {
+      checklistDraftListeners.delete(sync);
+    };
+  }, [drafts, key]);
+  return pending;
+}
+
 function readOptionalDraft(drafts: DraftStore, key: string): string | undefined {
   const raw = drafts.read(key);
   if (raw === undefined) return undefined;
@@ -114,7 +153,9 @@ export function TaskChecklists({
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const { drafts } = useRuntime();
-  const [newListDraft, setNewListDraft, clearNewListDraft] = useOptionalDraft(newListDraftKey(issue.id));
+  const newListKey = newListDraftKey(issue.id);
+  const [newListDraft, setNewListDraft, clearNewListDraft] = useOptionalDraft(newListKey);
+  const newListInFlight = useDraftPending(newListKey);
   const addingList = newListDraft !== undefined;
   const newListTitle = newListDraft ?? "";
   const [actionError, setActionError] = useState<unknown>(null);
@@ -165,8 +206,14 @@ export function TaskChecklists({
   // clear their own draft key when unchanged, and simultaneous multi-item saves clean up independently.
   const createList = useApiMutation("createIssueChecklist", {
     invalidates,
+    onMutate: (args) => {
+      adjustDraftPending(drafts, newListDraftKey(args.issueId), 1);
+    },
     onSuccess: (_created, args) => {
       clearDraftIfMatches(drafts, newListDraftKey(args.issueId), (cur) => cur.trim() === args.body.title);
+    },
+    onSettled: (_data, _error, args) => {
+      adjustDraftPending(drafts, newListDraftKey(args.issueId), -1);
     },
     onError,
   });
@@ -186,12 +233,18 @@ export function TaskChecklists({
   const deleteList = useApiMutation("deleteIssueChecklist", { invalidates, onError });
   const createItem = useApiMutation("createIssueChecklistItem", {
     invalidates,
+    onMutate: (args) => {
+      adjustDraftPending(drafts, newItemDraftKey(args.issueId, args.checklistId), 1);
+    },
     onSuccess: (_created, args) => {
       clearDraftIfMatches(
         drafts,
         newItemDraftKey(args.issueId, args.checklistId),
         (cur) => cur.trim() === args.body.title,
       );
+    },
+    onSettled: (_data, _error, args) => {
+      adjustDraftPending(drafts, newItemDraftKey(args.issueId, args.checklistId), -1);
     },
     onError,
   });
@@ -235,9 +288,11 @@ export function TaskChecklists({
 
   const checklists = query.data ?? [];
 
+  const creatingList = createList.isPending || newListInFlight;
+
   const submitNewList = () => {
     const title = newListTitle.trim();
-    if (title === "" || createList.isPending || !canEdit) return;
+    if (title === "" || creatingList || isDraftPending(drafts, newListKey) || !canEdit) return;
     setActionError(null);
     createList.mutate({ workspaceId, issueId: issue.id, body: { title } });
   };
@@ -269,7 +324,10 @@ export function TaskChecklists({
               canEdit={canEdit}
               renaming={updateList.isPending && updateList.variables?.checklistId === checklist.id}
               deleting={deleteList.isPending && deleteList.variables?.checklistId === checklist.id}
-              addingItem={createItem.isPending && createItem.variables?.checklistId === checklist.id}
+              addingItem={
+                (createItem.isPending && createItem.variables?.checklistId === checklist.id) ||
+                isDraftPending(drafts, newItemDraftKey(issue.id, checklist.id))
+              }
               pendingItemKeys={pendingItemKeys}
               onRename={(title) => {
                 setActionError(null);
@@ -330,11 +388,11 @@ export function TaskChecklists({
                     placeholder={t("checklists.newPlaceholder")}
                     value={newListTitle}
                     maxLength={CHECKLIST_TITLE_MAX}
-                    disabled={createList.isPending}
+                    disabled={creatingList}
                     autoFocus
                     onChange={(event) => setNewListDraft(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === "Escape") {
+                      if (event.key === "Escape" && !creatingList) {
                         clearNewListDraft();
                       }
                     }}
@@ -343,8 +401,8 @@ export function TaskChecklists({
                     type="submit"
                     size="sm"
                     variant="primary"
-                    disabled={newListTitle.trim() === ""}
-                    loading={createList.isPending}
+                    disabled={newListTitle.trim() === "" || creatingList}
+                    loading={creatingList}
                   >
                     {t("form.add")}
                   </Button>
@@ -352,7 +410,7 @@ export function TaskChecklists({
                     type="button"
                     size="sm"
                     variant="quiet"
-                    disabled={createList.isPending}
+                    disabled={creatingList}
                     onClick={clearNewListDraft}
                   >
                     {common("action.cancel")}
