@@ -1271,9 +1271,14 @@
     cursor: pointer;
   }
 
-  .wiki-bubble__menu-item:hover,
+  .wiki-bubble__menu-item:hover:not(:disabled),
   .wiki-bubble__menu-item[data-active="true"] {
     background: var(--vr-bg-active);
+  }
+
+  .wiki-bubble__menu-item:disabled {
+    color: var(--vr-fg-disabled);
+    cursor: not-allowed;
   }
 
   .wiki-bubble__link-form {

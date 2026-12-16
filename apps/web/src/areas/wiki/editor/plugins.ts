@@ -5,11 +5,17 @@
 
 import { InputRule } from "@milkdown/kit/prose/inputrules";
 import type { ResolvedPos } from "@milkdown/kit/prose/model";
-import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
+import { type EditorState, Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
 import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
+import {
+  absolutePositionToRelativePosition,
+  relativePositionToAbsolutePosition,
+  ySyncPluginKey,
+} from "y-prosemirror";
+import * as Y from "yjs";
 import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
@@ -44,6 +50,8 @@ export type EditorHooks = {
   menuKey: (key: string) => boolean;
   /** The links on screen: each resolves again when the list of pages changes. */
   links: Set<() => void>;
+  /** Whether a forced slash query still matches at least one slash command. */
+  hasSlashMatch: (query: string, place: SlashPlace) => boolean;
 };
 
 type Hooks = { readonly current: EditorHooks };
@@ -61,6 +69,129 @@ export const openForcedSlashMeta = {
   close: (): TriggerPluginState => ({ dismissed: null, forced: null }),
 };
 
+export type TrackedBlockTarget = {
+  pos: number;
+  typeName: string;
+  savedTextSelection: { relFrom: number; relTo: number } | null;
+  yRelPos?: Y.RelativePosition | null;
+};
+
+export const blockTargetKey = new PluginKey<TrackedBlockTarget | null>("wiki-block-target");
+
+function captureYRelPos(
+  state: EditorState,
+  pos: number,
+  fallbackState?: EditorState,
+): Y.RelativePosition | null {
+  const sync =
+    ySyncPluginKey.getState(state) ?? (fallbackState ? ySyncPluginKey.getState(fallbackState) : undefined);
+  if (!sync?.binding) return null;
+  try {
+    return absolutePositionToRelativePosition(pos, sync.type, sync.binding.mapping);
+  } catch {
+    return null;
+  }
+}
+
+function resolveYRelPos(
+  state: EditorState,
+  relPos: Y.RelativePosition,
+  fallbackState?: EditorState,
+): number | null {
+  const sync =
+    ySyncPluginKey.getState(state) ?? (fallbackState ? ySyncPluginKey.getState(fallbackState) : undefined);
+  if (!sync?.binding) return null;
+  const abs = Y.createAbsolutePositionFromRelativePosition(relPos, sync.doc);
+  if (abs === null) return null;
+  // Confirm the Yjs item anchored by `relPos` is still alive at this index (not deleted remotely).
+  if (relPos.item !== null) {
+    if (!(abs.type instanceof Y.XmlFragment) || abs.index >= abs.type.length) return null;
+    const child = abs.type.get(abs.index) as { _item?: { id?: Y.ID; deleted?: boolean } } | undefined;
+    if (
+      !child?._item ||
+      child._item.deleted ||
+      !child._item.id ||
+      !Y.compareIDs(relPos.item, child._item.id)
+    ) {
+      return null;
+    }
+  }
+  const mapped = relativePositionToAbsolutePosition(sync.doc, sync.type, relPos, sync.binding.mapping);
+  if (mapped === null || mapped < 0 || mapped > state.doc.content.size) return null;
+  return mapped;
+}
+
+/**
+ * Tracks the block targeted by an open `BlockMenu` across both local ProseMirror transactions (via
+ * `tr.mapping`) and remote `y-prosemirror` sync replacements (via Yjs `RelativePosition`). Clears
+ * itself automatically if the block is deleted or its node type changes remotely so stale positions
+ * never act on the wrong block.
+ */
+export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null, view: EditorView) => void) =>
+  $prose(
+    () =>
+      new Plugin<TrackedBlockTarget | null>({
+        key: blockTargetKey,
+        state: {
+          init: () => null,
+          apply: (tr, value, oldState, newState) => {
+            const meta: unknown = tr.getMeta(blockTargetKey);
+            if (meta !== undefined) {
+              if (meta === null) return null;
+              const next = meta as TrackedBlockTarget;
+              return {
+                ...next,
+                yRelPos: captureYRelPos(newState, next.pos, oldState),
+              };
+            }
+            if (value === null || !tr.docChanged) return value;
+
+            // Remote Yjs updates replace the ProseMirror doc wholesale, so resolve via Yjs RelativePosition.
+            if (tr.getMeta(ySyncPluginKey) !== undefined && value.yRelPos != null) {
+              const mappedPos = resolveYRelPos(newState, value.yRelPos, oldState);
+              if (mappedPos === null) return null;
+              const mappedNode = newState.doc.nodeAt(mappedPos);
+              if (mappedNode === null || mappedNode.type.name !== value.typeName) return null;
+              return {
+                pos: mappedPos,
+                typeName: value.typeName,
+                savedTextSelection: value.savedTextSelection,
+                yRelPos: value.yRelPos,
+              };
+            }
+
+            const start = tr.mapping.mapResult(value.pos, 1);
+            const insideDeleted =
+              value.pos + 1 <= oldState.doc.content.size && tr.mapping.mapResult(value.pos + 1, 1).deleted;
+            if (start.deleted || start.deletedAfter || insideDeleted) return null;
+
+            const mappedNode = newState.doc.nodeAt(start.pos);
+            if (mappedNode === null || mappedNode.type.name !== value.typeName) return null;
+
+            return {
+              pos: start.pos,
+              typeName: value.typeName,
+              savedTextSelection: value.savedTextSelection,
+              yRelPos: value.yRelPos ?? captureYRelPos(newState, start.pos, oldState),
+            };
+          },
+        },
+        view: () => ({
+          update(view, prevState) {
+            const prev = blockTargetKey.getState(prevState) ?? null;
+            const next = blockTargetKey.getState(view.state) ?? null;
+            if (prev === null && next === null) return;
+            if (prev !== next || !prevState.doc.eq(view.state.doc)) {
+              onChange(next, view);
+            }
+          },
+          destroy() {
+            // No transaction on destroy; React state cleans up with component unmount.
+          },
+        }),
+      }),
+  );
+
 function placeOf($from: ResolvedPos): SlashPlace {
   for (let depth = $from.depth; depth > 0; depth--) {
     const name = $from.node(depth).type.name;
@@ -71,6 +202,7 @@ function placeOf($from: ResolvedPos): SlashPlace {
 }
 
 function currentTrigger(view: EditorView): Trigger | null {
+  if (!view.editable) return null;
   const { selection } = view.state;
   if (!selection.empty) return null;
   const $from = selection.$from;
@@ -136,6 +268,16 @@ export const triggerPlugin = (hooks: Hooks) =>
               const { selection } = tr;
               if (!selection.empty || selection.$from.start() !== forced || selection.$from.pos < forced) {
                 forced = null;
+              } else {
+                const query = tr.doc.textBetween(forced, selection.$from.pos, undefined, "￼");
+                if (
+                  !FORCED_QUERY.test(query) ||
+                  (query !== "" && !hooks.current.hasSlashMatch(query, placeOf(selection.$from)))
+                ) {
+                  // Once typed text stops matching commands (or leaves the token with a space), drop
+                  // the forced trigger permanently so moving the cursor back never reopens `/`.
+                  forced = null;
+                }
               }
             }
             return tr.docChanged ? { dismissed: null, forced } : { dismissed: value.dismissed, forced };
@@ -154,6 +296,7 @@ export const triggerPlugin = (hooks: Hooks) =>
             },
           },
           handleKeyDown(view, event) {
+            if (!view.editable) return false;
             const trigger = currentTrigger(view);
             if (trigger === null || triggerKey.getState(view.state)?.dismissed === trigger.from) return false;
             if (event.key === "Escape") {
@@ -167,6 +310,10 @@ export const triggerPlugin = (hooks: Hooks) =>
         },
         view: () => ({
           update(view) {
+            if (!view.editable) {
+              hooks.current.trigger(null);
+              return;
+            }
             const trigger = currentTrigger(view);
             const state = triggerKey.getState(view.state);
             const dismissed = state?.dismissed;

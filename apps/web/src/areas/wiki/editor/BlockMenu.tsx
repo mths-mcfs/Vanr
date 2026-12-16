@@ -190,6 +190,7 @@ export function BlockMenu({
                   role="menuitem"
                   className="wiki-block-menu__item"
                   data-active={target.kind === option.kind || undefined}
+                  disabled={!target.allowedTurnInto.has(option.kind)}
                   onClick={() => onTurnInto(option.kind)}
                 >
                   <Icon icon={option.icon} />

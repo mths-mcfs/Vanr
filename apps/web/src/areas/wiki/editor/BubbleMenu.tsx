@@ -352,6 +352,7 @@ export function BubbleMenu({
               role="menuitem"
               className="wiki-bubble__menu-item"
               data-active={selection.blockKind === option.kind || undefined}
+              disabled={!selection.allowedTurnInto.has(option.kind)}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => {
                 onTurnInto(option.kind, { from: selection.from, to: selection.to });

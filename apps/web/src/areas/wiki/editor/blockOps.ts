@@ -1,10 +1,12 @@
 // Pure ProseMirror operations for the wiki editor's BubbleMenu and BlockMenu: safe link validation,
-// inline mark inspection and toggling, block conversion (including toggle), duplication, sibling
-// reordering, safe deletion, and inserting a new paragraph below a block.
+// inline mark inspection and toggling, lossless block conversion (including toggle and nested
+// blocks), duplication, sibling reordering with selection preservation, safe deletion, and
+// inserting a new paragraph below a block.
 import { toggleMark } from "@milkdown/kit/prose/commands";
-import { Fragment, type Node as ProseMirrorNode, type Schema } from "@milkdown/kit/prose/model";
+import { Fragment, type Mark, type Node as ProseMirrorNode, type Schema } from "@milkdown/kit/prose/model";
 import { type EditorState, Selection, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
+import { formatWikiMention, isValidMentionId, isWikiMentionKind } from "@vanr/engine/wiki/mentions";
 import { openForcedSlashMeta } from "./plugins.ts";
 
 export type InlineMarkKind = "strong" | "emphasis" | "strike_through" | "inlineCode" | "highlight";
@@ -21,6 +23,21 @@ export type TurnIntoKind =
   | "code"
   | "toggle";
 
+export const ALL_TURN_INTO_KINDS: readonly TurnIntoKind[] = [
+  "paragraph",
+  "h1",
+  "h2",
+  "h3",
+  "bullet",
+  "ordered",
+  "task",
+  "quote",
+  "code",
+  "toggle",
+];
+
+export type RelativeTextSelection = { relFrom: number; relTo: number };
+
 export type SelectionFormatState = {
   from: number;
   to: number;
@@ -30,53 +47,61 @@ export type SelectionFormatState = {
   linkHref: string | null;
   blockKind: TurnIntoKind | null;
   canTurnInto: boolean;
+  allowedTurnInto: ReadonlySet<TurnIntoKind>;
 };
 
 export type BlockTarget = {
   pos: number;
   node: ProseMirrorNode;
   parent: ProseMirrorNode;
+  /** Start position of `parent` in the document (`0` when `parent` is `doc`). */
+  parentPos: number;
   index: number;
   canMoveUp: boolean;
   canMoveDown: boolean;
   canTurnInto: boolean;
+  allowedTurnInto: ReadonlySet<TurnIntoKind>;
   kind: TurnIntoKind | null;
 };
 
-// Strip ASCII control chars and whitespace before checking URL schemes so obfuscated payloads like
-// `java\tscript:alert(1)` are rejected alongside plain `javascript:`.
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of control chars in URLs
-const CONTROL_AND_SPACE = /[\u0000-\u0020\u007f]+/g;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reject raw control characters in URLs
 const HAS_CONTROL = /[\u0000-\u001f\u007f]/;
+const HAS_WHITESPACE = /\s/;
+const SAFE_ORIGIN = "https://vanr.invalid";
 
 /**
- * Validates a link URL from the bubble menu: allows `http://`, `https://`, `mailto:`, relative
- * paths starting with `/` (excluding protocol-relative `//`), and hash anchors `#`. Rejects
- * `javascript:`, `data:`, `vbscript:`, and all other schemes.
+ * Validates a link URL from the bubble menu: allows explicit `http://` / `https://`, `mailto:`,
+ * root-relative paths starting with `/` (rejecting `//` and `/\`), and `#` hash anchors. Rejects
+ * control characters, internal whitespace, `javascript:`, `data:`, `vbscript:`, and all other
+ * schemes. Always returns the exact validated `trimmed` string.
  */
 export function validateLinkUrl(raw: string): { ok: true; href: string } | { ok: false } {
   const trimmed = raw.trim();
-  if (trimmed === "" || HAS_CONTROL.test(trimmed)) return { ok: false };
-  const compact = trimmed.replace(CONTROL_AND_SPACE, "");
-  if (compact === "") return { ok: false };
+  if (trimmed === "" || HAS_CONTROL.test(trimmed) || HAS_WHITESPACE.test(trimmed)) return { ok: false };
 
   if (trimmed.startsWith("#")) {
     return trimmed.length > 1 ? { ok: true, href: trimmed } : { ok: false };
   }
+
   if (trimmed.startsWith("/")) {
-    if (trimmed.startsWith("//") || /\s/.test(trimmed)) return { ok: false };
-    return { ok: true, href: trimmed };
+    if (trimmed.startsWith("//") || trimmed.startsWith("/\\") || trimmed.includes("\\")) {
+      return { ok: false };
+    }
+    try {
+      const resolved = new URL(trimmed, SAFE_ORIGIN);
+      if (resolved.origin !== SAFE_ORIGIN) return { ok: false };
+      return { ok: true, href: trimmed };
+    } catch {
+      return { ok: false };
+    }
   }
 
-  const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(compact);
-  if (!schemeMatch) return { ok: false };
-  const scheme = (schemeMatch[1] ?? "").toLowerCase();
-  if (scheme === "mailto") {
-    const rest = trimmed.slice(trimmed.indexOf(":") + 1).trim();
-    return rest.length > 0 && !/\s/.test(rest) ? { ok: true, href: trimmed } : { ok: false };
+  if (/^mailto:[^\s]+$/i.test(trimmed)) {
+    const rest = trimmed.slice(7);
+    return rest.length > 0 ? { ok: true, href: trimmed } : { ok: false };
   }
-  if (scheme !== "http" && scheme !== "https") return { ok: false };
+
+  if (!/^https?:\/\//i.test(trimmed)) return { ok: false };
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { ok: false };
@@ -87,7 +112,7 @@ export function validateLinkUrl(raw: string): { ok: true; href: string } | { ok:
   }
 }
 
-export function blockKindOf(node: ProseMirrorNode): TurnIntoKind | null {
+export function blockKindOf(node: ProseMirrorNode, parent?: ProseMirrorNode): TurnIntoKind | null {
   switch (node.type.name) {
     case "paragraph":
       return "paragraph";
@@ -96,7 +121,8 @@ export function blockKindOf(node: ProseMirrorNode): TurnIntoKind | null {
       if (level === 1) return "h1";
       if (level === 2) return "h2";
       if (level === 3) return "h3";
-      return "h3";
+      // H4-H6 do not match H1-H3 so converting them to H3 is never treated as a no-op.
+      return null;
     }
     case "bullet_list": {
       const first = node.firstChild;
@@ -105,6 +131,11 @@ export function blockKindOf(node: ProseMirrorNode): TurnIntoKind | null {
     }
     case "ordered_list":
       return "ordered";
+    case "list_item": {
+      if (node.attrs.checked != null) return "task";
+      if (parent?.type.name === "ordered_list") return "ordered";
+      return "bullet";
+    }
     case "blockquote":
       return "quote";
     case "code_block":
@@ -117,9 +148,8 @@ export function blockKindOf(node: ProseMirrorNode): TurnIntoKind | null {
 }
 
 const NON_CONVERTIBLE_BLOCKS = new Set(["table", "hr", "image"]);
-const WALK_UP_NODES = new Set([
+const WALK_UP_ONLY_NODES = new Set([
   "toggle_summary",
-  "list_item",
   "table_row",
   "table_header_row",
   "table_cell",
@@ -127,46 +157,225 @@ const WALK_UP_NODES = new Set([
 ]);
 
 function isBlockContainer(node: ProseMirrorNode): boolean {
-  return node.type.name === "doc" || node.type.name === "toggle";
+  const name = node.type.name;
+  return (
+    name === "doc" ||
+    name === "toggle" ||
+    name === "blockquote" ||
+    name === "bullet_list" ||
+    name === "ordered_list"
+  );
 }
 
-function makeTarget(pos: number, node: ProseMirrorNode, parent: ProseMirrorNode, index: number): BlockTarget {
+function isSimpleTextblock(node: ProseMirrorNode): boolean {
+  return node.type.name === "paragraph" || node.type.name === "heading";
+}
+
+function hasDescendantType(node: ProseMirrorNode, names: ReadonlySet<string>): boolean {
+  let found = false;
+  node.descendants((child) => {
+    if (found) return false;
+    if (names.has(child.type.name)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
+const STRUCTURAL_INCOMPATIBLE_FOR_TEXT = new Set([
+  "table",
+  "hr",
+  "bullet_list",
+  "ordered_list",
+  "code_block",
+  "blockquote",
+  "toggle",
+]);
+const STRUCTURAL_INCOMPATIBLE_FOR_CODE = new Set(["table", "hr"]);
+
+/** Returns whether `node` can be converted to `kind` without destructively flattening incompatible structure. */
+export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): boolean {
+  const name = node.type.name;
+  if (NON_CONVERTIBLE_BLOCKS.has(name)) return false;
+
+  if (name === "paragraph" || name === "heading" || name === "code_block") {
+    return true;
+  }
+
+  if (name === "blockquote") {
+    if (kind === "quote" || kind === "paragraph") return true;
+    const children: ProseMirrorNode[] = [];
+    node.forEach((child) => {
+      children.push(child);
+    });
+    const allSimple = children.length > 0 && children.every(isSimpleTextblock);
+    if (kind === "h1" || kind === "h2" || kind === "h3") {
+      return allSimple && !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_TEXT);
+    }
+    if (kind === "bullet" || kind === "ordered" || kind === "task") {
+      return allSimple;
+    }
+    if (kind === "code") {
+      return allSimple && !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE);
+    }
+    if (kind === "toggle") {
+      return children.length > 0 && isSimpleTextblock(children[0] as ProseMirrorNode);
+    }
+    return false;
+  }
+
+  if (name === "bullet_list" || name === "ordered_list") {
+    if (
+      kind === "bullet" ||
+      kind === "ordered" ||
+      kind === "task" ||
+      kind === "paragraph" ||
+      kind === "quote"
+    ) {
+      return true;
+    }
+    const items: ProseMirrorNode[] = [];
+    node.forEach((item) => {
+      items.push(item);
+    });
+    const firstItemFirstChild = items[0]?.firstChild ?? null;
+    if (kind === "h1" || kind === "h2" || kind === "h3") {
+      return (
+        firstItemFirstChild !== null &&
+        isSimpleTextblock(firstItemFirstChild) &&
+        !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE)
+      );
+    }
+    if (kind === "code") {
+      return !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE);
+    }
+    if (kind === "toggle") {
+      return firstItemFirstChild !== null && isSimpleTextblock(firstItemFirstChild);
+    }
+    return false;
+  }
+
+  if (name === "list_item") {
+    if (
+      kind === "bullet" ||
+      kind === "ordered" ||
+      kind === "task" ||
+      kind === "paragraph" ||
+      kind === "quote"
+    ) {
+      return true;
+    }
+    const firstChild = node.firstChild;
+    if (kind === "h1" || kind === "h2" || kind === "h3") {
+      return (
+        firstChild !== null &&
+        isSimpleTextblock(firstChild) &&
+        !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE)
+      );
+    }
+    if (kind === "code") {
+      return !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE);
+    }
+    if (kind === "toggle") {
+      return firstChild !== null && isSimpleTextblock(firstChild);
+    }
+    return false;
+  }
+
+  if (name === "toggle") {
+    if (
+      kind === "toggle" ||
+      kind === "paragraph" ||
+      kind === "quote" ||
+      kind === "h1" ||
+      kind === "h2" ||
+      kind === "h3"
+    ) {
+      return true;
+    }
+    const bodyBlocks: ProseMirrorNode[] = [];
+    node.forEach((child, _offset, index) => {
+      if (index > 0) bodyBlocks.push(child);
+    });
+    if (kind === "bullet" || kind === "ordered" || kind === "task") {
+      return bodyBlocks.every(isSimpleTextblock);
+    }
+    if (kind === "code") {
+      return !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+export function allowedTurnIntoFor(node: ProseMirrorNode): ReadonlySet<TurnIntoKind> {
+  const allowed = new Set<TurnIntoKind>();
+  for (const kind of ALL_TURN_INTO_KINDS) {
+    if (canConvertBlockTo(node, kind)) allowed.add(kind);
+  }
+  return allowed;
+}
+
+function makeTarget(
+  pos: number,
+  node: ProseMirrorNode,
+  parent: ProseMirrorNode,
+  parentPos: number,
+  index: number,
+): BlockTarget {
   // Inside a toggle, child 0 is `toggle_summary`, so body blocks start at index 1.
   const minIndex = parent.type.name === "toggle" ? 1 : 0;
+  const allowedTurnInto = allowedTurnIntoFor(node);
   return {
     pos,
     node,
     parent,
+    parentPos,
     index,
     canMoveUp: index > minIndex,
     canMoveDown: index < parent.childCount - 1,
-    canTurnInto: !NON_CONVERTIBLE_BLOCKS.has(node.type.name) && blockKindOf(node) !== null,
-    kind: blockKindOf(node),
+    canTurnInto: allowedTurnInto.size > 0,
+    allowedTurnInto,
+    kind: blockKindOf(node, parent),
   };
 }
 
 /**
  * Resolves the block targeted by a position (either the hovered block from `BlockProvider` or the
- * current cursor position). Normalizes nested list items, table cells, and toggle summaries to
- * their owning block, while allowing body blocks inside a toggle to be manipulated individually.
+ * current cursor position). Preserves nested targets (`list_item` in a multi-item list, `paragraph`
+ * in a multi-block `blockquote`, body block in a `toggle`) while promoting single-child wrappers
+ * (`blockquote` or list with 1 child) to the container itself.
  */
 export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockTarget | null {
   const { doc } = state;
   if (doc.childCount === 0) return null;
   const rawPos = Math.max(0, Math.min(doc.content.size, hintPos ?? state.selection.$from.pos));
 
-  // Fast path: `hintPos` already sits directly before a block child of `doc` or `toggle`.
+  // Fast path: `hintPos` already sits directly before a targetable block child of a container.
   const directNode = doc.nodeAt(rawPos);
-  if (directNode?.isBlock && !WALK_UP_NODES.has(directNode.type.name)) {
+  if (directNode?.isBlock && !WALK_UP_ONLY_NODES.has(directNode.type.name)) {
     const $direct = doc.resolve(rawPos);
     const parent = $direct.parent;
     const index = $direct.index($direct.depth);
-    if (isBlockContainer(parent) && !(parent.type.name === "toggle" && index === 0)) {
-      return makeTarget(rawPos, directNode, parent, index);
+    const parentPos = $direct.depth === 0 ? 0 : $direct.before($direct.depth);
+    if (
+      isBlockContainer(parent) &&
+      !(parent.type.name === "toggle" && index === 0) &&
+      !(
+        (parent.type.name === "bullet_list" ||
+          parent.type.name === "ordered_list" ||
+          parent.type.name === "blockquote") &&
+        parent.childCount === 1
+      )
+    ) {
+      return makeTarget(rawPos, directNode, parent, parentPos, index);
     }
   }
 
-  // Otherwise resolve inside the node and walk up to the closest child of `doc` or `toggle`.
+  // Otherwise resolve inside the node and walk up to the closest targetable child of a container.
   const insidePos = directNode?.isBlock && rawPos + 1 <= doc.content.size ? rawPos + 1 : rawPos;
   const $pos = doc.resolve(insidePos);
 
@@ -176,13 +385,55 @@ export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockT
     const index = $pos.index(depth - 1);
     if (!isBlockContainer(parent)) continue;
     if (parent.type.name === "toggle" && index === 0) continue;
-    if (WALK_UP_NODES.has(node.type.name)) continue;
-    return makeTarget($pos.before(depth), node, parent, index);
+    if (WALK_UP_ONLY_NODES.has(node.type.name)) continue;
+    if (
+      (parent.type.name === "bullet_list" ||
+        parent.type.name === "ordered_list" ||
+        parent.type.name === "blockquote") &&
+      parent.childCount === 1
+    ) {
+      continue;
+    }
+    const parentPos = depth - 1 === 0 ? 0 : $pos.before(depth - 1);
+    return makeTarget($pos.before(depth), node, parent, parentPos, index);
   }
 
-  // Fallback to the first top-level block.
   const first = doc.firstChild;
-  return first === null ? null : makeTarget(0, first, doc, 0);
+  return first === null ? null : makeTarget(0, first, doc, 0, 0);
+}
+
+/** Resolves the enclosing block that can accept a sibling `paragraph` (child of `doc` or `toggle`). */
+function resolveParagraphHostTarget(state: EditorState, hintPos?: number): BlockTarget | null {
+  const { doc } = state;
+  if (doc.childCount === 0) return null;
+  const rawPos = Math.max(0, Math.min(doc.content.size, hintPos ?? state.selection.$from.pos));
+  const directNode = doc.nodeAt(rawPos);
+  if (directNode?.isBlock && !WALK_UP_ONLY_NODES.has(directNode.type.name)) {
+    const $direct = doc.resolve(rawPos);
+    const parent = $direct.parent;
+    const index = $direct.index($direct.depth);
+    const parentPos = $direct.depth === 0 ? 0 : $direct.before($direct.depth);
+    if (
+      (parent.type.name === "doc" || parent.type.name === "toggle") &&
+      !(parent.type.name === "toggle" && index === 0)
+    ) {
+      return makeTarget(rawPos, directNode, parent, parentPos, index);
+    }
+  }
+  const insidePos = directNode?.isBlock && rawPos + 1 <= doc.content.size ? rawPos + 1 : rawPos;
+  const $pos = doc.resolve(insidePos);
+  for (let depth = $pos.depth; depth >= 1; depth--) {
+    const node = $pos.node(depth);
+    const parent = $pos.node(depth - 1);
+    const index = $pos.index(depth - 1);
+    if (parent.type.name !== "doc" && parent.type.name !== "toggle") continue;
+    if (parent.type.name === "toggle" && index === 0) continue;
+    if (WALK_UP_ONLY_NODES.has(node.type.name)) continue;
+    const parentPos = depth - 1 === 0 ? 0 : $pos.before(depth - 1);
+    return makeTarget($pos.before(depth), node, parent, parentPos, index);
+  }
+  const first = doc.firstChild;
+  return first === null ? null : makeTarget(0, first, doc, 0, 0);
 }
 
 function hasMarkInRange(state: EditorState, from: number, to: number, markName: string): boolean {
@@ -212,12 +463,15 @@ export function getActiveLinkHref(state: EditorState, from: number, to: number):
 }
 
 export function inspectSelection(state: EditorState): SelectionFormatState | null {
-  const { from, to, empty, $from, $to } = state.selection;
-  if (empty) return null;
+  const { selection } = state;
+  // Strictly restrict BubbleMenu inspection to non-empty TextSelection (never NodeSelection).
+  if (!(selection instanceof TextSelection) || selection.empty) return null;
+  const { from, to, $from, $to } = selection;
   const inCodeBlock = $from.parent.type.spec.code === true || $to.parent.type.spec.code === true;
   const inToggleSummary =
     $from.parent.type.name === "toggle_summary" || $to.parent.type.name === "toggle_summary";
   const target = resolveBlockTarget(state, from);
+  const allowedTurnInto = target?.allowedTurnInto ?? new Set<TurnIntoKind>();
   return {
     from,
     to,
@@ -234,10 +488,12 @@ export function inspectSelection(state: EditorState): SelectionFormatState | nul
     linkHref: getActiveLinkHref(state, from, to),
     blockKind: target?.kind ?? null,
     canTurnInto: target?.canTurnInto ?? false,
+    allowedTurnInto,
   };
 }
 
 export function toggleInlineMark(view: EditorView, kind: InlineMarkKind): boolean {
+  if (!view.editable) return false;
   const markType = view.state.schema.marks[kind];
   if (!markType) return false;
   const ok = toggleMark(markType)(view.state, view.dispatch);
@@ -250,6 +506,7 @@ export function applyLinkMark(
   rawHref: string,
   range?: { from: number; to: number },
 ): { ok: true } | { ok: false } {
+  if (!view.editable) return { ok: false };
   const validated = validateLinkUrl(rawHref);
   if (!validated.ok) return { ok: false };
   const linkType = view.state.schema.marks.link;
@@ -268,6 +525,7 @@ export function applyLinkMark(
 }
 
 export function removeLinkMark(view: EditorView, range?: { from: number; to: number }): boolean {
+  if (!view.editable) return false;
   const linkType = view.state.schema.marks.link;
   if (!linkType) return false;
   const size = view.state.doc.content.size;
@@ -287,6 +545,116 @@ function paragraphFromText(schema: Schema, text: string): ProseMirrorNode {
   return text === "" ? paragraph.create() : paragraph.create(null, schema.text(text));
 }
 
+function atomLeafText(leaf: ProseMirrorNode): string {
+  switch (leaf.type.name) {
+    case "wiki_link":
+    case "wiki_raw":
+      return String(leaf.attrs.raw ?? "");
+    case "wiki_mention": {
+      const kind = String(leaf.attrs.kind ?? "");
+      const id = String(leaf.attrs.id ?? "");
+      return isWikiMentionKind(kind) && isValidMentionId(id) ? formatWikiMention({ kind, id }) : "";
+    }
+    case "hardbreak":
+      return "\n";
+    case "image": {
+      const src = String(leaf.attrs.src ?? "");
+      const alt = String(leaf.attrs.alt ?? "");
+      return src === "" ? alt : `![${alt}](${src})`;
+    }
+    default:
+      return leaf.textContent;
+  }
+}
+
+function markDelimiters(mark: Mark): [string, string] | null {
+  switch (mark.type.name) {
+    case "strong":
+      return ["**", "**"];
+    case "emphasis":
+      return ["*", "*"];
+    case "strike_through":
+      return ["~~", "~~"];
+    case "highlight":
+      return ["==", "=="];
+    case "inlineCode":
+      return ["`", "`"];
+    case "link": {
+      const href = String(mark.attrs.href ?? "");
+      return ["[", `](${href})`];
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Serializes inline content of a textblock into Markdown text preserving inline atoms (`wiki_link`,
+ * `wiki_mention`, `wiki_raw`, `image`) and active marks (`strong`, `emphasis`, `strike_through`,
+ * `highlight`, `inlineCode`, `link`).
+ */
+function serializeInlineToMarkdown(node: ProseMirrorNode, preserveMarks: boolean): string {
+  const out: string[] = [];
+  const active: Mark[] = [];
+
+  const closeFrom = (index: number) => {
+    for (let i = active.length - 1; i >= index; i--) {
+      const m = active[i];
+      if (!m) continue;
+      const delim = markDelimiters(m);
+      if (delim !== null) out.push(delim[1]);
+    }
+    active.length = index;
+  };
+
+  node.forEach((child) => {
+    const nextMarks = preserveMarks && child.isText ? child.marks : [];
+    let common = 0;
+    while (common < active.length && common < nextMarks.length) {
+      const a = active[common];
+      const b = nextMarks[common];
+      if (!a || !b || !a.eq(b)) break;
+      common += 1;
+    }
+    closeFrom(common);
+    for (let i = common; i < nextMarks.length; i++) {
+      const m = nextMarks[i];
+      if (!m) continue;
+      const delim = markDelimiters(m);
+      if (delim !== null) {
+        out.push(delim[0]);
+        active.push(m);
+      }
+    }
+    if (child.isText) {
+      out.push(child.text ?? "");
+    } else {
+      out.push(atomLeafText(child));
+    }
+  });
+  closeFrom(0);
+  return out.join("");
+}
+
+/** Splits an inline fragment at `hardbreak` nodes so single-line nodes like headings never carry breaks. */
+function splitInlineOnHardbreak(fragment: Fragment): Fragment[] {
+  const lines: ProseMirrorNode[][] = [[]];
+  fragment.forEach((child) => {
+    if (child.type.name === "hardbreak") {
+      lines.push([]);
+    } else {
+      lines[lines.length - 1]?.push(child);
+    }
+  });
+  return lines.map((nodes) => Fragment.fromArray(nodes));
+}
+
+function splitCodeLinesToParagraphs(schema: Schema, text: string): ProseMirrorNode[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.length === 0) return [paragraphFromText(schema, "")];
+  return lines.map((line) => paragraphFromText(schema, line));
+}
+
 function unwrapToBlocks(node: ProseMirrorNode, schema: Schema): ProseMirrorNode[] {
   const paragraph = schema.nodes.paragraph;
   if (!paragraph) return [node];
@@ -296,7 +664,7 @@ function unwrapToBlocks(node: ProseMirrorNode, schema: Schema): ProseMirrorNode[
     case "heading":
       return [paragraph.create(null, node.content)];
     case "code_block":
-      return [paragraphFromText(schema, node.textContent)];
+      return splitCodeLinesToParagraphs(schema, node.textContent);
     case "blockquote": {
       const blocks: ProseMirrorNode[] = [];
       node.forEach((child) => {
@@ -311,6 +679,13 @@ function unwrapToBlocks(node: ProseMirrorNode, schema: Schema): ProseMirrorNode[
         item.forEach((child) => {
           blocks.push(child);
         });
+      });
+      return blocks.length > 0 ? blocks : [paragraph.create()];
+    }
+    case "list_item": {
+      const blocks: ProseMirrorNode[] = [];
+      node.forEach((child) => {
+        blocks.push(child);
       });
       return blocks.length > 0 ? blocks : [paragraph.create()];
     }
@@ -330,27 +705,42 @@ function unwrapToBlocks(node: ProseMirrorNode, schema: Schema): ProseMirrorNode[
   }
 }
 
-function extractLeadInline(
+function extractLeadInlineForHeading(
   node: ProseMirrorNode,
   schema: Schema,
 ): { inline: Fragment; rest: ProseMirrorNode[] } {
+  const paragraph = schema.nodes.paragraph;
   if (node.type.name === "paragraph" || node.type.name === "heading") {
-    return { inline: node.content, rest: [] };
+    const segments = splitInlineOnHardbreak(node.content);
+    const [lead = Fragment.empty, ...extra] = segments;
+    const rest =
+      paragraph === undefined
+        ? []
+        : extra.map((seg) => (seg.size === 0 ? paragraph.create() : paragraph.create(null, seg)));
+    return { inline: lead, rest };
   }
   if (node.type.name === "code_block") {
+    const lines = node.textContent.split(/\r?\n/);
+    const [firstLine = "", ...otherLines] = lines;
     return {
-      inline: node.textContent === "" ? Fragment.empty : Fragment.from(schema.text(node.textContent)),
-      rest: [],
+      inline: firstLine === "" ? Fragment.empty : Fragment.from(schema.text(firstLine)),
+      rest: otherLines.map((line) => paragraphFromText(schema, line)),
     };
   }
   const blocks = unwrapToBlocks(node, schema);
-  const [first, ...rest] = blocks;
+  const [first, ...tail] = blocks;
   if (first === undefined) return { inline: Fragment.empty, rest: [] };
   if (first.type.name === "paragraph" || first.type.name === "heading") {
-    return { inline: first.content, rest };
+    const segments = splitInlineOnHardbreak(first.content);
+    const [lead = Fragment.empty, ...extra] = segments;
+    const extraBlocks =
+      paragraph === undefined
+        ? []
+        : extra.map((seg) => (seg.size === 0 ? paragraph.create() : paragraph.create(null, seg)));
+    return { inline: lead, rest: [...extraBlocks, ...tail] };
   }
-  const text = first.textContent;
-  return { inline: text === "" ? Fragment.empty : Fragment.from(schema.text(text)), rest };
+  const text = first.textBetween(0, first.content.size, " ", atomLeafText);
+  return { inline: text === "" ? Fragment.empty : Fragment.from(schema.text(text)), rest: tail };
 }
 
 function buildList(
@@ -382,8 +772,16 @@ function buildList(
     const blocks = unwrapToBlocks(node, schema);
     let idx = 0;
     for (const block of blocks) {
+      let itemParagraph: ProseMirrorNode;
+      if (block.type.name === "paragraph") {
+        itemParagraph = block;
+      } else if (block.type.name === "heading") {
+        // Convert inner headings directly to paragraphs so list_item never gets a leading empty paragraph.
+        itemParagraph = paragraph.create(null, block.content);
+      } else {
+        return null;
+      }
       idx += 1;
-      const content = block.type.name === "paragraph" ? [block] : [paragraph.create(), block];
       items.push(
         listItem.create(
           {
@@ -392,7 +790,7 @@ function buildList(
             spread: false,
             checked: kind === "task" ? false : null,
           },
-          content,
+          [itemParagraph],
         ),
       );
     }
@@ -402,9 +800,77 @@ function buildList(
   return listType.create(listAttrs, items);
 }
 
+function buildReplacementNodes(
+  node: ProseMirrorNode,
+  schema: Schema,
+  kind: TurnIntoKind,
+): ProseMirrorNode[] | null {
+  switch (kind) {
+    case "paragraph":
+      return unwrapToBlocks(node, schema);
+    case "h1":
+    case "h2":
+    case "h3": {
+      const heading = schema.nodes.heading;
+      if (!heading) return null;
+      const level = kind === "h1" ? 1 : kind === "h2" ? 2 : 3;
+      const { inline, rest } = extractLeadInlineForHeading(node, schema);
+      return [heading.create({ level }, inline), ...rest];
+    }
+    case "bullet":
+    case "ordered":
+    case "task": {
+      const list = buildList(node, schema, kind);
+      return list === null ? null : [list];
+    }
+    case "quote": {
+      const blockquote = schema.nodes.blockquote;
+      if (!blockquote) return null;
+      const blocks = unwrapToBlocks(node, schema);
+      return [blockquote.create(null, blocks)];
+    }
+    case "code": {
+      const codeBlock = schema.nodes.code_block;
+      if (!codeBlock) return null;
+      const text = node.textBetween(0, node.content.size, "\n", atomLeafText);
+      return [codeBlock.create(null, text === "" ? undefined : schema.text(text))];
+    }
+    case "toggle": {
+      const toggle = schema.nodes.toggle;
+      const summary = schema.nodes.toggle_summary;
+      if (!toggle || !summary) return null;
+      const blocks = unwrapToBlocks(node, schema);
+      const [first, ...rest] = blocks;
+      let summaryLine = "";
+      const extraBody: ProseMirrorNode[] = [];
+      if (first !== undefined) {
+        const rawFirst =
+          first.type.name === "paragraph" || first.type.name === "heading"
+            ? serializeInlineToMarkdown(first, true)
+            : first.textBetween(0, first.content.size, "\n", atomLeafText);
+        const lines = rawFirst.split(/\r?\n/);
+        summaryLine = lines[0] ?? "";
+        for (const extra of lines.slice(1)) {
+          extraBody.push(paragraphFromText(schema, extra));
+        }
+      }
+      const summaryNode = summary.create(null, summaryLine === "" ? undefined : schema.text(summaryLine));
+      return [toggle.create(null, [summaryNode, ...extraBody, ...rest])];
+    }
+  }
+}
+
+function isAlreadyTargetKind(node: ProseMirrorNode, kind: TurnIntoKind, parent?: ProseMirrorNode): boolean {
+  if (kind === "h1" || kind === "h2" || kind === "h3") {
+    const level = kind === "h1" ? 1 : kind === "h2" ? 2 : 3;
+    return node.type.name === "heading" && Number(node.attrs.level) === level;
+  }
+  return blockKindOf(node, parent) === kind;
+}
+
 /**
- * Converts the block at `targetPos` into `kind` while preserving inline formatting and keeping the
- * ProseMirror document valid.
+ * Converts the block at `targetPos` into `kind` while preserving inline formatting, inline atoms,
+ * and nested siblings. Rejects incompatible structural conversions cleanly.
  */
 export function turnBlockInto(
   view: EditorView,
@@ -412,66 +878,70 @@ export function turnBlockInto(
   kind: TurnIntoKind,
   preserveSelection?: { from: number; to: number },
 ): boolean {
+  if (!view.editable) return false;
   const target = resolveBlockTarget(view.state, targetPos);
-  if (target === null || !target.canTurnInto) return false;
-  if (target.kind === kind) {
+  if (target === null || !canConvertBlockTo(target.node, kind)) return false;
+
+  const { schema } = view.state;
+  const { pos, node, parent, parentPos, index } = target;
+
+  // Converting a list_item into a list kind converts its enclosing list cleanly.
+  if (
+    node.type.name === "list_item" &&
+    (parent.type.name === "bullet_list" || parent.type.name === "ordered_list") &&
+    (kind === "bullet" || kind === "ordered" || kind === "task")
+  ) {
+    if (blockKindOf(parent) === kind) {
+      view.focus();
+      return true;
+    }
+    const list = buildList(parent, schema, kind);
+    if (list === null) return false;
+    const tr = view.state.tr.replaceWith(parentPos, parentPos + parent.nodeSize, list);
+    tr.setSelection(Selection.near(tr.doc.resolve(Math.min(pos + 1, tr.doc.content.size))));
+    view.dispatch(tr);
     view.focus();
     return true;
   }
 
-  const { schema } = view.state;
-  const { pos, node } = target;
-  let replacement: ProseMirrorNode[] | null = null;
-
-  switch (kind) {
-    case "paragraph":
-      replacement = unwrapToBlocks(node, schema);
-      break;
-    case "h1":
-    case "h2":
-    case "h3": {
-      const heading = schema.nodes.heading;
-      if (!heading) return false;
-      const level = kind === "h1" ? 1 : kind === "h2" ? 2 : 3;
-      const { inline, rest } = extractLeadInline(node, schema);
-      replacement = [heading.create({ level }, inline), ...rest];
-      break;
-    }
-    case "bullet":
-    case "ordered":
-    case "task": {
-      const list = buildList(node, schema, kind);
-      if (list === null) return false;
-      replacement = [list];
-      break;
-    }
-    case "quote": {
-      const blockquote = schema.nodes.blockquote;
-      if (!blockquote) return false;
-      const blocks = unwrapToBlocks(node, schema);
-      replacement = [blockquote.create(null, blocks)];
-      break;
-    }
-    case "code": {
-      const codeBlock = schema.nodes.code_block;
-      if (!codeBlock) return false;
-      const text = node.textBetween(0, node.content.size, "\n");
-      replacement = [codeBlock.create(null, text === "" ? undefined : schema.text(text))];
-      break;
-    }
-    case "toggle": {
-      const toggle = schema.nodes.toggle;
-      const summary = schema.nodes.toggle_summary;
-      if (!toggle || !summary) return false;
-      const blocks = unwrapToBlocks(node, schema);
-      const [first, ...rest] = blocks;
-      const summaryText = first?.textContent ?? "";
-      const summaryNode = summary.create(null, summaryText === "" ? undefined : schema.text(summaryText));
-      replacement = [toggle.create(null, [summaryNode, ...rest])];
-      break;
-    }
+  if (isAlreadyTargetKind(node, kind, parent)) {
+    view.focus();
+    return true;
   }
 
+  // Converting a single list_item inside a multi-item list into a non-list block splits the list
+  // around that item so its sibling items stay intact.
+  if (
+    node.type.name === "list_item" &&
+    (parent.type.name === "bullet_list" || parent.type.name === "ordered_list")
+  ) {
+    const replacement = buildReplacementNodes(node, schema, kind);
+    if (replacement === null || replacement.length === 0) return false;
+    const beforeItems: ProseMirrorNode[] = [];
+    const afterItems: ProseMirrorNode[] = [];
+    parent.forEach((item, _offset, idx) => {
+      if (idx < index) beforeItems.push(item);
+      else if (idx > index) afterItems.push(item);
+    });
+    const out: ProseMirrorNode[] = [];
+    let focusPos = parentPos;
+    if (beforeItems.length > 0) {
+      const beforeList = parent.type.create(parent.attrs, beforeItems);
+      out.push(beforeList);
+      focusPos += beforeList.nodeSize;
+    }
+    out.push(...replacement);
+    if (afterItems.length > 0) {
+      out.push(parent.type.create(parent.attrs, afterItems));
+    }
+    const tr = view.state.tr.replaceWith(parentPos, parentPos + parent.nodeSize, Fragment.from(out));
+    tr.setSelection(Selection.near(tr.doc.resolve(Math.min(focusPos + 1, tr.doc.content.size))));
+    view.dispatch(tr);
+    view.focus();
+    return true;
+  }
+
+  const replacement = buildReplacementNodes(node, schema, kind);
   if (replacement === null || replacement.length === 0) return false;
 
   const end = pos + node.nodeSize;
@@ -483,7 +953,8 @@ export function turnBlockInto(
     preserveSelection !== undefined &&
     (node.type.name === "paragraph" || node.type.name === "heading") &&
     firstNew !== undefined &&
-    (firstNew.type.name === "paragraph" || firstNew.type.name === "heading")
+    (firstNew.type.name === "paragraph" || firstNew.type.name === "heading") &&
+    replacement.length === 1
   ) {
     const relFrom = Math.max(0, preserveSelection.from - (pos + 1));
     const relTo = Math.max(relFrom, preserveSelection.to - (pos + 1));
@@ -503,7 +974,8 @@ export function turnBlockInto(
 
 /** Inserts an empty paragraph below the targeted block, focuses it, and opens the `/` menu with zero residual text. */
 export function insertParagraphAfterBlock(view: EditorView, targetPos?: number): number | null {
-  const target = resolveBlockTarget(view.state, targetPos);
+  if (!view.editable) return null;
+  const target = resolveParagraphHostTarget(view.state, targetPos);
   const paragraph = view.state.schema.nodes.paragraph;
   if (target === null || !paragraph) return null;
   const insertAt = target.pos + target.node.nodeSize;
@@ -516,8 +988,9 @@ export function insertParagraphAfterBlock(view: EditorView, targetPos?: number):
   return cursorPos;
 }
 
-/** Duplicates the targeted block immediately below it. */
+/** Duplicates the targeted block immediately below it (preserving siblings when inside lists/quotes/toggles). */
 export function duplicateBlock(view: EditorView, targetPos: number): number | null {
+  if (!view.editable) return null;
   const target = resolveBlockTarget(view.state, targetPos);
   if (target === null) return null;
   const insertAt = target.pos + target.node.nodeSize;
@@ -529,8 +1002,43 @@ export function duplicateBlock(view: EditorView, targetPos: number): number | nu
   return insertAt;
 }
 
-/** Swaps the targeted block with its previous or next sibling and returns its new position. */
-export function moveBlock(view: EditorView, targetPos: number, direction: "up" | "down"): number | null {
+function restoreSelectionInMovedBlock(
+  tr: EditorState["tr"],
+  newPos: number,
+  nodeSize: number,
+  savedSelection?: RelativeTextSelection | null,
+): void {
+  if (savedSelection != null) {
+    const minPos = newPos;
+    const maxPos = Math.min(newPos + nodeSize, tr.doc.content.size);
+    const from = Math.max(minPos, Math.min(maxPos, newPos + savedSelection.relFrom));
+    const to = Math.max(from, Math.min(maxPos, newPos + savedSelection.relTo));
+    try {
+      const $from = tr.doc.resolve(from);
+      const $to = tr.doc.resolve(to);
+      if ($from.parent.inlineContent && $to.parent.inlineContent) {
+        tr.setSelection(TextSelection.create(tr.doc, from, to));
+        return;
+      }
+    } catch {
+      // Fall back to nearest valid selection below.
+    }
+  }
+  tr.setSelection(Selection.near(tr.doc.resolve(Math.min(newPos + 1, tr.doc.content.size))));
+}
+
+/**
+ * Swaps the targeted block with its previous or next sibling, restoring any relative TextSelection
+ * that belonged to the moved block, and returns the block's new position.
+ */
+export function moveBlock(
+  view: EditorView,
+  targetPos: number,
+  direction: "up" | "down",
+  savedSelection?: RelativeTextSelection | null,
+  onTransaction?: (tr: EditorState["tr"], newPos: number) => void,
+): number | null {
+  if (!view.editable) return null;
   const target = resolveBlockTarget(view.state, targetPos);
   if (target === null) return null;
   if (direction === "up") {
@@ -542,7 +1050,8 @@ export function moveBlock(view: EditorView, targetPos: number, direction: "up" |
       target.pos + target.node.nodeSize,
       Fragment.from([target.node, prev]),
     );
-    tr.setSelection(Selection.near(tr.doc.resolve(Math.min(prevStart + 1, tr.doc.content.size))));
+    restoreSelectionInMovedBlock(tr, prevStart, target.node.nodeSize, savedSelection);
+    onTransaction?.(tr, prevStart);
     view.dispatch(tr);
     return prevStart;
   }
@@ -551,29 +1060,47 @@ export function moveBlock(view: EditorView, targetPos: number, direction: "up" |
   const nextEnd = target.pos + target.node.nodeSize + next.nodeSize;
   const newPos = target.pos + next.nodeSize;
   const tr = view.state.tr.replaceWith(target.pos, nextEnd, Fragment.from([next, target.node]));
-  tr.setSelection(Selection.near(tr.doc.resolve(Math.min(newPos + 1, tr.doc.content.size))));
+  restoreSelectionInMovedBlock(tr, newPos, target.node.nodeSize, savedSelection);
+  onTransaction?.(tr, newPos);
   view.dispatch(tr);
   return newPos;
 }
 
 /**
- * Deletes the targeted block safely: if it is the document's only block, replaces it with a valid
- * empty paragraph instead of leaving an invalid empty document.
+ * Deletes the targeted block safely:
+ * - For a nested child (`list_item` inside a multi-item list, `paragraph` inside a multi-block
+ *   `blockquote`, or body block inside a `toggle`), removes only that child, keeping siblings intact.
+ * - If deleting the last child of a list/blockquote, removes the enclosing container cleanly.
+ * - If it is the document's only block, replaces it with a valid empty paragraph.
  */
 export function deleteBlock(view: EditorView, targetPos: number): boolean {
+  if (!view.editable) return false;
   const target = resolveBlockTarget(view.state, targetPos);
   if (target === null) return false;
   const paragraph = view.state.schema.nodes.paragraph;
   if (!paragraph) return false;
 
-  const end = target.pos + target.node.nodeSize;
+  // Walk up if deleting the only child of a container that requires at least one child (`list`/`blockquote`).
+  let deleteFrom = target.pos;
+  let deleteTo = target.pos + target.node.nodeSize;
+  let parent = target.parent;
+  let parentPos = target.parentPos;
+
+  while (parent !== view.state.doc && parent.type.name !== "toggle" && parent.childCount === 1) {
+    deleteFrom = parentPos;
+    deleteTo = parentPos + parent.nodeSize;
+    const $above = view.state.doc.resolve(parentPos);
+    parent = $above.parent;
+    parentPos = $above.depth === 0 ? 0 : $above.before($above.depth);
+  }
+
   const tr = view.state.tr;
-  if (target.parent === view.state.doc && view.state.doc.childCount === 1) {
-    tr.replaceWith(target.pos, end, paragraph.create());
+  if (parent === view.state.doc && view.state.doc.childCount === 1) {
+    tr.replaceWith(deleteFrom, deleteTo, paragraph.create());
     tr.setSelection(TextSelection.create(tr.doc, 1));
   } else {
-    tr.delete(target.pos, end);
-    const nextPos = Math.min(target.pos, tr.doc.content.size);
+    tr.delete(deleteFrom, deleteTo);
+    const nextPos = Math.min(deleteFrom, tr.doc.content.size);
     tr.setSelection(Selection.near(tr.doc.resolve(nextPos)));
   }
   view.dispatch(tr);
