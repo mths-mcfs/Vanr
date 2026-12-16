@@ -245,6 +245,10 @@ type MockEngineOptions = {
   initialGlW?: number;
   initialGlH?: number;
   dpr?: number;
+  parallelCompile?: boolean;
+  initialCompletion?: boolean;
+  initialLinkStatus?: boolean;
+  allowNullEngine?: boolean;
 };
 
 function setupMockGlEngine(opts: MockEngineOptions = {}) {
@@ -283,6 +287,19 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   let lastReadPboId = 0;
   let batchReadIndex = 0;
   const queuedBatchDiffs: number[][] = [];
+  const COMPLETION_STATUS_KHR = 0x91b1;
+  const completionByKind = new Map<string, boolean>();
+  const linkStatusByKind = new Map<string, boolean>();
+  let defaultCompletion = opts.initialCompletion ?? true;
+  let defaultLinkStatus = opts.initialLinkStatus ?? true;
+  let glContextLost = false;
+  let linkStatusChecks = 0;
+  let completionChecks = 0;
+  let uniformLocationCalls = 0;
+  let attribLocationCalls = 0;
+  let deletedShaders = 0;
+  let deletedPrograms = 0;
+  const bindAttribCalls: { program: string; index: number; name: string }[] = [];
 
   const GL_CONSTS = {
     VERTEX_SHADER: 0x8b31,
@@ -331,7 +348,13 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
 
   const mockGl: Record<string, unknown> = {
     ...GL_CONSTS,
-    getExtension: () => null,
+    getExtension: (name: string) => {
+      if (name === "KHR_parallel_shader_compile" && opts.parallelCompile) {
+        return { COMPLETION_STATUS_KHR };
+      }
+      return null;
+    },
+    isContextLost: () => glContextLost,
     getParameter: (p: number) => {
       if (p === GL_CONSTS.RENDERER) return opts.renderer ?? "Mock GPU";
       if (p === GL_CONSTS.MAX_TEXTURE_SIZE) return opts.maxTexSize ?? 2048;
@@ -349,6 +372,9 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     compileShader: () => {},
     getShaderParameter: () => true,
     getShaderInfoLog: () => "",
+    deleteShader: () => {
+      deletedShaders++;
+    },
     createProgram: () => {
       const p = { id: nextProgId++ };
       programNames.set(p, `prog-${p.id}`);
@@ -358,13 +384,28 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       const k = shaderKind.get(s);
       if (k) programNames.set(p, k);
     },
-    bindAttribLocation: () => {},
+    bindAttribLocation: (p: object, index: number, name: string) => {
+      bindAttribCalls.push({ program: programNames.get(p) ?? "", index, name });
+    },
     linkProgram: () => {},
-    getProgramParameter: () => true,
+    getProgramParameter: (p: object, pname: number) => {
+      const kind = programNames.get(p) ?? "";
+      if (pname === COMPLETION_STATUS_KHR) {
+        completionChecks++;
+        return completionByKind.get(kind) ?? defaultCompletion;
+      }
+      if (pname === GL_CONSTS.LINK_STATUS) {
+        linkStatusChecks++;
+        return linkStatusByKind.get(kind) ?? defaultLinkStatus;
+      }
+      return true;
+    },
     useProgram: (p: object | null) => {
       activeProgram = p ? (programNames.get(p) ?? "") : "";
     },
-    deleteProgram: () => {},
+    deleteProgram: () => {
+      deletedPrograms++;
+    },
     createBuffer: () => {
       const b = { id: nextBufId++ };
       pboIds.set(b, b.id);
@@ -377,7 +418,10 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       if (target === GL_CONSTS.PIXEL_PACK_BUFFER) pboBufferCount++;
     },
     deleteBuffer: () => {},
-    getAttribLocation: () => 0,
+    getAttribLocation: () => {
+      attribLocationCalls++;
+      return 0;
+    },
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
     createTexture: () => ({ id: nextTexId++ }),
@@ -403,7 +447,10 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     checkFramebufferStatus: () => GL_CONSTS.FRAMEBUFFER_COMPLETE,
     invalidateFramebuffer: () => {},
     deleteFramebuffer: () => {},
-    getUniformLocation: (_p: object, name: string) => ({ name }),
+    getUniformLocation: (_p: object, name: string) => {
+      uniformLocationCalls++;
+      return { name };
+    },
     uniform1i: () => {},
     uniform1f: () => {},
     uniform2f: (loc: { name: string } | null, x: number, y: number) => {
@@ -592,7 +639,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   } as typeof HTMLCanvasElement.prototype.getContext;
 
   const engine = createGlassEngine();
-  if (!engine) throw new Error("createGlassEngine returned null");
+  if (!engine && !opts.allowNullEngine) throw new Error("createGlassEngine returned null");
 
   const makeView = (name: string, lensFn: (refresh: boolean) => GlassLens | null): GlassView => {
     const host = document.createElement("div");
@@ -630,7 +677,8 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   };
 
   return {
-    engine,
+    engine: engine!,
+    rawEngine: engine,
     events,
     shaderSources,
     texStorages,
@@ -638,6 +686,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     syncResults,
     activeSyncs,
     GL_CONSTS,
+    bindAttribCalls,
     makeView,
     stepFrame,
     cleanup,
@@ -661,6 +710,35 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     },
     get pendingRafCount() {
       return rafQueue.length;
+    },
+    get linkStatusChecks() {
+      return linkStatusChecks;
+    },
+    get completionChecks() {
+      return completionChecks;
+    },
+    get uniformLocationCalls() {
+      return uniformLocationCalls;
+    },
+    get attribLocationCalls() {
+      return attribLocationCalls;
+    },
+    get deletedShaders() {
+      return deletedShaders;
+    },
+    get deletedPrograms() {
+      return deletedPrograms;
+    },
+    setCompletion(done: boolean, kind?: string) {
+      if (kind === undefined) defaultCompletion = done;
+      else completionByKind.set(kind, done);
+    },
+    setLinkStatus(ok: boolean, kind?: string) {
+      if (kind === undefined) defaultLinkStatus = ok;
+      else linkStatusByKind.set(kind, ok);
+    },
+    setContextLost(lost: boolean) {
+      glContextLost = lost;
     },
   };
 }
@@ -1578,6 +1656,304 @@ describe("frame-scoped dom-snapshot cache lifecycle in engine", () => {
 
       h.stepFrame(16);
       expect(seenLefts).toEqual([0, 140]);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("non-blocking KHR_parallel_shader_compile boot", () => {
+  test("returns live engine immediately without sync link/uniform stalls, waits while compiling, and draws on completion", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      // Phase 3 Guard: never returns null while COMPLETION_STATUS_KHR is false.
+      expect(h.rawEngine).not.toBeNull();
+      // Zero synchronous compile/link/attrib/uniform queries at boot.
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.uniformLocationCalls).toBe(0);
+      expect(h.attribLocationCalls).toBe(0);
+      expect(h.bindAttribCalls).toContainEqual({ program: "lens", index: 0, name: "a" });
+      expect(h.pendingRafCount).toBe(0);
+
+      const v = h.makeView("async-v", () => makeLens({ width: 120, height: 60 }));
+      h.engine.add(v);
+      // Light/drive/lit calls while compiling must not throw or resolve uniforms prematurely.
+      h.engine.light(v);
+      let driverCalls = 0;
+      const stopDrive = h.engine.drive(() => {
+        driverCalls++;
+        return driverCalls < 2;
+      });
+      expect(h.uniformLocationCalls).toBe(0);
+
+      // Frame 1 & 2 while COMPLETION_STATUS_KHR === false: poll only, no draws or drawn() callbacks.
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.uniformLocationCalls).toBe(0);
+      expect(h.events.filter((e) => e.kind === "draw")).toEqual([]);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h.pendingRafCount).toBe(1);
+      expect(driverCalls).toBe(1);
+
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(2);
+      expect(h.linkStatusChecks).toBe(0);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h.pendingRafCount).toBe(1);
+      stopDrive();
+
+      // Once COMPLETION_STATUS_KHR flips true: check LINK_STATUS, delete shaders, resolve uniforms, draw + drawn() on the same frame.
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.deletedShaders).toBe(2);
+      expect(h.uniformLocationCalls).toBeGreaterThan(0);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "lens").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "drawImage" && e.view === "async-v").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "async-v").length).toBe(1);
+      expect(h.attribLocationCalls).toBe(0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("compiles MIX and GLANCE_DIFF asynchronously when KHR_parallel_shader_compile is available", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = h.makeView("reflected-async", () =>
+        makeLens({
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: { paint: () => {}, height: 50 },
+        }),
+      );
+      h.engine.add(v);
+
+      // Main lens completes; MIX and GLANCE_DIFF remain compiling on Frame 1.
+      h.setCompletion(true, "lens");
+      h.setCompletion(false, "mix");
+      h.setCompletion(false, "glanceDiff");
+      h.stepFrame(16);
+
+      // Main lens linked (1 LINK_STATUS check); MIX and GLANCE_DIFF kicked off without sync LINK_STATUS checks or CPU glance fallback.
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.glanceGetImageDataCalls).toBe(0);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "reflected-async").length).toBe(1);
+
+      // Once MIX and GLANCE_DIFF finish compiling, Frame 2 uses coalesced GPU glanceProbe cleanly.
+      h.setCompletion(true, "mix");
+      h.setCompletion(true, "glanceDiff");
+      h.queuedBatchDiffs.push([25]);
+      v.dirty = true;
+      h.engine.wake();
+      h.stepFrame(500);
+
+      expect(h.linkStatusChecks).toBe(3);
+      expect(h.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "readPixels").length).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("notifies views via lost(), cleans up resources, and stops drawing on async link failure", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+      initialLinkStatus: false,
+    });
+    try {
+      let lostCount = 0;
+      const v = h.makeView("fail-v", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        lostCount++;
+      };
+      h.engine.add(v);
+
+      // Still compiling: lost() must not fire.
+      h.stepFrame(16);
+      expect(lostCount).toBe(0);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Compilation finishes with LINK_STATUS === false.
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(lostCount).toBe(1);
+      expect(h.deletedPrograms).toBe(1);
+      expect(h.deletedShaders).toBe(2);
+      expect(h.events.filter((e) => e.kind === "clearRect" && e.view === "fail-v").length).toBe(1);
+      expect(h.events.filter((e) => e.kind === "draw")).toEqual([]);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Subsequent wakes and frames do nothing.
+      h.events.length = 0;
+      v.dirty = true;
+      h.engine.wake();
+      expect(h.pendingRafCount).toBe(0);
+      h.stepFrame(16);
+      expect(h.events).toEqual([]);
+      expect(lostCount).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("stops polling rAF with zero views while compiling and resumes when a view is re-added", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v1 = h.makeView("v1", () => makeLens({ width: 100, height: 50 }));
+      h.engine.add(v1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.pendingRafCount).toBe(1);
+
+      // Removing all views stops the polling loop on the next frame and prevents wake() from re-arming it.
+      h.engine.remove(v1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(1);
+      expect(h.pendingRafCount).toBe(0);
+
+      h.engine.wake();
+      expect(h.pendingRafCount).toBe(0);
+      expect(h.completionChecks).toBe(1);
+
+      // Re-adding a view resumes polling and draws once compilation completes.
+      const v2 = h.makeView("v2", () => makeLens({ width: 100, height: 50 }));
+      h.engine.add(v2);
+      expect(h.pendingRafCount).toBe(1);
+      h.stepFrame(16);
+      expect(h.completionChecks).toBe(2);
+      expect(h.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      h.setCompletion(true);
+      h.stepFrame(16);
+      expect(h.events.filter((e) => e.kind === "drawn" && e.view === "v2").length).toBe(1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("handles webglcontextlost mid-compile and webglcontextrestored recovery without throwing or prematurely calling drawn()", () => {
+    // Case 1: view remains registered across context loss and restore.
+    const h1 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      let lostCount = 0;
+      const v = h1.makeView("mid-compile", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        lostCount++;
+      };
+      h1.engine.add(v);
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Context lost while compiling.
+      h1.setContextLost(true);
+      h1.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      expect(lostCount).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+
+      // Stepping while lost does not throw or draw.
+      h1.events.length = 0;
+      h1.engine.wake();
+      h1.stepFrame(16);
+      expect(h1.events).toEqual([]);
+
+      // Context restored: restarts async compile cleanly without throwing or calling drawn() while still compiling.
+      h1.setContextLost(false);
+      h1.setCompletion(false);
+      h1.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h1.pendingRafCount).toBe(1);
+
+      // Once restored compile finishes, view draws cleanly.
+      h1.setCompletion(true);
+      h1.stepFrame(16);
+      expect(h1.events.filter((e) => e.kind === "drawImage" && e.view === "mid-compile").length).toBe(1);
+      expect(h1.events.filter((e) => e.kind === "drawn" && e.view === "mid-compile").length).toBe(1);
+    } finally {
+      h1.cleanup();
+    }
+
+    // Case 2: view unmounts in response to lost() mid-compile -> restore neither throws, calls drawn(), nor busy-loops.
+    const h2 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      const v = h2.makeView("unmount-on-lost", () => makeLens({ width: 120, height: 60 }));
+      v.lost = () => {
+        h2.engine.remove(v);
+      };
+      h2.engine.add(v);
+      h2.stepFrame(16);
+
+      h2.setContextLost(true);
+      h2.glCanvas.dispatchEvent(new Event("webglcontextlost"));
+      h2.setContextLost(false);
+      h2.glCanvas.dispatchEvent(new Event("webglcontextrestored"));
+      h2.stepFrame(16);
+      expect(h2.events.filter((e) => e.kind === "drawn")).toEqual([]);
+      expect(h2.pendingRafCount).toBe(0);
+    } finally {
+      h2.cleanup();
+    }
+  });
+
+  test("preserves synchronous LINK_STATUS === false null return when KHR_parallel_shader_compile is unavailable", () => {
+    const h = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: false,
+      initialLinkStatus: false,
+      allowNullEngine: true,
+    });
+    try {
+      expect(h.rawEngine).toBeNull();
+      expect(h.linkStatusChecks).toBe(1);
+      expect(h.deletedPrograms).toBe(1);
+      expect(h.deletedShaders).toBe(2);
     } finally {
       h.cleanup();
     }
