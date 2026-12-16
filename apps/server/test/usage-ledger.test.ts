@@ -291,6 +291,43 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
     });
 
+    test("S3 CTE: inserting usage_lines and runs in one writable CTE sets usage_line_count = 1 (never 2)", async () => {
+      const { db: d, ledger } = await reset();
+      await d.execute(sql`
+        WITH l AS (
+          INSERT INTO usage_lines (id, workspace_id, agent_id, user_id, run_id, source, model, cost_micros, at)
+          VALUES ('ul_cte_oct', 'o1', 'ag1', 'u1', 'run_cte_sep', 'chat', 'm', 600000, '2026-10-15T12:00:00Z')
+          RETURNING run_id
+        )
+        INSERT INTO runs (id, workspace_id, agent_id, status, model, cost_usd, created_at)
+        SELECT run_id, 'o1', 'ag1', 'done', 'm', 0.6, '2026-09-30T23:55:00Z'
+        FROM l
+      `);
+      const [afterInsert] = await d
+        .select({ usageLineCount: schema.runs.usageLineCount })
+        .from(schema.runs)
+        .where(eq(schema.runs.id, "run_cte_sep"));
+      expect(afterInsert?.usageLineCount).toBe(1);
+      expect(await ledger.spent(wsScope, sep)).toBe(0);
+      expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
+
+      // Deleting that single October line restores usage_line_count = 0 so September's $0.60 legacy cost counts again.
+      await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_cte_oct"));
+      const [afterDelete] = await d
+        .select({ usageLineCount: schema.runs.usageLineCount })
+        .from(schema.runs)
+        .where(eq(schema.runs.id, "run_cte_sep"));
+      expect(afterDelete?.usageLineCount).toBe(0);
+      const sepCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
+      const blocked = await ledger.reserve({
+        workspaceId: "o1",
+        scopes: [sepCap],
+        estimateUsd: 0.5,
+        at: sep,
+      });
+      expect(blocked).toMatchObject({ ok: false, spentUsd: 0.6, limitUsd: 1 });
+    });
+
     test("S4: duplicate scope keys preserve the tighter cap and settle increments each counter once", async () => {
       const { ledger } = await reset();
       const looseWs: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
@@ -838,6 +875,205 @@ if (TEST_POSTGRES_URL) {
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
         expect(await ledger.spent(wsCap, sep)).toBe(0);
         expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.6, 6);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 case 1: INSERT ... ON CONFLICT DO UPDATE (ws-only update + sector insert) vs reserve/settle never deadlocks", async () => {
+      const opened = await openPg("ul_s2_c1");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        await db.insert(schema.sectors).values({
+          id: "sec_u1",
+          workspaceId: "o1",
+          name: "Upsert",
+          slug: "upsert",
+          budgetPerMonthUsd: 100,
+        });
+        await db.insert(schema.usageLines).values({
+          id: "ul_upsert_ws",
+          workspaceId: "o1",
+          userId: "u1",
+          sectorId: null,
+          source: "chat",
+          model: "m",
+          costMicros: 100_000,
+          at: oct,
+        });
+        const secScope: BudgetScope = { kind: "sector", id: "sec_u1", limitUsd: 100, period: "month" };
+        const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 100, period: "month" };
+
+        await Promise.all(
+          Array.from({ length: 10 }, (_, i) =>
+            i % 2 === 0
+              ? (async () => {
+                  const r = await ledger.reserve({
+                    workspaceId: "o1",
+                    scopes: [wsCap, secScope],
+                    estimateUsd: 1,
+                    at: oct,
+                  });
+                  if (!r.ok) throw new Error("unexpected reject");
+                  await ledger.settle(r.reservation, {
+                    workspaceId: "o1",
+                    agentId: "ag1",
+                    userId: "u1",
+                    runId: null,
+                    sectorId: "sec_u1",
+                    source: "chat",
+                    model: "m",
+                    usage: { inputTokens: 100_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+                    at: oct,
+                  });
+                })()
+              : db.execute(sql`
+                  INSERT INTO usage_lines (id, workspace_id, user_id, sector_id, source, model, cost_micros, at)
+                  VALUES
+                    ('ul_upsert_ws', 'o1', 'u1', NULL, 'chat', 'm', ${100_000 + i * 10_000}, '2026-10-15T12:00:00Z'),
+                    (${`ul_upsert_sec_${i}`}, 'o1', 'u1', 'sec_u1', 'chat', 'm', 200000, '2026-10-15T12:00:00Z')
+                  ON CONFLICT (id) DO UPDATE SET cost_micros = EXCLUDED.cost_micros
+                `),
+          ),
+        );
+
+        // 5 settles ($0.50) + 5 upserted sector inserts ($1.00) = $1.50 in sec_u1.
+        expect(await sectorMonth(db, "sec_u1", oct)).toEqual({ spent: 1_500_000, reserved: 0 });
+        const [wsRow] = await db
+          .select({ sum: sql<string>`sum(${schema.usageLines.costMicros})` })
+          .from(schema.usageLines)
+          .where(eq(schema.usageLines.workspaceId, "o1"));
+        expect(await workspaceSpent(db, wsCap, oct)).toBe(Number(wsRow?.sum ?? 0));
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 case 2: T1 inserts run R, T2 calls record for R, T1 inserts another paid line in same month without deadlock", async () => {
+      const opened = await openPg("ul_s2_c2");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        let markRunInserted!: () => void;
+        let releaseT1!: () => void;
+        const runInserted = new Promise<void>((r) => {
+          markRunInserted = r;
+        });
+        const gate = new Promise<void>((r) => {
+          releaseT1 = r;
+        });
+
+        const t1 = db.transaction(async (tx) => {
+          await tx.insert(schema.runs).values({
+            id: "r_s2_c2",
+            workspaceId: "o1",
+            agentId: "ag1",
+            status: "done",
+            model: "m",
+            costUsd: 0.5,
+            createdAt: oct,
+          });
+          markRunInserted();
+          await gate;
+          await tx.insert(schema.usageLines).values({
+            id: "ul_s2_c2_other",
+            workspaceId: "o1",
+            userId: "u1",
+            runId: null,
+            source: "chat",
+            model: "m",
+            costMicros: 300_000,
+            at: oct,
+          });
+        });
+
+        await runInserted;
+        const t2 = ledger.record(
+          {
+            workspaceId: "o1",
+            agentId: "ag1",
+            userId: "u1",
+            runId: "r_s2_c2",
+            source: "chat",
+            model: "m",
+            usage: { inputTokens: 500_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+            at: oct,
+          },
+          [],
+        );
+        await Bun.sleep(50);
+        releaseT1();
+        await Promise.all([t1, t2]);
+
+        const [run] = await db
+          .select({ usageLineCount: schema.runs.usageLineCount })
+          .from(schema.runs)
+          .where(eq(schema.runs.id, "r_s2_c2"));
+        expect(run?.usageLineCount).toBe(1);
+        const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
+        expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.8, 6);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S2 case 3: DELETE FROM workspaces with pre-existing usage_line for R concurrent with INSERT INTO runs R never deadlocks", async () => {
+      const opened = await openPg("ul_s2_c3");
+      try {
+        const { db } = opened;
+        for (let i = 0; i < 6; i++) {
+          const wsId = `ws_del_${i}`;
+          const agId = `ag_del_${i}`;
+          const runId = `r_del_${i}`;
+          await db.insert(schema.workspaces).values({ id: wsId, name: wsId });
+          await db.insert(schema.agents).values({
+            id: agId,
+            workspaceId: wsId,
+            name: "Principal",
+            handle: "principal",
+            model: "m",
+            ownerUserId: "u1",
+            appearance: { color: "blue", eyes: "dot", adornment: "none" },
+            isPrimary: true,
+          });
+          await db.insert(schema.usageLines).values({
+            id: `ul_del_${i}`,
+            workspaceId: wsId,
+            userId: "u1",
+            runId,
+            source: "chat",
+            model: "m",
+            costMicros: 250_000,
+            at: oct,
+          });
+
+          const del = db.delete(schema.workspaces).where(eq(schema.workspaces.id, wsId));
+          const ins = db
+            .insert(schema.runs)
+            .values({
+              id: runId,
+              workspaceId: wsId,
+              agentId: agId,
+              status: "done",
+              model: "m",
+              costUsd: 0.25,
+              createdAt: oct,
+            })
+            .catch((err: unknown) => {
+              const code =
+                (err as { code?: string; cause?: { code?: string } })?.code ??
+                (err as { cause?: { code?: string } })?.cause?.code;
+              // Either committed before workspace deletion or rejected by FK 23503 (never 40P01 deadlock!).
+              expect(code).toBe("23503");
+            });
+          await Promise.all([del, ins]);
+          const remaining = await db
+            .select({ id: schema.workspaces.id })
+            .from(schema.workspaces)
+            .where(eq(schema.workspaces.id, wsId));
+          expect(remaining).toEqual([]);
+        }
       } finally {
         await opened.close();
       }

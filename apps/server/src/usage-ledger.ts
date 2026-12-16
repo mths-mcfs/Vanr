@@ -27,6 +27,7 @@ const {
   budgetCounters,
   runs,
   sectors,
+  workspaces,
 } = schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -314,6 +315,28 @@ function writeLockScopes(
 }
 
 /**
+ * Acquires Level 1 (`workspaces FOR KEY SHARE`) in `COLLATE "C"` order, matching FK checks on `runs` and
+ * `usage_lines` so `DELETE FROM workspaces` never deadlocks with ledger transactions.
+ */
+async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]) {
+  const ids = [...new Set(workspaceIds)].sort(compareUtf8);
+  for (const id of ids) {
+    await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, id)).for("key share");
+  }
+}
+
+/**
+ * Acquires Level 2 (`ws-ledger:<workspace_id>` advisory lock) in `COLLATE "C"` order, matching the `runs` and
+ * `usage_lines` statement triggers so multi-statement upserts, direct SQL writes, and ledger ops never deadlock.
+ */
+async function lockWorkspaceAdvisories(tx: Tx, workspaceIds: readonly string[]) {
+  const ids = [...new Set(workspaceIds)].sort(compareUtf8);
+  for (const id of ids) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`ws-ledger:${id}`}, 0))`);
+  }
+}
+
+/**
  * The sector's row, locked before any counter (`FOR NO KEY UPDATE`): the sector's reservations go one at a time
  * whatever month they count in, a delete (`FOR UPDATE`) waits for one in flight and then sees it open, and a pause
  * or a new cap committed first is what the reservation reads. A settle's line only takes `FOR KEY SHARE` on the row,
@@ -413,6 +436,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
       const estimate = estimateMicros(estimateUsd);
       const sectorId = oneSector(asked, given);
       return db.transaction(async (tx) => {
+        // Level 1: parent entity rows (workspaces FOR KEY SHARE, then sectors FOR NO KEY UPDATE).
+        await lockWorkspaces(tx, [workspaceId]);
         let scopes = asked;
         if (sectorId) {
           // The sector's cap is the one saved now, not the caller's copy: a cap lowered or set meanwhile holds.
@@ -433,8 +458,10 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
-        // Lock every distinct counter once in COLLATE "C" order, then check every requested scope (preserving tighter
-        // limits when a caller passes duplicate `(scope, period)` entries).
+        // Level 2: per-workspace ledger advisory lock before touching budget_counters.
+        await lockWorkspaceAdvisories(tx, [workspaceId]);
+        // Level 3: lock every distinct counter once in COLLATE "C" order, then check every requested scope
+        // (preserving tighter limits when a caller passes duplicate `(scope, period)` entries).
         const locked = new Map<string, number>();
         for (const scope of uniqueByKey(scopes, at)) {
           locked.set(counterKey(scope, at), await lockCounter(tx, workspaceId, scope, at));
@@ -508,6 +535,9 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
       const billableToWorkspace = out.some((l) => !platformEmbedding(l) && toMicros(l.costUsd) > 0);
       const scopes = writeLockScopes(reservation.scopes, call.workspaceId, sectorId, billableToWorkspace);
       return db.transaction(async (tx) => {
+        const wsIds = [reservation.workspaceId, call.workspaceId];
+        await lockWorkspaces(tx, wsIds);
+        await lockWorkspaceAdvisories(tx, wsIds);
         const [claimed] = await tx
           .update(usageReservations)
           .set({ status: "settled" })
@@ -537,6 +567,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
       const billableToWorkspace = out.some((l) => !platformEmbedding(l) && toMicros(l.costUsd) > 0);
       const scopes = writeLockScopes(capScopes, call.workspaceId, sectorId, billableToWorkspace);
       return db.transaction(async (tx) => {
+        await lockWorkspaces(tx, [call.workspaceId]);
+        await lockWorkspaceAdvisories(tx, [call.workspaceId]);
         await lockCounters(tx, call.workspaceId, scopes, call.at);
         const micros = await writeLines(tx, out, null, sectorId);
         await addSpent(tx, call.workspaceId, scopes, call.at, micros);

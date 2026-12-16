@@ -31,22 +31,59 @@ FROM "usage_lines"
 WHERE "sector_id" IS NOT NULL
 GROUP BY "workspace_id", "sector_id", to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM')
 ON CONFLICT ("scope", "period") DO UPDATE SET "spent_micros" = EXCLUDED."spent_micros";--> statement-breakpoint
-CREATE FUNCTION "runs_init_usage_line_count"() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION "runs_sync_usage_line_count"() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  r record;
 BEGIN
-  PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || NEW."id", 0));
-  SELECT count(*)::integer INTO NEW."usage_line_count"
-  FROM public."usage_lines" l
-  WHERE l."run_id" = NEW."id";
-  RETURN NEW;
+  FOR r IN
+    SELECT "workspace_id"
+    FROM new_rows
+    GROUP BY "workspace_id"
+    ORDER BY "workspace_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('ws-ledger:' || r."workspace_id", 0));
+  END LOOP;
+
+  FOR r IN
+    SELECT nr."id", count(ul."id")::integer AS "cnt"
+    FROM new_rows nr
+    LEFT JOIN public."usage_lines" ul ON ul."run_id" = nr."id"
+    GROUP BY nr."id", nr."usage_line_count"
+    HAVING nr."usage_line_count" <> count(ul."id")
+    ORDER BY nr."id" COLLATE "C" ASC
+  LOOP
+    UPDATE public."runs"
+    SET "usage_line_count" = r."cnt"
+    WHERE "id" = r."id" AND "usage_line_count" <> r."cnt";
+  END LOOP;
+
+  RETURN NULL;
 END
 $$;--> statement-breakpoint
-CREATE TRIGGER "runs_init_usage_line_count_trg"
-  BEFORE INSERT ON "runs"
-  FOR EACH ROW EXECUTE FUNCTION "runs_init_usage_line_count"();--> statement-breakpoint
+CREATE TRIGGER "z_runs_sync_usage_line_count_trg"
+  AFTER INSERT ON "runs"
+  REFERENCING NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION "runs_sync_usage_line_count"();--> statement-breakpoint
 CREATE FUNCTION "usage_lines_sync_counters_ins"() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   r record;
 BEGIN
+  FOR r IN
+    SELECT "workspace_id"
+    FROM (
+      SELECT "workspace_id" FROM new_rows
+      UNION ALL
+      SELECT rn."workspace_id"
+      FROM public."runs" rn
+      JOIN (SELECT DISTINCT "run_id" FROM new_rows WHERE "run_id" IS NOT NULL) nr
+        ON rn."id" = nr."run_id"
+    ) ws
+    GROUP BY "workspace_id"
+    ORDER BY "workspace_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('ws-ledger:' || r."workspace_id", 0));
+  END LOOP;
+
   FOR r IN
     SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
     FROM (
@@ -80,16 +117,16 @@ BEGIN
   END LOOP;
 
   FOR r IN
-    SELECT "run_id", count(*)::integer AS "delta"
+    SELECT "run_id"
     FROM new_rows
     WHERE "run_id" IS NOT NULL
     GROUP BY "run_id"
     ORDER BY "run_id" COLLATE "C" ASC
   LOOP
-    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
-    UPDATE public."runs"
-    SET "usage_line_count" = "usage_line_count" + r."delta"
-    WHERE "id" = r."run_id";
+    UPDATE public."runs" rn
+    SET "usage_line_count" = cnt."n"
+    FROM (SELECT count(*)::integer AS "n" FROM public."usage_lines" ul WHERE ul."run_id" = r."run_id") cnt
+    WHERE rn."id" = r."run_id" AND rn."usage_line_count" <> cnt."n";
   END LOOP;
 
   RETURN NULL;
@@ -104,6 +141,27 @@ DECLARE
   r record;
 BEGIN
   FOR r IN
+    SELECT "workspace_id"
+    FROM (
+      SELECT "workspace_id" FROM old_rows
+      UNION ALL
+      SELECT "workspace_id" FROM new_rows
+      UNION ALL
+      SELECT rn."workspace_id"
+      FROM public."runs" rn
+      JOIN (
+        SELECT "run_id" FROM old_rows WHERE "run_id" IS NOT NULL
+        UNION
+        SELECT "run_id" FROM new_rows WHERE "run_id" IS NOT NULL
+      ) ur ON rn."id" = ur."run_id"
+    ) ws
+    GROUP BY "workspace_id"
+    ORDER BY "workspace_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('ws-ledger:' || r."workspace_id", 0));
+  END LOOP;
+
+  FOR r IN
     SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
     FROM (
       SELECT
@@ -153,20 +211,19 @@ BEGIN
   END LOOP;
 
   FOR r IN
-    SELECT "run_id", sum("delta")::integer AS "delta"
+    SELECT "run_id"
     FROM (
-      SELECT "run_id", -1 AS "delta" FROM old_rows WHERE "run_id" IS NOT NULL
+      SELECT "run_id" FROM old_rows WHERE "run_id" IS NOT NULL
       UNION ALL
-      SELECT "run_id", 1 AS "delta" FROM new_rows WHERE "run_id" IS NOT NULL
+      SELECT "run_id" FROM new_rows WHERE "run_id" IS NOT NULL
     ) d
     GROUP BY "run_id"
-    HAVING sum("delta") <> 0
     ORDER BY "run_id" COLLATE "C" ASC
   LOOP
-    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
-    UPDATE public."runs"
-    SET "usage_line_count" = "usage_line_count" + r."delta"
-    WHERE "id" = r."run_id";
+    UPDATE public."runs" rn
+    SET "usage_line_count" = cnt."n"
+    FROM (SELECT count(*)::integer AS "n" FROM public."usage_lines" ul WHERE ul."run_id" = r."run_id") cnt
+    WHERE rn."id" = r."run_id" AND rn."usage_line_count" <> cnt."n";
   END LOOP;
 
   RETURN NULL;
@@ -181,6 +238,22 @@ DECLARE
   r record;
 BEGIN
   FOR r IN
+    SELECT "workspace_id"
+    FROM (
+      SELECT "workspace_id" FROM old_rows
+      UNION ALL
+      SELECT rn."workspace_id"
+      FROM public."runs" rn
+      JOIN (SELECT DISTINCT "run_id" FROM old_rows WHERE "run_id" IS NOT NULL) orw
+        ON rn."id" = orw."run_id"
+    ) ws
+    GROUP BY "workspace_id"
+    ORDER BY "workspace_id" COLLATE "C" ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('ws-ledger:' || r."workspace_id", 0));
+  END LOOP;
+
+  FOR r IN
     SELECT "scope", "period", min("workspace_id") AS "workspace_id", sum("delta")::bigint AS "delta"
     FROM (
       SELECT
@@ -213,16 +286,16 @@ BEGIN
   END LOOP;
 
   FOR r IN
-    SELECT "run_id", (-count(*))::integer AS "delta"
+    SELECT "run_id"
     FROM old_rows
     WHERE "run_id" IS NOT NULL
     GROUP BY "run_id"
     ORDER BY "run_id" COLLATE "C" ASC
   LOOP
-    PERFORM pg_advisory_xact_lock(hashtextextended('run-ul:' || r."run_id", 0));
-    UPDATE public."runs"
-    SET "usage_line_count" = "usage_line_count" + r."delta"
-    WHERE "id" = r."run_id";
+    UPDATE public."runs" rn
+    SET "usage_line_count" = cnt."n"
+    FROM (SELECT count(*)::integer AS "n" FROM public."usage_lines" ul WHERE ul."run_id" = r."run_id") cnt
+    WHERE rn."id" = r."run_id" AND rn."usage_line_count" <> cnt."n";
   END LOOP;
 
   RETURN NULL;
