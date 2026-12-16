@@ -44,6 +44,16 @@ import {
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
+import {
+  BaseEmbedPortal,
+  type BaseEmbedPortalEntry,
+  type BaseEmbedRef,
+  type BaseEmbedRegistry,
+  BasePickerDialog,
+  createBaseEmbedRenderer,
+  insertBaseEmbedBlock,
+  parseBaseEmbed,
+} from "./BaseEmbed.tsx";
 import { BlockMenu } from "./BlockMenu.tsx";
 import { BubbleMenu, type SelectionRect } from "./BubbleMenu.tsx";
 import {
@@ -120,6 +130,7 @@ export type EditorHandle = {
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
 
 type Props = {
+  workspaceId?: string;
   source: EditorSource;
   editable: boolean;
   /** The editor's accessible name. */
@@ -387,6 +398,41 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   }, []);
 
   const [edited, setEdited] = useState<readonly string[]>([]);
+  const [baseEmbeds, setBaseEmbeds] = useState<readonly BaseEmbedPortalEntry[]>([]);
+  const [basePicker, setBasePicker] = useState<{
+    mode: "insert" | "edit";
+    initial: BaseEmbedRef | null;
+    apply: (ref: BaseEmbedRef) => void;
+  } | null>(null);
+  const baseEmbedRegistry = useMemo<BaseEmbedRegistry>(
+    () => ({
+      upsert(entry) {
+        setBaseEmbeds((current) => {
+          const index = current.findIndex((each) => each.id === entry.id);
+          if (index === -1) return [...current, entry];
+          const prev = current[index];
+          if (
+            prev !== undefined &&
+            prev.host === entry.host &&
+            prev.source === entry.source &&
+            prev.editable === entry.editable &&
+            prev.updateRef === entry.updateRef
+          ) {
+            return current;
+          }
+          const next = [...current];
+          next[index] = entry;
+          return next;
+        });
+      },
+      remove(id) {
+        setBaseEmbeds((current) =>
+          current.some((each) => each.id === id) ? current.filter((each) => each.id !== id) : current,
+        );
+      },
+    }),
+    [],
+  );
 
   const showProposed = useCallback(() => {
     editorRef.current?.action((ctx) => {
@@ -523,6 +569,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             plain: words.current("code.plain"),
             diff: words.current("code.diff"),
             mermaid: words.current("code.mermaid"),
+            base: words.current("code.base"),
             copy: words.current("code.copy"),
             copied: words.current("code.copied"),
             copyFailed: words.current("code.copyFailed"),
@@ -536,6 +583,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             broken: words.current("diagram.broken"),
             outside: words.current("diagram.outside"),
           }),
+          extensions: {
+            base: createBaseEmbedRenderer({
+              text: () => ({
+                showSource: words.current("baseEmbed.showSource"),
+                hideSource: words.current("baseEmbed.hideSource"),
+              }),
+              registry: baseEmbedRegistry,
+              isEditable: () => editable.current,
+            }),
+          },
         }),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
@@ -581,13 +638,15 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       disposed = true;
       editorRef.current = null;
       blockProviderRef.current = null;
+      setBaseEmbeds([]);
+      setBasePicker(null);
       if (editor.status !== "Created") return;
       // The Yjs binding goes first: destroyed under it, the editor's state is gone while the binding
       // still answers the document's updates.
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showProvenance]);
+  }, [source, frame, showProposed, showProvenance, baseEmbedRegistry]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
@@ -602,6 +661,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       blockProviderRef.current?.hide();
       setBlockMenu(null);
       setTrigger(null);
+      setBasePicker(null);
     }
     setDismissedSelection(null);
     editorRef.current?.action((ctx) => {
@@ -918,6 +978,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       setTrigger(null);
       return;
     }
+    let openedPicker = false;
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       if (!editable.current || !view.editable) return;
@@ -925,7 +986,24 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
         if (open.from !== open.to) tr.delete(open.from, open.to);
         view.dispatch(tr);
-        item.item.run(ctx);
+        if (item.item.id === "base" && latest.current.workspaceId !== undefined) {
+          openedPicker = true;
+          setBasePicker({
+            mode: "insert",
+            initial: null,
+            apply: (nextRef) => {
+              if (!editable.current) return;
+              editorRef.current?.action((innerCtx) => {
+                const innerView = innerCtx.get(editorViewCtx);
+                if (!editable.current || !innerView.editable) return;
+                insertBaseEmbedBlock(innerView, nextRef);
+                innerView.focus();
+              });
+            },
+          });
+        } else {
+          item.item.run(ctx);
+        }
       } else {
         const title = item.kind === "page" ? item.page.title : item.title;
         // Two pages with this title: the link carries the folder.
@@ -939,7 +1017,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         view.dispatch(view.state.tr.replaceWith(open.from, open.to, wikiLinkNode.type(ctx).create({ raw })));
         if (item.kind === "create") latest.current.hooks.create(item.title);
       }
-      view.focus();
+      if (!openedPicker) view.focus();
     });
     setTrigger(null);
   };
@@ -1221,6 +1299,39 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       <div ref={root} className="wiki-editor__root" />
       {props.proposed.changes.map(({ key }) =>
         createPortal(props.renderChange(key, edited.includes(key)), frame(key), key),
+      )}
+      {baseEmbeds.map((entry) =>
+        createPortal(
+          <BaseEmbedPortal
+            workspaceId={props.workspaceId}
+            source={entry.source}
+            editable={props.editable && entry.editable}
+            onReconfigure={() => {
+              if (!editable.current) return;
+              const parsed = parseBaseEmbed(entry.source);
+              setBasePicker({
+                mode: "edit",
+                initial: parsed.ok ? parsed.ref : null,
+                apply: (nextRef) => {
+                  if (!editable.current) return;
+                  entry.updateRef(nextRef);
+                },
+              });
+            }}
+          />,
+          entry.host,
+          entry.id,
+        ),
+      )}
+      {props.editable && props.workspaceId !== undefined && basePicker !== null && (
+        <BasePickerDialog
+          workspaceId={props.workspaceId}
+          mode={basePicker.mode}
+          initial={basePicker.initial}
+          editable={props.editable}
+          onSelect={basePicker.apply}
+          onClose={() => setBasePicker(null)}
+        />
       )}
       {showBubble && selectionUi !== null && (
         <BubbleMenu

@@ -1323,6 +1323,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   // A new published text, while the live document is away, is a new read-only document.
                   key={source.kind}
                   ref={editor}
+                  workspaceId={workspaceId}
                   source={source}
                   editable={editable}
                   label={t("page.editor", { title: p.title })}
