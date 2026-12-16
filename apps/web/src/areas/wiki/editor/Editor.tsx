@@ -22,6 +22,7 @@ import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state"
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
+import { isApiError } from "@vanr/client";
 import type { WikiMentionCandidate, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
 import {
   configureWikiMarkdown,
@@ -30,9 +31,10 @@ import {
   wikiMarkdownPlugins,
   wikiMentionNode,
 } from "@vanr/engine/wiki/milkdown";
-import { Icon } from "@vanr/ui";
+import { Button, Callout, ConfirmDialog, Icon } from "@vanr/ui";
 import { GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
+  type ChangeEvent,
   forwardRef,
   type ReactNode,
   useCallback,
@@ -51,6 +53,7 @@ import {
   yXmlFragmentToProseMirrorRootNode,
 } from "y-prosemirror";
 import * as Y from "yjs";
+import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
 import { sameTocHeadings, type TocHeading } from "../page/PageToc.tsx";
@@ -123,6 +126,22 @@ import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./prove
 import { filterSlash, type SlashCategory, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
 import { toggles } from "./toggle.ts";
+import {
+  clearUploadAnchors,
+  inlineUploadPlugin,
+  insertUploadedAssets,
+  normalizeUploadFileName,
+  registerUploadAnchor,
+  releaseUploadAnchor,
+  resolveUploadedAsset,
+  resolveUploadScope,
+  type UploadDropRequest,
+  type UploadMode,
+  uploadAccessKey,
+  validateUploadFile,
+  type WikiFileUploader,
+  type WikiUploadAccess,
+} from "./upload.ts";
 
 export type LinkCandidate = PageSummaryCandidate;
 
@@ -161,6 +180,8 @@ export type EditorHandle = {
   insertText: (text: string) => boolean;
   /** Returns the current ProseMirror selection offsets and selected text, or null while unmounted. */
   readSelection: () => { from: number; to: number; text: string } | null;
+  /** Synchronously revokes write/upload permission and cancels in-flight uploads (e.g., on 4409/4403 lock). */
+  revokeWrite: () => void;
   /** Synchronously revokes editability (e.g. on collab close 4409/4403 before React re-renders). */
   lockEditing: () => void;
 };
@@ -168,6 +189,7 @@ export type EditorHandle = {
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
 
 type Props = {
+  /** Workspace ID for base embeds and inline image/attachment uploads. */
   workspaceId?: string;
   source: EditorSource;
   editable: boolean;
@@ -206,6 +228,14 @@ type Props = {
   commentHighlights?: CommentHighlights | null;
   /** Optional discrete per-block Human vs Agent provenance overlay. */
   provenance?: ProvenanceOverlay | null;
+  /** Page slug/ID used to drop in-flight uploads after navigation. */
+  pageId?: string;
+  /** Page ACL scope: channel pages send `channelId`; private pages ask for confirmation first. */
+  access?: WikiUploadAccess;
+  /** Uploads a file to the workspace Drive (`POST /files/files`). */
+  onUploadFile?: WikiFileUploader;
+  /** Re-reads current page ACL access from the server before uploading. */
+  onResolveAccess?: (signal?: AbortSignal) => Promise<WikiUploadAccess>;
   /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
   renderChange: (key: string, edited: boolean) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
@@ -469,6 +499,8 @@ function caret(user: { name?: string; color?: string; kind?: string }): HTMLElem
 
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref) {
   const t = useMessages("wiki");
+  const common = useMessages("common");
+  const describeError = useErrorMessage("wiki");
   const containerRef = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLDivElement>(null);
@@ -477,10 +509,19 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const bubbleRef = useRef<HTMLDivElement>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
   const keyboardMenuNavRef = useRef(false);
   const blockProviderRef = useRef<BlockProvider | null>(null);
   const draggedRef = useRef(false);
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
+  const pendingSlashAnchorRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const uploadEpochRef = useRef(0);
+  const activeUploadsRef = useRef(
+    new Set<{ controller: AbortController; expectedAccessKey: string | null }>(),
+  );
+  const writeRevokedRef = useRef(false);
   const editorRef = useRef<Milkdown | null>(null);
   const editable = useRef(props.editable);
   const canEditRef = useRef(props.editable);
@@ -494,6 +535,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       editable.current = false;
       editSessionGenRef.current += 1;
     } else {
+      writeRevokedRef.current = false;
       canEditRef.current = true;
       editable.current = true;
     }
@@ -502,6 +544,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   latest.current = props;
   const words = useRef(t);
   words.current = t;
+  const describeErrorRef = useRef(describeError);
+  describeErrorRef.current = describeError;
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState(0);
   const [mentionSearch, setMentionSearch] = useState<{
@@ -526,6 +570,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const resolveEpochRef = useRef(0);
   const [selectionUi, setSelectionUi] = useState<SelectionSnapshot | null>(null);
   const [dismissedSelection, setDismissedSelection] = useState<{ from: number; to: number } | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{
+    fileName: string;
+    current: number;
+    total: number;
+  } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingPrivateUpload, setPendingPrivateUpload] = useState<{
+    files: File[];
+    mode: UploadMode;
+    anchorId?: string;
+    workspaceId: string;
+    pageId: string | undefined;
+    startedPropAccessKey: string;
+  } | null>(null);
   const selectionUiRef = useRef<SelectionSnapshot | null>(null);
   selectionUiRef.current = selectionUi;
   const dismissedSelectionRef = useRef<{ from: number; to: number } | null>(null);
@@ -550,12 +609,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     () =>
       canEditRef.current &&
       editable.current &&
+      !writeRevokedRef.current &&
       !liveLockedRef.current &&
       (latest.current.canEditNow?.() ?? true),
     [],
   );
 
+  const cancelInFlightUploadsRef = useRef<() => void>(() => {});
+
   const lockEditingSync = useCallback(() => {
+    writeRevokedRef.current = true;
     canEditRef.current = false;
     editable.current = false;
     liveLockedRef.current = true;
@@ -563,6 +626,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     mentionSearchSeqRef.current += 1;
     latestTriggerRef.current = null;
     resolvedMentionQueryRef.current = null;
+    cancelInFlightUploadsRef.current();
     blockProviderRef.current?.hide();
     setBlockMenu(null);
     setTrigger(null);
@@ -819,6 +883,381 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
   }, []);
 
+  const canWriteSync = isEditableNow;
+
+  const releaseAnchorSafe = useCallback((anchorId: string | undefined) => {
+    if (anchorId === undefined) return;
+    editorRef.current?.action((ctx) => {
+      releaseUploadAnchor(ctx.get(editorViewCtx), anchorId);
+    });
+  }, []);
+
+  const cancelInFlightUploads = useCallback(() => {
+    uploadEpochRef.current += 1;
+    pendingSlashAnchorRef.current = null;
+    for (const activeUpload of activeUploadsRef.current) activeUpload.controller.abort();
+    activeUploadsRef.current.clear();
+    editorRef.current?.action((ctx) => {
+      clearUploadAnchors(ctx.get(editorViewCtx));
+    });
+    if (mountedRef.current) {
+      setUploadProgress(null);
+      setPendingPrivateUpload(null);
+      setDragActive(false);
+    }
+  }, []);
+  cancelInFlightUploadsRef.current = cancelInFlightUploads;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadEpochRef.current += 1;
+      for (const activeUpload of activeUploadsRef.current) activeUpload.controller.abort();
+      activeUploadsRef.current.clear();
+    };
+  }, []);
+
+  const runUpload = useCallback(
+    async (batch: {
+      files: readonly File[];
+      mode: UploadMode;
+      anchorId?: string;
+      channelId?: string;
+      expectedAccessKey: string;
+      startedPropAccessKey: string;
+      skipFirstAccessCheck: boolean;
+    }) => {
+      const { workspaceId, pageId, onUploadFile: uploader, source: startedSource } = latest.current;
+      if (!canWriteSync() || workspaceId === undefined || uploader === undefined) {
+        releaseAnchorSafe(batch.anchorId);
+        return;
+      }
+      if (batch.files.length === 0) {
+        releaseAnchorSafe(batch.anchorId);
+        return;
+      }
+
+      const epoch = uploadEpochRef.current;
+      const controller = new AbortController();
+      const entry = { controller, expectedAccessKey: batch.expectedAccessKey };
+      activeUploadsRef.current.add(entry);
+
+      const propAccessDrifted = () => {
+        const currentKey = uploadAccessKey(latest.current.access);
+        return currentKey !== batch.expectedAccessKey && currentKey !== batch.startedPropAccessKey;
+      };
+
+      const isStale = () =>
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        uploadEpochRef.current !== epoch ||
+        !canWriteSync() ||
+        latest.current.source !== startedSource ||
+        latest.current.workspaceId !== workspaceId ||
+        latest.current.pageId !== pageId ||
+        propAccessDrifted();
+
+      setUploadError(null);
+      const failedNames: string[] = [];
+      let skippedNames: string[] = [];
+      let lastFailureReason = "";
+      let accessCheckReason = "";
+      let scopeChangedRemaining: string[] = [];
+
+      try {
+        for (let i = 0; i < batch.files.length; i++) {
+          if (isStale()) {
+            if (propAccessDrifted()) {
+              scopeChangedRemaining = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+            }
+            break;
+          }
+          const file = batch.files[i];
+          if (file === undefined) continue;
+          const fileName = normalizeUploadFileName(file);
+          setUploadProgress({ fileName, current: i + 1, total: batch.files.length });
+
+          // Re-verify live server ACL access before each individual POST (and on confirmed private uploads).
+          const resolveAccess = latest.current.onResolveAccess;
+          if (resolveAccess !== undefined && (i > 0 || !batch.skipFirstAccessCheck)) {
+            let freshAccess: WikiUploadAccess;
+            try {
+              freshAccess = await resolveAccess(controller.signal);
+            } catch (error) {
+              if (isStale() || (isApiError(error) && error.code === "canceled")) break;
+              skippedNames = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+              accessCheckReason = isApiError(error)
+                ? describeErrorRef.current(error)
+                : words.current("upload.accessCheckFailed");
+              break;
+            }
+            if (isStale()) {
+              if (propAccessDrifted()) {
+                scopeChangedRemaining = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+              }
+              break;
+            }
+            if (uploadAccessKey(freshAccess) !== batch.expectedAccessKey) {
+              scopeChangedRemaining = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+              break;
+            }
+          }
+
+          let uploaded: Awaited<ReturnType<WikiFileUploader>>;
+          try {
+            uploaded = await uploader({
+              workspaceId,
+              file,
+              fileName,
+              channelId: batch.channelId,
+              signal: controller.signal,
+            });
+          } catch (error) {
+            if (isStale() || (isApiError(error) && error.code === "canceled")) {
+              if (propAccessDrifted()) {
+                scopeChangedRemaining = batch.files.slice(i).map((f) => normalizeUploadFileName(f));
+              }
+              break;
+            }
+            failedNames.push(fileName);
+            lastFailureReason = isApiError(error)
+              ? describeErrorRef.current(error)
+              : words.current("upload.failed");
+            continue;
+          }
+
+          if (isStale()) {
+            if (propAccessDrifted()) {
+              scopeChangedRemaining = batch.files.slice(i + 1).map((f) => normalizeUploadFileName(f));
+            }
+            break;
+          }
+
+          const asset = resolveUploadedAsset(workspaceId, uploaded, file, batch.mode);
+          if (asset === null) {
+            failedNames.push(fileName);
+            lastFailureReason = words.current("upload.invalidImage");
+            continue;
+          }
+
+          // Insert each completed file right away so a later failure in the batch never drops it.
+          editorRef.current?.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            if (isStale() || !view.editable) return;
+            insertUploadedAssets(
+              view,
+              [asset],
+              batch.anchorId !== undefined ? { anchorId: batch.anchorId } : undefined,
+            );
+          });
+        }
+
+        if (mountedRef.current && uploadEpochRef.current === epoch) {
+          const alertParts: string[] = [];
+          const failedAndSkipped = [...failedNames, ...skippedNames];
+          if (failedAndSkipped.length > 0) {
+            const reason =
+              (skippedNames.length > 0 ? accessCheckReason : lastFailureReason) ||
+              lastFailureReason ||
+              accessCheckReason ||
+              words.current(skippedNames.length > 0 ? "upload.accessCheckFailed" : "upload.failed");
+            alertParts.push(
+              words.current("upload.failedFiles", { files: failedAndSkipped.join(", "), reason }),
+            );
+          }
+          if (scopeChangedRemaining.length > 0) {
+            alertParts.push(
+              words.current("upload.scopeChanged", { files: scopeChangedRemaining.join(", ") }),
+            );
+          }
+          if (alertParts.length > 0) {
+            setUploadError(alertParts.join(" "));
+          }
+        }
+      } finally {
+        releaseAnchorSafe(batch.anchorId);
+        activeUploadsRef.current.delete(entry);
+        if (activeUploadsRef.current.size === 0 && mountedRef.current) {
+          setUploadProgress(null);
+        }
+      }
+    },
+    [canWriteSync, releaseAnchorSafe],
+  );
+
+  const queueUpload = useCallback(
+    (request: UploadDropRequest) => {
+      const { workspaceId, pageId, onUploadFile: uploader, source: startedSource } = latest.current;
+      if (!canWriteSync() || workspaceId === undefined || uploader === undefined) {
+        releaseAnchorSafe(request.anchorId);
+        return;
+      }
+      if (request.files.length === 0) {
+        releaseAnchorSafe(request.anchorId);
+        return;
+      }
+
+      for (const file of request.files) {
+        const validation = validateUploadFile(file, request.mode);
+        if (validation !== null) {
+          releaseAnchorSafe(request.anchorId);
+          setUploadError(
+            words.current(validation === "tooLarge" ? "upload.tooLarge" : "upload.invalidImage"),
+          );
+          return;
+        }
+      }
+
+      // Ensure we always have a tracked ProseMirror anchor (even when file input changes directly).
+      let anchorId = request.anchorId;
+      if (anchorId === undefined) {
+        editorRef.current?.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          if (view.editable && canWriteSync()) {
+            anchorId = registerUploadAnchor(view, view.state.selection.from);
+          }
+        });
+      }
+
+      setUploadError(null);
+      const startedPropAccessKey = uploadAccessKey(latest.current.access);
+      const resolveAccess = latest.current.onResolveAccess;
+
+      const proceedWithAccess = (access: WikiUploadAccess, verifiedFresh: boolean) => {
+        if (!canWriteSync()) {
+          releaseAnchorSafe(anchorId);
+          return;
+        }
+        const scope = resolveUploadScope(access);
+        if (scope.requiresPrivateConfirm) {
+          setPendingPrivateUpload({
+            files: [...request.files],
+            mode: request.mode,
+            ...(anchorId !== undefined && { anchorId }),
+            workspaceId,
+            pageId,
+            startedPropAccessKey,
+          });
+          return;
+        }
+        void runUpload({
+          files: [...request.files],
+          mode: request.mode,
+          ...(anchorId !== undefined && { anchorId }),
+          ...(scope.channelId !== undefined && { channelId: scope.channelId }),
+          expectedAccessKey: uploadAccessKey(access),
+          startedPropAccessKey,
+          skipFirstAccessCheck: verifiedFresh,
+        });
+      };
+
+      if (resolveAccess === undefined) {
+        proceedWithAccess(latest.current.access, false);
+        return;
+      }
+
+      const epoch = uploadEpochRef.current;
+      const controller = new AbortController();
+      const entry = { controller, expectedAccessKey: null };
+      activeUploadsRef.current.add(entry);
+      const isPreflightStale = () =>
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        uploadEpochRef.current !== epoch ||
+        !canWriteSync() ||
+        latest.current.source !== startedSource ||
+        latest.current.workspaceId !== workspaceId ||
+        latest.current.pageId !== pageId;
+
+      void resolveAccess(controller.signal).then(
+        (freshAccess) => {
+          activeUploadsRef.current.delete(entry);
+          if (isPreflightStale()) {
+            releaseAnchorSafe(anchorId);
+            return;
+          }
+          proceedWithAccess(freshAccess, true);
+        },
+        (error) => {
+          activeUploadsRef.current.delete(entry);
+          releaseAnchorSafe(anchorId);
+          if (isPreflightStale() || (isApiError(error) && error.code === "canceled")) return;
+          const reason =
+            (isApiError(error)
+              ? describeErrorRef.current(error)
+              : words.current("upload.accessCheckFailed")) || words.current("upload.accessCheckFailed");
+          const unattempted = request.files.map((f) => normalizeUploadFileName(f));
+          setUploadError(words.current("upload.failedFiles", { files: unattempted.join(", "), reason }));
+        },
+      );
+    },
+    [canWriteSync, releaseAnchorSafe, runUpload],
+  );
+
+  const queueUploadRef = useRef(queueUpload);
+  queueUploadRef.current = queueUpload;
+
+  const confirmPrivateUpload = useCallback(() => {
+    if (pendingPrivateUpload === null) return;
+    const batch = pendingPrivateUpload;
+    setPendingPrivateUpload(null);
+    const currentAccessKey = uploadAccessKey(latest.current.access);
+    const propDriftedAwayFromPrivate =
+      currentAccessKey !== "private" && currentAccessKey !== batch.startedPropAccessKey;
+    if (
+      !canWriteSync() ||
+      latest.current.workspaceId !== batch.workspaceId ||
+      latest.current.pageId !== batch.pageId ||
+      propDriftedAwayFromPrivate
+    ) {
+      releaseAnchorSafe(batch.anchorId);
+      if (propDriftedAwayFromPrivate && mountedRef.current) {
+        setUploadError(
+          words.current("upload.scopeChanged", {
+            files: batch.files.map((f) => normalizeUploadFileName(f)).join(", "),
+          }),
+        );
+      }
+      return;
+    }
+    void runUpload({
+      files: batch.files,
+      mode: batch.mode,
+      ...(batch.anchorId !== undefined && { anchorId: batch.anchorId }),
+      expectedAccessKey: "private",
+      startedPropAccessKey: batch.startedPropAccessKey,
+      skipFirstAccessCheck: false,
+    });
+  }, [canWriteSync, pendingPrivateUpload, releaseAnchorSafe, runUpload]);
+
+  const openFilePicker = useCallback(
+    (kind: "image" | "attachment") => {
+      if (
+        !canWriteSync() ||
+        latest.current.workspaceId === undefined ||
+        latest.current.onUploadFile === undefined
+      ) {
+        return;
+      }
+      const input = kind === "image" ? imageInputRef.current : attachmentInputRef.current;
+      input?.click();
+    },
+    [canWriteSync],
+  );
+
+  const handleFileInputChange = (mode: "image" | "attachment") => (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = "";
+    const anchorId = pendingSlashAnchorRef.current ?? undefined;
+    pendingSlashAnchorRef.current = null;
+    if (files.length === 0 || !canWriteSync()) {
+      releaseAnchorSafe(anchorId);
+      return;
+    }
+    queueUpload({ files, mode, ...(anchorId !== undefined && { anchorId }) });
+  };
+
   const source = props.source;
   // The editor is made once per document; everything else reaches it through the refs, since making it
   // again would lose the cursor and the undo history.
@@ -837,6 +1276,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         return;
       }
       if (latest.current.editable) {
+        writeRevokedRef.current = false;
         canEditRef.current = true;
         editable.current = true;
       }
@@ -915,6 +1355,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       })
       // First, so an open menu has the arrows before a table moves the cursor with them.
       .use(triggerPlugin(hooks))
+      .use(
+        inlineUploadPlugin({
+          canUpload: () =>
+            canWriteSync() &&
+            latest.current.workspaceId !== undefined &&
+            latest.current.onUploadFile !== undefined,
+          onFiles: (request) => queueUploadRef.current(request),
+          onDragActive: (activeDrag) => setDragActive(activeDrag),
+        }),
+      )
       .use(wikiMarkdownPlugins)
       .use(clipboard)
       .use(cursor)
@@ -1044,6 +1494,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
     return () => {
       disposed = true;
+      cancelInFlightUploads();
       unsubscribeReadOnly?.();
       editSessionGenRef.current += 1;
       if (provider && typeof provider.off === "function") {
@@ -1068,7 +1519,34 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     baseEmbedRegistry,
     isEditableNow,
     lockEditingSync,
+    cancelInFlightUploads,
+    canWriteSync,
   ]);
+
+  // Cancel any in-flight uploads or pending private confirmation if the page identity changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: page identity changes abort stale uploads.
+  useEffect(() => {
+    cancelInFlightUploads();
+    setUploadError(null);
+  }, [props.workspaceId, props.pageId, cancelInFlightUploads]);
+
+  // Discard a pending private confirmation and abort mismatched uploads if page ACL scope changes.
+  const currentAccessKey = uploadAccessKey(props.access);
+  useEffect(() => {
+    setPendingPrivateUpload((current) => {
+      if (current === null) return null;
+      if (currentAccessKey !== "private" && currentAccessKey !== current.startedPropAccessKey) {
+        releaseAnchorSafe(current.anchorId);
+        return null;
+      }
+      return current;
+    });
+    for (const entry of activeUploadsRef.current) {
+      if (entry.expectedAccessKey !== null && entry.expectedAccessKey !== currentAccessKey) {
+        entry.controller.abort();
+      }
+    }
+  }, [currentAccessKey, releaseAnchorSafe]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
@@ -1081,9 +1559,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the label is read through `latest`; a new one asks the view to apply it.
   useEffect(() => {
-    editable.current = props.editable;
-    if (!props.editable) {
+    const effectiveEditable = props.editable && isEditableNow();
+    if (!effectiveEditable) {
       canEditRef.current = false;
+      editable.current = false;
+      cancelInFlightUploads();
       blockProviderRef.current?.hide();
       setBlockMenu(null);
       setTrigger(null);
@@ -1093,7 +1573,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     editorRef.current?.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       view.setProps({});
-      if (!props.editable) {
+      if (!effectiveEditable) {
         const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
         const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
         const hasPending = (pendingSubpageKey.getState(view.state) ?? null) !== null;
@@ -1109,7 +1589,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }
       }
     });
-  }, [props.editable, props.label]);
+  }, [props.editable, props.label, cancelInFlightUploads]);
 
   // Close an open Change-view dialog automatically if another peer removes the block, changes its
   // language, or edits its JSON source while the dialog is open.
@@ -1501,6 +1981,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       });
       return current;
     },
+    revokeWrite() {
+      lockEditingSync();
+    },
     lockEditing() {
       lockEditingSync();
     },
@@ -1594,10 +2077,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       if (!isEditableNow() || !view.editable) return;
+      const isUpload = item.item.id === "image" || item.item.id === "attachment";
       const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
       if (open.from !== open.to) tr.delete(open.from, open.to);
       view.dispatch(tr);
-      if (item.item.id === "base" && latest.current.workspaceId !== undefined) {
+      if (isUpload) {
+        releaseAnchorSafe(pendingSlashAnchorRef.current ?? undefined);
+        pendingSlashAnchorRef.current = registerUploadAnchor(view, view.state.selection.from);
+        item.item.run(ctx, { pickUpload: openFilePicker });
+        openedPicker = true;
+      } else if (item.item.id === "base" && latest.current.workspaceId !== undefined) {
         const captured = captureBaseInsertTarget(view);
         if (captured === null) return;
         view.dispatch(view.state.tr.setMeta(baseInsertTargetKey, captured));
@@ -2088,204 +2577,277 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
   }
 
+  const privateDialogValid =
+    pendingPrivateUpload !== null &&
+    props.editable &&
+    !writeRevokedRef.current &&
+    !liveLockedRef.current &&
+    pendingPrivateUpload.workspaceId === props.workspaceId &&
+    pendingPrivateUpload.pageId === props.pageId &&
+    (currentAccessKey === "private" || currentAccessKey === pendingPrivateUpload.startedPropAccessKey);
+
   const previewPage =
     linkPreview !== null && trigger === null && blockMenu === null
       ? props.pages.find((page) => page.slug === linkPreview.slug)
       : undefined;
 
   return (
-    <div
-      ref={containerRef}
-      className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}
-    >
-      <div ref={handle} className="wiki-editor__handle" hidden={!props.editable}>
-        {props.editable && (
-          <>
-            <button
-              ref={addButtonRef}
-              type="button"
-              className="wiki-editor__add"
-              aria-label={t("block.add")}
-              title={t("block.add")}
-              draggable={false}
-              onClick={handleAddBlock}
-            >
-              <Icon icon={Plus} />
-            </button>
-            <button
-              ref={gripButtonRef}
-              type="button"
-              className="wiki-editor__grip"
-              aria-label={t("block.menu")}
-              title={t("block.menu")}
-              aria-haspopup="menu"
-              aria-expanded={blockMenu !== null}
-              onClick={handleGripClick}
-            >
-              <Icon icon={GripVertical} />
-            </button>
-          </>
+    <div className="wiki-editor-shell">
+      <div className="wiki-editor__upload-bar">
+        <input
+          ref={imageInputRef}
+          type="file"
+          hidden
+          accept="image/*"
+          aria-label={t("upload.pickImage")}
+          data-testid="wiki-upload-image"
+          onChange={handleFileInputChange("image")}
+        />
+        <input
+          ref={attachmentInputRef}
+          type="file"
+          hidden
+          aria-label={t("upload.pickAttachment")}
+          data-testid="wiki-upload-attachment"
+          onChange={handleFileInputChange("attachment")}
+        />
+        {uploadProgress !== null && (
+          <div className="wiki-upload__status" role="status" aria-live="polite">
+            {uploadProgress.total > 1
+              ? t("upload.uploadingMany", {
+                  current: uploadProgress.current,
+                  total: uploadProgress.total,
+                  name: uploadProgress.fileName,
+                })
+              : t("upload.uploading", { name: uploadProgress.fileName })}
+          </div>
+        )}
+        {uploadError !== null && (
+          <Callout
+            tone="danger"
+            role="alert"
+            className="wiki-upload__error"
+            actions={
+              <Button size="sm" variant="quiet" onClick={() => setUploadError(null)}>
+                {t("upload.dismiss")}
+              </Button>
+            }
+          >
+            {uploadError}
+          </Callout>
         )}
       </div>
-      <div ref={root} className="wiki-editor__root" />
-      {props.proposed.changes.map(({ key }) =>
-        createPortal(props.renderChange(key, edited.includes(key)), frame(key), key),
-      )}
-      {baseEmbeds.map((entry) =>
-        createPortal(
-          <BaseEmbedPortal
+      <div
+        ref={containerRef}
+        className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}
+        data-drop-active={props.editable && dragActive ? "true" : undefined}
+      >
+        <div ref={handle} className="wiki-editor__handle" hidden={!props.editable}>
+          {props.editable && (
+            <>
+              <button
+                ref={addButtonRef}
+                type="button"
+                className="wiki-editor__add"
+                aria-label={t("block.add")}
+                title={t("block.add")}
+                draggable={false}
+                onClick={handleAddBlock}
+              >
+                <Icon icon={Plus} />
+              </button>
+              <button
+                ref={gripButtonRef}
+                type="button"
+                className="wiki-editor__grip"
+                aria-label={t("block.menu")}
+                title={t("block.menu")}
+                aria-haspopup="menu"
+                aria-expanded={blockMenu !== null}
+                onClick={handleGripClick}
+              >
+                <Icon icon={GripVertical} />
+              </button>
+            </>
+          )}
+        </div>
+        <div ref={root} className="wiki-editor__root" />
+        {props.proposed.changes.map(({ key }) =>
+          createPortal(props.renderChange(key, edited.includes(key)), frame(key), key),
+        )}
+        {baseEmbeds.map((entry) =>
+          createPortal(
+            <BaseEmbedPortal
+              workspaceId={props.workspaceId}
+              source={entry.source}
+              editable={props.editable && entry.editable}
+              onReconfigure={() => {
+                if (!isEditableNow()) return;
+                const expectedSource = entry.source;
+                const parsed = parseBaseEmbed(expectedSource);
+                setBasePicker({
+                  mode: "edit",
+                  entryId: entry.id,
+                  expectedSource,
+                  initial: parsed.ok ? parsed.ref : null,
+                  apply: (nextRef) => {
+                    if (!isEditableNow()) return;
+                    entry.updateRef(nextRef, expectedSource);
+                  },
+                });
+              }}
+            />,
+            entry.host,
+            entry.id,
+          ),
+        )}
+        {props.editable && props.workspaceId !== undefined && basePicker !== null && (
+          <BasePickerDialog
             workspaceId={props.workspaceId}
-            source={entry.source}
-            editable={props.editable && entry.editable}
-            onReconfigure={() => {
-              if (!isEditableNow()) return;
-              const expectedSource = entry.source;
-              const parsed = parseBaseEmbed(expectedSource);
-              setBasePicker({
-                mode: "edit",
-                entryId: entry.id,
-                expectedSource,
-                initial: parsed.ok ? parsed.ref : null,
-                apply: (nextRef) => {
-                  if (!isEditableNow()) return;
-                  entry.updateRef(nextRef, expectedSource);
-                },
+            mode={basePicker.mode}
+            initial={basePicker.initial}
+            editable={props.editable && !liveLockedRef.current && !writeRevokedRef.current}
+            onSelect={basePicker.apply}
+            onClose={() => {
+              setBasePicker(null);
+              editorRef.current?.action((ctx) => {
+                const view = ctx.get(editorViewCtx);
+                if ((baseInsertTargetKey.getState(view.state) ?? null) !== null) {
+                  view.dispatch(view.state.tr.setMeta(baseInsertTargetKey, null));
+                }
               });
             }}
-          />,
-          entry.host,
-          entry.id,
-        ),
-      )}
-      {props.editable && props.workspaceId !== undefined && basePicker !== null && (
-        <BasePickerDialog
-          workspaceId={props.workspaceId}
-          mode={basePicker.mode}
-          initial={basePicker.initial}
-          editable={props.editable && !liveLockedRef.current}
-          onSelect={basePicker.apply}
-          onClose={() => {
-            setBasePicker(null);
-            editorRef.current?.action((ctx) => {
-              const view = ctx.get(editorViewCtx);
-              if ((baseInsertTargetKey.getState(view.state) ?? null) !== null) {
-                view.dispatch(view.state.tr.setMeta(baseInsertTargetKey, null));
-              }
-            });
-          }}
-        />
-      )}
-      {showBubble && selectionUi !== null && (
-        <BubbleMenu
-          editable={props.editable}
-          selection={selectionUi.format}
-          anchorRect={selectionUi.rect}
-          containerRef={containerRef}
-          bubbleRef={bubbleRef}
-          canComment={selectionUi.picked !== null && props.onComment !== undefined}
-          onToggleMark={handleToggleMark}
-          onApplyLink={handleApplyLink}
-          onRemoveLink={handleRemoveLink}
-          onTurnInto={handleBubbleTurnInto}
-          onComment={
-            selectionUi.picked !== null && props.onComment !== undefined
-              ? () => {
-                  const picked = selectionUi.picked;
-                  if (picked === null) return;
-                  setDismissedSelection({ from: selectionUi.format.from, to: selectionUi.format.to });
-                  latest.current.onComment?.(picked);
-                }
-              : undefined
-          }
-          onDismiss={dismissBubble}
-        />
-      )}
-      {props.editable && blockMenu !== null && (
-        <BlockMenu
-          target={blockMenu.target}
-          anchor={blockMenu.anchor}
-          containerRef={containerRef}
-          menuRef={blockMenuRef}
-          onTurnInto={runBlockTurnInto}
-          onDuplicate={runBlockDuplicate}
-          onMove={runBlockMove}
-          onDelete={runBlockDelete}
-          onClose={closeBlockMenu}
-        />
-      )}
-      {props.editable && trigger?.kind === "slash" && slashAt !== null && (
-        <div
-          ref={menuRef}
-          className="wiki-menu"
-          role="listbox"
-          aria-label={t(trigger.place === "text" ? "slash.label" : "slash.table.label")}
-          style={slashAt}
-        >
-          {(() => {
-            let lastCategory: SlashCategory | null = null;
-            const showCategories = trigger.place === "text";
-            return slashItems.map((item, index) => {
-              const categoryHeading =
-                showCategories && item.item.category !== lastCategory ? item.item.category : null;
-              lastCategory = item.item.category;
-              const descId = `wiki-slash-desc-${item.item.id}`;
-              return (
-                <div key={`slash:${item.item.id}`} className="wiki-menu__entry" role="presentation">
-                  {categoryHeading !== null && (
-                    <div className="wiki-menu__group" role="presentation">
-                      {t(`slash.group.${categoryHeading}`)}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={index === active}
-                    aria-label={item.label}
-                    aria-describedby={descId}
-                    className="wiki-menu__item"
-                    onMouseDown={(event) => {
-                      event.preventDefault();
-                      pickSlash(item);
-                    }}
-                    onMouseEnter={() => setActive(index)}
-                  >
-                    <Icon icon={item.icon} />
-                    <span className="wiki-menu__text">
-                      <span className="wiki-menu__title">{item.label}</span>
-                      <span id={descId} className="wiki-menu__desc">
-                        {item.description}
+          />
+        )}
+        {showBubble && selectionUi !== null && (
+          <BubbleMenu
+            editable={props.editable}
+            selection={selectionUi.format}
+            anchorRect={selectionUi.rect}
+            containerRef={containerRef}
+            bubbleRef={bubbleRef}
+            canComment={selectionUi.picked !== null && props.onComment !== undefined}
+            onToggleMark={handleToggleMark}
+            onApplyLink={handleApplyLink}
+            onRemoveLink={handleRemoveLink}
+            onTurnInto={handleBubbleTurnInto}
+            onComment={
+              selectionUi.picked !== null && props.onComment !== undefined
+                ? () => {
+                    const picked = selectionUi.picked;
+                    if (picked === null) return;
+                    setDismissedSelection({ from: selectionUi.format.from, to: selectionUi.format.to });
+                    latest.current.onComment?.(picked);
+                  }
+                : undefined
+            }
+            onDismiss={dismissBubble}
+          />
+        )}
+        {props.editable && blockMenu !== null && (
+          <BlockMenu
+            target={blockMenu.target}
+            anchor={blockMenu.anchor}
+            containerRef={containerRef}
+            menuRef={blockMenuRef}
+            onTurnInto={runBlockTurnInto}
+            onDuplicate={runBlockDuplicate}
+            onMove={runBlockMove}
+            onDelete={runBlockDelete}
+            onClose={closeBlockMenu}
+          />
+        )}
+        {props.editable && trigger?.kind === "slash" && slashAt !== null && (
+          <div
+            ref={menuRef}
+            className="wiki-menu"
+            role="listbox"
+            aria-label={t(trigger.place === "text" ? "slash.label" : "slash.table.label")}
+            style={slashAt}
+          >
+            {(() => {
+              let lastCategory: SlashCategory | null = null;
+              const showCategories = trigger.place === "text";
+              return slashItems.map((item, index) => {
+                const categoryHeading =
+                  showCategories && item.item.category !== lastCategory ? item.item.category : null;
+                lastCategory = item.item.category;
+                const descId = `wiki-slash-desc-${item.item.id}`;
+                return (
+                  <div key={`slash:${item.item.id}`} className="wiki-menu__entry" role="presentation">
+                    {categoryHeading !== null && (
+                      <div className="wiki-menu__group" role="presentation">
+                        {t(`slash.group.${categoryHeading}`)}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={index === active}
+                      aria-label={item.label}
+                      aria-describedby={descId}
+                      className="wiki-menu__item"
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        pickSlash(item);
+                      }}
+                      onMouseEnter={() => setActive(index)}
+                    >
+                      <Icon icon={item.icon} />
+                      <span className="wiki-menu__text">
+                        <span className="wiki-menu__title">{item.label}</span>
+                        <span id={descId} className="wiki-menu__desc">
+                          {item.description}
+                        </span>
                       </span>
-                    </span>
-                  </button>
-                </div>
-              );
+                    </button>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        )}
+        {props.editable && trigger !== null && trigger.kind !== "slash" && mentionAnchor !== null && (
+          <MentionMenu
+            mode={trigger.kind}
+            items={mentionItems}
+            active={active}
+            loading={mentionPending}
+            creating={creatingSubpage}
+            anchor={mentionAnchor}
+            containerRef={containerRef}
+            menuRef={menuRef}
+            onActiveChange={setActive}
+            onSelect={pickMention}
+          />
+        )}
+        {linkPreview !== null && previewPage !== undefined && (
+          <LinkPreview
+            page={previewPage}
+            pages={props.pages}
+            anchorRect={linkPreview.anchorRect}
+            containerRef={containerRef}
+            onClose={() => setLinkPreview(null)}
+          />
+        )}
+      </div>
+      <ConfirmDialog
+        open={privateDialogValid}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingPrivateUpload((current) => {
+              if (current !== null) releaseAnchorSafe(current.anchorId);
+              return null;
             });
-          })()}
-        </div>
-      )}
-      {props.editable && trigger !== null && trigger.kind !== "slash" && mentionAnchor !== null && (
-        <MentionMenu
-          mode={trigger.kind}
-          items={mentionItems}
-          active={active}
-          loading={mentionPending}
-          creating={creatingSubpage}
-          anchor={mentionAnchor}
-          containerRef={containerRef}
-          menuRef={menuRef}
-          onActiveChange={setActive}
-          onSelect={pickMention}
-        />
-      )}
-      {linkPreview !== null && previewPage !== undefined && (
-        <LinkPreview
-          page={previewPage}
-          pages={props.pages}
-          anchorRect={linkPreview.anchorRect}
-          containerRef={containerRef}
-          onClose={() => setLinkPreview(null)}
-        />
-      )}
+          }
+        }}
+        title={t("upload.privateTitle")}
+        description={t("upload.privateBody")}
+        confirmLabel={t("upload.privateConfirm")}
+        cancelLabel={common("action.cancel")}
+        onConfirm={confirmPrivateUpload}
+        returnFocus={focusEditor}
+      />
     </div>
   );
 });
