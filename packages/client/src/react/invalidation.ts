@@ -245,10 +245,11 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     ],
   },
   "debate.suggestion_updated": { keys: (_p, ctx) => messagesIn(ctx) },
-  "issue.created": { keys: (_p, ctx) => [ws(ctx)("listIssues")] },
+  "issue.created": { keys: (_p, ctx) => [ws(ctx)("listIssues"), ws(ctx)("listProjects")] },
   "issue.updated": {
     keys: (p, ctx) => [
       ws(ctx)("listIssues"),
+      ws(ctx)("listProjects"),
       ws(ctx)("getIssueBySeq"),
       ws(ctx)("getIssueActivity", { issueId: p.issueId }),
       ws(ctx)("listIssueSessions", { issueId: p.issueId }),
@@ -256,6 +257,22 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     ],
   },
   "issue_column.list_updated": { keys: (_p, ctx) => [ws(ctx)("listIssueColumns")] },
+  "project.updated": {
+    keys: (p, ctx) => [
+      ws(ctx)("listProjects"),
+      ws(ctx)("getProject", { projectId: p.projectId }),
+      ws(ctx)("listProjectStatuses", { projectId: p.projectId }),
+      ws(ctx)("listProjectMembers", { projectId: p.projectId }),
+    ],
+  },
+  "project.deleted": {
+    keys: (p, ctx) => [
+      ws(ctx)("listProjects"),
+      ws(ctx)("getProject", { projectId: p.projectId }),
+      ws(ctx)("listProjectStatuses", { projectId: p.projectId }),
+      ws(ctx)("listProjectMembers", { projectId: p.projectId }),
+    ],
+  },
   "calendar_event.saved": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
   "calendar_event.removed": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },
   "calendar_proposal.list_updated": { keys: (_p, ctx) => [ws(ctx)("getCalendar")] },

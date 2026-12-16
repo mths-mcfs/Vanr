@@ -187,6 +187,31 @@ describe("invalidation table", () => {
     } as const;
     expect(keysForEvent(event, "w")).toEqual([]);
   });
+
+  test("project and issue events invalidate project queries inside the event's workspace", () => {
+    for (const type of ["project.updated", "project.deleted"] as const) {
+      const keys = keysForEvent(
+        { type, payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
+        "w",
+      ).map((k) => [k.method, k.args]);
+      expect(keys).toEqual([
+        ["listProjects", { workspaceId: "w" }],
+        ["getProject", { workspaceId: "w", projectId: "prj_1" }],
+        ["listProjectStatuses", { workspaceId: "w", projectId: "prj_1" }],
+        ["listProjectMembers", { workspaceId: "w", projectId: "prj_1" }],
+      ]);
+    }
+    const createdKeys = keysForEvent(
+      { type: "issue.created", payload: { issueId: "iss_1", number: 1 }, scope: { kind: "workspace" } },
+      "w",
+    ).map((k) => k.method);
+    expect(createdKeys).toContain("listProjects");
+    const updatedKeys = keysForEvent(
+      { type: "issue.updated", payload: { issueId: "iss_1" }, scope: { kind: "workspace" } },
+      "w",
+    ).map((k) => k.method);
+    expect(updatedKeys).toContain("listProjects");
+  });
 });
 
 describe("incremental message cache patching", () => {

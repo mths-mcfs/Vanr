@@ -113,4 +113,75 @@ describe("fake server", () => {
     server.signIn("user_ada");
     expect(await api.listMessageReactions(args)).toEqual([]);
   });
+
+  test("projects, members and custom statuses work end-to-end against the fake server", async () => {
+    const { api, workspaceId, server } = setup();
+    const initial = await api.listProjects({ workspaceId });
+    expect(initial.map((p) => p.name)).toEqual(["Harbor firmware", "Board roadmap"]);
+    expect(initial[0]?.statuses).toHaveLength(5);
+
+    // Sam (member) sees only the workspace project, not the private project
+    server.signIn("user_sam");
+    expect((await api.listProjects({ workspaceId })).map((p) => p.name)).toEqual(["Harbor firmware"]);
+    const hidden = await api.getProject({ workspaceId, projectId: "prj_board" }).catch((e) => e);
+    expect(hidden).toMatchObject({ status: 404, code: "not_found" });
+
+    // Ada creates a private project, adds Sam (defaults to editor), manages statuses, and protects last manager
+    server.signIn("user_ada");
+    const created = await api.createProject({
+      workspaceId,
+      body: { name: "Sensor R&D", visibility: "private", color: "teal" },
+    });
+    expect(created.visibility).toBe("private");
+    expect(created.statuses).toHaveLength(5);
+
+    const added = await api.addProjectMember({
+      workspaceId,
+      projectId: created.id,
+      body: { userId: "user_sam" },
+    });
+    expect(added.role).toBe("editor");
+    expect(added.name).toBe("Sam Rivera");
+
+    const updatedMember = await api.updateProjectMember({
+      workspaceId,
+      projectId: created.id,
+      userId: "user_sam",
+      body: { role: "viewer" },
+    });
+    expect(updatedMember.role).toBe("viewer");
+
+    const lastMgr = await api
+      .removeProjectMember({ workspaceId, projectId: created.id, userId: "user_ada" })
+      .catch((e) => e);
+    expect(lastMgr).toMatchObject({ status: 409, code: "project.last_manager" });
+
+    const withQa = await api.createProjectStatus({
+      workspaceId,
+      projectId: created.id,
+      body: { name: "QA", stage: "reviewing", color: "violet" },
+    });
+    expect(withQa).toHaveLength(6);
+    const qa = withQa.find((st) => st.name === "QA");
+    if (!qa) throw new Error("Expected QA status");
+    const renamed = await api.updateProjectStatus({
+      workspaceId,
+      projectId: created.id,
+      statusId: qa.id,
+      body: { name: "Verification" },
+    });
+    expect(renamed.some((st) => st.name === "Verification")).toBe(true);
+    const afterDelete = await api.deleteProjectStatus({
+      workspaceId,
+      projectId: created.id,
+      statusId: qa.id,
+    });
+    expect(afterDelete).toHaveLength(5);
+
+    await api.removeProjectMember({ workspaceId, projectId: created.id, userId: "user_sam" });
+    expect(await api.listProjectMembers({ workspaceId, projectId: created.id })).toHaveLength(1);
+    await api.deleteProject({ workspaceId, projectId: created.id });
+    const gone = await api.getProject({ workspaceId, projectId: created.id }).catch((e) => e);
+    expect(gone).toMatchObject({ status: 404, code: "not_found" });
+  });
 });

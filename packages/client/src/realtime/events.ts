@@ -181,6 +181,10 @@ export const BROWSER_EVENTS = {
   /** Only the id: each reader asks the issue again, through what they may see. */
   "issue.updated": s.object({ issueId: id }),
   "issue_column.list_updated": s.object({ columns: s.array(C.IssueColumn) }),
+  /** Only the id: each reader asks the project again, through what they may see. */
+  "project.updated": s.object({ projectId: id }),
+  /** Sent when a project is deleted or when a viewer loses access to it. */
+  "project.deleted": s.object({ projectId: id }),
   "calendar_event.saved": s.object({ event: C.CalendarEvent }),
   "calendar_event.removed": s.object({ eventId: id, instanceStart: opt(s.string) }),
   /** The person's pending proposals changed (a new one, or one decided): the calendar asks again. */

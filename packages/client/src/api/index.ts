@@ -14,6 +14,7 @@ import { desk } from "./desk.ts";
 import { files } from "./files.ts";
 import { integrations } from "./integrations.ts";
 import { processes } from "./processes.ts";
+import { projects } from "./projects.ts";
 import { runners } from "./runners.ts";
 import { sectors } from "./sectors.ts";
 import { wiki } from "./wiki.ts";
@@ -36,6 +37,7 @@ export const AREAS = {
   bases,
   assignments,
   work,
+  projects,
   sectors,
   processes,
   decisions,
@@ -59,6 +61,7 @@ export const endpoints = {
   ...bases,
   ...assignments,
   ...work,
+  ...projects,
   ...sectors,
   ...processes,
   ...decisions,

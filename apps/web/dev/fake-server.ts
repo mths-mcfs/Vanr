@@ -459,6 +459,7 @@ export class FakeServer {
     this.work = new FakeWork({
       ...host,
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
+      people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
       messages: () => this.state.messages,
       readsChannel: (userId, channelId, workspaceId) => {
         const channel = this.state.channels.find((candidate) => candidate.id === channelId);

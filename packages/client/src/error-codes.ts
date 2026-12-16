@@ -262,6 +262,8 @@ export const SERVER_ERROR_CODES = [
   "person_driving",
   "personal_plan",
   "plan_limit",
+  "project.has_items",
+  "project.last_manager",
   "proposal.decided",
   "proposal.stale",
   "push.endpoint",
