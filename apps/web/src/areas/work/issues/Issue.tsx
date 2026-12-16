@@ -4,9 +4,8 @@
 // structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
 // an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
 // activity log with the comment box. The same detail opens in the board/project side-peek.
-import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
 import {
   Button,
@@ -210,7 +209,9 @@ export function IssueDetail({
     { enabled: projectId !== null },
   );
   const projectsQuery = useApiQuery("listProjects", { workspaceId, query: { includeArchived: true } });
-  const currentProject = projectId === null ? null : (currentProjectQuery.data ?? null);
+  // S1: an error on getProject takes precedence over stale cached project data on revalidation.
+  const currentProject =
+    projectId === null || currentProjectQuery.isError ? null : (currentProjectQuery.data ?? null);
   const selectableProjects = useMemo(() => {
     const all = projectsQuery.data ?? [];
     const list = all.filter((each) => each.archivedAt === null || each.id === projectId);
@@ -244,7 +245,8 @@ export function IssueDetail({
   const isSectorLead =
     sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
 
-  // S1: fail closed whenever a task belongs to a project whose metadata or private membership isn't confirmed yet.
+  // S1: fail closed whenever a task belongs to a project whose metadata or private membership is
+  // loading or errored — errors always take precedence over stale cached data on revalidation.
   let canEdit = false;
   let canComment = false;
   let canManageProject = false;
@@ -254,18 +256,20 @@ export function IssueDetail({
     canEdit = true;
     canComment = true;
     aiAccess = "allowed";
+  } else if (currentProjectQuery.isError) {
+    aiAccess = "error";
+    permissionsError = currentProjectQuery.error;
   } else if (currentProject === null) {
-    aiAccess = currentProjectQuery.isError ? "error" : "loading";
-    permissionsError = currentProjectQuery.isError ? currentProjectQuery.error : null;
+    aiAccess = "loading";
   } else if (currentProject.visibility === "private") {
     aiAccess = "private";
     if (isAdmin) {
       canEdit = true;
       canComment = true;
       canManageProject = true;
-    } else if (privateMembers.data === undefined) {
-      permissionsError = privateMembers.isError ? privateMembers.error : null;
-    } else {
+    } else if (privateMembers.isError) {
+      permissionsError = privateMembers.error;
+    } else if (privateMembers.data !== undefined) {
       const privateRole = privateMembers.data.find((member) => member.userId === myId)?.role ?? null;
       canEdit = privateRole === "editor" || privateRole === "manager";
       canComment = canEdit;
@@ -288,8 +292,6 @@ export function IssueDetail({
   const fields = useApiQuery("listIssueFields", { workspaceId });
   const sector = useIssueSector(workspaceId, currentProject?.sectorId ?? null, issue.channelId);
   const outcome = useOutcome();
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
   const [managing, setManaging] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(issue.title);
@@ -336,12 +338,10 @@ export function IssueDetail({
       { onSuccess: () => outcome.done(toastMessage ?? t("issue.saved")) },
     );
 
+  // S3: rely on useApiMutation's awaited invalidation/refetch of getIssueBySeq instead of
+  // overwriting the cache with the older PATCH response, which could clobber concurrent remote edits.
   const patchLabelsAsync = async (labels: string[]): Promise<Issue> => {
     const updated = await update.mutateAsync({ workspaceId, issueId: issue.id, body: { labels } });
-    queryClient.setQueryData(
-      queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(issue.number) }),
-      updated,
-    );
     outcome.done(t("issue.saved"));
     return updated;
   };

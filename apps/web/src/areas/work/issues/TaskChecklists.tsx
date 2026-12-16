@@ -1,21 +1,60 @@
 // Named human checklists on a task: multiple checklists with progress bar, inline rename/delete,
 // quick-add items on Enter, inline item title edit, per-item human assignee and due date,
 // drafts persisted per (issueId, checklistId, itemId) across task switches and remote updates,
-// and clear 403/error handling that keeps inline editors open with the user's draft on failure.
+// unmount-safe draft cleanup on mutation success, and clear 403/error handling that keeps inline
+// editors open with the user's draft on failure.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueChecklist, IssueChecklistItem } from "@vanr/contract";
 import { Button, Callout, Checkbox, Group, Input, Meter, Row, Select, SelectItem } from "@vanr/ui";
 import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
+import type { DraftStore } from "../../../session/drafts.ts";
 import { PartError, PartLoading } from "../parts.tsx";
 import { type Actors, NOBODY, Part, useOutcome } from "./shared.tsx";
 
 const CHECKLIST_TITLE_MAX = 200;
 const ITEM_TITLE_MAX = 300;
+
+const newListDraftKey = (issueId: string) => `work.checklist.new.${issueId}`;
+const renameListDraftKey = (issueId: string, checklistId: string) =>
+  `work.checklist.rename.${issueId}.${checklistId}`;
+const newItemDraftKey = (issueId: string, checklistId: string) =>
+  `work.checklist.newItem.${issueId}.${checklistId}`;
+const itemTitleDraftKey = (issueId: string, checklistId: string, itemId: string) =>
+  `work.checklist.itemTitle.${issueId}.${checklistId}.${itemId}`;
+const itemDueDraftKey = (issueId: string, checklistId: string, itemId: string) =>
+  `work.checklist.itemDue.${issueId}.${checklistId}.${itemId}`;
+
+const checklistDraftListeners = new Set<() => void>();
+function notifyChecklistDrafts() {
+  for (const listener of checklistDraftListeners) listener();
+}
+
+function readOptionalDraft(drafts: DraftStore, key: string): string | undefined {
+  const raw = drafts.read(key);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * S6: removes a draft key on mutation success even if the component unmounted mid-flight,
+ * and ONLY if the stored draft still matches what was submitted (preserving newer local edits).
+ */
+function clearDraftIfMatches(drafts: DraftStore, key: string, matches: (current: string) => boolean) {
+  const current = readOptionalDraft(drafts, key);
+  if (current === undefined || !matches(current)) return;
+  drafts.remove(key);
+  notifyChecklistDrafts();
+}
 
 /**
  * Optional string draft stored in the user-scoped draft store so edits survive task switches
@@ -26,34 +65,34 @@ function useOptionalDraft(
   key: string,
 ): [draft: string | undefined, setDraft: (value: string) => void, clearDraft: () => void] {
   const { drafts } = useRuntime();
-  const read = useCallback((): string | undefined => {
-    const raw = drafts.read(key);
-    if (raw === undefined) return undefined;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return typeof parsed === "string" ? parsed : undefined;
-    } catch {
-      return undefined;
-    }
-  }, [drafts, key]);
-
-  const [value, setValue] = useState<string | undefined>(read);
+  const [value, setValue] = useState<string | undefined>(() => readOptionalDraft(drafts, key));
   const [trackedKey, setTrackedKey] = useState(key);
   if (trackedKey !== key) {
     setTrackedKey(key);
-    setValue(read());
+    setValue(readOptionalDraft(drafts, key));
   }
+
+  useEffect(() => {
+    const sync = () => setValue(readOptionalDraft(drafts, key));
+    checklistDraftListeners.add(sync);
+    sync();
+    return () => {
+      checklistDraftListeners.delete(sync);
+    };
+  }, [drafts, key]);
 
   const setDraft = useCallback(
     (next: string) => {
       drafts.write(key, JSON.stringify(next));
       setValue(next);
+      notifyChecklistDrafts();
     },
     [drafts, key],
   );
   const clearDraft = useCallback(() => {
     drafts.remove(key);
     setValue(undefined);
+    notifyChecklistDrafts();
   }, [drafts, key]);
 
   return [value, setDraft, clearDraft];
@@ -74,9 +113,8 @@ export function TaskChecklists({
   const common = useMessages("common");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
-  const [newListDraft, setNewListDraft, clearNewListDraft] = useOptionalDraft(
-    `work.checklist.new.${issue.id}`,
-  );
+  const { drafts } = useRuntime();
+  const [newListDraft, setNewListDraft, clearNewListDraft] = useOptionalDraft(newListDraftKey(issue.id));
   const addingList = newListDraft !== undefined;
   const newListTitle = newListDraft ?? "";
   const [actionError, setActionError] = useState<unknown>(null);
@@ -86,26 +124,114 @@ export function TaskChecklists({
     setActionError(null);
   }
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Track simultaneous in-flight item mutations per (checklistId, itemId) without cross-item blocking.
+  const pendingCountsRef = useRef(new Map<string, number>());
+  const [pendingItemKeys, setPendingItemKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const adjustPendingItem = useCallback((key: string, delta: 1 | -1) => {
+    const nextCount = (pendingCountsRef.current.get(key) ?? 0) + delta;
+    if (nextCount <= 0) pendingCountsRef.current.delete(key);
+    else pendingCountsRef.current.set(key, nextCount);
+    if (mountedRef.current) {
+      setPendingItemKeys(new Set(pendingCountsRef.current.keys()));
+    }
+  }, []);
+
   const query = useApiQuery("listIssueChecklists", { workspaceId, issueId: issue.id });
   useInvalidateOn("issue.updated", {
     method: "listIssueChecklists",
     args: { workspaceId, issueId: issue.id },
   });
 
-  const invalidates = () => [
-    { method: "listIssueChecklists" as const, args: { workspaceId, issueId: issue.id } },
+  const invalidates = (args: { workspaceId: string; issueId: string }) => [
+    {
+      method: "listIssueChecklists" as const,
+      args: { workspaceId: args.workspaceId, issueId: args.issueId },
+    },
   ];
   const onError = (error: unknown) => {
-    setActionError(error);
+    if (mountedRef.current) setActionError(error);
     outcome.failed(error);
   };
 
-  const createList = useApiMutation("createIssueChecklist", { invalidates, onError });
-  const updateList = useApiMutation("updateIssueChecklist", { invalidates, onError });
+  // S6: clean up drafts in hook-level onSuccess so mutations finishing after unmount (A -> B) still
+  // clear their own draft key when unchanged, and simultaneous multi-item saves clean up independently.
+  const createList = useApiMutation("createIssueChecklist", {
+    invalidates,
+    onSuccess: (_created, args) => {
+      clearDraftIfMatches(drafts, newListDraftKey(args.issueId), (cur) => cur.trim() === args.body.title);
+    },
+    onError,
+  });
+  const updateList = useApiMutation("updateIssueChecklist", {
+    invalidates,
+    onSuccess: (_updated, args) => {
+      if (args.body.title !== undefined) {
+        clearDraftIfMatches(
+          drafts,
+          renameListDraftKey(args.issueId, args.checklistId),
+          (cur) => cur.trim() === args.body.title,
+        );
+      }
+    },
+    onError,
+  });
   const deleteList = useApiMutation("deleteIssueChecklist", { invalidates, onError });
-  const createItem = useApiMutation("createIssueChecklistItem", { invalidates, onError });
-  const updateItem = useApiMutation("updateIssueChecklistItem", { invalidates, onError });
-  const deleteItem = useApiMutation("deleteIssueChecklistItem", { invalidates, onError });
+  const createItem = useApiMutation("createIssueChecklistItem", {
+    invalidates,
+    onSuccess: (_created, args) => {
+      clearDraftIfMatches(
+        drafts,
+        newItemDraftKey(args.issueId, args.checklistId),
+        (cur) => cur.trim() === args.body.title,
+      );
+    },
+    onError,
+  });
+  const updateItem = useApiMutation("updateIssueChecklistItem", {
+    invalidates,
+    onMutate: (args) => {
+      adjustPendingItem(`${args.checklistId}:${args.itemId}`, 1);
+    },
+    onSuccess: (_updated, args) => {
+      if (args.body.title !== undefined) {
+        clearDraftIfMatches(
+          drafts,
+          itemTitleDraftKey(args.issueId, args.checklistId, args.itemId),
+          (cur) => cur.trim() === args.body.title,
+        );
+      }
+      if (args.body.dueDate !== undefined) {
+        const submitted = args.body.dueDate ?? "";
+        clearDraftIfMatches(
+          drafts,
+          itemDueDraftKey(args.issueId, args.checklistId, args.itemId),
+          (cur) => cur === submitted,
+        );
+      }
+    },
+    onSettled: (_data, _error, args) => {
+      adjustPendingItem(`${args.checklistId}:${args.itemId}`, -1);
+    },
+    onError,
+  });
+  const deleteItem = useApiMutation("deleteIssueChecklistItem", {
+    invalidates,
+    onMutate: (args) => {
+      adjustPendingItem(`${args.checklistId}:${args.itemId}`, 1);
+    },
+    onSettled: (_data, _error, args) => {
+      adjustPendingItem(`${args.checklistId}:${args.itemId}`, -1);
+    },
+    onError,
+  });
 
   const checklists = query.data ?? [];
 
@@ -113,14 +239,7 @@ export function TaskChecklists({
     const title = newListTitle.trim();
     if (title === "" || createList.isPending || !canEdit) return;
     setActionError(null);
-    createList.mutate(
-      { workspaceId, issueId: issue.id, body: { title } },
-      {
-        onSuccess: () => {
-          clearNewListDraft();
-        },
-      },
-    );
+    createList.mutate({ workspaceId, issueId: issue.id, body: { title } });
   };
 
   return (
@@ -151,48 +270,38 @@ export function TaskChecklists({
               renaming={updateList.isPending && updateList.variables?.checklistId === checklist.id}
               deleting={deleteList.isPending && deleteList.variables?.checklistId === checklist.id}
               addingItem={createItem.isPending && createItem.variables?.checklistId === checklist.id}
-              pendingItemId={
-                updateItem.isPending && updateItem.variables?.checklistId === checklist.id
-                  ? (updateItem.variables.itemId ?? null)
-                  : deleteItem.isPending && deleteItem.variables?.checklistId === checklist.id
-                    ? (deleteItem.variables.itemId ?? null)
-                    : null
-              }
-              onRename={(title, onSaved) => {
+              pendingItemKeys={pendingItemKeys}
+              onRename={(title) => {
                 setActionError(null);
-                updateList.mutate(
-                  {
-                    workspaceId,
-                    issueId: issue.id,
-                    checklistId: checklist.id,
-                    body: { title },
-                  },
-                  { onSuccess: onSaved },
-                );
+                updateList.mutate({
+                  workspaceId,
+                  issueId: issue.id,
+                  checklistId: checklist.id,
+                  body: { title },
+                });
               }}
               onDelete={() => {
                 setActionError(null);
                 deleteList.mutate({ workspaceId, issueId: issue.id, checklistId: checklist.id });
               }}
-              onAddItem={(title, onAdded) => {
+              onAddItem={(title) => {
                 setActionError(null);
-                createItem.mutate(
-                  { workspaceId, issueId: issue.id, checklistId: checklist.id, body: { title } },
-                  { onSuccess: onAdded },
-                );
+                createItem.mutate({
+                  workspaceId,
+                  issueId: issue.id,
+                  checklistId: checklist.id,
+                  body: { title },
+                });
               }}
-              onUpdateItem={(itemId, body, onSaved) => {
+              onUpdateItem={(itemId, body) => {
                 setActionError(null);
-                updateItem.mutate(
-                  {
-                    workspaceId,
-                    issueId: issue.id,
-                    checklistId: checklist.id,
-                    itemId,
-                    body,
-                  },
-                  onSaved !== undefined ? { onSuccess: onSaved } : undefined,
-                );
+                updateItem.mutate({
+                  workspaceId,
+                  issueId: issue.id,
+                  checklistId: checklist.id,
+                  itemId,
+                  body,
+                });
               }}
               onDeleteItem={(itemId) => {
                 setActionError(null);
@@ -279,7 +388,7 @@ function ChecklistCard({
   renaming,
   deleting,
   addingItem,
-  pendingItemId,
+  pendingItemKeys,
   onRename,
   onDelete,
   onAddItem,
@@ -293,24 +402,23 @@ function ChecklistCard({
   renaming: boolean;
   deleting: boolean;
   addingItem: boolean;
-  pendingItemId: string | null;
-  onRename: (title: string, onSaved: () => void) => void;
+  pendingItemKeys: ReadonlySet<string>;
+  onRename: (title: string) => void;
   onDelete: () => void;
-  onAddItem: (title: string, onAdded: () => void) => void;
+  onAddItem: (title: string) => void;
   onUpdateItem: (
     itemId: string,
     body: { title?: string; done?: boolean; assigneeId?: string | null; dueDate?: string | null },
-    onSaved?: () => void,
   ) => void;
   onDeleteItem: (itemId: string) => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const [titleDraft, setTitleDraft, clearTitleDraft] = useOptionalDraft(
-    `work.checklist.rename.${issueId}.${checklist.id}`,
+    renameListDraftKey(issueId, checklist.id),
   );
   const [newItemDraft, setNewItemDraft, clearNewItemDraft] = useOptionalDraft(
-    `work.checklist.newItem.${issueId}.${checklist.id}`,
+    newItemDraftKey(issueId, checklist.id),
   );
   const editingTitle = titleDraft !== undefined && canEdit;
   const newItem = newItemDraft ?? "";
@@ -327,7 +435,7 @@ function ChecklistCard({
       return;
     }
     // S6: close the inline rename editor only after the mutation succeeds or the user cancels.
-    onRename(trimmed, clearTitleDraft);
+    onRename(trimmed);
   };
 
   return (
@@ -422,8 +530,8 @@ function ChecklistCard({
               item={item}
               actors={actors}
               canEdit={canEdit}
-              busy={pendingItemId === item.id}
-              onUpdate={(body, onSaved) => onUpdateItem(item.id, body, onSaved)}
+              busy={pendingItemKeys.has(`${checklist.id}:${item.id}`)}
+              onUpdate={(body) => onUpdateItem(item.id, body)}
               onDelete={() => onDeleteItem(item.id)}
             />
           ))}
@@ -437,7 +545,7 @@ function ChecklistCard({
             event.preventDefault();
             const title = newItem.trim();
             if (title === "" || addingItem) return;
-            onAddItem(title, clearNewItemDraft);
+            onAddItem(title);
           }}
         >
           <Input
@@ -485,24 +593,21 @@ function ChecklistItemRow({
   actors: Actors;
   canEdit: boolean;
   busy: boolean;
-  onUpdate: (
-    body: {
-      title?: string;
-      done?: boolean;
-      assigneeId?: string | null;
-      dueDate?: string | null;
-    },
-    onSaved?: () => void,
-  ) => void;
+  onUpdate: (body: {
+    title?: string;
+    done?: boolean;
+    assigneeId?: string | null;
+    dueDate?: string | null;
+  }) => void;
   onDelete: () => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const [titleDraft, setTitleDraft, clearTitleDraft] = useOptionalDraft(
-    `work.checklist.itemTitle.${issueId}.${checklistId}.${item.id}`,
+    itemTitleDraftKey(issueId, checklistId, item.id),
   );
   const [dueDraft, setDueDraft, clearDueDraft] = useOptionalDraft(
-    `work.checklist.itemDue.${issueId}.${checklistId}.${item.id}`,
+    itemDueDraftKey(issueId, checklistId, item.id),
   );
   const editing = titleDraft !== undefined && canEdit;
   // S6: untouched dueDate syncs live from server; an active local edit is never overwritten by issue.updated.
@@ -516,7 +621,7 @@ function ChecklistItemRow({
       return;
     }
     // S6: close the inline item editor only after the mutation succeeds or the user cancels.
-    onUpdate({ title: trimmed }, clearTitleDraft);
+    onUpdate({ title: trimmed });
   };
 
   return (
@@ -610,7 +715,7 @@ function ChecklistItemRow({
               clearDueDraft();
               return;
             }
-            onUpdate({ dueDate: next }, clearDueDraft);
+            onUpdate({ dueDate: next });
           }}
         />
 

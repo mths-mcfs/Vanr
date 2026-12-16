@@ -5,7 +5,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Issue, ProjectTone, WorkTag } from "@vanr/contract";
-import { Button, Callout, Input, Popover, PopoverContent, PopoverTrigger, SECTOR_TONES } from "@vanr/ui";
+import {
+  Button,
+  Callout,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  SECTOR_TONES,
+} from "@vanr/ui";
 import { Check, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
@@ -186,15 +198,17 @@ export function TaskTagsPicker({
   const toggleLabel = (name: string) => {
     if (!canEdit || busy) return;
     const lower = name.toLowerCase();
-    const currentlyApplied = appliedLower.has(lower);
-    if (!currentlyApplied && atLimit) return;
+    // S3: capture explicit add/remove intent at click time so concurrent remote edits never invert it.
+    const intent: "add" | "remove" = appliedLower.has(lower) ? "remove" : "add";
+    if (intent === "add" && atLimit) return;
     setActionError(null);
     enqueueLabelUpdate({ issueId: issue.id, issueNumber: issue.number, projectId }, (currentLabels) => {
       const exists = currentLabels.some((each) => each.toLowerCase() === lower);
-      if (exists) {
+      if (intent === "remove") {
+        if (!exists) return null;
         return currentLabels.filter((each) => each.toLowerCase() !== lower);
       }
-      if (currentLabels.length >= MAX_ISSUE_LABELS) return null;
+      if (exists || currentLabels.length >= MAX_ISSUE_LABELS) return null;
       return [...currentLabels, name];
     });
   };
@@ -345,6 +359,16 @@ export function TaskTagsPicker({
                     {filtered.map((group) => {
                       const active = appliedLower.has(group.key);
                       const bothScopes = group.projectTag !== null && group.workspaceTag !== null;
+                      const projectTagDeletable =
+                        group.projectTag !== null && canDeleteTag(group.projectTag) ? group.projectTag : null;
+                      const workspaceTagDeletable =
+                        group.workspaceTag !== null && canDeleteTag(group.workspaceTag)
+                          ? group.workspaceTag
+                          : null;
+                      const deletingGroup =
+                        deleteTag.isPending &&
+                        (deleteTag.variables?.tagId === projectTagDeletable?.id ||
+                          deleteTag.variables?.tagId === workspaceTagDeletable?.id);
                       return (
                         <li key={group.key} className="work-tags__option">
                           <button
@@ -360,25 +384,51 @@ export function TaskTagsPicker({
                             </span>
                             {active && <Check size={14} aria-hidden="true" className="work-tags__check" />}
                           </button>
-                          {bothScopes ? (
-                            <>
-                              {group.projectTag !== null &&
-                                canDeleteTag(group.projectTag) &&
-                                renderDeleteButton(
-                                  group.projectTag,
-                                  t("tags.deleteProject", { name: group.projectTag.name }),
-                                )}
-                              {group.workspaceTag !== null &&
-                                canDeleteTag(group.workspaceTag) &&
-                                renderDeleteButton(
-                                  group.workspaceTag,
-                                  t("tags.deleteWorkspace", { name: group.workspaceTag.name }),
-                                )}
-                            </>
-                          ) : (
-                            canDeleteTag(group.display) &&
-                            renderDeleteButton(group.display, t("tags.delete", { name: group.display.name }))
-                          )}
+                          {bothScopes
+                            ? (projectTagDeletable !== null || workspaceTagDeletable !== null) && (
+                                <Menu modal={false}>
+                                  <MenuTrigger asChild>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      icon={<Trash2 size={14} />}
+                                      aria-label={t("tags.delete", { name: group.display.name })}
+                                      loading={deletingGroup}
+                                    />
+                                  </MenuTrigger>
+                                  <MenuContent align="end">
+                                    {projectTagDeletable !== null && (
+                                      <MenuItem
+                                        icon={<Trash2 size={14} />}
+                                        tone="danger"
+                                        onSelect={() => {
+                                          setActionError(null);
+                                          deleteTag.mutate({ workspaceId, tagId: projectTagDeletable.id });
+                                        }}
+                                      >
+                                        {t("tags.deleteProject", { name: projectTagDeletable.name })}
+                                      </MenuItem>
+                                    )}
+                                    {workspaceTagDeletable !== null && (
+                                      <MenuItem
+                                        icon={<Trash2 size={14} />}
+                                        tone="danger"
+                                        onSelect={() => {
+                                          setActionError(null);
+                                          deleteTag.mutate({ workspaceId, tagId: workspaceTagDeletable.id });
+                                        }}
+                                      >
+                                        {t("tags.deleteWorkspace", { name: workspaceTagDeletable.name })}
+                                      </MenuItem>
+                                    )}
+                                  </MenuContent>
+                                </Menu>
+                              )
+                            : canDeleteTag(group.display) &&
+                              renderDeleteButton(
+                                group.display,
+                                t("tags.delete", { name: group.display.name }),
+                              )}
                         </li>
                       );
                     })}
