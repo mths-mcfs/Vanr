@@ -9,7 +9,16 @@ import { prefixKey, queryKey, useApiMutation, useVanrClient } from "@vanr/client
 import type { Issue, IssuePatch, IssuePriority, ProjectStatus, ProjectTone } from "@vanr/contract";
 import { Button, Callout, EmptyState, Input, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
 import { CalendarPlus, CalendarRange, ChevronLeft, ChevronRight } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useClock } from "../../../platform/clock.tsx";
 import { isClosed, PriorityMark, useColumnName, useOutcome } from "../issues/shared.tsx";
@@ -20,6 +29,109 @@ import { type PatchIssueFn, statusTone } from "./TaskInlineCells.tsx";
 
 const DAY_MS = 86_400_000;
 const WORKSPACE_ISSUE_LIMIT = 1_000;
+
+type TimelineWriteState = {
+  readonly pendingIssueIds: ReadonlySet<string>;
+  readonly authLockedProjects: ReadonlyMap<string, number>;
+  readonly syncLockedProjects: ReadonlyMap<string, number>;
+};
+
+/**
+ * QueryClient-scoped write lock store so per-issue in-flight PATCH locks and 403/404/503 failure
+ * locks survive tab switches (unmount/remount) and search hide/show cycles.
+ */
+class TimelineWriteStore {
+  private readonly pending = new Set<string>();
+  private readonly authLocked = new Map<string, number>();
+  private readonly syncLocked = new Map<string, number>();
+  private readonly listeners = new Set<() => void>();
+  private snapshot: TimelineWriteState = {
+    pendingIssueIds: new Set(),
+    authLockedProjects: new Map(),
+    syncLockedProjects: new Map(),
+  };
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): TimelineWriteState => this.snapshot;
+
+  private emit() {
+    this.snapshot = {
+      pendingIssueIds: new Set(this.pending),
+      authLockedProjects: new Map(this.authLocked),
+      syncLockedProjects: new Map(this.syncLocked),
+    };
+    for (const listener of this.listeners) listener();
+  }
+
+  acquire(issueId: string): boolean {
+    if (this.pending.has(issueId)) return false;
+    this.pending.add(issueId);
+    this.emit();
+    return true;
+  }
+
+  release(issueId: string): void {
+    if (!this.pending.delete(issueId)) return;
+    this.emit();
+  }
+
+  lockAuth(projectScopeKey: string, syncSeq: number): void {
+    const existing = this.authLocked.get(projectScopeKey);
+    if (existing !== undefined && existing >= syncSeq) return;
+    this.authLocked.set(projectScopeKey, syncSeq);
+    this.emit();
+  }
+
+  isAuthLocked(projectScopeKey: string, currentSyncSeq: number): boolean {
+    const lockedAt = this.authLocked.get(projectScopeKey);
+    return lockedAt !== undefined && currentSyncSeq <= lockedAt;
+  }
+
+  unlockAuthIfSynced(projectScopeKey: string, currentSyncSeq: number): void {
+    const lockedAt = this.authLocked.get(projectScopeKey);
+    if (lockedAt !== undefined && currentSyncSeq > lockedAt) {
+      this.authLocked.delete(projectScopeKey);
+      this.emit();
+    }
+  }
+
+  lockSync(projectScopeKey: string, variantSyncSeq: number): void {
+    const existing = this.syncLocked.get(projectScopeKey);
+    if (existing !== undefined && existing >= variantSyncSeq) return;
+    this.syncLocked.set(projectScopeKey, variantSyncSeq);
+    this.emit();
+  }
+
+  isSyncLocked(projectScopeKey: string, currentVariantSyncSeq: number): boolean {
+    const lockedAt = this.syncLocked.get(projectScopeKey);
+    return lockedAt !== undefined && currentVariantSyncSeq <= lockedAt;
+  }
+
+  unlockSyncIfSynced(projectScopeKey: string, currentVariantSyncSeq: number): void {
+    const lockedAt = this.syncLocked.get(projectScopeKey);
+    if (lockedAt !== undefined && currentVariantSyncSeq > lockedAt) {
+      this.syncLocked.delete(projectScopeKey);
+      this.emit();
+    }
+  }
+}
+
+const TIMELINE_WRITE_STORES = new WeakMap<object, TimelineWriteStore>();
+
+function timelineWriteStoreFor(queryClient: object): TimelineWriteStore {
+  let store = TIMELINE_WRITE_STORES.get(queryClient);
+  if (store === undefined) {
+    store = new TimelineWriteStore();
+    TIMELINE_WRITE_STORES.set(queryClient, store);
+  }
+  return store;
+}
 
 export type TimelineZoom = "week" | "month";
 
@@ -248,35 +360,54 @@ export function ProjectTimelineView({
 
   const [zoom, setZoom] = useState<TimelineZoom>("week");
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date(clock.now())));
-  const [schedulingIds, setSchedulingIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const projectScopeKey = `${workspaceId}/${project.id}`;
+  const writeStore = useMemo(() => timelineWriteStoreFor(queryClient), [queryClient]);
+  const writeState = useSyncExternalStore(
+    writeStore.subscribe,
+    writeStore.getSnapshot,
+    writeStore.getSnapshot,
+  );
 
   // Local confirmed overlay (same S2 contract as ProjectListView): never calls setQueriesData
   // on listIssues, preserving listIssues error states while keeping mutations responsive.
   const [confirmedIssues, setConfirmedIssues] = useState<
     ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
   >(() => new Map());
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const latestSyncSeqRef = useRef(0);
   latestSyncSeqRef.current = Math.max(latestSyncSeqRef.current, issuesSyncSeq, issuesVariantSyncSeq);
-  const issuePatchQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
-  const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
 
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
       prevProjectIdRef.current = project.id;
       setConfirmedIssues(new Map());
-      setSyncLockSeq(null);
-      setSchedulingIds(new Set());
     }
   }, [project.id]);
 
+  // Persist listIssues sync failure lock in the QueryClient store so it survives unmount/remount.
   useEffect(() => {
     if (issuesError !== null) {
-      setSyncLockSeq((current) => current ?? issuesVariantSyncSeq);
-    } else if (syncLockSeq !== null && issuesVariantSyncSeq > syncLockSeq) {
-      setSyncLockSeq(null);
+      writeStore.lockSync(projectScopeKey, issuesVariantSyncSeq);
+    } else {
+      writeStore.unlockSyncIfSynced(projectScopeKey, issuesVariantSyncSeq);
     }
-  }, [issuesError, issuesVariantSyncSeq, syncLockSeq]);
+  }, [issuesError, issuesVariantSyncSeq, projectScopeKey, writeStore]);
+
+  // Clear 403/404 auth lock only once a clean listIssues sync advances issuesSyncSeq.
+  useEffect(() => {
+    if (issuesError === null && !issuesStaleFetching) {
+      writeStore.unlockAuthIfSynced(projectScopeKey, issuesSyncSeq);
+    }
+  }, [issuesError, issuesStaleFetching, issuesSyncSeq, projectScopeKey, writeStore]);
 
   const resolveIssue = useCallback(
     (issue: Issue): Issue => {
@@ -292,74 +423,108 @@ export function ProjectTimelineView({
     [confirmedIssues.size, issues, resolveIssue],
   );
 
-  const updateIssue = useApiMutation("updateIssue", {
-    onSuccess: (updated) => {
-      const confirmedAfterSeq = latestSyncSeqRef.current;
-      setConfirmedIssues((current) => {
-        const next = new Map(current);
-        next.set(updated.id, { issue: updated, confirmedAfterSeq });
-        return next;
-      });
-      queryClient.setQueryData(
-        queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(updated.number) }),
-        updated,
-      );
-      void queryClient.invalidateQueries({
-        queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: project.id } }),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: prefixKey(client, { method: "getIssueBySeq", args: { workspaceId } }),
-      });
-    },
-    onError: (error) => {
-      if (isApiError(error) && (error.status === 403 || error.status === 404)) {
-        void queryClient.invalidateQueries({
-          queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: project.id } }),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: prefixKey(client, {
-            method: "listProjectMembers",
-            args: { workspaceId, projectId: project.id },
-          }),
-        });
+  const updateIssue = useApiMutation("updateIssue", {});
+
+  const syncLockedAt = writeState.syncLockedProjects.get(projectScopeKey);
+  const authLockedAt = writeState.authLockedProjects.get(projectScopeKey);
+  const syncLocked =
+    issuesError !== null ||
+    issuesStaleFetching ||
+    (syncLockedAt !== undefined && issuesVariantSyncSeq <= syncLockedAt);
+  const authLocked = authLockedAt !== undefined && issuesSyncSeq <= authLockedAt;
+  const effectiveCanEdit = canEdit && !syncLocked && !authLocked;
+
+  const liveGuardRef = useRef({
+    canEdit,
+    issuesError,
+    issuesStaleFetching,
+    issuesSyncSeq,
+    issuesVariantSyncSeq,
+  });
+  liveGuardRef.current = {
+    canEdit,
+    issuesError,
+    issuesStaleFetching,
+    issuesSyncSeq,
+    issuesVariantSyncSeq,
+  };
+
+  // Strict per-issue lock scoped to QueryClient + synchronous live permission/sync checks.
+  // Never queues a second write behind an in-flight PATCH or after a 403/404/503 failure.
+  const patchIssue: PatchIssueFn = useCallback(
+    async (issueId: string, body: IssuePatch) => {
+      const live = liveGuardRef.current;
+      if (
+        !live.canEdit ||
+        live.issuesError !== null ||
+        live.issuesStaleFetching ||
+        writeStore.isSyncLocked(projectScopeKey, live.issuesVariantSyncSeq) ||
+        writeStore.isAuthLocked(projectScopeKey, live.issuesSyncSeq)
+      ) {
+        throw new Error("Project timeline is read-only");
+      }
+      if (!writeStore.acquire(issueId)) {
+        throw new Error("Task update already in flight");
+      }
+      try {
+        const updated = await updateIssue.mutateAsync({ workspaceId, issueId, body });
+        const confirmedAfterSeq = latestSyncSeqRef.current;
+        if (isMountedRef.current) {
+          setConfirmedIssues((current) => {
+            const next = new Map(current);
+            next.set(updated.id, { issue: updated, confirmedAfterSeq });
+            return next;
+          });
+        }
+        queryClient.setQueryData(
+          queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(updated.number) }),
+          updated,
+        );
         void queryClient.invalidateQueries({
           queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
         });
         void queryClient.invalidateQueries({
-          queryKey: queryKey(client, "getMe"),
+          queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: project.id } }),
         });
-      }
-    },
-  });
-
-  const syncLocked = issuesError !== null || syncLockSeq !== null || issuesStaleFetching;
-  const effectiveCanEdit = canEdit && !syncLocked;
-  const effectiveCanEditRef = useRef(effectiveCanEdit);
-  effectiveCanEditRef.current = effectiveCanEdit;
-
-  const patchIssue: PatchIssueFn = useCallback(
-    (issueId: string, body: IssuePatch) => {
-      if (!effectiveCanEditRef.current) {
-        return Promise.reject(new Error("Project timeline is read-only"));
-      }
-      const prev = issuePatchQueuesRef.current.get(issueId) ?? Promise.resolve();
-      const task = prev.catch(() => {}).then(() => updateIssue.mutateAsync({ workspaceId, issueId, body }));
-      const tail = task.then(
-        () => {},
-        () => {},
-      );
-      issuePatchQueuesRef.current.set(issueId, tail);
-      void tail.finally(() => {
-        if (issuePatchQueuesRef.current.get(issueId) === tail) {
-          issuePatchQueuesRef.current.delete(issueId);
+        void queryClient.invalidateQueries({
+          queryKey: prefixKey(client, { method: "getIssueBySeq", args: { workspaceId } }),
+        });
+        return updated;
+      } catch (error) {
+        if (isApiError(error)) {
+          if (error.status === 403 || error.status === 404) {
+            writeStore.lockAuth(projectScopeKey, liveGuardRef.current.issuesSyncSeq);
+            void queryClient.invalidateQueries({
+              queryKey: prefixKey(client, {
+                method: "getProject",
+                args: { workspaceId, projectId: project.id },
+              }),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: prefixKey(client, {
+                method: "listProjectMembers",
+                args: { workspaceId, projectId: project.id },
+              }),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKey(client, "getMe"),
+            });
+          } else if (error.status === 503 || error.status >= 500) {
+            writeStore.lockSync(projectScopeKey, liveGuardRef.current.issuesVariantSyncSeq);
+            void queryClient.invalidateQueries({
+              queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
+            });
+          }
         }
-      });
-      return task;
+        throw error;
+      } finally {
+        writeStore.release(issueId);
+      }
     },
-    [updateIssue, workspaceId],
+    [client, project.id, projectScopeKey, queryClient, updateIssue, workspaceId, writeStore],
   );
 
   const todayDate = startOfDay(new Date(clock.now()));
@@ -432,20 +597,18 @@ export function ProjectTimelineView({
   }, [days.length, effectiveIssues, state.sortBy, statuses, todayIso, windowStartIso]);
 
   const handleQuickSchedule = async (issue: Issue) => {
-    if (!effectiveCanEdit || (issue.archivedAt ?? null) !== null || schedulingIds.has(issue.id)) return;
-    setSchedulingIds((current) => new Set(current).add(issue.id));
+    if (
+      !effectiveCanEdit ||
+      (issue.archivedAt ?? null) !== null ||
+      writeState.pendingIssueIds.has(issue.id)
+    ) {
+      return;
+    }
     try {
       await patchIssue(issue.id, { startDate: targetScheduleIso, dueDate: targetScheduleIso });
       outcome.done(t("project.timeline.scheduledDone"));
     } catch (error) {
       outcome.failed(error);
-    } finally {
-      setSchedulingIds((current) => {
-        if (!current.has(issue.id)) return current;
-        const next = new Set(current);
-        next.delete(issue.id);
-        return next;
-      });
     }
   };
 
@@ -670,6 +833,7 @@ export function ProjectTimelineView({
                                   startIso={startIso}
                                   dueIso={dueIso}
                                   editable={effectiveCanEdit && !archived}
+                                  issuePending={writeState.pendingIssueIds.has(issue.id)}
                                   onPatch={patchIssue}
                                 />
                               )}
@@ -784,7 +948,7 @@ export function ProjectTimelineView({
                   const status = resolveStatus(issue, statuses);
                   const tone: ProjectTone = status !== undefined ? statusTone(status) : "ink";
                   const statusLabel = status !== undefined ? columnName(status) : t(`stage.${issue.status}`);
-                  const scheduling = schedulingIds.has(issue.id);
+                  const scheduling = writeState.pendingIssueIds.has(issue.id);
 
                   return (
                     <li key={issue.id} className="project-timeline__unscheduled-item">
@@ -839,12 +1003,14 @@ function TaskReschedulePopover({
   startIso,
   dueIso,
   editable,
+  issuePending,
   onPatch,
 }: {
   issue: Issue;
   startIso: string | null;
   dueIso: string | null;
   editable: boolean;
+  issuePending: boolean;
   onPatch: PatchIssueFn;
 }) {
   const t = useMessages("work");
@@ -852,10 +1018,22 @@ function TaskReschedulePopover({
   const startInputId = useId();
   const dueInputId = useId();
   const [open, setOpen] = useState(false);
-  const [draftStart, setDraftStart] = useState(startIso ?? "");
-  const [draftDue, setDraftDue] = useState(dueIso ?? "");
+  // undefined = untouched (stays live-synced with remote issue updates); string = explicitly edited
+  // (including "" for explicit clearing).
+  const [editedStart, setEditedStart] = useState<string | undefined>(undefined);
+  const [editedDue, setEditedDue] = useState<string | undefined>(undefined);
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+
+  const busy = pending || issuePending;
+  const hasInvertedRange = startIso !== null && dueIso !== null && startIso > dueIso;
+  const displayStart = editedStart !== undefined ? editedStart : (startIso ?? "");
+  const displayDue = editedDue !== undefined ? editedDue : (dueIso ?? "");
+  const visibleError =
+    rangeError ??
+    (hasInvertedRange && editedStart === undefined && editedDue === undefined
+      ? t("issue.dateRangeInvalid")
+      : null);
 
   useEffect(() => {
     if (!editable) setOpen(false);
@@ -863,29 +1041,29 @@ function TaskReschedulePopover({
 
   useEffect(() => {
     if (!open) {
-      setDraftStart(startIso ?? "");
-      setDraftDue(dueIso ?? "");
+      setEditedStart(undefined);
+      setEditedDue(undefined);
       setRangeError(null);
     }
-  }, [dueIso, open, startIso]);
+  }, [open]);
 
   const handleOpenChange = (next: boolean) => {
     if (next && !editable) return;
     if (next) {
-      setDraftStart(startIso ?? "");
-      setDraftDue(dueIso ?? "");
+      setEditedStart(undefined);
+      setEditedDue(undefined);
       setRangeError(null);
     }
     setOpen(next);
   };
 
   const commitPatch = async (body: IssuePatch, closeAfter: boolean) => {
-    if (!editable || pending) return;
+    if (!editable || busy) return;
     setPending(true);
     try {
-      const updated = await onPatch(issue.id, body);
-      setDraftStart(isoDateOf(updated.startDate) ?? "");
-      setDraftDue(isoDateOf(updated.dueDate) ?? "");
+      await onPatch(issue.id, body);
+      setEditedStart(undefined);
+      setEditedDue(undefined);
       setRangeError(null);
       outcome.done(t("project.timeline.datesUpdated"));
       if (closeAfter) setOpen(false);
@@ -897,27 +1075,56 @@ function TaskReschedulePopover({
   };
 
   const handleShift = (deltaDays: -1 | 1) => {
+    if (busy) return;
+    if (hasInvertedRange) {
+      setRangeError(t("issue.dateRangeInvalid"));
+      return;
+    }
     const body: IssuePatch = {};
     if (startIso !== null) body.startDate = shiftIsoDate(startIso, deltaDays);
     if (dueIso !== null) body.dueDate = shiftIsoDate(dueIso, deltaDays);
     if (body.startDate === undefined && body.dueDate === undefined) return;
+    if (
+      body.startDate !== undefined &&
+      body.startDate !== null &&
+      body.dueDate !== undefined &&
+      body.dueDate !== null &&
+      body.startDate > body.dueDate
+    ) {
+      setRangeError(t("issue.dateRangeInvalid"));
+      return;
+    }
     void commitPatch(body, false);
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    const nextStart = draftStart.trim() === "" ? null : draftStart.trim();
-    const nextDue = draftDue.trim() === "" ? null : draftDue.trim();
-    if (nextStart !== null && nextDue !== null && nextStart > nextDue) {
+    if (busy) return;
+    const effectiveStart = displayStart.trim() === "" ? null : displayStart.trim();
+    const effectiveDue = displayDue.trim() === "" ? null : displayDue.trim();
+    if (effectiveStart !== null && effectiveDue !== null && effectiveStart > effectiveDue) {
       setRangeError(t("issue.dateRangeInvalid"));
       return;
     }
+
+    // Send only fields explicitly edited by the user so concurrent remote edits on the untouched
+    // field are never overwritten.
+    const body: IssuePatch = {};
+    if (editedStart !== undefined) {
+      const nextStart = editedStart.trim() === "" ? null : editedStart.trim();
+      if (nextStart !== startIso) body.startDate = nextStart;
+    }
+    if (editedDue !== undefined) {
+      const nextDue = editedDue.trim() === "" ? null : editedDue.trim();
+      if (nextDue !== dueIso) body.dueDate = nextDue;
+    }
+
     setRangeError(null);
-    if (nextStart === startIso && nextDue === dueIso) {
+    if (body.startDate === undefined && body.dueDate === undefined) {
       setOpen(false);
       return;
     }
-    void commitPatch({ startDate: nextStart, dueDate: nextDue }, true);
+    void commitPatch(body, true);
   };
 
   return (
@@ -945,7 +1152,7 @@ function TaskReschedulePopover({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={pending}
+              disabled={busy || hasInvertedRange}
               aria-label={t("project.timeline.shiftBackOf", { number: issue.number })}
               onClick={() => handleShift(-1)}
             >
@@ -955,7 +1162,7 @@ function TaskReschedulePopover({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={pending}
+              disabled={busy || hasInvertedRange}
               aria-label={t("project.timeline.shiftForwardOf", { number: issue.number })}
               onClick={() => handleShift(1)}
             >
@@ -971,11 +1178,11 @@ function TaskReschedulePopover({
                 size="sm"
                 type="date"
                 aria-label={t("project.list.startDateOf", { number: issue.number })}
-                aria-invalid={rangeError !== null}
-                value={draftStart}
-                disabled={pending}
+                aria-invalid={visibleError !== null}
+                value={displayStart}
+                disabled={busy}
                 onChange={(event) => {
-                  setDraftStart(event.target.value);
+                  setEditedStart(event.target.value);
                   setRangeError(null);
                 }}
               />
@@ -987,20 +1194,20 @@ function TaskReschedulePopover({
                 size="sm"
                 type="date"
                 aria-label={t("project.list.dueDateOf", { number: issue.number })}
-                aria-invalid={rangeError !== null}
-                value={draftDue}
-                disabled={pending}
+                aria-invalid={visibleError !== null}
+                value={displayDue}
+                disabled={busy}
                 onChange={(event) => {
-                  setDraftDue(event.target.value);
+                  setEditedDue(event.target.value);
                   setRangeError(null);
                 }}
               />
             </div>
           </div>
 
-          {rangeError !== null && (
+          {visibleError !== null && (
             <p className="project-timeline__date-error" role="alert">
-              {rangeError}
+              {visibleError}
             </p>
           )}
 
@@ -1009,12 +1216,12 @@ function TaskReschedulePopover({
               type="button"
               size="sm"
               variant="ghost"
-              disabled={pending}
+              disabled={busy}
               onClick={() => void commitPatch({ startDate: null, dueDate: null }, true)}
             >
               {t("project.timeline.clearDates")}
             </Button>
-            <Button type="submit" size="sm" variant="primary" disabled={pending} loading={pending}>
+            <Button type="submit" size="sm" variant="primary" disabled={busy} loading={busy}>
               {t("project.timeline.applyDates")}
             </Button>
           </div>

@@ -508,4 +508,236 @@ describe("ProjectTimelineView", () => {
     });
     expect(screen.getByText("Read-only access")).toBeDefined();
   });
+
+  test("preserves remote updates on the untouched date field and supports clearing a single date", async () => {
+    const server = newServer();
+    const { first } = seedTimelineCatalogue(server);
+    // Start at 2026-11-07 .. 2026-11-11.
+    first.startDate = "2026-11-07";
+    first.dueDate = "2026-11-11";
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=timeline`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project timeline" });
+
+    // (a) Edit only startDate while dueDate changes remotely from 11/11 -> 15/11.
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const startInput = (await screen.findByLabelText("Start date of #1")) as HTMLInputElement;
+    const dueInput = screen.getByLabelText("Due date of #1") as HTMLInputElement;
+    fireEvent.change(startInput, { target: { value: "2026-11-08" } });
+
+    await act(async () => {
+      first.dueDate = "2026-11-15";
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+
+    await waitFor(() => expect(dueInput.value).toBe("2026-11-15"));
+    await app.user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((issue) => issue.number === 1);
+      expect(updated?.startDate).toBe("2026-11-08");
+      expect(updated?.dueDate).toBe("2026-11-15");
+    });
+    const lastStartOnlyPatch = [...server.calls].reverse().find((call) => call.method === "updateIssue");
+    expect(lastStartOnlyPatch?.params.startDate).toBe("2026-11-08");
+    expect("dueDate" in (lastStartOnlyPatch?.params ?? {})).toBe(false);
+
+    // (b) Symmetric: edit only dueDate while startDate changes remotely from 08/11 -> 09/11.
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const startInput2 = (await screen.findByLabelText("Start date of #1")) as HTMLInputElement;
+    const dueInput2 = screen.getByLabelText("Due date of #1") as HTMLInputElement;
+    fireEvent.change(dueInput2, { target: { value: "2026-11-14" } });
+
+    await act(async () => {
+      first.startDate = "2026-11-09";
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+
+    await waitFor(() => expect(startInput2.value).toBe("2026-11-09"));
+    await app.user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((issue) => issue.number === 1);
+      expect(updated?.startDate).toBe("2026-11-09");
+      expect(updated?.dueDate).toBe("2026-11-14");
+    });
+    const lastDueOnlyPatch = [...server.calls].reverse().find((call) => call.method === "updateIssue");
+    expect(lastDueOnlyPatch?.params.dueDate).toBe("2026-11-14");
+    expect("startDate" in (lastDueOnlyPatch?.params ?? {})).toBe(false);
+
+    // (c) Explicit clear of a single date sends only startDate: null and keeps dueDate intact.
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const startInput3 = await screen.findByLabelText("Start date of #1");
+    fireEvent.change(startInput3, { target: { value: "" } });
+    await app.user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((issue) => issue.number === 1);
+      expect(updated?.startDate).toBeNull();
+      expect(updated?.dueDate).toBe("2026-11-14");
+    });
+    const lastClearOnePatch = [...server.calls].reverse().find((call) => call.method === "updateIssue");
+    expect(lastClearOnePatch?.params.startDate).toBeNull();
+    expect("dueDate" in (lastClearOnePatch?.params ?? {})).toBe(false);
+  });
+
+  test("keeps per-task write lock active across tab switches (Timeline -> List -> Timeline) while PATCH is held", async () => {
+    const server = newServer();
+    seedTimelineCatalogue(server);
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=timeline`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project timeline" });
+
+    const updateGate = server.hold("updateIssue");
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Move #1 1 day later" }));
+
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    });
+
+    // Switch to List and back to Timeline while the first updateIssue is still held.
+    await app.user.click(screen.getByRole("tab", { name: "List" }));
+    await screen.findByRole("list", { name: "To do" });
+    await app.user.click(screen.getByRole("tab", { name: "Timeline" }));
+    await screen.findByRole("region", { name: "Project timeline" });
+
+    // Reopen popover and attempt -1 day -> must stay disabled and send zero additional PATCHes.
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const shiftBackBtn = (await screen.findByRole("button", {
+      name: "Move #1 1 day earlier",
+    })) as HTMLButtonElement;
+    expect(shiftBackBtn.disabled).toBe(true);
+    fireEvent.click(shiftBackBtn);
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+
+    // Release the held first PATCH -> completes cleanly and re-enables the shortcut.
+    await act(async () => {
+      updateGate.release();
+    });
+    await waitFor(() => expect(shiftBackBtn.disabled).toBe(false));
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    const updated = server.work.issues.find((issue) => issue.number === 1);
+    expect(updated?.startDate).toBe("2026-11-08");
+    expect(updated?.dueDate).toBe("2026-11-12");
+  });
+
+  test("blocks any second write after a 403 while listIssues revalidation is held, even after hiding and re-showing via search", async () => {
+    const server = newServer();
+    seedTimelineCatalogue(server);
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=timeline`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project timeline" });
+
+    // Hold first updateIssue with a forced 403 and hold the subsequent listIssues revalidation.
+    const updateGate = server.hold("updateIssue");
+    server.force("updateIssue", { kind: "error", status: 403, code: "forbidden" }, 1);
+    const listGate = server.hold("listIssues");
+
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Move #1 1 day later" }));
+
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    });
+
+    await act(async () => {
+      updateGate.release();
+    });
+
+    // Auth lock engages while listIssues refetch is held.
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Reschedule #1" })).toBeNull();
+    });
+
+    // Hide task #1 via toolbar search, then clear search to remount its row.
+    const searchInput = screen.getByRole("searchbox", { name: "Search tasks" });
+    await app.user.type(searchInput, "zzz-no-match");
+    await screen.findByText("Nothing matches");
+    await app.user.clear(searchInput);
+
+    // Task #1 reappears, still locked so no second write can fire while listIssues is held.
+    const board = await screen.findByRole("region", { name: "Project timeline" });
+    expect(
+      within(board).getByRole("button", { name: /#1 Reprint the spring catalogue, To do/ }),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Reschedule #1" })).toBeNull();
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+
+    await act(async () => {
+      listGate.release();
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Reschedule #1" })).toBeDefined();
+    });
+  });
+
+  test("disables and blocks -1d/+1d shortcuts on legacy inverted date ranges until fixed manually", async () => {
+    const server = newServer();
+    const { first } = seedTimelineCatalogue(server);
+    first.startDate = "2026-11-13";
+    first.dueDate = "2026-11-11";
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=timeline`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project timeline" });
+
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const shiftBackBtn = (await screen.findByRole("button", {
+      name: "Move #1 1 day earlier",
+    })) as HTMLButtonElement;
+    const shiftForwardBtn = screen.getByRole("button", {
+      name: "Move #1 1 day later",
+    }) as HTMLButtonElement;
+
+    expect(shiftBackBtn.disabled).toBe(true);
+    expect(shiftForwardBtn.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toBe("Start date must be on or before the due date.");
+
+    fireEvent.click(shiftBackBtn);
+    fireEvent.click(shiftForwardBtn);
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+
+    // Fix manually by setting startDate <= dueDate and applying.
+    const startInput = screen.getByLabelText("Start date of #1");
+    fireEvent.change(startInput, { target: { value: "2026-11-10" } });
+    await app.user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => {
+      const updated = server.work.issues.find((issue) => issue.number === 1);
+      expect(updated?.startDate).toBe("2026-11-10");
+      expect(updated?.dueDate).toBe("2026-11-11");
+    });
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+
+    // After manual fix, shortcuts are re-enabled.
+    await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+    const fixedShiftBack = (await screen.findByRole("button", {
+      name: "Move #1 1 day earlier",
+    })) as HTMLButtonElement;
+    const fixedShiftForward = screen.getByRole("button", {
+      name: "Move #1 1 day later",
+    }) as HTMLButtonElement;
+    expect(fixedShiftBack.disabled).toBe(false);
+    expect(fixedShiftForward.disabled).toBe(false);
+  });
 });
