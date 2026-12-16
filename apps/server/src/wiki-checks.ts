@@ -656,6 +656,7 @@ async function neighborsOf(
   // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
   // they are compared directly, after the search's own; past the cap they count as unsearched.
   let pending: string[] = [];
+  let pendingCondition: SQL | undefined;
   let vectorFailed = false;
   try {
     const vectorOn = !!embedder && (await deps.search.vectorOn());
@@ -668,20 +669,19 @@ async function neighborsOf(
       // Chunks the index marked `none` (never embedded) wait for nothing, unless others are queued.
       const queued = chunk(sql`embed_state in ('pending', 'working')`);
       const never = chunk(sql`embed_state = 'none'`);
+      pendingCondition = and(
+        eq(knowledgePages.docStatus, "official"),
+        embeddableSql,
+        sql`not ${embedded} and (${queued} or not ${never})`,
+      );
       pending = (
         await deps.db
           .select({ id: knowledgePages.id })
           .from(knowledgePages)
           .leftJoin(officialRev, officialRevisionJoinOn())
-          .where(
-            and(
-              tipOfficialMeetsSql(page, viewer),
-              embeddableSql,
-              sql`not ${embedded} and (${queued} or not ${never})`,
-            ),
-          )
+          .where(and(meetsSql(page, viewer), pendingCondition))
           .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
-          .limit(PROMOTION_NEIGHBORS * 2 + 1)
+          .limit(PROMOTION_NEIGHBORS * 2)
       ).map((r) => r.id);
       const near = await deps.db.execute(sql`
         select ${searchChunks.sourceId} as id from ${searchChunks}
@@ -701,47 +701,27 @@ async function neighborsOf(
   const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
   const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
   const seen = new Set<string>(searchTop);
-  const pendingExtra = pending.filter((id) => !seen.has(id));
-  const pendingTaken = pendingExtra.slice(0, PROMOTION_NEIGHBORS);
+  const pendingTaken = pending.filter((id) => !seen.has(id)).slice(0, PROMOTION_NEIGHBORS);
   for (const id of pendingTaken) seen.add(id);
 
   // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
   // not the pinned official revision, so compare their pinned revisions directly (excluding IDs already selected
-  // above to avoid duplicates under concurrent edits) and count overflow.
-  const divergedFilter = and(
-    meetsSql(page, viewer),
-    divergedOfficialSql(),
-    seen.size ? notInArray(knowledgePages.id, [...seen]) : undefined,
-  );
+  // above to avoid duplicates under concurrent edits).
   const divergedTop = await deps.db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
     .leftJoin(officialRev, officialRevisionJoinOn())
-    .where(divergedFilter)
+    .where(
+      and(
+        meetsSql(page, viewer),
+        divergedOfficialSql(),
+        seen.size ? notInArray(knowledgePages.id, [...seen]) : undefined,
+      ),
+    )
     .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
-    .limit(PROMOTION_NEIGHBORS + 1);
-  const divergedSelected = divergedTop.slice(0, PROMOTION_NEIGHBORS).map((r) => r.id);
-  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedSelected])];
+    .limit(PROMOTION_NEIGHBORS);
+  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedTop.map((r) => r.id)])];
   const comparedIds = new Set(order);
-  const pendingOverflowIds = [...new Set(pendingExtra.slice(PROMOTION_NEIGHBORS))].filter(
-    (id) => !comparedIds.has(id),
-  );
-  let divergedOverflow = 0;
-  if (divergedTop.length > PROMOTION_NEIGHBORS) {
-    const excluded = [...new Set([...comparedIds, ...pendingOverflowIds])];
-    const [extraDiverged] = await deps.db
-      .select({ n: count() })
-      .from(knowledgePages)
-      .leftJoin(officialRev, officialRevisionJoinOn())
-      .where(
-        and(
-          meetsSql(page, viewer),
-          divergedOfficialSql(),
-          excluded.length ? notInArray(knowledgePages.id, excluded) : undefined,
-        ),
-      );
-    divergedOverflow = Number(extraDiverged?.n ?? 0);
-  }
   const found: OfficialNeighbor[] = order.length
     ? await deps.db
         .select({
@@ -760,24 +740,27 @@ async function neighborsOf(
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  let tipUnsearched = pendingOverflowIds.length;
-  // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
-  // tip-official page it could have found unsearched, unless the words already brought it.
-  if (vectorFailed) {
-    const [eligible] = await deps.db
-      .select({ n: count() })
-      .from(knowledgePages)
-      .leftJoin(officialRev, officialRevisionJoinOn())
-      .where(
-        and(
-          tipOfficialMeetsSql(page, viewer),
-          embeddableSql,
-          comparedIds.size ? notInArray(knowledgePages.id, [...comparedIds]) : undefined,
-        ),
-      );
-    tipUnsearched = Math.max(tipUnsearched, Number(eligible?.n ?? 0));
-  }
-  return { rows, unsearched: tipUnsearched + divergedOverflow };
+  // Count every eligible official page not in `comparedIds` that still needs direct comparison: diverged
+  // official pages, pending-embedding tip-official pages, or (when vector search failed/skipped) any
+  // embeddable tip-official page. A single COUNT(*) over one OR avoids double-counting and cap drift.
+  const tipUnsearchedCondition = vectorFailed
+    ? and(eq(knowledgePages.docStatus, "official"), embeddableSql)
+    : pendingCondition;
+  const unsearchedCondition = tipUnsearchedCondition
+    ? or(divergedOfficialSql(), tipUnsearchedCondition)
+    : divergedOfficialSql();
+  const [unsearchedRow] = await deps.db
+    .select({ n: count() })
+    .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
+    .where(
+      and(
+        meetsSql(page, viewer),
+        unsearchedCondition,
+        comparedIds.size ? notInArray(knowledgePages.id, [...comparedIds]) : undefined,
+      ),
+    );
+  return { rows, unsearched: Number(unsearchedRow?.n ?? 0) };
 }
 
 async function impactedOf(db: Db, page: WikiRow) {

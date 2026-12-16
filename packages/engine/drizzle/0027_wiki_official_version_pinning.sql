@@ -63,7 +63,7 @@ classified AS (
     CASE
       WHEN po."proven_version" IS NULL THEN 'missing_provenance'
       WHEN po."proven_version" < kp."version"
-        AND (kp."doc_kind" = 'policy' OR pr."doc_kind" = 'policy') THEN 'unrecoverable_policy_spec'
+        AND COALESCE(pr."doc_kind", kp."doc_kind") = 'policy' THEN 'unrecoverable_policy_spec'
       ELSE NULL
     END AS "revalidation_reason"
   FROM "knowledge_pages" kp

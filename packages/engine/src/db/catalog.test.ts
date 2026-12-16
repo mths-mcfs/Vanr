@@ -1627,6 +1627,10 @@ describe("the migrations", () => {
           ('pg_diverged_spec', 'w1', 'diverged-spec', 'Discount', 'Up to 90%', 3, 'policy', 'official', 'sec_a', '{"discountMaxPct":90}', '{"type":"person","id":"u1"}'),
           -- 1c. S2: diverged policy whose v3 cleared policy_spec_json to NULL (also unrecoverable -> draft, null, locked=true + audit event).
           ('pg_diverged_cleared', 'w1', 'diverged-cleared', 'Discount cleared', 'Up to 10%', 3, 'policy', 'official', 'sec_a', null, '{"type":"person","id":"u1"}'),
+          -- 1d. S14: v2 promoted as faq_external, v3 switched to policy with NULL spec -> keeps v2 pinned as FAQ.
+          ('pg_faq_to_policy', 'w1', 'faq-to-policy', 'SLA FAQ', '120h policy draft', 3, 'policy', 'official', 'sec_a', null, '{"type":"person","id":"u1"}'),
+          -- 1e. S14: v2 promoted as policy, v3 switched to doc with NULL spec -> unrecoverable_policy_spec, locked=true.
+          ('pg_policy_to_doc', 'w1', 'policy-to-doc', 'Discount doc', 'Plain text', 3, 'doc', 'official', 'sec_a', null, '{"type":"person","id":"u1"}'),
           -- 2. Clean official at tip v2.
           ('pg_clean', 'w1', 'clean', 'Clean', '48 hours', 2, 'policy', 'official', 'sec_a', '{"hours":48}', '{"type":"person","id":"u1"}'),
           -- 2b. S3: official at tip v2 with proven event but no page_revisions row yet (materialized before update).
@@ -1649,6 +1653,10 @@ describe("the migrations", () => {
           ('pg_diverged_spec', 3, 'Discount', 'Up to 90%', '{"type":"person","id":"u2"}', 'meta'),
           ('pg_diverged_cleared', 2, 'Discount cleared', 'Up to 10%', '{"type":"person","id":"u1"}', 'promoted'),
           ('pg_diverged_cleared', 3, 'Discount cleared', 'Up to 10%', '{"type":"person","id":"u2"}', 'meta'),
+          ('pg_faq_to_policy', 2, 'SLA FAQ', '48h', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_faq_to_policy', 3, 'SLA FAQ', '120h policy draft', '{"type":"person","id":"u2"}', 'meta'),
+          ('pg_policy_to_doc', 2, 'Discount doc', 'Max 10%', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_policy_to_doc', 3, 'Discount doc', 'Plain text', '{"type":"person","id":"u2"}', 'meta'),
           ('pg_clean', 1, 'Clean', 'draft', '{"type":"person","id":"u1"}', null),
           ('pg_clean', 2, 'Clean', '48 hours', '{"type":"person","id":"u1"}', 'promoted'),
           ('pg_created_off', 1, 'Direct', 'Rule', '{"type":"person","id":"u1"}', null),
@@ -1667,6 +1675,10 @@ describe("the migrations", () => {
           ('ev_ds3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_spec', '{"pageId":"pg_diverged_spec","version":3,"action":"updated","docKind":"policy","docStatus":"official"}'),
           ('ev_dc2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_cleared', '{"pageId":"pg_diverged_cleared","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
           ('ev_dc3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_cleared', '{"pageId":"pg_diverged_cleared","version":3,"action":"updated","docKind":"policy","docStatus":"official"}'),
+          ('ev_fp2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_faq_to_policy', '{"pageId":"pg_faq_to_policy","version":2,"action":"promoted","docKind":"faq_external","docStatus":"official"}'),
+          ('ev_fp3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_faq_to_policy', '{"pageId":"pg_faq_to_policy","version":3,"action":"updated","docKind":"policy","docStatus":"official"}'),
+          ('ev_pd2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_policy_to_doc', '{"pageId":"pg_policy_to_doc","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
+          ('ev_pd3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_policy_to_doc', '{"pageId":"pg_policy_to_doc","version":3,"action":"updated","docKind":"doc","docStatus":"official"}'),
           ('ev_c1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":1,"action":"created","docKind":"policy","docStatus":"draft"}'),
           ('ev_c2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
           ('ev_nr2', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_no_rev', '{"pageId":"pg_no_rev","version":2,"action":"promoted","docKind":"faq_external","docStatus":"official"}'),
@@ -1694,7 +1706,9 @@ describe("the migrations", () => {
         { id: "pg_diverged_cleared", doc_status: "draft", version: 3, official_version: null, locked: true },
         { id: "pg_diverged_spec", doc_status: "draft", version: 3, official_version: null, locked: true },
         { id: "pg_draft", doc_status: "draft", version: 1, official_version: null, locked: false },
+        { id: "pg_faq_to_policy", doc_status: "draft", version: 3, official_version: 2, locked: false },
         { id: "pg_no_rev", doc_status: "official", version: 2, official_version: 2, locked: false },
+        { id: "pg_policy_to_doc", doc_status: "draft", version: 3, official_version: null, locked: true },
         { id: "pg_repromoted", doc_status: "draft", version: 5, official_version: 4, locked: false },
         { id: "pg_unproven", doc_status: "draft", version: 2, official_version: null, locked: true },
       ]);
@@ -1761,6 +1775,17 @@ describe("the migrations", () => {
           },
         },
         {
+          subject_id: "pg_policy_to_doc",
+          status: "delivered",
+          payload_json: {
+            pageId: "pg_policy_to_doc",
+            version: 3,
+            docKind: "doc",
+            reason: "unrecoverable_policy_spec",
+            previousLocked: false,
+          },
+        },
+        {
           subject_id: "pg_unproven",
           status: "delivered",
           payload_json: {
@@ -1785,6 +1810,17 @@ describe("the migrations", () => {
         { version: 2, doc_kind: "faq_external", sector_id: "sec_a", policy_spec_json: null },
         { version: 3, doc_kind: "doc", sector_id: "sec_b", policy_spec_json: null },
       ]);
+      // S14: faq_external -> policy preserves v2 as active FAQ (join on official_version yields v2 body/kind).
+      expect(
+        (
+          await pg.query(
+            `select kp.id, pr.version, pr.doc_kind, pr.body
+             from knowledge_pages kp
+             join page_revisions pr on pr.page_id = kp.id and pr.version = kp.official_version
+             where kp.id = 'pg_faq_to_policy'`,
+          )
+        ).rows,
+      ).toEqual([{ id: "pg_faq_to_policy", version: 2, doc_kind: "faq_external", body: "48h" }]);
 
       // Strict CHECK rejects every illegal combination of (doc_status, version, official_version).
       for (const bad of [

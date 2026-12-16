@@ -15,7 +15,7 @@ import type { RunningServer } from "../src/server";
 import { createPage, pageBySlug, pageLock } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
 import { blocksPromotion, checkWikiPromotion } from "../src/wiki-checks";
-import { compileExternalFaqPackage, externalFaqPages, wikiTxWriter } from "../src/wiki-official";
+import { compileExternalFaqPackage, externalFaqPages, promotePage, wikiTxWriter } from "../src/wiki-official";
 import { checkWatchersForDatabase } from "../src/wiki-watchers";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -2169,6 +2169,112 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       await isolated.stop();
     }
   });
+
+  test(
+    "S15: 12 pending pages + 5 lexical matches + 11th edited mid-search still counts the 12th and blocks promotePage",
+    async () => {
+      const isolated = await startTestServer();
+      try {
+        const idb = isolated.deps.db;
+        const ana = await signedIn(isolated, "Ana", email("s15-ana"));
+        const { workspaceId } = await seedWorkspace(isolated, ana, "S15 Ops");
+        const beto = await memberOf(isolated, workspaceId, "Beto", email("s15-beto"));
+        const pages = `/api/v1/workspaces/${workspaceId}/wiki/pages`;
+        const slugs: string[] = [];
+        for (let i = 0; i < 12; i++) {
+          const item = await call(ana, "POST", pages, {
+            title: i < 5 ? `Engenharia ${i}` : `Receita ${i}`,
+            body: i < 5 ? "Engenharia computador" : "Bolo de chocolate",
+          });
+          const slug = item.body.slug as string;
+          await call(ana, "POST", `${pages}/${slug}/promote`, {
+            parentVersion: 1,
+            resolution: "override",
+            reason: "ok",
+          });
+          slugs.push(slug);
+        }
+        // Pin deterministic updated_at order: 0..4 lexical (newest), 5..9 direct pending, 10 edited mid-search, 11 unchecked.
+        for (let i = 0; i < slugs.length; i++) {
+          await idb.execute(
+            sql`update knowledge_pages set updated_at = now() - (${i} || ' minutes')::interval where slug = ${slugs[i]}`,
+          );
+        }
+        const cand = await call(ana, "POST", pages, { title: "Engenharia nova", body: "Computador" });
+        const row = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        await idb.execute(
+          sql`alter table search_chunks add column embedding text, add column embedding_model text`,
+        );
+        await idb.execute(sql`update search_chunks set embed_state = 'pending' where source_kind = 'wiki'`);
+
+        let flip = true;
+        const dialect = new PgDialect();
+        const wrapped = new Proxy(idb, {
+          get(target, prop) {
+            if (prop !== "execute") return Reflect.get(target, prop);
+            return async (stmt: Parameters<typeof idb.execute>[0]) => {
+              const text = typeof stmt === "string" ? stmt : dialect.sqlToQuery(stmt.getSQL()).sql;
+              if (!text.includes("::halfvec")) return idb.execute(stmt);
+              if (flip) {
+                flip = false;
+                const edit = await call(beto, "PUT", `${pages}/${slugs[10]}`, {
+                  parentVersion: 2,
+                  body: "Alterada durante busca",
+                });
+                expect(edit.status).toBe(200);
+                expect(edit.body.officialVersion).toBe(2);
+              }
+              return { rows: [] };
+            };
+          },
+        });
+        (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
+        const fakeDeps = {
+          ...isolated.deps,
+          db: wrapped,
+          testModelFor: async () => () => false,
+          config: {
+            ...isolated.deps.config,
+            search: { ...isolated.deps.config.search, embedder: { kind: "fake" as const } },
+          },
+          runtime: {
+            ...isolated.deps.runtime,
+            providerForWorkspace: async () => ({
+              kind: "anthropic" as const,
+              keySource: "workspace" as const,
+              async *stream() {
+                yield {
+                  type: "turn" as const,
+                  content: [{ type: "text" as const, text: "NONE" }],
+                  raw: null,
+                  stop: "end_turn" as const,
+                  usage: emptyUsage(),
+                };
+              },
+            }),
+          },
+        };
+        const outcome = await promotePage(fakeDeps, {
+          row,
+          me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+          parentVersion: 1,
+        });
+        expect(outcome.outcome).toBe("conflicts");
+        if (outcome.outcome === "conflicts") {
+          expect(outcome.report.neighbors).toHaveLength(11);
+          expect(new Set(outcome.report.neighbors.map((x) => x.slug)).size).toBe(11);
+          expect(outcome.report.neighbors.map((x) => x.slug)).toContain(slugs[10] ?? "");
+          expect(outcome.report.neighbors.map((x) => x.slug)).not.toContain(slugs[11] ?? "");
+          expect(outcome.report.uncheckedNeighbors).toBeGreaterThanOrEqual(1);
+        }
+        const after = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        expect(after).toMatchObject({ docStatus: "draft", version: 1, officialVersion: null });
+      } finally {
+        await isolated.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
 
   test("S12: proposal targetVersion rejects stale diverged tip with 409 without writing, allows current version, and never blocks plain override", async () => {
     const { workspaceId, ana, beto } = await team();
