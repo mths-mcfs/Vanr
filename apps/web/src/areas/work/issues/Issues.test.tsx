@@ -396,6 +396,36 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
     });
     expect(wsAfterAgent.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
 
+    // S12: archived agent returns 404 and out-of-audience agent returns 403, preserving previous agentId
+    const archivedAgent = server.agents.find((a) => a.id === "agt_tally");
+    const restrictedAgent = server.agents.find((a) => a.id === "agt_ledger");
+    if (!archivedAgent || !restrictedAgent) throw new Error("Expected seeded agents");
+    archivedAgent.archivedAt = "2026-11-03T00:00:00.000Z";
+    restrictedAgent.ownerUserId = "usr_jonas";
+    restrictedAgent.audience = { mode: "people", userIds: ["usr_jonas"] };
+
+    await expect(
+      ana.api.updateProjectStatus({
+        workspaceId,
+        projectId: "prj_catalogue",
+        statusId: "col_prj_catalogue_todo",
+        body: { agentId: archivedAgent.id },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    const afterArchived = await ana.api.listProjectStatuses({ workspaceId, projectId: "prj_catalogue" });
+    expect(afterArchived.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
+
+    await expect(
+      ana.api.updateProjectStatus({
+        workspaceId,
+        projectId: "prj_catalogue",
+        statusId: "col_prj_catalogue_todo",
+        body: { agentId: restrictedAgent.id },
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    const afterOutOfAudience = await ana.api.listProjectStatuses({ workspaceId, projectId: "prj_catalogue" });
+    expect(afterOutOfAudience.find((s) => s.id === "col_prj_catalogue_todo")?.agentId).toBe("agt_scout");
+
     // S8: moving status right within stage, moving to done without index, and moveTo task order
     const withSecond = await ana.api.createProjectStatus({
       workspaceId,

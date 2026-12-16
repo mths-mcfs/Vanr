@@ -2131,8 +2131,18 @@ export class FakeWork {
             if (!allowsAgent) {
               return fail(403, "forbidden", "Agents cannot be assigned to statuses in a private project");
             }
-            if (talks(scope, agentId) === undefined) {
+            const agent = this.host
+              .agents(scope.workspaceId, scope.user.id)
+              .find((each) => each.id === agentId && each.archivedAt === null);
+            if (!agent) {
               return fail(404, "not_found", "Agent not found");
+            }
+            const inAudience =
+              agent.audience.mode === "everyone" ||
+              agent.ownerUserId === scope.user.id ||
+              (agent.audience.mode === "people" && agent.audience.userIds.includes(scope.user.id));
+            if (!agent.reachable || !inAudience) {
+              return fail(403, "forbidden", "This agent only talks to its audience");
             }
           }
         }
