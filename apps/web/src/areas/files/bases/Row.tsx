@@ -173,10 +173,9 @@ function RowEditor({
   const inFlightRef = useRef<Promise<SaveRowResult> | null>(null);
   const inFlightCountRef = useRef(0);
   const savingBodyRef = useRef(false);
-  const openingFullPageRef = useRef(false);
   const resolvingLeaveRef = useRef(false);
-  const flushPromiseRef = useRef<Promise<boolean> | null>(null);
-  const navIntentRef = useRef(0);
+  const flushEpochRef = useRef(0);
+  const openingEpochRef = useRef<number | null>(null);
   const bypassNextNavRef = useRef(false);
 
   useEffect(() => {
@@ -218,7 +217,13 @@ function RowEditor({
       const leaves = full
         ? next.pathname !== current.pathname
         : next.pathname !== current.pathname || (next.search as Record<string, unknown>).row !== rowId;
-      if (leaves) navIntentRef.current += 1;
+      if (leaves) {
+        flushEpochRef.current += 1;
+        if (openingEpochRef.current !== null) {
+          openingEpochRef.current = null;
+          setOpeningFullPage(false);
+        }
+      }
       return leaves;
     },
     [full, hasPendingEdits, rowId],
@@ -257,84 +262,88 @@ function RowEditor({
     },
   });
 
-  const commit = async (
+  const commit = (
     patch: Parameters<typeof save>[1],
     tracked: { titleSeq?: number; bodySeq?: number } = {},
   ): Promise<SaveRowResult> => {
-    const currentSaved = savedRef.current;
-    if (currentSaved === undefined) {
-      return { ok: false, error: new Error(t("row.failed")) };
-    }
     const isDraftWrite = tracked.titleSeq !== undefined || tracked.bodySeq !== undefined;
-    const baseVersion =
-      isDraftWrite && draftVersionRef.current !== null ? draftVersionRef.current : currentSaved.version;
-    const baseRow =
-      baseVersion === currentSaved.version ? currentSaved : { ...currentSaved, version: baseVersion };
+    const run = (async (): Promise<SaveRowResult> => {
+      const currentSaved = savedRef.current;
+      if (currentSaved === undefined) {
+        return { ok: false, error: new Error(t("row.failed")) };
+      }
+      const result = await save(currentSaved, patch, undefined, {
+        ...(isDraftWrite && {
+          resolveParentVersion: () =>
+            draftVersionRef.current ?? savedRef.current?.version ?? currentSaved.version,
+        }),
+        onCommitted: (sentParentVersion, nextVersion) => {
+          if (draftVersionRef.current === sentParentVersion) {
+            draftVersionRef.current = nextVersion;
+          }
+        },
+      });
 
-    if (isDraftWrite) inFlightCountRef.current += 1;
-    const run = save(baseRow, patch, undefined, isDraftWrite ? { pinVersion: true } : undefined);
-    if (isDraftWrite) inFlightRef.current = run;
-    let result: SaveRowResult;
-    try {
-      result = await run;
-    } finally {
-      if (isDraftWrite) {
+      if (!result.ok) {
+        if (isDraftWrite) setSaveError(result.error);
+        return result;
+      }
+
+      // Clear dirty markers only after the server confirms the exact revision typed in each field.
+      if (tracked.titleSeq !== undefined && titleEditSeq.current === tracked.titleSeq) {
+        titleTyped.current = false;
+      }
+      if (tracked.bodySeq !== undefined && bodyEditSeq.current === tracked.bodySeq) {
+        bodyTyped.current = false;
+      }
+
+      const nextTitle =
+        typeof result.row.props[table.titlePropId] === "string"
+          ? String(result.row.props[table.titlePropId])
+          : savedTitleRef.current;
+      const nextBody = patch.body !== undefined ? patch.body : savedBodyRef.current;
+      savedTitleRef.current = nextTitle;
+      savedBodyRef.current = nextBody;
+      const latestSaved = savedRef.current ?? currentSaved;
+      const updatedDetail = {
+        ...latestSaved,
+        ...result.row,
+        body: nextBody,
+      };
+      savedRef.current = updatedDetail;
+      queries.setQueryData<typeof currentSaved>(rowQueryKey, (prev) =>
+        prev === undefined
+          ? prev
+          : { ...prev, ...result.row, ...(patch.body !== undefined && { body: patch.body }) },
+      );
+
+      if (!titleTyped.current && !bodyTyped.current) {
+        draftVersionRef.current = null;
+      }
+      if (isDraftWrite) setSaveError(null);
+      await row.refetch();
+      return result;
+    })();
+
+    if (isDraftWrite) {
+      inFlightCountRef.current += 1;
+      inFlightRef.current = run;
+      void run.finally(() => {
         inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
         if (inFlightRef.current === run) inFlightRef.current = null;
-      }
+      });
     }
-
-    if (!result.ok) {
-      if (isDraftWrite) setSaveError(result.error);
-      return result;
-    }
-
-    // Clear dirty markers only after the server confirms the exact revision typed in each field.
-    if (tracked.titleSeq !== undefined && titleEditSeq.current === tracked.titleSeq) {
-      titleTyped.current = false;
-    }
-    if (tracked.bodySeq !== undefined && bodyEditSeq.current === tracked.bodySeq) {
-      bodyTyped.current = false;
-    }
-
-    const nextTitle =
-      typeof result.row.props[table.titlePropId] === "string"
-        ? String(result.row.props[table.titlePropId])
-        : savedTitleRef.current;
-    const nextBody = patch.body !== undefined ? patch.body : savedBodyRef.current;
-    savedTitleRef.current = nextTitle;
-    savedBodyRef.current = nextBody;
-    const updatedDetail = {
-      ...currentSaved,
-      ...result.row,
-      body: nextBody,
-    };
-    savedRef.current = updatedDetail;
-    queries.setQueryData<typeof currentSaved>(rowQueryKey, (prev) =>
-      prev === undefined
-        ? prev
-        : { ...prev, ...result.row, ...(patch.body !== undefined && { body: patch.body }) },
-    );
-
-    if (titleTyped.current || bodyTyped.current) {
-      if (draftVersionRef.current === null || draftVersionRef.current === baseVersion) {
-        draftVersionRef.current = result.row.version;
-      }
-    } else {
-      draftVersionRef.current = null;
-    }
-    if (isDraftWrite) setSaveError(null);
-    await row.refetch();
-    return result;
+    return run;
   };
 
-  const runFlush = async (): Promise<boolean> => {
+  const flush = async (epoch: number): Promise<boolean> => {
     while (inFlightRef.current !== null) {
       const pending = inFlightRef.current;
       const settled = await pending;
+      if (flushEpochRef.current !== epoch || !mountedRef.current) return false;
       if (!settled.ok) return false;
     }
-    while (mountedRef.current && savedRef.current !== undefined) {
+    while (flushEpochRef.current === epoch && mountedRef.current && savedRef.current !== undefined) {
       const titleDirty = titleRef.current !== savedTitleRef.current;
       const bodyDirty = bodyRef.current !== savedBodyRef.current;
       if (!titleDirty && !bodyDirty) return true;
@@ -348,19 +357,10 @@ function RowEditor({
         ...(capturedTitleSeq !== undefined && { titleSeq: capturedTitleSeq }),
         ...(capturedBodySeq !== undefined && { bodySeq: capturedBodySeq }),
       });
+      if (flushEpochRef.current !== epoch || !mountedRef.current) return false;
       if (!result.ok) return false;
     }
-    return true;
-  };
-
-  const flush = (): Promise<boolean> => {
-    if (flushPromiseRef.current !== null) return flushPromiseRef.current;
-    const run = runFlush();
-    flushPromiseRef.current = run;
-    void run.finally(() => {
-      if (flushPromiseRef.current === run) flushPromiseRef.current = null;
-    });
-    return run;
+    return flushEpochRef.current === epoch && mountedRef.current;
   };
 
   const commitTitle = () => {
@@ -387,17 +387,17 @@ function RowEditor({
   };
 
   const openFullPage = async () => {
-    if (openingFullPageRef.current) return;
-    const intent = ++navIntentRef.current;
+    if (openingEpochRef.current !== null && openingEpochRef.current === flushEpochRef.current) return;
+    const epoch = ++flushEpochRef.current;
     if (!hasPendingEdits()) {
       void go("baseRow", { workspaceId, baseId: base.id, rowId });
       return;
     }
-    openingFullPageRef.current = true;
+    openingEpochRef.current = epoch;
     setOpeningFullPage(true);
     try {
-      const ok = await flush();
-      if (!ok || !mountedRef.current || navIntentRef.current !== intent) return;
+      const ok = await flush(epoch);
+      if (!ok || !mountedRef.current || flushEpochRef.current !== epoch) return;
       bypassNextNavRef.current = true;
       try {
         await go("baseRow", { workspaceId, baseId: base.id, rowId });
@@ -405,20 +405,26 @@ function RowEditor({
         bypassNextNavRef.current = false;
       }
     } finally {
-      openingFullPageRef.current = false;
-      setOpeningFullPage(false);
+      if (openingEpochRef.current === epoch) {
+        openingEpochRef.current = null;
+        setOpeningFullPage(false);
+      }
     }
   };
 
   const keepEditing = () => {
     if (resolvingLeaveRef.current) return;
-    navIntentRef.current += 1;
+    flushEpochRef.current += 1;
+    openingEpochRef.current = null;
+    setOpeningFullPage(false);
     if (blocker.status === "blocked") blocker.reset();
   };
 
   const discardAndLeave = () => {
     if (resolvingLeaveRef.current) return;
-    navIntentRef.current += 1;
+    flushEpochRef.current += 1;
+    openingEpochRef.current = null;
+    setOpeningFullPage(false);
     titleTyped.current = false;
     bodyTyped.current = false;
     draftVersionRef.current = null;
@@ -432,12 +438,14 @@ function RowEditor({
 
   const saveAndContinue = async () => {
     if (resolvingLeaveRef.current || blocker.status !== "blocked") return;
-    const intent = ++navIntentRef.current;
+    const epoch = ++flushEpochRef.current;
+    openingEpochRef.current = null;
+    setOpeningFullPage(false);
     resolvingLeaveRef.current = true;
     setResolvingLeave(true);
     try {
-      const ok = await flush();
-      if (navIntentRef.current !== intent) return;
+      const ok = await flush(epoch);
+      if (flushEpochRef.current !== epoch) return;
       if (ok) blocker.proceed();
       else blocker.reset();
     } finally {

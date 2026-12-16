@@ -173,7 +173,14 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
 }
 
 /** Explicit outcome of saving a row so callers can keep unsaved drafts and abort navigation on failure. */
-export type SaveRowResult = { ok: true; row: BaseRow } | { ok: false; error: unknown };
+export type SaveRowResult = { ok: true; row: BaseRow; parentVersion: number } | { ok: false; error: unknown };
+
+export type SaveRowOptions = {
+  /** Resolves the parentVersion right when this queued request sends, after earlier items commit. */
+  resolveParentVersion?: () => number;
+  /** Runs synchronously inside the serialized queue on server commit, before the next item sends. */
+  onCommitted?: (sentParentVersion: number, nextVersion: number) => void;
+};
 
 /**
  * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
@@ -195,7 +202,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
       row: BaseRow,
       patch: BaseRowBody,
       move?: { position: string | undefined },
-      options?: { pinVersion?: boolean },
+      options?: SaveRowOptions,
     ): Promise<SaveRowResult> => {
       const { pending, moves, newest, open, confirmed, refused } = savesOf(client);
       const rowsKey = prefixKey(client, {
@@ -253,15 +260,17 @@ export function useSaveRow(workspaceId: string, baseId: string) {
             ? patch
             : { ...patch, props: { ...Object.fromEntries(carried), ...patch.props } };
         try {
+          const parentVersion = options?.resolveParentVersion?.() ?? current.version;
           const saved = await client.api.updateBaseRow({
             workspaceId,
             baseId,
             rowId: row.id,
-            body: { ...body, parentVersion: options?.pinVersion ? row.version : current.version },
+            body: { ...body, parentVersion },
           });
           newest.set(row.id, saved);
           confirmed.set(row.id, fresher(saved, confirmed.get(row.id)));
-          return { ok: true, row: saved };
+          options?.onCommitted?.(parentVersion, saved.version);
+          return { ok: true, row: saved, parentVersion };
         } catch (error) {
           newest.delete(row.id);
           if (move !== undefined && body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)
