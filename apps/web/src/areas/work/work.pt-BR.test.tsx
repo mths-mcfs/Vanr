@@ -243,6 +243,9 @@ test("o projeto, as 4 visões, templates e a paleta de comandos falam português
 
 test("detalhes humanos da tarefa (subtarefas, checklists, anexos, links e menções) falam português", async () => {
   const server = newServer();
+  const seeded = server.work.issues.find((issue) => issue.number === 1);
+  if (seeded === undefined) throw new Error("Expected seeded issue #1");
+  seeded.sessionCapUsd = 12;
   const app = await renderApp({
     path: "/workspace/workspace_birchwood/issues/1",
     server,
@@ -263,7 +266,12 @@ test("detalhes humanos da tarefa (subtarefas, checklists, anexos, links e menç�
   expect(screen.getByRole("button", { name: "Anexar arquivo ao comentário" })).toBeDefined();
   // AI/delegation controls stay tucked away behind the drawer by default.
   expect(screen.queryByText("Teto por sessão (US$)") === null).toBe(true);
-  expect(screen.queryByText("Session cap") === null).toBe(true);
+  expect(screen.queryByText("Cap per session (US$)") === null).toBe(true);
+
+  // Expanding the delegation drawer reveals the session cap in Portuguese (never English).
+  await app.user.click(screen.getByRole("button", { name: "Delegação e IA" }));
+  expect(await screen.findByText("Teto por sessão (US$)")).toBeDefined();
+  expect(screen.queryByText("Cap per session (US$)") === null).toBe(true);
 
   await app.user.click(screen.getByRole("button", { name: "Adicionar link" }));
   const linksRegion = screen.getByRole("region", { name: "Links" });

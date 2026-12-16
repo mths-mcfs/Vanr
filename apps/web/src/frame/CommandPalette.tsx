@@ -183,7 +183,11 @@ function Commands({
   const list = useRef<HTMLDivElement>(null);
 
   const channels = useApiQuery("listChannels", { workspaceId }).data;
-  const projects = useApiQuery("listProjects", { workspaceId }).data;
+  const projectsQuery = useApiQuery("listProjects", { workspaceId });
+  const projects =
+    projectsQuery.isSuccess && !projectsQuery.isFetching && !projectsQuery.isError
+      ? projectsQuery.data
+      : undefined;
   const dms = useApiQuery("getDms", { workspaceId }).data;
   const agents = useApiQuery("listAgents", { workspaceId }).data;
   const typed = query.trim();

@@ -399,6 +399,63 @@ describe("the command palette", () => {
     expect(screen.getByText("No place or action has that name.")).toBeDefined();
     expect(options()).not.toContain("Archived campaign");
   });
+
+  test("hides stale cached projects after revocation while listProjects is revalidating or failing", async () => {
+    const server = newServer();
+    // Grant usr_iris temporary access to private prj_roadmap so it lands in the query cache.
+    server.work.projectMembers.push({
+      workspaceId: WS,
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: new Date(0).toISOString(),
+    });
+    const app = await open(HOME, { server, signedInAs: "usr_iris" });
+    await palette();
+    await waitFor(() => expect(options()).toContain("Q4 roadmap"));
+    expect(options()).toContain("Spring catalogue");
+
+    // Revoke access and hold listProjects: stale Q4 roadmap must vanish immediately while revalidating.
+    const index = server.work.projectMembers.findIndex(
+      (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
+    );
+    if (index >= 0) server.work.projectMembers.splice(index, 1);
+
+    const held = server.hold("listProjects");
+    await act(async () => {
+      server.emit(WS, { type: "project.deleted", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => expect(options()).not.toContain("Q4 roadmap"));
+    expect(screen.queryByRole("group", { name: "Projects" }) === null).toBe(true);
+
+    // If revalidation fails (503), stale cached projects must remain hidden even after fetching settles.
+    server.force("listProjects", { kind: "error", status: 503, code: "unavailable" }, 9);
+    held.release();
+    await act(async () => {
+      server.emit(WS, { type: "project.deleted", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => {
+      const queries = app.runtime.queryClient
+        .getQueryCache()
+        .findAll({ predicate: (query) => query.queryKey[2] === "listProjects" });
+      expect(queries.length).toBeGreaterThan(0);
+      expect(
+        queries.every((query) => query.state.status === "error" && query.state.fetchStatus === "idle"),
+      ).toBe(true);
+    });
+    expect(options()).not.toContain("Q4 roadmap");
+    expect(screen.queryByRole("group", { name: "Projects" }) === null).toBe(true);
+
+    // Once listProjects succeeds again, only the still-authorized project reappears.
+    server.unforce("listProjects");
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey[2] === "listProjects",
+      });
+    });
+    await waitFor(() => expect(options()).toContain("Spring catalogue"));
+    expect(options()).not.toContain("Q4 roadmap");
+  });
 });
 
 describe("Ctrl+B", () => {

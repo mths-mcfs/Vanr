@@ -53,7 +53,7 @@ test.describe("human project management", () => {
     const ws = owner.workspace.id;
     const api = await apiAs(owner);
 
-    const sector = await okJson<{ id: string; name: string }>(
+    const { sector } = await okJson<{ sector: { id: string; name: string } }>(
       await api.post(`/api/v1/workspaces/${ws}/sectors`, { data: { name: "Editorial" } }),
       "create sector",
     );
@@ -82,7 +82,7 @@ test.describe("human project management", () => {
     const addStatus = async (name: string, stageKey: "stage.todo" | "stage.in_progress") => {
       await chooseSelect(
         page,
-        statusDialog.getByRole("combobox", { name: t("work", "project.statuses.stage") }),
+        statusDialog.getByRole("combobox", { name: t("work", "project.statuses.stage"), exact: true }),
         t("work", stageKey),
       );
       await statusDialog.getByRole("textbox", { name: t("work", "project.statuses.name") }).fill(name);
@@ -156,9 +156,11 @@ test.describe("human project management", () => {
       page.getByRole("combobox", { name: t("work", "project.list.assigneeOf", { number: 1 }) }),
       owner.name,
     );
-    const duePatch = page.waitForResponse(
-      (res) => res.request().method() === "PATCH" && res.url().includes("/issues/") && res.ok(),
-    );
+    const duePatch = page.waitForResponse((res) => {
+      if (res.request().method() !== "PATCH" || !res.url().includes("/issues/") || !res.ok()) return false;
+      const body = res.request().postDataJSON() as Record<string, unknown> | null;
+      return body !== null && "dueDate" in body;
+    });
     await page.getByLabel(t("work", "project.list.dueDateOf", { number: 1 })).fill(tomorrow);
     await duePatch;
 
@@ -575,15 +577,47 @@ test.describe("human project management", () => {
     const ownerApi = await apiAs(owner);
     const outsiderApi = await apiAs(outsider);
 
+    const outsiderMe = await okJson<{ user: { id: string } }>(
+      await outsiderApi.get("/api/v1/me"),
+      "outsider me",
+    );
+    const outsiderId = outsiderMe.user.id;
+
+    // Seed one visible public project + task so negative assertions never pass while sidebar/palette/search are still loading.
+    const { project: publicProject } = await okJson<{ project: { id: string } }>(
+      await ownerApi.post(`/api/v1/workspaces/${ws}/projects`, {
+        data: { name: "Public Showcase", visibility: "workspace" },
+      }),
+      "create public project",
+    );
+    await okJson<{ id: string; number: number }>(
+      await ownerApi.post(`/api/v1/workspaces/${ws}/issues`, {
+        data: { title: "Showcase Brief", projectId: publicProject.id },
+      }),
+      "create public task",
+    );
+
     const { project: secretProject } = await okJson<{ project: { id: string } }>(
       await ownerApi.post(`/api/v1/workspaces/${ws}/projects`, {
         data: { name: "Secret Vault", visibility: "private" },
       }),
       "create private project",
     );
+    // Temporarily add the second user so we can assign "Siriema" to them, verify it appears in My Work, then revoke access.
+    await okJson<{ member: { userId: string } }>(
+      await ownerApi.post(`/api/v1/workspaces/${ws}/projects/${secretProject.id}/members`, {
+        data: { userId: outsiderId, role: "editor" },
+      }),
+      "add temporary project member",
+    );
     const secretTask = await okJson<{ id: string; number: number }>(
       await ownerApi.post(`/api/v1/workspaces/${ws}/issues`, {
-        data: { title: "Siriema", projectId: secretProject.id, dueDate: isoOffset(0) },
+        data: {
+          title: "Siriema",
+          projectId: secretProject.id,
+          dueDate: isoOffset(0),
+          assignee: { type: "person", id: outsiderId },
+        },
       }),
       "create private task",
     );
@@ -609,23 +643,64 @@ test.describe("human project management", () => {
     const privateFileId = refreshed.files[0];
     expect(privateFileId).toBeDefined();
 
-    // Non-member opens the workspace in an isolated browser context.
+    // Positive controls for the owner: owner can read the private task/attachment via API, and global search is live (indexes public tasks, while private-project tasks/files stay out of search_chunks by design).
+    expect((await ownerApi.get(`/api/v1/workspaces/${ws}/files/${privateFileId}`)).status()).toBe(200);
+    const ownerDrive = await okJson<{ files: { id: string }[] }>(
+      await ownerApi.get(`/api/v1/workspaces/${ws}/files`),
+      "owner list files",
+    );
+    expect(ownerDrive.files.some((file) => file.id === privateFileId)).toBe(true);
+    const ownerIssues = await okJson<{ issues: { id: string }[] }>(
+      await ownerApi.get(`/api/v1/workspaces/${ws}/issues?q=Siriema`),
+      "owner search issues",
+    );
+    expect(ownerIssues.issues.some((issue) => issue.id === secretTask.id)).toBe(true);
+    await expect
+      .poll(async () => {
+        const res = await ownerApi.get(`/api/v1/workspaces/${ws}/search?q=Showcase`);
+        expect(res.ok()).toBe(true);
+        const { hits } = (await res.json()) as { hits: { title?: string | null }[] };
+        return hits.some((hit) => (hit.title ?? "").includes("Showcase Brief"));
+      })
+      .toBe(true);
+
+    // Second user opens the workspace in an isolated browser context.
     const outsiderContext = await browserOf(browser, server, outsiderApi, locale);
     try {
       const other = await outsiderContext.newPage();
 
-      // 1. Sidebar and CommandPalette hide the private project completely.
+      // Positive control before revocation: assigned task "Siriema" appears in My Work while member.
+      await other.goto(`/workspace/${ws}/my-work`);
+      await expect(
+        other.getByRole("button", {
+          name: t("work", "myWork.openTask", { number: secretTask.number, title: "Siriema" }),
+        }),
+      ).toBeVisible();
+
+      // Revoke membership from the private project.
+      const revokeRes = await ownerApi.delete(
+        `/api/v1/workspaces/${ws}/projects/${secretProject.id}/members/${outsiderId}`,
+      );
+      expect(revokeRes.ok(), `revoke member: ${revokeRes.status()}`).toBe(true);
+
+      // 1. Sidebar and CommandPalette show the public project (loaded) and hide the revoked private project completely.
       await other.goto(`/workspace/${ws}/issues`);
       await expect(other.getByRole("heading", { level: 1, name: t("shell", "route.issues") })).toBeVisible();
       const sidebar = other.getByRole("complementary", { name: t("shell", "sidebar.label") });
+      await expect(sidebar.getByRole("link", { name: /Public Showcase/ })).toBeVisible();
       await expect(sidebar.getByRole("link", { name: /Secret Vault/ })).toHaveCount(0);
 
       await other.keyboard.press("Control+k");
       const paletteInput = other.getByRole("combobox", { name: t("shell", "palette.title") });
       await expect(paletteInput).toBeVisible();
+      const paletteProjects = other.getByRole("group", { name: t("shell", "palette.projects") });
+      await expect(
+        paletteProjects.getByRole("option", { name: "Public Showcase", exact: true }),
+      ).toBeVisible();
+      await expect(paletteProjects.getByRole("option", { name: "Secret Vault", exact: true })).toHaveCount(0);
       await paletteInput.fill("Secret Vault");
       await expect(other.getByText(t("shell", "palette.none"))).toBeVisible();
-      await expect(other.getByRole("option", { name: "Secret Vault" })).toHaveCount(0);
+      await expect(other.getByRole("option", { name: "Secret Vault", exact: true })).toHaveCount(0);
       await other.keyboard.press("Escape");
 
       // 2. Direct project URL shows the clean 404 screen with zero leak of the project name.
@@ -633,14 +708,23 @@ test.describe("human project management", () => {
       await expect(other.getByText(t("work", "project.missing.title"))).toBeVisible();
       await expect(other.getByText("Secret Vault")).toHaveCount(0);
 
-      // 3. My Work and global search do not reveal "Siriema".
+      // 3. My Work no longer reveals assigned task "Siriema" after revocation, and global search hides it.
       await other.goto(`/workspace/${ws}/my-work`);
       await expect(other.getByText(t("work", "myWork.empty.title"))).toBeVisible();
       await expect(other.getByText("Siriema")).toHaveCount(0);
 
+      await other.goto(`/workspace/${ws}/search?q=Showcase`);
+      await expect(other.getByRole("link", { name: /Showcase Brief/ })).toBeVisible();
+
       await other.goto(`/workspace/${ws}/search?q=Siriema`);
       await expect(other.getByText(t("files", "search.none", { q: "Siriema" }))).toBeVisible();
       await expect(other.getByRole("link", { name: /Siriema/ })).toHaveCount(0);
+
+      const outsiderIssues = await okJson<{ issues: { id: string }[] }>(
+        await outsiderApi.get(`/api/v1/workspaces/${ws}/issues?q=Siriema`),
+        "outsider search issues",
+      );
+      expect(outsiderIssues.issues.some((issue) => issue.id === secretTask.id)).toBe(false);
 
       // 4. Direct API and Drive access to the private project, task, and private attachment return 404/empty.
       expect((await outsiderApi.get(`/api/v1/workspaces/${ws}/projects/${secretProject.id}`)).status()).toBe(
