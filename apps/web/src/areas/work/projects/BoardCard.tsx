@@ -141,7 +141,7 @@ export const BoardCard = memo(function BoardCard({
         )}
         {archived && <span className="project-list__archived-badge">{t("project.archived")}</span>}
         {movable && (
-          <div className="project-board-card__tools" data-no-drag="">
+          <div className="project-board-card__tools">
             <button
               type="button"
               className="project-board-card__tool"
@@ -163,6 +163,7 @@ export const BoardCard = memo(function BoardCard({
                   <button
                     type="button"
                     className="project-board-card__tool"
+                    data-no-drag=""
                     aria-label={t("project.board.cardActions", { number: issue.number })}
                   >
                     <Ellipsis size={14} aria-hidden="true" />

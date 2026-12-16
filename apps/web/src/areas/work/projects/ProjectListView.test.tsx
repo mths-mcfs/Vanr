@@ -533,7 +533,11 @@ describe("ProjectListView fail-closed private viewer mode", () => {
     first.status = "todo";
     first.priority = "high";
 
-    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=list`,
+      signedInAs: "usr_iris",
+      server,
+    });
     await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
     await screen.findByRole("button", { name: /#1 Reprint the spring catalogue/ });
 
@@ -570,7 +574,7 @@ describe("ProjectListView fail-closed private viewer mode", () => {
     first.status = "todo";
     first.assignee = null;
 
-    await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    await renderApp({ path: `${HOME}/projects/prj_roadmap?view=list`, signedInAs: "usr_iris", server });
     const assigneeSelect = await screen.findByRole("combobox", { name: "Assignee of #1" });
     await openSelect(assigneeSelect);
     const options = (await screen.findAllByRole("option")).map((el) => el.textContent);
@@ -823,7 +827,11 @@ describe("PR-9 review regression guards (S1-S9)", () => {
     first.columnId = "col_prj_roadmap_todo";
     first.status = "todo";
 
-    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=list`,
+      signedInAs: "usr_iris",
+      server,
+    });
     await screen.findByRole("combobox", { name: "Status of #1" });
 
     // Open quick-add and type a draft before revalidation triggers.
@@ -865,7 +873,11 @@ describe("PR-9 review regression guards (S1-S9)", () => {
     adminTask.status = "todo";
     adminServer.force("listProjectMembers", { kind: "error", status: 503, code: "unavailable" }, 10);
 
-    await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server: adminServer });
+    await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=list`,
+      signedInAs: "usr_ana",
+      server: adminServer,
+    });
     await screen.findByRole("button", { name: /#1 Reprint the spring catalogue/ });
     await waitFor(() => expect(screen.queryByRole("combobox", { name: "Status of #1" }) === null).toBe(true));
     expect(screen.queryByRole("checkbox") === null).toBe(true);
@@ -922,7 +934,11 @@ describe("PR-9 review regression guards (S1-S9)", () => {
     // Jonas is NOT a member of private prj_roadmap (historical assignee).
     first.assignee = { type: "person", id: "usr_jonas" };
 
-    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=list`,
+      signedInAs: "usr_iris",
+      server,
+    });
     const assigneeSelect = await screen.findByRole("combobox", { name: "Assignee of #1" });
 
     // Historical assignee is shown separately, and NOT reinserted as a selectable option.

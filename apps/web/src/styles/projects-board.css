@@ -227,6 +227,10 @@
     cursor: pointer;
   }
 
+  .project-board-card__tool[data-grip] {
+    cursor: grab;
+  }
+
   .project-board-card__tool:hover {
     background-color: var(--vr-bg-active);
     color: var(--vr-fg);

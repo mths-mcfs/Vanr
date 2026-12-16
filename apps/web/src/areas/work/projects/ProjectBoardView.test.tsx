@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { queryKey } from "@vanr/client/react";
 import type { FakeServer } from "../../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { placeCard, stepCard } from "./ProjectBoardView.tsx";
@@ -143,54 +142,47 @@ describe("ProjectBoardView placement helpers", () => {
 });
 
 describe("ProjectBoardView", () => {
-  test("switches from List to Board in 1 click, renders custom columns and human cards without AI noise, and opens TaskPeek", async () => {
+  test("switches from List to Board in 1 click, loads checklists on cold cache, renders human cards without AI noise, and opens TaskPeek", async () => {
     const server = newServer();
     const { first } = seedCatalogueBoard(server);
 
-    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
-    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
-
-    // Seed cached checklists for #1 to verify checklist badge without extra requests.
-    app.runtime.queryClient.setQueryData(
-      queryKey(app.runtime.api.client, "listIssueChecklists", {
-        workspaceId: "workspace_birchwood",
-        issueId: first.id,
-      }),
-      [
+    // Seed checklists on the server only (cold client cache) to verify board fetches checklist progress.
+    server.work.checklists.push({
+      id: "cl_1",
+      workspaceId: "workspace_birchwood",
+      issueId: first.id,
+      title: "Sign-off",
+      position: 0,
+      createdAt: AT,
+      updatedAt: AT,
+      items: [
         {
-          id: "cl_1",
-          issueId: first.id,
-          title: "Sign-off",
+          id: "cli_1",
+          checklistId: "cl_1",
+          title: "Proofread",
+          done: true,
+          assigneeId: null,
+          dueDate: null,
           position: 0,
           createdAt: AT,
           updatedAt: AT,
-          items: [
-            {
-              id: "cli_1",
-              checklistId: "cl_1",
-              title: "Proofread",
-              done: true,
-              assigneeId: null,
-              dueDate: null,
-              position: 0,
-              createdAt: AT,
-              updatedAt: AT,
-            },
-            {
-              id: "cli_2",
-              checklistId: "cl_1",
-              title: "Approve color",
-              done: false,
-              assigneeId: null,
-              dueDate: null,
-              position: 1,
-              createdAt: AT,
-              updatedAt: AT,
-            },
-          ],
+        },
+        {
+          id: "cli_2",
+          checklistId: "cl_1",
+          title: "Approve color",
+          done: false,
+          assigneeId: null,
+          dueDate: null,
+          position: 1,
+          createdAt: AT,
+          updatedAt: AT,
         },
       ],
-    );
+    });
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
 
     // 1-click switch to Board tab
     await app.user.click(screen.getByRole("tab", { name: "Board" }));
@@ -207,7 +199,7 @@ describe("ProjectBoardView", () => {
     expect(within(qaCol).getByText("Nothing here")).toBeDefined();
     expect(columnCards(doneCol)).toEqual(["Archive the old invoices", "Check ink stock"]);
 
-    // Verify human card #1: priority, overdue highlight, human assignee, colored tag, subtasks, checklist, blocked, zero AI noise
+    // Verify human card #1: priority, overdue highlight, human assignee, colored tag, subtasks, cold-cache checklist, blocked, zero AI noise
     const card1 = screen.getByTestId("board-card-1");
     expect(within(card1).getByText("#1")).toBeDefined();
     expect(within(card1).getByText("High")).toBeDefined();
@@ -219,7 +211,7 @@ describe("ProjectBoardView", () => {
     const overdueBadge = card1.querySelector<HTMLElement>(".project-board-card__due");
     expect(overdueBadge?.getAttribute("data-overdue")).toBe("true");
     expect(within(card1).getByText("1/2 sub-issues")).toBeDefined();
-    expect(within(card1).getByText("1/2 checklist items")).toBeDefined();
+    expect(await within(card1).findByText("1/2 checklist items")).toBeDefined();
     expect(within(card1).getByText("Blocked")).toBeDefined();
     // Zero technical AI/USD/tool-log controls on card
     expect(within(card1).queryByText(/Scout/) === null).toBe(true);
@@ -469,6 +461,214 @@ describe("ProjectBoardView", () => {
     await screen.findByRole("region", { name: "Project board" });
     expect(await screen.findByRole("button", { name: "Move #1" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Add task in To do" })).toBeDefined();
+  });
+
+  test("invalidates permissions/session and preserves quick-add draft when createIssue returns 403 after editor->viewer demotion", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first === undefined) throw new Error("Expected issue #1");
+    first.projectId = "prj_roadmap";
+    first.columnId = "col_prj_roadmap_todo";
+    first.status = "todo";
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=board`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project board" });
+
+    await app.user.click(screen.getByRole("button", { name: "Add task in To do" }));
+    const draftInput = screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement;
+    await app.user.type(draftInput, "Draft kept on 403");
+
+    // Demote Iris to viewer on the server before submitting quick-add -> POST /issues returns 403.
+    const membership = server.work.projectMembers.find(
+      (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
+    );
+    if (membership !== undefined) membership.role = "viewer";
+
+    const callsBefore = {
+      getProject: server.calls.filter((c) => c.method === "getProject").length,
+      listProjectMembers: server.calls.filter((c) => c.method === "listProjectMembers").length,
+      listIssues: server.calls.filter((c) => c.method === "listIssues").length,
+      getMe: server.calls.filter((c) => c.method === "getMe").length,
+    };
+
+    await app.user.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() => {
+      expect(server.calls.filter((c) => c.method === "getProject").length).toBeGreaterThan(
+        callsBefore.getProject,
+      );
+      expect(server.calls.filter((c) => c.method === "listProjectMembers").length).toBeGreaterThan(
+        callsBefore.listProjectMembers,
+      );
+      expect(server.calls.filter((c) => c.method === "listIssues").length).toBeGreaterThan(
+        callsBefore.listIssues,
+      );
+      expect(server.calls.filter((c) => c.method === "getMe").length).toBeGreaterThan(callsBefore.getMe);
+    });
+
+    // Board locks to read-only while keeping the open quick-add form mounted with the user's draft.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Move #1" }) === null).toBe(true));
+    expect((screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement).value).toBe(
+      "Draft kept on 403",
+    );
+    expect((screen.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("discards dependent queued moves when an earlier move fails and blocks queued dispatch after demotion", async () => {
+    // (a) First move A->B fails -> dependent queued reorder inside B must NOT dispatch against A.
+    const server = newServer();
+    const { first } = seedCatalogueBoard(server);
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=board`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project board" });
+
+    server.force("updateIssue", { kind: "error", status: 503, code: "unavailable" }, 1);
+    const held = server.hold("updateIssue");
+
+    // Enqueue move 1: #1 from To do (A) -> In progress (B) via menu (moves to top of B)
+    await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
+
+    // Optimistically #1 is now in In progress above #5; enqueue move 2: Move down inside In progress
+    await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Move down" }));
+
+    // Release held move 1 (fails 503) -> move 2 must be discarded without dispatching a second PATCH.
+    await act(async () => held.release());
+    expect(await screen.findByText("#1 could not be moved, so it went back")).toBeDefined();
+    await waitFor(() =>
+      expect(columnCards(screen.getByRole("region", { name: /^To do, 2 cards$/ }))).toEqual([
+        "Reprint the spring catalogue",
+        "Draft the release notes",
+      ]),
+    );
+    expect(
+      server.calls.filter((call) => call.method === "updateIssue" && call.params.issueId === first.id),
+    ).toHaveLength(1);
+    app.unmount();
+
+    // (b) Demotion to viewer while move 1 is in flight prevents queued move 2 from dispatching.
+    const privServer = newServer();
+    privServer.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+    const privIssue = privServer.work.issues.find((issue) => issue.number === 1);
+    if (privIssue === undefined) throw new Error("Expected issue #1");
+    privIssue.projectId = "prj_roadmap";
+    privIssue.columnId = "col_prj_roadmap_todo";
+    privIssue.status = "todo";
+
+    const privApp = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?view=board`,
+      signedInAs: "usr_iris",
+      server: privServer,
+    });
+    await screen.findByRole("region", { name: "Project board" });
+
+    const privHeld = privServer.hold("updateIssue");
+
+    // Enqueue move 1: To do -> In progress
+    await privApp.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await privApp.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
+    await waitFor(() => expect(privServer.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
+
+    // Enqueue move 2: In progress -> Done while move 1 is still held
+    await privApp.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await privApp.user.click(await screen.findByRole("menuitem", { name: "Done" }));
+
+    // Start listProjectMembers revalidation (with Iris demoted to viewer) while move 1 is still held.
+    // Holding listProjectMembers flips effectiveCanEdit to false immediately before move 1 returns 200.
+    const membersGate = privServer.hold("listProjectMembers");
+    await act(async () => {
+      void privApp.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listProjectMembers"),
+      });
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Move #1" }) === null).toBe(true));
+
+    // Release move 1 (succeeds 200 while editor) -> queued move 2 sees live effectiveCanEdit === false
+    // and must NOT dispatch.
+    await act(async () => privHeld.release());
+    await waitFor(() => {
+      const updated = privServer.work.issues.find((issue) => issue.id === privIssue.id);
+      expect(updated?.columnId).toBe("col_prj_roadmap_in_progress");
+    });
+
+    // Complete demotion to viewer and release listProjectMembers -> board stays locked, only 1 PATCH ever sent.
+    const membership = privServer.work.projectMembers.find(
+      (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
+    );
+    if (membership !== undefined) membership.role = "viewer";
+    await act(async () => membersGate.release());
+    await act(() => Bun.sleep(30));
+    expect(privServer.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    expect(privServer.work.issues.find((issue) => issue.id === privIssue.id)?.columnId).toBe(
+      "col_prj_roadmap_in_progress",
+    );
+  });
+
+  test("starts pointer drag directly from the card grip handle (data-grip)", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueBoard(server);
+    const { elementsFromPoint, getAnimations } = document;
+
+    try {
+      Object.assign(document, { getAnimations: () => [] });
+      await renderApp({
+        path: `${HOME}/projects/prj_catalogue?view=board`,
+        signedInAs: "usr_ana",
+        server,
+      });
+      await screen.findByRole("region", { name: "Project board" });
+
+      const qaCol = screen.getByRole("region", { name: /^QA review, 0 cards$/ });
+      document.elementsFromPoint = () => [qaCol];
+
+      const grip = screen.getByRole("button", { name: "Move #1" });
+      const pointer = { button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+      const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
+
+      await act(async () => void fireEvent.pointerDown(grip, at(40, 20)));
+      await act(async () => void fireEvent.pointerMove(document, at(140, 20)));
+      await act(async () => void fireEvent.pointerMove(document, at(340, 20)));
+      await act(() => Bun.sleep(50));
+      await act(async () => void fireEvent.pointerUp(document, at(340, 20)));
+      await act(() => Bun.sleep(50));
+
+      await waitFor(() => {
+        const patchCall = server.calls.find(
+          (call) => call.method === "updateIssue" && call.params.issueId === first.id,
+        );
+        expect(patchCall?.params.columnId).toBe("col_prj_catalogue_qa");
+        expect(patchCall?.params.after).toBeNull();
+      });
+      await waitFor(() =>
+        expect(columnCards(screen.getByRole("region", { name: /^QA review, 1 cards$/ }))).toEqual([
+          "Reprint the spring catalogue",
+        ]),
+      );
+    } finally {
+      Object.assign(document, { elementsFromPoint, getAnimations });
+    }
   });
 });
 

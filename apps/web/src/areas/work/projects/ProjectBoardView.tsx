@@ -6,7 +6,7 @@
 import "../../../styles/projects-board.css";
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, type DragMoveEvent, useDroppable } from "@dnd-kit/react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
@@ -45,6 +45,7 @@ import { statusTone } from "./TaskInlineCells.tsx";
 
 const WORKSPACE_ISSUE_LIMIT = 1_000;
 const ANY_COLUMN = "project-board-card";
+const CHECKLIST_STALE_MS = 30_000;
 
 const PRIORITY_RANK: Record<IssuePriority, number> = {
   urgent: 4,
@@ -242,17 +243,20 @@ export function ProjectBoardView({
     () => new Map(),
   );
   const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
-  const [checklistCacheTick, setChecklistCacheTick] = useState(0);
 
   const latestSyncSeqRef = useRef(0);
   latestSyncSeqRef.current = Math.max(latestSyncSeqRef.current, issuesSyncSeq, issuesVariantSyncSeq);
   const issuePatchQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const issueQueueGenRef = useRef<Map<string, number>>(new Map());
   const moveTokenRef = useRef(0);
 
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
       prevProjectIdRef.current = project.id;
+      for (const [id, gen] of issueQueueGenRef.current.entries()) {
+        issueQueueGenRef.current.set(id, gen + 1);
+      }
       setConfirmedIssues(new Map());
       setOptimisticMoves(new Map());
       setSyncLockSeq(null);
@@ -269,16 +273,6 @@ export function ProjectBoardView({
       setSyncLockSeq(null);
     }
   }, [issuesError, issuesVariantSyncSeq, syncLockSeq]);
-
-  // Reflect checklist counts already present in QueryClient cache without issuing N+1 requests.
-  useEffect(() => {
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated") return;
-      if (event.query.queryKey[2] === "listIssueChecklists") {
-        setChecklistCacheTick((tick) => tick + 1);
-      }
-    });
-  }, [queryClient]);
 
   const tagsQuery = useApiQuery("listWorkTags", {
     workspaceId,
@@ -297,6 +291,10 @@ export function ProjectBoardView({
   const within = state.sortBy === "manual";
   const across = effectiveCanEdit && statuses.length > 1;
   const allowWithin = effectiveCanEdit && within;
+
+  // Always reflect live edit/sync/project guards when queued moves wake up to dispatch.
+  const liveGuardRef = useRef({ effectiveCanEdit, projectId: project.id });
+  liveGuardRef.current = { effectiveCanEdit, projectId: project.id };
 
   const resolveIssue = useCallback(
     (issue: Issue): Issue => {
@@ -360,14 +358,32 @@ export function ProjectBoardView({
     return map;
   }, [effectiveAllProjectIssues, effectiveIssues]);
 
+  // Load checklists for visible board tasks on cold cache, failing safe to [] on 403/404.
+  const checklistQueries = useQueries({
+    queries: effectiveIssues.map((issue) => ({
+      queryKey: queryKey(client, "listIssueChecklists", { workspaceId, issueId: issue.id }),
+      queryFn: async () => {
+        try {
+          return await client.api.listIssueChecklists({ workspaceId, issueId: issue.id });
+        } catch (error) {
+          if (isApiError(error) && (error.status === 403 || error.status === 404)) {
+            return [] as IssueChecklist[];
+          }
+          throw error;
+        }
+      },
+      staleTime: CHECKLIST_STALE_MS,
+      retry: false,
+      enabled: !issuesLoading && issuesError === null,
+    })),
+  });
+
   const checklistProgressById = useMemo(() => {
-    void checklistCacheTick;
     const map = new Map<string, CardProgress>();
-    for (const issue of effectiveIssues) {
-      const lists = queryClient.getQueryData<IssueChecklist[]>(
-        queryKey(client, "listIssueChecklists", { workspaceId, issueId: issue.id }),
-      );
-      if (lists === undefined || lists.length === 0) continue;
+    for (let i = 0; i < effectiveIssues.length; i += 1) {
+      const issue = effectiveIssues[i];
+      const lists = checklistQueries[i]?.data;
+      if (issue === undefined || lists === undefined || lists.length === 0) continue;
       let total = 0;
       let done = 0;
       for (const list of lists) {
@@ -379,7 +395,7 @@ export function ProjectBoardView({
       if (total > 0) map.set(issue.id, { done, total });
     }
     return map;
-  }, [checklistCacheTick, client, effectiveIssues, queryClient, workspaceId]);
+  }, [checklistQueries, effectiveIssues]);
 
   const statusById = useMemo(() => new Map(statuses.map((status) => [status.id, status])), [statuses]);
 
@@ -485,6 +501,9 @@ export function ProjectBoardView({
       if (!effectiveCanEdit || (issue.archivedAt ?? null) !== null) return;
       moveTokenRef.current += 1;
       const token = moveTokenRef.current;
+      const myGen = issueQueueGenRef.current.get(issue.id) ?? 0;
+      const enqueueProjectId = project.id;
+
       setOptimisticMoves((current) => {
         const next = new Map(current);
         next.set(issue.id, {
@@ -499,8 +518,29 @@ export function ProjectBoardView({
       const prev = issuePatchQueuesRef.current.get(issue.id) ?? Promise.resolve();
       const task = prev
         .catch(() => {})
-        .then(() => updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body }))
-        .then(() => {
+        .then(async () => {
+          const currentGen = issueQueueGenRef.current.get(issue.id) ?? 0;
+          if (currentGen !== myGen) {
+            setOptimisticMoves((current) => {
+              if (current.get(issue.id)?.token !== token) return current;
+              const next = new Map(current);
+              next.delete(issue.id);
+              return next;
+            });
+            return;
+          }
+          // Re-check live permission & sync state immediately before dispatching.
+          if (!liveGuardRef.current.effectiveCanEdit || liveGuardRef.current.projectId !== enqueueProjectId) {
+            issueQueueGenRef.current.set(issue.id, currentGen + 1);
+            setOptimisticMoves((current) => {
+              if (!current.has(issue.id)) return current;
+              const next = new Map(current);
+              next.delete(issue.id);
+              return next;
+            });
+            return;
+          }
+          await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body });
           setOptimisticMoves((current) => {
             if (current.get(issue.id)?.token !== token) return current;
             const next = new Map(current);
@@ -509,8 +549,10 @@ export function ProjectBoardView({
           });
         })
         .catch((error) => {
+          // Abort any dependent queued moves for this issue and roll back optimistic state immediately.
+          issueQueueGenRef.current.set(issue.id, myGen + 1);
           setOptimisticMoves((current) => {
-            if (current.get(issue.id)?.token !== token) return current;
+            if (!current.has(issue.id)) return current;
             const next = new Map(current);
             next.delete(issue.id);
             return next;
@@ -537,7 +579,7 @@ export function ProjectBoardView({
         }
       });
     },
-    [effectiveCanEdit, invalidateOnAuthFailure, outcome, t, updateIssue, workspaceId],
+    [effectiveCanEdit, invalidateOnAuthFailure, outcome, project.id, t, updateIssue, workspaceId],
   );
 
   const commitPlacement = useCallback(
@@ -833,18 +875,25 @@ export function ProjectBoardView({
   const handleQuickCreate = useCallback(
     async (title: string, defaults: Partial<IssueInput>) => {
       if (!canQuickAdd) throw new Error("Read-only board");
-      const created = await createIssue.mutateAsync({
-        workspaceId,
-        body: {
-          title,
-          projectId: project.id,
-          ...defaults,
-        },
-      });
-      outcome.done(t("new.created", { number: created.number }));
-      return created;
+      try {
+        const created = await createIssue.mutateAsync({
+          workspaceId,
+          body: {
+            title,
+            projectId: project.id,
+            ...defaults,
+          },
+        });
+        outcome.done(t("new.created", { number: created.number }));
+        return created;
+      } catch (error) {
+        if (isApiError(error) && (error.status === 403 || error.status === 404)) {
+          invalidateOnAuthFailure();
+        }
+        throw error;
+      }
     },
-    [canQuickAdd, createIssue, outcome, project.id, t, workspaceId],
+    [canQuickAdd, createIssue, invalidateOnAuthFailure, outcome, project.id, t, workspaceId],
   );
 
   const todayIso = toLocalIsoDate(new Date(clock.now()));
