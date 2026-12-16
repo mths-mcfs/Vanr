@@ -1437,4 +1437,103 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect((await modelB.search(viewer, "after_reconcile_a")).map((h) => h.source.id)).toEqual(["a"]);
     expect((await modelB.search(viewer, "after_reconcile_z")).map((h) => h.source.id)).toEqual(["z"]);
   }, 15_000);
+
+  test.each(["channelVisibility", "purgeWorkspace"] as const)(
+    "S1: embedPending missedIds cleanup when channel turns private mid-flight never deadlocks (40P01) against concurrent %s",
+    async (competitor) => {
+      const db = await realPostgres();
+      await db.execute(
+        sql`create table test_channel_visibility (id text primary key, is_public boolean not null)`,
+      );
+      await db.execute(sql`insert into test_channel_visibility (id, is_public) values ('pub', true)`);
+
+      const srcZ: SourceRef = { kind: "db_row", id: "z" };
+      const srcA: SourceRef = { kind: "db_row", id: "a" };
+      const base = fakeEmbedder({ model: "voyage-4" });
+      let call = 0;
+      const writeBackStarting = Promise.withResolvers<void>();
+      let index!: PgSearchIndex;
+      const embedder = {
+        model: base.model,
+        async embed(texts: readonly string[], kind: "document" | "query") {
+          call++;
+          if (call === 1) {
+            // Insert 'a' while 'z' is claimed so rolling 'z' back places 'z' after 'a' in physical heap order
+            // while 'z' still has the smaller search_chunks.id.
+            await index.upsert(srcA, [
+              chunk({ text: "missed_cleanup_a", scope: { kind: "channel", channelId: "pub" } }),
+            ]);
+            throw new Error("simulated first embed failure");
+          }
+          // Channel turns private during the second provider call so every row in the slice loses cloud eligibility.
+          await db.execute(sql`update test_channel_visibility set is_public = false where id = 'pub'`);
+          const res = await base.embed(texts, kind);
+          writeBackStarting.resolve();
+          return res;
+        },
+      };
+      index = new PgSearchIndex(db, {
+        access: {
+          ...worldAccess(world),
+          publicChannelSql: (col) =>
+            sql`exists (select 1 from test_channel_visibility tv where tv.id = ${col} and tv.is_public)`,
+        },
+        embedder,
+      });
+      expect(await index.vectorOn()).toBe(true);
+
+      await index.upsert(srcZ, [
+        chunk({ text: "missed_cleanup_z", scope: { kind: "channel", channelId: "pub" } }),
+      ]);
+      await expect(index.embedPending(64)).rejects.toThrow("simulated first embed failure");
+      await db.execute(sql`analyze search_chunks`);
+      await db.execute(sql`analyze test_channel_visibility`);
+
+      // Pause on 'a' during the working -> none transition to force overlap with channelVisibility(false) / purgeWorkspace.
+      await db.execute(sql`
+        create or replace function test_pause_a_missed_clear() returns trigger as $$
+        begin
+          if new.source_id = 'a' and old.embed_state = 'working' and new.embed_state = 'none' then
+            perform pg_sleep(0.45);
+          end if;
+          return new;
+        end;
+        $$ language plpgsql`);
+      await db.execute(sql`
+        create trigger trg_test_pause_a_missed_clear
+        before update on search_chunks
+        for each row execute function test_pause_a_missed_clear()`);
+
+      await Promise.all([db.execute(sql`select 1`), db.execute(sql`select 1`)]);
+      const embedPromise = index.embedPending(64);
+      await writeBackStarting.promise;
+      await Bun.sleep(80);
+      const concurrentPromise =
+        competitor === "channelVisibility"
+          ? index.channelVisibility("pub", false)
+          : index.purgeWorkspace("o");
+      const results = await Promise.allSettled([embedPromise, concurrentPromise]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+      expect((results[0] as PromiseFulfilledResult<number>).value).toBe(0);
+
+      const rows = (await db.execute(
+        sql`select source_id, embed_state, embedding_model, (embedding is not null) as has_vec
+            from search_chunks where workspace_id = 'o' order by source_id`,
+      )) as unknown as {
+        source_id: string;
+        embed_state: string;
+        embedding_model: string | null;
+        has_vec: boolean;
+      }[];
+      if (competitor === "channelVisibility") {
+        expect(rows).toEqual([
+          { source_id: "a", embed_state: "none", embedding_model: null, has_vec: false },
+          { source_id: "z", embed_state: "none", embedding_model: null, has_vec: false },
+        ]);
+      } else {
+        expect(rows).toEqual([]);
+      }
+    },
+    15_000,
+  );
 });
