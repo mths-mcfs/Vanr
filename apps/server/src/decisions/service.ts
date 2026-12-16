@@ -508,6 +508,32 @@ export async function resolveDecision(
     const after: (() => Promise<void>)[] = [];
     const resolution: DecisionResolution = { choice, note: input.note };
     if (input.wiki) {
+      // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
+      // under the wiki's own governor check, so the check that waits on it reads it. Editing a clean official
+      // page as part of resolving a decision keeps it official under the same governor check; drafts and pages
+      // already in review stay drafts.
+      let keepOfficial = false;
+      if (input.wiki.pageId !== null) {
+        const [existing] = await tx
+          .select({ docStatus: knowledgePages.docStatus })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.id, input.wiki.pageId),
+              eq(knowledgePages.workspaceId, me.workspaceId),
+              isNull(knowledgePages.deletedAt),
+            ),
+          )
+          .for("update");
+        keepOfficial = existing?.docStatus === "official";
+      }
+      const makeOfficial =
+        keepOfficial ||
+        (stepCheck(locked) &&
+          locked.kind === "knowledge_gap" &&
+          choice === "approve" &&
+          input.wiki.docKind === "policy" &&
+          input.wiki.pageId === null);
       const page = await ports.wiki.writePage(tx, {
         actor,
         workspaceId: me.workspaceId,
@@ -516,15 +542,7 @@ export async function resolveDecision(
         title: input.wiki.title,
         body: input.wiki.body,
         ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
-        // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
-        // under the wiki's own governor check, so the check that waits on it reads it. An edit keeps its status.
-        ...(stepCheck(locked) &&
-        locked.kind === "knowledge_gap" &&
-        choice === "approve" &&
-        input.wiki.docKind === "policy" &&
-        input.wiki.pageId === null
-          ? { docStatus: "official" as const }
-          : {}),
+        ...(makeOfficial ? { docStatus: "official" as const } : {}),
         ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
       });
       after.push(page.afterCommit);

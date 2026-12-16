@@ -733,6 +733,7 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
             ...version,
             title: input.title,
             doc,
+            ...(doc.docStatus === "official" ? { event: { action: "promoted" as const } } : {}),
             inTx: (t, page) =>
               checkDocChange(t, page.workspaceId, page, doc, input.actor, input.requesterUserId ?? null),
           },

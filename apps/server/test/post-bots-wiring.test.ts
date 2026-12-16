@@ -201,12 +201,19 @@ for (const target of TARGETS) {
         });
         expect(res.status).toBe(200);
         const [after] = await server.deps.db
-          .select({ sectorId: knowledgePages.sectorId, body: knowledgePages.body })
+          .select({
+            sectorId: knowledgePages.sectorId,
+            body: knowledgePages.body,
+            docStatus: knowledgePages.docStatus,
+            officialVersion: knowledgePages.officialVersion,
+          })
           .from(knowledgePages)
           .where(eq(knowledgePages.id, pageId));
         expect(after).toEqual({
           sectorId: null,
           body: "Never share customer emails without consent.",
+          docStatus: "official",
+          officialVersion: 2,
         });
       },
       SERVER_TEST_MS,
