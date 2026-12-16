@@ -29,8 +29,13 @@ test("the board and an issue, in Portuguese", async () => {
   await app.user.click(within(todo).getByRole("link", { name: "Reprint the spring catalogue" }));
   await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
   expect(screen.getByText(/^#1, aberta por Ana Beatriz Souza /)).toBeDefined();
-  expect(screen.getByRole("region", { name: "Critérios de aceite" })).toBeDefined();
+  expect(screen.getByRole("region", { name: "Checklists" })).toBeDefined();
+  expect(screen.getByText("Etiquetas")).toBeDefined();
+  expect(screen.queryByRole("region", { name: "Critérios de aceite" }) === null).toBe(true);
+  expect(screen.queryByRole("button", { name: "Entregar a Scout" }) === null).toBe(true);
   expect(await screen.findByText(/Ana Beatriz Souza abriu a tarefa/)).toBeDefined();
+  await app.user.click(screen.getByRole("button", { name: "Delegação e IA" }));
+  expect(screen.getByRole("region", { name: "Critérios de aceite" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Entregar a Scout" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Publicar comentário" })).toBeDefined();
 });

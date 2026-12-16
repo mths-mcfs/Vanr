@@ -62,7 +62,8 @@ import {
   toggleInlineMark,
   turnBlockInto,
 } from "./blockOps.ts";
-import { diagrams } from "./mermaid.ts";
+import { callouts } from "./callout.ts";
+import { codeBlocks } from "./code-block.ts";
 import {
   blockTargetKey,
   blockTargetPlugin,
@@ -70,14 +71,16 @@ import {
   openForcedSlashMeta,
   type TrackedBlockTarget,
   type Trigger,
+  taskCheckboxes,
   triggerPlugin,
   wikiLinkInputRule,
   wikiLinkView,
 } from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
-import { filterSlash, fold, type SlashItem } from "./slash.ts";
+import { filterSlash, fold, type SlashCategory, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
+import { toggles } from "./toggle.ts";
 
 export type LinkCandidate = { slug: string; title: string; folder: string; altTitles: readonly string[] };
 
@@ -246,7 +249,7 @@ const selectionPlugin = (callbacks: {
   );
 
 type MenuItem =
-  | { kind: "slash"; item: SlashItem; label: string; icon: LucideIcon }
+  | { kind: "slash"; item: SlashItem; label: string; description: string; icon: LucideIcon }
   | { kind: "page"; page: LinkCandidate; label: string; icon: LucideIcon }
   | { kind: "create"; title: string; label: string; icon: LucideIcon };
 
@@ -304,6 +307,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const gripButtonRef = useRef<HTMLButtonElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const keyboardMenuNavRef = useRef(false);
   const blockProviderRef = useRef<BlockProvider | null>(null);
   const draggedRef = useRef(false);
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
@@ -340,7 +345,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     href: (resolved, target, anchor) => latest.current.hooks.href(resolved, target, anchor),
     links: new Set(),
     hasSlashMatch: (query, place) =>
-      filterSlash(query, (item) => words.current(`slash.${item.id}`), place).length > 0,
+      filterSlash(
+        query,
+        (item) => words.current(`slash.${item.id}`),
+        place,
+        (item) => words.current(`slash.desc.${item.id}`),
+      ).length > 0,
     trigger: (next) =>
       setTrigger((current) =>
         current !== null &&
@@ -354,9 +364,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     menuKey: (key) => {
       const open = menu.current;
       if (open.items.length === 0) return false;
-      if (key === "ArrowDown") setActive((index) => (index + 1) % open.items.length);
-      else if (key === "ArrowUp") setActive((index) => (index - 1 + open.items.length) % open.items.length);
-      else {
+      if (key === "ArrowDown") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index + 1) % open.items.length);
+      } else if (key === "ArrowUp") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index - 1 + open.items.length) % open.items.length);
+      } else {
         const item = open.items[open.active];
         if (item !== undefined) open.pick(item);
       }
@@ -485,15 +499,44 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       )
       .use(proposedChanges(frame, setEdited))
       .use(provenanceBlocks())
+      .use(taskCheckboxes)
       .use(tables)
       .use(
-        diagrams(() => ({
-          label: words.current("diagram.label"),
-          showSource: words.current("diagram.showSource"),
-          hideSource: words.current("diagram.hideSource"),
-          broken: words.current("diagram.broken"),
-          outside: words.current("diagram.outside"),
+        callouts(() => ({
+          typeLabel: words.current("callout.type"),
+          info: words.current("callout.info"),
+          tip: words.current("callout.tip"),
+          warning: words.current("callout.warning"),
+          note: words.current("callout.note"),
         })),
+      )
+      .use(
+        toggles(() => ({
+          expand: words.current("toggle.expand"),
+          collapse: words.current("toggle.collapse"),
+        })),
+      )
+      .use(
+        codeBlocks({
+          code: () => ({
+            languageLabel: words.current("code.language"),
+            plain: words.current("code.plain"),
+            diff: words.current("code.diff"),
+            mermaid: words.current("code.mermaid"),
+            copy: words.current("code.copy"),
+            copied: words.current("code.copied"),
+            copyFailed: words.current("code.copyFailed"),
+            copyLabel: words.current("code.copyLabel"),
+            copiedLabel: words.current("code.copiedLabel"),
+          }),
+          diagram: () => ({
+            label: words.current("diagram.label"),
+            showSource: words.current("diagram.showSource"),
+            hideSource: words.current("diagram.hideSource"),
+            broken: words.current("diagram.broken"),
+            outside: words.current("diagram.outside"),
+          }),
+        }),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
     editor.use(
@@ -827,11 +870,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const items = useMemo<MenuItem[]>(() => {
     if (trigger === null) return [];
     const slashLabel = (item: SlashItem) => t(`slash.${item.id}`);
+    const slashDesc = (item: SlashItem) => t(`slash.desc.${item.id}`);
     if (trigger.kind === "slash") {
-      return filterSlash(trigger.query, slashLabel, trigger.place).map((item) => ({
+      return filterSlash(trigger.query, slashLabel, trigger.place, slashDesc).map((item) => ({
         kind: "slash",
         item,
         label: slashLabel(item),
+        description: slashDesc(item),
         icon: item.icon,
       }));
     }
@@ -854,6 +899,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the menu goes back to its first item when it changes.
   useEffect(() => setActive(0), [trigger?.kind, trigger?.from, trigger?.query]);
+
+  // Keep the keyboard-selected `/` or `[[` menu item scrolled into view without moving focus off the editor.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll whenever keyboard navigation updates `active`.
+  useEffect(() => {
+    if (!keyboardMenuNavRef.current) return;
+    keyboardMenuNavRef.current = false;
+    const selected = menuRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+    if (typeof selected?.scrollIntoView === "function") {
+      selected.scrollIntoView({ block: "nearest" });
+    }
+  }, [active, trigger]);
 
   const pick = (item: MenuItem) => {
     const editor = editorRef.current;
@@ -1206,6 +1262,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       )}
       {props.editable && at !== null && (
         <div
+          ref={menuRef}
           className="wiki-menu"
           role="listbox"
           aria-label={
@@ -1215,26 +1272,61 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           }
           style={at}
         >
-          {items.map((item, index) => (
-            <button
-              key={`${item.kind}:${item.kind === "page" ? item.page.slug : item.label}`}
-              type="button"
-              role="option"
-              aria-selected={index === active}
-              className="wiki-menu__item"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pick(item);
-              }}
-              onMouseEnter={() => setActive(index)}
-            >
-              <Icon icon={item.icon} />
-              <span>{item.label}</span>
-              {item.kind === "page" && item.page.folder !== "" && (
-                <span className="wiki-menu__hint">{item.page.folder}</span>
-              )}
-            </button>
-          ))}
+          {(() => {
+            let lastCategory: SlashCategory | null = null;
+            const showCategories = trigger?.kind === "slash" && trigger.place === "text";
+            return items.map((item, index) => {
+              const categoryHeading =
+                showCategories && item.kind === "slash" && item.item.category !== lastCategory
+                  ? item.item.category
+                  : null;
+              if (item.kind === "slash") lastCategory = item.item.category;
+              const descId = item.kind === "slash" ? `wiki-slash-desc-${item.item.id}` : undefined;
+              return (
+                <div
+                  key={`${item.kind}:${item.kind === "page" ? item.page.slug : item.kind === "slash" ? item.item.id : item.label}`}
+                  className="wiki-menu__entry"
+                  role="presentation"
+                >
+                  {categoryHeading !== null && (
+                    <div className="wiki-menu__group" role="presentation">
+                      {t(`slash.group.${categoryHeading}`)}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={index === active}
+                    aria-label={item.kind === "slash" ? item.label : undefined}
+                    aria-describedby={descId}
+                    className="wiki-menu__item"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      pick(item);
+                    }}
+                    onMouseEnter={() => setActive(index)}
+                  >
+                    <Icon icon={item.icon} />
+                    {item.kind === "slash" ? (
+                      <span className="wiki-menu__text">
+                        <span className="wiki-menu__title">{item.label}</span>
+                        <span id={descId} className="wiki-menu__desc">
+                          {item.description}
+                        </span>
+                      </span>
+                    ) : (
+                      <>
+                        <span>{item.label}</span>
+                        {item.kind === "page" && item.page.folder !== "" && (
+                          <span className="wiki-menu__hint">{item.page.folder}</span>
+                        )}
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            });
+          })()}
         </div>
       )}
     </div>
