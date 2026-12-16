@@ -594,4 +594,104 @@ describe("triage with a suggestion and its reason", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "project issue triage uses the project's own columns, accepts via PATCH 200, and hides private-project labels",
+    async () => {
+      const { workspaceId, ana, beto, lia, api } = await team();
+      const { db } = server.deps;
+      const wsIssue = await api(beto).create({ title: "Workspace task" });
+      const projectId = newId("prj");
+      await db
+        .insert(schema.projects)
+        .values({ workspaceId, id: projectId, name: "Launch", visibility: "workspace" });
+      const projCols = await db
+        .insert(schema.boardColumns)
+        .values([
+          { workspaceId, projectId, id: newId("col"), name: "Doing", stage: "in_progress", position: 0 },
+          { workspaceId, projectId, id: newId("col"), name: "Queued", stage: "todo", position: 1 },
+        ])
+        .returning();
+      const projDoing = projCols.find((c) => c.stage === "in_progress");
+      const projTodo = projCols.find((c) => c.stage === "todo");
+      if (!projDoing || !projTodo) throw new Error("missing project columns");
+
+      const projIssueId = newId("iss");
+      await db.insert(schema.issues).values({
+        workspaceId,
+        projectId,
+        id: projIssueId,
+        columnId: projDoing.id,
+        number: wsIssue.number + 1,
+        title: "Project launch card",
+        createdBy: { type: "person", id: ana.user.id },
+      });
+
+      const privProjectId = newId("prj");
+      await db
+        .insert(schema.projects)
+        .values({ workspaceId, id: privProjectId, name: "Vault", visibility: "private" });
+      const [privCol] = await db
+        .insert(schema.boardColumns)
+        .values({
+          workspaceId,
+          projectId: privProjectId,
+          id: newId("col"),
+          name: "Todo",
+          stage: "todo",
+          position: 0,
+        })
+        .returning();
+      if (!privCol) throw new Error("missing private column");
+      await db.insert(schema.issues).values({
+        workspaceId,
+        projectId: privProjectId,
+        id: newId("iss"),
+        columnId: privCol.id,
+        number: wsIssue.number + 2,
+        title: "Secret project card",
+        labels: ["siriema-only"],
+        createdBy: { type: "person", id: ana.user.id },
+      });
+
+      const origComplete = server.deps.runtime.complete;
+      const prompts: string[] = [];
+      server.deps.runtime.complete = async (req) => {
+        prompts.push(req.prompt);
+        const colLine = req.prompt.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
+        const todoId = colLine.match(/(col_\w+) \(todo/)?.[1];
+        return {
+          ok: true,
+          text: JSON.stringify({
+            triage: { ...(todoId ? { columnId: todoId } : {}), reason: "Move to todo" },
+          }),
+          runId: newId("run"),
+        };
+      };
+      try {
+        const triaged = await ok<Issue>(api(ana).triage(projIssueId, lia));
+        const projColsLine = prompts[0]?.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
+        expect(projColsLine).toContain(projTodo.id);
+        expect(projColsLine).toContain(projDoing.id);
+        expect(projColsLine).not.toContain(wsIssue.columnId);
+        expect(triaged.triage?.suggestion.columnId).toBe(projTodo.id);
+
+        const accepted = await ok<Issue>(
+          api(ana).update(projIssueId, {
+            triage: "accepted",
+            columnId: triaged.triage?.suggestion.columnId,
+          }),
+        );
+        expect(accepted.status).toBe("todo");
+        expect(accepted.columnId).toBe(projTodo.id);
+
+        // Private project labels must not leak into a workspace issue's triage prompt.
+        await ok<Issue>(api(beto).triage(wsIssue.id, lia));
+        expect(prompts[1]).not.toContain("siriema-only");
+      } finally {
+        server.deps.runtime.complete = origComplete;
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });

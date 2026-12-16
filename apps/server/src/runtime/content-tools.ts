@@ -54,7 +54,7 @@ import { HttpError } from "../http";
 import { allowance, grantsOf } from "../integrations/access";
 import { requireInScope, startSession } from "../issue-sessions";
 import {
-  columnsOf,
+  columnsForBoard,
   createIssue,
   issueNumberSeenBy,
   notifyComment,
@@ -677,44 +677,24 @@ const listIssues = defineStored({
   input: z.object({ q: z.string().max(200).optional(), number: z.number().int().min(1).optional() }),
   async run(ctx, input) {
     const { db } = ctx.deps;
-    if (ctx.pureRead) {
-      if (input.number) {
-        const i = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
-        const [col] = await db
-          .select({ stage: boardColumns.stage })
-          .from(boardColumns)
-          .where(eq(boardColumns.id, i.columnId));
-        const crit = i.criteria.map((c) => `- [${c.done ? "x" : " "}] ${c.text}`).join("\n");
-        return `#${i.number} ${i.title} · ${col?.stage ?? "unknown"} · priority ${i.priority}\n\n${i.description}\n${crit}`.trim();
-      }
-      const like = input.q ? `%${escapeLike(input.q)}%` : null;
-      // Single joined read: never lazily initializes `boardColumns` and never races a newly created board.
-      const rows = await db
-        .select({ issue: issues, stage: boardColumns.stage })
-        .from(issues)
-        .leftJoin(boardColumns, eq(issues.columnId, boardColumns.id))
-        .where(
-          and(
-            eq(issues.workspaceId, ctx.workspaceId),
-            visibleIssuesSql(wikiViewer(ctx)),
-            like ? or(ilike(issues.title, like), ilike(issues.description, like)) : undefined,
-          ),
-        )
-        .orderBy(desc(issues.updatedAt))
-        .limit(40);
-      if (rows.length === 0) return "No issues found.";
-      return rows.map((r) => `#${r.issue.number} ${r.issue.title} · ${r.stage ?? "unknown"}`).join("\n");
-    }
-    const cols = new Map((await columnsOf(db, ctx.workspaceId)).map((c) => [c.id, c.stage]));
     if (input.number) {
       const i = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
+      const [col] = await db
+        .select({ stage: boardColumns.stage })
+        .from(boardColumns)
+        .where(and(eq(boardColumns.id, i.columnId), eq(boardColumns.workspaceId, ctx.workspaceId)));
       const crit = i.criteria.map((c) => `- [${c.done ? "x" : " "}] ${c.text}`).join("\n");
-      return `#${i.number} ${i.title} · ${cols.get(i.columnId)} · priority ${i.priority}\n\n${i.description}\n${crit}`.trim();
+      return `#${i.number} ${i.title} · ${col?.stage ?? "unknown"} · priority ${i.priority}\n\n${i.description}\n${crit}`.trim();
     }
     const like = input.q ? `%${escapeLike(input.q)}%` : null;
+    // Single joined read: resolves both workspace and project columns and never lazily initializes `boardColumns`.
     const rows = await db
-      .select()
+      .select({ issue: issues, stage: boardColumns.stage })
       .from(issues)
+      .leftJoin(
+        boardColumns,
+        and(eq(issues.columnId, boardColumns.id), eq(boardColumns.workspaceId, ctx.workspaceId)),
+      )
       .where(
         and(
           eq(issues.workspaceId, ctx.workspaceId),
@@ -725,7 +705,7 @@ const listIssues = defineStored({
       .orderBy(desc(issues.updatedAt))
       .limit(40);
     if (rows.length === 0) return "No issues found.";
-    return rows.map((i) => `#${i.number} ${i.title} · ${cols.get(i.columnId)}`).join("\n");
+    return rows.map((r) => `#${r.issue.number} ${r.issue.title} · ${r.stage ?? "unknown"}`).join("\n");
   },
 });
 
@@ -820,7 +800,7 @@ const updateIssueTool = defineStored({
   async run(ctx, input) {
     const { db } = ctx.deps;
     const row = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
-    const cols = await columnsOf(db, ctx.workspaceId);
+    const cols = await columnsForBoard(db, ctx.workspaceId, row.projectId);
     const current = cols.find((c) => c.id === row.columnId);
     const column =
       input.status && current?.stage !== input.status

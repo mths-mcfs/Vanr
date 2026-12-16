@@ -20,7 +20,7 @@ import { canReadChannel, channelInWorkspace } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
 import { HttpError, notFound } from "./http";
-import { columnsOf, type IssueRow } from "./issues";
+import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
@@ -423,18 +423,21 @@ export async function suggestTriage(
     .select({ id: agents.id, name: agents.name, role: agents.role })
     .from(agents)
     .where(and(eq(agents.workspaceId, me.workspaceId), isNull(agents.archivedAt)));
-  const cols = await columnsOf(db, me.workspaceId);
+  const cols = await columnsForBoard(db, me.workspaceId, issue.projectId);
   // The labels in use, the most used first (up to 100), from the issues read by everyone who reads this one (the
-  // workspace's, the public channels', and its own channel's): the suggestion is saved on the issue, so a private
-  // channel's labels feed only its own issues.
-  const { channels } = schema;
+  // workspace's, the public channels'/workspace projects', and its own channel/project): the suggestion is saved
+  // on the issue, so a private channel's or restricted project's labels feed only its own issues.
+  const { channels, projects } = schema;
   const sameAudience = sql`(${schema.issues.channelId} is null or ${schema.issues.channelId} = ${issue.channelId}
     or ${schema.issues.channelId} in (select ${channels.id} from ${channels} where ${channels.workspaceId} =
       ${me.workspaceId} and ${channels.kind} = 'channel' and ${channels.visibility} = 'public'))`;
+  const sameProject = sql`(${schema.issues.projectId} is null or ${schema.issues.projectId} = ${issue.projectId}
+    or ${schema.issues.projectId} in (select ${projects.id} from ${projects} where ${projects.workspaceId} =
+      ${me.workspaceId} and ${projects.visibility} = 'workspace'))`;
   const labels = rowsOf(
     await db.execute(sql`
       select l.label from ${schema.issues}, jsonb_array_elements_text(${schema.issues.labels}) as l(label)
-      where ${schema.issues.workspaceId} = ${me.workspaceId} and ${sameAudience}
+      where ${schema.issues.workspaceId} = ${me.workspaceId} and ${sameAudience} and ${sameProject}
       group by l.label order by count(*) desc, l.label limit 100`),
   ).map((r) => String(r.label));
   const allowed = [

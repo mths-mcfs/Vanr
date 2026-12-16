@@ -23,7 +23,7 @@ import { channelInWorkspace, openDm, readableChannelsSql } from "./channels";
 import type { AppDeps } from "./context";
 import { conflict, forbidden, notFound } from "./http";
 import {
-  columnsOf,
+  columnsForBoard,
   type IssueChange,
   type IssueRow,
   type IssueViewer,
@@ -153,7 +153,7 @@ async function planSession(deps: AppDeps, input: SessionInput, columnId: string)
   const { agent, by, run } = input;
   if (agent.archivedAt) throw notFound("Agent not found");
   if (by) await requireCanTalk(db, agent, by.userId);
-  const cols = await columnsOf(db, input.issue.workspaceId);
+  const cols = await columnsForBoard(db, input.issue.workspaceId, input.issue.projectId);
   if (isClosed(cols.find((c) => c.id === columnId)?.stage)) throw closedIssue();
   // The request goes in the person's DM with the agent; the agent's own run already has its conversation.
   let channel: SessionPlan["channel"] = null;
