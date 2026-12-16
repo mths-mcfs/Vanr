@@ -1,14 +1,15 @@
-// One issue, as one column of groups: its identity (the sector's tile, the title, its number and who opened
-// it, the column it is in), the description on the sheet, then its details as rows edited in place (who has it, the
-// priority, the due date, the sector, the typed fields), the workspace's agent and its sessions, a triage that
-// waits, the acceptance criteria, what it is tied to, and the activity as a calm log with the comment box. The
-// same detail opens in the board's peek. A number that isn't one, or an issue the person can't see, reads as
-// an issue that isn't here.
+// One task, as a calm human-first column of groups: its identity (project/sector tile, inline-editable title,
+// its number and who opened it, status control and actions menu), an archived banner if archived, inline-editable
+// Markdown description, human properties (project, human assignee, priority, start/due dates with range check,
+// structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
+// an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
+// activity log with the comment box. The same detail opens in the board/project side-peek.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
 import {
   Button,
+  Callout,
   Chip,
   Group,
   IdentityRow,
@@ -26,8 +27,18 @@ import {
   Textarea,
   Tile,
 } from "@vanr/ui";
-import { ArrowUp, Check, CircleDot, MoreHorizontal, Settings2, Sparkles, X } from "lucide-react";
-import { useState } from "react";
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowUp,
+  Check,
+  CircleDot,
+  MoreHorizontal,
+  Pencil,
+  Settings2,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -35,27 +46,38 @@ import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useDraft } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
-import { Triage, useSuggestTriage } from "./Ai.tsx";
-import { Criteria } from "./Criteria.tsx";
-import { AgentPart } from "./Delegation.tsx";
 import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
 import {
   type Actors,
   COMMENT_MAX,
+  DESCRIPTION_MAX,
   ISSUES_REFRESH_MS,
   NOBODY,
   Part,
   PartLevel,
   PRIORITIES,
   STAGES,
+  TITLE_MAX,
   useActors,
   useColumnName,
+  useConfigures,
   useMyId,
   useOutcome,
 } from "./shared.tsx";
+import { TaskChecklists } from "./TaskChecklists.tsx";
+import { type DelegationAiAccess, TaskDelegationDrawer } from "./TaskDelegationDrawer.tsx";
+import { TaskTagsPicker } from "./TaskTagsPicker.tsx";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
+const NO_PROJECT = "__none";
+const HUMAN_PRIORITIES = [
+  "urgent",
+  "high",
+  "medium",
+  "low",
+  "none",
+] as const satisfies readonly IssuePriority[];
 
 export function IssueScreen() {
   const { workspaceId, issueSeq } = useRouteParams("issue");
@@ -121,16 +143,28 @@ function sectorTone(sectorId: string): SectorTone {
   return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
-/** The sector an issue belongs to: the one its channel is the exception chat of. Null for none or unknown. */
-function useIssueSector(workspaceId: string, channelId: string | null): Sector | null {
-  const channels = useApiQuery("listChannels", { workspaceId }, { enabled: channelId !== null });
-  const sectorId = channels.data?.find((channel) => channel.id === channelId)?.sectorId ?? null;
+/**
+ * The sector a task belongs to: derived from its project's sector when linked to a sector project,
+ * otherwise from the channel it was opened in. Null for none or unknown.
+ */
+function useIssueSector(
+  workspaceId: string,
+  projectSectorId: string | null,
+  channelId: string | null,
+): Sector | null {
+  const channels = useApiQuery(
+    "listChannels",
+    { workspaceId },
+    { enabled: projectSectorId === null && channelId !== null },
+  );
+  const sectorId =
+    projectSectorId ?? channels.data?.find((channel) => channel.id === channelId)?.sectorId ?? null;
   const sectors = useApiQuery("listSectors", { workspaceId, query: {} }, { enabled: sectorId !== null });
   if (sectorId === null) return null;
   return sectors.data?.find((sector) => sector.id === sectorId) ?? null;
 }
 
-/** An issue as a whole, on its page and in the board's peek (where it also has "open" and "close"). */
+/** An issue as a whole, on its page and in the board/project peek (where it also has "open" and "close"). */
 export function IssueDetail({
   workspaceId,
   issue,
@@ -147,6 +181,11 @@ export function IssueDetail({
   const t = useMessages("work");
   const common = useMessages("common");
   const actors = useActors(workspaceId);
+  const isAdmin = useConfigures(workspaceId);
+  const myId = useMyId();
+
+  // S2: only reuse caller-provided columns when they actually contain this task's columnId;
+  // otherwise fetch the task's own project statuses or workspace columns.
   const providedMatches = providedColumns?.some((column) => column.id === issue.columnId) ?? false;
   const projectId = issue.projectId ?? null;
   const workspaceColumns = useApiQuery(
@@ -163,35 +202,211 @@ export function IssueDetail({
   const columnsList = providedMatches ? providedColumns : columnsQuery.data;
   const resolvedMatches = columnsList?.some((column) => column.id === issue.columnId) ?? false;
   const mutableColumns = resolvedMatches && columnsList !== undefined ? [...columnsList] : [];
+
+  const currentProjectQuery = useApiQuery(
+    "getProject",
+    { workspaceId, projectId: projectId ?? "" },
+    { enabled: projectId !== null },
+  );
+  const projectsQuery = useApiQuery("listProjects", { workspaceId, query: { includeArchived: true } });
+  // S1: an error on getProject takes precedence over stale cached project data on revalidation.
+  const currentProject =
+    projectId === null || currentProjectQuery.isError ? null : (currentProjectQuery.data ?? null);
+  const selectableProjects = useMemo(() => {
+    const all = projectsQuery.data ?? [];
+    const list = all.filter((each) => each.archivedAt === null || each.id === projectId);
+    if (currentProject !== null && !list.some((each) => each.id === currentProject.id)) {
+      return [currentProject, ...list];
+    }
+    return list;
+  }, [currentProject, projectId, projectsQuery.data]);
+
+  // D6: only query project members when the task belongs to a private project and the user isn't admin.
+  const privateMembers = useApiQuery(
+    "listProjectMembers",
+    { workspaceId, projectId: projectId ?? "" },
+    { enabled: projectId !== null && currentProject?.visibility === "private" && !isAdmin },
+  );
+  const isProjectCreator =
+    currentProject !== null && currentProject.createdBy !== null && currentProject.createdBy === myId;
+  // S4 / D7: sector leads manage tags on their sector's projects alongside admins and project creators.
+  const sectorMembers = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: currentProject?.sectorId ?? "" },
+    {
+      enabled:
+        !isAdmin &&
+        !isProjectCreator &&
+        currentProject !== null &&
+        currentProject.visibility !== "private" &&
+        currentProject.sectorId !== null,
+    },
+  );
+  const isSectorLead =
+    sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
+
+  // S1: fail closed whenever a task belongs to a project whose metadata or private membership is
+  // loading or errored — errors always take precedence over stale cached data on revalidation.
+  let canEdit = false;
+  let canComment = false;
+  let canManageProject = false;
+  let aiAccess: DelegationAiAccess = "allowed";
+  let permissionsError: unknown = null;
+  if (projectId === null) {
+    canEdit = true;
+    canComment = true;
+    aiAccess = "allowed";
+  } else if (currentProjectQuery.isError) {
+    aiAccess = "error";
+    permissionsError = currentProjectQuery.error;
+  } else if (currentProject === null) {
+    aiAccess = "loading";
+  } else if (currentProject.visibility === "private") {
+    aiAccess = "private";
+    if (isAdmin) {
+      canEdit = true;
+      canComment = true;
+      canManageProject = true;
+    } else if (privateMembers.isError) {
+      permissionsError = privateMembers.error;
+    } else if (privateMembers.data !== undefined) {
+      const privateRole = privateMembers.data.find((member) => member.userId === myId)?.role ?? null;
+      canEdit = privateRole === "editor" || privateRole === "manager";
+      canComment = canEdit;
+      canManageProject = privateRole === "manager";
+    }
+  } else {
+    aiAccess = "allowed";
+    canEdit = true;
+    canComment = true;
+    canManageProject = isAdmin || isProjectCreator || isSectorLead;
+  }
+
+  const retryPermissions = () => {
+    if (projectId !== null && currentProjectQuery.isError) void currentProjectQuery.refetch();
+    if (currentProject?.visibility === "private" && !isAdmin && privateMembers.isError) {
+      void privateMembers.refetch();
+    }
+  };
+
   const fields = useApiQuery("listIssueFields", { workspaceId });
-  const sector = useIssueSector(workspaceId, issue.channelId);
-  const triage = useSuggestTriage(workspaceId, issue);
+  const sector = useIssueSector(workspaceId, currentProject?.sectorId ?? null, issue.channelId);
   const outcome = useOutcome();
   const [managing, setManaging] = useState(false);
-  const refreshes = () => [
-    { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
-    { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
-    { method: "listIssueSessions" as const, args: { workspaceId, issueId: issue.id } },
-    { method: "listIssues" as const, args: { workspaceId } },
-    ...(projectId !== null
-      ? [
-          { method: "getProject" as const, args: { workspaceId, projectId } },
-          { method: "listProjects" as const, args: { workspaceId } },
-        ]
-      : []),
-  ];
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(issue.title);
+  const [editingDesc, setEditingDesc] = useState(false);
+  const [descDraft, setDescDraft] = useState(issue.description);
+
+  useEffect(() => {
+    if (!canEdit) {
+      setEditingTitle(false);
+      setEditingDesc(false);
+    }
+  }, [canEdit]);
+
+  const refreshes = (args: { body: IssuePatch }, updated: Issue) => {
+    const targetProjectId =
+      "projectId" in args.body ? (args.body.projectId ?? null) : (updated.projectId ?? projectId);
+    const projectIds = new Set<string>(
+      [projectId, targetProjectId].filter((id): id is string => id !== null),
+    );
+    return [
+      { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
+      { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
+      { method: "listIssueSessions" as const, args: { workspaceId, issueId: issue.id } },
+      { method: "listIssues" as const, args: { workspaceId } },
+      ...(projectIds.size > 0
+        ? [
+            { method: "listProjects" as const, args: { workspaceId } },
+            ...[...projectIds].flatMap((id) => [
+              { method: "getProject" as const, args: { workspaceId, projectId: id } },
+              { method: "listProjectStatuses" as const, args: { workspaceId, projectId: id } },
+            ]),
+          ]
+        : []),
+    ];
+  };
+
   const update = useApiMutation("updateIssue", {
     invalidates: refreshes,
     onError: (error) => outcome.failed(error),
   });
-  const patch = (body: IssuePatch) =>
+  const patch = (body: IssuePatch, toastMessage?: string) =>
     update.mutate(
       { workspaceId, issueId: issue.id, body },
-      { onSuccess: () => outcome.done(t("issue.saved")) },
+      { onSuccess: () => outcome.done(toastMessage ?? t("issue.saved")) },
     );
+
+  // S3: rely on useApiMutation's awaited invalidation/refetch of getIssueBySeq instead of
+  // overwriting the cache with the older PATCH response, which could clobber concurrent remote edits.
+  const patchLabelsAsync = async (labels: string[]): Promise<Issue> => {
+    const updated = await update.mutateAsync({ workspaceId, issueId: issue.id, body: { labels } });
+    outcome.done(t("issue.saved"));
+    return updated;
+  };
+
   const columnName = useColumnName();
   const ago = useRelativeTime();
   const busy = update.isPending;
+  const archived = (issue.archivedAt ?? null) !== null;
+
+  const startEditTitle = () => {
+    if (!canEdit || busy) return;
+    setTitleDraft(issue.title);
+    setEditingTitle(true);
+  };
+
+  const saveTitle = () => {
+    if (!canEdit || busy) return;
+    const trimmed = titleDraft.trim();
+    if (trimmed === "" || trimmed === issue.title) {
+      setEditingTitle(false);
+      setTitleDraft(issue.title);
+      return;
+    }
+    update.mutate(
+      { workspaceId, issueId: issue.id, body: { title: trimmed } },
+      {
+        onSuccess: () => {
+          setEditingTitle(false);
+          outcome.done(t("issue.saved"));
+        },
+      },
+    );
+  };
+
+  const startEditDesc = () => {
+    if (!canEdit || busy) return;
+    setDescDraft(issue.description);
+    setEditingDesc(true);
+  };
+
+  const saveDesc = () => {
+    if (!canEdit || busy) return;
+    if (descDraft === issue.description) {
+      setEditingDesc(false);
+      return;
+    }
+    // Keep human Markdown descriptions intact: never split bullet lines into AI verification criteria.
+    update.mutate(
+      { workspaceId, issueId: issue.id, body: { description: descDraft } },
+      {
+        onSuccess: () => {
+          setEditingDesc(false);
+          outcome.done(t("issue.saved"));
+        },
+      },
+    );
+  };
+
+  const toggleArchive = () => {
+    if (!canEdit || busy) return;
+    patch({ archived: !archived }, archived ? t("issue.restoredDone") : t("issue.archivedDone"));
+  };
+
+  const tileTone: SectorTone =
+    currentProject !== null ? currentProject.color : sector === null ? "ink" : sectorTone(sector.id);
 
   return (
     <PartLevel.Provider value={peek ? "h3" : "h2"}>
@@ -217,8 +432,61 @@ export function IssueDetail({
         <Group>
           <IdentityRow
             className="work-issue__identity"
-            tile={<Tile tone={sector === null ? "ink" : sectorTone(sector.id)} icon={CircleDot} />}
-            name={issue.title}
+            tile={<Tile tone={tileTone} icon={CircleDot} />}
+            name={
+              editingTitle ? (
+                <form
+                  className="work-issue__title-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    saveTitle();
+                  }}
+                >
+                  <Input
+                    size="sm"
+                    aria-label={t("new.issueTitle")}
+                    value={titleDraft}
+                    maxLength={TITLE_MAX}
+                    disabled={busy}
+                    autoFocus
+                    onChange={(event) => setTitleDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        setEditingTitle(false);
+                        setTitleDraft(issue.title);
+                      }
+                    }}
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    icon={<Check size={14} />}
+                    aria-label={t("form.save")}
+                    disabled={titleDraft.trim() === ""}
+                    loading={busy}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    icon={<X size={14} />}
+                    aria-label={common("action.cancel")}
+                    disabled={busy}
+                    onClick={() => {
+                      setEditingTitle(false);
+                      setTitleDraft(issue.title);
+                    }}
+                  />
+                </form>
+              ) : canEdit ? (
+                <button type="button" className="work-issue__title-btn" onClick={startEditTitle}>
+                  {issue.title}
+                </button>
+              ) : (
+                issue.title
+              )
+            }
             nameAs={peek ? "h2" : "h1"}
             // The stage is the column control's; the sentence says what the page says nowhere else.
             description={t("issue.sentence", {
@@ -228,6 +496,16 @@ export function IssueDetail({
             })}
             trailing={
               <>
+                {!editingTitle && canEdit && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Pencil size={14} />}
+                    aria-label={t("issue.editTitle")}
+                    disabled={busy}
+                    onClick={startEditTitle}
+                  />
+                )}
                 {columnsList !== undefined &&
                   (resolvedMatches ? (
                     <Select
@@ -235,7 +513,7 @@ export function IssueDetail({
                       className="work-issue__state"
                       aria-label={t("issue.column")}
                       value={issue.columnId}
-                      disabled={busy}
+                      disabled={busy || !canEdit}
                       onValueChange={(columnId) => patch({ columnId })}
                     >
                       {columnsList.map((each: IssueColumn) => (
@@ -257,9 +535,13 @@ export function IssueDetail({
                     />
                   </MenuTrigger>
                   <MenuContent align="end">
-                    {triage !== null && (
-                      <MenuItem icon={<Sparkles size={14} />} disabled={triage.pending} onSelect={triage.run}>
-                        {t("triage.suggest")}
+                    {canEdit && (
+                      <MenuItem
+                        icon={archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                        disabled={busy}
+                        onSelect={toggleArchive}
+                      >
+                        {archived ? t("issue.restore") : t("issue.archive")}
                       </MenuItem>
                     )}
                     <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
@@ -271,6 +553,25 @@ export function IssueDetail({
             }
           />
         </Group>
+        {archived && (
+          <Callout tone="warning" className="work-issue__archived">
+            <div className="work-issue__archived-row">
+              <span>{t("issue.archivedBanner")}</span>
+              {canEdit && (
+                <Button size="sm" variant="secondary" disabled={busy} onClick={toggleArchive}>
+                  {t("issue.restore")}
+                </Button>
+              )}
+            </div>
+          </Callout>
+        )}
+        {permissionsError !== null && (
+          <PartError
+            title={t("issue.permissionsFailed")}
+            error={permissionsError}
+            onRetry={retryPermissions}
+          />
+        )}
         {!providedMatches && columnsQuery.isError && columnsQuery.data === undefined && (
           <PartError
             title={t("issue.columnsFailed")}
@@ -279,22 +580,87 @@ export function IssueDetail({
           />
         )}
         <div className="work-issue__description">
-          {issue.description.trim() === "" ? (
-            <p className="work-issue__quiet">{t("issue.noDescription")}</p>
+          {editingDesc ? (
+            <form
+              className="work-issue__desc-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveDesc();
+              }}
+            >
+              <Textarea
+                rows={6}
+                aria-label={t("new.description")}
+                value={descDraft}
+                maxLength={DESCRIPTION_MAX}
+                disabled={busy}
+                autoFocus
+                onChange={(event) => setDescDraft(event.target.value)}
+              />
+              <div className="work-issue__desc-actions">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="quiet"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditingDesc(false);
+                    setDescDraft(issue.description);
+                  }}
+                >
+                  {common("action.cancel")}
+                </Button>
+                <Button type="submit" size="sm" variant="primary" loading={busy}>
+                  {t("form.save")}
+                </Button>
+              </div>
+            </form>
           ) : (
-            <RichText text={issue.description} />
+            <div className="work-issue__desc-view">
+              {issue.description.trim() === "" ? (
+                <p className="work-issue__quiet">{t("issue.noDescription")}</p>
+              ) : (
+                <RichText text={issue.description} />
+              )}
+              {canEdit && (
+                <div className="work-issue__desc-bar">
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    icon={<Pencil size={14} />}
+                    disabled={busy}
+                    onClick={startEditDesc}
+                  >
+                    {issue.description.trim() === "" ? t("issue.addDescription") : t("issue.editDescription")}
+                  </Button>
+                </div>
+              )}
+            </div>
           )}
         </div>
-        <Triage
-          key={issue.triage?.at ?? "none"}
-          issue={issue}
-          actors={actors}
-          columns={mutableColumns}
-          busy={busy}
-          onPatch={patch}
-        />
         <Part label={t("issue.details")}>
           <Group>
+            <Row
+              kind="property"
+              className="work-issue__edit"
+              title={t("issue.project")}
+              value={
+                <Select
+                  size="sm"
+                  aria-label={t("issue.project")}
+                  value={projectId ?? NO_PROJECT}
+                  disabled={busy || !canEdit || projectsQuery.isPending || projectsQuery.isError}
+                  onValueChange={(value) => patch({ projectId: value === NO_PROJECT ? null : value })}
+                >
+                  <SelectItem value={NO_PROJECT}>{t("issue.noProject")}</SelectItem>
+                  {selectableProjects.map((project) => (
+                    <SelectItem key={project.id} value={project.id}>
+                      {project.name}
+                    </SelectItem>
+                  ))}
+                </Select>
+              }
+            />
             <Row
               kind="property"
               className="work-issue__edit"
@@ -304,7 +670,7 @@ export function IssueDetail({
                   size="sm"
                   aria-label={t("issue.assignee")}
                   value={issue.assignee === null ? NOBODY : issue.assignee.id}
-                  disabled={busy}
+                  disabled={busy || !canEdit}
                   onValueChange={(value) =>
                     patch({ assignee: value === NOBODY ? null : { type: "person", id: value } })
                   }
@@ -331,13 +697,13 @@ export function IssueDetail({
                   size="sm"
                   aria-label={t("issue.priority")}
                   value={issue.priority}
-                  disabled={busy}
+                  disabled={busy || !canEdit}
                   onValueChange={(value) => {
                     const priority: IssuePriority | undefined = PRIORITIES.find((level) => level === value);
                     if (priority !== undefined) patch({ priority });
                   }}
                 >
-                  {PRIORITIES.map((level) => (
+                  {HUMAN_PRIORITIES.map((level) => (
                     <SelectItem key={level} value={level}>
                       {t(`priority.${level}`)}
                     </SelectItem>
@@ -345,10 +711,28 @@ export function IssueDetail({
                 </Select>
               }
             />
-            <DueDate
-              key={issue.dueDate ?? ""}
-              saved={issue.dueDate}
-              onSave={(dueDate) => patch({ dueDate })}
+            <IssueDates
+              key={`${issue.startDate ?? ""}|${issue.dueDate ?? ""}`}
+              savedStart={issue.startDate ?? null}
+              savedDue={issue.dueDate}
+              disabled={busy || !canEdit}
+              onSave={(body) => patch(body)}
+            />
+            <Row
+              kind="property"
+              className="work-issue__tags-row"
+              title={t("issue.tags")}
+              value={
+                <TaskTagsPicker
+                  workspaceId={workspaceId}
+                  issue={issue}
+                  projectId={projectId}
+                  canEdit={canEdit}
+                  canManageProject={canManageProject}
+                  busy={busy}
+                  onPatchLabels={patchLabelsAsync}
+                />
+              }
             />
             {sector === null ? (
               <Row kind="property" title={t("issue.sector")} value={t("issue.noSector")} />
@@ -364,15 +748,26 @@ export function IssueDetail({
               issue={issue}
               fields={fields.data ?? []}
               actors={actors}
-              busy={busy}
-              onPatch={patch}
+              busy={busy || !canEdit}
+              onPatch={(body) => patch(body)}
             />
           </Group>
         </Part>
-        <AgentPart workspaceId={workspaceId} issue={issue} actors={actors} busy={busy} onPatch={patch} />
-        <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
-        <Relations workspaceId={workspaceId} issue={issue} columns={mutableColumns} actors={actors} />
-        <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
+        <TaskChecklists workspaceId={workspaceId} issue={issue} actors={actors} canEdit={canEdit} />
+        <Relations workspaceId={workspaceId} issue={issue} columns={mutableColumns} canEdit={canEdit} />
+        <TaskDelegationDrawer
+          workspaceId={workspaceId}
+          issue={issue}
+          aiAccess={aiAccess}
+          permissionsError={permissionsError}
+          onRetryPermissions={retryPermissions}
+          columns={mutableColumns}
+          actors={actors}
+          busy={busy}
+          canEdit={canEdit}
+          onPatch={(body) => patch(body)}
+        />
+        <Activity workspaceId={workspaceId} issue={issue} actors={actors} canComment={canComment} />
         {managing && (
           <FieldsDialog
             workspaceId={workspaceId}
@@ -385,34 +780,97 @@ export function IssueDetail({
   );
 }
 
-/** The due date, saved when the field is left: a date typed part by part isn't saved half done. */
-function DueDate({ saved, onSave }: { saved: string | null; onSave: (date: string | null) => void }) {
+/** Start and due dates, saved on blur with inline range validation (startDate <= dueDate). */
+function IssueDates({
+  savedStart,
+  savedDue,
+  disabled,
+  onSave,
+}: {
+  savedStart: string | null;
+  savedDue: string | null;
+  disabled: boolean;
+  onSave: (body: Pick<IssuePatch, "startDate" | "dueDate">) => void;
+}) {
   const t = useMessages("work");
-  const [value, setValue] = useState(saved ?? "");
+  const [start, setStart] = useState(savedStart ?? "");
+  const [due, setDue] = useState(savedDue ?? "");
+  const invalid = start !== "" && due !== "" && start > due;
+
+  const commit = (which: "start" | "due") => {
+    if (invalid) return;
+    const nextStart = start === "" ? null : start;
+    const nextDue = due === "" ? null : due;
+    const startChanged = nextStart !== savedStart;
+    const dueChanged = nextDue !== savedDue;
+    if (which === "start") {
+      if (!startChanged) return;
+      onSave(dueChanged ? { startDate: nextStart, dueDate: nextDue } : { startDate: nextStart });
+    } else {
+      if (!dueChanged) return;
+      onSave(startChanged ? { startDate: nextStart, dueDate: nextDue } : { dueDate: nextDue });
+    }
+  };
+
   return (
-    <Row
-      kind="property"
-      className="work-issue__edit"
-      title={t("issue.due")}
-      value={
-        <Input
-          size="sm"
-          type="date"
-          aria-label={t("issue.due")}
-          value={value}
-          onChange={(event) => setValue(event.target.value)}
-          onBlur={() => {
-            const next = value === "" ? null : value;
-            if (next !== saved) onSave(next);
-          }}
-        />
-      }
-    />
+    <>
+      <Row
+        kind="property"
+        className="work-issue__edit"
+        title={t("issue.start")}
+        detail={
+          invalid ? (
+            <span className="work-error" role="alert">
+              {t("issue.dateRangeInvalid")}
+            </span>
+          ) : undefined
+        }
+        value={
+          <Input
+            size="sm"
+            type="date"
+            aria-label={t("issue.start")}
+            aria-invalid={invalid || undefined}
+            value={start}
+            disabled={disabled}
+            onChange={(event) => setStart(event.target.value)}
+            onBlur={() => commit("start")}
+          />
+        }
+      />
+      <Row
+        kind="property"
+        className="work-issue__edit"
+        title={t("issue.due")}
+        value={
+          <Input
+            size="sm"
+            type="date"
+            aria-label={t("issue.due")}
+            aria-invalid={invalid || undefined}
+            value={due}
+            disabled={disabled}
+            onChange={(event) => setDue(event.target.value)}
+            onBlur={() => commit("due")}
+          />
+        }
+      />
+    </>
   );
 }
 
 /** What happened on the issue as a calm log: events as quiet lines, comments as conversation, then the box. */
-function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
+function Activity({
+  workspaceId,
+  issue,
+  actors,
+  canComment,
+}: {
+  workspaceId: string;
+  issue: Issue;
+  actors: Actors;
+  canComment: boolean;
+}) {
   const t = useMessages("work");
   const ago = useRelativeTime();
   const outcome = useOutcome();
@@ -430,7 +888,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
   const line = useActivityLine(actors);
   const send = () => {
     const body = text.trim();
-    if (body === "" || comment.isPending) return;
+    if (!canComment || body === "" || comment.isPending) return;
     comment.mutate(
       { workspaceId, issueId: issue.id, body: { text: body } },
       {
@@ -500,7 +958,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           maxLength={COMMENT_MAX}
           placeholder={t("issue.commentPlaceholder")}
           // What is typed while it goes out would be emptied with what went out.
-          disabled={comment.isPending}
+          disabled={!canComment || comment.isPending}
           onChange={(event) => setText(event.target.value)}
         />
         <Button
@@ -510,7 +968,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           type="submit"
           icon={<ArrowUp size={16} />}
           aria-label={t("issue.commentSend")}
-          disabled={text.trim() === ""}
+          disabled={!canComment || text.trim() === ""}
           loading={comment.isPending}
         />
       </form>
@@ -553,6 +1011,10 @@ function useActivityLine(actors: Actors) {
         return t("event.unassigned", { who });
       case "priority":
         return t("event.priority", { who, from: priority(vars.from), to: priority(vars.to) });
+      case "start_date":
+        return text("date") === ""
+          ? t("event.startDateCleared", { who })
+          : t("event.startDate", { who, date: text("date") });
       case "due":
         return text("date") === ""
           ? t("event.dueCleared", { who })
@@ -569,6 +1031,14 @@ function useActivityLine(actors: Actors) {
         return t("event.undelegated", { who });
       case "delegation":
         return t("event.delegation", { who });
+      case "delegated_sector":
+        return t("event.delegatedSector", { who });
+      case "undelegated_sector":
+        return t("event.undelegatedSector", { who });
+      case "archived":
+        return t("event.archived", { who });
+      case "restored":
+        return t("event.restored", { who });
       case "field":
         return t("event.field", { who, name: text("name") });
       case "session_cap":

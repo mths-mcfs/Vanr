@@ -25,7 +25,7 @@ test.describe("the issues board", () => {
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
 
-    // An empty board says what belongs there; the new issue's list lines become its criteria.
+    // An empty board says what belongs there; human creation keeps Markdown lists in the description.
     await expect(page.getByText(t("work", "tracker.empty.title"))).toBeVisible();
     await page
       .getByRole("button", { name: t("work", "tracker.new") })
@@ -35,17 +35,11 @@ test.describe("the issues board", () => {
     await dialog.getByRole("textbox", { name: t("work", "new.issueTitle") }).fill(title);
     await dialog
       .getByRole("textbox", { name: t("work", "new.description") })
-      .fill("The fold drifts by 2 mm.\n- Fold within 0.5 mm\n- [ ] Sample run signed off");
-    await expect(
-      dialog.getByText(t("work", "new.criteriaFound", { count: 2 }), { exact: false }),
-    ).toBeVisible();
+      .fill("The fold drifts by 2 mm.\n- Fold within 0.5 mm\n- Sample run signed off");
     await dialog.getByRole("button", { name: t("work", "new.submit") }).click();
     await expect(page.getByText(t("work", "new.created", { number: 1 }), { exact: true })).toBeVisible();
     const todo = lane(page, t, "todo");
     await expect(card(todo, title)).toBeVisible();
-    await expect(
-      card(todo, title).getByRole("img", { name: t("work", "criteria.progress", { done: 0, total: 2 }) }),
-    ).toBeVisible();
 
     // The mouse: drag the card into "In progress"; the server keeps it there.
     const working = lane(page, t, "in_progress");
@@ -91,14 +85,24 @@ test.describe("the issues board", () => {
       })
       .toBe("reviewing");
 
-    // The issue: meet a criterion and comment; the activity tells both.
+    // The issue: Markdown list stays in description, checklists work inline, and commenting logs activity.
     await card(reviewing, title).getByRole("link", { name: title }).click();
     await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
-    await page.getByRole("checkbox", { name: "Fold within 0.5 mm" }).click();
+    await expect(page.getByText("Fold within 0.5 mm")).toBeVisible();
+    const checklists = page.getByRole("region", { name: t("work", "checklists.title") });
+    await checklists.getByRole("button", { name: t("work", "checklists.add") }).click();
+    await checklists.getByRole("textbox", { name: t("work", "checklists.newTitle") }).fill("Press check");
+    await checklists.getByRole("button", { name: t("work", "form.add") }).click();
+    await checklists
+      .getByRole("textbox", { name: t("work", "checklists.addItemIn", { title: "Press check" }) })
+      .fill("Sample signed off");
+    await checklists
+      .getByRole("textbox", { name: t("work", "checklists.addItemIn", { title: "Press check" }) })
+      .press("Enter");
+    await checklists.getByRole("checkbox", { name: "Sample signed off" }).click();
+    await expect(checklists.getByText("1/1")).toBeVisible();
+
     const activity = page.getByRole("region", { name: t("work", "issue.activity") });
-    await expect(
-      activity.getByText(t("work", "event.criterion_done", { who: owner.name, text: "Fold within 0.5 mm" })),
-    ).toBeVisible();
     await page
       .getByRole("textbox", { name: t("work", "issue.comment") })
       .fill("Rollers swapped, looks right.");
@@ -127,9 +131,6 @@ test.describe("the issues board", () => {
       await theirs.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
       const column = lane(theirs, t, "reviewing");
       await expect(card(column, title)).toBeVisible();
-      await expect(
-        card(column, title).getByRole("img", { name: t("work", "criteria.progress", { done: 1, total: 2 }) }),
-      ).toBeVisible();
     } finally {
       await other.close();
     }
@@ -209,8 +210,9 @@ test.describe("the issues board", () => {
         expect.objectContaining({ name: "Hot or toner", filter: expect.objectContaining({ match: "any" }) }),
       ]);
 
-    // Hand it to the workspace's agent on the issue's page: its session shows working, then done.
+    // Hand it to the workspace's agent via the optional Delegation & AI drawer: its session shows working, then done.
     await card(todo, hot).getByRole("link", { name: hot }).click();
+    await page.getByRole("button", { name: t("work", "delegationDrawer.title") }).click();
     await page.getByRole("button", { name: t("work", "issue.handTo", { name: "Quill" }) }).click();
     const session = page.getByRole("region", { name: t("work", "session.title") });
     await expect(session.getByText(t("work", "session.trigger.ask"), { exact: false })).toBeVisible();
