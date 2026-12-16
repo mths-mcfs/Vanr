@@ -1159,3 +1159,66 @@ describe("the test server, as the server", () => {
     ]);
   });
 });
+
+describe("multi-day due item spans", () => {
+  test("a task with startDate..dueDate renders across each visible day of the week and clips at window edges", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    const second = server.work.issues.find((issue) => issue.number === 2);
+    if (first === undefined || second === undefined) throw new Error("Expected seeded issues");
+    // Inside the week Nov 9..Nov 15: Tue Nov 10 -> Thu Nov 12.
+    first.startDate = "2026-11-10";
+    first.dueDate = "2026-11-12";
+    // Clipped on the left edge: Fri Nov 6 -> Tue Nov 10.
+    second.startDate = "2026-11-06";
+    second.dueDate = "2026-11-10";
+
+    const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
+    await screen.findByRole("region", { name: /^Thursday/ });
+
+    // Clipped left span shows Ongoing on Monday and Due on Tuesday (keeping its agent attribution).
+    expect(
+      within(day(/^Monday/)).getByRole("link", {
+        name: "Ongoing: #2 Draft the release notes, with Scout",
+      }),
+    ).toBeDefined();
+    expect(
+      within(day(/^Tuesday/)).getByRole("link", {
+        name: "Due: #2 Draft the release notes, with Scout",
+      }),
+    ).toBeDefined();
+    expect(within(day(/^Wednesday/)).queryByRole("link", { name: /#2 Draft the release notes/ })).toBeNull();
+
+    // Multi-day span shows Starts on Tuesday, Ongoing on Wednesday, Due on Thursday.
+    expect(
+      within(day(/^Tuesday/)).getByRole("link", { name: "Starts: #1 Reprint the spring catalogue" }),
+    ).toBeDefined();
+    expect(
+      within(day(/^Wednesday/)).getByRole("link", { name: "Ongoing: #1 Reprint the spring catalogue" }),
+    ).toBeDefined();
+    expect(
+      within(day(/^Thursday/)).getByRole("link", { name: "Due: #1 Reprint the spring catalogue" }),
+    ).toBeDefined();
+    expect(
+      within(day(/^Friday/)).queryByRole("link", { name: /#1 Reprint the spring catalogue/ }),
+    ).toBeNull();
+
+    // Switching to Month view keeps the span distributed across the visible month cells.
+    await chooseView(app, "Month");
+    expect(
+      await within(screen.getByRole("region", { name: "Tuesday, November 10" })).findByRole("link", {
+        name: "Starts: #1 Reprint the spring catalogue",
+      }),
+    ).toBeDefined();
+    expect(
+      within(screen.getByRole("region", { name: "Wednesday, November 11" })).getByRole("link", {
+        name: "Ongoing: #1 Reprint the spring catalogue",
+      }),
+    ).toBeDefined();
+    expect(
+      within(screen.getByRole("region", { name: "Thursday, November 12" })).getByRole("link", {
+        name: "Due: #1 Reprint the spring catalogue",
+      }),
+    ).toBeDefined();
+  });
+});

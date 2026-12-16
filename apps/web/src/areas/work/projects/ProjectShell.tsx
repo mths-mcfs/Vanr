@@ -173,10 +173,12 @@ export function useProjectShell(): ProjectViewProps {
 }
 
 const ProjectBoardView = lazy(() => import("./ProjectBoardView.tsx"));
+const ProjectCalendarView = lazy(() => import("./ProjectCalendarView.tsx"));
 
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
   { id: "list", component: ProjectListView },
   { id: "board", component: ProjectBoardView },
+  { id: "calendar", component: ProjectCalendarView },
 ];
 
 function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
@@ -624,7 +626,7 @@ export function ProjectShell({
       <ProjectFreshnessContext.Provider value={freshness}>
         <Screen
           width={
-            activeView === "board" || activeView === "timeline"
+            activeView === "board" || activeView === "timeline" || activeView === "calendar"
               ? "full"
               : activeView === "list"
                 ? peeking
