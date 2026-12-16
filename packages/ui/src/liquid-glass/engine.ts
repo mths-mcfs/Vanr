@@ -2681,13 +2681,23 @@ export function createGlassEngine(): GlassEngine | null {
     shelfY = 0;
     shelfH = 0;
     batchCleared = false;
-    if (dead) return;
+    if (dead) {
+      for (const job of jobs) shown.delete(job.v);
+      return;
+    }
     const prev = flushingBlits;
     flushingBlits = jobs;
     try {
-      for (const job of jobs) {
-        if (dead) return;
-        if (!canBlit(job)) continue;
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i]!;
+        if (dead) {
+          for (let j = i; j < jobs.length; j++) shown.delete(jobs[j]!.v);
+          return;
+        }
+        if (!canBlit(job)) {
+          shown.delete(job.v);
+          continue;
+        }
         blitTile(job);
         job.v.drawn?.();
       }
@@ -4741,6 +4751,7 @@ export function createGlassEngine(): GlassEngine | null {
     },
     remove: (v) => {
       views.delete(v);
+      shown.delete(v);
       for (const job of blits) {
         if (job.v === v) job.cancelled = true;
       }

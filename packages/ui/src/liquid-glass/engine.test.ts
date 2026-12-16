@@ -1110,6 +1110,38 @@ describe("tiled WebGL-to-2D batch blit", () => {
     } finally {
       h3.cleanup();
     }
+
+    // Case 4: A.drawn() removes and re-adds B with identical parameters -> B skips cancelled frame, then renders on the next frame.
+    const h4 = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const a = h4.makeView("A", () => makeLens({ width: 120, height: 60 }));
+      const b = h4.makeView("B", () => makeLens({ width: 120, height: 60 }));
+      let removedOnce = false;
+      const origDrawnA = a.drawn;
+      a.drawn = () => {
+        origDrawnA?.();
+        if (!removedOnce) {
+          removedOnce = true;
+          h4.engine.remove(b);
+          b.dirty = true;
+          h4.engine.add(b);
+        }
+      };
+      h4.engine.add(a);
+      h4.engine.add(b);
+      h4.stepFrame();
+
+      expect(h4.events.filter((e) => e.kind === "drawImage" && e.view === "B")).toEqual([]);
+      expect(h4.events.filter((e) => e.kind === "drawn" && e.view === "B")).toEqual([]);
+
+      // Next scheduled frame must render B even though its uniforms and layer match the cancelled draw.
+      h4.events.length = 0;
+      h4.stepFrame();
+      expect(h4.events.filter((e) => e.kind === "drawImage" && e.view === "B").length).toBe(1);
+      expect(h4.events.filter((e) => e.kind === "drawn" && e.view === "B").length).toBe(1);
+    } finally {
+      h4.cleanup();
+    }
   });
 });
 
