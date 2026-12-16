@@ -7,7 +7,7 @@ import { Plugin, PluginKey, type Transaction } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import type { WikiAnchor, WikiComment } from "@vanr/contract";
-import { CONTEXT, locateTextQuote } from "@vanr/engine/wiki/anchor";
+import { CONTEXT, locateAnchor, locateTextQuote } from "@vanr/engine/wiki/anchor";
 import { blockBefore, type Markdown, mapPublishedMarkdown, startOf } from "./proposals.ts";
 
 export type CommentHighlights = {
@@ -28,6 +28,10 @@ type PlacedComment = {
   id: string;
   /** Canonical index anchor preserving inline mark boundaries and inline atom identities. */
   canonicalAnchor: WikiAnchor;
+  /** Active inline mark signature across the anchored range (blocks cross-format steals). */
+  quoteMarks: string;
+  /** Number of top-level blocks spanned by the quote (for local window expansion on restore). */
+  blockSpan: number;
   from: number;
   to: number;
   first: number;
@@ -134,15 +138,51 @@ function inlineAtomToken(node: ProseNode): string {
   }
 }
 
+type AtomSpan = { start: number; end: number };
+
 type CanonicalIndex = {
   text: string;
   /** ProseMirror position for each UTF-16 unit in `text`, or -1 for synthetic separators/sentinels. */
   posAt: number[];
+  /** Sorted disjoint `[start, end)` character spans of inline atom tokens in `text`. */
+  atomSpans: AtomSpan[];
 };
 
-function buildCanonicalIndex(doc: ProseNode): CanonicalIndex {
+function isStrictlyInsideAtom(atoms: readonly AtomSpan[], offset: number): boolean {
+  let lo = 0;
+  let hi = atoms.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const atom = atoms[mid];
+    if (atom === undefined) break;
+    if (offset <= atom.start) hi = mid - 1;
+    else if (offset >= atom.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+function quoteMarksSignature(doc: ProseNode, from: number, to: number): string {
+  const parts: string[] = [];
+  let prevSig: string | null = null;
+  doc.nodesBetween(from, to, (node) => {
+    if (!node.isInline) return true;
+    const kind = node.isText ? "t" : node.type.name;
+    const marks = node.marks.map(markSignature).sort().join(",");
+    const sig = `${kind}:${marks}`;
+    if (sig !== prevSig) {
+      parts.push(sig);
+      prevSig = sig;
+    }
+    return false;
+  });
+  return parts.join("|");
+}
+
+function buildCanonicalIndex(doc: ProseNode, trailingNewline = true): CanonicalIndex {
   const parts: string[] = [];
   const posAt: number[] = [];
+  const atomSpans: AtomSpan[] = [];
   let needSeparator = false;
   let openMarks: string[] = [];
 
@@ -192,15 +232,20 @@ function buildCanonicalIndex(doc: ProseNode): CanonicalIndex {
     if (node.isLeaf && node.isInline) {
       syncMarks(node.marks);
       const token = inlineAtomToken(node);
+      const atomStart = posAt.length;
       parts.push(token);
       for (let i = 0; i < token.length; i++) posAt.push(pos);
+      if (node.type.name !== "hard_break") {
+        atomSpans.push({ start: atomStart, end: atomStart + token.length });
+      }
       return false;
     }
     return true;
   });
   closeAllMarks();
+  if (trailingNewline && needSeparator) pushSynthetic("\n");
 
-  return { text: parts.join(""), posAt };
+  return { text: parts.join(""), posAt, atomSpans };
 }
 
 function extractCanonicalAnchor(index: CanonicalIndex, from: number, to: number): WikiAnchor | null {
@@ -225,15 +270,20 @@ function extractCanonicalAnchor(index: CanonicalIndex, from: number, to: number)
   };
 }
 
-function locateInCanonicalIndex(
+function spanToLiveRange(
   index: CanonicalIndex,
   docSize: number,
-  anchor: WikiAnchor,
+  startOffset: number,
+  endOffset: number,
 ): LiveRange | null {
-  const match = locateTextQuote(index.text, anchor);
-  if (match === null) return null;
-  let start = match.start;
-  let end = match.end - 1;
+  if (
+    isStrictlyInsideAtom(index.atomSpans, startOffset) ||
+    isStrictlyInsideAtom(index.atomSpans, endOffset)
+  ) {
+    return null;
+  }
+  let start = startOffset;
+  let end = endOffset - 1;
   while (start <= end && (index.posAt[start] ?? -1) < 0) start++;
   while (end >= start && (index.posAt[end] ?? -1) < 0) end--;
   if (start > end) return null;
@@ -243,6 +293,24 @@ function locateInCanonicalIndex(
   const to = last + 1;
   if (from >= to || to > docSize) return null;
   return { from, to };
+}
+
+function locateInCanonicalIndex(
+  doc: ProseNode,
+  index: CanonicalIndex,
+  place: Pick<PlacedComment, "canonicalAnchor" | "quoteMarks">,
+): LiveRange | null {
+  const docSize = doc.content.size;
+  const start = locateAnchor(index.text, place.canonicalAnchor, {
+    requireUnique: true,
+    isValidCandidate: (candStart, candEnd) => {
+      const range = spanToLiveRange(index, docSize, candStart, candEnd);
+      if (range === null) return false;
+      return quoteMarksSignature(doc, range.from, range.to) === place.quoteMarks;
+    },
+  });
+  if (start === null) return null;
+  return spanToLiveRange(index, docSize, start, start + place.canonicalAnchor.quote.length);
 }
 
 const blockKeys = new WeakMap<ProseNode, string>();
@@ -310,6 +378,8 @@ function placeComments(
       places.push({
         id: item.id,
         canonicalAnchor,
+        quoteMarks: quoteMarksSignature(mapped.published, range.from, range.to),
+        blockSpan: Math.max(1, range.last - range.first + 1),
         from: range.from,
         to: range.to,
         first: range.first,
@@ -354,7 +424,7 @@ function resolveAllComments(live: ProseNode, placed: PlacedComments): Map<string
         range = { from: place.from + shift, to: place.to + shift };
       } else {
         liveIndex ??= buildCanonicalIndex(live);
-        range = locateInCanonicalIndex(liveIndex, size, place.canonicalAnchor);
+        range = locateInCanonicalIndex(live, liveIndex, place);
       }
     }
     resolved.set(place.id, isValidRange(range, size) ? range : null);
@@ -407,32 +477,86 @@ function mapRangeThroughTransaction(
   return { from: curFrom, to: curTo, touched };
 }
 
-/** Collects text of top-level blocks touched by `tr` so unmatched comments skip scanning untouched docs. */
-function touchedBlocksText(tr: Transaction): string {
+/**
+ * Collects top-level block indices touched by any step in `tr`, including mark steps (`AddMarkStep` /
+ * `RemoveMarkStep`) whose `StepMap` is empty.
+ */
+function collectTouchedBlocks(tr: Transaction): number[] {
   const doc = tr.doc;
   const size = doc.content.size;
-  const blockIndices = new Set<number>();
+  if (doc.childCount === 0) return [];
+  const indices = new Set<number>();
+  const addRange = (from: number, to: number) => {
+    const a = Math.max(0, Math.min(size, from));
+    const b = Math.max(a, Math.min(size, to));
+    const $a = doc.resolve(a);
+    const $b = doc.resolve(b);
+    const first = $a.depth === 0 ? Math.min($a.index(0), doc.childCount - 1) : $a.index(0);
+    const last = $b.depth === 0 ? Math.min($b.index(0), doc.childCount - 1) : $b.index(0);
+    for (let idx = first; idx <= last && idx < doc.childCount; idx++) indices.add(idx);
+  };
+
   for (let i = 0; i < tr.mapping.maps.length; i++) {
     const map = tr.mapping.maps[i];
     if (map === undefined) continue;
     const rest = tr.mapping.slice(i + 1);
+    let hadMapEntries = false;
     map.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
-      const a = Math.max(0, Math.min(size, rest.map(newStart, -1)));
-      const b = Math.max(a, Math.min(size, rest.map(newEnd, 1)));
-      const $a = doc.resolve(a);
-      const $b = doc.resolve(b);
-      const first = $a.depth === 0 ? Math.min($a.index(0), Math.max(0, doc.childCount - 1)) : $a.index(0);
-      const last = $b.depth === 0 ? Math.min($b.index(0), Math.max(0, doc.childCount - 1)) : $b.index(0);
-      for (let idx = first; idx <= last && idx < doc.childCount; idx++) blockIndices.add(idx);
+      hadMapEntries = true;
+      addRange(rest.map(newStart, -1), rest.map(newEnd, 1));
     });
+    if (!hadMapEntries) {
+      const step = tr.steps[i] as { from?: unknown; to?: unknown } | undefined;
+      if (typeof step?.from === "number" && typeof step?.to === "number") {
+        addRange(rest.map(step.from, -1), rest.map(step.to, 1));
+      }
+    }
   }
-  if (blockIndices.size === 0) return "";
-  const chunks: string[] = [];
-  for (const idx of blockIndices) {
+  return [...indices].sort((a, b) => a - b);
+}
+
+function hasTextblock(node: ProseNode): boolean {
+  if (node.isTextblock) return true;
+  let found = false;
+  node.descendants((child) => {
+    if (child.isTextblock) {
+      found = true;
+      return false;
+    }
+    return !found;
+  });
+  return found;
+}
+
+/**
+ * Builds canonical text for a padded local window around `touchedBlocks` so multiline quotes and
+ * mark-restored passages are detected without scanning untouched blocks in large documents.
+ */
+function touchedWindowText(doc: ProseNode, touchedBlocks: readonly number[], padBlocks: number): string {
+  if (touchedBlocks.length === 0 || doc.childCount === 0) return "";
+  const expanded = new Set<number>();
+  for (const idx of touchedBlocks) {
+    const lo = Math.max(0, idx - padBlocks);
+    const hi = Math.min(doc.childCount - 1, idx + padBlocks);
+    for (let b = lo; b <= hi; b++) expanded.add(b);
+  }
+  const ordered = [...expanded].sort((a, b) => a - b);
+  const runs: string[] = [];
+  let currentRun: string[] = [];
+  let prevIdx = -2;
+  for (const idx of ordered) {
+    if (idx !== prevIdx + 1 && currentRun.length > 0) {
+      runs.push(currentRun.join("\n\n"));
+      currentRun = [];
+    }
     const child = doc.child(idx);
-    chunks.push(buildCanonicalIndex(child).text);
+    if (hasTextblock(child)) {
+      currentRun.push(buildCanonicalIndex(child, false).text);
+    }
+    prevIdx = idx;
   }
-  return chunks.join("\n\n");
+  if (currentRun.length > 0) runs.push(currentRun.join("\n\n"));
+  return runs.join("\uE0FF");
 }
 
 function updateResolvedOnDocChange(
@@ -455,16 +579,25 @@ function updateResolvedOnDocChange(
     return resolveAllComments(tr.doc, placed);
   }
   let liveIndex: CanonicalIndex | null = null;
-  let dirtyText: string | null = null;
+  let dirtyWindow: string | null = null;
+  let maxNullSpan = 1;
+  for (const place of placed.places) {
+    if ((prevResolved.get(place.id) ?? null) === null && place.blockSpan > maxNullSpan) {
+      maxNullSpan = place.blockSpan;
+    }
+  }
 
   for (const place of placed.places) {
     const prior = prevResolved.get(place.id) ?? null;
     if (prior === null) {
-      // Previously unmatched comment: only search the full doc if its quote now appears in a touched block.
-      dirtyText ??= touchedBlocksText(tr);
-      if (dirtyText.includes(place.canonicalAnchor.quote)) {
+      // Previously unmatched comment: only scan the full doc if its quote appears in the expanded touched window.
+      if (dirtyWindow === null) {
+        const touched = collectTouchedBlocks(tr);
+        dirtyWindow = touchedWindowText(tr.doc, touched, Math.min(maxNullSpan, 32));
+      }
+      if (dirtyWindow.includes(place.canonicalAnchor.quote)) {
         liveIndex ??= buildCanonicalIndex(tr.doc);
-        const found = locateInCanonicalIndex(liveIndex, size, place.canonicalAnchor);
+        const found = locateInCanonicalIndex(tr.doc, liveIndex, place);
         next.set(place.id, isValidRange(found, size) ? found : null);
       } else {
         next.set(place.id, null);
@@ -479,7 +612,7 @@ function updateResolvedOnDocChange(
     }
 
     liveIndex ??= buildCanonicalIndex(tr.doc);
-    const found = locateInCanonicalIndex(liveIndex, size, place.canonicalAnchor);
+    const found = locateInCanonicalIndex(tr.doc, liveIndex, place);
     next.set(place.id, isValidRange(found, size) ? found : null);
   }
   return next;

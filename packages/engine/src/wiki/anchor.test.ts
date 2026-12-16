@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { anchorAt, LOCATE_CANDIDATES, locate, locateTextQuote } from "./anchor.ts";
+import { anchorAt, LOCATE_CANDIDATES, locate, locateAnchor, locateTextQuote } from "./anchor.ts";
 
 describe("wiki anchor TextQuoteSelector locator", () => {
   test("resolves a unique occurrence directly with or without surrounding context", () => {
@@ -160,5 +160,30 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     const anchor2 = { quote: "X", prefix: "abcdefgh", suffix: "!" };
     expect(locateTextQuote(text2, anchor2)).toBeNull();
     expect(locate(text2, anchor2)).toBe(text2.indexOf("X"));
+  });
+
+  test("A2: isValidCandidate skips structurally invalid matches without leaking into atoms", () => {
+    const atomText = "[[target|Other]] and target";
+    const insideAtomEnd = "[[target|Other]]".length;
+    const onlyOutside = (start: number, end: number) => start >= insideAtomEnd || end <= 0;
+    const found = locateAnchor(
+      atomText,
+      { quote: "target", prefix: "", suffix: "" },
+      { requireUnique: true, isValidCandidate: onlyOutside },
+    );
+    expect(found).toBe(atomText.lastIndexOf("target"));
+
+    const onlyAtom = "[[target|Other]]";
+    expect(
+      locateAnchor(
+        onlyAtom,
+        { quote: "target", prefix: "", suffix: "" },
+        {
+          requireUnique: true,
+          isValidCandidate: (start, end) =>
+            !(start > 0 && start < onlyAtom.length) && !(end > 0 && end < onlyAtom.length),
+        },
+      ),
+    ).toBeNull();
   });
 });

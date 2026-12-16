@@ -29,6 +29,11 @@ export interface LocateOptions {
    * wrong passage.
    */
   requireUnique?: boolean;
+  /**
+   * Optional filter rejecting candidate ranges `[start, end)` that fail structural checks
+   * (such as matching inside an inline atom or across incompatible formatting marks).
+   */
+  isValidCandidate?: (start: number, end: number) => boolean;
 }
 
 export interface TextQuoteRange {
@@ -72,39 +77,49 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   if (!quote) return null;
   const stats = options?.stats;
   const requireUnique = options?.requireUnique === true;
+  const isValidCandidate = options?.isValidCandidate;
+  const valid = (start: number) =>
+    isValidCandidate === undefined || isValidCandidate(start, start + quote.length);
 
   const whole = prefix + quote + suffix;
   if (
     position !== undefined &&
     position >= prefix.length &&
-    text.startsWith(whole, position - prefix.length)
+    text.startsWith(whole, position - prefix.length) &&
+    valid(position)
   ) {
     return position;
   }
 
-  const firstWhole = text.indexOf(whole);
-  if (firstWhole !== -1) {
-    const secondWhole = text.indexOf(whole, firstWhole + 1);
-    if (secondWhole === -1) return firstWhole + prefix.length;
-    if (position === undefined) {
-      return requireUnique ? null : firstWhole + prefix.length;
-    }
-    // One linear pass over the page (at most MAX_BODY): no ceiling, so the passage is never cut off.
-    let bestAt = firstWhole + prefix.length;
-    let bestDist = Math.abs(bestAt - position);
-    let tied = false;
-    for (let at = secondWhole; at !== -1; at = text.indexOf(whole, at + 1)) {
-      const candidate = at + prefix.length;
+  let firstValid: number | null = null;
+  let bestAt = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let wholeCount = 0;
+  let wholeTied = false;
+  // One linear pass over the page (at most MAX_BODY): no ceiling, so the passage is never cut off.
+  for (let at = text.indexOf(whole); at !== -1; at = text.indexOf(whole, at + 1)) {
+    const candidate = at + prefix.length;
+    if (!valid(candidate)) continue;
+    wholeCount++;
+    if (firstValid === null) {
+      firstValid = candidate;
+      bestAt = candidate;
+      bestDist = position !== undefined ? Math.abs(candidate - position) : 0;
+    } else if (position !== undefined) {
       const dist = Math.abs(candidate - position);
       if (dist < bestDist) {
         bestAt = candidate;
         bestDist = dist;
-        tied = false;
+        wholeTied = false;
       } else if (dist === bestDist) {
-        tied = true;
+        wholeTied = true;
       }
     }
-    return requireUnique && tied ? null : bestAt;
+  }
+  if (wholeCount === 1 && firstValid !== null) return firstValid;
+  if (wholeCount > 1) {
+    if (position === undefined) return requireUnique ? null : firstValid;
+    return requireUnique && wholeTied ? null : bestAt;
   }
 
   let best: { at: number; before: number; after: number } | null = null;
@@ -113,25 +128,27 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   let at = text.indexOf(quote);
   for (; at !== -1 && seen < LOCATE_CANDIDATES; seen++) {
     if (stats) stats.checked++;
-    const before = tailMatch(text, at, prefix);
-    const after = headMatch(text, at + quote.length, suffix);
-    const score = before + after;
-    const top = best ? best.before + best.after : -1;
-    if (score > top) {
-      best = { at, before, after };
-      tied = false;
-    } else if (best && score === top) {
-      if (position !== undefined) {
-        const dist = Math.abs(at - position);
-        const bestDist = Math.abs(best.at - position);
-        if (dist < bestDist) {
-          best = { at, before, after };
-          tied = false;
-        } else if (dist === bestDist) {
+    if (valid(at)) {
+      const before = tailMatch(text, at, prefix);
+      const after = headMatch(text, at + quote.length, suffix);
+      const score = before + after;
+      const top = best ? best.before + best.after : -1;
+      if (score > top) {
+        best = { at, before, after };
+        tied = false;
+      } else if (best && score === top) {
+        if (position !== undefined) {
+          const dist = Math.abs(at - position);
+          const bestDist = Math.abs(best.at - position);
+          if (dist < bestDist) {
+            best = { at, before, after };
+            tied = false;
+          } else if (dist === bestDist) {
+            tied = true;
+          }
+        } else {
           tied = true;
         }
-      } else {
-        tied = true;
       }
     }
     at = text.indexOf(quote, at + 1);

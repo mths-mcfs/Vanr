@@ -7,7 +7,7 @@ import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import type { WikiComment } from "@vanr/contract";
-import { anchorAt } from "@vanr/engine/wiki/anchor";
+import { anchorAt, locate } from "@vanr/engine/wiki/anchor";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
@@ -2370,6 +2370,208 @@ describe("inline comment highlights and heading updates", () => {
 
         expect(commentHighlightsKey.getState(afterType)?.resolved.size).toBe(500);
         expect(elapsed).toBeLessThan(50);
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+  });
+
+  test("S1 (round 2): extended bold in another section never steals highlight after remote peer replaces the commented passage", async () => {
+    const body =
+      "## Left\n\nCheck the **valve before closing.**\n\n## Right\n\nCheck the valve before closing.\n";
+    const { mine, theirs } = shared(body);
+    const rightValve = body.lastIndexOf("valve");
+    const rightAnchor = anchorAt(body, rightValve, "valve".length);
+    const editorRef = createRef<EditorHandle>();
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{
+              body,
+              comments: [makeComment("ann_right_ext", rightAnchor, "open")],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+    const peerHost = document.createElement("div");
+    document.body.appendChild(peerHost);
+    const peerEditor = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, peerHost);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(collab)
+      .create();
+    try {
+      await act(async () => {
+        peerEditor.action((ctx) => {
+          const service = ctx.get(collabServiceCtx);
+          service.bindDoc(theirs);
+          service.connect();
+          const v = ctx.get(editorViewCtx);
+          let targetPos: number | null = null;
+          v.state.doc.descendants((node, pos) => {
+            if (
+              node.isText &&
+              node.text?.includes("valve") &&
+              !node.marks.some((m) => m.type.name === "strong")
+            ) {
+              targetPos = pos + node.text.indexOf("valve");
+            }
+          });
+          if (targetPos === null) throw new Error("expected plain valve in Right");
+          v.dispatch(v.state.tr.insertText("pump", targetPos, targetPos + "valve".length));
+        });
+      });
+
+      await waitFor(() => expect(text.textContent).toContain("Check the pump before closing."));
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_right_ext")).toBe(false);
+      // Matches server locate() returning null on the serialized live draft.
+      expect(locate(markdownOf(mine), rightAnchor)).toBeNull();
+    } finally {
+      peerEditor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
+      await peerEditor.destroy();
+      peerHost.remove();
+      view.unmount();
+    }
+  });
+
+  test("A2 (round 2): plain text quote never matches hidden syntax inside wiki_link or image atoms", async () => {
+    const body = "target\n";
+    const { mine } = shared(body);
+    const editorRef = createRef<EditorHandle>();
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{
+              body,
+              comments: [makeComment("ann_plain", anchorAt(body, 0, "target".length), "open")],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    try {
+      const text = await within(view.container).findByRole("textbox", { name: "Text" });
+      await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+      // Replacing plain `target` with `[[target|Other]]` must not highlight "Other".
+      await act(async () => {
+        editorRef.current?.setMarkdown("[[target|Other]]\n");
+      });
+      await waitFor(() => expect(text.textContent).toContain("Other"));
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_plain")).toBe(false);
+
+      // Replacing with `![dog](target.png)` must not highlight the image atom.
+      await act(async () => {
+        editorRef.current?.setMarkdown("![dog](target.png)\n");
+      });
+      await waitFor(() => expect(text.querySelector("img")).not.toBeNull());
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_plain")).toBe(false);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("A3 (round 2): restoring Bold mark steps or editing a multiline quote restores the inline highlight", async () => {
+    const body = "Check target\n\nMore text here.\n\nSpare.\n";
+    const targetAnchor = anchorAt(body, body.indexOf("target"), "target".length);
+    const multiQuote = "target\n\nMore";
+    const multiAnchor = anchorAt(body, body.indexOf(multiQuote), multiQuote.length);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
+        view.dispatch(
+          view.state.tr.setMeta(commentHighlightsKey, {
+            body,
+            comments: [
+              makeComment("ann_mark", targetAnchor, "open"),
+              makeComment("ann_multi", multiAnchor, "open"),
+            ],
+            activeId: null,
+          }),
+        );
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).not.toBeNull();
+
+        // 1) Mark steps: edit `Spare.` -> `Spare!` so doc !== published, then toggle strong ON and OFF on `arg`.
+        let spareDotPos = -1;
+        let argPos = -1;
+        view.state.doc.descendants((node, pos) => {
+          if (node.isText && node.text?.includes("Spare.")) {
+            spareDotPos = pos + node.text.indexOf(".");
+          }
+          if (node.isText && node.text?.includes("target")) {
+            argPos = pos + node.text.indexOf("arg");
+          }
+        });
+        expect(spareDotPos).toBeGreaterThan(0);
+        expect(argPos).toBeGreaterThan(0);
+        view.dispatch(view.state.tr.insertText("!", spareDotPos, spareDotPos + 1));
+
+        const strong = view.state.schema.marks.strong;
+        if (strong === undefined) throw new Error("expected strong mark in schema");
+        view.dispatch(view.state.tr.addMark(argPos, argPos + 3, strong.create()));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).toBeNull();
+
+        view.dispatch(view.state.tr.removeMark(argPos, argPos + 3, strong));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
+
+        // 2) Multiline quote: insert and delete 1 character inside `target` (only touching block 0).
+        view.dispatch(view.state.tr.insertText("x", argPos, argPos));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).toBeNull();
+
+        view.dispatch(view.state.tr.delete(argPos, argPos + 1));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).not.toBeNull();
       });
     } finally {
       await ed.destroy();
