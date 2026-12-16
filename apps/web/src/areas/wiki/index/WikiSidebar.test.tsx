@@ -13,8 +13,8 @@ import { STORAGE_KEYS } from "../../../platform/storage.ts";
 
 const HOME = "/workspace/workspace_birchwood";
 const WIKI = `${HOME}/wiki`;
-const sidebar = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
-const wikiSlot = async () => within(sidebar()).findByRole("region", { name: "Wiki" });
+const sidebar = () => screen.findByRole("complementary", { name: "Workspace sidebar" });
+const wikiSlot = async () => within(await sidebar()).findByRole("region", { name: "Wiki" });
 
 function makePage(overrides: Partial<FakePage> & { title: string; slug: string }): FakePage {
   return {

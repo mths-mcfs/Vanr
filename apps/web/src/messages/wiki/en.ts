@@ -696,7 +696,7 @@ export default {
   "sidebar.pages": "Pages",
   "sidebar.newPage": "New wiki page",
   "sidebar.newSubpage": "Add subpage to {title}",
-  "sidebar.newInFolder": "New page in {folder}",
+  "sidebar.newInFolder": "Add page in {folder}",
   "sidebar.expand": "Expand {title}",
   "sidebar.collapse": "Collapse {title}",
   "sidebar.drag": "Move {title}",
