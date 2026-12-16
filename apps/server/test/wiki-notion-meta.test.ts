@@ -727,4 +727,62 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     const governed = await tryApply(ana, archived.version);
     expect([governed.icon, governed.cover]).toEqual(["💡", { kind: "preset", value: "sky" }]);
   });
+
+  test("first WebSocket open during apply-template loads the committed template version and publishes v3 (A5/S5)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const tmpl = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "First Open Template", body: "Template body", isTemplate: true },
+    });
+    const p = await ana.api.createWikiPage({ workspaceId, body: {} });
+    const origRow = pageLock.row;
+    const hit = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let ed: ReturnType<typeof connect> | null = null;
+    try {
+      let paused = false;
+      pageLock.row = async (tx, id) => {
+        if (!paused && id === p.id) {
+          paused = true;
+          hit.resolve();
+          await resume.promise;
+        }
+        return origRow(tx, id);
+      };
+      const req = ana.api.applyWikiTemplate({
+        workspaceId,
+        pageId: p.slug,
+        body: { templateId: tmpl.id as string, parentVersion: 1 },
+      });
+      await hit.promise;
+      // Open the page's very first WebSocket while runOnClean holds serial(p.id).
+      const socket = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p.slug}`);
+      ed = socket;
+      await Bun.sleep(60);
+      resume.resolve();
+      const saved = await req;
+      await socket.synced;
+      await server.deps.wikiLive.settled();
+      expect(saved.version).toBe(2);
+      expect((await socket.md()).trim()).toBe("Template body");
+      expect((await beto.api.getWikiPage({ workspaceId, pageId: p.slug })).draft?.parentVersion).toBe(2);
+
+      const acksBefore = socket.syncStatus.length;
+      await socket.edit((md) => `${md.trim()}\n\nFollow-up`);
+      await until(() => socket.syncStatus.length > acksBefore && socket.syncStatus.at(-1) === true);
+      const published = await beto.api.publishWikiPageDraft({
+        workspaceId,
+        pageId: p.slug,
+        body: {},
+      });
+      expect(published.version).toBe(3);
+      expect(published.body).toContain("Template body");
+      expect(published.body).toContain("Follow-up");
+    } finally {
+      pageLock.row = origRow;
+      resume.resolve();
+      ed?.close();
+      await server.deps.wikiLive.settled();
+    }
+  });
 });

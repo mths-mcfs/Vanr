@@ -1043,10 +1043,15 @@ export function createWikiCollab(
     onLoadDocument: track(async ({ document, documentName }) => {
       const [, workspaceId = "", slug = ""] = documentName.split("/");
       const deps = getDeps();
-      const page = await pageBySlug(deps.db, { workspaceId, system: true }, slug);
+      const initial = await pageBySlug(deps.db, { workspaceId, system: true }, slug);
       if (closing) throw new Error("wiki live session stopped");
-      return serial(page.id, async () => {
+      return serial(initial.id, async () => {
         if (closing) throw new Error("wiki live session stopped");
+        const [page] = await deps.db
+          .select()
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.id, initial.id), eq(knowledgePages.workspaceId, workspaceId)));
+        if (!page || page.deletedAt) throw notFound("Page not found");
         const [saved] = await deps.db.select().from(wikiPageDocs).where(eq(wikiPageDocs.pageId, page.id));
         const s: Session = {
           pageId: page.id,
