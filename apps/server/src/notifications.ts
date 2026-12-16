@@ -81,7 +81,7 @@ const visible = (now: Date): SQL =>
   sql`${notifications.doneAt} is null and (${notifications.mutedUntil} is null or ${notifications.mutedUntil} <= ${now.toISOString()}::timestamptz)`;
 
 /** Revalidates issue-backed notices against live visibility so revoked project/channel access hides them immediately. */
-function accessibleSourceSql(workspaceId: string, userId: string): SQL {
+export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
   return sql`(${issueId} is null or exists (
     select 1 from ${issues}
@@ -90,7 +90,7 @@ function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   ))`;
 }
 
-async function seesNotificationIssue(db: Db, row: Row): Promise<boolean> {
+export async function seesNotificationIssue(db: Db, row: Row): Promise<boolean> {
   const issueId = typeof row.source.issueId === "string" ? row.source.issueId : null;
   if (!issueId) return true;
   const [issue] = await db

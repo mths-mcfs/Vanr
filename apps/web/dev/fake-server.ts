@@ -16,7 +16,7 @@ import { AUTH_ROUTES, type AuthMethod } from "../src/api/auth.ts";
 import { FakeAgentAccess } from "./fake-agent-access.ts";
 import { FakeAgents } from "./fake-agents.ts";
 import { FakeAssignments } from "./fake-assignments.ts";
-import { FakeBases } from "./fake-bases.ts";
+import { type FakeBase, FakeBases } from "./fake-bases.ts";
 import { FakeChat } from "./fake-chat.ts";
 import { FakeConnections } from "./fake-connections.ts";
 import { FakeControl } from "./fake-control.ts";
@@ -369,8 +369,62 @@ export class FakeServer {
       },
       emit: (workspaceId, event) => this.emit(workspaceId, event),
     };
-    this.files = new FakeFiles(host);
-    this.bases = new FakeBases(host);
+    const readsChannel = (userId: string, channelId: string, workspaceId: string) => {
+      const channel = this.state.channels.find((candidate) => candidate.id === channelId);
+      return (
+        channel !== undefined &&
+        channel.workspaceId === workspaceId &&
+        (channel.visibility === "public" || channel.memberIds.includes(userId))
+      );
+    };
+    const resolveWikiPage = (
+      scope: { workspaceId: string; user: T.User; role: T.Role },
+      pageIdOrSlug: string,
+    ): { pageId: string; slug: string; title: string } | null => {
+      const page = this.wiki.pages.find(
+        (p) =>
+          p.workspaceId === scope.workspaceId &&
+          p.deletedAt === null &&
+          (p.id === pageIdOrSlug || p.slug === pageIdOrSlug),
+      );
+      if (!page) return null;
+      if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
+      if (
+        page.access?.kind === "channel" &&
+        !readsChannel(scope.user.id, page.access.channelId, scope.workspaceId)
+      ) {
+        return null;
+      }
+      return { pageId: page.id ?? page.slug, slug: page.slug, title: page.title };
+    };
+    const canReadBase = (
+      scope: { workspaceId: string; user: T.User; role: T.Role },
+      base: FakeBase,
+    ): boolean => {
+      if (base.workspaceId !== scope.workspaceId) return false;
+      if (base.pageId && !resolveWikiPage(scope, base.pageId)) return false;
+      if (base.sourceFileId) {
+        const file = this.files.files.find(
+          (f) => f.id === base.sourceFileId && f.workspaceId === scope.workspaceId && f.deletedAt === null,
+        );
+        if (!file) return false;
+        if (file.projectId && !this.work.canSeeProject(scope, file.projectId)) return false;
+        if (file.channelId && !readsChannel(scope.user.id, file.channelId, scope.workspaceId)) return false;
+      }
+      return true;
+    };
+    this.files = new FakeFiles({
+      ...host,
+      readsChannel,
+      canSeeProject: (scope, projectId) => this.work.canSeeProject(scope, projectId),
+      checkProjectUpload: (scope, projectId) => this.work.checkProjectUpload(scope, projectId),
+      isProjectRestricted: (workspaceId, projectId) => this.work.isProjectRestricted(workspaceId, projectId),
+    });
+    this.bases = new FakeBases({
+      ...host,
+      resolveWikiPage,
+      canReadBase,
+    });
     this.wiki = new FakeWiki({
       ...host,
       nameOf: (id) => this.state.users.find((user) => user.id === id)?.name,
@@ -462,27 +516,88 @@ export class FakeServer {
       people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
       emitToUser: (workspaceId, userId, event) => this.emitToUser(workspaceId, userId, event),
       messages: () => this.state.messages,
-      readsChannel: (userId, channelId, workspaceId) => {
-        const channel = this.state.channels.find((candidate) => candidate.id === channelId);
-        return (
-          channel !== undefined &&
-          channel.workspaceId === workspaceId &&
-          (channel.visibility === "public" || channel.memberIds.includes(userId))
-        );
-      },
+      readsChannel,
       canSeeFile: (userId, fileId, workspaceId) => {
         const file = this.files.files.find(
           (candidate) =>
             candidate.id === fileId && candidate.workspaceId === workspaceId && candidate.deletedAt === null,
         );
         if (file === undefined) return false;
-        if (file.channelId === null) return true;
-        const channel = this.state.channels.find((candidate) => candidate.id === file.channelId);
-        return (
-          channel !== undefined &&
-          channel.workspaceId === workspaceId &&
-          (channel.visibility === "public" || channel.memberIds.includes(userId))
+        if (file.projectId) {
+          const role = this.memberOf(workspaceId, userId)?.role ?? "member";
+          const user = this.state.users.find((u) => u.id === userId);
+          if (!user || !this.work.canSeeProject({ workspaceId, user, role }, file.projectId)) return false;
+        }
+        return file.channelId === null || readsChannel(userId, file.channelId, workspaceId);
+      },
+      resolveWikiPage,
+      resolveBase: (scope, baseId) => {
+        const base = this.bases.bases.find((b) => b.workspaceId === scope.workspaceId && b.id === baseId);
+        if (!base || !canReadBase(scope, base)) return null;
+        return { id: base.id, title: base.title };
+      },
+      resolveBaseRow: (scope, databaseId, rowId, tableId) => {
+        const requestedBase = this.bases.bases.find(
+          (b) => b.workspaceId === scope.workspaceId && b.id === databaseId,
         );
+        if (!requestedBase || !canReadBase(scope, requestedBase)) return null;
+        const exposed = new Set(this.bases.exposedTableIds(requestedBase));
+        let ownerBase: FakeBase | undefined;
+        let row: FakeBase["rows"][number] | undefined;
+        for (const candidate of this.bases.bases) {
+          if (candidate.workspaceId !== scope.workspaceId || !this.bases.ownsTable(candidate)) continue;
+          const hit = candidate.rows.find((r) => r.id === rowId);
+          if (hit) {
+            ownerBase = candidate;
+            row = hit;
+            break;
+          }
+        }
+        if (!ownerBase || !row || !canReadBase(scope, ownerBase)) return null;
+        if (tableId && row.tableId !== tableId) return null;
+        if (!exposed.has(row.tableId)) return null;
+        const rawTitle = row.props[ownerBase.table.titlePropId];
+        const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "Untitled";
+        return { id: row.id, databaseId: requestedBase.id, tableId: row.tableId, title };
+      },
+      linkTargetExists: (link) => {
+        if (link.targetKind === "url") return true;
+        if (link.targetKind === "wiki_page") {
+          return Boolean(
+            link.targetId &&
+              this.wiki.pages.some(
+                (p) =>
+                  p.workspaceId === link.workspaceId && (p.id === link.targetId || p.slug === link.targetId),
+              ),
+          );
+        }
+        if (link.targetKind === "base") {
+          return Boolean(
+            link.targetId &&
+              this.bases.bases.some((b) => b.workspaceId === link.workspaceId && b.id === link.targetId),
+          );
+        }
+        const dbId = link.targetMeta?.databaseId;
+        if (!link.targetId || !dbId) return false;
+        const requestedBase = this.bases.bases.find(
+          (b) => b.workspaceId === link.workspaceId && b.id === dbId,
+        );
+        if (!requestedBase) return false;
+        const exposed = new Set(this.bases.exposedTableIds(requestedBase));
+        let ownerBase: FakeBase | undefined;
+        let row: FakeBase["rows"][number] | undefined;
+        for (const candidate of this.bases.bases) {
+          if (candidate.workspaceId !== link.workspaceId || !this.bases.ownsTable(candidate)) continue;
+          const hit = candidate.rows.find((r) => r.id === link.targetId);
+          if (hit) {
+            ownerBase = candidate;
+            row = hit;
+            break;
+          }
+        }
+        if (!ownerBase || !row) return false;
+        if (link.targetMeta?.tableId && link.targetMeta.tableId !== row.tableId) return false;
+        return exposed.has(row.tableId);
       },
     });
     this.assignments = new FakeAssignments({

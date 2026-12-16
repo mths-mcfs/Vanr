@@ -95,6 +95,8 @@ export interface WikiPage extends WikiPageSummary {
   access: WikiAccess | null;
   /** Whether the reader may change who reads it: who created the page or an admin. */
   accessEditable: boolean;
+  /** Whether the reader may change how agents edit this page (`agentEdits`). */
+  agentEditsEditable: boolean;
   authors: ActorRef[];
   body: string;
   /** Live draft not yet published as a version. */

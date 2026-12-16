@@ -187,6 +187,8 @@ export const BROWSER_EVENTS = {
   "project.deleted": s.object({ projectId: id }),
   /** Sent to the workspace when a workspace-global work tag is created or deleted. */
   "work_tag.list_updated": s.object({}),
+  /** Sent to the workspace when a workspace-global work template is created, updated or deleted. */
+  "work_template.list_updated": s.object({}),
   "calendar_event.saved": s.object({ event: C.CalendarEvent }),
   "calendar_event.removed": s.object({ eventId: id, instanceStart: opt(s.string) }),
   /** The person's pending proposals changed (a new one, or one decided): the calendar asks again. */

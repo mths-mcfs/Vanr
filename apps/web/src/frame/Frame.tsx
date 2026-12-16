@@ -472,6 +472,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
             >
               <CommandPalette
                 workspaceId={workspaceId}
+                role={workspace.role}
                 open={paletteOpen}
                 onOpenChange={setPaletteOpenState}
                 listCollapsed={listCollapsed}

@@ -498,6 +498,39 @@
     min-width: 7rem;
   }
 
+  /* Session cap row: keep the label readable and never clipped on narrow (390px) viewports. */
+  .work-issue__cap {
+    flex-wrap: wrap;
+    row-gap: var(--vr-space-1);
+  }
+
+  .work-issue__cap .vr-row__title {
+    flex: 1 1 auto;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .work-issue__cap .vr-row__detail {
+    flex: 1 0 100%;
+    order: 3;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .work-issue__cap.vr-row .vr-row__value {
+    flex: 0 1 7.5rem;
+    min-width: 0;
+    margin-inline-start: auto;
+  }
+
+  .work-issue__cap .vr-row__value input.vr-control {
+    width: 7.5rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   /* A row whose words are a sentence: it wraps instead of being cut. */
   .work-issue__note .vr-row__title {
     overflow: visible;
@@ -2588,6 +2621,439 @@
     justify-content: center;
     gap: var(--vr-space-2);
     pointer-events: auto;
+  }
+
+  /* ---------- PR-13: human task detail (inline edits, checklists, tags, subtasks, delegation drawer) ---------- */
+
+  .work-issue__title-btn {
+    display: inline;
+    padding: 0;
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: inherit;
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    text-align: start;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+
+  .work-issue__title-btn:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-issue__title-btn:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 2px;
+  }
+
+  .work-issue__title-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1);
+    width: 100%;
+  }
+
+  .work-issue__title-form > :first-child {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+
+  .work-issue__archived {
+    margin-top: var(--vr-space-4);
+  }
+
+  .work-issue__archived-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .work-issue__desc-view {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .work-issue__desc-bar {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .work-issue__desc-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .work-issue__desc-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  /* Tags row & structured color chips */
+  .work-issue__tags-row .vr-row__value {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: normal;
+  }
+
+  .work-tags {
+    display: flex;
+    justify-content: flex-end;
+    width: 100%;
+  }
+
+  .work-tags__chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-1);
+  }
+
+  .work-tags__empty {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    padding: 2px var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-agent-ink-wash);
+    color: var(--vr-agent-ink-ink);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-tag-chip[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-wash);
+    color: var(--vr-agent-teal-ink);
+  }
+
+  .work-tag-chip[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-wash);
+    color: var(--vr-agent-cobalt-ink);
+  }
+
+  .work-tag-chip[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-wash);
+    color: var(--vr-agent-amber-ink);
+  }
+
+  .work-tag-chip[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-wash);
+    color: var(--vr-agent-rose-ink);
+  }
+
+  .work-tag-chip[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-wash);
+    color: var(--vr-agent-violet-ink);
+  }
+
+  .work-tag-chip[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-wash);
+    color: var(--vr-agent-moss-ink);
+  }
+
+  .work-tag-chip[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-wash);
+    color: var(--vr-agent-clay-ink);
+  }
+
+  .work-tag-chip[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-wash);
+    color: var(--vr-agent-ink-ink);
+  }
+
+  .work-tag-chip__remove {
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: var(--vr-radius-pill);
+    background-color: transparent;
+    color: currentColor;
+    cursor: pointer;
+  }
+
+  .work-tag-chip__remove:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-tags__popover {
+    width: 18rem;
+    max-width: calc(100vw - 2rem);
+  }
+
+  .work-tags__panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-3);
+  }
+
+  .work-tags__quiet {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-tags__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 14rem;
+    overflow-y: auto;
+  }
+
+  .work-tags__option {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .work-tags__toggle {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: transparent;
+    color: var(--vr-fg);
+    cursor: pointer;
+  }
+
+  .work-tags__toggle:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-tags__toggle:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-tags__check {
+    color: var(--vr-accent-fg);
+    flex-shrink: 0;
+  }
+
+  .work-tags__create {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    padding-top: var(--vr-space-2);
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  /* Named checklists */
+  .work-checklists {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .work-checklists__card {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .work-checklists__head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+  }
+
+  .work-checklists__title-row {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .work-checklists__name {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .work-checklists__count {
+    flex-shrink: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-checklists__head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    flex-shrink: 0;
+  }
+
+  .work-checklists__meter {
+    width: 100%;
+  }
+
+  .work-checklists__rename {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1);
+    width: 100%;
+  }
+
+  .work-checklists__rename > :first-child {
+    flex: 1 1 10rem;
+    min-width: 0;
+  }
+
+  .work-checklists__items {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-checklists__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-2) var(--vr-space-4);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+  }
+
+  .work-checklists__item.is-done .vr-choice__label {
+    color: var(--vr-fg-muted);
+    text-decoration: line-through;
+  }
+
+  .work-checklists__item-main {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+
+  .work-checklists__item-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .work-checklists__assignee {
+    width: auto;
+    max-width: 10rem;
+  }
+
+  .work-checklists__due {
+    width: auto;
+    min-width: 7.5rem;
+  }
+
+  .work-checklists__add-item,
+  .work-checklists__create {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-2) var(--vr-space-4);
+  }
+
+  .work-checklists__add-item > :first-child,
+  .work-checklists__create > :first-child {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+
+  .work-checklists__footer {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  /* Inline subtasks & dependencies */
+  .work-relations__sub.is-done .work-issue__link {
+    color: var(--vr-fg-muted);
+    text-decoration: line-through;
+  }
+
+  .work-relations__sub-form {
+    display: flex;
+    flex: 1 1 16rem;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-width: 0;
+  }
+
+  .work-relations__sub-input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* Optional Delegation & AI drawer */
+  .work-delegation-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin-top: var(--vr-space-6);
+  }
+
+  .work-delegation-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .work-delegation-bar__chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .work-delegation-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    padding: var(--vr-space-4);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-delegation-drawer__triage {
+    display: flex;
+    justify-content: flex-start;
   }
 }
 

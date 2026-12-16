@@ -277,7 +277,7 @@ export const work = {
     "GET",
     "/api/v1/workspaces/:workspaceId/issue-views",
     s.field("views", s.array(C.IssueView)),
-  ),
+  ).query<{ projectId?: string }>(),
   createIssueView: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/issue-views",
@@ -298,7 +298,12 @@ export const work = {
     "POST",
     "/api/v1/workspaces/:workspaceId/issues/:issueId/comments",
     C.IssueActivity,
-  ).body<{ text: string; attachedFileIds?: string[] }>(),
+  ).body<T.IssueCommentInput>(),
+  removeCommentAttachment: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/activity/:activityId/attachments/:fileId",
+    C.IssueActivity,
+  ),
   askIssueAgent: e("POST", "/api/v1/workspaces/:workspaceId/issues/:issueId/ask-agent", C.Issue).body<{
     agentId: string;
     delegation?: T.DelegationLimit | null;

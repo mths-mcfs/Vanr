@@ -25,6 +25,12 @@ type Props = {
   draft: WikiAnchor | null;
   onDraftDone: () => void;
   review: Review;
+  /** Thread currently highlighted/selected alongside its inline passage. */
+  activeCommentId?: string | null;
+  /** Increments on inline highlight click so the matching thread scrolls into view and takes focus. */
+  focusSeq?: number;
+  /** Called when a person clicks an anchored comment quote to scroll to its passage in the document. */
+  onSelectComment?: (commentId: string) => void;
 };
 
 function Composer({
@@ -246,7 +252,16 @@ export function ProposedChangeCard({
   return null;
 }
 
-export function Annotations({ workspaceId, page, draft, onDraftDone, review }: Props) {
+export function Annotations({
+  workspaceId,
+  page,
+  draft,
+  onDraftDone,
+  review,
+  activeCommentId = null,
+  focusSeq = 0,
+  onSelectComment,
+}: Props) {
   const t = useMessages("wiki");
   const common = useMessages("common");
   const describe = useErrorMessage("wiki");
@@ -263,6 +278,8 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
   const remove = useApiMutation("deleteWikiAnnotation", { invalidates: () => refetch, ...settled });
   const [replying, setReplying] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Readonly<Record<string, string>>>({});
+  const threadRefs = useRef(new Map<string, HTMLLIElement>());
+  const focusedSeqRef = useRef(0);
   const setReplyDraft = (threadId: string, next: string) =>
     setReplyDrafts((prev) => {
       if (next === "") {
@@ -287,6 +304,16 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
   const pending = proposals.filter((proposal) => proposal.status === "pending");
   const shown = proposals.filter((proposal) => proposal.status === "pending" || stale.has(proposal.id));
   const mine = (each: WikiComment) => each.author.type === "person" && each.author.id === userId;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-check once threads finish loading so an inline highlight click focuses the matching thread.
+  useEffect(() => {
+    if (activeCommentId === null || focusSeq === 0 || focusSeq === focusedSeqRef.current) return;
+    const target = threadRefs.current.get(activeCommentId);
+    if (target === undefined) return;
+    focusedSeqRef.current = focusSeq;
+    target.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    target.focus();
+  }, [activeCommentId, focusSeq, notes.data]);
 
   const commentView = (each: WikiComment) => (
     <div className="wiki-notes__comment">
@@ -448,7 +475,14 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
             {threads.map((thread) => (
               <li
                 key={thread.id}
+                ref={(el) => {
+                  if (el === null) threadRefs.current.delete(thread.id);
+                  else threadRefs.current.set(thread.id, el);
+                }}
+                tabIndex={-1}
                 className="wiki-notes__thread"
+                data-annotation-id={thread.id}
+                data-selected={activeCommentId === thread.id || undefined}
                 data-resolved={thread.status === "resolved" || undefined}
               >
                 {thread.anchor !== null && (
@@ -456,7 +490,19 @@ export function Annotations({ workspaceId, page, draft, onDraftDone, review }: P
                     className="wiki-notes__quote"
                     data-orphan={thread.anchorState === "orphan" || undefined}
                   >
-                    {thread.anchor.quote}
+                    {onSelectComment !== undefined &&
+                    thread.status === "open" &&
+                    thread.anchorState !== "orphan" ? (
+                      <button
+                        type="button"
+                        className="wiki-notes__quote-btn"
+                        onClick={() => onSelectComment(thread.id)}
+                      >
+                        {thread.anchor.quote}
+                      </button>
+                    ) : (
+                      thread.anchor.quote
+                    )}
                     {thread.anchorState === "orphan" && (
                       <span className="wiki-notes__gone">{t("comments.orphan")}</span>
                     )}
