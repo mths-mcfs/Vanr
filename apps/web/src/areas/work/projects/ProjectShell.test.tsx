@@ -90,7 +90,7 @@ describe("ProjectShell", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Project" })).toBeDefined();
   });
 
-  test("clears a loaded project immediately when access is revoked on a subsequent read", async () => {
+  test("clears a loaded project immediately on 404 and keeps cached data hidden on a later 500", async () => {
     const server = newServer();
     server.work.projectMembers.push({
       workspaceId: "workspace_birchwood",
@@ -101,17 +101,93 @@ describe("ProjectShell", () => {
     });
     const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
     await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    expect(document.title).toBe("Q4 roadmap | Birchwood Labs | Vanr");
     expect(screen.getByText("Private")).toBeDefined();
 
     await act(async () => {
       server.work.projectMembers = server.work.projectMembers.filter(
         (member) => !(member.projectId === "prj_roadmap" && member.userId === "usr_iris"),
       );
-      await app.runtime.queryClient.invalidateQueries();
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getProject"),
+      });
     });
 
     expect(await screen.findByText("This project isn't here")).toBeDefined();
+    expect(document.title).toBe("Project | Birchwood Labs | Vanr");
     expect(screen.queryByRole("heading", { level: 1, name: "Q4 roadmap" }) === null).toBe(true);
+
+    // A later 500 must render the error state and never resurrect stale cached project data.
+    const issueCallsBefore = server.calls.filter((call) => call.method === "listIssues").length;
+    server.force("getProject", { kind: "error", status: 500, code: "internal" }, 4);
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getProject"),
+      });
+    });
+
+    expect(await screen.findByText("This project could not be loaded")).toBeDefined();
+    expect(document.title).toBe("Project | Birchwood Labs | Vanr");
+    expect(screen.queryByRole("heading", { level: 1, name: "Q4 roadmap" }) === null).toBe(true);
+    expect(server.calls.filter((call) => call.method === "listIssues").length).toBe(issueCallsBefore);
+  });
+
+  test("updates the header open count in real time when issue.updated moves a task to Done", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_catalogue";
+    first.columnId = "col_prj_catalogue_todo";
+
+    await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    expect(screen.getByText("1 open")).toBeDefined();
+
+    await act(async () => {
+      first.columnId = "col_prj_catalogue_done";
+      first.status = "done";
+      server.emit("workspace_birchwood", { type: "issue.updated", issueId: first.id });
+    });
+
+    expect(await screen.findByText("0 open")).toBeDefined();
+  });
+
+  test("warns instead of claiming empty when workspace issue list is truncated past 1,000 tasks", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    const second = server.work.issues.find((issue) => issue.number === 2);
+    if (first === undefined || second === undefined) throw new Error("Expected seeded issues");
+    first.projectId = "prj_catalogue";
+    first.columnId = "col_prj_catalogue_todo";
+
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const response = await send(url, init);
+        const parsed = new URL(url, "http://vanr.test");
+        if (parsed.pathname.endsWith("/issues") && response.ok) {
+          const payload = (await response.json()) as { issues: (typeof second)[] };
+          const template = payload.issues.find((each) => each.number === 2);
+          if (template !== undefined) {
+            const filler = Array.from({ length: 1_000 }, (_, index) => ({
+              ...template,
+              id: `iss_fill_${index}`,
+              number: 2000 + index,
+              projectId: null,
+            }));
+            return Response.json({ issues: filler });
+          }
+        }
+        return response;
+      };
+    };
+
+    await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    expect(screen.getByText("1 open")).toBeDefined();
+    expect(await screen.findByText("Showing an incomplete task preview")).toBeDefined();
+    expect(screen.queryByText("No tasks in this project yet") === null).toBe(true);
   });
 });
 
@@ -247,5 +323,33 @@ describe("shared TaskPeek", () => {
       within(peek).queryByRole("heading", { level: 2, name: "Reprint the spring catalogue" }) === null,
     ).toBe(true);
     expect(within(peek).queryByText(/paper stock changed/) === null).toBe(true);
+  });
+
+  test("shows project statuses in TaskPeek and updates the task to another project status", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected seeded issue #1");
+    issue.projectId = "prj_catalogue";
+    issue.columnId = "col_prj_catalogue_todo";
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: /#1 Reprint the spring catalogue/ }));
+
+    const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
+    const statusSelect = await within(peek).findByRole("combobox", { name: "Column" });
+    expect(statusSelect.textContent).toBe("To do");
+
+    await act(async () => {
+      statusSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    const inProgress = await screen.findByRole("option", { name: "In progress" });
+    await app.user.click(inProgress);
+
+    await waitFor(() => {
+      expect(server.work.issues.find((each) => each.number === 1)?.columnId).toBe(
+        "col_prj_catalogue_in_progress",
+      );
+    });
+    expect((await within(peek).findByRole("combobox", { name: "Column" })).textContent).toBe("In progress");
   });
 });

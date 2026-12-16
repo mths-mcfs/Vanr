@@ -5,6 +5,7 @@ import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueStage, Project, ProjectStatus, ProjectTone, ProjectViewType } from "@vanr/contract";
 import {
+  Callout,
   EmptyState,
   Group,
   IdentityRow,
@@ -22,6 +23,7 @@ import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { useInvalidateOn } from "../../../realtime/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
 import { ISSUES_REFRESH_MS, isClosed, SEARCH_MAX, useActors, useColumnName } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
@@ -64,6 +66,8 @@ export type ProjectQueryState = {
   readonly task: string | undefined;
 };
 
+const WORKSPACE_ISSUE_LIMIT = 1_000;
+
 export type ProjectViewProps = {
   readonly workspaceId: string;
   readonly project: Project;
@@ -71,6 +75,7 @@ export type ProjectViewProps = {
   readonly issues: readonly Issue[];
   readonly issuesLoading: boolean;
   readonly issuesError: unknown;
+  readonly issuesTruncated: boolean;
   readonly onRetryIssues: () => void;
   readonly state: ProjectQueryState;
   readonly onUpdateState: (patch: Partial<ProjectQueryState>) => void;
@@ -152,23 +157,26 @@ export function ProjectShell({
   const go = useGo();
   const address = useSearch(ProjectSearch, EMPTY_SEARCH);
   const project = useApiQuery("getProject", { workspaceId, projectId });
+  useInvalidateOn("issue.created", { method: "getProject", args: { workspaceId, projectId } });
+  useInvalidateOn("issue.updated", { method: "getProject", args: { workspaceId, projectId } });
   const missing =
     project.isError &&
     isApiError(project.error) &&
     (project.error.status === 404 || project.error.status === 403);
-  useDocumentTitle(!missing && project.data !== undefined ? project.data.name : shell("route.project"));
+  const ready = !project.isError && project.data !== undefined;
+  useDocumentTitle(ready ? project.data.name : shell("route.project"));
 
   const sectors = useApiQuery(
     "listSectors",
     { workspaceId, query: { archived: "1" } },
-    { enabled: !missing && project.data?.sectorId != null },
+    { enabled: ready && project.data.sectorId !== null },
   );
   const q = address.q?.trim() ?? "";
   const issuesQuery = useApiQuery(
     "listIssues",
     { workspaceId, ...(q !== "" && { query: { q } }) },
     {
-      enabled: !missing && project.data !== undefined,
+      enabled: ready,
       refetchInterval: ISSUES_REFRESH_MS,
       placeholderData: (previous) => previous,
     },
@@ -246,7 +254,7 @@ export function ProjectShell({
     );
   }
   if (missing) return <MissingProject workspaceId={workspaceId} />;
-  if (project.isError && project.data === undefined) {
+  if (project.isError) {
     return (
       <>
         <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
@@ -266,6 +274,12 @@ export function ProjectShell({
       ? null
       : (sectors.data?.find((each) => each.id === data.sectorId && !isArchived(each)) ?? null);
   const openCount = data.openIssueCount ?? projectIssues.filter((issue) => !isClosed(issue.status)).length;
+  const totalFetchedIssues = issuesQuery.data?.length ?? 0;
+  const issuesTruncated =
+    !issuesQuery.isPending &&
+    !issuesQuery.isError &&
+    (totalFetchedIssues >= WORKSPACE_ISSUE_LIMIT ||
+      (state.q === "" && (data.openIssueCount ?? 0) > 0 && projectIssues.length === 0));
   const HeaderActions = slots?.headerActions;
   const Toolbar = slots?.toolbar;
   const ActiveView = mountedViews.find((entry) => entry.id === activeView)?.component;
@@ -278,6 +292,7 @@ export function ProjectShell({
     issues: projectIssues,
     issuesLoading: issuesQuery.isPending,
     issuesError: issuesQuery.isError ? issuesQuery.error : null,
+    issuesTruncated,
     onRetryIssues: () => void issuesQuery.refetch(),
     state,
     onUpdateState: updateState,
@@ -350,7 +365,12 @@ export function ProjectShell({
             </Suspense>
           </div>
           {state.task !== undefined && (
-            <TaskPeek workspaceId={workspaceId} issueSeq={state.task} onClose={closeTask} />
+            <TaskPeek
+              workspaceId={workspaceId}
+              issueSeq={state.task}
+              columns={statuses}
+              onClose={closeTask}
+            />
           )}
         </div>
       </Screen>
@@ -365,6 +385,7 @@ function ProjectOverviewList({
   issues,
   issuesLoading,
   issuesError,
+  issuesTruncated,
   onRetryIssues,
   onOpenTask,
 }: ProjectViewProps) {
@@ -415,12 +436,20 @@ function ProjectOverviewList({
         </ul>
       )}
 
+      {issuesTruncated && (
+        <Callout tone="warning" title={t("project.tasks.truncated.title")}>
+          {t("project.tasks.truncated.body", { limit: WORKSPACE_ISSUE_LIMIT })}
+        </Callout>
+      )}
+
       {issuesLoading ? (
         <PartLoading />
       ) : issuesError !== null && issues.length === 0 ? (
         <PartError title={t("project.tasks.failed")} error={issuesError} onRetry={onRetryIssues} />
       ) : issues.length === 0 ? (
-        <EmptyState title={t("project.tasks.empty.title")} description={t("project.tasks.empty.body")} />
+        issuesTruncated ? null : (
+          <EmptyState title={t("project.tasks.empty.title")} description={t("project.tasks.empty.body")} />
+        )
       ) : statuses.length === 0 ? (
         <Group list>
           {issues.map((issue) => (

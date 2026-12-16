@@ -1217,4 +1217,7 @@ export default {
   "project.tasks.failed": "Não deu para carregar as tarefas deste projeto",
   "project.tasks.empty.title": "Nenhuma tarefa neste projeto ainda",
   "project.tasks.empty.body": "As tarefas vinculadas a este projeto aparecem aqui agrupadas por status.",
+  "project.tasks.truncated.title": "Exibindo uma prévia incompleta das tarefas",
+  "project.tasks.truncated.body":
+    "Apenas as primeiras {limit} tarefas do espaço de trabalho foram carregadas, então algumas tarefas deste projeto podem não aparecer aqui ainda.",
 } satisfies TranslationOf<typeof en>;

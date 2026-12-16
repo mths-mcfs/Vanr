@@ -3,6 +3,7 @@
 // issue immediately when a read fails (especially 404 after access revocation).
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
+import type { IssueColumn } from "@vanr/contract";
 import { Button } from "@vanr/ui";
 import { X } from "lucide-react";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -15,11 +16,12 @@ const NUMBER = /^[1-9][0-9]{0,9}$/;
 export type TaskPeekProps = {
   workspaceId: string;
   issueSeq: number | string;
+  columns?: readonly IssueColumn[];
   onClose: () => void;
 };
 
 /** Side-peek landmark for one issue, keyed by workspace and sequence number. */
-export function TaskPeek({ workspaceId, issueSeq, onClose }: TaskPeekProps) {
+export function TaskPeek({ workspaceId, issueSeq, columns, onClose }: TaskPeekProps) {
   const t = useMessages("work");
   const seq = String(issueSeq);
   return (
@@ -28,6 +30,7 @@ export function TaskPeek({ workspaceId, issueSeq, onClose }: TaskPeekProps) {
         key={`${workspaceId}/${seq}`}
         workspaceId={workspaceId}
         issueSeq={seq}
+        columns={columns}
         onClose={onClose}
       />
     </aside>
@@ -65,10 +68,12 @@ function PeekMissing({ onClose }: { onClose: () => void }) {
 function TaskPeekBody({
   workspaceId,
   issueSeq,
+  columns,
   onClose,
 }: {
   workspaceId: string;
   issueSeq: string;
+  columns?: readonly IssueColumn[];
   onClose: () => void;
 }) {
   const t = useMessages("work");
@@ -102,6 +107,13 @@ function TaskPeekBody({
   }
 
   return (
-    <IssueDetail key={issue.data.id} workspaceId={workspaceId} issue={issue.data} peek onClose={onClose} />
+    <IssueDetail
+      key={issue.data.id}
+      workspaceId={workspaceId}
+      issue={issue.data}
+      {...(columns !== undefined && { columns })}
+      peek
+      onClose={onClose}
+    />
   );
 }

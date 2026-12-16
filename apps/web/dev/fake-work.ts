@@ -1616,8 +1616,12 @@ export class FakeWork {
         const next = people(params, issue);
         const moveTo =
           typeof params.columnId === "string" && params.columnId !== issue.columnId ? params.columnId : null;
-        const entered =
-          moveTo === null ? undefined : this.board(scope.workspaceId).find((column) => column.id === moveTo);
+        const validColumns = issue.projectId
+          ? this.projectStatuses.filter(
+              (column) => column.workspaceId === scope.workspaceId && column.projectId === issue.projectId,
+            )
+          : this.board(scope.workspaceId);
+        const entered = moveTo === null ? undefined : validColumns.find((column) => column.id === moveTo);
         if (moveTo !== null && entered === undefined) return fail(404, "not_found", "Column not found");
         if (next.delegate !== null && next.delegate.id !== issue.delegate?.id) {
           if (talks(scope, next.delegate.id) === undefined)

@@ -133,18 +133,33 @@ function useIssueSector(workspaceId: string, channelId: string | null): Sector |
 export function IssueDetail({
   workspaceId,
   issue,
+  columns: providedColumns,
   peek,
   onClose,
 }: {
   workspaceId: string;
   issue: Issue;
+  columns?: readonly IssueColumn[];
   peek?: boolean;
   onClose?: () => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const actors = useActors(workspaceId);
-  const columns = useApiQuery("listIssueColumns", { workspaceId });
+  const projectId = issue.projectId ?? null;
+  const workspaceColumns = useApiQuery(
+    "listIssueColumns",
+    { workspaceId },
+    { enabled: providedColumns === undefined && projectId === null },
+  );
+  const projectColumns = useApiQuery(
+    "listProjectStatuses",
+    { workspaceId, projectId: projectId ?? "" },
+    { enabled: providedColumns === undefined && projectId !== null },
+  );
+  const columnsQuery = projectId !== null ? projectColumns : workspaceColumns;
+  const columnsList = providedColumns ?? columnsQuery.data;
+  const mutableColumns = columnsList === undefined ? [] : [...columnsList];
   const fields = useApiQuery("listIssueFields", { workspaceId });
   const sector = useIssueSector(workspaceId, issue.channelId);
   const triage = useSuggestTriage(workspaceId, issue);
@@ -155,6 +170,12 @@ export function IssueDetail({
     { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
     { method: "listIssueSessions" as const, args: { workspaceId, issueId: issue.id } },
     { method: "listIssues" as const, args: { workspaceId } },
+    ...(projectId !== null
+      ? [
+          { method: "getProject" as const, args: { workspaceId, projectId } },
+          { method: "listProjects" as const, args: { workspaceId } },
+        ]
+      : []),
   ];
   const update = useApiMutation("updateIssue", {
     invalidates: refreshes,
@@ -204,7 +225,7 @@ export function IssueDetail({
             })}
             trailing={
               <>
-                {columns.data !== undefined && (
+                {columnsList !== undefined && (
                   <Select
                     size="sm"
                     className="work-issue__state"
@@ -213,7 +234,7 @@ export function IssueDetail({
                     disabled={busy}
                     onValueChange={(columnId) => patch({ columnId })}
                   >
-                    {columns.data.map((each: IssueColumn) => (
+                    {columnsList.map((each: IssueColumn) => (
                       <SelectItem key={each.id} value={each.id}>
                         {columnName(each)}
                       </SelectItem>
@@ -244,11 +265,11 @@ export function IssueDetail({
             }
           />
         </Group>
-        {columns.isError && columns.data === undefined && (
+        {providedColumns === undefined && columnsQuery.isError && columnsQuery.data === undefined && (
           <PartError
             title={t("issue.columnsFailed")}
-            error={columns.error}
-            onRetry={() => void columns.refetch()}
+            error={columnsQuery.error}
+            onRetry={() => void columnsQuery.refetch()}
           />
         )}
         <div className="work-issue__description">
@@ -262,7 +283,7 @@ export function IssueDetail({
           key={issue.triage?.at ?? "none"}
           issue={issue}
           actors={actors}
-          columns={columns.data ?? []}
+          columns={mutableColumns}
           busy={busy}
           onPatch={patch}
         />
@@ -344,7 +365,7 @@ export function IssueDetail({
         </Part>
         <AgentPart workspaceId={workspaceId} issue={issue} actors={actors} busy={busy} onPatch={patch} />
         <Criteria workspaceId={workspaceId} issue={issue} actors={actors} />
-        <Relations workspaceId={workspaceId} issue={issue} columns={columns.data ?? []} actors={actors} />
+        <Relations workspaceId={workspaceId} issue={issue} columns={mutableColumns} actors={actors} />
         <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
         {managing && (
           <FieldsDialog
