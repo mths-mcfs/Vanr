@@ -1,17 +1,15 @@
-// What an issue is tied to, as rows that open it: its parent, its sub-issues, what blocks it and what it
-// blocks, its pull requests and its debates. A sub-issue is made right here; a blocker is picked among the
-// open issues the person sees, and the server refuses one that would close a loop. Only issues the reader may
-// see come back from the server, so a private one never shows here.
+// What a task is tied to: inline subtasks (ordered by subtaskPosition, quick-created inheriting the
+// parent's project and channel, toggleable done/undone or opened), bidirectional dependencies
+// (`Blocked by` with add/remove and `Blocks` with navigable links), plus parent, pull requests and debates.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueColumn, IssueRef } from "@vanr/contract";
-import { Button, Group, GroupActions, Row, Select, SelectItem } from "@vanr/ui";
+import { Button, Checkbox, Group, GroupActions, Input, Row, Select, SelectItem } from "@vanr/ui";
 import { Plus, X } from "lucide-react";
-import { type ComponentPropsWithoutRef, useState } from "react";
+import { type ComponentPropsWithoutRef, useMemo, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { safeHref } from "../RichText.tsx";
-import { NewIssueDialog } from "./NewIssue.tsx";
-import { type Actors, isClosed, Part, useOutcome } from "./shared.tsx";
+import { isClosed, Part, TITLE_MAX, useOutcome } from "./shared.tsx";
 
 /** An address outside Vanr, opened in a new tab. The row it is given to fills it with its content. */
 function OutLink(props: ComponentPropsWithoutRef<"a">) {
@@ -33,22 +31,43 @@ export function Relations({
   workspaceId,
   issue,
   columns,
-  actors,
+  canEdit,
 }: {
   workspaceId: string;
   issue: Issue;
   columns: IssueColumn[];
-  actors: Actors;
+  canEdit: boolean;
 }) {
   const t = useMessages("work");
   const outcome = useOutcome();
-  const [creating, setCreating] = useState(false);
-  const all = useApiQuery("listIssues", { workspaceId }, { enabled: !isClosed(issue.status) });
+  const [subTitle, setSubTitle] = useState("");
+  const projectId = issue.projectId ?? null;
+  const all = useApiQuery(
+    "listIssues",
+    { workspaceId },
+    { enabled: (!isClosed(issue.status) && canEdit) || issue.subIssues.length > 0 },
+  );
+
   const refreshes = () => [
     { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
     { method: "getIssueActivity" as const, args: { workspaceId, issueId: issue.id } },
     { method: "listIssues" as const, args: { workspaceId } },
+    ...(projectId !== null
+      ? [
+          { method: "getProject" as const, args: { workspaceId, projectId } },
+          { method: "listProjects" as const, args: { workspaceId } },
+        ]
+      : []),
   ];
+
+  const createSub = useApiMutation("createIssue", {
+    invalidates: refreshes,
+    onError: (error) => outcome.failed(error),
+  });
+  const toggleSub = useApiMutation("updateIssue", {
+    invalidates: refreshes,
+    onError: (error) => outcome.failed(error),
+  });
   const block = useApiMutation("addIssueBlocker", {
     invalidates: refreshes,
     onError: (error) => outcome.failed(error),
@@ -57,9 +76,48 @@ export function Relations({
     invalidates: refreshes,
     onError: (error) => outcome.failed(error),
   });
-  const taken = new Set([issue.id, ...issue.blockedBy.map((each) => each.id)]);
+
+  // Sort subtasks by subtaskPosition ASC (nulls last), then sequence number ASC.
+  const subPositions = useMemo(() => {
+    const map = new Map<string, number | null>();
+    for (const item of all.data ?? []) {
+      map.set(item.id, item.subtaskPosition ?? null);
+    }
+    return map;
+  }, [all.data]);
+
+  const orderedSubIssues = useMemo(() => {
+    return [...issue.subIssues].sort((a, b) => {
+      const ap = subPositions.get(a.id) ?? null;
+      const bp = subPositions.get(b.id) ?? null;
+      if (ap !== null && bp !== null && ap !== bp) return ap - bp;
+      if (ap !== null && bp === null) return -1;
+      if (ap === null && bp !== null) return 1;
+      return a.number - b.number;
+    });
+  }, [issue.subIssues, subPositions]);
+
+  const nextSubPosition = useMemo(() => {
+    let max = -1024;
+    for (const sub of issue.subIssues) {
+      const pos = subPositions.get(sub.id);
+      if (typeof pos === "number" && pos > max) max = pos;
+    }
+    return max < 0 ? issue.subIssues.length * 1024 : max + 1024;
+  }, [issue.subIssues, subPositions]);
+
+  const doneColumn = columns.find((col) => col.stage === "done");
+  const todoColumn =
+    columns.find((col) => col.stage === "todo") ?? columns.find((col) => !isClosed(col.stage));
+
+  const taken = new Set([
+    issue.id,
+    ...issue.blockedBy.map((each) => each.id),
+    ...issue.blocks.map((each) => each.id),
+  ]);
   const candidates = (all.data ?? []).filter((each) => !taken.has(each.id) && !isClosed(each.status));
   const stage = (each: Related) => (each.status === undefined ? undefined : t(`stage.${each.status}`));
+
   const linked = (each: Related, relation: string) => (
     <Row
       key={`${relation}:${each.id}`}
@@ -69,9 +127,33 @@ export function Relations({
       link={<AppLink route="issue" params={{ workspaceId, issueSeq: String(each.number) }} />}
     />
   );
+
+  const submitSubtask = () => {
+    const trimmed = subTitle.trim();
+    if (trimmed === "" || createSub.isPending || !canEdit) return;
+    createSub.mutate(
+      {
+        workspaceId,
+        body: {
+          title: trimmed,
+          parentId: issue.id,
+          ...(issue.projectId !== undefined && { projectId: issue.projectId }),
+          ...(issue.channelId !== null && { channelId: issue.channelId }),
+          subtaskPosition: nextSubPosition,
+        },
+      },
+      {
+        onSuccess: (created) => {
+          setSubTitle("");
+          outcome.done(t("new.created", { number: created.number }));
+        },
+      },
+    );
+  };
+
   const empty =
     issue.parent === null &&
-    issue.subIssues.length === 0 &&
+    orderedSubIssues.length === 0 &&
     issue.blockedBy.length === 0 &&
     issue.blocks.length === 0 &&
     issue.pullRequests.length === 0 &&
@@ -82,7 +164,46 @@ export function Relations({
       <Group>
         {empty && <Row kind="property" className="work-issue__quiet" title={t("relations.none")} />}
         {issue.parent !== null && linked(issue.parent, t("relations.parent"))}
-        {issue.subIssues.map((sub) => linked(sub, t("relations.sub")))}
+
+        {orderedSubIssues.map((sub) => {
+          const isDone = sub.status === "done";
+          const target = isDone ? todoColumn : doneColumn;
+          const subBusy = toggleSub.isPending && toggleSub.variables?.issueId === sub.id;
+          return (
+            <Row
+              key={`sub:${sub.id}`}
+              className={isDone ? "work-relations__sub is-done" : "work-relations__sub"}
+              leading={
+                <Checkbox
+                  label={
+                    <span className="vr-visually-hidden">
+                      {t("relations.subDone", { number: sub.number, title: sub.title })}
+                    </span>
+                  }
+                  checked={isDone}
+                  disabled={!canEdit || target === undefined || subBusy}
+                  onCheckedChange={() => {
+                    if (target !== undefined) {
+                      toggleSub.mutate({ workspaceId, issueId: sub.id, body: { columnId: target.id } });
+                    }
+                  }}
+                />
+              }
+              title={
+                <AppLink
+                  className="work-issue__link"
+                  route="issue"
+                  params={{ workspaceId, issueSeq: String(sub.number) }}
+                >
+                  <Name issue={sub} />
+                </AppLink>
+              }
+              detail={t("relations.sub")}
+              value={stage(sub)}
+            />
+          );
+        })}
+
         {/* A blocker can be taken off, so its row holds a button and its title is the link. */}
         {issue.blockedBy.map((each) => (
           <Row
@@ -99,18 +220,22 @@ export function Relations({
             detail={t("relations.blockedBy")}
             value={stage(each)}
             trailing={
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<X size={14} />}
-                aria-label={t("relations.unblock", { number: each.number })}
-                loading={unblock.isPending && unblock.variables?.blockerId === each.id}
-                onClick={() => unblock.mutate({ workspaceId, issueId: issue.id, blockerId: each.id })}
-              />
+              canEdit ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<X size={14} />}
+                  aria-label={t("relations.unblock", { number: each.number })}
+                  loading={unblock.isPending && unblock.variables?.blockerId === each.id}
+                  onClick={() => unblock.mutate({ workspaceId, issueId: issue.id, blockerId: each.id })}
+                />
+              ) : undefined
             }
           />
         ))}
+
         {issue.blocks.map((each) => linked(each, t("relations.blocks")))}
+
         {issue.pullRequests.map((address) => {
           const href = safeHref(address);
           return (
@@ -132,41 +257,61 @@ export function Relations({
             link={<AppLink route="debate" params={{ workspaceId, debateId: debate.id }} />}
           />
         ))}
-        <GroupActions className="work-relations__actions">
-          {candidates.length > 0 && (
-            <span className="work-relations__add">
-              {/* Picking an issue adds it: the picker empties again for the next one. */}
-              <Select
-                value=""
-                disabled={block.isPending}
-                onValueChange={(issueId) =>
-                  issueId !== "" && block.mutate({ workspaceId, issueId: issue.id, body: { issueId } })
-                }
-                aria-label={t("relations.addBlocker")}
-                placeholder={t("relations.addBlocker")}
+
+        {canEdit && (
+          <GroupActions className="work-relations__actions">
+            <form
+              className="work-relations__sub-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                submitSubtask();
+              }}
+            >
+              <Input
+                size="sm"
+                className="work-relations__sub-input"
+                aria-label={t("relations.newSubTitle")}
+                placeholder={t("relations.newSubPlaceholder")}
+                value={subTitle}
+                maxLength={TITLE_MAX}
+                disabled={createSub.isPending}
+                onChange={(event) => setSubTitle(event.target.value)}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="quiet"
+                icon={<Plus size={14} />}
+                disabled={subTitle.trim() === ""}
+                loading={createSub.isPending}
               >
-                {candidates.map((each) => (
-                  <SelectItem key={each.id} value={each.id}>
-                    {`#${each.number} ${each.title}`}
-                  </SelectItem>
-                ))}
-              </Select>
-            </span>
-          )}
-          <Button variant="quiet" icon={<Plus size={14} />} onClick={() => setCreating(true)}>
-            {t("relations.addSub")}
-          </Button>
-        </GroupActions>
+                {t("relations.addSub")}
+              </Button>
+            </form>
+            {!isClosed(issue.status) && candidates.length > 0 && (
+              <span className="work-relations__add">
+                {/* Picking an issue adds it: the picker empties again for the next one. */}
+                <Select
+                  size="sm"
+                  value=""
+                  disabled={block.isPending}
+                  onValueChange={(issueId) =>
+                    issueId !== "" && block.mutate({ workspaceId, issueId: issue.id, body: { issueId } })
+                  }
+                  aria-label={t("relations.addBlocker")}
+                  placeholder={t("relations.addBlocker")}
+                >
+                  {candidates.map((each) => (
+                    <SelectItem key={each.id} value={each.id}>
+                      {`#${each.number} ${each.title}`}
+                    </SelectItem>
+                  ))}
+                </Select>
+              </span>
+            )}
+          </GroupActions>
+        )}
       </Group>
-      {creating && (
-        <NewIssueDialog
-          workspaceId={workspaceId}
-          columns={columns}
-          actors={actors}
-          parent={{ id: issue.id, number: issue.number, title: issue.title }}
-          onClose={() => setCreating(false)}
-        />
-      )}
     </Part>
   );
 }
