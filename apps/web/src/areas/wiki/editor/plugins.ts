@@ -10,6 +10,7 @@ import type { EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
 import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
+import { ySyncPluginKey } from "y-prosemirror";
 import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
@@ -44,14 +45,71 @@ export type EditorHooks = {
   menuKey: (key: string) => boolean;
   /** The links on screen: each resolves again when the list of pages changes. */
   links: Set<() => void>;
+  /** Whether a forced slash query still matches at least one slash command. */
+  hasSlashMatch: (query: string, place: SlashPlace) => boolean;
 };
 
 type Hooks = { readonly current: EditorHooks };
 
 const SLASH = /(?:^|\s)\/([\p{L}\p{N}]{0,24})$/u;
+const FORCED_QUERY = /^[\p{L}\p{N}]{0,24}$/u;
 const LINK = /(!?)\[\[([^\]\n]{0,120})$/;
 
-const triggerKey = new PluginKey<{ dismissed: number | null }>("wiki-trigger");
+type TriggerPluginState = { dismissed: number | null; forced: number | null };
+const triggerKey = new PluginKey<TriggerPluginState>("wiki-trigger");
+
+export const openForcedSlashMeta = {
+  key: triggerKey,
+  open: (pos: number): TriggerPluginState => ({ dismissed: null, forced: pos }),
+  close: (): TriggerPluginState => ({ dismissed: null, forced: null }),
+};
+
+export type TrackedBlockTarget = {
+  pos: number;
+  typeName: string;
+  contentSignature: string;
+  savedTextSelection: { relFrom: number; relTo: number } | null;
+};
+
+export const blockTargetKey = new PluginKey<TrackedBlockTarget | null>("wiki-block-target");
+
+/**
+ * Tracks the block targeted by an open `BlockMenu`. Any document change without an explicit
+ * `blockTargetKey` meta update (including every remote `y-prosemirror` sync edit) clears the
+ * target so the menu closes instead of acting on a shifted or replaced block.
+ */
+export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null, view: EditorView) => void) =>
+  $prose(
+    () =>
+      new Plugin<TrackedBlockTarget | null>({
+        key: blockTargetKey,
+        state: {
+          init: () => null,
+          apply: (tr, value) => {
+            const meta: unknown = tr.getMeta(blockTargetKey);
+            if (meta !== undefined) {
+              return meta === null ? null : (meta as TrackedBlockTarget);
+            }
+            if (value === null) return null;
+            if (tr.docChanged || tr.getMeta(ySyncPluginKey) !== undefined) return null;
+            return value;
+          },
+        },
+        view: () => ({
+          update(view, prevState) {
+            const prev = blockTargetKey.getState(prevState) ?? null;
+            const next = blockTargetKey.getState(view.state) ?? null;
+            if (prev === null && next === null) return;
+            if (prev !== next || !prevState.doc.eq(view.state.doc)) {
+              onChange(next, view);
+            }
+          },
+          destroy() {
+            // No transaction on destroy; React state cleans up with component unmount.
+          },
+        }),
+      }),
+  );
 
 function placeOf($from: ResolvedPos): SlashPlace {
   for (let depth = $from.depth; depth > 0; depth--) {
@@ -63,6 +121,7 @@ function placeOf($from: ResolvedPos): SlashPlace {
 }
 
 function currentTrigger(view: EditorView): Trigger | null {
+  if (!view.editable) return null;
   const { selection } = view.state;
   if (!selection.empty) return null;
   const $from = selection.$from;
@@ -93,6 +152,20 @@ function currentTrigger(view: EditorView): Trigger | null {
       place,
     };
   }
+  const forced = triggerKey.getState(view.state)?.forced ?? null;
+  if (forced !== null && $from.start() === forced && $from.pos >= forced) {
+    const query = view.state.doc.textBetween(forced, $from.pos, undefined, "￼");
+    if (FORCED_QUERY.test(query)) {
+      return {
+        kind: "slash",
+        from: forced,
+        to: $from.pos,
+        query,
+        embed: false,
+        place,
+      };
+    }
+  }
   return null;
 }
 
@@ -100,31 +173,53 @@ function currentTrigger(view: EditorView): Trigger | null {
 export const triggerPlugin = (hooks: Hooks) =>
   $prose(
     () =>
-      new Plugin<{ dismissed: number | null }>({
+      new Plugin<TriggerPluginState>({
         key: triggerKey,
         state: {
-          init: () => ({ dismissed: null }),
+          init: () => ({ dismissed: null, forced: null }),
           apply: (tr, value) => {
             const meta: unknown = tr.getMeta(triggerKey);
             if (typeof meta === "object" && meta !== null && "dismissed" in meta)
-              return meta as { dismissed: number | null };
-            return tr.docChanged ? { dismissed: null } : value;
+              return meta as TriggerPluginState;
+            let forced = value.forced;
+            if (forced !== null) {
+              forced = tr.mapping.map(forced, -1);
+              const { selection } = tr;
+              if (!selection.empty || selection.$from.start() !== forced || selection.$from.pos < forced) {
+                forced = null;
+              } else {
+                const query = tr.doc.textBetween(forced, selection.$from.pos, undefined, "￼");
+                if (
+                  !FORCED_QUERY.test(query) ||
+                  (query !== "" && !hooks.current.hasSlashMatch(query, placeOf(selection.$from)))
+                ) {
+                  // Once typed text stops matching commands (or leaves the token with a space), drop
+                  // the forced trigger permanently so moving the cursor back never reopens `/`.
+                  forced = null;
+                }
+              }
+            }
+            return tr.docChanged ? { dismissed: null, forced } : { dismissed: value.dismissed, forced };
           },
         },
         props: {
           // A blur is no transaction, so `update` would leave the menu open: it closes here, and comes
           // back on the next change once the editor has the focus again.
           handleDOMEvents: {
-            blur: () => {
+            blur: (view) => {
+              if (triggerKey.getState(view.state)?.forced !== null) {
+                view.dispatch(view.state.tr.setMeta(triggerKey, { dismissed: null, forced: null }));
+              }
               hooks.current.trigger(null);
               return false;
             },
           },
           handleKeyDown(view, event) {
+            if (!view.editable) return false;
             const trigger = currentTrigger(view);
             if (trigger === null || triggerKey.getState(view.state)?.dismissed === trigger.from) return false;
             if (event.key === "Escape") {
-              view.dispatch(view.state.tr.setMeta(triggerKey, { dismissed: trigger.from }));
+              view.dispatch(view.state.tr.setMeta(triggerKey, { dismissed: trigger.from, forced: null }));
               return true;
             }
             if (["ArrowUp", "ArrowDown", "Enter", "Tab"].includes(event.key))
@@ -134,11 +229,16 @@ export const triggerPlugin = (hooks: Hooks) =>
         },
         view: () => ({
           update(view) {
+            if (!view.editable) {
+              hooks.current.trigger(null);
+              return;
+            }
             const trigger = currentTrigger(view);
-            const dismissed = triggerKey.getState(view.state)?.dismissed;
-            hooks.current.trigger(
-              trigger !== null && dismissed !== trigger.from && view.hasFocus() ? trigger : null,
-            );
+            const state = triggerKey.getState(view.state);
+            const dismissed = state?.dismissed;
+            const open =
+              trigger !== null && dismissed !== trigger.from && (view.hasFocus() || state?.forced !== null);
+            hooks.current.trigger(open ? trigger : null);
           },
           destroy() {
             hooks.current.trigger(null);

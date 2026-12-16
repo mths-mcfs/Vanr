@@ -5,15 +5,24 @@ import { editorViewCtx, Editor as Milkdown, parserCtx, rootCtx, serializerCtx } 
 import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
-import { act, render, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";
 import { LocaleProvider } from "../../../i18n/react.tsx";
 import { memoryStore } from "../../../platform/storage.ts";
 import { anchorFor } from "../page/Annotations.tsx";
 import type { Live } from "../page/collab.ts";
-import { Editor, trimPicked } from "./Editor.tsx";
+import {
+  ALL_TURN_INTO_KINDS,
+  deleteBlock,
+  duplicateBlock,
+  moveBlock,
+  turnBlockInto,
+  validateLinkUrl,
+} from "./blockOps.ts";
+import { Editor, type EditorHandle, type Picked, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
 const BODY = `# Closing
@@ -859,5 +868,1075 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
     );
     expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2"]);
     expect(editor.edited()).toEqual([]);
+  });
+});
+
+/** Mounts an interactive editor with ref access for selection and block-menu tests. */
+async function openInteractive(
+  body: string,
+  options: { editable?: boolean; onComment?: (picked: Picked) => void; doc?: Y.Doc } = {},
+) {
+  const { mine, theirs } = options.doc ? { mine: options.doc, theirs: options.doc } : shared(body);
+  const source = {
+    kind: "live" as const,
+    live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+  };
+  const ref = createRef<EditorHandle>();
+  const editable = options.editable ?? true;
+  const renderTree = (isEditable: boolean) => (
+    <LocaleProvider initial="en" store={memoryStore()}>
+      <Editor
+        ref={ref}
+        source={source}
+        editable={isEditable}
+        label="Text"
+        pages={[]}
+        hooks={hooks}
+        proposed={none(body)}
+        renderChange={() => null}
+        onComment={options.onComment}
+      />
+    </LocaleProvider>
+  );
+  const view = await act(async () => render(renderTree(editable)));
+  const text = await within(view.container).findByRole("textbox", { name: "Text" });
+  if (body.trim() !== "") {
+    await waitFor(() => expect((ref.current?.readMarkdown() ?? "").trim()).not.toBe(""));
+  }
+  const selectSubstring = async (needle: string) => {
+    const doc = parse(ref.current?.readMarkdown() ?? body);
+    let found: { from: number; to: number } | null = null;
+    doc.descendants((node, pos) => {
+      if (found !== null || !node.isText || !node.text) return;
+      const idx = node.text.indexOf(needle);
+      if (idx >= 0) found = { from: pos + idx, to: pos + idx + needle.length };
+    });
+    if (found === null) throw new Error(`substring "${needle}" not found`);
+    const target = found as { from: number; to: number };
+    await act(async () => {
+      ref.current?.selectRange(target.from, target.to);
+    });
+    return target;
+  };
+  return {
+    doc: mine,
+    peer: theirs,
+    ref,
+    container: view.container,
+    text,
+    selectSubstring,
+    setEditable: (next: boolean) => act(async () => view.rerender(renderTree(next))),
+    markdown: () => markdownOf(mine),
+    unmount: () => view.unmount(),
+  };
+}
+
+describe("bubble menu", () => {
+  test("validates safe link schemes and rejects dangerous ones", () => {
+    for (const safe of [
+      "https://example.com/docs",
+      "http://example.com",
+      "mailto:team@example.com",
+      "/wiki/guide",
+      "#section-1",
+    ]) {
+      expect(validateLinkUrl(safe)).toEqual({ ok: true, href: safe });
+    }
+    for (const unsafe of [
+      "",
+      "   ",
+      "#",
+      "//evil.example/phish",
+      "/\\example.com",
+      "https:example.org",
+      "m ailto:team@example.org",
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "java\tscript:alert(1)",
+      "/a\u0085b",
+      "/a\u009fb",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+      "file:///etc/passwd",
+    ]) {
+      expect(validateLinkUrl(unsafe)).toEqual({ ok: false });
+    }
+  });
+
+  test("applies bold, italic, strikethrough, inline code, highlight, link, turn into, and comment in edit mode", async () => {
+    const commented: Picked[] = [];
+    const ed = await openInteractive("Alpha beta gamma delta epsilon zeta.\n\nSecond paragraph.\n", {
+      editable: true,
+      onComment: (picked) => commented.push(picked),
+    });
+    try {
+      // Bold
+      await ed.selectSubstring("Alpha");
+      const toolbar = within(ed.container).getByRole("toolbar", { name: "Formatting" });
+      const boldBtn = within(toolbar).getByRole("button", { name: "Bold" });
+      expect(boldBtn.getAttribute("aria-pressed")).toBe("false");
+      await act(async () => fireEvent.click(boldBtn));
+      expect(ed.markdown()).toContain("**Alpha**");
+      expect(within(toolbar).getByRole("button", { name: "Bold" }).getAttribute("aria-pressed")).toBe("true");
+
+      // Italic
+      await ed.selectSubstring("beta");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Italic" })));
+      expect(ed.markdown()).toContain("*beta*");
+
+      // Strikethrough
+      await ed.selectSubstring("gamma");
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Strikethrough" })),
+      );
+      expect(ed.markdown()).toContain("~~gamma~~");
+
+      // Inline code
+      await ed.selectSubstring("delta");
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Inline code" })),
+      );
+      expect(ed.markdown()).toContain("`delta`");
+
+      // Highlight (==...==)
+      await ed.selectSubstring("epsilon");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Highlight" })));
+      expect(ed.markdown()).toContain("==epsilon==");
+      expect(ed.text.querySelector("mark.wiki-highlight")?.textContent).toBe("epsilon");
+
+      // Link: reject dangerous scheme, then insert safe URL, edit it, and remove it.
+      await ed.selectSubstring("zeta");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
+      const urlInput = within(ed.container).getByRole("textbox", { name: "Link URL" });
+      await act(async () => {
+        fireEvent.change(urlInput, { target: { value: "javascript:alert(1)" } });
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Apply link" }));
+      });
+      expect(within(ed.container).getByRole("alert").textContent).toContain("https://");
+      expect(ed.markdown()).not.toContain("javascript:");
+
+      await act(async () => {
+        fireEvent.change(urlInput, { target: { value: "https://example.com" } });
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Apply link" }));
+      });
+      expect(ed.markdown()).toContain("[zeta](https://example.com)");
+
+      // Edit existing link
+      await ed.selectSubstring("zeta");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
+      const editInput = within(ed.container).getByRole("textbox", { name: "Link URL" }) as HTMLInputElement;
+      expect(editInput.value).toBe("https://example.com");
+      await act(async () => {
+        fireEvent.change(editInput, { target: { value: "/docs/page" } });
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Apply link" }));
+      });
+      expect(ed.markdown()).toContain("[zeta](/docs/page)");
+
+      // Remove existing link
+      await ed.selectSubstring("zeta");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Remove link" })),
+      );
+      expect(ed.markdown()).not.toContain("[zeta]");
+
+      // Turn into from bubble menu
+      await ed.selectSubstring("Second paragraph");
+      await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Turn into" })));
+      const turnMenu = within(ed.container).getByRole("menu", { name: "Turn into" });
+      await act(async () => fireEvent.click(within(turnMenu).getByRole("menuitem", { name: "Heading 2" })));
+      expect(ed.markdown()).toContain("## Second paragraph.");
+
+      // Comment on selection from bubble menu
+      await ed.selectSubstring("Second paragraph");
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Comment on the selection" })),
+      );
+      expect(commented).toHaveLength(1);
+      expect(commented[0]?.quote).toBe("Second paragraph");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("does not show formatting bubble menu inside code blocks and closes on Escape or collapsed selection", async () => {
+    const ed = await openInteractive("Plain line.\n\n```ts\nconst x = 1;\n```\n", { editable: true });
+    try {
+      await ed.selectSubstring("const x");
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+
+      await ed.selectSubstring("Plain");
+      const toolbar = within(ed.container).getByRole("toolbar", { name: "Formatting" });
+      await act(async () => fireEvent.keyDown(toolbar, { key: "Escape" }));
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+
+      // Selecting a different word reopens it, collapsing selection closes it.
+      await ed.selectSubstring("line");
+      expect(within(ed.container).getByRole("toolbar", { name: "Formatting" })).toBeDefined();
+      await act(async () => {
+        ed.ref.current?.selectRange(1, 1);
+      });
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("read-only mode shows only Comment on the selection with zero editing buttons or lateral handle", async () => {
+    const commented: Picked[] = [];
+    const ed = await openInteractive("Read this carefully.\n", {
+      editable: false,
+      onComment: (picked) => commented.push(picked),
+    });
+    try {
+      expect(within(ed.container).queryByRole("button", { name: "Add block below" })).toBeNull();
+      expect(within(ed.container).queryByRole("button", { name: "Block actions" })).toBeNull();
+
+      await ed.selectSubstring("carefully");
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+      expect(within(ed.container).queryByRole("button", { name: "Bold" })).toBeNull();
+      const commentBtn = within(ed.container).getByRole("button", { name: "Comment on the selection" });
+      await act(async () => fireEvent.click(commentBtn));
+      expect(commented).toHaveLength(1);
+      expect(commented[0]?.quote).toBe("carefully");
+    } finally {
+      ed.unmount();
+    }
+  });
+});
+
+describe("lateral block handle and BlockMenu", () => {
+  test("+ button inserts an empty paragraph below, opens the / menu, and Escape leaves zero residual text", async () => {
+    const ed = await openInteractive("First block.\n\nSecond block.\n", { editable: true });
+    try {
+      // Place cursor in the first block, then click "+".
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const slashMenu = within(ed.container).getByRole("listbox", { name: "Turn into" });
+      expect(slashMenu).toBeDefined();
+
+      // Pressing Escape dismisses the `/` menu without leaving `/` or any stray text.
+      await act(async () => fireEvent.keyDown(ed.text, { key: "Escape" }));
+      expect(within(ed.container).queryByRole("listbox")).toBeNull();
+      const paragraphs = ed.text.querySelectorAll("p");
+      expect(paragraphs.length).toBe(3);
+      expect(paragraphs[1]?.textContent).toBe("");
+      expect(ed.text.textContent).not.toContain("/");
+
+      // Clicking `+` again and picking Heading 1 turns the inserted paragraph into a heading.
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const option = within(ed.container).getByRole("option", { name: "Heading 1" });
+      await act(async () => fireEvent.mouseDown(option));
+      expect(ed.text.querySelector("h1")).not.toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("grip click opens BlockMenu: Turn into (Heading, Checklist, Toggle), Duplicate, Move up/down with disabled extremes, Delete, and Escape", async () => {
+    const ed = await openInteractive("First block.\n\nSecond block.\n", { editable: true });
+    try {
+      const grip = () => within(ed.container).getByRole("button", { name: "Block actions" });
+
+      // Open on first block: Move up disabled, Move down enabled.
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () => fireEvent.click(grip()));
+      const menu = () => within(ed.container).getByRole("menu", { name: "Block actions" });
+      expect((within(menu()).getByRole("menuitem", { name: "Move up" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect(
+        (within(menu()).getByRole("menuitem", { name: "Move down" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+
+      // Move first block down -> now it is last, so Move down becomes disabled and Move up enabled.
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Move down" })));
+      expect(ed.markdown()).toBe("Second block.\n\nFirst block.\n");
+      expect(
+        (within(menu()).getByRole("menuitem", { name: "Move down" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect((within(menu()).getByRole("menuitem", { name: "Move up" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+
+      // Move it back up -> order restored.
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Move up" })));
+      expect(ed.markdown()).toBe("First block.\n\nSecond block.\n");
+
+      // Escape closes BlockMenu cleanly.
+      await act(async () => fireEvent.keyDown(menu(), { key: "Escape" }));
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+
+      // Turn into Heading 2, then Checklist, then Toggle.
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () => fireEvent.click(grip()));
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Heading 2" })));
+      expect(ed.markdown()).toBe("## First block.\n\nSecond block.\n");
+
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () => fireEvent.click(grip()));
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Task list" })));
+      expect(ed.markdown()).toBe("- [ ] First block.\n\nSecond block.\n");
+
+      await act(async () => {
+        ed.ref.current?.selectRange(4, 4);
+      });
+      await act(async () => fireEvent.click(grip()));
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Toggle" })));
+      expect(ed.markdown()).toBe("<details><summary>First block.</summary>\n\n</details>\n\nSecond block.\n");
+      expect(ed.text.querySelector("details.wiki-toggle")).not.toBeNull();
+
+      // Duplicate the toggle block.
+      await act(async () => {
+        ed.ref.current?.selectRange(3, 3);
+      });
+      await act(async () => fireEvent.click(grip()));
+      await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Duplicate" })));
+      expect(ed.text.querySelectorAll("details.wiki-toggle")).toHaveLength(2);
+
+      // Delete blocks until only one remains, then delete the last block: leaves a valid empty paragraph.
+      for (let i = 0; i < 3; i++) {
+        await act(async () => {
+          ed.ref.current?.selectRange(2, 2);
+        });
+        await act(async () => fireEvent.click(grip()));
+        await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Delete" })));
+      }
+      expect(ed.text.querySelectorAll("p").length).toBeGreaterThanOrEqual(1);
+      expect(ed.markdown().trim()).toBe("");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("dragging the grip does not open BlockMenu", async () => {
+    const ed = await openInteractive("Draggable block.\n", { editable: true });
+    try {
+      const handle = ed.container.querySelector(".wiki-editor__handle") as HTMLElement;
+      const grip = within(ed.container).getByRole("button", { name: "Block actions" });
+      await act(async () => {
+        fireEvent.mouseDown(grip);
+        fireEvent.dragStart(handle);
+        fireEvent.click(grip);
+      });
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A2: BlockMenu closes on any remote Yjs edit instead of acting on a shifted block", async () => {
+    const ed = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
+    try {
+      await ed.selectSubstring("Beta");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
+      );
+      expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+
+      // Remote peer prefixes Alpha while BlockMenu is open on Beta -> menu closes cleanly.
+      await act(async () => typeAtBlock(ed.peer, 0, "Extended "));
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(ed.markdown()).toBe("Extended Alpha\n\nBeta\n\nGamma\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A2: BlockMenu closes automatically if its target block is deleted remotely", async () => {
+    const ed = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
+    try {
+      await ed.selectSubstring("Beta");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
+      );
+      expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+
+      // Remote peer deletes Beta (index 1).
+      await act(async () => textOf(ed.peer).delete(1, 1));
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(ed.markdown()).toBe("Alpha\n\nGamma\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S3/A1: switching to readonly after opening + closes the forced slash menu and blocks writes", async () => {
+    const ed = await openInteractive("Alpha\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      expect(within(ed.container).getByRole("listbox", { name: "Turn into" })).toBeDefined();
+      const before = ed.markdown();
+      const written: Uint8Array[] = [];
+      ed.doc.on("update", (u: Uint8Array) => written.push(u));
+
+      // Page drops to read-only (e.g. lock / 4409).
+      await ed.setEditable(false);
+      expect(within(ed.container).queryByRole("listbox")).toBeNull();
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+        ed.ref.current?.insertText("should not write");
+      });
+      expect(written).toEqual([]);
+      expect(ed.markdown()).toBe(before);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S2/A4 & A6 & A7: Turn into preserves inline atoms, splits multiline code blocks, handles quoted headings, rejects destructive conversions, and preserves md1 === md2", async () => {
+    const assertFirstSecondRoundTrip = (md1: string) => {
+      const md2 = serialize(parse(md1));
+      expect(md2).toBe(md1);
+    };
+
+    // 1. Paragraph with wiki_link, wiki_mention, wiki_raw -> Code block & Toggle preserve all atoms.
+    const atomsBody = "See [[Plan]] with @(vanr:person:usr_1) and #tag.\n";
+    const edCode = await openInteractive(atomsBody, { editable: true });
+    try {
+      await act(async () => {
+        edCode.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(edCode.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edCode.container).getByRole("menuitem", { name: "Code" })),
+      );
+      const codeMd = edCode.markdown();
+      expect(codeMd).toContain("[[Plan]]");
+      expect(codeMd).toContain("@(vanr:person:usr_1)");
+      expect(codeMd).toContain("#tag");
+      assertFirstSecondRoundTrip(codeMd);
+    } finally {
+      edCode.unmount();
+    }
+
+    const edToggle = await openInteractive(atomsBody, { editable: true });
+    try {
+      await act(async () => {
+        edToggle.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(edToggle.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edToggle.container).getByRole("menuitem", { name: "Toggle" })),
+      );
+      const toggleMd = edToggle.markdown();
+      expect(toggleMd).toContain("[[Plan]]");
+      expect(toggleMd).toContain("@(vanr:person:usr_1)");
+      expect(toggleMd).toContain("#tag");
+      assertFirstSecondRoundTrip(toggleMd);
+    } finally {
+      edToggle.unmount();
+    }
+
+    // 2. Quoted list, quoted divider, and empty-summary toggle disable destructive heading/list conversions.
+    const quotedList = "> - one\n> - two\n";
+    const edQuotedList = await openInteractive(quotedList, { editable: true });
+    try {
+      await act(async () => {
+        edQuotedList.ref.current?.selectRange(1, 1);
+      });
+      await act(async () =>
+        fireEvent.click(within(edQuotedList.container).getByRole("button", { name: "Block actions" })),
+      );
+      const menu = within(edQuotedList.container).getByRole("menu", { name: "Block actions" });
+      expect((within(menu).getByRole("menuitem", { name: "Heading 1" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect((within(menu).getByRole("menuitem", { name: "Heading 2" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    } finally {
+      edQuotedList.unmount();
+    }
+
+    const quotedHr = "> ---\n";
+    const edQuotedHr = await openInteractive(quotedHr, { editable: true });
+    try {
+      await act(async () => {
+        edQuotedHr.ref.current?.selectRange(1, 1);
+      });
+      await act(async () =>
+        fireEvent.click(within(edQuotedHr.container).getByRole("button", { name: "Block actions" })),
+      );
+      const menu = within(edQuotedHr.container).getByRole("menu", { name: "Block actions" });
+      expect((within(menu).getByRole("menuitem", { name: "Task list" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect(
+        (within(menu).getByRole("menuitem", { name: "Bulleted list" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    } finally {
+      edQuotedHr.unmount();
+    }
+
+    const emptySummaryToggle =
+      "<details><summary></summary>\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n</details>\n";
+    const edEmptyToggle = await openInteractive(emptySummaryToggle, { editable: true });
+    try {
+      await act(async () => {
+        edEmptyToggle.ref.current?.selectRange(1, 1);
+      });
+      await act(async () =>
+        fireEvent.click(within(edEmptyToggle.container).getByRole("button", { name: "Block actions" })),
+      );
+      const menu = within(edEmptyToggle.container).getByRole("menu", { name: "Block actions" });
+      expect((within(menu).getByRole("menuitem", { name: "Heading 1" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect((within(menu).getByRole("menuitem", { name: "Heading 2" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect((within(menu).getByRole("menuitem", { name: "Heading 3" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    } finally {
+      edEmptyToggle.unmount();
+    }
+
+    // 3. A6: Quoted heading `> # Plan` -> Task list emits `- [ ] Plan` with md1 === md2;
+    // code block with blank line filters blank lines and whitespace-only code block disables Task list.
+    const edQuotedHeading = await openInteractive("> # Plan\n", { editable: true });
+    try {
+      await act(async () => {
+        edQuotedHeading.ref.current?.selectRange(3, 3);
+      });
+      await act(async () =>
+        fireEvent.click(within(edQuotedHeading.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edQuotedHeading.container).getByRole("menuitem", { name: "Task list" })),
+      );
+      expect(edQuotedHeading.markdown()).toBe("- [ ] Plan\n");
+      assertFirstSecondRoundTrip(edQuotedHeading.markdown());
+    } finally {
+      edQuotedHeading.unmount();
+    }
+
+    const edCodeBlankTask = await openInteractive("```\nAlpha\n\nBravo\n```\n", { editable: true });
+    try {
+      await act(async () => {
+        edCodeBlankTask.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(edCodeBlankTask.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edCodeBlankTask.container).getByRole("menuitem", { name: "Task list" })),
+      );
+      expect(edCodeBlankTask.markdown()).toBe("- [ ] Alpha\n- [ ] Bravo\n");
+      assertFirstSecondRoundTrip(edCodeBlankTask.markdown());
+    } finally {
+      edCodeBlankTask.unmount();
+    }
+
+    const edWhitespaceCode = await openInteractive("```\n   \n\n  \n```\n", { editable: true });
+    try {
+      await act(async () => {
+        edWhitespaceCode.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(edWhitespaceCode.container).getByRole("button", { name: "Block actions" })),
+      );
+      const menu = within(edWhitespaceCode.container).getByRole("menu", { name: "Block actions" });
+      expect((within(menu).getByRole("menuitem", { name: "Task list" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    } finally {
+      edWhitespaceCode.unmount();
+    }
+
+    // 4. A7: Multiline code blocks (including #tag and URLs) -> Heading 3 and Toggle keep md1 === md2.
+    for (const [source, expectedH3, expectedToggle] of [
+      [
+        "```\nAlpha\nBravo\n```\n",
+        "### Alpha\n\nBravo\n",
+        "<details><summary>Alpha</summary>\n\nBravo\n\n</details>\n",
+      ],
+      [
+        "```\nAlpha\n#tag\n```\n",
+        "### Alpha\n\n#tag\n",
+        "<details><summary>Alpha</summary>\n\n#tag\n\n</details>\n",
+      ],
+      [
+        "```\nAlpha\nhttps://example.com\n```\n",
+        "### Alpha\n\n<https://example.com>\n",
+        "<details><summary>Alpha</summary>\n\n<https://example.com>\n\n</details>\n",
+      ],
+    ] as const) {
+      const edH3 = await openInteractive(source, { editable: true });
+      try {
+        await act(async () => {
+          edH3.ref.current?.selectRange(2, 2);
+        });
+        await act(async () =>
+          fireEvent.click(within(edH3.container).getByRole("button", { name: "Block actions" })),
+        );
+        await act(async () =>
+          fireEvent.click(within(edH3.container).getByRole("menuitem", { name: "Heading 3" })),
+        );
+        expect(edH3.markdown()).toBe(expectedH3);
+        assertFirstSecondRoundTrip(edH3.markdown());
+      } finally {
+        edH3.unmount();
+      }
+
+      const edT = await openInteractive(source, { editable: true });
+      try {
+        await act(async () => {
+          edT.ref.current?.selectRange(2, 2);
+        });
+        await act(async () =>
+          fireEvent.click(within(edT.container).getByRole("button", { name: "Block actions" })),
+        );
+        await act(async () =>
+          fireEvent.click(within(edT.container).getByRole("menuitem", { name: "Toggle" })),
+        );
+        expect(edT.markdown()).toBe(expectedToggle);
+        assertFirstSecondRoundTrip(edT.markdown());
+      } finally {
+        edT.unmount();
+      }
+    }
+  });
+
+  test("A3: deleting a nested 2nd list item or 2nd blockquote paragraph preserves the 1st sibling", async () => {
+    const edList = await openInteractive("- First item\n- Second item\n", { editable: true });
+    try {
+      await edList.selectSubstring("Second item");
+      await act(async () => {
+        const sel = edList.ref.current?.readSelection();
+        if (sel) edList.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edList.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edList.container).getByRole("menuitem", { name: "Delete" })),
+      );
+      expect(edList.markdown()).toBe("- First item\n");
+    } finally {
+      edList.unmount();
+    }
+
+    const edQuote = await openInteractive("> First quote.\n>\n> Second quote.\n", { editable: true });
+    try {
+      await edQuote.selectSubstring("Second quote.");
+      await act(async () => {
+        const sel = edQuote.ref.current?.readSelection();
+        if (sel) edQuote.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edQuote.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edQuote.container).getByRole("menuitem", { name: "Delete" })),
+      );
+      expect(edQuote.markdown()).toBe("> First quote.\n");
+    } finally {
+      edQuote.unmount();
+    }
+  });
+
+  test("S4: forced slash trigger clears permanently after typing non-matching text and never reopens when moving cursor back", async () => {
+    const ed = await openInteractive("Intro.\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      expect(within(ed.container).getByRole("listbox", { name: "Turn into" })).toBeDefined();
+
+      // Type "Heading into town" character/chunk by chunk: space clears the forced trigger permanently.
+      await act(async () => {
+        ed.ref.current?.insertText("Heading");
+      });
+      expect(within(ed.container).getByRole("listbox", { name: "Turn into" })).toBeDefined();
+
+      await act(async () => {
+        ed.ref.current?.insertText(" into town");
+      });
+      expect(within(ed.container).queryByRole("listbox")).toBeNull();
+
+      // Move cursor right after "Heading": the slash menu must stay closed.
+      const range = await ed.selectSubstring("Heading");
+      await act(async () => {
+        ed.ref.current?.selectRange(range.to, range.to);
+      });
+      expect(within(ed.container).queryByRole("listbox")).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S5: BlockMenu keeps focus after mouseup/requestAnimationFrame and closes on Escape from activeElement", async () => {
+    const ed = await openInteractive("Alpha\n\nBeta\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      const grip = within(ed.container).getByRole("button", { name: "Block actions" });
+      await act(async () => {
+        fireEvent.mouseDown(grip);
+        fireEvent.mouseUp(grip);
+        fireEvent.click(grip);
+      });
+      // Advance animation frames to verify Milkdown's mouseup handler does not steal focus.
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const menu = within(ed.container).getByRole("menu", { name: "Block actions" });
+      expect(menu.contains(document.activeElement)).toBe(true);
+
+      await act(async () => {
+        fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      });
+      expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S6: moving a block up preserves the relative TextSelection inside that block", async () => {
+    const ed = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
+    try {
+      await ed.selectSubstring("et");
+      const grip = within(ed.container).getByRole("button", { name: "Block actions" });
+      await act(async () => {
+        fireEvent.mouseDown(grip);
+        fireEvent.mouseUp(grip);
+        fireEvent.click(grip);
+      });
+      const menu = within(ed.container).getByRole("menu", { name: "Block actions" });
+      await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Move up" })));
+      expect(ed.markdown()).toBe("Beta\n\nAlpha\n\nGamma\n");
+      expect(ed.ref.current?.readSelection()?.text).toBe("et");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S7: NodeSelection on a paragraph or code block never opens BubbleMenu", async () => {
+    const ed = await openInteractive("Alpha\n\n```ts\nconst x = 1;\n```\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectNode(0);
+      });
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+
+      // Code block starts right after "Alpha" paragraph (nodeSize = 7).
+      await act(async () => {
+        ed.ref.current?.selectNode(7);
+      });
+      expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S8/A11: converting H4-H6 to Heading 3 produces ### instead of no-op", async () => {
+    const ed = await openInteractive("###### Six\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("menuitem", { name: "Heading 3" })),
+      );
+      expect(ed.markdown()).toBe("### Six\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A2 (round 4): remote move, synced two-editor identical duplicate delete, and local move + remote prefix close BlockMenu safely", async () => {
+    // (a) Peer moves Beta down by rewriting Yjs element text at indices 1 and 2 (as y-prosemirror does).
+    const edMove = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
+    try {
+      await edMove.selectSubstring("Beta");
+      await act(async () => {
+        const sel = edMove.ref.current?.readSelection();
+        if (sel) edMove.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edMove.container).getByRole("button", { name: "Block actions" })),
+      );
+      expect(within(edMove.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+
+      // Peer swaps Beta and Gamma in-place on the existing Y.XmlElements.
+      await act(async () => {
+        edMove.peer.transact(() => {
+          typeAtBlock(edMove.peer, 1, "Gamma", true);
+          typeAtBlock(edMove.peer, 2, "Beta", true);
+        });
+      });
+      expect(within(edMove.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(edMove.markdown()).toBe("Alpha\n\nGamma\n\nBeta\n");
+    } finally {
+      edMove.unmount();
+    }
+
+    // (b) Two synced editors with Alpha, Beta, Beta, Gamma: both open BlockMenu on the first Beta;
+    // deleting in the second editor closes the first editor's BlockMenu immediately and keeps one Beta.
+    const dupBody = "Alpha\n\nBeta\n\nBeta\n\nGamma\n";
+    const { mine, theirs } = shared(dupBody);
+    const first = await openInteractive(dupBody, { editable: true, doc: mine });
+    const second = await openInteractive(dupBody, { editable: true, doc: theirs });
+    try {
+      for (const ed of [first, second]) {
+        await ed.selectSubstring("Beta");
+        await act(async () => {
+          const sel = ed.ref.current?.readSelection();
+          if (sel) ed.ref.current?.selectRange(sel.from, sel.from);
+        });
+        await act(async () =>
+          fireEvent.click(within(ed.container).getByRole("button", { name: "Block actions" })),
+        );
+        expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+      }
+
+      await act(async () =>
+        fireEvent.click(within(second.container).getByRole("menuitem", { name: "Delete" })),
+      );
+      expect(within(first.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(within(second.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(first.markdown()).toBe("Alpha\n\nBeta\n\nGamma\n");
+      expect(second.markdown()).toBe("Alpha\n\nBeta\n\nGamma\n");
+    } finally {
+      second.unmount();
+      first.unmount();
+    }
+
+    // (c) Local Move down keeps BlockMenu open on Beta, then a remote prefix in Alpha closes it immediately.
+    const edLocalThenRemote = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
+    try {
+      await edLocalThenRemote.selectSubstring("Beta");
+      await act(async () => {
+        const sel = edLocalThenRemote.ref.current?.readSelection();
+        if (sel) edLocalThenRemote.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edLocalThenRemote.container).getByRole("button", { name: "Block actions" })),
+      );
+      const menu = within(edLocalThenRemote.container).getByRole("menu", { name: "Block actions" });
+      await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Move down" })));
+      expect(edLocalThenRemote.markdown()).toBe("Alpha\n\nGamma\n\nBeta\n");
+      expect(within(edLocalThenRemote.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
+
+      await act(async () => typeAtBlock(edLocalThenRemote.peer, 0, "Extended "));
+      expect(within(edLocalThenRemote.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
+      expect(edLocalThenRemote.markdown()).toBe("Extended Alpha\n\nGamma\n\nBeta\n");
+    } finally {
+      edLocalThenRemote.unmount();
+    }
+  });
+
+  test("A3 (round 3): nested list item delete preserves parent/siblings and middle task -> bullet preserves sibling checkboxes", async () => {
+    const edNested = await openInteractive("- Alpha\n  - Bravo\n- Charlie\n", { editable: true });
+    try {
+      await edNested.selectSubstring("Bravo");
+      await act(async () => {
+        const sel = edNested.ref.current?.readSelection();
+        if (sel) edNested.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edNested.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edNested.container).getByRole("menuitem", { name: "Delete" })),
+      );
+      expect(edNested.markdown()).toBe("- Alpha\n- Charlie\n");
+    } finally {
+      edNested.unmount();
+    }
+
+    const edTasks = await openInteractive("- [ ] First\n- [ ] Second\n- [ ] Third\n", { editable: true });
+    try {
+      await edTasks.selectSubstring("Second");
+      await act(async () => {
+        const sel = edTasks.ref.current?.readSelection();
+        if (sel) edTasks.ref.current?.selectRange(sel.from, sel.from);
+      });
+      await act(async () =>
+        fireEvent.click(within(edTasks.container).getByRole("button", { name: "Block actions" })),
+      );
+      await act(async () =>
+        fireEvent.click(within(edTasks.container).getByRole("menuitem", { name: "Bulleted list" })),
+      );
+      expect(edTasks.markdown()).toBe("- [ ] First\n- Second\n- [ ] Third\n");
+    } finally {
+      edTasks.unmount();
+    }
+  });
+
+  test("A7 (round 3): exhaustive md1 === md2 idempotency matrix across turnBlockInto, duplicateBlock, moveBlock, and deleteBlock", async () => {
+    const fixtures: { name: string; md: string; hintText?: string; hintPos?: number }[] = [
+      { name: "code-with-tag", md: "```\nAlpha\n#tag\n```\n", hintPos: 0 },
+      { name: "code-with-url", md: "```\nAlpha\nhttps://example.com\n```\n", hintPos: 0 },
+      { name: "code-with-blank", md: "```\nAlpha\n\nBravo\n```\n", hintPos: 0 },
+      { name: "code-whitespace-only", md: "```\n   \n\n  \n```\n", hintPos: 0 },
+      {
+        name: "para-atoms-marks",
+        md: "See [[Plan]] with @(vanr:person:usr_1) and #tag and **bold** ==hi==.\n",
+        hintPos: 0,
+      },
+      { name: "heading-h6", md: "###### Six\n", hintPos: 0 },
+      { name: "quote-two-paras", md: "> Alpha\n>\n> Bravo\n", hintPos: 0 },
+      { name: "quote-soft-break", md: "> Alpha\n> Bravo\n", hintPos: 0 },
+      { name: "quote-heading", md: "> # Plan\n", hintPos: 0 },
+      { name: "quote-list", md: "> - one\n> - two\n", hintPos: 0 },
+      { name: "quote-divider", md: "> ---\n", hintPos: 0 },
+      { name: "nested-list-inner", md: "- Alpha\n  - Bravo\n- Charlie\n", hintText: "Bravo" },
+      {
+        name: "nested-list-split-first",
+        md: "- Alpha\n  - Bravo\n  - Delta\n- Charlie\n",
+        hintText: "Bravo",
+      },
+      {
+        name: "nested-list-split-second",
+        md: "- Alpha\n  - Bravo\n  - Delta\n- Charlie\n",
+        hintText: "Delta",
+      },
+      {
+        name: "nested-list-two-levels-first",
+        md: "- Root\n  - Alpha\n    - Bravo\n    - Delta\n  - Charlie\n",
+        hintText: "Bravo",
+      },
+      {
+        name: "nested-list-two-levels-second",
+        md: "- Root\n  - Alpha\n    - Bravo\n    - Delta\n  - Charlie\n",
+        hintText: "Delta",
+      },
+      { name: "task-list-middle", md: "- [ ] First\n- [ ] Second\n- [ ] Third\n", hintText: "Second" },
+      {
+        name: "toggle-with-summary",
+        md: "<details><summary>Title</summary>\n\nBody\n\n</details>\n",
+        hintPos: 0,
+      },
+      {
+        name: "toggle-empty-summary-table",
+        md: "<details><summary></summary>\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n</details>\n",
+        hintPos: 0,
+      },
+      { name: "table", md: "| A | B |\n| - | - |\n| 1 | 2 |\n", hintPos: 0 },
+      { name: "divider", md: "---\n\nAfter.\n", hintPos: 0 },
+      { name: "two-blocks-move", md: "First.\n\nSecond.\n", hintPos: 0 },
+    ];
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .create();
+
+    const failures: string[] = [];
+    let acceptedCases = 0;
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const codec = { parse: ctx.get(parserCtx), serialize: ctx.get(serializerCtx) };
+
+        const loadAndLocate = (fixture: (typeof fixtures)[number]): number => {
+          const parsed = codec.parse(fixture.md);
+          view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
+          if (fixture.hintPos !== undefined) return fixture.hintPos;
+          let found = 0;
+          if (fixture.hintText !== undefined) {
+            view.state.doc.descendants((node, pos) => {
+              if (found === 0 && node.isText && node.text?.includes(fixture.hintText as string)) {
+                found = pos;
+              }
+            });
+          }
+          return found;
+        };
+
+        const checkIdempotent = (label: string) => {
+          view.state.doc.check();
+          const md1 = codec.serialize(view.state.doc);
+          const reparsed = codec.parse(md1);
+          const md2 = codec.serialize(reparsed);
+          acceptedCases += 1;
+          if (md1 !== md2) {
+            failures.push(`${label}: md1=${JSON.stringify(md1)} !== md2=${JSON.stringify(md2)}`);
+          }
+          reparsed.descendants((node) => {
+            if (node.type.name === "html") {
+              const raw = `${String(node.attrs.value ?? "")}${node.textContent}`;
+              if (raw.includes("</details>")) {
+                failures.push(`${label}: reparsed html node absorbed </details>: ${JSON.stringify(raw)}`);
+              }
+            }
+          });
+        };
+
+        for (const fixture of fixtures) {
+          for (const kind of ALL_TURN_INTO_KINDS) {
+            const pos = loadAndLocate(fixture);
+            const ok = turnBlockInto(view, pos, kind, undefined, codec);
+            if (ok) checkIdempotent(`${fixture.name} -> turnInto(${kind})`);
+          }
+          {
+            const pos = loadAndLocate(fixture);
+            if (duplicateBlock(view, pos) !== null) checkIdempotent(`${fixture.name} -> duplicate`);
+          }
+          for (const dir of ["up", "down"] as const) {
+            const pos = loadAndLocate(fixture);
+            if (moveBlock(view, pos, dir) !== null) checkIdempotent(`${fixture.name} -> move(${dir})`);
+          }
+          {
+            const pos = loadAndLocate(fixture);
+            if (deleteBlock(view, pos)) checkIdempotent(`${fixture.name} -> delete`);
+          }
+        }
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+
+    expect(acceptedCases).toBeGreaterThan(100);
+    expect(failures).toEqual([]);
   });
 });

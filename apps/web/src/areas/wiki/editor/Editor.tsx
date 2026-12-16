@@ -17,13 +17,13 @@ import { BlockProvider, block } from "@milkdown/kit/plugin/block";
 import { clipboard } from "@milkdown/kit/plugin/clipboard";
 import { cursor } from "@milkdown/kit/plugin/cursor";
 import { indent } from "@milkdown/kit/plugin/indent";
-import { Plugin } from "@milkdown/kit/prose/state";
-import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
+import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state";
+import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { configureWikiMarkdown, wikiLinkNode, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { Icon } from "@vanr/ui";
-import { FilePlus, FileText, GripVertical, type LucideIcon } from "lucide-react";
+import { FilePlus, FileText, GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
   forwardRef,
   type ReactNode,
@@ -44,8 +44,36 @@ import {
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
+import { BlockMenu } from "./BlockMenu.tsx";
+import { BubbleMenu, type SelectionRect } from "./BubbleMenu.tsx";
+import {
+  applyLinkMark,
+  type BlockTarget,
+  deleteBlock,
+  duplicateBlock,
+  type InlineMarkKind,
+  insertParagraphAfterBlock,
+  inspectSelection,
+  moveBlock,
+  removeLinkMark,
+  resolveBlockTarget,
+  type SelectionFormatState,
+  type TurnIntoKind,
+  toggleInlineMark,
+  turnBlockInto,
+} from "./blockOps.ts";
 import { diagrams } from "./mermaid.ts";
-import { type EditorHooks, type Trigger, triggerPlugin, wikiLinkInputRule, wikiLinkView } from "./plugins.ts";
+import {
+  blockTargetKey,
+  blockTargetPlugin,
+  type EditorHooks,
+  openForcedSlashMeta,
+  type TrackedBlockTarget,
+  type Trigger,
+  triggerPlugin,
+  wikiLinkInputRule,
+  wikiLinkView,
+} from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
 import { filterSlash, fold, type SlashItem } from "./slash.ts";
@@ -76,6 +104,14 @@ export type EditorHandle = {
   liveDiffers: (markdown: string) => boolean;
   /** Serializes the open document to Markdown, or null while there is no editor. */
   readMarkdown: () => string | null;
+  /** Selects a ProseMirror text range inside the editor and focuses it when editable. */
+  selectRange: (from: number, to: number) => boolean;
+  /** Selects a ProseMirror node at `pos` with NodeSelection. */
+  selectNode: (pos: number) => boolean;
+  /** Inserts text at the current selection (no-op when read-only). */
+  insertText: (text: string) => boolean;
+  /** Returns the current ProseMirror selection offsets and selected text, or null while unmounted. */
+  readSelection: () => { from: number; to: number; text: string } | null;
 };
 
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
@@ -86,7 +122,7 @@ type Props = {
   /** The editor's accessible name. */
   label: string;
   pages: readonly LinkCandidate[];
-  hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links">;
+  hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links" | "hasSlashMatch">;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
   /** Optional discrete per-block Human vs Agent provenance overlay. */
@@ -95,6 +131,8 @@ type Props = {
   renderChange: (key: string, edited: boolean) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
   onPick?: (picked: Picked | null) => void;
+  /** Triggered when the person asks to comment on the currently selected passage. */
+  onComment?: (picked: Picked) => void;
   /** The editor is made and holds its document: the live one, or the published text read only. */
   onReady?: (kind: EditorSource["kind"]) => void;
 };
@@ -116,28 +154,92 @@ export function trimPicked(raw: string, before: string, after: string): Picked |
 const AROUND = 64;
 const BLOCKS = "\n\n";
 
-/** Tells the screen which passage is selected, for a comment on it. */
-const pickPlugin = (onPick: () => ((picked: Picked | null) => void) | undefined) =>
+type SelectionSnapshot = {
+  format: SelectionFormatState;
+  picked: Picked | null;
+  rect: SelectionRect;
+};
+
+function measureSelectionRect(view: EditorView, from: number, to: number): SelectionRect {
+  const domSelection = window.getSelection();
+  if (domSelection !== null && domSelection.rangeCount > 0 && !domSelection.isCollapsed) {
+    const anchor = domSelection.anchorNode;
+    const focus = domSelection.focusNode;
+    if (anchor !== null && focus !== null && view.dom.contains(anchor) && view.dom.contains(focus)) {
+      const rect = domSelection.getRangeAt(0).getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+      }
+    }
+  }
+  try {
+    const start = view.coordsAtPos(from);
+    const end = view.coordsAtPos(to);
+    return {
+      left: Math.min(start.left, end.left),
+      right: Math.max(start.right, end.right),
+      top: Math.min(start.top, end.top),
+      bottom: Math.max(start.bottom, end.bottom),
+    };
+  } catch {
+    const fallback = view.dom.getBoundingClientRect();
+    return { left: fallback.left, right: fallback.right, top: fallback.top, bottom: fallback.top };
+  }
+}
+
+/**
+ * Tracks the editor's selection for both passage commenting (`onPick`) and the floating BubbleMenu,
+ * without ever mutating the document.
+ */
+const selectionPlugin = (callbacks: {
+  onPick: () => ((picked: Picked | null) => void) | undefined;
+  onSelection: (snapshot: SelectionSnapshot | null) => void;
+  onEscape: () => boolean;
+}) =>
   $prose(
     () =>
       new Plugin({
+        props: {
+          handleKeyDown(_view, event) {
+            if (event.key === "Escape") return callbacks.onEscape();
+            return false;
+          },
+        },
         view: () => ({
           update(view, previous) {
             if (previous.selection.eq(view.state.selection) && previous.doc.eq(view.state.doc)) return;
-            const report = onPick();
-            if (report === undefined) return;
-            const { from, to, empty } = view.state.selection;
+            const { selection } = view.state;
+            // Strictly restrict BubbleMenu and passage picking to non-empty TextSelection (never NodeSelection).
+            if (!(selection instanceof TextSelection) || selection.empty) {
+              callbacks.onPick()?.(null);
+              callbacks.onSelection(null);
+              return;
+            }
+            const { from, to } = selection;
             // Blocks are apart by a blank line, as in the Markdown, so a passage over two paragraphs is
             // found in the published text.
-            const raw = empty ? "" : view.state.doc.textBetween(from, to, BLOCKS);
+            const raw = view.state.doc.textBetween(from, to, BLOCKS);
             const size = view.state.doc.content.size;
-            report(
-              trimPicked(
-                raw,
-                view.state.doc.textBetween(Math.max(0, from - AROUND), from, BLOCKS),
-                view.state.doc.textBetween(to, Math.min(size, to + AROUND), BLOCKS),
-              ),
+            const picked = trimPicked(
+              raw,
+              view.state.doc.textBetween(Math.max(0, from - AROUND), from, BLOCKS),
+              view.state.doc.textBetween(to, Math.min(size, to + AROUND), BLOCKS),
             );
+            callbacks.onPick()?.(picked);
+
+            const format = raw.trim() === "" ? null : inspectSelection(view.state);
+            if (format === null) {
+              callbacks.onSelection(null);
+              return;
+            }
+            callbacks.onSelection({
+              format,
+              picked,
+              rect: measureSelectionRect(view, from, to),
+            });
+          },
+          destroy() {
+            callbacks.onSelection(null);
           },
         }),
       }),
@@ -195,8 +297,16 @@ function caret(user: { name?: string; color?: string; kind?: string }): HTMLElem
 
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref) {
   const t = useMessages("wiki");
+  const containerRef = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLDivElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const gripButtonRef = useRef<HTMLButtonElement>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const blockMenuRef = useRef<HTMLDivElement>(null);
+  const blockProviderRef = useRef<BlockProvider | null>(null);
+  const draggedRef = useRef(false);
+  const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const editorRef = useRef<Milkdown | null>(null);
   const editable = useRef(props.editable);
   const latest = useRef(props);
@@ -205,6 +315,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   words.current = t;
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState(0);
+  const [selectionUi, setSelectionUi] = useState<SelectionSnapshot | null>(null);
+  const [dismissedSelection, setDismissedSelection] = useState<{ from: number; to: number } | null>(null);
+  const selectionUiRef = useRef<SelectionSnapshot | null>(null);
+  selectionUiRef.current = selectionUi;
+  const dismissedSelectionRef = useRef<{ from: number; to: number } | null>(null);
+  dismissedSelectionRef.current = dismissedSelection;
+  const [blockMenu, setBlockMenu] = useState<{
+    target: BlockTarget;
+    anchor: { left: number; top: number };
+  } | null>(null);
   const menu = useRef<{ items: MenuItem[]; active: number; pick: (item: MenuItem) => void }>({
     items: [],
     active: 0,
@@ -219,6 +339,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     imageUrl: (fileId) => latest.current.hooks.imageUrl(fileId),
     href: (resolved, target, anchor) => latest.current.hooks.href(resolved, target, anchor),
     links: new Set(),
+    hasSlashMatch: (query, place) =>
+      filterSlash(query, (item) => words.current(`slash.${item.id}`), place).length > 0,
     trigger: (next) =>
       setTrigger((current) =>
         current !== null &&
@@ -270,11 +392,41 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   // The editor is made once per document; everything else reaches it through the refs, since making it
   // again would lose the cursor and the undo history.
   useEffect(() => {
+    const container = containerRef.current;
     const element = root.current;
     const grip = handle.current;
-    if (element === null || grip === null) return;
+    if (container === null || element === null || grip === null) return;
     let disposed = false;
     const live = source.kind === "live" ? source.live : null;
+    const onSelection = (snapshot: SelectionSnapshot | null) => {
+      if (snapshot === null) {
+        setSelectionUi(null);
+        setDismissedSelection(null);
+        return;
+      }
+      const dismissed = dismissedSelectionRef.current;
+      if (
+        dismissed !== null &&
+        (dismissed.from !== snapshot.format.from || dismissed.to !== snapshot.format.to)
+      ) {
+        setDismissedSelection(null);
+      }
+      setSelectionUi(snapshot);
+    };
+    const onSelectionEscape = () => {
+      const current = selectionUiRef.current;
+      if (current === null) return false;
+      const dismissed = dismissedSelectionRef.current;
+      if (
+        dismissed !== null &&
+        dismissed.from === current.format.from &&
+        dismissed.to === current.format.to
+      ) {
+        return false;
+      }
+      setDismissedSelection({ from: current.format.from, to: current.format.to });
+      return true;
+    };
     const editor = Milkdown.make()
       .config((ctx) => {
         ctx.set(rootCtx, element);
@@ -300,10 +452,18 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             const provider = new BlockProvider({
               ctx,
               content: grip,
+              root: container,
               getOffset: () => 8,
               getPlacement: () => "left-start",
             });
-            return { update: () => provider.update(), destroy: () => provider.destroy() };
+            blockProviderRef.current = provider;
+            return {
+              update: () => provider.update(),
+              destroy: () => {
+                if (blockProviderRef.current === provider) blockProviderRef.current = null;
+                provider.destroy();
+              },
+            };
           },
         });
       })
@@ -316,7 +476,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(block)
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
-      .use(pickPlugin(() => latest.current.onPick))
+      .use(
+        selectionPlugin({
+          onPick: () => latest.current.onPick,
+          onSelection,
+          onEscape: onSelectionEscape,
+        }),
+      )
       .use(proposedChanges(frame, setEdited))
       .use(provenanceBlocks())
       .use(tables)
@@ -330,6 +496,24 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         })),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
+    editor.use(
+      blockTargetPlugin((tracked, view) => {
+        if (tracked === null) {
+          setBlockMenu(null);
+          return;
+        }
+        const resolved = resolveBlockTarget(view.state, tracked.pos);
+        if (
+          resolved === null ||
+          resolved.node.type.name !== tracked.typeName ||
+          JSON.stringify(resolved.node.toJSON()) !== tracked.contentSignature
+        ) {
+          setBlockMenu(null);
+          return;
+        }
+        setBlockMenu((current) => (current === null ? null : { ...current, target: resolved }));
+      }),
+    );
     void editor.create().then(() => {
       if (disposed) {
         void editor.destroy();
@@ -353,6 +537,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return () => {
       disposed = true;
       editorRef.current = null;
+      blockProviderRef.current = null;
       if (editor.status !== "Created") return;
       // The Yjs binding goes first: destroyed under it, the editor's state is gone while the binding
       // still answers the document's updates.
@@ -370,8 +555,135 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   // biome-ignore lint/correctness/useExhaustiveDependencies: the label is read through `latest`; a new one asks the view to apply it.
   useEffect(() => {
     editable.current = props.editable;
-    editorRef.current?.action((ctx) => ctx.get(editorViewCtx).setProps({}));
+    if (!props.editable) {
+      blockProviderRef.current?.hide();
+      setBlockMenu(null);
+      setTrigger(null);
+    }
+    setDismissedSelection(null);
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.setProps({});
+      if (!props.editable) {
+        const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
+        const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
+        if (hasForced || hasTracked) {
+          view.dispatch(
+            view.state.tr
+              .setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close())
+              .setMeta(blockTargetKey, null),
+          );
+        }
+      }
+    });
   }, [props.editable, props.label]);
+
+  // Track native drag on the handle, block Milkdown's native mouseup focus-steal on non-drag clicks,
+  // capture pre-grip TextSelection before Milkdown replaces it with NodeSelection, and close BubbleMenu on focusout.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach native listeners when editable mounts/unmounts handle buttons.
+  useEffect(() => {
+    const container = containerRef.current;
+    const grip = handle.current;
+    if (container === null || grip === null) return;
+    const addButton = addButtonRef.current;
+    const gripButton = gripButtonRef.current;
+    const onFocusOut = (event: FocusEvent) => {
+      if (!editable.current) return;
+      const next = event.relatedTarget;
+      if (next instanceof Node && container.contains(next)) return;
+      const current = selectionUiRef.current;
+      if (current !== null) {
+        setDismissedSelection({ from: current.format.from, to: current.format.to });
+      }
+    };
+    const onDragStart = () => {
+      draggedRef.current = true;
+      preGripSelectionRef.current = null;
+      setBlockMenu(null);
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if ((blockTargetKey.getState(view.state) ?? null) !== null) {
+          view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+        }
+      });
+    };
+    const onDragEnd = () => {
+      window.setTimeout(() => {
+        draggedRef.current = false;
+      }, 0);
+    };
+    const onAddMouseDown = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const onAddMouseUp = (event: MouseEvent) => {
+      event.stopPropagation();
+    };
+    const onAddDragStart = (event: DragEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const onGripMouseDown = () => {
+      draggedRef.current = false;
+      preGripSelectionRef.current = null;
+      editorRef.current?.action((ctx) => {
+        const { selection } = ctx.get(editorViewCtx).state;
+        if (selection instanceof TextSelection) {
+          preGripSelectionRef.current = { from: selection.from, to: selection.to };
+        }
+      });
+    };
+    const onGripMouseUp = (event: MouseEvent) => {
+      // Stop native mouseup before it reaches Milkdown's BlockService listener on `handle` so
+      // Milkdown does not schedule requestAnimationFrame(() => view.focus()) and steal BlockMenu focus.
+      if (!draggedRef.current) event.stopPropagation();
+    };
+    container.addEventListener("focusout", onFocusOut);
+    grip.addEventListener("dragstart", onDragStart);
+    grip.addEventListener("dragend", onDragEnd);
+    addButton?.addEventListener("mousedown", onAddMouseDown);
+    addButton?.addEventListener("mouseup", onAddMouseUp);
+    addButton?.addEventListener("dragstart", onAddDragStart);
+    gripButton?.addEventListener("mousedown", onGripMouseDown);
+    gripButton?.addEventListener("mouseup", onGripMouseUp);
+    return () => {
+      container.removeEventListener("focusout", onFocusOut);
+      grip.removeEventListener("dragstart", onDragStart);
+      grip.removeEventListener("dragend", onDragEnd);
+      addButton?.removeEventListener("mousedown", onAddMouseDown);
+      addButton?.removeEventListener("mouseup", onAddMouseUp);
+      addButton?.removeEventListener("dragstart", onAddDragStart);
+      gripButton?.removeEventListener("mousedown", onGripMouseDown);
+      gripButton?.removeEventListener("mouseup", onGripMouseUp);
+    };
+  }, [props.editable]);
+
+  // Close floating menus on outside pointer clicks.
+  useEffect(() => {
+    if (blockMenu === null && selectionUi === null) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (blockMenu !== null) {
+        if (!blockMenuRef.current?.contains(target) && !gripButtonRef.current?.contains(target)) {
+          setBlockMenu(null);
+          editorRef.current?.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            if ((blockTargetKey.getState(view.state) ?? null) !== null) {
+              view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+            }
+          });
+        }
+      }
+      if (selectionUi !== null) {
+        if (!containerRef.current?.contains(target)) {
+          setDismissedSelection({ from: selectionUi.format.from, to: selectionUi.format.to });
+        }
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [blockMenu, selectionUi]);
 
   // The pages changed: the [[links]] on screen resolve again (only what changed touches the DOM).
   // biome-ignore lint/correctness/useExhaustiveDependencies: the new list is the signal; `resolve` arrives through the ref.
@@ -467,6 +779,49 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       });
       return markdown;
     },
+    selectRange(from, to) {
+      let applied = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const size = view.state.doc.content.size;
+        const a = Math.max(0, Math.min(size, from));
+        const b = Math.max(a, Math.min(size, to));
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, a, b)));
+        if (editable.current) view.focus();
+        applied = true;
+      });
+      return applied;
+    },
+    selectNode(pos) {
+      let applied = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const clamped = Math.max(0, Math.min(view.state.doc.content.size, pos));
+        view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, clamped)));
+        applied = true;
+      });
+      return applied;
+    },
+    insertText(text) {
+      let applied = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (!editable.current || !view.editable) return;
+        const { from, to } = view.state.selection;
+        view.dispatch(view.state.tr.insertText(text, from, to));
+        applied = true;
+      });
+      return applied;
+    },
+    readSelection() {
+      let current: { from: number; to: number; text: string } | null = null;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const { from, to } = view.state.selection;
+        current = { from, to, text: view.state.doc.textBetween(from, to, BLOCKS) };
+      });
+      return current;
+    },
   }));
 
   const items = useMemo<MenuItem[]>(() => {
@@ -503,11 +858,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const pick = (item: MenuItem) => {
     const editor = editorRef.current;
     const open = trigger;
-    if (editor === null || open === null) return;
+    if (editor === null || open === null || !editable.current) {
+      setTrigger(null);
+      return;
+    }
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
       if (item.kind === "slash") {
-        view.dispatch(view.state.tr.delete(open.from, open.to));
+        const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
+        if (open.from !== open.to) tr.delete(open.from, open.to);
+        view.dispatch(tr);
         item.item.run(ctx);
       } else {
         const title = item.kind === "page" ? item.page.title : item.title;
@@ -528,8 +889,238 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   };
   menu.current = { items, active, pick };
 
+  const focusEditor = useCallback(() => {
+    editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
+  }, []);
+
+  const anchorForHandle = () => {
+    const container = containerRef.current?.getBoundingClientRect();
+    const gripRect =
+      gripButtonRef.current?.getBoundingClientRect() ?? handle.current?.getBoundingClientRect();
+    if (container === undefined || gripRect === undefined) return { left: 0, top: 0 };
+    return {
+      left: gripRect.left - container.left,
+      top: gripRect.bottom - container.top + 4,
+    };
+  };
+
+  const clearTrackedBlock = useCallback(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if ((blockTargetKey.getState(view.state) ?? null) !== null) {
+        view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+      }
+    });
+  }, []);
+
+  const readLiveTrackedBlock = (view: EditorView): TrackedBlockTarget | null => {
+    if (!editable.current || !view.editable) return null;
+    const tracked = blockTargetKey.getState(view.state) ?? null;
+    if (tracked === null) return null;
+    const liveNode = view.state.doc.nodeAt(tracked.pos);
+    if (
+      liveNode === null ||
+      liveNode.type.name !== tracked.typeName ||
+      JSON.stringify(liveNode.toJSON()) !== tracked.contentSignature
+    ) {
+      view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+      return null;
+    }
+    return tracked;
+  };
+
+  const handleAddBlock = () => {
+    if (!editable.current) return;
+    setBlockMenu(null);
+    clearTrackedBlock();
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      const hintPos = blockProviderRef.current?.active?.$pos.pos;
+      insertParagraphAfterBlock(view, hintPos);
+    });
+  };
+
+  const handleGripClick = () => {
+    if (!editable.current) return;
+    if (draggedRef.current) {
+      draggedRef.current = false;
+      preGripSelectionRef.current = null;
+      return;
+    }
+    if (blockMenu !== null) {
+      setBlockMenu(null);
+      clearTrackedBlock();
+      focusEditor();
+      return;
+    }
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      const hintPos = blockProviderRef.current?.active?.$pos.pos;
+      const target = resolveBlockTarget(view.state, hintPos);
+      if (target === null) return;
+      const captured =
+        preGripSelectionRef.current ??
+        (view.state.selection instanceof TextSelection
+          ? { from: view.state.selection.from, to: view.state.selection.to }
+          : null);
+      preGripSelectionRef.current = null;
+      const blockEnd = target.pos + target.node.nodeSize;
+      const savedTextSelection =
+        captured !== null && captured.from >= target.pos && captured.to <= blockEnd
+          ? { relFrom: captured.from - target.pos, relTo: captured.to - target.pos }
+          : null;
+      view.dispatch(
+        view.state.tr.setMeta(blockTargetKey, {
+          pos: target.pos,
+          typeName: target.node.type.name,
+          contentSignature: JSON.stringify(target.node.toJSON()),
+          savedTextSelection,
+        }),
+      );
+      setBlockMenu({ target, anchor: anchorForHandle() });
+    });
+  };
+
+  const closeBlockMenu = useCallback(() => {
+    setBlockMenu(null);
+    clearTrackedBlock();
+    focusEditor();
+  }, [clearTrackedBlock, focusEditor]);
+
+  const runBlockTurnInto = (kind: TurnIntoKind) => {
+    if (!editable.current || blockMenu === null) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const tracked = readLiveTrackedBlock(view);
+      if (tracked === null) return;
+      turnBlockInto(view, tracked.pos, kind, undefined, {
+        parse: ctx.get(parserCtx),
+        serialize: ctx.get(serializerCtx),
+      });
+      view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+    });
+    setBlockMenu(null);
+  };
+
+  const runBlockDuplicate = () => {
+    if (!editable.current || blockMenu === null) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const tracked = readLiveTrackedBlock(view);
+      if (tracked === null) return;
+      duplicateBlock(view, tracked.pos);
+      view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+    });
+    setBlockMenu(null);
+  };
+
+  const runBlockMove = (direction: "up" | "down") => {
+    if (!editable.current || blockMenu === null) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const tracked = readLiveTrackedBlock(view);
+      if (tracked === null) {
+        setBlockMenu(null);
+        return;
+      }
+      const nextPos = moveBlock(view, tracked.pos, direction, tracked.savedTextSelection, (tr, movedTo) => {
+        tr.setMeta(blockTargetKey, {
+          pos: movedTo,
+          typeName: tracked.typeName,
+          contentSignature: tracked.contentSignature,
+          savedTextSelection: tracked.savedTextSelection,
+        });
+      });
+      if (nextPos === null) return;
+      const updated = resolveBlockTarget(view.state, nextPos);
+      if (updated === null) {
+        view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+        setBlockMenu(null);
+        return;
+      }
+      setBlockMenu((current) => (current === null ? null : { ...current, target: updated }));
+    });
+  };
+
+  const runBlockDelete = () => {
+    if (!editable.current || blockMenu === null) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const tracked = readLiveTrackedBlock(view);
+      if (tracked === null) return;
+      deleteBlock(view, tracked.pos);
+      view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
+    });
+    setBlockMenu(null);
+  };
+
+  const handleToggleMark = (kind: InlineMarkKind) => {
+    if (!editable.current) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      toggleInlineMark(view, kind);
+    });
+  };
+
+  const handleApplyLink = (href: string, range: { from: number; to: number }) => {
+    if (!editable.current) return { ok: false };
+    let result: { ok: boolean } = { ok: false };
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      result = applyLinkMark(view, href, range);
+    });
+    return result;
+  };
+
+  const handleRemoveLink = (range: { from: number; to: number }) => {
+    if (!editable.current) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      removeLinkMark(view, range);
+    });
+  };
+
+  const handleBubbleTurnInto = (kind: TurnIntoKind, range: { from: number; to: number }) => {
+    if (!editable.current) return;
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!editable.current || !view.editable) return;
+      turnBlockInto(view, range.from, kind, range, {
+        parse: ctx.get(parserCtx),
+        serialize: ctx.get(serializerCtx),
+      });
+    });
+  };
+
+  const dismissBubble = useCallback(() => {
+    const current = selectionUiRef.current;
+    if (current !== null) {
+      setDismissedSelection({ from: current.format.from, to: current.format.to });
+    }
+    if (editable.current) focusEditor();
+  }, [focusEditor]);
+
+  const bubbleDismissed =
+    selectionUi !== null &&
+    dismissedSelection !== null &&
+    dismissedSelection.from === selectionUi.format.from &&
+    dismissedSelection.to === selectionUi.format.to;
+  const showBubble =
+    selectionUi !== null &&
+    !bubbleDismissed &&
+    blockMenu === null &&
+    trigger === null &&
+    (props.editable
+      ? !selectionUi.format.inCodeBlock
+      : selectionUi.picked !== null && props.onComment !== undefined);
+
   let at: { left: number; top: number } | null = null;
-  if (trigger !== null && items.length > 0) {
+  if (props.editable && trigger !== null && items.length > 0) {
     editorRef.current?.action((ctx) => {
       const coords = ctx.get(editorViewCtx).coordsAtPos(trigger.from);
       const box = root.current?.getBoundingClientRect();
@@ -538,15 +1129,82 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   }
 
   return (
-    <div className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}>
-      <div ref={handle} className="wiki-editor__grip" aria-hidden="true">
-        <Icon icon={GripVertical} />
+    <div
+      ref={containerRef}
+      className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}
+    >
+      <div ref={handle} className="wiki-editor__handle" hidden={!props.editable}>
+        {props.editable && (
+          <>
+            <button
+              ref={addButtonRef}
+              type="button"
+              className="wiki-editor__add"
+              aria-label={t("block.add")}
+              title={t("block.add")}
+              draggable={false}
+              onClick={handleAddBlock}
+            >
+              <Icon icon={Plus} />
+            </button>
+            <button
+              ref={gripButtonRef}
+              type="button"
+              className="wiki-editor__grip"
+              aria-label={t("block.menu")}
+              title={t("block.menu")}
+              aria-haspopup="menu"
+              aria-expanded={blockMenu !== null}
+              onClick={handleGripClick}
+            >
+              <Icon icon={GripVertical} />
+            </button>
+          </>
+        )}
       </div>
       <div ref={root} className="wiki-editor__root" />
       {props.proposed.changes.map(({ key }) =>
         createPortal(props.renderChange(key, edited.includes(key)), frame(key), key),
       )}
-      {at !== null && (
+      {showBubble && selectionUi !== null && (
+        <BubbleMenu
+          editable={props.editable}
+          selection={selectionUi.format}
+          anchorRect={selectionUi.rect}
+          containerRef={containerRef}
+          bubbleRef={bubbleRef}
+          canComment={selectionUi.picked !== null && props.onComment !== undefined}
+          onToggleMark={handleToggleMark}
+          onApplyLink={handleApplyLink}
+          onRemoveLink={handleRemoveLink}
+          onTurnInto={handleBubbleTurnInto}
+          onComment={
+            selectionUi.picked !== null && props.onComment !== undefined
+              ? () => {
+                  const picked = selectionUi.picked;
+                  if (picked === null) return;
+                  setDismissedSelection({ from: selectionUi.format.from, to: selectionUi.format.to });
+                  latest.current.onComment?.(picked);
+                }
+              : undefined
+          }
+          onDismiss={dismissBubble}
+        />
+      )}
+      {props.editable && blockMenu !== null && (
+        <BlockMenu
+          target={blockMenu.target}
+          anchor={blockMenu.anchor}
+          containerRef={containerRef}
+          menuRef={blockMenuRef}
+          onTurnInto={runBlockTurnInto}
+          onDuplicate={runBlockDuplicate}
+          onMove={runBlockMove}
+          onDelete={runBlockDelete}
+          onClose={closeBlockMenu}
+        />
+      )}
+      {props.editable && at !== null && (
         <div
           className="wiki-menu"
           role="listbox"
