@@ -347,8 +347,8 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
       const expected = [
         ["antigravity", "not_allowed"],
         ["acp", "not_allowed"],
-        ["opencode", "unsupported"],
-        ["cursor", "unsupported"],
+        ["opencode", "not_allowed"],
+        ["cursor", "not_allowed"],
         ["cline", "unsupported"],
         ["copilot", "unsupported"],
         ["hermes", "unsupported"],

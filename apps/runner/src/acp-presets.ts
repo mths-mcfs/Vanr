@@ -1,7 +1,7 @@
 // Declarative registry of ACP harness presets for the runner.
 // Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
 // blocked/reserved environment variables, and clean login/configuration detection.
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
 import { DOMAIN_RE, type RunnerTool } from "@vanr/engine/runner-protocol";
@@ -101,6 +101,128 @@ function versionOf(run: CliRun, bin: string, timeoutMs?: number): string | null 
   return firstLine(r.stdout);
 }
 
+function extractCursorVersion(stdout: string): string | null {
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /^tip:/i.test(trimmed)) continue;
+    return trimmed.slice(0, 80);
+  }
+  return firstLine(stdout);
+}
+
+const CURSOR_PATH_SEGMENT_RE = /^\.?cursor([._-].*)?$/i;
+
+function isCursorInstallPath(candidate: string): boolean {
+  const paths = [candidate];
+  try {
+    const real = realpathSync(candidate);
+    if (real !== candidate) paths.push(real);
+  } catch {
+    // ignore unresolvable realpath; check candidate path only
+  }
+  return paths.some((p) => p.split(/[\\/]+/).some((seg) => CURSOR_PATH_SEGMENT_RE.test(seg)));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractCredentialMode(entry: Record<string, unknown>): string | null {
+  for (const key of ["method", "authMethod", "auth_method", "authType", "auth_type", "type", "kind"]) {
+    const val = entry[key];
+    if (typeof val !== "string") continue;
+    const normalized = val.trim().toLowerCase();
+    if (!normalized || normalized === "credential") continue;
+    return normalized;
+  }
+  return null;
+}
+
+/**
+ * Strictly classifies stdout from `opencode auth list --format json --standalone`.
+ * OpenCode exits 0 with `[]` when no credentials exist; only OAuth/subscription entries count as `"subscription"`.
+ */
+export function classifyOpencodeAuthList(rawStdout: string): "subscription" | "api_key" | "none" {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return "none";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return "none";
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return "none";
+
+  let hasOAuth = false;
+  let hasApiKey = false;
+  for (const item of parsed) {
+    if (!isPlainRecord(item)) continue;
+    const records: Record<string, unknown>[] = Array.isArray(item.connections)
+      ? item.connections.filter(isPlainRecord)
+      : [item];
+    for (const rec of records) {
+      const mode = extractCredentialMode(rec);
+      if (mode === "oauth" || mode === "subscription") {
+        hasOAuth = true;
+      } else if (
+        mode === "api" ||
+        mode === "api_key" ||
+        mode === "api-key" ||
+        mode === "key" ||
+        mode === "wellknown" ||
+        mode === "well-known" ||
+        mode === "env"
+      ) {
+        hasApiKey = true;
+      }
+    }
+  }
+  if (hasOAuth) return "subscription";
+  if (hasApiKey) return "api_key";
+  return "none";
+}
+
+function parseCursorStatus(r: { status: number | null; stdout: string; stderr?: string; error?: Error }): {
+  recognized: boolean;
+  login: "subscription" | "api_key" | "none";
+} {
+  if (r.error) return { recognized: false, login: "none" };
+  const combined = `${r.stdout}\n${r.stderr ?? ""}`.trim();
+  const jsonStart = r.stdout.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(r.stdout.slice(jsonStart).trim()) as unknown;
+      if (isPlainRecord(parsed)) {
+        const hasAuthShape =
+          typeof parsed.isAuthenticated === "boolean" ||
+          parsed.status === "authenticated" ||
+          parsed.status === "unauthenticated";
+        if (hasAuthShape) {
+          const mode = extractCredentialMode(parsed);
+          if (mode === "api_key" || mode === "api-key" || mode === "api" || mode === "key") {
+            return { recognized: true, login: "api_key" };
+          }
+          if (parsed.isAuthenticated === true || parsed.status === "authenticated") {
+            return { recognized: true, login: "subscription" };
+          }
+          return { recognized: true, login: "none" };
+        }
+      }
+    } catch {
+      // fall through to text parsing
+    }
+  }
+
+  if (/api[\s_-]?key/i.test(combined)) return { recognized: true, login: "api_key" };
+  if (/not (logged|signed) in|unauthenticated|logged out/i.test(combined)) {
+    return { recognized: true, login: "none" };
+  }
+  if (r.status === 0 && /(logged in|signed in|authenticated)/i.test(combined)) {
+    return { recognized: true, login: "subscription" };
+  }
+  return { recognized: /cursor/i.test(combined), login: "none" };
+}
+
 const antigravityPreset: AcpPreset = {
   executor: "antigravity",
   name: "Antigravity",
@@ -165,7 +287,104 @@ const genericAcpPreset: AcpPreset = {
   },
 };
 
-export const ACP_PRESETS: readonly AcpPreset[] = [antigravityPreset, genericAcpPreset];
+const opencodePreset: AcpPreset = {
+  executor: "opencode",
+  name: "OpenCode",
+  tool: "opencode",
+  authMode: "subscription",
+  defaultBin: "opencode",
+  blockedEnv: [
+    "OPENCODE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+  ],
+  reservedEnv: [
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+  ],
+  resolveBin: (ctx) => {
+    const explicit = ctx.bins?.opencode?.trim();
+    if (explicit) return explicit;
+    return resolveExecutable("opencode", ctx.env, ctx.which);
+  },
+  acpArgs: () => ["acp"],
+  domains: () => [...CLI_DOMAINS.opencode],
+  detect: ({ bin, run, env }) => {
+    const version = versionOf(run, bin);
+    if (!version) return null;
+    const auth = run(bin, ["auth", "list", "--format", "json", "--standalone"], { timeoutMs: 8000 });
+    const classified = !auth.error && auth.status === 0 ? classifyOpencodeAuthList(auth.stdout) : "none";
+    if (classified === "subscription") return { version, login: "subscription", plan: null };
+    if (classified === "api_key") return { version, login: "api_key", plan: null };
+    if (env.OPENCODE_API_KEY?.trim()) return { version, login: "api_key", plan: null };
+    return { version, login: "none", plan: null };
+  },
+};
+
+const cursorPreset: AcpPreset = {
+  executor: "cursor",
+  name: "Cursor",
+  tool: "cursor",
+  authMode: "subscription",
+  defaultBin: "cursor-agent",
+  blockedEnv: ["CURSOR_API_KEY", "CURSOR_API_KEY_FILE", "CURSOR_API_ENDPOINT", "GROK_BUILD_API_KEY"],
+  reservedEnv: [
+    "CURSOR_AUTH_TOKEN",
+    "CURSOR_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+  ],
+  resolveBin: (ctx) => {
+    const explicit = ctx.bins?.cursor?.trim();
+    if (explicit) return explicit;
+    const primary = resolveExecutable("cursor-agent", ctx.env, ctx.which);
+    if (primary) return primary;
+    const fallback = resolveExecutable("agent", ctx.env, ctx.which);
+    return fallback && isCursorInstallPath(fallback) ? fallback : null;
+  },
+  acpArgs: () => ["acp"],
+  domains: () => [...CLI_DOMAINS.cursor],
+  detect: ({ bin, run, env }) => {
+    const versionRun = run(bin, ["--version"]);
+    if (versionRun.error || versionRun.status !== 0) return null;
+    const version = extractCursorVersion(versionRun.stdout);
+    if (!version) return null;
+
+    const versionRaw = `${versionRun.stdout}\n${versionRun.stderr ?? ""}`;
+    if (!/cursor/i.test(versionRaw)) {
+      const help = run(bin, ["--help"], { timeoutMs: 4000 });
+      const helpText = `${help.stdout}\n${help.stderr ?? ""}`;
+      if (help.error || !/cursor/i.test(helpText)) return null;
+    }
+
+    if (env.CURSOR_API_KEY?.trim() || env.CURSOR_API_KEY_FILE?.trim() || env.GROK_BUILD_API_KEY?.trim()) {
+      return { version, login: "api_key", plan: null };
+    }
+
+    const status = run(bin, ["status"], { timeoutMs: 4000 });
+    return { version, login: parseCursorStatus(status).login, plan: null };
+  },
+};
+
+export const ACP_PRESETS: readonly AcpPreset[] = [
+  antigravityPreset,
+  genericAcpPreset,
+  opencodePreset,
+  cursorPreset,
+];
 
 const PRESETS_BY_EXECUTOR = new Map<string, AcpPreset>(ACP_PRESETS.map((p) => [p.executor, p]));
 

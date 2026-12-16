@@ -308,6 +308,8 @@ export class RunnerClient {
       codex: opts.bins?.codex ?? which("codex") ?? "codex",
       ...(opts.bins?.antigravity ? { antigravity: opts.bins.antigravity } : {}),
       ...(opts.bins?.acp ? { acp: opts.bins.acp } : {}),
+      ...(opts.bins?.opencode ? { opencode: opts.bins.opencode } : {}),
+      ...(opts.bins?.cursor ? { cursor: opts.bins.cursor } : {}),
     };
     this.executors = opts.executors ?? null;
     const chrome = opts.browser === undefined ? findChrome() : null;
@@ -370,6 +372,20 @@ export class RunnerClient {
       ...(which("codex") ? (["codex"] as const) : []),
       ...detectAcpExecutors({ bins: this.opts.bins, acp: this.config.acp }),
     ];
+  }
+
+  /**
+   * Executors announced in `hello.executors`: keeps explicit test overrides, and otherwise omits ACP
+   * executors whose binary failed product-identity detection (`cli[executor]` is absent).
+   */
+  private announcedExecutors(cli: CliStates, known: boolean): HarnessExecutor[] {
+    if (this.executors) return this.executors;
+    const candidates = this.currentExecutors();
+    if (!known) return candidates;
+    return candidates.filter((executor) => {
+      if (executor === "claude_code" || executor === "codex") return true;
+      return cli[executor] !== undefined;
+    });
   }
 
   private async openSandbox(): Promise<void> {
@@ -585,7 +601,7 @@ export class RunnerClient {
         paused: this.config.paused,
         access: this.config.access,
         browser: !!this.browser,
-        executors: this.currentExecutors(),
+        executors: this.announcedExecutors(cli, known),
         cli,
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
