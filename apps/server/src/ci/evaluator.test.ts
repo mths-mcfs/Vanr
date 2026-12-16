@@ -717,17 +717,20 @@ for (const target of targets) {
     let db: Db;
     const by = { type: "person" as const, id: "u_ana" };
     let pages = 0;
-    const page = (values: Partial<typeof schema.knowledgePages.$inferInsert> & { id: string }) =>
-      db.insert(schema.knowledgePages).values({
+    const page = (values: Partial<typeof schema.knowledgePages.$inferInsert> & { id: string }) => {
+      const docStatus = values.docStatus ?? "official";
+      return db.insert(schema.knowledgePages).values({
         workspaceId: "w1",
         slug: `p-${++pages}`,
         title: values.id,
         body: `Body of ${values.id}`,
         updatedBy: by,
         docKind: "policy",
-        docStatus: "official",
+        docStatus,
+        officialVersion: docStatus === "official" ? (values.version ?? 1) : null,
         ...values,
       });
+    };
     const base = async (id: string, sectorId: string | null, floor: number, workspaceId = "w1") => {
       await db.insert(schema.dbDatabases).values({ id, workspaceId, title: id, sectorId, createdBy: by });
       await db.insert(schema.dbTables).values({

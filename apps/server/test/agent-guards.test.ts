@@ -196,6 +196,7 @@ const OTHER_FAMILIES: Record<string, string> = {
   storage: "the workspace's storage",
   threads: "threads",
   wiki: "the wiki",
+  "work-tags": "structured tags for workspace and project tasks; no agent state",
 };
 
 /** A write outside the agent families that still names an agent or something an agent owns. */

@@ -16,18 +16,41 @@ type Host = FilesHost & {
   /** Whether the person reads the channel, which must be one of this workspace. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   isMember: (workspaceId: string, userId: string) => boolean;
-  /** Makes an issue as the person, in the channel given; its id and number, or the error answer. */
+  /** Makes an issue as the person, in the channel/project given; its id and number, or the error answer. */
   createIssue: (
     workspaceId: string,
     userId: string,
-    issue: { title: string; description: string; channelId: string | null },
+    issue: {
+      title: string;
+      description: string;
+      channelId: string | null;
+      projectId?: string | null;
+      parentId?: string | null;
+    },
   ) => { id: string; number: number; title: string } | FilesReply;
-  /** An issue the person sees, with the channel it lives in and whether that channel is public. */
+  /** An issue the person sees, with its channel, project scope, and audience. */
   issue: (
     workspaceId: string,
     userId: string,
     issueId: string,
-  ) => { number: number; channelId: string | null; publicChannel: boolean } | undefined;
+  ) =>
+    | {
+        id: string;
+        number: number;
+        channelId: string | null;
+        publicChannel: boolean;
+        projectId: string | null;
+        projectRestricted: boolean;
+        projectAudience: "workspace" | string[];
+      }
+    | undefined;
+  /** Whether an issue exists in the workspace regardless of caller visibility, for S21 scope checks. */
+  issueExists?: (workspaceId: string, issueId: string) => boolean;
+  /** Channel visibility and member ids, for validating restricted-project debate channels. */
+  channelInfo?: (
+    workspaceId: string,
+    channelId: string,
+  ) => { isPublic: boolean; memberIds: string[] } | undefined;
 };
 /** As kept: the real author of every post, and each agent's letter, which show only once revealed. */
 export type StoredDebate = T.DebateDetail & {
@@ -36,6 +59,7 @@ export type StoredDebate = T.DebateDetail & {
   letters: Record<string, string>;
   /** Positions given in the open round: sealed (counted, never sent) until the round closes. */
   sealed: T.DebatePost[];
+  sourceIssueId?: string | null;
 };
 const LETTERS = "ABCDEFGH";
 /** While the debate hasn't closed, an agent shows only by its letter (the server's `isAnonymous`). */
@@ -340,7 +364,8 @@ export class FakeDebates {
   /** A debate as the server would keep it, with the defaults of a fresh one. */
   make(
     workspaceId: string,
-    fields: Partial<T.DebateDetail> & Pick<T.DebateDetail, "id" | "title">,
+    fields: Partial<T.DebateDetail> &
+      Pick<T.DebateDetail, "id" | "title"> & { sourceIssueId?: string | null },
   ): StoredDebate {
     const at = this.host.now().toISOString();
     const agentIds = fields.agentIds ?? [];
@@ -487,12 +512,13 @@ export class FakeDebates {
   }
 
   /** The list's shape: what `toDebate` sends, without the detail's fields. */
-  summary(row: StoredDebate): T.Debate {
+  summary(row: StoredDebate, scope?: Scope): T.Debate {
     const {
       workspaceId: _workspace,
       spent: _spent,
       letters,
       sealed: _sealedPosts,
+      sourceIssueId,
       issues: _issues,
       posts: _posts,
       sealedCount: _sealed,
@@ -511,7 +537,19 @@ export class FakeDebates {
     const stallInfo = (
       stall === null ? null : { ...stall, pseudonym: stall.pseudonym ?? null }
     ) as T.Debate["stallInfo"];
-    return { ...debate, stallInfo, anonymous: blind, pseudonyms: blind ? null : letters };
+    // S21: strip `origin.issueSeq` when the referenced source issue is invisible (or missing) for `scope`.
+    let origin = debate.origin;
+    if (
+      scope !== undefined &&
+      origin?.kind === "issue" &&
+      sourceIssueId !== undefined &&
+      sourceIssueId !== null &&
+      this.host.issue(scope.workspaceId, scope.user.id, sourceIssueId) === undefined
+    ) {
+      const { issueSeq: _hiddenSeq, ...restOrigin } = origin;
+      origin = restOrigin;
+    }
+    return { ...debate, origin, stallInfo, anonymous: blind, pseudonyms: blind ? null : letters };
   }
 
   /**
@@ -526,7 +564,7 @@ export class FakeDebates {
         : post,
     );
     return {
-      ...this.summary(row),
+      ...this.summary(row, scope),
       posts,
       issues: row.issues,
       sealedCount: row.sealedCount,
@@ -806,13 +844,34 @@ export class FakeDebates {
           if ([...(text(item.owner) ?? "")].length > 100) return invalid("An owner of up to 100 characters");
           if ([...(text(item.step) ?? "")].length > 500) return invalid("A step of up to 500 characters");
         }
-        // The issues live where the debate lives.
+        // The issues live where the debate lives and inherit the origin issue's project/compatible parent.
+        // S21: if the origin issue still exists in the workspace but is inaccessible to the actor, refuse with 403.
+        const originIssue =
+          row.sourceIssueId !== undefined && row.sourceIssueId !== null
+            ? this.host.issue(scope.workspaceId, scope.user.id, row.sourceIssueId)
+            : undefined;
+        if (
+          row.sourceIssueId !== undefined &&
+          row.sourceIssueId !== null &&
+          originIssue === undefined &&
+          this.host.issueExists?.(scope.workspaceId, row.sourceIssueId)
+        ) {
+          return fail(403, "forbidden", "You don't have access to the source task's scope");
+        }
+        const targetChannelId = row.channelId ?? originIssue?.channelId ?? null;
+        const targetProjectId = originIssue?.projectId ?? null;
+        const targetParentId =
+          originIssue !== undefined && (targetChannelId ?? null) === (originIssue.channelId ?? null)
+            ? originIssue.id
+            : null;
         const issues: { id: string; number: number; title: string }[] = [];
         for (const item of items) {
           const made = this.host.createIssue(scope.workspaceId, scope.user.id, {
             title: (text(item.title) ?? "").trim(),
             description: [text(item.description), text(item.step)].filter(Boolean).join("\n\n"),
-            channelId: row.channelId,
+            channelId: targetChannelId,
+            projectId: targetProjectId,
+            parentId: targetParentId,
           });
           if ("status" in made) return made;
           issues.push(made);
@@ -851,7 +910,7 @@ export class FakeDebates {
         reply(200, {
           debates: visible(scope)
             .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-            .map((row) => this.summary(row)),
+            .map((row) => this.summary(row, scope)),
         }),
       ),
       getDebate: within((scope, params) => {
@@ -969,6 +1028,30 @@ export class FakeDebates {
         const issueChannel = issue?.channelId != null && !issue.publicChannel ? issue.channelId : null;
         if (issueChannel !== null && channelId !== null && channelId !== issueChannel)
           return fail(400, "debate.issue_channel", "Debate this issue in the channel it belongs to");
+        const resolvedChannelId = issueChannel ?? channelId;
+        if (issue?.projectRestricted) {
+          if (resolvedChannelId === null) {
+            return fail(
+              403,
+              "debate.issue_scope",
+              "Tasks in a restricted project can only be debated in a private channel shared within the project",
+            );
+          }
+          const ch = this.host.channelInfo?.(scope.workspaceId, resolvedChannelId);
+          if (!ch || ch.isPublic) {
+            return fail(
+              403,
+              "debate.issue_scope",
+              "Tasks in a restricted project can only be debated in a private channel shared within the project",
+            );
+          }
+          if (issue.projectAudience !== "workspace") {
+            const allowed = new Set(issue.projectAudience);
+            if (ch.memberIds.some((uid) => !allowed.has(uid))) {
+              return fail(403, "debate.issue_scope", "Channel includes members outside this task's project");
+            }
+          }
+        }
         const deadline = typeof params.deadline === "string" ? params.deadline : null;
         if (deadline !== null && Date.parse(deadline) <= this.host.now().getTime())
           return fail(400, "debate.deadline_past", "The deadline must be in the future");
@@ -999,8 +1082,9 @@ export class FakeDebates {
           deadline,
           options: options ?? [],
           spendCapPercent: typeof cap === "number" ? cap : null,
-          channelId: issueChannel ?? channelId,
+          channelId: resolvedChannelId,
           origin: issue === undefined ? { kind: "manual" } : { kind: "issue", issueSeq: issue.number },
+          sourceIssueId: issue?.id ?? null,
           createdBy: { type: "person", id: scope.user.id },
           requesterUserId: scope.user.id,
           engagedAgentIds: [...agentIds, ...sectorIds],

@@ -2,7 +2,7 @@
 // added (with a relation and a rollup shown from another base), a board grouped by status, a row's
 // panel and page, and a change made elsewhere showing up without a reload.
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { writeFormula } from "../../../../test/formula.ts";
@@ -616,5 +616,649 @@ describe("a base, at the edges", () => {
     await app.user.click(within(drawer).getByRole("switch", { name: "Status: Doing" }));
     held.release();
     await waitFor(() => expect(tasks.views[0]?.config.quickFilters).toHaveLength(2));
+  });
+});
+
+describe("row dirty state and exit guards", () => {
+  test("Open as a page auto-saves unsaved text before navigating", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = await within(panel).findByRole("textbox", { name: "Page text" });
+    await app.user.type(body, "Unsaved note");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}/rows/${wash?.id}`);
+    expect(tasks.rows[0]?.body).toBe("Unsaved note");
+    expect(((await screen.findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement).value).toBe(
+      "Unsaved note",
+    );
+  });
+
+  test("Open as a page aborts navigation on server error, keeps text and error visible, and retries cleanly", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Keep me on error");
+    server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`);
+    expect(body.value).toBe("Keep me on error");
+    expect(tasks.rows[0]?.body).toBe("");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}/rows/${wash?.id}`);
+    expect(tasks.rows[0]?.body).toBe("Keep me on error");
+  });
+
+  test("409 conflict on Open as a page aborts navigation, preserves draft across refetch, and keeps origin version", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Ana draft");
+    // Jonas saves a newer version on the server while Ana's draft is based on version 1.
+    if (wash) {
+      wash.body = "Jonas version";
+      wash.version += 1;
+    }
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    const alert = await within(panel).findByRole("alert");
+    expect(alert.textContent).toContain("Someone changed this row first.");
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`);
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({
+        predicate: (query) => query.queryKey.includes("getBaseRow"),
+      });
+    });
+    expect(body.value).toBe("Ana draft");
+    expect(wash?.body).toBe("Jonas version");
+    // Retrying blindly still sends origin version 1 and refuses to silently overwrite Jonas's version 2.
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(2),
+    );
+    expect(wash?.body).toBe("Jonas version");
+    expect(body.value).toBe("Ana draft");
+    // S1: editing another property after 409 updates the server to v3, yet the draft keeps origin v1.
+    await app.user.selectOptions(within(panel).getByRole("combobox", { name: "Status of Wash" }), "Doing");
+    await waitFor(() => expect(wash?.version).toBe(3));
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(4),
+    );
+    expect(wash?.body).toBe("Jonas version");
+    expect(body.value).toBe("Ana draft");
+    expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`);
+  });
+
+  test("failed title blur followed by body save preserves unsaved title and consolidates on flush", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const title = (await within(panel).findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.clear(title);
+    await app.user.type(title, "Wash soon");
+    await app.user.click(body);
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    expect(title.value).toBe("Wash soon");
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash");
+
+    await app.user.type(body, "Cold cycle");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    await waitFor(() => expect(wash?.body).toBe("Cold cycle"));
+    // Refetch after body save must not overwrite the failed title draft.
+    expect(title.value).toBe("Wash soon");
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash");
+
+    // Closing still guards because the title is unsaved; Save and continue flushes it.
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    const dialog = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(dialog).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash soon");
+    expect(wash?.body).toBe("Cold cycle");
+  });
+
+  test("failed title blur plus unsaved body consolidates into one save on Open as a page", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const title = (await within(panel).findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.clear(title);
+    await app.user.type(title, "Wash gently");
+    await app.user.click(body);
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    await app.user.type(body, "Delicate soap");
+    const callsBefore = server.calls.filter((call) => call.method === "updateBaseRow").length;
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(callsBefore + 1);
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash gently");
+    expect(wash?.body).toBe("Delicate soap");
+  });
+
+  test("double-clicking Open as a page and typing during flush sends no duplicate save and keeps late edits", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "First");
+    const held = server.hold("updateBaseRow");
+    const fullLink = within(panel).getByRole("link", { name: /Open as a page/ });
+    await app.user.click(fullLink);
+    await app.user.click(fullLink);
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(1);
+    // Typing while the flush request is in flight is flushed too before navigating.
+    await app.user.type(body, " + second");
+    held.release();
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(wash?.body).toBe("First + second");
+    expect(((await screen.findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement).value).toBe(
+      "First + second",
+    );
+  });
+
+  test("Close, Escape, backdrop click, and switching ?row= show the 3-action dialog and preserve state on cancel", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const rowUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`;
+    const app = await renderApp({ path: rowUrl, signedInAs: "usr_ana", server });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Draft note");
+
+    // 1. Close button -> Continue editing keeps URL, row, and text intact.
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    expect(within(guard).getByRole("button", { name: "Save and continue" })).toBeDefined();
+    expect(within(guard).getByRole("button", { name: "Discard changes" })).toBeDefined();
+    expect(within(guard).getByRole("button", { name: "Continue editing" })).toBeDefined();
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Save your changes?" }) === null).toBe(true),
+    );
+    expect(app.address()).toBe(rowUrl);
+    expect(body.value).toBe("Draft note");
+
+    // 2. Escape key -> Continue editing keeps URL, row, and text intact.
+    body.focus();
+    await app.user.keyboard("{Escape}");
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Save your changes?" }) === null).toBe(true),
+    );
+    expect(app.address()).toBe(rowUrl);
+    expect(body.value).toBe("Draft note");
+
+    // 3. Backdrop click (outside Drawer) -> Continue editing keeps URL, row, and text intact.
+    const overlay = document.querySelector(".vr-dialog__overlay") as HTMLElement | null;
+    expect(overlay).not.toBeNull();
+    if (overlay) {
+      await act(async () => {
+        fireEvent.pointerDown(overlay, { button: 0, ctrlKey: false });
+        fireEvent.click(overlay);
+      });
+    }
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Save your changes?" }) === null).toBe(true),
+    );
+    expect(app.address()).toBe(rowUrl);
+    expect(body.value).toBe("Draft note");
+
+    // 4. Switching ?row= with drawer open -> Continue editing stays on Wash; Discard switches to Dry.
+    void app.runtime.router.navigate({
+      to: `${W}/bases/${tasks.id}`,
+      search: { view: tasks.views[0]?.id, row: dry?.id },
+    });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Save your changes?" }) === null).toBe(true),
+    );
+    expect(app.address()).toBe(rowUrl);
+    expect(body.value).toBe("Draft note");
+
+    void app.runtime.router.navigate({
+      to: `${W}/bases/${tasks.id}`,
+      search: { view: tasks.views[0]?.id, row: dry?.id },
+    });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() =>
+      expect(app.address()).toBe(`${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${dry?.id}`),
+    );
+    expect(wash?.body).toBe("");
+  });
+
+  test("RowScreen guards Back to base, browser Back/Forward blocker, and beforeunload", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const pageUrl = `${W}/bases/${tasks.id}/rows/${wash?.id}`;
+    const app = await renderApp({ path: pageUrl, signedInAs: "usr_ana", server });
+    const body = (await screen.findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+
+    // Clean state does not block beforeunload.
+    const cleanUnload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(cleanUnload);
+    expect(cleanUnload.defaultPrevented).toBe(false);
+
+    await app.user.type(body, "Full page draft");
+
+    // Dirty state blocks beforeunload.
+    const dirtyUnload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(dirtyUnload);
+    expect(dirtyUnload.defaultPrevented).toBe(true);
+
+    // Registered router blocker blocks browser BACK transitions and resolves cleanly on cancel.
+    const blockers = app.runtime.router.history._getBlockers();
+    expect(blockers.length).toBeGreaterThan(0);
+    const backBlocked = blockers[0]?.blockerFn({
+      currentLocation: app.runtime.router.history.location,
+      nextLocation: {
+        href: `${W}/bases/${tasks.id}`,
+        pathname: `${W}/bases/${tasks.id}`,
+        search: "",
+        hash: "",
+        state: app.runtime.router.history.location.state,
+      },
+      action: "BACK",
+    });
+    let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    expect(await backBlocked).toBe(true);
+    expect(app.address()).toBe(pageUrl);
+    expect(body.value).toBe("Full page draft");
+
+    // Link back to base -> Save and continue aborts on failure, keeping draft and error visible.
+    server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(screen.getByRole("link", { name: /Back to Tasks/ }));
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Save your changes?" }) === null).toBe(true),
+    );
+    expect(await within(screen.getByRole("main")).findByRole("alert")).toBeDefined();
+    expect(app.address()).toBe(pageUrl);
+    expect(body.value).toBe("Full page draft");
+
+    // Retry Back to base -> Save and continue persists and navigates.
+    await app.user.click(screen.getByRole("link", { name: /Back to Tasks/ }));
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Save and continue" }));
+    await screen.findByRole("table", { name: "Grid" });
+    expect(wash?.body).toBe("Full page draft");
+    expect(app.address()).toStartWith(`${W}/bases/${tasks.id}`);
+  });
+
+  test("S2: focused title does not save on exit blur or Escape before dialog choice, still saves on Enter", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const rowUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`;
+    const app = await renderApp({ path: rowUrl, signedInAs: "usr_ana", server });
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    let title = (await within(panel).findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+    // Escape while title is focused opens the dialog without saving; Discard leaves server title untouched.
+    await app.user.clear(title);
+    await app.user.type(title, "Discard me");
+    await app.user.keyboard("{Escape}");
+    const guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(0);
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(0);
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash");
+
+    // Enter still saves title; editing body then title and clicking Open as a page sends one atomic PATCH.
+    await app.user.click(await screen.findByRole("button", { name: "Open Wash" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    title = (await within(panel).findByRole("textbox", { name: "Title" })) as HTMLInputElement;
+    await app.user.clear(title);
+    await app.user.type(title, "Wash enter{Enter}");
+    await waitFor(() => expect(wash?.props[tasks.table.titlePropId]).toBe("Wash enter"));
+
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Atomic body");
+    await app.user.clear(title);
+    await app.user.type(title, "Wash atomic");
+    const callsBefore = server.calls.filter((call) => call.method === "updateBaseRow").length;
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(callsBefore + 1);
+    expect(wash?.props[tasks.table.titlePropId]).toBe("Wash atomic");
+    expect(wash?.body).toBe("Atomic body");
+  });
+
+  test("S3 & S4: transient getBase/getBaseRow 500 keeps editor, draft, and exit dialog mounted", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const rowUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`;
+    const app = await renderApp({ path: rowUrl, signedInAs: "usr_ana", server });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Survive refetch");
+
+    // S3: transient getBase 500 during background refetch keeps drawer and draft mounted.
+    server.force("getBase", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({
+        predicate: (query) => query.queryKey.includes("getBase"),
+      });
+    });
+    expect(body.value).toBe("Survive refetch");
+
+    // S4: updateBaseRow 500 + getBaseRow 500 keeps draft, shows alert, and Close still opens the dialog.
+    server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
+    server.force("getBaseRow", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    expect(body.value).toBe("Survive refetch");
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    const guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
+  });
+
+  test("S5 & S8: blocking or cancelling suspends extra flush writes while Save and continue resumes them", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const gridUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+    const rowUrl = `${gridUrl}&row=${wash?.id}`;
+    const app = await renderApp({ path: rowUrl, signedInAs: "usr_ana", server });
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    let body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+
+    // S8b: Continue editing cancels follow-up writes; typing C before A resolves leaves C unsaved and guarded.
+    await app.user.type(body, "A");
+    let held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+    await app.user.type(body, "C");
+    held.release();
+    await waitFor(() => expect(wash?.body).toBe("A"));
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(1);
+    expect(body.value).toBe("AC");
+    expect(app.address()).toBe(rowUrl);
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Continue editing" }));
+
+    // S8a: releasing A while dialog is open does not send B; Discard exits leaving only the in-flight write.
+    held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await app.user.type(body, "B");
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    held.release();
+    await waitFor(() => expect(wash?.body).toBe("AC"));
+    expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(2);
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect(wash?.body).toBe("AC");
+
+    // S5: Save and continue during in-flight Open as a page awaits A, sends D, and lands on the grid.
+    await app.user.click(await screen.findByRole("button", { name: "Open Wash" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "!");
+    held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await app.user.type(body, "D");
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Save and continue" }));
+    held.release();
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect(wash?.body).toBe("AC!D");
+    expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true);
+  });
+
+  test("S7: chained local property/title edits advance draft origin version cleanly without self-409", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const baseUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+
+    // S7a: Hours blur queued right before Open as a page (1 -> 2 -> 3).
+    const app = await renderApp({ path: `${baseUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    let body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Hours note");
+    const hours = within(panel).getByRole("textbox", { name: "Hours of Wash" });
+    await app.user.clear(hours);
+    await app.user.type(hours, "5");
+    let held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    held.release();
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(wash?.props.hours).toBe(5);
+    expect(wash?.body).toBe("Hours note");
+
+    // S7b + S7c on Dry: queued Doing + To do (1 -> 2 -> 3), then Title Enter + Save text (3 -> 4 -> 5).
+    await app.user.click(screen.getByRole("link", { name: /Back to Tasks/ }));
+    await app.user.click(await screen.findByRole("button", { name: "Open Dry" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
+    await app.user.type(body, "Dry note");
+    const status = within(panel).getByRole("combobox", { name: "Status of Dry" });
+    held = server.hold("updateBaseRow");
+    await app.user.selectOptions(status, "Doing");
+    await app.user.selectOptions(status, "To do");
+    held.release();
+    await waitFor(() => expect(dry?.version).toBe(3));
+    const title = within(panel).getByRole("textbox", { name: "Title" });
+    await app.user.clear(title);
+    held = server.hold("updateBaseRow");
+    await app.user.type(title, "Dry soon{Enter}");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    held.release();
+    await waitFor(() => expect(dry?.body).toBe("Dry note"));
+    expect(dry?.props[tasks.table.titlePropId]).toBe("Dry soon");
+    expect(dry?.version).toBe(5);
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect(dry?.props.status).toBe("todo");
+    expect(dry?.body).toBe("Dry note");
+  });
+
+  test("S7 (grid -> drawer): held grid Status save chains into Save text and Open as a page with parentVersion 2", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const versions = (rowId?: string) =>
+      server.calls
+        .filter((c) => c.method === "updateBaseRow" && c.params.rowId === rowId)
+        .map((c) => c.params.parentVersion);
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const grid = await screen.findByRole("table", { name: "Grid" });
+
+    let held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(grid).getByRole("combobox", { name: "Status of Wash" }), "Doing");
+    await app.user.click(within(grid).getByRole("button", { name: "Open Wash" }));
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Grid note");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    held.release();
+    await waitFor(() => expect(wash?.body).toBe("Grid note"));
+    expect([wash?.props.status, wash?.version, within(panel).queryByRole("alert")]).toEqual([
+      "doing",
+      3,
+      null,
+    ]);
+    expect(versions(wash?.id)).toEqual([1, 2]);
+
+    await app.user.click(within(panel).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Row" }) === null).toBe(true));
+    held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(grid).getByRole("combobox", { name: "Status of Dry" }), "Doing");
+    await app.user.click(within(grid).getByRole("button", { name: "Open Dry" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Grid open");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    held.release();
+    await screen.findByRole("link", { name: /Back to Tasks/ });
+    expect([dry?.props.status, dry?.body, dry?.version]).toEqual(["doing", "Grid open", 3]);
+    expect(versions(dry?.id)).toEqual([1, 2]);
+  });
+
+  test("S9a: 409 + held Status + Open as a page + Back + Discard cancels queued note and keeps Jonas v2", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const wash = tasks.rows[0];
+    const gridUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+    const app = await renderApp({ path: `${gridUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "Ana v1");
+    if (wash) {
+      wash.body = "Jonas v2";
+      wash.version += 1;
+    }
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    expect(await within(panel).findByRole("alert")).toBeDefined();
+    await act(() =>
+      app.runtime.queryClient.refetchQueries({ predicate: (q) => q.queryKey.includes("getBaseRow") }),
+    );
+    const held = server.hold("updateBaseRow");
+    await app.user.selectOptions(within(panel).getByRole("combobox", { name: "Status of Wash" }), "Doing");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    const guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    held.release();
+    await waitFor(() => expect(wash?.version).toBe(3));
+    expect([wash?.props.status, wash?.body]).toEqual(["doing", "Jonas v2"]);
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(2);
+  });
+
+  test("S9b: held Hours + Open as a page + Back holds queued note until Discard or Save and continue", async () => {
+    const server = newServer();
+    const { tasks } = ids(server);
+    const [wash, dry] = tasks.rows;
+    const gridUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
+    const app = await renderApp({ path: `${gridUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
+
+    let panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "A");
+    const washHours = within(panel).getByRole("textbox", { name: "Hours of Wash" });
+    await app.user.clear(washHours);
+    await app.user.type(washHours, "5");
+    let held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    held.release();
+    await waitFor(() => expect(wash?.version).toBe(2));
+    expect([wash?.props.hours, wash?.body]).toEqual([5, ""]);
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(1);
+    await app.user.click(within(guard).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect(wash?.body).toBe("");
+    expect(server.calls.filter((c) => c.method === "updateBaseRow")).toHaveLength(1);
+
+    await app.user.click(await screen.findByRole("button", { name: "Open Dry" }));
+    panel = await screen.findByRole("dialog", { name: "Row" });
+    await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), "B");
+    const dryHours = within(panel).getByRole("textbox", { name: "Hours of Dry" });
+    await app.user.clear(dryHours);
+    await app.user.type(dryHours, "7");
+    held = server.hold("updateBaseRow");
+    await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
+    void app.runtime.router.navigate({ to: `${W}/bases/${tasks.id}`, search: { view: tasks.views[0]?.id } });
+    guard = await screen.findByRole("dialog", { name: "Save your changes?" });
+    held.release();
+    await waitFor(() => expect(dry?.version).toBe(2));
+    expect(dry?.body).toBe("");
+    await app.user.click(within(guard).getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(app.address()).toBe(gridUrl));
+    expect([dry?.props.hours, dry?.body, dry?.version]).toEqual([7, "B", 3]);
+    expect(
+      server.calls
+        .filter((c) => c.method === "updateBaseRow" && c.params.rowId === dry?.id)
+        .map((c) => c.params.parentVersion),
+    ).toEqual([1, 2]);
+  });
+
+  test("S11: 64 and 65 consecutive local property edits still allow saving an open v1 note", async () => {
+    for (const edits of [64, 65]) {
+      const server = newServer();
+      const { tasks } = ids(server);
+      const wash = tasks.rows[0];
+      const app = await renderApp({
+        path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+        signedInAs: "usr_ana",
+        server,
+      });
+      const panel = await screen.findByRole("dialog", { name: "Row" });
+      await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), `Note ${edits}`);
+      const status = within(panel).getByRole("combobox", { name: "Status of Wash" });
+      for (let i = 0; i < edits; i++) {
+        fireEvent.change(status, { target: { value: i % 2 === 0 ? "doing" : "todo" } });
+      }
+      await waitFor(() => expect(wash?.version).toBe(edits + 1));
+      await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+      await waitFor(() => expect(wash?.body).toBe(`Note ${edits}`));
+      expect(wash?.version).toBe(edits + 2);
+      expect(within(panel).queryByRole("alert") === null).toBe(true);
+      const bodyCall = server.calls.filter((c) => c.method === "updateBaseRow").at(-1);
+      expect(bodyCall?.params.parentVersion).toBe(edits + 1);
+      app.unmount();
+    }
   });
 });

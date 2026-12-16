@@ -13,6 +13,7 @@ import type {
   WikiPageProvenance,
   WikiPageSummary,
   WikiPolicySpec,
+  WikiPromotionMeta,
   WikiVersion,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -27,7 +28,8 @@ import {
   type LiveProvenanceStep,
   type RevisionSnapshot,
 } from "@vanr/engine/wiki/provenance";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation, pgCode, pgConstraint } from "./db-errors";
@@ -47,6 +49,7 @@ import { logChange } from "./wiki-changes";
 import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./wiki-links";
 
 const {
+  domainEvents,
   files,
   knowledgePages,
   pageRevisions,
@@ -59,6 +62,90 @@ const {
 } = schema;
 export type WikiRow = typeof knowledgePages.$inferSelect;
 export type Author = ActorRef & { actingFor?: string };
+
+/** Whether the page's current tip version is itself official. */
+export const isTipOfficial = (row: Pick<WikiRow, "docStatus">) => row.docStatus === "official";
+
+/** Whether the page has an active official version (either the tip itself, or an earlier pinned version). */
+export const hasActiveOfficial = (row: Pick<WikiRow, "docStatus" | "officialVersion">) =>
+  row.docStatus === "official" || row.officialVersion !== null;
+
+/** Whether the page is governed rather than a plain draft (active official version or archived). */
+export const isGovernedStatus = (row: Pick<WikiRow, "docStatus" | "officialVersion">) =>
+  hasActiveOfficial(row) || row.docStatus === "archived";
+
+/** Alias used by all official readers to LEFT JOIN the pinned official revision in `page_revisions`. */
+export const officialRev = alias(pageRevisions, "official_rev");
+
+/** SQL predicate: the page has an active official version (tip official, or diverged with its pinned revision present). */
+export const hasActiveOfficialSql = () =>
+  or(
+    eq(knowledgePages.docStatus, "official"),
+    and(
+      eq(knowledgePages.docStatus, "draft"),
+      isNotNull(knowledgePages.officialVersion),
+      isNotNull(officialRev.pageId),
+    ),
+  ) as SQL;
+
+/** SQL predicate: the page's tip diverged from its pinned official version (`draft` with `official_version`). */
+export const divergedOfficialSql = () =>
+  and(eq(knowledgePages.docStatus, "draft"), isNotNull(knowledgePages.officialVersion)) as SQL;
+
+/** Effective official version number for a page with an active official version. */
+export const officialVersionExpr = () =>
+  sql<number>`coalesce(${knowledgePages.officialVersion}, ${knowledgePages.version})`;
+
+/** LEFT JOIN condition pairing each page with its pinned official revision. */
+export const officialRevisionJoinOn = () =>
+  and(eq(officialRev.pageId, knowledgePages.id), eq(officialRev.version, officialVersionExpr())) as SQL;
+
+/**
+ * Projected fields of the pinned official version. Falls back to `knowledge_pages` ONLY when the tip itself
+ * is official (`doc_status = 'official'`); when diverged (`draft`), requires the pinned `page_revisions` row
+ * so draft tip content or metadata can never leak as official.
+ */
+export const officialColumns = {
+  version: officialVersionExpr(),
+  title: sql<string>`case when ${officialRev.pageId} is not null then ${officialRev.title} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.title} else null end`,
+  body: sql<string>`case when ${officialRev.pageId} is not null then ${officialRev.body} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.body} else null end`,
+  docKind: sql<WikiDocKind>`case when ${officialRev.docKind} is not null then ${officialRev.docKind} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.docKind} else null end`,
+  sectorId: sql<
+    string | null
+  >`case when ${officialRev.docKind} is not null then ${officialRev.sectorId} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.sectorId} else null end`,
+  policySpec: sql<WikiPolicySpec | null>`case when ${officialRev.docKind} is not null then ${officialRev.policySpec} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.policySpec} else null end`,
+};
+
+export const officialDocKindIs = (kind: WikiDocKind): SQL => sql`${officialColumns.docKind} = ${kind}`;
+export const officialSectorIsNull = (): SQL => sql`${officialColumns.sectorId} is null`;
+export const officialSectorEq = (sectorId: string): SQL => sql`${officialColumns.sectorId} = ${sectorId}`;
+export const officialSectorScope = (sectorId: string): SQL =>
+  or(officialSectorIsNull(), officialSectorEq(sectorId)) as SQL;
+export const officialSectorIn = (sectorIds: readonly string[]): SQL =>
+  sectorIds.length > 0
+    ? (or(
+        officialSectorIsNull(),
+        sql`${officialColumns.sectorId} in (${sql.join(
+          sectorIds.map((id) => sql`${id}`),
+          sql`, `,
+        )})`,
+      ) as SQL)
+    : officialSectorIsNull();
+
+export function parsePolicySpec(raw: unknown): WikiPolicySpec | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as WikiPolicySpec)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === "object" && !Array.isArray(raw) ? (raw as WikiPolicySpec) : null;
+}
 
 export const MAX_BODY = 500_000;
 export const MAX_ICON = 64;
@@ -461,6 +548,7 @@ export function toSummary(
     agentEdits: row.agentEdits,
     docKind: row.docKind,
     docStatus: row.docStatus,
+    officialVersion: row.officialVersion ?? null,
     sectorId: row.sectorId,
     parentId: projection ? (projection.parentId ?? null) : null,
     sortOrder: row.sortOrder ?? null,
@@ -583,6 +671,7 @@ export async function listPageSummaries(
         agentEdits: knowledgePages.agentEdits,
         docKind: knowledgePages.docKind,
         docStatus: knowledgePages.docStatus,
+        officialVersion: knowledgePages.officialVersion,
         sectorId: knowledgePages.sectorId,
         parentId: knowledgePages.parentId,
         sortOrder: knowledgePages.sortOrder,
@@ -652,6 +741,7 @@ export async function listPageSummaries(
       agentEdits: row.agentEdits,
       docKind: row.docKind,
       docStatus: row.docStatus,
+      officialVersion: row.officialVersion ?? null,
       sectorId: row.sectorId,
       parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
       sortOrder: row.sortOrder ?? null,
@@ -670,15 +760,44 @@ export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> 
       author: pageRevisions.author,
       createdAt: pageRevisions.createdAt,
       note: pageRevisions.note,
+      promotionMeta: pageRevisions.promotionMeta,
     })
     .from(pageRevisions)
     .where(eq(pageRevisions.pageId, pageId))
     .orderBy(desc(pageRevisions.version));
+  const overrideByVersion = new Map<number, WikiPromotionMeta>();
+  if (rows.some((r) => r.promotionMeta === null)) {
+    const overrides = await db
+      .select({ payload: domainEvents.payload })
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.type, "wiki.promotion_overridden"),
+          eq(domainEvents.subjectKind, "wiki_page"),
+          eq(domainEvents.subjectId, pageId),
+        ),
+      )
+      .orderBy(desc(domainEvents.occurredAt), desc(domainEvents.id));
+    for (const ev of overrides) {
+      const p = ev.payload;
+      const ver = typeof p.version === "number" ? p.version : Number(p.version);
+      if (!Number.isInteger(ver) || overrideByVersion.has(ver)) continue;
+      overrideByVersion.set(ver, {
+        exception: true,
+        reason: typeof p.reason === "string" ? p.reason : null,
+        brokenLinks: typeof p.brokenLinks === "number" ? p.brokenLinks : 0,
+        contradictions: typeof p.contradictions === "number" ? p.contradictions : 0,
+        uncheckedNeighbors: typeof p.uncheckedNeighbors === "number" ? p.uncheckedNeighbors : 0,
+        testModel: null,
+      });
+    }
+  }
   return rows.map((v) => ({
     version: v.version,
     author: v.author,
     at: v.createdAt.toISOString(),
     note: v.note,
+    promotion: v.promotionMeta ?? overrideByVersion.get(v.version) ?? null,
   }));
 }
 
@@ -1410,6 +1529,8 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   const body = input.body ?? "";
   const icon = checkIcon(input.icon);
   checkCoverShape(input.cover);
+  const docStatus = input.doc?.docStatus ?? "draft";
+  const officialVersion = docStatus === "official" ? 1 : null;
   const [created] = await tx
     .insert(knowledgePages)
     .values({
@@ -1426,7 +1547,8 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
       sourceType: input.sourceType ?? null,
       access,
       docKind: input.doc?.docKind ?? "doc",
-      docStatus: input.doc?.docStatus ?? "draft",
+      docStatus,
+      officialVersion,
       sectorId: input.doc?.sectorId ?? null,
       policySpec: input.doc?.policySpec ?? null,
       parentId: input.parentId ?? null,
@@ -1446,6 +1568,10 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
     title: input.title,
     body,
     props: created.props,
+    docKind: created.docKind,
+    sectorId: created.sectorId,
+    policySpec: created.policySpec,
+    promotionMeta: null,
     author: input.author,
     note: input.note ?? null,
     createdAt: at,
@@ -1558,22 +1684,99 @@ export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sector
   return governsWith(tx, workspaceId, who.id, await roleIn(tx, workspaceId, who.id), sectorId);
 }
 
+export interface OfficialMeta {
+  docKind: WikiDocKind;
+  sectorId: string | null;
+}
+
 /**
- * A policy page past its draft (official or archived): what Business CI enforces is its text, so only its
- * governor changes it, through any path (an edit, an agent's tool, an accepted proposal, the live session).
+ * Reads the pinned official revision's `{ docKind, sectorId }` when the tip diverged from an active official
+ * version, or returns the tip's values when the tip itself is official (null when there is no active official).
  */
-export const governedText = (row: Pick<WikiRow, "docKind" | "docStatus">) =>
-  row.docKind === "policy" && row.docStatus !== "draft";
+export async function pinnedOfficialMeta(
+  db: Db | Tx,
+  row: Pick<WikiRow, "id" | "version" | "docKind" | "docStatus" | "sectorId" | "officialVersion">,
+): Promise<OfficialMeta | null> {
+  if (!hasActiveOfficial(row)) return null;
+  if (row.officialVersion === null || row.officialVersion === row.version) {
+    return { docKind: row.docKind, sectorId: row.sectorId };
+  }
+  const [rev] = await db
+    .select({ docKind: pageRevisions.docKind, sectorId: pageRevisions.sectorId })
+    .from(pageRevisions)
+    .where(and(eq(pageRevisions.pageId, row.id), eq(pageRevisions.version, row.officialVersion)));
+  if (!rev || rev.docKind === null) return { docKind: row.docKind, sectorId: row.sectorId };
+  return { docKind: rev.docKind, sectorId: rev.sectorId };
+}
+
+/** Distinct sectors whose governor authority applies to `row` (tip sector plus pinned official sector if different). */
+export function governedSectors(
+  row: Pick<WikiRow, "sectorId">,
+  pinned?: Pick<OfficialMeta, "sectorId"> | null,
+): (string | null)[] {
+  if (!pinned || pinned.sectorId === row.sectorId) return [row.sectorId];
+  return [row.sectorId, pinned.sectorId];
+}
+
+/**
+ * A policy page with an active official version (tip or pinned earlier version) or archived: what Business CI
+ * enforces is its text, so only its governor changes it, through any path (an edit, an agent's tool, an
+ * accepted proposal, the live session). Also protects pages whose pinned official revision is a policy even
+ * if the tip draft changed `docKind`.
+ */
+export const governedText = (
+  row: Pick<WikiRow, "docKind" | "docStatus" | "officialVersion">,
+  pinned?: Pick<OfficialMeta, "docKind"> | null,
+) => isGovernedStatus(row) && (row.docKind === "policy" || pinned?.docKind === "policy");
+
+/** Checks that `who` governs every sector required for `row` (tip sector and pinned official sector). */
+export async function requirePageGovernor(
+  tx: Tx,
+  row: Pick<
+    WikiRow,
+    "id" | "workspaceId" | "version" | "docKind" | "docStatus" | "sectorId" | "officialVersion"
+  >,
+  who: ActorRef,
+  pinned?: OfficialMeta | null,
+) {
+  const meta = pinned !== undefined ? pinned : await pinnedOfficialMeta(tx, row);
+  for (const sectorId of governedSectors(row, meta)) {
+    if (!(await governs(tx, row.workspaceId, who, sectorId))) throw governorOnly(sectorId);
+  }
+}
+
+async function governsPageWith(
+  db: Db | Tx,
+  row: Pick<
+    WikiRow,
+    "id" | "workspaceId" | "version" | "docKind" | "docStatus" | "sectorId" | "officialVersion"
+  >,
+  userId: string,
+  role: WorkspaceMember["role"] | null,
+  lock: boolean,
+  pinned?: OfficialMeta | null,
+): Promise<{ ok: true } | { ok: false; sectorId: string | null }> {
+  const meta = pinned !== undefined ? pinned : await pinnedOfficialMeta(db, row);
+  for (const sectorId of governedSectors(row, meta)) {
+    if (!(await governsWith(db, row.workspaceId, userId, role, sectorId, lock)))
+      return { ok: false, sectorId };
+  }
+  return { ok: true };
+}
 
 /** Whether the member may write the text of `row` live: any page but a governed policy, which needs its governor. */
 export async function mayWriteText(
   db: Db,
-  row: Pick<WikiRow, "docKind" | "docStatus" | "workspaceId" | "sectorId">,
+  row: Pick<
+    WikiRow,
+    "id" | "version" | "docKind" | "docStatus" | "officialVersion" | "workspaceId" | "sectorId"
+  >,
   userId: string,
   role: WorkspaceMember["role"] | null,
 ): Promise<boolean> {
-  if (!governedText(row)) return true;
-  return governsWith(db, row.workspaceId, userId, role, row.sectorId, false);
+  const pinned = hasActiveOfficial(row) ? await pinnedOfficialMeta(db, row) : null;
+  if (!governedText(row, pinned)) return true;
+  return (await governsPageWith(db, row, userId, role, false, pinned)).ok;
 }
 
 export const governorOnly = (sectorId: string | null) =>
@@ -1662,6 +1865,8 @@ export interface VersionInput {
   bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
   /** What `wiki.page_updated` says the version was (a promotion's own action), when not a plain update. */
   event?: { action: "promoted"; extra?: Record<string, unknown> };
+  /** Promotion metadata persisted on the new revision (only set by `promotePage`). */
+  promotionMeta?: WikiPromotionMeta | null;
 }
 
 /**
@@ -1739,15 +1944,52 @@ export async function writeVersion(
   const title = input.title ?? row.title;
   // Who decides the text of a governed policy is its governor, read in this transaction: the author, or the
   // decider who accepts someone else's text.
-  if (
-    governedText(row) &&
-    (body !== row.body || title !== row.title) &&
-    !(await governs(tx, row.workspaceId, decider, row.sectorId))
-  )
-    throw governorOnly(row.sectorId);
+  const pinned = hasActiveOfficial(row) ? await pinnedOfficialMeta(tx, row) : null;
+  if (governedText(row, pinned) && (body !== row.body || title !== row.title))
+    await requirePageGovernor(tx, row, decider, pinned);
   const aliases = input.aliases !== undefined ? normalizeAltTitles(input.aliases, title) : row.aliases;
   const props = input.props ?? row.props;
   const doc = input.doc ?? {};
+  // Any new version without explicit `docStatus: "official"` never inherits the official stamp: an active
+  // official page keeps `officialVersion` pinned on its approved version while the new tip enters review
+  // (`draft`). Explicit `draft` or `archived` clears `officialVersion` to null.
+  let nextDocStatus: WikiDocStatus;
+  let nextOfficialVersion: number | null;
+  if (doc.docStatus === "official") {
+    nextDocStatus = "official";
+    nextOfficialVersion = next;
+  } else if (doc.docStatus === "archived") {
+    nextDocStatus = "archived";
+    nextOfficialVersion = null;
+  } else if (doc.docStatus === "draft") {
+    nextDocStatus = "draft";
+    nextOfficialVersion = null;
+  } else if (row.docStatus === "official") {
+    nextDocStatus = "draft";
+    nextOfficialVersion = row.officialVersion ?? row.version;
+  } else {
+    nextDocStatus = row.docStatus;
+    nextOfficialVersion = row.officialVersion;
+  }
+  if (row.docStatus === "official") {
+    await tx
+      .insert(pageRevisions)
+      .values({
+        pageId: row.id,
+        version: row.version,
+        title: row.title,
+        body: row.body,
+        props: row.props,
+        docKind: row.docKind,
+        sectorId: row.sectorId,
+        policySpec: row.policySpec,
+        promotionMeta: null,
+        author: row.updatedBy,
+        note: null,
+        createdAt: row.updatedAt,
+      })
+      .onConflictDoNothing();
+  }
   const [updated] = await tx
     .update(knowledgePages)
     .set({
@@ -1756,12 +1998,13 @@ export async function writeVersion(
       version: next,
       aliases,
       props,
+      docStatus: nextDocStatus,
+      officialVersion: nextOfficialVersion,
       updatedBy: input.author,
       updatedAt: at,
       ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
       ...(input.tags !== undefined ? { tags: normalizeTags(input.tags) } : {}),
       ...(doc.docKind !== undefined ? { docKind: doc.docKind } : {}),
-      ...(doc.docStatus !== undefined ? { docStatus: doc.docStatus } : {}),
       ...(doc.sectorId !== undefined ? { sectorId: doc.sectorId } : {}),
       ...(doc.policySpec !== undefined ? { policySpec: doc.policySpec } : {}),
       ...(input.icon !== undefined ? { icon: checkIcon(input.icon) ?? null } : {}),
@@ -1776,6 +2019,10 @@ export async function writeVersion(
     title,
     body,
     props,
+    docKind: updated.docKind,
+    sectorId: updated.sectorId,
+    policySpec: updated.policySpec,
+    promotionMeta: input.promotionMeta ?? null,
     author: input.author,
     note: input.note ?? null,
     createdAt: at,
@@ -2036,9 +2283,9 @@ export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember 
   if (!me || row.deletedAt) return false;
   if (can(me.role, "configure")) return true;
   if (row.locked) return false;
-  // An official or archived page's audience is its governor's: who created it doesn't hide or open it alone.
-  if (row.docStatus !== "draft")
-    return governsWith(db, row.workspaceId, me.userId, me.role, row.sectorId, false);
+  // An official (or in-review over official) or archived page's audience is its governor's: who created it
+  // doesn't hide or open it alone.
+  if (isGovernedStatus(row)) return (await governsPageWith(db, row, me.userId, me.role, false)).ok;
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
 
@@ -2049,9 +2296,10 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
   await requireReader(tx, page, { type: "person", id: userId });
   if (can(role, "configure")) return;
   if (page.locked) throw pageLocked();
-  if (page.docStatus !== "draft") {
-    if (await governsWith(tx, page.workspaceId, userId, role, page.sectorId)) return;
-    throw governorOnly(page.sectorId);
+  if (isGovernedStatus(page)) {
+    const check = await governsPageWith(tx, page, userId, role, true);
+    if (check.ok) return;
+    throw governorOnly(check.sectorId);
   }
   if (!createdBy(await firstAuthor(tx, page.id), userId))
     throw new HttpError(
@@ -2062,13 +2310,20 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
 };
 
 /** Who may trash, restore or delete for good: who created the page or an admin, never past a lock. */
-async function deleterCheck(db: Db | Tx, row: WikiRow, userId: string, role: WorkspaceMember["role"] | null) {
+async function deleterCheck(
+  db: Db | Tx,
+  row: WikiRow,
+  userId: string,
+  role: WorkspaceMember["role"] | null,
+  lock = true,
+) {
   if (!role) throw forbidden("You are not a member of this workspace any more");
   const admin = can(role, "configure");
   if (row.locked && !admin) throw pageLocked();
-  if (row.docStatus !== "draft") {
-    if (await governsWith(db, row.workspaceId, userId, role, row.sectorId)) return;
-    throw governorOnly(row.sectorId);
+  if (isGovernedStatus(row)) {
+    const check = await governsPageWith(db, row, userId, role, lock);
+    if (check.ok) return;
+    throw governorOnly(check.sectorId);
   }
   const first = await firstAuthor(db, row.id);
   if (!admin && !(first?.type === "person" && first.id === userId))
@@ -2077,7 +2332,7 @@ async function deleterCheck(db: Db | Tx, row: WikiRow, userId: string, role: Wor
 
 /** The trash list's `canPurge`: the same rule, on the role the request carries (a read, nothing is written). */
 export async function requireDeleter(db: Db, row: WikiRow, me: WorkspaceMember) {
-  await deleterCheck(db, row, me.userId, me.role);
+  await deleterCheck(db, row, me.userId, me.role, false);
 }
 
 /** The page of a trash write, re-read locked, and the rule checked on it with the role read in `tx`. */
@@ -2378,12 +2633,9 @@ export async function applyTemplate(
     const nextCover = inheritedCover ?? target.cover;
     const metaChanged =
       nextIcon !== target.icon || JSON.stringify(nextCover) !== JSON.stringify(target.cover);
-    if (
-      (tmpl.body !== target.body || metaChanged) &&
-      governedText(target) &&
-      !(await governs(tx, target.workspaceId, who, target.sectorId))
-    )
-      throw governorOnly(target.sectorId);
+    const pinned = hasActiveOfficial(target) ? await pinnedOfficialMeta(tx, target) : null;
+    if ((tmpl.body !== target.body || metaChanged) && governedText(target, pinned))
+      await requirePageGovernor(tx, target, who, pinned);
     const saved = await writeVersion(
       tx,
       target.id,

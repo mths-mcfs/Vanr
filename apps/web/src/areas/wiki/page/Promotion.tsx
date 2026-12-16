@@ -129,6 +129,7 @@ export function PromotionView({
             : [
                 {
                   slug: other.slug,
+                  targetVersion: other.currentVersion ?? other.version,
                   note: fix?.note.trim() ?? "",
                   edits: edits.map(({ oldStr, newStr }) => ({ oldStr, newStr })),
                 },
@@ -142,6 +143,7 @@ export function PromotionView({
     try {
       // Cancelling writes nothing; anything else makes the checked version official over the shared draft.
       if (how !== "cancel") await confirmPublished(report.version);
+      const expect = how === "cancel" ? undefined : { reportHash: report.reportHash };
       const outcome: WikiPromotionOutcome = await api.promoteWikiPage({
         workspaceId,
         pageId: page.slug,
@@ -150,6 +152,7 @@ export function PromotionView({
           ...(how === "plain" ? {} : { resolution: how }),
           ...(how === "override" && { reason: reason.trim() }),
           ...(how === "propose" && { proposals }),
+          ...(expect !== undefined && { expect }),
         },
       });
       switch (outcome.outcome) {
@@ -224,9 +227,16 @@ export function PromotionView({
         ) : (
           <>
             <p className="wiki-promotion__lead">
-              {t("promotion.checked", { version: report.version, count: report.neighbors.length })}
+              {t(report.testModel ? "promotion.checkedSimulated" : "promotion.checked", {
+                version: report.version,
+                count: report.neighbors.length,
+              })}
             </p>
-            {report.testModel && <Callout tone="info">{t("promotion.testModel")}</Callout>}
+            {report.testModel && blocked && (
+              <Callout tone="warning" title={t("promotion.simulatedTitle")}>
+                {t("promotion.simulatedBlockedBody")}
+              </Callout>
+            )}
             {report.outOfBudget && <Callout tone="warning">{t("promotion.outOfBudget")}</Callout>}
             {stale && (
               <Callout
@@ -250,9 +260,15 @@ export function PromotionView({
             <Approved workspaceId={workspaceId} document={report.document} />
             <Findings workspaceId={workspaceId} report={report} />
             {!blocked ? (
-              <Callout tone="success" title={t("promotion.clear")}>
-                {t("promotion.clearBody")}
-              </Callout>
+              report.testModel ? (
+                <Callout tone="warning" title={t("promotion.simulatedTitle")}>
+                  {t("promotion.simulatedBody")}
+                </Callout>
+              ) : (
+                <Callout tone="success" title={t("promotion.clear")}>
+                  {t("promotion.clearBody")}
+                </Callout>
+              )
             ) : (
               <section className="wiki-promotion__resolve" aria-label={t("promotion.resolve")}>
                 <h3 className="wiki-promotion__subhead">{t("promotion.resolve")}</h3>
@@ -294,6 +310,17 @@ export function PromotionView({
                           {t("promotion.fixFor", { title: other.title })}
                         </legend>
                         <p className="wiki-promotion__summary">{summary}</p>
+                        {other.currentVersion !== undefined && other.currentVersion !== other.version && (
+                          <Callout tone="warning">
+                            {t("promotion.divergedConflict", {
+                              version: other.version,
+                              currentVersion: other.currentVersion,
+                            })}{" "}
+                            <AppLink route="wikiPage" params={{ workspaceId, pageId: other.slug }}>
+                              {t("promotion.openCurrentVersion", { version: other.currentVersion })}
+                            </AppLink>
+                          </Callout>
+                        )}
                         {fix.edits.map((edit, index) => (
                           <div key={edit.id} className="wiki-promotion__edit">
                             <Field
@@ -387,7 +414,7 @@ export function PromotionView({
                 loading={sending}
                 onClick={() => void promote("plain")}
               >
-                {t("promotion.confirm")}
+                {t(report.testModel ? "promotion.confirmSimulated" : "promotion.confirm")}
               </Button>
             )}
             {blocked && resolution === "cancel" && (
@@ -482,10 +509,28 @@ function Findings({ workspaceId, report }: { workspaceId: string; report: WikiPr
           <ul className="wiki-promotion__list">
             {report.contradictions.map((each) => (
               <li key={`${each.page.slug}:${each.summary}`} className="wiki-promotion__finding">
-                <AppLink route="wikiPage" params={{ workspaceId, pageId: each.page.slug }}>
+                <AppLink
+                  route="wikiPage"
+                  params={{ workspaceId, pageId: each.page.slug }}
+                  search={{ about: "history", version: String(each.page.version) }}
+                >
                   {each.page.title}
-                </AppLink>
+                </AppLink>{" "}
+                <span className="page__muted">
+                  ({t("promotion.comparedVersion", { version: each.page.version })})
+                </span>
                 <p className="wiki-promotion__summary">{each.summary}</p>
+                {each.page.currentVersion !== undefined && each.page.currentVersion !== each.page.version && (
+                  <p className="page__muted">
+                    {t("promotion.divergedConflict", {
+                      version: each.page.version,
+                      currentVersion: each.page.currentVersion,
+                    })}{" "}
+                    <AppLink route="wikiPage" params={{ workspaceId, pageId: each.page.slug }}>
+                      {t("promotion.openCurrentVersion", { version: each.page.currentVersion })}
+                    </AppLink>
+                  </p>
+                )}
               </li>
             ))}
           </ul>

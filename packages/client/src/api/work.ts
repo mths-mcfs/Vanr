@@ -212,6 +212,10 @@ export const work = {
 
   listIssues: e("GET", "/api/v1/workspaces/:workspaceId/issues", s.field("issues", s.array(C.Issue))).query<{
     q?: string;
+    projectId?: string;
+    includeArchived?: boolean;
+    limit?: number;
+    offset?: number;
   }>(),
   getIssueBySeq: e("GET", "/api/v1/workspaces/:workspaceId/issues/seq/:issueSeq", C.Issue),
   createIssue: e("POST", "/api/v1/workspaces/:workspaceId/issues", C.Issue).body<T.IssueInput>(),

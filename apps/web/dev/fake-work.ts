@@ -25,6 +25,8 @@ type Host = FilesHost & {
   ) => void;
   /** Whether the person reads the channel: one of the workspace, public or one they are in. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
+  /** Whether the person can open a non-deleted Drive file in the workspace. */
+  canSeeFile?: (userId: string, fileId: string, workspaceId: string) => boolean;
   /** Every message, for a spec drafted from a conversation. */
   messages: () => T.Message[];
 };
@@ -69,6 +71,12 @@ const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 const fail = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 const missing = () => fail(404, "not_found", "Issue not found");
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isIsoDate = (value: string) => {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+};
 const STAGES: T.IssueStage[] = ["todo", "in_progress", "reviewing", "done", "canceled"];
 const DEFAULT_PROJECT_STATUSES: readonly {
   name: string;
@@ -89,6 +97,8 @@ export class FakeWork {
   projectMembers: FakeProjectMember[] = [];
   projectStatuses: FakeColumn[] = [];
   issues: FakeIssue[] = [];
+  checklists: (T.IssueChecklist & { workspaceId: string })[] = [];
+  workTags: (T.WorkTag & { workspaceId: string })[] = [];
   activity: FakeActivity[] = [];
   events: FakeEvent[] = [];
   proposals: FakeProposal[] = [];
@@ -136,6 +146,8 @@ export class FakeWork {
     this.projectMembers = [];
     this.projectStatuses = [];
     this.issues = [];
+    this.checklists = [];
+    this.workTags = [];
     this.activity = [];
     this.events = [];
     this.proposals = [];
@@ -578,14 +590,17 @@ export class FakeWork {
       workspaceId,
       number,
       assignee: null,
+      archivedAt: null,
       blockedBy: [],
       blocks: [],
       boardPosition: top - 1024,
       channelId: null,
+      completedAt: null,
       createdAt: at,
       criteria: [],
       debates: [],
       delegate: null,
+      delegatedSectorId: null,
       delegation: null,
       description: "",
       dueDate: null,
@@ -594,18 +609,22 @@ export class FakeWork {
       labels: [],
       parent: null,
       priority: "none",
+      projectId: null,
       pullRequests: [],
       session: null,
       sessionCapUsd: null,
       source: { kind: "manual" },
+      startDate: null,
       status: "todo",
       subIssues: [],
+      subtaskPosition: null,
       triage: null,
       updatedAt: at,
       work: null,
       ...fields,
     };
     issue.status = this.stageOf(issue.columnId);
+    if (issue.status === "done" && (issue.completedAt ?? null) === null) issue.completedAt = at;
     this.issues.push(issue);
     this.log(issue, fields.createdBy, "created", "created the issue");
     return issue;
@@ -733,7 +752,7 @@ export class FakeWork {
     }
     if (project.visibility === "sector") {
       if (!project.sectorId) return isCreator ? "manager" : "none";
-      if (!sec || !sec.memberIds.includes(scope.user.id)) return "none";
+      if (!sec?.memberIds.includes(scope.user.id)) return "none";
       return isCreator || sec.leadIds.includes(scope.user.id) ? "manager" : "editor";
     }
     const pm = this.projectMembers.find(
@@ -796,9 +815,82 @@ export class FakeWork {
     );
   }
 
+  private boardFor(workspaceId: string, projectId: string | null): FakeColumn[] {
+    if (projectId === null) return this.board(workspaceId);
+    return this.projectStatuses
+      .filter((col) => col.workspaceId === workspaceId && col.projectId === projectId)
+      .sort((a, b) => a.position - b.position);
+  }
+
+  private projectAllowsAgent(project: FakeProject): boolean {
+    return (
+      project.visibility === "workspace" || (project.visibility === "sector" && project.sectorId !== null)
+    );
+  }
+
+  /** Whether an issue with `issueId` exists in `workspaceId` regardless of reader visibility (S21). */
+  issueExists(workspaceId: string, issueId: string): boolean {
+    return this.issues.some((each) => each.workspaceId === workspaceId && each.id === issueId);
+  }
+
+  /** Looks up an issue visible to `scope` with its project restriction and audience, for `FakeDebates`. */
+  issueForDebate(
+    scope: Scope,
+    issueId: string,
+  ):
+    | {
+        id: string;
+        number: number;
+        channelId: string | null;
+        projectId: string | null;
+        projectRestricted: boolean;
+        projectAudience: "workspace" | string[];
+      }
+    | undefined {
+    const issue = this.issues.find((each) => each.id === issueId && this.sees(scope, each));
+    if (issue === undefined) return undefined;
+    const project = issue.projectId
+      ? this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === issue.projectId)
+      : undefined;
+    return {
+      id: issue.id,
+      number: issue.number,
+      channelId: issue.channelId,
+      projectId: issue.projectId ?? null,
+      projectRestricted: project !== undefined && project.visibility !== "workspace",
+      projectAudience: project !== undefined ? this.projectAudience(project) : "workspace",
+    };
+  }
+
+  private emitIssueUpdated(issue: FakeIssue): void {
+    const event = { type: "issue.updated", issueId: issue.id };
+    const project = issue.projectId
+      ? this.projects.find((p) => p.workspaceId === issue.workspaceId && p.id === issue.projectId)
+      : undefined;
+    const projAud = project ? this.projectAudience(project) : "workspace";
+    if (projAud === "workspace" && issue.channelId === null) {
+      this.host.emit(issue.workspaceId, event);
+      return;
+    }
+    const projSet = projAud === "workspace" ? null : new Set(projAud);
+    for (const person of this.host.people(issue.workspaceId)) {
+      if (projSet !== null && !projSet.has(person.userId)) continue;
+      if (
+        issue.channelId !== null &&
+        !this.host.readsChannel(person.userId, issue.channelId, issue.workspaceId)
+      ) {
+        continue;
+      }
+      this.host.emitToUser(issue.workspaceId, person.userId, event);
+    }
+  }
+
   private view(issue: FakeIssue, scope: Scope): T.Issue {
     const { workspaceId: _, ...rest } = this.extras.decorate(this.kit, issue, scope) as FakeIssue;
-    return { ...rest, status: this.stageOf(issue.columnId) };
+    const files = this.host.canSeeFile
+      ? rest.files.filter((fileId) => this.host.canSeeFile?.(scope.user.id, fileId, scope.workspaceId))
+      : rest.files;
+    return { ...rest, files, status: this.stageOf(issue.columnId) };
   }
 
   private kit!: IssueKit<FakeIssue>;
@@ -824,6 +916,64 @@ export class FakeWork {
         if (need === "manage" && role !== "manager") return fail(403, "forbidden", "Forbidden");
         return handler(scope, project, params);
       });
+    const checkProjectAction = (
+      scope: Scope,
+      projectId: string,
+      need: "view" | "create_task" | "edit_task" | "manage" | "delegate",
+    ): FakeProject | FilesReply => {
+      const project = this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === projectId);
+      if (!project) return fail(404, "not_found", "Project not found");
+      const role = this.projectRole(scope, project);
+      if (role === "none") return fail(404, "not_found", "Project not found");
+      if (need === "manage" && role !== "manager") return fail(403, "forbidden", "Forbidden");
+      if ((need === "create_task" || need === "edit_task" || need === "delegate") && role === "viewer") {
+        return fail(403, "forbidden", "Forbidden");
+      }
+      if (need === "delegate" && !this.projectAllowsAgent(project)) {
+        return fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+      }
+      return project;
+    };
+    const checkIssueEdit = (scope: Scope, issue: FakeIssue): FilesReply | null => {
+      if (!issue.projectId) return null;
+      const project = this.projects.find(
+        (p) => p.workspaceId === scope.workspaceId && p.id === issue.projectId,
+      );
+      if (!project || this.projectRole(scope, project) === "viewer") {
+        return fail(403, "forbidden", "You don't have permission for this task action");
+      }
+      return null;
+    };
+    const checkDateRange = (startDate: string | null, dueDate: string | null): FilesReply | null => {
+      if (startDate !== null && !isIsoDate(startDate))
+        return fail(400, "invalid_request", "Invalid startDate");
+      if (dueDate !== null && !isIsoDate(dueDate)) return fail(400, "invalid_request", "Invalid dueDate");
+      if (startDate !== null && dueDate !== null && startDate > dueDate) {
+        return fail(400, "issue.date_range", "startDate must be on or before dueDate");
+      }
+      return null;
+    };
+    const checkParentScope = (
+      parent: FakeIssue,
+      projectId: string | null,
+      channelId: string | null,
+    ): FilesReply | null => {
+      if ((projectId ?? null) !== (parent.projectId ?? null)) {
+        return fail(400, "issue.parent_scope", "Subtask must stay in its parent's project");
+      }
+      if ((channelId ?? null) !== (parent.channelId ?? null)) {
+        return fail(400, "issue.parent_scope", "Subtask must stay within its parent's channel");
+      }
+      return null;
+    };
+    const viewChecklist = (c: T.IssueChecklist & { workspaceId: string }): T.IssueChecklist => {
+      const { workspaceId: _, ...rest } = c;
+      return {
+        ...rest,
+        items: [...c.items].sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt)),
+      };
+    };
+
     const withIssue = (
       handler: (scope: Scope, issue: FakeIssue, params: Record<string, unknown>) => FilesReply,
     ) =>
@@ -851,6 +1001,7 @@ export class FakeWork {
         this.host.readsChannel(userId, channelId, workspaceId),
       within,
       withIssue,
+      canEdit: (scope, issue) => checkIssueEdit(scope, issue),
     };
     const extras = this.extras;
     /** An agent in the assignee's place still works, as the server reads it: it becomes the delegate. */
@@ -858,7 +1009,10 @@ export class FakeWork {
       const assignee = params.assignee as T.ActorRef | null | undefined;
       const delegate = params.delegate as T.ActorRef | null | undefined;
       if (assignee?.type === "agent")
-        return { assignee: issue?.assignee ?? null, delegate: delegate ?? assignee };
+        return {
+          assignee: issue?.assignee ?? null,
+          delegate: delegate !== undefined ? delegate : assignee,
+        };
       return {
         assignee: assignee === undefined ? (issue?.assignee ?? null) : assignee,
         delegate: delegate === undefined ? (issue?.delegate ?? null) : delegate,
@@ -1537,8 +1691,24 @@ export class FakeWork {
       listIssues: within((scope, params) => {
         this.board(scope.workspaceId);
         const q = text(params.q)?.trim().replace(/^#/, "").toLowerCase() ?? "";
+        const projectId = text(params.projectId);
+        const includeArchived =
+          params.includeArchived === "true" ||
+          params.includeArchived === "1" ||
+          params.includeArchived === true;
+        const limit =
+          params.limit !== undefined ? Math.min(Math.max(Number(params.limit) || 1, 1), 1000) : 1000;
+        const offset = params.offset !== undefined ? Math.max(Number(params.offset) || 0, 0) : 0;
         const found = this.issues
           .filter((issue) => this.sees(scope, issue))
+          .filter((issue) => includeArchived || (issue.archivedAt ?? null) === null)
+          .filter((issue) =>
+            projectId === undefined
+              ? true
+              : projectId === "none"
+                ? (issue.projectId ?? null) === null
+                : issue.projectId === projectId,
+          )
           .filter(
             (issue) =>
               q === "" ||
@@ -1547,7 +1717,9 @@ export class FakeWork {
               String(issue.number).includes(q),
           )
           .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
-        return reply(200, { issues: found.map((issue) => this.view(issue, scope)) });
+        return reply(200, {
+          issues: found.slice(offset, offset + limit).map((issue) => this.view(issue, scope)),
+        });
       }),
       getIssueBySeq: within((scope, params) => {
         const issue = this.issues.find(
@@ -1559,25 +1731,61 @@ export class FakeWork {
         const title = text(params.title)?.trim() ?? "";
         if (title === "" || title.length > 300)
           return fail(400, "invalid_request", "A title of 1 to 300 characters");
-        const cols = this.board(scope.workspaceId);
-        const column =
-          cols.find((each) => each.id === params.columnId) ?? cols.find((each) => each.stage === "todo");
-        if (column === undefined) return fail(404, "not_found", "Column not found");
-        const { assignee, delegate } = people(params);
-        if (delegate !== null && talks(scope, delegate.id) === undefined) {
-          return fail(403, "forbidden", "You can't talk to this agent");
-        }
-        const channelId = text(params.channelId) ?? null;
-        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId, scope.workspaceId)) {
-          return fail(404, "not_found", "Channel not found");
-        }
         const parentId = text(params.parentId) ?? null;
+        let projectId = "projectId" in params ? (text(params.projectId) ?? null) : null;
+        let channelId = text(params.channelId) ?? null;
         if (parentId !== null) {
           const refused = extras.checkParent(this.kit, scope, null, parentId);
           if (refused !== null) return refused;
+          const parent = this.issues.find((each) => each.id === parentId && this.sees(scope, each));
+          if (parent !== undefined) {
+            if (!("projectId" in params) || params.projectId === undefined)
+              projectId = parent.projectId ?? null;
+            if (!("channelId" in params) || params.channelId === undefined) channelId = parent.channelId;
+            const scopeErr = checkParentScope(parent, projectId, channelId);
+            if (scopeErr !== null) return scopeErr;
+          }
         }
-        // A delegate starts its session at once: an issue it can't start on is never made.
+        if (projectId !== null) {
+          const proj = checkProjectAction(scope, projectId, "create_task");
+          if ("status" in proj) return proj;
+        }
+        if (channelId !== null && !this.host.readsChannel(scope.user.id, channelId, scope.workspaceId)) {
+          return fail(404, "not_found", "Channel not found");
+        }
+        const cols = this.boardFor(scope.workspaceId, projectId);
+        const column =
+          params.columnId !== undefined
+            ? cols.find((each) => each.id === params.columnId)
+            : (cols.find((each) => each.stage === "todo") ?? cols[0]);
+        if (column === undefined) return fail(404, "not_found", "Column not found");
+        const startDate = "startDate" in params ? (text(params.startDate) ?? null) : null;
+        const dueDate = "dueDate" in params ? (text(params.dueDate) ?? null) : null;
+        const dateErr = checkDateRange(startDate, dueDate);
+        if (dateErr !== null) return dateErr;
+        const delegatedSectorId =
+          "delegatedSectorId" in params ? (text(params.delegatedSectorId) ?? null) : null;
+        if (delegatedSectorId !== null) {
+          const secErr = this.requireWritableSector(scope, delegatedSectorId);
+          if (secErr !== null) return secErr;
+        }
+        const fileIds = Array.isArray(params.fileIds) ? [...new Set(params.fileIds.map(String))] : [];
+        if (this.host.canSeeFile) {
+          for (const fileId of fileIds) {
+            if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
+              return fail(404, "not_found", "File not found");
+            }
+          }
+        }
+        const { assignee, delegate } = people(params);
         if (delegate !== null) {
+          if (talks(scope, delegate.id) === undefined) {
+            return fail(403, "forbidden", "You can't talk to this agent");
+          }
+          if (projectId !== null) {
+            const proj = checkProjectAction(scope, projectId, "delegate");
+            if ("status" in proj) return proj;
+          }
           const refused = extras.startRefusal(this.kit, scope, column.stage, delegate.id);
           if (refused !== null) return refused;
         }
@@ -1591,17 +1799,26 @@ export class FakeWork {
             return fail(400, "issue.field_value", "The field doesn't take that value");
         }
         const criteria = Array.isArray(params.criteria) ? params.criteria.map(String) : [];
+        const labels = Array.isArray(params.labels) ? params.labels.map(String) : [];
+        const subtaskPosition = typeof params.subtaskPosition === "number" ? params.subtaskPosition : null;
         const issue = this.add(scope.workspaceId, {
           title,
           description: text(params.description) ?? "",
           criteria: criteria.map((each) => ({ id: this.host.id("crit"), text: each, done: false })),
           columnId: column.id,
+          projectId,
           channelId,
           priority: (params.priority as T.IssuePriority | undefined) ?? "none",
           // Delegated with no assignee: whoever delegated becomes the assignee.
           assignee: assignee ?? (delegate !== null ? me(scope) : null),
           delegate,
+          delegatedSectorId,
           delegation: delegate === null ? null : limitOf(params.delegation),
+          startDate,
+          dueDate,
+          subtaskPosition,
+          labels,
+          files: fileIds,
           fields,
           sessionCapUsd: (params.sessionCapUsd as number | null | undefined) ?? null,
           createdBy: me(scope),
@@ -1611,26 +1828,116 @@ export class FakeWork {
         return reply(201, this.view(issue, scope));
       }),
       updateIssue: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
         const by = me(scope);
         // Everything is checked before anything changes: a refused patch leaves the issue as it was.
         const next = people(params, issue);
-        const moveTo =
-          typeof params.columnId === "string" && params.columnId !== issue.columnId ? params.columnId : null;
-        const validColumns = issue.projectId
-          ? this.projectStatuses.filter(
-              (column) => column.workspaceId === scope.workspaceId && column.projectId === issue.projectId,
+        const currentProjectId = issue.projectId ?? null;
+        const nextProjectId = "projectId" in params ? (text(params.projectId) ?? null) : currentProjectId;
+        const projectChanged = nextProjectId !== currentProjectId;
+        if (projectChanged) {
+          const hasChildren = [...extras.parents.values()].some((p) => p === issue.id);
+          if (hasChildren) {
+            return fail(
+              409,
+              "issue.has_subtasks",
+              "Move or detach subtasks before moving this task to another project",
+            );
+          }
+          if (nextProjectId !== null) {
+            const proj = checkProjectAction(scope, nextProjectId, "create_task");
+            if ("status" in proj) return proj;
+          }
+        }
+        const parentId = "parentId" in params ? (text(params.parentId) ?? null) : undefined;
+        const effectiveParentId = parentId !== undefined ? parentId : (extras.parents.get(issue.id) ?? null);
+        if (effectiveParentId !== null && (parentId !== undefined || projectChanged)) {
+          const refused = extras.checkParent(this.kit, scope, issue.id, effectiveParentId);
+          if (refused !== null) return refused;
+          const parent = this.issues.find((each) => each.id === effectiveParentId && this.sees(scope, each));
+          if (parent !== undefined) {
+            const scopeErr = checkParentScope(parent, nextProjectId, issue.channelId);
+            if (scopeErr !== null) return scopeErr;
+          }
+        }
+        const nextStartDate =
+          "startDate" in params ? (text(params.startDate) ?? null) : (issue.startDate ?? null);
+        const nextDueDate = "dueDate" in params ? (text(params.dueDate) ?? null) : issue.dueDate;
+        const dateErr = checkDateRange(nextStartDate, nextDueDate);
+        if (dateErr !== null) return dateErr;
+        if ("delegatedSectorId" in params && params.delegatedSectorId !== null) {
+          const sectorId = text(params.delegatedSectorId);
+          if (sectorId) {
+            const secErr = this.requireWritableSector(scope, sectorId);
+            if (secErr !== null) return secErr;
+          }
+        }
+        let nextFiles: string[] | undefined;
+        if ("fileIds" in params && Array.isArray(params.fileIds)) {
+          nextFiles = [...new Set(params.fileIds.map(String))];
+          if (this.host.canSeeFile) {
+            for (const fileId of nextFiles) {
+              if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
+                return fail(404, "not_found", "File not found");
+              }
+            }
+          }
+        }
+        const prevStage = this.stageOf(issue.columnId);
+        const targetCols = this.boardFor(scope.workspaceId, nextProjectId);
+        let moveTo: string | null = null;
+        let entered: FakeColumn | undefined;
+        if (typeof params.columnId === "string") {
+          entered = targetCols.find((column) => column.id === params.columnId);
+          if (entered === undefined) return fail(404, "not_found", "Column not found");
+          if (params.columnId !== issue.columnId) moveTo = params.columnId;
+        } else if (projectChanged) {
+          entered =
+            targetCols.find((column) => column.stage === prevStage) ??
+            targetCols.find((column) => column.stage === "todo") ??
+            targetCols[0];
+          if (entered === undefined) return fail(404, "not_found", "Column not found");
+          if (entered.id !== issue.columnId) moveTo = entered.id;
+        }
+        const columnId = moveTo ?? issue.columnId;
+        let nextBoardPosition = typeof params.boardPosition === "number" ? params.boardPosition : undefined;
+        if ("after" in params) {
+          const inCol = this.issues
+            .filter(
+              (each) =>
+                each.workspaceId === scope.workspaceId && each.columnId === columnId && each.id !== issue.id,
             )
-          : this.board(scope.workspaceId);
-        const entered = moveTo === null ? undefined : validColumns.find((column) => column.id === moveTo);
-        if (moveTo !== null && entered === undefined) return fail(404, "not_found", "Column not found");
+            .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
+          if (params.after === null) {
+            const first = inCol[0];
+            nextBoardPosition = first ? first.boardPosition - 1024 : 0;
+          } else {
+            const anchorId = text(params.after);
+            const anchor = inCol.find((each) => each.id === anchorId && this.sees(scope, each));
+            if (anchor === undefined) return missing();
+            const idx = inCol.indexOf(anchor);
+            const afterNext = inCol[idx + 1];
+            nextBoardPosition = afterNext
+              ? (anchor.boardPosition + afterNext.boardPosition) / 2
+              : anchor.boardPosition + 1024;
+          }
+        } else if (nextBoardPosition === undefined && moveTo !== null) {
+          const inDest = this.issues.filter(
+            (each) =>
+              each.workspaceId === scope.workspaceId && each.columnId === columnId && each.id !== issue.id,
+          );
+          nextBoardPosition =
+            inDest.length > 0 ? Math.min(...inDest.map((each) => each.boardPosition)) - 1024 : 0;
+        }
+        const targetProject =
+          nextProjectId === null
+            ? undefined
+            : this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === nextProjectId);
+        const targetForbidsAgent = targetProject !== undefined && !this.projectAllowsAgent(targetProject);
         if (next.delegate !== null && next.delegate.id !== issue.delegate?.id) {
           if (talks(scope, next.delegate.id) === undefined)
             return fail(403, "forbidden", "You can't talk to this agent");
-        }
-        const parentId = "parentId" in params ? (text(params.parentId) ?? null) : undefined;
-        if (parentId !== undefined && parentId !== null) {
-          const refused = extras.checkParent(this.kit, scope, issue.id, parentId);
-          if (refused !== null) return refused;
         }
         if (typeof params.triage === "string" && issue.triage?.state !== "pending")
           return fail(409, "issue.triage_closed", "This suggestion was already decided");
@@ -1648,32 +1955,43 @@ export class FakeWork {
             fieldPatch.push({ field, value });
           }
         }
-        const columnId = moveTo ?? issue.columnId;
         // The edit's own delegate (null included) wins over the column's agent.
         const asked =
           "delegate" in params || (params.assignee as T.ActorRef | null | undefined)?.type === "agent";
         // Only entering another open column hands the issue to its agent; reordering in place doesn't.
         const columnAgent =
-          !asked && entered?.agentId && !isClosed(entered.stage)
+          !asked && moveTo !== null && entered?.agentId && !isClosed(entered.stage)
             ? { type: "agent" as const, id: entered.agentId }
             : null;
-        const delegate = columnAgent ?? next.delegate;
+        let delegate = columnAgent ?? next.delegate;
+        if (targetForbidsAgent) {
+          if (asked && delegate !== null) {
+            return fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+          }
+          delegate = null;
+        }
         const delegating = delegate !== null && delegate.id !== issue.delegate?.id;
         // Naming the current agent again is a request too: a closed issue refuses it.
         if (delegate !== null && (delegating || asked)) {
+          if (nextProjectId !== null) {
+            const proj = checkProjectAction(scope, nextProjectId, "delegate");
+            if ("status" in proj) return proj;
+          }
           const refused = extras.startRefusal(this.kit, scope, this.stageOf(columnId), delegate.id);
           if (refused !== null) return refused;
         }
 
+        const at = this.host.now().toISOString();
         if (typeof params.title === "string") issue.title = params.title;
         if (typeof params.description === "string") issue.description = params.description;
+        if (projectChanged) issue.projectId = nextProjectId;
         if (moveTo !== null) {
           const from = this.stageOf(issue.columnId);
           issue.columnId = moveTo;
           const to = this.stageOf(issue.columnId);
           if (from !== to) this.log(issue, by, "status", `moved from ${from} to ${to}`, { from, to });
         }
-        if (typeof params.boardPosition === "number") issue.boardPosition = params.boardPosition;
+        if (nextBoardPosition !== undefined) issue.boardPosition = nextBoardPosition;
         if (parentId !== undefined) {
           if (parentId !== null) extras.parents.set(issue.id, parentId);
           else extras.parents.delete(issue.id);
@@ -1691,6 +2009,9 @@ export class FakeWork {
           issue.delegation = limitOf(params.delegation);
           this.log(issue, by, "delegation", "changed the delegation limit");
         }
+        if ("delegatedSectorId" in params) {
+          issue.delegatedSectorId = text(params.delegatedSectorId) ?? null;
+        }
         if ("sessionCapUsd" in params) {
           issue.sessionCapUsd = (params.sessionCapUsd as number | null) ?? null;
           this.log(issue, by, "session_cap", "changed the cap", { value: String(issue.sessionCapUsd ?? "") });
@@ -1702,7 +2023,7 @@ export class FakeWork {
         }
         if (delegate?.id !== issue.delegate?.id) {
           issue.delegate = delegate;
-          extras.endSessions(issue.id, delegate?.id ?? null, this.host.now().toISOString());
+          extras.endSessions(issue.id, delegate?.id ?? null, at);
           if (delegate === null) this.log(issue, by, "undelegated", "took the issue back");
           else {
             this.log(issue, by, "delegated", "delegated the issue", { ...delegate });
@@ -1729,12 +2050,27 @@ export class FakeWork {
           issue.priority = params.priority as T.IssuePriority;
           this.log(issue, by, "priority", `set priority to ${issue.priority}`, { from, to: issue.priority });
         }
+        if ("startDate" in params) issue.startDate = nextStartDate;
         if ("dueDate" in params) {
-          issue.dueDate = (params.dueDate as string | null) ?? null;
+          issue.dueDate = nextDueDate;
           this.log(issue, by, "due", "changed the due date", { date: issue.dueDate ?? "" });
         }
-        issue.status = this.stageOf(issue.columnId);
-        issue.updatedAt = this.host.now().toISOString();
+        if ("subtaskPosition" in params) {
+          issue.subtaskPosition = typeof params.subtaskPosition === "number" ? params.subtaskPosition : null;
+        }
+        if (Array.isArray(params.labels)) issue.labels = params.labels.map(String);
+        if (nextFiles !== undefined) issue.files = nextFiles;
+        if (typeof params.archived === "boolean") {
+          issue.archivedAt = params.archived ? (issue.archivedAt ?? at) : null;
+        }
+        const nextStage = this.stageOf(issue.columnId);
+        if (prevStage !== "done" && nextStage === "done") {
+          issue.completedAt = issue.completedAt ?? at;
+        } else if (prevStage === "done" && nextStage !== "done") {
+          issue.completedAt = null;
+        }
+        issue.status = nextStage;
+        issue.updatedAt = at;
         return reply(200, this.view(issue, scope));
       }),
       replaceIssueCriterion: withIssue((scope, issue, params) => {
@@ -1775,10 +2111,14 @@ export class FakeWork {
         return reply(201, shown);
       }),
       askIssueAgent: withIssue((scope, issue, params) => {
+        if (issue.projectId) {
+          const proj = checkProjectAction(scope, issue.projectId, "delegate");
+          if ("status" in proj) return proj;
+        }
         const agent = talks(scope, text(params.agentId) ?? "");
         if (agent === undefined) return fail(403, "forbidden", "You can't talk to this agent");
-        const working = this.columns.find(
-          (c) => c.workspaceId === scope.workspaceId && c.stage === "in_progress",
+        const working = this.boardFor(scope.workspaceId, issue.projectId ?? null).find(
+          (c) => c.stage === "in_progress",
         );
         const columnId =
           this.stageOf(issue.columnId) === "todo" && working !== undefined ? working.id : issue.columnId;
@@ -1941,6 +2281,16 @@ export class FakeWork {
             role: "manager",
             createdAt: at,
           });
+          for (const st of this.projectStatuses) {
+            if (st.workspaceId === scope.workspaceId && st.projectId === project.id) st.agentId = null;
+          }
+          for (const iss of this.issues) {
+            if (iss.workspaceId === scope.workspaceId && iss.projectId === project.id) {
+              if (iss.delegate !== null) iss.delegate = null;
+              if (iss.assignee?.type === "agent") iss.assignee = null;
+              extras.endSessions(iss.id, null, at);
+            }
+          }
         }
         this.emitProjectTransition(
           scope.workspaceId,
@@ -1961,6 +2311,7 @@ export class FakeWork {
         this.projects = this.projects.filter((p) => p.id !== project.id);
         this.projectMembers = this.projectMembers.filter((m) => m.projectId !== project.id);
         this.projectStatuses = this.projectStatuses.filter((s) => s.projectId !== project.id);
+        this.workTags = this.workTags.filter((t) => t.projectId !== project.id);
         this.emitProjectAudience(scope.workspaceId, audience, "project.deleted", project.id);
         return reply(204, null);
       }),
@@ -2263,6 +2614,252 @@ export class FakeWork {
           project.id,
         );
         return reply(200, { statuses: this.statusesOfProject(scope.workspaceId, project.id) });
+      }),
+      listIssueChecklists: withIssue((scope, issue) =>
+        reply(200, {
+          checklists: this.checklists
+            .filter((c) => c.workspaceId === scope.workspaceId && c.issueId === issue.id)
+            .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt))
+            .map(viewChecklist),
+        }),
+      ),
+      createIssueChecklist: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const title = text(params.title)?.trim() ?? "";
+        if (!title || title.length > 200) return fail(400, "invalid_request", "A checklist needs a title");
+        const existing = this.checklists.filter((c) => c.issueId === issue.id);
+        const nextPos = existing.length > 0 ? Math.max(...existing.map((c) => c.position)) + 1 : 0;
+        const at = this.host.now().toISOString();
+        const created: T.IssueChecklist & { workspaceId: string } = {
+          id: this.host.id("ichk"),
+          workspaceId: scope.workspaceId,
+          issueId: issue.id,
+          title,
+          position: typeof params.position === "number" ? params.position : nextPos,
+          items: [],
+          createdAt: at,
+          updatedAt: at,
+        };
+        this.checklists.push(created);
+        this.emitIssueUpdated(issue);
+        return reply(201, { checklist: viewChecklist(created) });
+      }),
+      updateIssueChecklist: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const cl = this.checklists.find(
+          (c) => c.workspaceId === scope.workspaceId && c.issueId === issue.id && c.id === params.checklistId,
+        );
+        if (!cl) return fail(404, "not_found", "Checklist not found");
+        if (typeof params.title === "string") {
+          const title = params.title.trim();
+          if (!title || title.length > 200) return fail(400, "invalid_request", "A checklist needs a title");
+          cl.title = title;
+        }
+        if (typeof params.position === "number") cl.position = params.position;
+        cl.updatedAt = this.host.now().toISOString();
+        this.emitIssueUpdated(issue);
+        return reply(200, { checklist: viewChecklist(cl) });
+      }),
+      deleteIssueChecklist: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const before = this.checklists.length;
+        this.checklists = this.checklists.filter(
+          (c) =>
+            !(c.workspaceId === scope.workspaceId && c.issueId === issue.id && c.id === params.checklistId),
+        );
+        if (this.checklists.length === before) return fail(404, "not_found", "Checklist not found");
+        this.emitIssueUpdated(issue);
+        return reply(204, null);
+      }),
+      createIssueChecklistItem: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const cl = this.checklists.find(
+          (c) => c.workspaceId === scope.workspaceId && c.issueId === issue.id && c.id === params.checklistId,
+        );
+        if (!cl) return fail(404, "not_found", "Checklist not found");
+        const title = text(params.title)?.trim() ?? "";
+        if (!title || title.length > 300) return fail(400, "invalid_request", "An item needs a title");
+        const assigneeId = "assigneeId" in params ? (text(params.assigneeId) ?? null) : null;
+        if (
+          assigneeId !== null &&
+          !this.host.people(scope.workspaceId).some((p) => p.userId === assigneeId)
+        ) {
+          return fail(404, "not_found", "Member not found");
+        }
+        const dueDate = "dueDate" in params ? (text(params.dueDate) ?? null) : null;
+        if (dueDate !== null && !isIsoDate(dueDate)) return fail(400, "invalid_request", "Invalid dueDate");
+        const nextPos = cl.items.length > 0 ? Math.max(...cl.items.map((x) => x.position)) + 1 : 0;
+        const at = this.host.now().toISOString();
+        const item: T.IssueChecklistItem = {
+          id: this.host.id("ichki"),
+          checklistId: cl.id,
+          title,
+          done: params.done === true,
+          assigneeId,
+          dueDate,
+          position: typeof params.position === "number" ? params.position : nextPos,
+          createdAt: at,
+          updatedAt: at,
+        };
+        cl.items.push(item);
+        cl.updatedAt = at;
+        this.emitIssueUpdated(issue);
+        return reply(201, { item });
+      }),
+      updateIssueChecklistItem: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const cl = this.checklists.find(
+          (c) => c.workspaceId === scope.workspaceId && c.issueId === issue.id && c.id === params.checklistId,
+        );
+        if (!cl) return fail(404, "not_found", "Checklist not found");
+        const item = cl.items.find((x) => x.id === params.itemId);
+        if (!item) return fail(404, "not_found", "Checklist item not found");
+        if ("assigneeId" in params && params.assigneeId !== null) {
+          const assigneeId = text(params.assigneeId);
+          if (assigneeId && !this.host.people(scope.workspaceId).some((p) => p.userId === assigneeId)) {
+            return fail(404, "not_found", "Member not found");
+          }
+        }
+        if ("dueDate" in params && params.dueDate !== null) {
+          const dueDate = text(params.dueDate);
+          if (!dueDate || !isIsoDate(dueDate)) return fail(400, "invalid_request", "Invalid dueDate");
+        }
+        if (typeof params.title === "string") {
+          const title = params.title.trim();
+          if (!title || title.length > 300) return fail(400, "invalid_request", "An item needs a title");
+          item.title = title;
+        }
+        if (typeof params.done === "boolean") item.done = params.done;
+        if ("assigneeId" in params) item.assigneeId = text(params.assigneeId) ?? null;
+        if ("dueDate" in params) item.dueDate = text(params.dueDate) ?? null;
+        if (typeof params.position === "number") item.position = params.position;
+        const at = this.host.now().toISOString();
+        item.updatedAt = at;
+        cl.updatedAt = at;
+        this.emitIssueUpdated(issue);
+        return reply(200, { item });
+      }),
+      deleteIssueChecklistItem: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const cl = this.checklists.find(
+          (c) => c.workspaceId === scope.workspaceId && c.issueId === issue.id && c.id === params.checklistId,
+        );
+        if (!cl) return fail(404, "not_found", "Checklist not found");
+        const before = cl.items.length;
+        cl.items = cl.items.filter((x) => x.id !== params.itemId);
+        if (cl.items.length === before) return fail(404, "not_found", "Checklist item not found");
+        cl.updatedAt = this.host.now().toISOString();
+        this.emitIssueUpdated(issue);
+        return reply(204, null);
+      }),
+      listWorkTags: within((scope, params) => {
+        const projectId = text(params.projectId);
+        if (projectId !== undefined) {
+          const proj = checkProjectAction(scope, projectId, "view");
+          if ("status" in proj) return proj;
+          return reply(200, {
+            tags: this.workTags
+              .filter(
+                (t) =>
+                  t.workspaceId === scope.workspaceId && (t.projectId === null || t.projectId === projectId),
+              )
+              .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+              .map(({ workspaceId: _, ...t }) => t),
+          });
+        }
+        const visibleProjects = new Set(
+          this.projects
+            .filter((p) => p.workspaceId === scope.workspaceId && this.projectRole(scope, p) !== "none")
+            .map((p) => p.id),
+        );
+        return reply(200, {
+          tags: this.workTags
+            .filter(
+              (t) =>
+                t.workspaceId === scope.workspaceId &&
+                (t.projectId === null || visibleProjects.has(t.projectId)),
+            )
+            .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+            .map(({ workspaceId: _, ...t }) => t),
+        });
+      }),
+      createWorkTag: within((scope, params) => {
+        const name = text(params.name)?.trim() ?? "";
+        if (!name || name.length > 40) return fail(400, "invalid_request", "A tag needs a name");
+        const projectId = "projectId" in params ? (text(params.projectId) ?? null) : null;
+        if (projectId !== null) {
+          const proj = checkProjectAction(scope, projectId, "edit_task");
+          if ("status" in proj) return proj;
+        }
+        const lower = name.toLowerCase();
+        if (
+          this.workTags.some(
+            (t) =>
+              t.workspaceId === scope.workspaceId &&
+              t.projectId === projectId &&
+              t.name.toLowerCase() === lower,
+          )
+        ) {
+          return fail(409, "work_tag.duplicate", "A tag with that name already exists");
+        }
+        const created: T.WorkTag & { workspaceId: string } = {
+          id: this.host.id("wtag"),
+          workspaceId: scope.workspaceId,
+          projectId,
+          name,
+          color: (text(params.color) as T.ProjectTone | undefined) ?? "cobalt",
+          createdAt: this.host.now().toISOString(),
+        };
+        this.workTags.push(created);
+        if (projectId !== null) {
+          const project = this.projects.find(
+            (p) => p.workspaceId === scope.workspaceId && p.id === projectId,
+          );
+          if (project) {
+            this.emitProjectAudience(
+              scope.workspaceId,
+              this.projectAudience(project),
+              "project.updated",
+              project.id,
+            );
+          }
+        } else {
+          this.host.emit(scope.workspaceId, { type: "work_tag.list_updated" });
+        }
+        const { workspaceId: _, ...tag } = created;
+        return reply(201, { tag });
+      }),
+      deleteWorkTag: within((scope, params) => {
+        const tag = this.workTags.find((t) => t.workspaceId === scope.workspaceId && t.id === params.tagId);
+        if (!tag) return fail(404, "not_found", "Tag not found");
+        if (tag.projectId !== null) {
+          const project = this.projects.find(
+            (p) => p.workspaceId === scope.workspaceId && p.id === tag.projectId,
+          );
+          const role = project ? this.projectRole(scope, project) : "none";
+          if (role === "none") return fail(404, "not_found", "Tag not found");
+          if (role !== "manager") return fail(403, "forbidden", "Forbidden");
+          this.workTags = this.workTags.filter((t) => t !== tag);
+          if (project) {
+            this.emitProjectAudience(
+              scope.workspaceId,
+              this.projectAudience(project),
+              "project.updated",
+              project.id,
+            );
+          }
+          return reply(204, null);
+        }
+        if (!configures(scope)) return fail(403, "forbidden", "Only admins can delete workspace tags");
+        this.workTags = this.workTags.filter((t) => t !== tag);
+        this.host.emit(scope.workspaceId, { type: "work_tag.list_updated" });
+        return reply(204, null);
       }),
       ...extras.operations(this.kit),
     };

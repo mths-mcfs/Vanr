@@ -1179,10 +1179,14 @@ describe("issues of a private channel", () => {
       const child = await createIssue(server.deps, {
         workspaceId,
         title: "Secret step",
-        parentId: open.id,
         channelId: secret,
         author: { type: "person", id: ana.user.id },
       });
+      // Seed a legacy cross-channel parent link directly to verify read-side subIssues ACL filtering.
+      await server.deps.db
+        .update(schema.issues)
+        .set({ parentId: open.id })
+        .where(eq(schema.issues.id, child.id));
       const subs = async (who: Person) =>
         (await ok<Issue>(call(who, workspaceId, "GET", `/issues/seq/${open.number}`))).subIssues.map(
           (s) => s.id,

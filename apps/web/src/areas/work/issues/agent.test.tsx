@@ -998,4 +998,190 @@ describe("the fake server's rules for issues", () => {
     expect(await call("DELETE", "/issue-fields/ifld_night")).toBe(404);
     expect(server.work.extras.fields.map((field) => field.id)).toEqual(["ifld_night"]);
   });
+
+  test("S11-S14: web fake enforces debate project scope, blocker viewer ACL, checklist audience intersection, column-move position, and 300-char item cap", async () => {
+    const { server, jar } = caller();
+    const post = async (asUser: string, path: string, body?: unknown, method = "POST") => {
+      const userJar = newJar();
+      userJar.session = server.sessionFor(asUser);
+      const res = await server.fetch(userJar)(`${WS}${path}`, {
+        method,
+        headers: { "content-type": "application/json" },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: res.status, body: res.status === 204 ? null : await res.json() };
+    };
+
+    // Private channel for Ana only
+    const chRes = await post("usr_ana", "/channels", { name: "ana-vault", visibility: "private" });
+    const vaultId = (chRes.body as { id: string }).id;
+
+    // S11: private project task cannot open workspace debate without channel (403); with vault channel preserves projectId + compatible parent
+    const privTaskRes = await post("usr_ana", "/issues", {
+      title: "Roadmap secret",
+      projectId: "prj_roadmap",
+      channelId: vaultId,
+    });
+    const privTask = privTaskRes.body as { id: string; number: number };
+    const privNoChanRes = await post("usr_ana", "/issues", {
+      title: "Roadmap no chan",
+      projectId: "prj_roadmap",
+    });
+    const privNoChan = privNoChanRes.body as { id: string };
+    const badDebate = await post("usr_ana", "/debates", {
+      title: "Leak",
+      goal: "Should fail",
+      agentIds: ["agt_scout"],
+      sourceIssueId: privNoChan.id,
+    });
+    expect(badDebate.status).toBe(403);
+    const okDebate = await post("usr_ana", "/debates", {
+      title: "Vault debate",
+      goal: "Plan safely",
+      agentIds: ["agt_scout"],
+      sourceIssueId: privTask.id,
+      channelId: vaultId,
+    });
+    expect(okDebate.status).toBe(201);
+    const derived = await post("usr_ana", `/debates/${(okDebate.body as { id: string }).id}/issues`, {
+      items: [{ title: "Derived private step" }],
+    });
+    expect(derived.status).toBe(201);
+    const derivedSeq = (derived.body as { numbers: number[] }).numbers[0];
+    const derivedFull = (await post("usr_ana", `/issues/seq/${derivedSeq}`, undefined, "GET")).body as {
+      projectId: string | null;
+      parent: { id: string } | null;
+    };
+    expect(derivedFull.projectId).toBe("prj_roadmap");
+    expect(derivedFull.parent?.id).toBe(privTask.id);
+
+    // S12: viewer on private project is rejected (403) on addIssueBlocker, and checklist issue.updated crosses project & channel audience
+    await post("usr_ana", "/projects/prj_roadmap/members", { userId: "usr_iris", role: "viewer" });
+    const blockerAttempt = await post("usr_iris", `/issues/${privNoChan.id}/blocked-by`, {
+      issueId: privNoChan.id,
+    });
+    expect(blockerAttempt.status).toBe(403);
+
+    const anaEvents: Record<string, unknown>[] = [];
+    const jonasEvents: Record<string, unknown>[] = [];
+    const anaSock = server.socketFactory(jar)(
+      "wss://vanr.test/api/v1/realtime?workspaceId=workspace_birchwood",
+    );
+    anaSock.onmessage = (ev) => {
+      if (typeof ev.data === "string") anaEvents.push(JSON.parse(ev.data) as Record<string, unknown>);
+    };
+    const jonasJar = newJar();
+    jonasJar.session = server.sessionFor("usr_jonas");
+    const jonasSock = server.socketFactory(jonasJar)(
+      "wss://vanr.test/api/v1/realtime?workspaceId=workspace_birchwood",
+    );
+    jonasSock.onmessage = (ev) => {
+      if (typeof ev.data === "string") jonasEvents.push(JSON.parse(ev.data) as Record<string, unknown>);
+    };
+    const clRes = await post("usr_ana", `/issues/${privTask.id}/checklists`, { title: "Private list" });
+    expect(clRes.status).toBe(201);
+    const clId = (clRes.body as { checklist: { id: string } }).checklist.id;
+    expect(
+      anaEvents.some((f) => {
+        const event = f.event as { type?: string; issueId?: string } | undefined;
+        return event?.type === "issue.updated" && event.issueId === privTask.id;
+      }),
+    ).toBe(true);
+    expect(
+      jonasEvents.some((f) => {
+        const event = f.event as { type?: string; issueId?: string } | undefined;
+        return event?.type === "issue.updated" && event.issueId === privTask.id;
+      }),
+    ).toBe(false);
+
+    // S14: checklist item title > 300 chars rejected on create & PATCH
+    const tooLong = "a".repeat(301);
+    expect(
+      (await post("usr_ana", `/issues/${privTask.id}/checklists/${clId}/items`, { title: tooLong })).status,
+    ).toBe(400);
+    const itemRes = await post("usr_ana", `/issues/${privTask.id}/checklists/${clId}/items`, { title: "OK" });
+    expect(itemRes.status).toBe(201);
+    const itemId = (itemRes.body as { item: { id: string } }).item.id;
+    expect(
+      (
+        await post(
+          "usr_ana",
+          `/issues/${privTask.id}/checklists/${clId}/items/${itemId}`,
+          { title: tooLong },
+          "PATCH",
+        )
+      ).status,
+    ).toBe(400);
+
+    // S13: moving across columns without boardPosition/after places card at top before `after` reorder
+    const a = (await post("usr_ana", "/issues", { title: "A", projectId: "prj_catalogue" })).body as {
+      id: string;
+    };
+    const b = (await post("usr_ana", "/issues", { title: "B", projectId: "prj_roadmap" })).body as {
+      id: string;
+    };
+    await post("usr_ana", `/issues/${b.id}`, { projectId: "prj_catalogue" }, "PATCH");
+    const c = (await post("usr_ana", "/issues", { title: "C", projectId: "prj_catalogue" })).body as {
+      id: string;
+    };
+    await post("usr_ana", `/issues/${c.id}`, { after: b.id }, "PATCH");
+    const listed = (await post("usr_ana", "/issues?projectId=prj_catalogue", undefined, "GET")).body as {
+      issues: { title: string }[];
+    };
+    expect(listed.issues.map((i) => i.title)).toEqual(["B", "C", "A"]);
+
+    // S21: after source task's project turns private, outsiders lose origin.issueSeq and createDebateIssue returns 403
+    const openProj = (await post("usr_ana", "/projects", { name: "Will restrict", visibility: "workspace" }))
+      .body as { project: { id: string } };
+    const srcTask = (
+      await post("usr_iris", "/issues", { title: "Source for debate", projectId: openProj.project.id })
+    ).body as { id: string; number: number };
+    const irisDebate = (
+      await post("usr_iris", "/debates", {
+        title: "Open debate before restriction",
+        goal: "Decide plan",
+        agentIds: ["agt_scout"],
+        sourceIssueId: srcTask.id,
+      })
+    ).body as { id: string; origin: { kind: string; issueSeq?: number } | null };
+    expect(irisDebate.origin?.issueSeq).toBe(srcTask.number);
+    expect(
+      (await post("usr_ana", `/projects/${openProj.project.id}`, { visibility: "private" }, "PATCH")).status,
+    ).toBe(200);
+    const irisDetail = (await post("usr_iris", `/debates/${irisDebate.id}`, undefined, "GET")).body as {
+      origin: { kind: string; issueSeq?: number } | null;
+    };
+    expect(irisDetail.origin).toEqual({ kind: "issue" });
+    const irisList = (await post("usr_iris", "/debates", undefined, "GET")).body as {
+      debates: { id: string; origin: { kind: string; issueSeq?: number } | null }[];
+    };
+    expect(irisList.debates.find((d) => d.id === irisDebate.id)?.origin).toEqual({ kind: "issue" });
+    const anaDetail = (await post("usr_ana", `/debates/${irisDebate.id}`, undefined, "GET")).body as {
+      origin: { kind: string; issueSeq?: number } | null;
+    };
+    expect(anaDetail.origin?.issueSeq).toBe(srcTask.number);
+    const blockedConvert = await post("usr_iris", `/debates/${irisDebate.id}/issues`, {
+      items: [{ title: "Should fail 403" }],
+    });
+    expect(blockedConvert.status).toBe(403);
+
+    // S22: explicit delegate: null overrides legacy agent assignee on create in both private and workspace projects
+    const privNoDel = await post("usr_ana", "/issues", {
+      title: "Private explicit null delegate",
+      projectId: "prj_roadmap",
+      assignee: { type: "agent", id: "agt_scout" },
+      delegate: null,
+    });
+    expect(privNoDel.status).toBe(201);
+    expect((privNoDel.body as { delegate: unknown; assignee: unknown }).delegate).toBeNull();
+    expect((privNoDel.body as { delegate: unknown; assignee: unknown }).assignee).toBeNull();
+    const wsNoDel = await post("usr_ana", "/issues", {
+      title: "Workspace explicit null delegate",
+      projectId: "prj_catalogue",
+      assignee: { type: "agent", id: "agt_scout" },
+      delegate: null,
+    });
+    expect(wsNoDel.status).toBe(201);
+    expect((wsNoDel.body as { delegate: unknown; assignee: unknown }).delegate).toBeNull();
+  });
 });

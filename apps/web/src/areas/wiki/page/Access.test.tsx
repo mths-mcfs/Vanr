@@ -45,7 +45,7 @@ describe("losing a page", () => {
       server,
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     const side = await screen.findByRole("dialog", { name: "Comments and proposals" });
     expect(await within(side).findByText("A note on the restricted page")).toBeDefined();
     const notesRead = () => server.calls.filter((call) => call.method === "getWikiPageAnnotations").length;
@@ -108,7 +108,7 @@ describe("losing a page", () => {
       server,
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -129,7 +129,7 @@ describe("losing a page", () => {
       server,
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -149,7 +149,7 @@ describe("losing a page", () => {
       server,
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Who reads it…" }));
     const dialog = await screen.findByRole("dialog", { name: "Who reads Ink suppliers" });
@@ -290,7 +290,7 @@ describe("losing a page", () => {
       server,
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     checklist.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
     checklist.slug = "press-checklist-restricted";
     await act(async () => FakeCollabSocket.instances[0]?.serverClose(4403, "access-revoked"));

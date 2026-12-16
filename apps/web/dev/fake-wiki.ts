@@ -14,6 +14,7 @@ type Version = {
   author: T.ActorRef;
   at: string;
   note: string | null;
+  promotion?: T.WikiPromotionMeta | null;
 };
 export type FakePage = {
   workspaceId: string;
@@ -21,6 +22,7 @@ export type FakePage = {
   slug: string;
   docKind?: T.WikiDocKind;
   docStatus?: T.WikiDocStatus;
+  officialVersion?: number | null;
   title: string;
   folder: string;
   tags: string[];
@@ -296,6 +298,12 @@ export class FakeWiki {
       restricted: (page.access ?? null) !== null,
       ...(page.docKind !== undefined && { docKind: page.docKind }),
       ...(page.docStatus !== undefined && { docStatus: page.docStatus }),
+      officialVersion:
+        page.officialVersion !== undefined
+          ? page.officialVersion
+          : page.docStatus === "official"
+            ? last.version
+            : null,
       slug: page.slug,
       sortOrder: page.sortOrder ?? null,
       sourceType: null,
@@ -336,9 +344,13 @@ export class FakeWiki {
       body: page.versions.at(-1)?.body ?? "",
       draft: null,
       editable: !page.locked || admin,
-      history: [...page.versions]
-        .reverse()
-        .map(({ version, author, at, note }) => ({ version, author, at, note })),
+      history: [...page.versions].reverse().map(({ version, author, at, note, promotion }) => ({
+        version,
+        author,
+        at,
+        note,
+        promotion: promotion ?? null,
+      })),
       inboundLinks: inbound.map((other) => ({ slug: other.slug, title: other.title })),
       reads: {
         agents: [],
@@ -369,6 +381,10 @@ export class FakeWiki {
     note: string | null,
   ) {
     const last = page.versions.at(-1) as Version;
+    if (page.docStatus === "official") {
+      page.officialVersion = page.officialVersion ?? last.version;
+      page.docStatus = "draft";
+    }
     page.versions.push({
       version: last.version + 1,
       title: change.title ?? last.title,

@@ -52,6 +52,11 @@ export interface FakeState {
   projects: (Omit<T.Project, "openIssueCount" | "statuses"> & { workspaceId: string })[];
   projectMembers: (Omit<T.ProjectMember, "name" | "handle"> & { workspaceId: string })[];
   projectStatuses: (T.ProjectStatus & { workspaceId: string })[];
+  issueColumns: (T.IssueColumn & { workspaceId: string })[];
+  issues: (T.Issue & { workspaceId: string; parentId: string | null })[];
+  issueChecklists: (T.IssueChecklist & { workspaceId: string })[];
+  workTags: (T.WorkTag & { workspaceId: string })[];
+  files: { id: string; workspaceId: string; channelId: string | null; deletedAt: string | null }[];
 }
 
 export interface FakeServerOptions {
@@ -89,6 +94,28 @@ const VISIBILITY_SCHEMA = s.literal("private", "sector", "workspace");
 const VIEW_TYPE_SCHEMA = s.literal("board", "calendar", "list", "timeline");
 const MEMBER_ROLE_SCHEMA = s.literal("editor", "manager", "viewer");
 const STAGE_SCHEMA = s.literal("todo", "in_progress", "reviewing", "done", "canceled");
+const PRIORITY_SCHEMA = s.literal("high", "low", "medium", "none", "urgent");
+const ACTOR_SCHEMA = s.object({ type: s.literal("person", "agent"), id: s.string });
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isIsoDate(value: string): boolean {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function seedWorkspaceColumns(workspaceId: string): (T.IssueColumn & { workspaceId: string })[] {
+  return PROJECT_STAGES.map((stage, position) => ({
+    id: `col_${workspaceId}_${stage}`,
+    workspaceId,
+    projectId: null,
+    name: "",
+    stage,
+    color: null,
+    position,
+    agentId: null,
+  }));
+}
 
 function seedProjectStatuses(
   workspaceId: string,
@@ -281,6 +308,11 @@ function sampleState(): FakeState {
         agentId: null,
       })),
     ],
+    issueColumns: seedWorkspaceColumns(workspaceId),
+    issues: [],
+    issueChecklists: [],
+    workTags: [],
+    files: [],
   };
 }
 
@@ -324,6 +356,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         projects: [],
         projectMembers: [],
         projectStatuses: [],
+        issueColumns: [],
+        issues: [],
+        issueChecklists: [],
+        workTags: [],
+        files: [],
       }
     : sampleState();
   let me: string | null =
@@ -414,7 +451,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     }
     if (p.visibility === "sector") {
       if (!p.sectorId) return isCreator ? "manager" : "none";
-      if (!sec || !sec.memberIds.includes(m.userId)) return "none";
+      if (!sec?.memberIds.includes(m.userId)) return "none";
       return isCreator || sec.leadIds.includes(m.userId) ? "manager" : "editor";
     }
     const pm = state.projectMembers.find(
@@ -435,9 +472,142 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       st.position = idx;
     });
   };
-  const toProject = (p: FakeState["projects"][number]): T.Project => {
+  const readsChannel = (m: FakeState["members"][number], channelId: string) => {
+    const c = state.channels.find((x) => x.id === channelId && x.workspaceId === m.workspaceId);
+    return Boolean(c && (c.visibility === "public" || c.memberIds.includes(m.userId)));
+  };
+  const canSeeFile = (m: FakeState["members"][number], fileId: string) => {
+    const f = state.files.find(
+      (x) => x.id === fileId && x.workspaceId === m.workspaceId && x.deletedAt === null,
+    );
+    return Boolean(f && (f.channelId === null || readsChannel(m, f.channelId)));
+  };
+  const workspaceColumnsOf = (workspaceId: string) => {
+    let cols = state.issueColumns.filter((x) => x.workspaceId === workspaceId);
+    if (cols.length === 0) {
+      cols = seedWorkspaceColumns(workspaceId);
+      state.issueColumns.push(...cols);
+    }
+    return cols.sort((a, b) => a.position - b.position);
+  };
+  const boardColumnsOf = (workspaceId: string, projectId: string | null) =>
+    projectId
+      ? state.projectStatuses
+          .filter((x) => x.workspaceId === workspaceId && x.projectId === projectId)
+          .sort((a, b) => a.position - b.position)
+      : workspaceColumnsOf(workspaceId);
+  const stageOf = (workspaceId: string, columnId: string): T.IssueStage =>
+    state.issueColumns.find((x) => x.workspaceId === workspaceId && x.id === columnId)?.stage ??
+    state.projectStatuses.find((x) => x.workspaceId === workspaceId && x.id === columnId)?.stage ??
+    "todo";
+  const seesIssue = (m: FakeState["members"][number], issue: FakeState["issues"][number]): boolean => {
+    if (issue.workspaceId !== m.workspaceId) return false;
+    if (issue.projectId) {
+      const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === issue.projectId);
+      if (!p || projectRoleOf(m, p) === "none") return false;
+    }
+    return issue.channelId === null || readsChannel(m, issue.channelId);
+  };
+  const requireProjectAction = (
+    m: FakeState["members"][number],
+    projectId: string,
+    need: "view" | "create_task" | "edit_task" | "manage",
+  ) => {
+    const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === projectId);
+    if (!p) throw new Fail(404, "not_found", "Project not found");
+    const role = projectRoleOf(m, p);
+    if (role === "none") throw new Fail(404, "not_found", "Project not found");
+    if (need === "manage" && role !== "manager") {
+      throw new Fail(403, "forbidden", "You don't have permission for this project action");
+    }
+    if ((need === "create_task" || need === "edit_task") && role === "viewer") {
+      throw new Fail(403, "forbidden", "You don't have permission for this project action");
+    }
+    return p;
+  };
+  const requireIssue = (req: Request, need: "view" | "edit") => {
+    const m = membership(req.params.workspaceId);
+    const issue = state.issues.find((x) => x.workspaceId === m.workspaceId && x.id === req.params.issueId);
+    if (!issue || !seesIssue(m, issue)) throw new Fail(404, "not_found", "Issue not found");
+    if (need === "edit" && issue.projectId) {
+      const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === issue.projectId);
+      if (!p || projectRoleOf(m, p) === "viewer") {
+        throw new Fail(403, "forbidden", "You don't have permission for this task action");
+      }
+    }
+    return { m, issue };
+  };
+  const assertDateRange = (startDate: string | null, dueDate: string | null) => {
+    if (startDate !== null && !isIsoDate(startDate)) {
+      throw new Fail(400, "invalid_request", "Invalid startDate");
+    }
+    if (dueDate !== null && !isIsoDate(dueDate)) {
+      throw new Fail(400, "invalid_request", "Invalid dueDate");
+    }
+    if (startDate !== null && dueDate !== null && startDate > dueDate) {
+      throw new Fail(400, "issue.date_range", "startDate must be on or before dueDate");
+    }
+  };
+  const projectAllowsAgent = (p: FakeState["projects"][number]) =>
+    p.visibility === "workspace" || (p.visibility === "sector" && p.sectorId !== null);
+  const assertParentScope = (
+    parent: FakeState["issues"][number],
+    projectId: string | null,
+    channelId: string | null,
+  ) => {
+    if ((projectId ?? null) !== (parent.projectId ?? null)) {
+      throw new Fail(400, "issue.parent_scope", "Subtask must stay in its parent's project");
+    }
+    if ((channelId ?? null) !== (parent.channelId ?? null)) {
+      throw new Fail(400, "issue.parent_scope", "Subtask must stay within its parent's channel");
+    }
+  };
+  const toIssue = (m: FakeState["members"][number], issue: FakeState["issues"][number]): T.Issue => {
+    const parent = issue.parentId
+      ? state.issues.find((x) => x.id === issue.parentId && seesIssue(m, x))
+      : undefined;
+    const subIssues = state.issues
+      .filter((x) => x.parentId === issue.id && seesIssue(m, x))
+      .sort((a, b) => {
+        const ap = a.subtaskPosition ?? null;
+        const bp = b.subtaskPosition ?? null;
+        if (ap !== null && bp !== null && ap !== bp) return ap - bp;
+        if (ap !== null && bp === null) return -1;
+        if (ap === null && bp !== null) return 1;
+        return a.number - b.number;
+      })
+      .map((x) => ({
+        id: x.id,
+        number: x.number,
+        title: x.title,
+        status: stageOf(x.workspaceId, x.columnId),
+      }));
+    const { workspaceId: _w, parentId: _p, ...rest } = issue;
+    return {
+      ...rest,
+      status: stageOf(issue.workspaceId, issue.columnId),
+      parent: parent ? { id: parent.id, number: parent.number, title: parent.title } : null,
+      subIssues,
+      files: issue.files.filter((fileId) => canSeeFile(m, fileId)),
+    };
+  };
+  const toChecklist = (c: FakeState["issueChecklists"][number]): T.IssueChecklist => {
+    const { workspaceId: _w, ...rest } = c;
+    return {
+      ...rest,
+      items: [...c.items].sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt)),
+    };
+  };
+  const toProject = (p: FakeState["projects"][number], m?: FakeState["members"][number]): T.Project => {
     const { workspaceId: _w, ...rest } = p;
-    return { ...rest, openIssueCount: 0, statuses: projectStatusesOf(p.workspaceId, p.id) };
+    const openIssueCount = m
+      ? state.issues.filter((i) => {
+          if (i.projectId !== p.id || (i.archivedAt ?? null) !== null) return false;
+          const st = stageOf(i.workspaceId, i.columnId);
+          return st !== "done" && st !== "canceled" && seesIssue(m, i);
+        }).length
+      : 0;
+    return { ...rest, openIssueCount, statuses: projectStatusesOf(p.workspaceId, p.id) };
   };
   const toProjectMember = (pm: FakeState["projectMembers"][number]): T.ProjectMember => {
     const personRow = state.members.find((x) => x.workspaceId === pm.workspaceId && x.userId === pm.userId);
@@ -699,7 +869,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
               (!sectorId || p.sectorId === sectorId),
           )
           .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt))
-          .map(toProject),
+          .map((p) => toProject(p, m)),
       };
     },
     createProject: (req) => {
@@ -756,11 +926,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       }
       state.projectStatuses.push(...seedProjectStatuses(m.workspaceId, p.id, newId));
       const statuses = projectStatusesOf(m.workspaceId, p.id);
-      return { project: toProject(p), statuses };
+      return { project: toProject(p, m), statuses };
     },
     getProject: (req) => {
-      const { p } = projectIn(req, "view");
-      return { project: toProject(p), statuses: projectStatusesOf(p.workspaceId, p.id) };
+      const { m, p } = projectIn(req, "view");
+      return { project: toProject(p, m), statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
     updateProject: (req) => {
       const { m, p } = projectIn(req, "manage");
@@ -812,14 +982,27 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           role: "manager",
           createdAt: at,
         });
+        for (const st of state.projectStatuses) {
+          if (st.workspaceId === m.workspaceId && st.projectId === p.id) st.agentId = null;
+        }
+        for (const iss of state.issues) {
+          if (iss.workspaceId === m.workspaceId && iss.projectId === p.id) {
+            if (iss.delegate !== null) iss.delegate = null;
+            if (iss.assignee?.type === "agent") iss.assignee = null;
+          }
+        }
       }
-      return { project: toProject(p), statuses: projectStatusesOf(p.workspaceId, p.id) };
+      return { project: toProject(p, m), statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
     deleteProject: (req) => {
-      const { p } = projectIn(req, "manage");
+      const { m, p } = projectIn(req, "manage");
+      if (state.issues.some((i) => i.workspaceId === m.workspaceId && i.projectId === p.id)) {
+        throw new Fail(409, "project.has_items", "This project still has linked tasks");
+      }
       state.projects = state.projects.filter((x) => x.id !== p.id);
       state.projectMembers = state.projectMembers.filter((x) => x.projectId !== p.id);
       state.projectStatuses = state.projectStatuses.filter((x) => x.projectId !== p.id);
+      state.workTags = state.workTags.filter((x) => x.projectId !== p.id);
       return null;
     },
     listProjectMembers: (req) => {
@@ -995,7 +1178,19 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (input.name !== undefined) col.name = input.name.trim();
       if (input.color !== undefined) col.color = input.color;
       if (input.agentId !== undefined) col.agentId = input.agentId;
-      if (stageChanged) col.stage = nextStage;
+      if (stageChanged) {
+        const at = now().toISOString();
+        for (const issue of state.issues) {
+          if (issue.workspaceId !== p.workspaceId || issue.columnId !== col.id) continue;
+          if (col.stage !== "done" && nextStage === "done") {
+            issue.completedAt = issue.completedAt ?? at;
+          } else if (col.stage === "done" && nextStage !== "done") {
+            issue.completedAt = null;
+          }
+          issue.status = nextStage;
+        }
+        col.stage = nextStage;
+      }
       if (stageChanged || input.index !== undefined) {
         const rest = cols.filter((x) => x.id !== col.id);
         if (stageChanged) {
@@ -1035,15 +1230,579 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         throw new Fail(409, "issue.column_last_of_stage", "Each stage keeps at least one status");
       }
       const moveTo = req.query.get("moveTo");
-      if (moveTo !== null) {
-        const target = cols.find((x) => x.id === moveTo);
-        if (!target || target.id === col.id) {
-          throw new Fail(400, "issue.column_move_to", "Pick another status of this project");
+      const target = moveTo !== null ? cols.find((x) => x.id === moveTo) : undefined;
+      if (moveTo !== null && (!target || target.id === col.id)) {
+        throw new Fail(400, "issue.column_move_to", "Pick another status of this project");
+      }
+      const linked = state.issues
+        .filter((i) => i.workspaceId === p.workspaceId && i.columnId === col.id)
+        .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
+      if (linked.length > 0 && !target) {
+        throw new Fail(400, "issue.column_move_to", "Choose a target status for this column's tasks");
+      }
+      if (linked.length > 0 && target) {
+        const at = now().toISOString();
+        let top = Math.max(
+          -1,
+          ...state.issues
+            .filter((i) => i.workspaceId === p.workspaceId && i.columnId === target.id)
+            .map((i) => i.boardPosition),
+        );
+        for (const issue of linked) {
+          issue.columnId = target.id;
+          issue.boardPosition = ++top;
+          if (col.stage !== "done" && target.stage === "done") {
+            issue.completedAt = issue.completedAt ?? at;
+          } else if (col.stage === "done" && target.stage !== "done") {
+            issue.completedAt = null;
+          }
+          issue.status = target.stage;
         }
       }
       state.projectStatuses = state.projectStatuses.filter((x) => x.id !== col.id);
       saveProjectStatusOrder(cols.filter((x) => x.id !== col.id));
       return { statuses: projectStatusesOf(p.workspaceId, p.id) };
+    },
+    listIssueColumns: (req) => {
+      const m = membership(req.params.workspaceId);
+      return { columns: workspaceColumnsOf(m.workspaceId).map(({ workspaceId: _w, ...c }) => c) };
+    },
+    listIssues: (req) => {
+      const m = membership(req.params.workspaceId);
+      const q = (req.query.get("q") ?? "").trim().replace(/^#/, "").toLowerCase();
+      const projectId = req.query.get("projectId");
+      const includeArchived =
+        req.query.get("includeArchived") === "true" || req.query.get("includeArchived") === "1";
+      const rawLimit = req.query.get("limit");
+      const rawOffset = req.query.get("offset");
+      const limit = rawLimit !== null ? Math.min(Math.max(Number(rawLimit) || 1, 1), 1000) : 1000;
+      const offset = rawOffset !== null ? Math.max(Number(rawOffset) || 0, 0) : 0;
+      const filtered = state.issues
+        .filter((issue) => seesIssue(m, issue))
+        .filter((issue) => includeArchived || (issue.archivedAt ?? null) === null)
+        .filter((issue) =>
+          projectId === null
+            ? true
+            : projectId === "none"
+              ? (issue.projectId ?? null) === null
+              : issue.projectId === projectId,
+        )
+        .filter(
+          (issue) =>
+            q === "" ||
+            issue.title.toLowerCase().includes(q) ||
+            issue.description.toLowerCase().includes(q) ||
+            String(issue.number).includes(q),
+        )
+        .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
+      return { issues: filtered.slice(offset, offset + limit).map((issue) => toIssue(m, issue)) };
+    },
+    getIssueBySeq: (req) => {
+      const m = membership(req.params.workspaceId);
+      const issue = state.issues.find((x) => String(x.number) === req.params.issueSeq && seesIssue(m, x));
+      if (!issue) throw new Fail(404, "not_found", "Issue not found");
+      return toIssue(m, issue);
+    },
+    createIssue: (req) => {
+      const m = membership(req.params.workspaceId);
+      const input = bodyOf(
+        s.object({
+          title: s.string,
+          description: s.optional(s.string),
+          columnId: s.optional(s.string),
+          channelId: s.optional(s.string),
+          projectId: s.optional(s.nullable(s.string)),
+          parentId: s.optional(s.nullable(s.string)),
+          priority: s.optional(PRIORITY_SCHEMA),
+          assignee: s.optional(s.nullable(ACTOR_SCHEMA)),
+          delegate: s.optional(s.nullable(ACTOR_SCHEMA)),
+          delegatedSectorId: s.optional(s.nullable(s.string)),
+          startDate: s.optional(s.nullable(s.string)),
+          dueDate: s.optional(s.nullable(s.string)),
+          subtaskPosition: s.optional(s.nullable(s.number)),
+          labels: s.optional(s.array(s.string)),
+          fileIds: s.optional(s.array(s.string)),
+          criteria: s.optional(s.array(s.string)),
+        }),
+        req.body,
+      );
+      const title = input.title.trim();
+      if (!title || title.length > 300)
+        throw new Fail(400, "invalid_request", "A title of 1 to 300 characters");
+      let projectId = input.projectId ?? null;
+      let channelId = input.channelId ?? null;
+      const parentId = input.parentId ?? null;
+      if (parentId !== null) {
+        const parent = state.issues.find((x) => x.id === parentId && seesIssue(m, x));
+        if (!parent) throw new Fail(404, "not_found", "Parent issue not found");
+        if (input.projectId === undefined) projectId = parent.projectId ?? null;
+        if (input.channelId === undefined) channelId = parent.channelId;
+        assertParentScope(parent, projectId, channelId);
+      }
+      if (projectId !== null) requireProjectAction(m, projectId, "create_task");
+      if (channelId !== null && !readsChannel(m, channelId)) {
+        throw new Fail(404, "not_found", "Channel not found");
+      }
+      const startDate = input.startDate ?? null;
+      const dueDate = input.dueDate ?? null;
+      assertDateRange(startDate, dueDate);
+      const delegatedSectorId = input.delegatedSectorId ?? null;
+      if (delegatedSectorId !== null) requireWritableSector(m, delegatedSectorId);
+      const fileIds = [...new Set(input.fileIds ?? [])];
+      for (const fileId of fileIds) {
+        if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+      }
+      const delegate =
+        input.delegate !== undefined
+          ? input.delegate
+          : input.assignee?.type === "agent"
+            ? input.assignee
+            : null;
+      if (delegate !== null && projectId !== null) {
+        const proj = state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === projectId);
+        if (proj && !projectAllowsAgent(proj)) {
+          throw new Fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+        }
+      }
+      const cols = boardColumnsOf(m.workspaceId, projectId);
+      const column = input.columnId
+        ? cols.find((c) => c.id === input.columnId)
+        : (cols.find((c) => c.stage === "todo") ?? cols[0]);
+      if (!column) throw new Fail(404, "not_found", "Column not found");
+      const at = now().toISOString();
+      const number =
+        Math.max(0, ...state.issues.filter((i) => i.workspaceId === m.workspaceId).map((i) => i.number)) + 1;
+      const top = Math.min(
+        1024,
+        ...state.issues.filter((i) => i.columnId === column.id).map((i) => i.boardPosition),
+      );
+      const issue: FakeState["issues"][number] = {
+        id: newId("iss_"),
+        workspaceId: m.workspaceId,
+        parentId,
+        number,
+        title,
+        description: input.description ?? "",
+        columnId: column.id,
+        status: column.stage,
+        boardPosition: top - 1024,
+        channelId,
+        projectId,
+        priority: input.priority ?? "none",
+        assignee: input.assignee?.type === "person" ? input.assignee : null,
+        delegate,
+        delegatedSectorId,
+        delegation: null,
+        sessionCapUsd: null,
+        startDate,
+        dueDate,
+        completedAt: column.stage === "done" ? at : null,
+        archivedAt: null,
+        subtaskPosition: input.subtaskPosition ?? null,
+        labels: input.labels ?? [],
+        files: fileIds,
+        criteria: (input.criteria ?? []).map((text) => ({ id: newId("crit_"), text, done: false })),
+        fields: {},
+        parent: null,
+        subIssues: [],
+        blockedBy: [],
+        blocks: [],
+        debates: [],
+        pullRequests: [],
+        session: null,
+        triage: null,
+        work: null,
+        source: { kind: "manual" },
+        createdBy: { type: "person", id: m.userId },
+        createdAt: at,
+        updatedAt: at,
+      };
+      state.issues.push(issue);
+      return toIssue(m, issue);
+    },
+    updateIssue: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const input = bodyOf(
+        s.object({
+          title: s.optional(s.string),
+          description: s.optional(s.string),
+          columnId: s.optional(s.string),
+          boardPosition: s.optional(s.number),
+          after: s.optional(s.nullable(s.string)),
+          archived: s.optional(s.boolean),
+          projectId: s.optional(s.nullable(s.string)),
+          parentId: s.optional(s.nullable(s.string)),
+          priority: s.optional(PRIORITY_SCHEMA),
+          assignee: s.optional(s.nullable(ACTOR_SCHEMA)),
+          delegate: s.optional(s.nullable(ACTOR_SCHEMA)),
+          delegatedSectorId: s.optional(s.nullable(s.string)),
+          startDate: s.optional(s.nullable(s.string)),
+          dueDate: s.optional(s.nullable(s.string)),
+          subtaskPosition: s.optional(s.nullable(s.number)),
+          labels: s.optional(s.array(s.string)),
+          fileIds: s.optional(s.array(s.string)),
+        }),
+        req.body,
+      );
+      const currentProjectId = issue.projectId ?? null;
+      const nextProjectId = input.projectId !== undefined ? input.projectId : currentProjectId;
+      const projectChanged = nextProjectId !== currentProjectId;
+      if (projectChanged) {
+        if (state.issues.some((child) => child.parentId === issue.id)) {
+          throw new Fail(
+            409,
+            "issue.has_subtasks",
+            "Move or detach subtasks before moving this task to another project",
+          );
+        }
+        if (nextProjectId !== null) requireProjectAction(m, nextProjectId, "create_task");
+      }
+      const nextParentId = input.parentId !== undefined ? input.parentId : issue.parentId;
+      if (nextParentId !== null && (input.parentId !== undefined || projectChanged)) {
+        const parent = state.issues.find((x) => x.id === nextParentId && seesIssue(m, x));
+        if (!parent) throw new Fail(404, "not_found", "Parent issue not found");
+        for (let at: string | null = nextParentId; at !== null; ) {
+          if (at === issue.id)
+            throw new Fail(409, "issue.parent_cycle", "That would put the issue under itself");
+          at = state.issues.find((x) => x.id === at)?.parentId ?? null;
+        }
+        assertParentScope(parent, nextProjectId, issue.channelId);
+      }
+      const nextStartDate = input.startDate !== undefined ? input.startDate : (issue.startDate ?? null);
+      const nextDueDate = input.dueDate !== undefined ? input.dueDate : issue.dueDate;
+      assertDateRange(nextStartDate, nextDueDate);
+      if (input.delegatedSectorId !== undefined && input.delegatedSectorId !== null) {
+        requireWritableSector(m, input.delegatedSectorId);
+      }
+      let nextFiles: string[] | undefined;
+      if (input.fileIds !== undefined) {
+        nextFiles = [...new Set(input.fileIds)];
+        for (const fileId of nextFiles) {
+          if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+        }
+      }
+      const prevStage = stageOf(issue.workspaceId, issue.columnId);
+      const targetCols = boardColumnsOf(m.workspaceId, nextProjectId);
+      let nextColumnId = issue.columnId;
+      if (input.columnId !== undefined) {
+        const col = targetCols.find((c) => c.id === input.columnId);
+        if (!col) throw new Fail(404, "not_found", "Column not found");
+        nextColumnId = col.id;
+      } else if (projectChanged) {
+        const remapped =
+          targetCols.find((c) => c.stage === prevStage) ??
+          targetCols.find((c) => c.stage === "todo") ??
+          targetCols[0];
+        if (!remapped) throw new Fail(404, "not_found", "Column not found");
+        nextColumnId = remapped.id;
+      }
+      const targetProj =
+        nextProjectId !== null
+          ? state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === nextProjectId)
+          : undefined;
+      const targetForbidsAgent = targetProj !== undefined && !projectAllowsAgent(targetProj);
+      const askedDelegate =
+        input.delegate !== undefined
+          ? input.delegate
+          : input.assignee?.type === "agent"
+            ? input.assignee
+            : undefined;
+      if (targetForbidsAgent && askedDelegate !== undefined && askedDelegate !== null) {
+        throw new Fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+      }
+      const prevColumnId = issue.columnId;
+      let nextBoardPosition = input.boardPosition;
+      if (input.after !== undefined) {
+        const inCol = state.issues
+          .filter((x) => x.workspaceId === m.workspaceId && x.columnId === nextColumnId && x.id !== issue.id)
+          .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
+        if (input.after === null) {
+          const first = inCol[0];
+          nextBoardPosition = first ? first.boardPosition - 1024 : 0;
+        } else {
+          const anchor = inCol.find((x) => x.id === input.after && seesIssue(m, x));
+          if (!anchor) throw new Fail(404, "not_found", "Issue not found");
+          const idx = inCol.indexOf(anchor);
+          const afterNext = inCol[idx + 1];
+          nextBoardPosition = afterNext
+            ? (anchor.boardPosition + afterNext.boardPosition) / 2
+            : anchor.boardPosition + 1024;
+        }
+      } else if (nextBoardPosition === undefined && nextColumnId !== prevColumnId) {
+        const inDest = state.issues.filter(
+          (x) => x.workspaceId === m.workspaceId && x.columnId === nextColumnId && x.id !== issue.id,
+        );
+        nextBoardPosition = inDest.length > 0 ? Math.min(...inDest.map((x) => x.boardPosition)) - 1024 : 0;
+      }
+      const at = now().toISOString();
+      const nextStage = stageOf(issue.workspaceId, nextColumnId);
+      if (input.title !== undefined) issue.title = input.title.trim();
+      if (input.description !== undefined) issue.description = input.description;
+      issue.projectId = nextProjectId;
+      issue.columnId = nextColumnId;
+      issue.status = nextStage;
+      if (nextBoardPosition !== undefined) issue.boardPosition = nextBoardPosition;
+      if (prevStage !== "done" && nextStage === "done") {
+        issue.completedAt = issue.completedAt ?? at;
+      } else if (prevStage === "done" && nextStage !== "done") {
+        issue.completedAt = null;
+      }
+      if (input.archived !== undefined) {
+        issue.archivedAt = input.archived ? (issue.archivedAt ?? at) : null;
+      }
+      issue.parentId = nextParentId;
+      if (input.priority !== undefined) issue.priority = input.priority;
+      if (input.assignee !== undefined) {
+        issue.assignee = input.assignee?.type === "person" ? input.assignee : null;
+      }
+      if (askedDelegate !== undefined) {
+        issue.delegate = askedDelegate;
+      } else if (targetForbidsAgent) {
+        issue.delegate = null;
+      }
+      if (input.delegatedSectorId !== undefined) issue.delegatedSectorId = input.delegatedSectorId;
+      issue.startDate = nextStartDate;
+      issue.dueDate = nextDueDate;
+      if (input.subtaskPosition !== undefined) issue.subtaskPosition = input.subtaskPosition;
+      if (input.labels !== undefined) issue.labels = input.labels;
+      if (nextFiles !== undefined) issue.files = nextFiles;
+      issue.updatedAt = at;
+      return toIssue(m, issue);
+    },
+    listIssueChecklists: (req) => {
+      const { issue } = requireIssue(req, "view");
+      return {
+        checklists: state.issueChecklists
+          .filter((c) => c.workspaceId === issue.workspaceId && c.issueId === issue.id)
+          .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt))
+          .map(toChecklist),
+      };
+    },
+    createIssueChecklist: (req) => {
+      const { issue } = requireIssue(req, "edit");
+      const input = bodyOf(s.object({ title: s.string, position: s.optional(s.number) }), req.body);
+      const title = input.title.trim();
+      if (!title || title.length > 200) throw new Fail(400, "invalid_request", "A checklist needs a title");
+      const existing = state.issueChecklists.filter((c) => c.issueId === issue.id);
+      const nextPos = existing.length > 0 ? Math.max(...existing.map((c) => c.position)) + 1 : 0;
+      const at = now().toISOString();
+      const created: FakeState["issueChecklists"][number] = {
+        id: newId("ichk_"),
+        workspaceId: issue.workspaceId,
+        issueId: issue.id,
+        title,
+        position: input.position ?? nextPos,
+        items: [],
+        createdAt: at,
+        updatedAt: at,
+      };
+      state.issueChecklists.push(created);
+      return { checklist: toChecklist(created) };
+    },
+    updateIssueChecklist: (req) => {
+      const { issue } = requireIssue(req, "edit");
+      const input = bodyOf(
+        s.object({ title: s.optional(s.string), position: s.optional(s.number) }),
+        req.body,
+      );
+      const cl = state.issueChecklists.find(
+        (c) =>
+          c.workspaceId === issue.workspaceId && c.issueId === issue.id && c.id === req.params.checklistId,
+      );
+      if (!cl) throw new Fail(404, "not_found", "Checklist not found");
+      if (input.title !== undefined) {
+        const title = input.title.trim();
+        if (!title || title.length > 200) throw new Fail(400, "invalid_request", "A checklist needs a title");
+        cl.title = title;
+      }
+      if (input.position !== undefined) cl.position = input.position;
+      cl.updatedAt = now().toISOString();
+      return { checklist: toChecklist(cl) };
+    },
+    deleteIssueChecklist: (req) => {
+      const { issue } = requireIssue(req, "edit");
+      const before = state.issueChecklists.length;
+      state.issueChecklists = state.issueChecklists.filter(
+        (c) =>
+          !(c.workspaceId === issue.workspaceId && c.issueId === issue.id && c.id === req.params.checklistId),
+      );
+      if (state.issueChecklists.length === before) throw new Fail(404, "not_found", "Checklist not found");
+      return null;
+    },
+    createIssueChecklistItem: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const cl = state.issueChecklists.find(
+        (c) =>
+          c.workspaceId === issue.workspaceId && c.issueId === issue.id && c.id === req.params.checklistId,
+      );
+      if (!cl) throw new Fail(404, "not_found", "Checklist not found");
+      const input = bodyOf(
+        s.object({
+          title: s.string,
+          done: s.optional(s.boolean),
+          assigneeId: s.optional(s.nullable(s.string)),
+          dueDate: s.optional(s.nullable(s.string)),
+          position: s.optional(s.number),
+        }),
+        req.body,
+      );
+      const title = input.title.trim();
+      if (!title || title.length > 300) throw new Fail(400, "invalid_request", "An item needs a title");
+      const assigneeId = input.assigneeId ?? null;
+      if (
+        assigneeId !== null &&
+        !state.members.some((x) => x.workspaceId === m.workspaceId && x.userId === assigneeId)
+      ) {
+        throw new Fail(404, "not_found", "Member not found");
+      }
+      const dueDate = input.dueDate ?? null;
+      if (dueDate !== null && !isIsoDate(dueDate)) throw new Fail(400, "invalid_request", "Invalid dueDate");
+      const nextPos = cl.items.length > 0 ? Math.max(...cl.items.map((x) => x.position)) + 1 : 0;
+      const at = now().toISOString();
+      const item: T.IssueChecklistItem = {
+        id: newId("ichki_"),
+        checklistId: cl.id,
+        title,
+        done: input.done ?? false,
+        assigneeId,
+        dueDate,
+        position: input.position ?? nextPos,
+        createdAt: at,
+        updatedAt: at,
+      };
+      cl.items.push(item);
+      cl.updatedAt = at;
+      return { item };
+    },
+    updateIssueChecklistItem: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const cl = state.issueChecklists.find(
+        (c) =>
+          c.workspaceId === issue.workspaceId && c.issueId === issue.id && c.id === req.params.checklistId,
+      );
+      if (!cl) throw new Fail(404, "not_found", "Checklist not found");
+      const item = cl.items.find((x) => x.id === req.params.itemId);
+      if (!item) throw new Fail(404, "not_found", "Checklist item not found");
+      const input = bodyOf(
+        s.object({
+          title: s.optional(s.string),
+          done: s.optional(s.boolean),
+          assigneeId: s.optional(s.nullable(s.string)),
+          dueDate: s.optional(s.nullable(s.string)),
+          position: s.optional(s.number),
+        }),
+        req.body,
+      );
+      if (input.assigneeId !== undefined && input.assigneeId !== null) {
+        if (!state.members.some((x) => x.workspaceId === m.workspaceId && x.userId === input.assigneeId)) {
+          throw new Fail(404, "not_found", "Member not found");
+        }
+      }
+      if (input.dueDate !== undefined && input.dueDate !== null && !isIsoDate(input.dueDate)) {
+        throw new Fail(400, "invalid_request", "Invalid dueDate");
+      }
+      if (input.title !== undefined) {
+        const title = input.title.trim();
+        if (!title || title.length > 300) throw new Fail(400, "invalid_request", "An item needs a title");
+        item.title = title;
+      }
+      if (input.done !== undefined) item.done = input.done;
+      if (input.assigneeId !== undefined) item.assigneeId = input.assigneeId;
+      if (input.dueDate !== undefined) item.dueDate = input.dueDate;
+      if (input.position !== undefined) item.position = input.position;
+      const at = now().toISOString();
+      item.updatedAt = at;
+      cl.updatedAt = at;
+      return { item };
+    },
+    deleteIssueChecklistItem: (req) => {
+      const { issue } = requireIssue(req, "edit");
+      const cl = state.issueChecklists.find(
+        (c) =>
+          c.workspaceId === issue.workspaceId && c.issueId === issue.id && c.id === req.params.checklistId,
+      );
+      if (!cl) throw new Fail(404, "not_found", "Checklist not found");
+      const before = cl.items.length;
+      cl.items = cl.items.filter((x) => x.id !== req.params.itemId);
+      if (cl.items.length === before) throw new Fail(404, "not_found", "Checklist item not found");
+      cl.updatedAt = now().toISOString();
+      return null;
+    },
+    listWorkTags: (req) => {
+      const m = membership(req.params.workspaceId);
+      const projectId = req.query.get("projectId");
+      if (projectId !== null) {
+        requireProjectAction(m, projectId, "view");
+        return {
+          tags: state.workTags
+            .filter(
+              (t) => t.workspaceId === m.workspaceId && (t.projectId === null || t.projectId === projectId),
+            )
+            .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+            .map(({ workspaceId: _w, ...t }) => t),
+        };
+      }
+      const visibleProjects = new Set(
+        state.projects
+          .filter((p) => p.workspaceId === m.workspaceId && projectRoleOf(m, p) !== "none")
+          .map((p) => p.id),
+      );
+      return {
+        tags: state.workTags
+          .filter(
+            (t) =>
+              t.workspaceId === m.workspaceId && (t.projectId === null || visibleProjects.has(t.projectId)),
+          )
+          .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+          .map(({ workspaceId: _w, ...t }) => t),
+      };
+    },
+    createWorkTag: (req) => {
+      const m = membership(req.params.workspaceId);
+      const input = bodyOf(
+        s.object({
+          name: s.string,
+          color: s.optional(TONE_SCHEMA),
+          projectId: s.optional(s.nullable(s.string)),
+        }),
+        req.body,
+      );
+      const name = input.name.trim();
+      if (!name || name.length > 40) throw new Fail(400, "invalid_request", "A tag needs a name");
+      const projectId = input.projectId ?? null;
+      if (projectId !== null) requireProjectAction(m, projectId, "edit_task");
+      const lower = name.toLowerCase();
+      const dup = state.workTags.some(
+        (t) => t.workspaceId === m.workspaceId && t.projectId === projectId && t.name.toLowerCase() === lower,
+      );
+      if (dup) throw new Fail(409, "work_tag.duplicate", "A tag with that name already exists");
+      const created: FakeState["workTags"][number] = {
+        id: newId("wtag_"),
+        workspaceId: m.workspaceId,
+        projectId,
+        name,
+        color: input.color ?? "cobalt",
+        createdAt: now().toISOString(),
+      };
+      state.workTags.push(created);
+      const { workspaceId: _w, ...tag } = created;
+      return { tag };
+    },
+    deleteWorkTag: (req) => {
+      const m = membership(req.params.workspaceId);
+      const tag = state.workTags.find((t) => t.workspaceId === m.workspaceId && t.id === req.params.tagId);
+      if (!tag) throw new Fail(404, "not_found", "Tag not found");
+      if (tag.projectId !== null) {
+        const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === tag.projectId);
+        const role = p ? projectRoleOf(m, p) : "none";
+        if (role === "none") throw new Fail(404, "not_found", "Tag not found");
+        if (role !== "manager")
+          throw new Fail(403, "forbidden", "You don't have permission for this project action");
+      } else if (!isAdmin(m.role)) {
+        throw new Fail(403, "forbidden", "Only admins can delete workspace tags");
+      }
+      state.workTags = state.workTags.filter((t) => t !== tag);
+      return null;
     },
   };
 

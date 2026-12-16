@@ -28,7 +28,7 @@ import {
 import { fold } from "@vanr/engine/text";
 import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
 import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
@@ -767,27 +767,58 @@ function debateChunks(
   );
 }
 
-async function projectVisibilities(tx: Tx, rows: readonly { projectId: string | null }[]) {
-  const projectIds = unique(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
-  if (!projectIds.length) return new Map<string, string>();
-  // Lock referenced project rows in ascending ID order with FOR SHARE so a concurrent
-  // `PATCH /projects/:id` visibility restriction (`FOR NO KEY UPDATE` + `unindexMany`)
-  // serializes against reindexing and never leaves stale chunks behind.
+class ProjectLockChangedError extends Error {
+  constructor(readonly projectIds: string[]) {
+    super("project_lock_changed");
+  }
+}
+
+async function candidateProjectIds(
+  db: Db,
+  kind: IndexedKind,
+  ids: readonly string[],
+  hints: readonly string[] = [],
+): Promise<string[]> {
+  if ((kind !== "issue" && kind !== "file") || ids.length === 0) return [];
+  const rows =
+    kind === "issue"
+      ? await db
+          .select({ projectId: issues.projectId })
+          .from(issues)
+          .where(and(inArray(issues.id, ids), isNotNull(issues.projectId)))
+      : await db
+          .select({ projectId: files.projectId })
+          .from(files)
+          .where(and(inArray(files.id, ids), isNotNull(files.projectId)));
+  return unique([...hints, ...rows.flatMap((r) => (r.projectId ? [r.projectId] : []))]).sort();
+}
+
+async function lockProjectVisibilities(tx: Tx, projectIds: readonly string[]) {
+  const sorted = unique([...projectIds]).sort();
+  if (!sorted.length) return new Map<string, string>();
+  // Canonical lock order: lock referenced project rows in ascending ID order with FOR SHARE BEFORE
+  // locking issues or files (`FOR SHARE`) so concurrent `PATCH /projects/:id` (`projects FOR NO KEY UPDATE`
+  // -> `issues FOR UPDATE`) strictly serializes without lock inversion (S17).
   const found = await tx
     .select({ id: projects.id, visibility: projects.visibility })
     .from(projects)
-    .where(inArray(projects.id, projectIds))
+    .where(inArray(projects.id, sorted))
     .orderBy(asc(projects.id))
     .for("share");
   return new Map(found.map((p) => [p.id, p.visibility]));
 }
 
 /**
- * Re-reads and locks live source rows in strictly ascending `id` order (`ORDER BY id ASC FOR SHARE`)
- * before building chunks, so `upsertMany` never indexes stale post-commit snapshots or deadlocks on
- * row locks. Missing, deleted, trashed, or retracted sources yield empty chunks (removing stale rows).
+ * Re-reads and locks live source rows in canonical order (`projects asc id FOR SHARE` before
+ * `issues`/`files` asc id `FOR SHARE`) so `upsertMany` never indexes stale post-commit snapshots or
+ * deadlocks against `updateProject`. Missing, deleted, trashed, or retracted sources yield empty chunks.
  */
-async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Promise<UpsertEntry[]> {
+async function buildMany(
+  tx: Tx,
+  kind: IndexedKind,
+  ids: readonly string[],
+  prelockedProjectIds: readonly string[] = [],
+): Promise<UpsertEntry[]> {
   if (!ids.length) return [];
   switch (kind) {
     case "message": {
@@ -823,6 +854,9 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
       return ids.map((id) => ({ source: { kind: "wiki", id }, chunks: wikiPageChunks(byId.get(id)) }));
     }
     case "file": {
+      const lockedProjectIds = unique([...prelockedProjectIds]).sort();
+      const lockedSet = new Set(lockedProjectIds);
+      const projVis = await lockProjectVisibilities(tx, lockedProjectIds);
       const rows = await tx
         .select()
         .from(files)
@@ -831,7 +865,10 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
         .for("share");
       const byId = new Map(rows.map((r) => [r.id, r]));
       const live = rows.filter((r) => !r.deletedAt);
-      const projVis = await projectVisibilities(tx, live);
+      const actualProjectIds = unique(live.flatMap((r) => (r.projectId ? [r.projectId] : [])));
+      if (actualProjectIds.some((pid) => !lockedSet.has(pid))) {
+        throw new ProjectLockChangedError(unique([...lockedProjectIds, ...actualProjectIds]));
+      }
       const vByFile = new Map<string, typeof fileVersions.$inferSelect>();
       if (live.length) {
         const verRows = await tx
@@ -855,6 +892,9 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
       });
     }
     case "issue": {
+      const lockedProjectIds = unique([...prelockedProjectIds]).sort();
+      const lockedSet = new Set(lockedProjectIds);
+      const projVis = await lockProjectVisibilities(tx, lockedProjectIds);
       const rows = await tx
         .select()
         .from(issues)
@@ -862,7 +902,10 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
         .orderBy(asc(issues.id))
         .for("share");
       const byId = new Map(rows.map((r) => [r.id, r]));
-      const projVis = await projectVisibilities(tx, rows);
+      const actualProjectIds = unique(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
+      if (actualProjectIds.some((pid) => !lockedSet.has(pid))) {
+        throw new ProjectLockChangedError(unique([...lockedProjectIds, ...actualProjectIds]));
+      }
       return ids.map((id) => {
         const row = byId.get(id);
         const vis = row?.projectId ? (projVis.get(row.projectId) ?? null) : null;
@@ -934,10 +977,23 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
  */
 export async function reindex(deps: Pick<AppDeps, "db" | "search">, ref: { kind: IndexedKind; id: string }) {
   try {
-    await deps.db.transaction(async (tx) => {
-      const [entry] = await buildMany(tx, ref.kind, [ref.id]);
-      await deps.search.withDb(tx).upsert(ref, entry?.chunks ?? []);
-    });
+    let hints: string[] = [];
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const projIds = await candidateProjectIds(deps.db, ref.kind, [ref.id], hints);
+      try {
+        await deps.db.transaction(async (tx) => {
+          const [entry] = await buildMany(tx, ref.kind, [ref.id], projIds);
+          await deps.search.withDb(tx).upsert(ref, entry?.chunks ?? []);
+        });
+        return;
+      } catch (err) {
+        if (err instanceof ProjectLockChangedError && attempt < 4) {
+          hints = err.projectIds;
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     log.error("search.reindex_failed", { kind: ref.kind, id: ref.id, err });
   }
@@ -946,9 +1002,9 @@ export async function reindex(deps: Pick<AppDeps, "db" | "search">, ref: { kind:
 const REINDEX_BATCH = 500;
 
 /**
- * Reindexes many sources of one kind in batched transactions: deduplicates IDs, locks live source rows
- * first (`ORDER BY id ASC FOR SHARE`), builds chunks from fresh state, and writes via `upsertMany`
- * (which acquires advisory locks in ascending hash order).
+ * Reindexes many sources of one kind in batched transactions: deduplicates IDs, locks referenced projects
+ * first (`ORDER BY id ASC FOR SHARE`) and live source rows second (`ORDER BY id ASC FOR SHARE`), builds
+ * chunks from fresh state, and writes via `upsertMany` (which acquires advisory locks in ascending hash order).
  */
 export async function reindexMany(
   deps: Pick<AppDeps, "db" | "search">,
@@ -959,16 +1015,29 @@ export async function reindexMany(
   for (let i = 0; i < uniqueIds.length; i += REINDEX_BATCH) {
     const ids = uniqueIds.slice(i, i + REINDEX_BATCH);
     try {
-      await deps.db.transaction(async (tx) => {
-        const entries = await buildMany(tx, kind, ids);
-        const index = deps.search.withDb(tx);
-        if (entries.length === 1) {
-          const only = entries[0]!;
-          await index.upsert(only.source, only.chunks);
-        } else if (entries.length > 1) {
-          await index.upsertMany(entries, { inTx: true });
+      let hints: string[] = [];
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const projIds = await candidateProjectIds(deps.db, kind, ids, hints);
+        try {
+          await deps.db.transaction(async (tx) => {
+            const entries = await buildMany(tx, kind, ids, projIds);
+            const index = deps.search.withDb(tx);
+            if (entries.length === 1) {
+              const only = entries[0]!;
+              await index.upsert(only.source, only.chunks);
+            } else if (entries.length > 1) {
+              await index.upsertMany(entries, { inTx: true });
+            }
+          });
+          break;
+        } catch (err) {
+          if (err instanceof ProjectLockChangedError && attempt < 4) {
+            hints = err.projectIds;
+            continue;
+          }
+          throw err;
         }
-      });
+      }
     } catch (err) {
       log.error("search.reindex_failed", { kind, id: ids[0], count: ids.length, err });
     }

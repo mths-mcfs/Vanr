@@ -470,6 +470,20 @@ export class FakeServer {
           (channel.visibility === "public" || channel.memberIds.includes(userId))
         );
       },
+      canSeeFile: (userId, fileId, workspaceId) => {
+        const file = this.files.files.find(
+          (candidate) =>
+            candidate.id === fileId && candidate.workspaceId === workspaceId && candidate.deletedAt === null,
+        );
+        if (file === undefined) return false;
+        if (file.channelId === null) return true;
+        const channel = this.state.channels.find((candidate) => candidate.id === file.channelId);
+        return (
+          channel !== undefined &&
+          channel.workspaceId === workspaceId &&
+          (channel.visibility === "public" || channel.memberIds.includes(userId))
+        );
+      },
     });
     this.assignments = new FakeAssignments({
       ...host,
@@ -514,7 +528,9 @@ export class FakeServer {
             workspaceId,
             title: issue.title,
             description: issue.description,
-            channelId: issue.channelId ?? undefined,
+            ...(issue.channelId !== null ? { channelId: issue.channelId } : {}),
+            ...(issue.projectId !== undefined ? { projectId: issue.projectId } : {}),
+            ...(issue.parentId !== undefined && issue.parentId !== null ? { parentId: issue.parentId } : {}),
           },
           this.sessionFor(userId),
         );
@@ -523,24 +539,27 @@ export class FakeServer {
         return { id: made.id, number: made.number, title: made.title };
       },
       issue: (workspaceId, userId, issueId) => {
-        const issue = this.work.issues.find(
-          (each) => each.id === issueId && each.workspaceId === workspaceId,
-        );
-        if (issue === undefined) return undefined;
+        const user = this.state.users.find((candidate) => candidate.id === userId);
+        const member = this.memberOf(workspaceId, userId);
+        if (user === undefined || member === undefined) return undefined;
+        const found = this.work.issueForDebate({ workspaceId, user, role: member.role }, issueId);
+        if (found === undefined) return undefined;
         const channel =
-          issue.channelId === null
+          found.channelId === null
             ? undefined
-            : this.state.channels.find((candidate) => candidate.id === issue.channelId);
-        if (
-          issue.channelId !== null &&
-          (channel === undefined || !(channel.visibility === "public" || channel.memberIds.includes(userId)))
-        )
-          return undefined;
+            : this.state.channels.find((candidate) => candidate.id === found.channelId);
         return {
-          number: issue.number,
-          channelId: issue.channelId,
+          ...found,
           publicChannel: channel?.visibility === "public",
         };
+      },
+      issueExists: (workspaceId, issueId) => this.work.issueExists(workspaceId, issueId),
+      channelInfo: (workspaceId, channelId) => {
+        const channel = this.state.channels.find(
+          (candidate) => candidate.id === channelId && candidate.workspaceId === workspaceId,
+        );
+        if (channel === undefined) return undefined;
+        return { isPublic: channel.visibility === "public", memberIds: [...channel.memberIds] };
       },
     });
     this.desk = new FakeDesk({

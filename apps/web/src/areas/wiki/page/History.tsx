@@ -3,16 +3,41 @@
 // current one, line by line and word by word, with the unchanged runs folded. Whoever may edit the
 // page restores an older version, which becomes a new version.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { WikiDiff, WikiPage } from "@vanr/contract";
+import type { WikiDiff, WikiPage, WikiVersion } from "@vanr/contract";
 import { Button, Callout, Icon, Radio, RadioGroup, Spinner } from "@vanr/ui";
 import { RotateCcw } from "lucide-react";
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useActorName, versionNote } from "../shared.tsx";
 
-type Against = "previous" | "current";
+type Against = "previous" | "current" | "full";
+
+function PromotionCard({ version, who, when }: { version: WikiVersion; who: string; when: string }) {
+  const t = useMessages("wiki");
+  const promo = version.promotion;
+  if (!promo) return null;
+  const findings = [
+    promo.brokenLinks > 0 && t("history.exceptionBrokenLinks", { count: promo.brokenLinks }),
+    promo.contradictions > 0 && t("history.exceptionContradictions", { count: promo.contradictions }),
+    promo.uncheckedNeighbors > 0 && t("history.exceptionUnchecked", { count: promo.uncheckedNeighbors }),
+  ].filter((item): item is string => typeof item === "string");
+  return (
+    <Callout
+      tone={promo.exception ? "warning" : "info"}
+      title={t(promo.exception ? "history.exceptionTitle" : "history.promotionTitle")}
+    >
+      <p>{t("history.promotionBy", { who, when })}</p>
+      {promo.reason !== null && promo.reason !== "" && (
+        <p>{t("history.exceptionReason", { reason: promo.reason })}</p>
+      )}
+      {findings.length > 0 && <p>{findings.join(" · ")}</p>}
+      {promo.testModel === true && <p>{t("history.promotionSimulated")}</p>}
+      {promo.testModel === null && <p>{t("history.promotionModelUnknown")}</p>}
+    </Callout>
+  );
+}
 
 function DiffView({ diff }: { diff: WikiDiff }) {
   const t = useMessages("wiki");
@@ -84,10 +109,13 @@ function DiffView({ diff }: { diff: WikiDiff }) {
 export function HistoryView({
   workspaceId,
   page,
+  initialVersion,
   onRestored,
 }: {
   workspaceId: string;
   page: WikiPage;
+  /** Opens directly on this version with its full text (e.g. the pinned official version `vM`). */
+  initialVersion?: number;
   onRestored: (page: WikiPage, from: number) => void;
 }) {
   const t = useMessages("wiki");
@@ -96,24 +124,46 @@ export function HistoryView({
   const when = useRelativeTime();
   const name = useActorName(workspaceId);
   const versions = page.history;
-  const [picked, setPicked] = useState(versions[0]?.version ?? page.version);
-  const [against, setAgainst] = useState<Against>("previous");
+  const hasInitial =
+    initialVersion !== undefined && versions.some((version) => version.version === initialVersion);
+  const [picked, setPicked] = useState(
+    hasInitial && initialVersion !== undefined ? initialVersion : (versions[0]?.version ?? page.version),
+  );
+  const [against, setAgainst] = useState<Against>(hasInitial ? "full" : "previous");
   const againstLabel = useId();
+  useEffect(() => {
+    if (initialVersion !== undefined && versions.some((version) => version.version === initialVersion)) {
+      setPicked(initialVersion);
+      setAgainst("full");
+    }
+  }, [initialVersion, versions]);
   // The first version is compared with itself: its whole text shows as it was.
   const from = against === "current" ? picked : Math.max(1, picked - 1);
   const to = against === "current" ? page.version : picked;
-  const diff = useApiQuery("getWikiPageDiff", { workspaceId, pageId: page.slug, query: { from, to } });
-  // The first version has none before it: its whole text is shown as it was.
   const first = from === to && against === "previous";
-  const firstBody = useApiQuery(
+  const showFull = against === "full" || first;
+  const diff = useApiQuery(
+    "getWikiPageDiff",
+    { workspaceId, pageId: page.slug, query: { from, to } },
+    { enabled: !showFull },
+  );
+  const fullBody = useApiQuery(
     "getWikiPageVersion",
     { workspaceId, pageId: page.slug, versionId: String(picked) },
-    { enabled: first },
+    { enabled: showFull },
   );
   const restore = useApiMutation("restoreWikiPageVersion", {
     // The version the request sent, not the one picked now: the person may have moved on meanwhile.
     onSuccess: (saved, args) => onRestored(saved, Number(args.versionId)),
   });
+  const selectedVersion = versions.find((version) => version.version === picked);
+  const authorLabel = (author: WikiVersion["author"]) =>
+    author.actingFor === undefined
+      ? name(author)
+      : t("history.actingFor", {
+          agent: name(author),
+          person: name({ type: "person", id: author.actingFor }),
+        });
 
   const restorable =
     page.editable && picked !== page.version ? (
@@ -148,15 +198,9 @@ export function HistoryView({
               >
                 <span className="wiki-history__number">
                   {t("history.version", { version: version.version })}
+                  {page.officialVersion === version.version && ` · ${t("history.officialBadge")}`}
                 </span>
-                <span className="wiki-history__who">
-                  {version.author.actingFor === undefined
-                    ? name(version.author)
-                    : t("history.actingFor", {
-                        agent: name(version.author),
-                        person: name({ type: "person", id: version.author.actingFor }),
-                      })}
-                </span>
+                <span className="wiki-history__who">{authorLabel(version.author)}</span>
                 <time className="wiki-history__when" dateTime={version.at}>
                   {when(version.at)}
                 </time>
@@ -174,35 +218,47 @@ export function HistoryView({
               aria-labelledby={againstLabel}
               orientation="horizontal"
               value={against}
-              onValueChange={(value) => setAgainst(value === "current" ? "current" : "previous")}
+              onValueChange={(value) =>
+                setAgainst(value === "current" ? "current" : value === "full" ? "full" : "previous")
+              }
             >
               <Radio value="previous" label={t("history.previous")} />
               <Radio value="current" label={t("history.current")} />
+              <Radio value="full" label={t("history.full")} />
             </RadioGroup>
           </div>
+          {selectedVersion !== undefined && (
+            <PromotionCard
+              version={selectedVersion}
+              who={authorLabel(selectedVersion.author)}
+              when={when(selectedVersion.at)}
+            />
+          )}
           {restore.isError && (
             <Callout tone="danger" role="alert" title={t("history.restoreFailed")}>
               {describe(restore.error)}
             </Callout>
           )}
-          {first ? (
-            firstBody.data !== undefined ? (
+          {showFull ? (
+            fullBody.data !== undefined ? (
               <div className="wiki-diff">
-                <p className="wiki-diff__stats">{t("history.firstVersion")}</p>
-                <pre className="wiki-diff__lines wiki-diff__whole">{firstBody.data.body}</pre>
+                <p className="wiki-diff__stats">
+                  {first ? t("history.firstVersion") : t("history.versionBody", { version: picked })}
+                </p>
+                <pre className="wiki-diff__lines wiki-diff__whole">{fullBody.data.body}</pre>
               </div>
-            ) : firstBody.isError ? (
+            ) : fullBody.isError ? (
               <Callout
                 tone="danger"
                 role="alert"
                 title={t("history.failed")}
                 actions={
-                  <Button size="sm" variant="quiet" onClick={() => void firstBody.refetch()}>
+                  <Button size="sm" variant="quiet" onClick={() => void fullBody.refetch()}>
                     {common("action.retry")}
                   </Button>
                 }
               >
-                {describe(firstBody.error)}
+                {describe(fullBody.error)}
               </Callout>
             ) : (
               <p className="page__muted" role="status">

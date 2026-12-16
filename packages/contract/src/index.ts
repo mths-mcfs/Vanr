@@ -665,6 +665,7 @@ export type {
   WikiPageSummary,
   WikiPanel,
   WikiPolicySpec,
+  WikiPromotionMeta,
   WikiPropDef,
   WikiProposal,
   WikiProvenanceBlock,

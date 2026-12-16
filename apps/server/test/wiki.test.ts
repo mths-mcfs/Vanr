@@ -2587,6 +2587,7 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
           version: 1,
           locked: f.locked,
           docStatus: f.docStatus,
+          officialVersion: f.docStatus === "official" ? 1 : null,
           sectorId: f.sectorId,
           updatedBy: { type: "person" as const, id: f.creatorId },
           createdAt: now,

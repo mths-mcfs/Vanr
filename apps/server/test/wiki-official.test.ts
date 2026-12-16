@@ -4,13 +4,19 @@
 // vector leg of the search needs pgvector: `wiki-pgvector.test.ts` proves it on a real Postgres.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { embedderStorageKey, fakeEmbedder } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
 import { emptyUsage } from "@vanr/engine/models/types";
-import { and, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { officialPolicies } from "../src/ci/evaluator";
+import { fromKnowledgeGap } from "../src/decisions/projectors";
+import { enqueueDecision } from "../src/decisions/service";
 import type { RunningServer } from "../src/server";
 import { createPage, pageBySlug, pageLock } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
-import { compileExternalFaqPackage, wikiTxWriter } from "../src/wiki-official";
+import { blocksPromotion, checkWikiPromotion } from "../src/wiki-checks";
+import { compileExternalFaqPackage, externalFaqPages, promotePage, wikiTxWriter } from "../src/wiki-official";
 import { checkWatchersForDatabase } from "../src/wiki-watchers";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -76,7 +82,7 @@ async function official(workspaceId: string, slug: string) {
   const row = await rowOf(workspaceId, slug);
   await db()
     .update(schema.knowledgePages)
-    .set({ docStatus: "official" })
+    .set({ docStatus: "official", officialVersion: row.version })
     .where(eq(schema.knowledgePages.id, row.id));
 }
 
@@ -231,7 +237,8 @@ describe("promotion", () => {
     expect(
       blocked.body.report.contradictions.map((c: { page: { slug: string } }) => c.page.slug).sort(),
     ).toEqual([hiddenSlug, "refund-rule"].sort());
-    expect(blocked.body.report.modelChecked).toBe(true);
+    expect(blocked.body.report.testModel).toBe(true);
+    expect(blocked.body.report.modelChecked).toBe(false);
     expect((await rowOf(workspaceId, draft.slug)).docStatus).toBe("draft");
 
     // Beto (an admin now, to promote) still never sees the page he doesn't read.
@@ -877,7 +884,7 @@ describe("review round 2", () => {
       });
       await db()
         .update(schema.knowledgePages)
-        .set({ docStatus: "draft" })
+        .set({ docStatus: "draft", officialVersion: null })
         .where(eq(schema.knowledgePages.slug, draft.slug));
     }
     const overrides = await events(workspaceId, "wiki.promotion_overridden");
@@ -1414,6 +1421,1066 @@ describe("the text of an official policy", () => {
     });
     expect(admin.status).toBe(200);
     const after = await rowOf(workspaceId, made.body.slug);
-    expect([after.body, after.docStatus]).toEqual(["No discount above 20%.", "official"]);
+    expect([after.body, after.docStatus, after.officialVersion]).toEqual([
+      "No discount above 20%.",
+      "draft",
+      2,
+    ]);
+    // Even after the first edit puts the tip in review (`draft` with pinned official v2), a non-governor still
+    // cannot edit, change access or delete the policy.
+    const secondMember = await call(caio, "PUT", P, {
+      body: "No discount above 99%.",
+      parentVersion: after.version,
+    });
+    expect([secondMember.status, secondMember.body.error.code]).toEqual([403, "wiki.official.governor"]);
+    const accessAttempt = await call(caio, "PUT", `${P}/access`, {
+      access: { kind: "private", userIds: [], agentIds: [] },
+    });
+    expect([accessAttempt.status, accessAttempt.body.error.code]).toEqual([403, "wiki.official.governor"]);
+    const deleteAttempt = await call(caio, "DELETE", P);
+    expect([deleteAttempt.status, deleteAttempt.body.error.code]).toEqual([403, "wiki.official.governor"]);
+  });
+});
+
+describe("official version pinning, diverged Wiki CI, expect and history promotion metadata (i411 PR 1)", () => {
+  test("editing an official page puts the tip in review while Business CI and FAQ keep reading the pinned official revision", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: beto, role: "member" }]);
+    const ops = await sector(workspaceId, "Ops", [{ who: ana, role: "lead" }]);
+    const created = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Delivery SLA",
+      body: "Deliveries within 48 hours.",
+      docKind: "policy",
+      sectorId: sales,
+      policySpec: { maxHours: 48 },
+    });
+    expect(created.status).toBe(201);
+    const slug = created.body.slug as string;
+    const P = `${W(workspaceId)}/pages/${slug}`;
+    const promoted = await call(ana, "POST", `${P}/promote`, { parentVersion: 1 });
+    expect(promoted.body).toMatchObject({
+      outcome: "promoted",
+      page: { docStatus: "official", version: 2, officialVersion: 2 },
+    });
+
+    // Edit body (v3): tip becomes draft in review, officialVersion stays pinned at v2.
+    const edited = await call(ana, "PUT", P, { body: "Deliveries within 120 hours.", parentVersion: 2 });
+    expect(edited.status).toBe(200);
+    expect(edited.body).toMatchObject({
+      version: 3,
+      docStatus: "draft",
+      officialVersion: 2,
+      body: "Deliveries within 120 hours.",
+    });
+
+    // Change docKind/sectorId/policySpec on the in-review tip (v4): pinned official v2 stays policy/sales/{maxHours:48}.
+    const metaChanged = await call(ana, "PATCH", `${P}/meta`, {
+      parentVersion: 3,
+      docKind: "doc",
+      sectorId: ops,
+      policySpec: { maxHours: 120 },
+    });
+    expect(metaChanged.status).toBe(200);
+    expect(metaChanged.body).toMatchObject({
+      version: 4,
+      docStatus: "draft",
+      officialVersion: 2,
+      docKind: "doc",
+      sectorId: ops,
+    });
+
+    // Business CI evaluator reads the pinned official v2 revision, not the in-review v4 tip.
+    const salesPolicies = await officialPolicies(db())({
+      workspaceId,
+      sectorIds: [sales],
+      actor: { type: "person", id: ana.user.id },
+    });
+    expect(salesPolicies).toHaveLength(1);
+    expect(salesPolicies[0]).toMatchObject({
+      sectorId: sales,
+      body: "Deliveries within 48 hours.",
+      spec: { maxHours: 48 },
+    });
+    // Ops sees nothing because pinned v2 belongs to Sales.
+    const opsPolicies = await officialPolicies(db())({
+      workspaceId,
+      sectorIds: [ops],
+      actor: { type: "person", id: ana.user.id },
+    });
+    expect(opsPolicies).toHaveLength(0);
+
+    // Non-governor is still blocked from editing even though tip docKind changed to "doc", because pinned v2 is a policy.
+    const sneakEdit = await call(beto, "PUT", P, { body: "Sneak edit", parentVersion: 4 });
+    expect([sneakEdit.status, sneakEdit.body.error.code]).toEqual([403, "wiki.official.governor"]);
+
+    // Restoring v2 creates v5 in draft/review without restoring the official stamp.
+    const restored = await call(ana, "POST", `${P}/versions/2/restore`, { parentVersion: 4 });
+    expect(restored.status).toBe(200);
+    expect(restored.body).toMatchObject({
+      version: 5,
+      docStatus: "draft",
+      officialVersion: 2,
+      body: "Deliveries within 48 hours.",
+    });
+
+    // Explicit demote (`docStatus: "draft"`) on an in-review page requires governor, bumps version and clears officialVersion.
+    const betoDemote = await call(beto, "PATCH", `${P}/meta`, { parentVersion: 5, docStatus: "draft" });
+    expect([betoDemote.status, betoDemote.body.error.code]).toEqual([403, "wiki.official.governor"]);
+    const demoted = await call(ana, "PATCH", `${P}/meta`, { parentVersion: 5, docStatus: "draft" });
+    expect(demoted.status).toBe(200);
+    expect(demoted.body).toMatchObject({
+      version: 6,
+      docStatus: "draft",
+      officialVersion: null,
+    });
+    expect(
+      await officialPolicies(db())({
+        workspaceId,
+        sectorIds: [sales],
+        actor: { type: "person", id: ana.user.id },
+      }),
+    ).toHaveLength(0);
+
+    // External FAQ compiles pinned official v2 even when a member edits v3 freely.
+    const faq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Shipping FAQ",
+      body: "Ships in 48 hours.",
+      docKind: "faq_external",
+    });
+    const faqSlug = faq.body.slug as string;
+    await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, { parentVersion: 1 });
+    const memberFaqEdit = await call(beto, "PUT", `${W(workspaceId)}/pages/${faqSlug}`, {
+      body: "Ships in 120 hours.",
+      parentVersion: 2,
+    });
+    expect(memberFaqEdit.status).toBe(200);
+    expect(memberFaqEdit.body).toMatchObject({ docStatus: "draft", version: 3, officialVersion: 2 });
+    const compiled = await compileExternalFaqPackage(server.deps, { workspaceId, sectorId: null });
+    expect(compiled.text).toContain("Ships in 48 hours.");
+    expect(compiled.text).not.toContain("120 hours");
+  });
+
+  test("diverged official neighbors are compared by their pinned official revision in Wiki CI, and overflow counts in uncheckedNeighbors", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const sla = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "SLA Oficial",
+      body: "Atendimento em 48 horas. [[reply:SLA Oficial v2 diz 48 horas; rascunho diz 72 horas]]",
+    });
+    const slaSlug = sla.body.slug as string;
+    const prom = await call(ana, "POST", `${W(workspaceId)}/pages/${slaSlug}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "Test directive link inside fixture body",
+    });
+    expect(prom.body.outcome).toBe("promoted");
+    // Member edits the tip to completely unrelated words ("oficina"): search_chunks no longer has "horas".
+    const edit = await call(beto, "PUT", `${W(workspaceId)}/pages/${slaSlug}`, {
+      body: "Texto completamente diferente sobre oficina.",
+      parentVersion: 2,
+    });
+    expect(edit.body).toMatchObject({ docStatus: "draft", version: 3, officialVersion: 2 });
+
+    const candidate = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Prazo novo",
+      body: "Atendimento em 72 horas.",
+    });
+    const check = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${candidate.body.slug}/promotion/check`,
+      {},
+    );
+    expect(check.status).toBe(200);
+    expect(check.body.contradictions).toEqual([
+      {
+        page: { slug: slaSlug, title: "SLA Oficial", version: 2, currentVersion: 3 },
+        summary: "SLA Oficial v2 diz 48 horas; rascunho diz 72 horas",
+      },
+    ]);
+
+    // Add 5 more diverged official pages (total 6 diverged > PROMOTION_NEIGHBORS=5): excess counts as uncheckedNeighbors.
+    for (let i = 0; i < 5; i++) {
+      const p = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+        title: `Diverged ${i}`,
+        body: `Original rule ${i}.`,
+      });
+      await official(workspaceId, p.body.slug as string);
+      const divEdit = await call(beto, "PUT", `${W(workspaceId)}/pages/${p.body.slug}`, {
+        body: `Unrelated draft ${i}.`,
+        parentVersion: 1,
+      });
+      expect(divEdit.body).toMatchObject({ docStatus: "draft", version: 2, officialVersion: 1 });
+    }
+    const overflow = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${candidate.body.slug}/promotion/check`,
+      {},
+    );
+    expect(overflow.body.uncheckedNeighbors).toBeGreaterThanOrEqual(1);
+  });
+
+  test("expect prevents overriding changed findings, ignores neighbor draft edits, and persists promotion_meta with historical fallback", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const neighbor = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Return rule",
+      body: "Returns in 30 days.",
+    });
+    const nSlug = neighbor.body.slug as string;
+    await call(ana, "POST", `${W(workspaceId)}/pages/${nSlug}/promote`, { parentVersion: 1 });
+
+    const draft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Return update",
+      body: "Returns in 15 days. See [[Missing target]].",
+    });
+    const dSlug = draft.body.slug as string;
+    const check = await call(ana, "POST", `${W(workspaceId)}/pages/${dSlug}/promotion/check`, {});
+    expect(check.body.brokenLinks).toEqual([{ target: "Missing target", state: "missing" }]);
+    const expectBody = { reportHash: check.body.reportHash };
+
+    // Editing only a neighbor's draft leaves its pinned official version intact: officialSnapshot stays unchanged!
+    await call(beto, "PUT", `${W(workspaceId)}/pages/${nSlug}`, {
+      body: "Draft edit on neighbor.",
+      parentVersion: 2,
+    });
+
+    // Overriding with expect still succeeds when only the neighbor's draft changed.
+    const okOverride = await call(ana, "POST", `${W(workspaceId)}/pages/${dSlug}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "Approved with missing link temporarily",
+      expect: expectBody,
+    });
+    expect(okOverride.status).toBe(200);
+    expect(okOverride.body).toMatchObject({
+      outcome: "promoted",
+      exception: true,
+      page: { docStatus: "official", version: 2, officialVersion: 2 },
+    });
+    // Promotion metadata persists on page_revisions and returns in page history.
+    const fetched = await call(ana, "GET", `${W(workspaceId)}/pages/${dSlug}`);
+    expect(fetched.body.history[0]).toMatchObject({
+      version: 2,
+      note: "promoted with an exception",
+      promotion: {
+        exception: true,
+        reason: "Approved with missing link temporarily",
+        brokenLinks: 1,
+        contradictions: 0,
+        uncheckedNeighbors: 0,
+        testModel: true,
+      },
+    });
+
+    // Historical fallback: clearing promotion_meta on the revision recovers reason/counts from wiki.promotion_overridden with testModel: null.
+    const row = await rowOf(workspaceId, dSlug);
+    await db()
+      .update(schema.pageRevisions)
+      .set({ promotionMeta: null })
+      .where(and(eq(schema.pageRevisions.pageId, row.id), eq(schema.pageRevisions.version, 2)));
+    const fallback = await call(ana, "GET", `${W(workspaceId)}/pages/${dSlug}`);
+    expect(fallback.body.history[0].promotion).toEqual({
+      exception: true,
+      reason: "Approved with missing link temporarily",
+      brokenLinks: 1,
+      contradictions: 0,
+      uncheckedNeighbors: 0,
+      testModel: null,
+    });
+
+    // Stale expect rejected when a new official page lands after preview.
+    const second = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Second draft",
+      body: "See [[Broken link]].",
+    });
+    const sSlug = second.body.slug as string;
+    const sCheck = await call(ana, "POST", `${W(workspaceId)}/pages/${sSlug}/promotion/check`, {});
+    // Promote the neighbor's v3 -> officialSnapshot changes!
+    await call(ana, "POST", `${W(workspaceId)}/pages/${nSlug}/promote`, { parentVersion: 3 });
+    const staleOverride = await call(ana, "POST", `${W(workspaceId)}/pages/${sSlug}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "Should fail because official pages changed",
+      expect: { reportHash: sCheck.body.reportHash },
+    });
+    expect([staleOverride.status, staleOverride.body.error.code]).toEqual([409, "wiki.official.changed"]);
+  });
+
+  test("modelChecked is false under testModel=true and true under testModel=false when real model answers NONE", async () => {
+    const { workspaceId, ana } = await team();
+    const base = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Shipping rule",
+      body: "Ships in 2 days.",
+    });
+    await call(ana, "POST", `${W(workspaceId)}/pages/${base.body.slug}/promote`, { parentVersion: 1 });
+    const draft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Shipping note",
+      body: "Ships in 2 days from warehouse.",
+    });
+    const sim = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.body.slug}/promotion/check`, {});
+    expect(sim.body).toMatchObject({ testModel: true, modelChecked: false, uncheckedNeighbors: 0 });
+
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const runtime = server.deps.runtime as unknown as Record<string, unknown>;
+    const savedTest = deps.testModelFor;
+    const savedProvider = runtime.providerForWorkspace;
+    deps.testModelFor = async () => () => false;
+    runtime.providerForWorkspace = async () => ({
+      kind: "anthropic",
+      keySource: "workspace",
+      async *stream() {
+        yield {
+          type: "turn",
+          content: [{ type: "text", text: "NONE" }],
+          raw: null,
+          stop: "end",
+          usage: emptyUsage(),
+        };
+      },
+    });
+    try {
+      const real = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.body.slug}/promotion/check`, {});
+      expect(real.body).toMatchObject({ testModel: false, modelChecked: true, uncheckedNeighbors: 0 });
+    } finally {
+      deps.testModelFor = savedTest;
+      runtime.providerForWorkspace = savedProvider;
+    }
+  });
+
+  test("S1: decision resolution never promotes on reject or without authority over the page, and checkDocChange requires governor on explicit official", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const ops = await sector(workspaceId, "Ops", [{ who: beto, role: "lead" }]);
+    const faq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Global FAQ",
+      body: "48 horas",
+      docKind: "faq_external",
+    });
+    const faqSlug = faq.body.slug as string;
+    expect(
+      (await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, { parentVersion: 1 })).status,
+    ).toBe(200);
+    const faqRow = await rowOf(workspaceId, faqSlug);
+
+    // Direct wikiTxWriter with explicit docStatus: "official" on an already-official page rejects non-governor.
+    const writer = wikiTxWriter(server.deps);
+    await expect(
+      db().transaction((tx) =>
+        writer.writePage(tx, {
+          workspaceId,
+          actor: { type: "person", id: beto.user.id },
+          pageId: faqRow.id,
+          title: "Global FAQ",
+          body: "120 horas",
+          docStatus: "official",
+          version: 2,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "wiki.official.governor" });
+
+    // Sector lead resolving a sector decision with reject or approve on a global FAQ writes a draft and keeps v2 official.
+    const d1 = (
+      await enqueueDecision(
+        db(),
+        fromKnowledgeGap({
+          workspaceId,
+          sectorId: ops,
+          gap: "gap_criterion",
+          question: "SLA?",
+          subjectKind: "test",
+          subjectId: "s1-reject",
+        }),
+      )
+    ).row;
+    const leadReject = await call(
+      beto,
+      "POST",
+      `/api/v1/workspaces/${workspaceId}/decisions/${d1.id}/resolve`,
+      {
+        choice: "reject",
+        wiki: { pageId: faqRow.id, version: 2, title: "Global FAQ", body: "120 horas [[Ausente]]" },
+      },
+    );
+    expect(leadReject.status).toBe(200);
+    expect(await rowOf(workspaceId, faqSlug)).toMatchObject({
+      docStatus: "draft",
+      version: 3,
+      officialVersion: 2,
+    });
+    expect((await externalFaqPages(server.deps, { workspaceId, sectorId: null })).map((p) => p.body)).toEqual(
+      ["48 horas"],
+    );
+
+    // Re-promote to v4, then sector lead resolves with approve on global FAQ -> still draft, v4 pinned.
+    await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, {
+      parentVersion: 3,
+      resolution: "override",
+      reason: "reset",
+    });
+    await call(ana, "PUT", `${W(workspaceId)}/pages/${faqSlug}`, { parentVersion: 4, body: "48 horas" });
+    await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, { parentVersion: 5 });
+    const d2 = (
+      await enqueueDecision(
+        db(),
+        fromKnowledgeGap({
+          workspaceId,
+          sectorId: ops,
+          gap: "gap_criterion",
+          question: "SLA 2?",
+          subjectKind: "test",
+          subjectId: "s1-approve",
+        }),
+      )
+    ).row;
+    const leadApprove = await call(
+      beto,
+      "POST",
+      `/api/v1/workspaces/${workspaceId}/decisions/${d2.id}/resolve`,
+      {
+        choice: "approve",
+        wiki: { pageId: faqRow.id, version: 6, title: "Global FAQ", body: "96 horas" },
+      },
+    );
+    expect(leadApprove.status).toBe(200);
+    expect(await rowOf(workspaceId, faqSlug)).toMatchObject({
+      docStatus: "draft",
+      version: 7,
+      officialVersion: 6,
+    });
+    expect((await externalFaqPages(server.deps, { workspaceId, sectorId: null })).map((p) => p.body)).toEqual(
+      ["48 horas"],
+    );
+
+    // Owner resolving with reject on a clean official FAQ also does not promote.
+    await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, { parentVersion: 7 });
+    const d3 = (
+      await enqueueDecision(
+        db(),
+        fromKnowledgeGap({
+          workspaceId,
+          sectorId: ops,
+          gap: "gap_criterion",
+          question: "SLA 3?",
+          subjectKind: "test",
+          subjectId: "s1-owner-reject",
+        }),
+      )
+    ).row;
+    const ownerReject = await call(
+      ana,
+      "POST",
+      `/api/v1/workspaces/${workspaceId}/decisions/${d3.id}/resolve`,
+      {
+        choice: "reject",
+        wiki: { pageId: faqRow.id, version: 8, title: "Global FAQ", body: "Rejected text" },
+      },
+    );
+    expect(ownerReject.status).toBe(200);
+    expect(await rowOf(workspaceId, faqSlug)).toMatchObject({
+      docStatus: "draft",
+      version: 9,
+      officialVersion: 8,
+    });
+    expect((await externalFaqPages(server.deps, { workspaceId, sectorId: null })).map((p) => p.body)).toEqual(
+      ["96 horas"],
+    );
+  });
+
+  test("S3: editing an official page without a prior page_revisions row materializes it, and a missing diverged revision never serves draft text", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const id = newId("wiki");
+    const slug = `legacy-faq-${++n}`;
+    await db()
+      .insert(schema.knowledgePages)
+      .values({
+        id,
+        workspaceId,
+        slug,
+        title: "Legacy FAQ",
+        body: "48h",
+        version: 2,
+        docKind: "faq_external",
+        docStatus: "official",
+        officialVersion: 2,
+        updatedBy: { type: "person", id: ana.user.id },
+      });
+    expect((await externalFaqPages(server.deps, { workspaceId, sectorId: null })).map((p) => p.body)).toEqual(
+      ["48h"],
+    );
+    const edited = await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
+      parentVersion: 2,
+      body: "120h",
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.body).toMatchObject({ docStatus: "draft", version: 3, officialVersion: 2 });
+    expect((await externalFaqPages(server.deps, { workspaceId, sectorId: null })).map((p) => p.body)).toEqual(
+      ["48h"],
+    );
+
+    // If the pinned revision row is deleted from a diverged page, official readers fail closed (never leak v3 draft).
+    await db()
+      .delete(schema.pageRevisions)
+      .where(and(eq(schema.pageRevisions.pageId, id), eq(schema.pageRevisions.version, 2)));
+    expect(await externalFaqPages(server.deps, { workspaceId, sectorId: null })).toEqual([]);
+  });
+
+  test("S5 + S6: reportHash rejects changed contradiction summaries and mode switch, and allows long/many broken links and 6+ proposals", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const n1 = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Prazo",
+      body: "Prazo oficial 48h.",
+    });
+    await call(ana, "POST", `${W(workspaceId)}/pages/${n1.body.slug}/promote`, { parentVersion: 1 });
+    const cand = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Prazo novo",
+      body: "Prazo novo 120h.",
+    });
+
+    const deps = server.deps as { testModelFor: typeof server.deps.testModelFor };
+    const runtime = server.deps.runtime as unknown as Record<string, unknown>;
+    const savedTest = deps.testModelFor;
+    const savedProvider = runtime.providerForWorkspace;
+    let replyText = "Prazo 48h vs 120h";
+    deps.testModelFor = async () => () => false;
+    runtime.providerForWorkspace = async () => ({
+      kind: "anthropic",
+      keySource: "workspace",
+      async *stream() {
+        yield {
+          type: "turn",
+          content: [{ type: "text", text: replyText }],
+          raw: null,
+          stop: "end_turn",
+          usage: emptyUsage(),
+        };
+      },
+    });
+    try {
+      const first = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promotion/check`, {});
+      expect(first.body.contradictions[0]).toMatchObject({
+        page: { slug: n1.body.slug, version: 2 },
+        summary: "Prazo 48h vs 120h",
+      });
+      // S5a: same officialSnapshot and slug, different contradiction summary -> 409 wiki.official.changed.
+      replyText = "Limite 10% vs 90%";
+      const changedSummary = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
+        parentVersion: 1,
+        resolution: "override",
+        reason: "Prazo aprovado",
+        expect: { reportHash: first.body.reportHash },
+      });
+      expect([changedSummary.status, changedSummary.body.error.code]).toEqual([409, "wiki.official.changed"]);
+
+      // S5b: check ran with real model (NONE -> modelChecked=true), then provider falls back to testModel=true -> 409.
+      replyText = "NONE";
+      const realClean = await call(
+        ana,
+        "POST",
+        `${W(workspaceId)}/pages/${cand.body.slug}/promotion/check`,
+        {},
+      );
+      expect(realClean.body).toMatchObject({ testModel: false, modelChecked: true });
+      deps.testModelFor = savedTest;
+      runtime.providerForWorkspace = savedProvider;
+      const modeSwitch = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
+        parentVersion: 1,
+        expect: { reportHash: realClean.body.reportHash },
+      });
+      expect([modeSwitch.status, modeSwitch.body.error.code]).toEqual([409, "wiki.official.changed"]);
+    } finally {
+      deps.testModelFor = savedTest;
+      runtime.providerForWorkspace = savedProvider;
+    }
+
+    // S6a: broken link target > 400 chars and > 500 distinct broken links override cleanly with reportHash.
+    for (const [title, body] of [
+      ["Longo", `[[${"X".repeat(401)}]]`],
+      ["Muitos", Array.from({ length: 501 }, (_, i) => `[[Falta${i}]]`).join(" ")],
+    ] as const) {
+      const p = await call(ana, "POST", `${W(workspaceId)}/pages`, { title, body });
+      const chk = await call(ana, "POST", `${W(workspaceId)}/pages/${p.body.slug}/promotion/check`, {});
+      const ov = await call(ana, "POST", `${W(workspaceId)}/pages/${p.body.slug}/promote`, {
+        parentVersion: 1,
+        resolution: "override",
+        reason: "OK",
+        expect: { reportHash: chk.body.reportHash },
+      });
+      expect([ov.status, ov.body.outcome]).toEqual([200, "promoted"]);
+    }
+
+    // S6b: 5 tip-official neighbors + 1 diverged official neighbor -> 6 proposals accepted (200 proposed).
+    const slugs: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const p = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+        title: `Gamma ${i}`,
+        body: `Regra gamma valor antigo ${i}. [[reply:Gamma ${i} conflita]]`,
+      });
+      await official(workspaceId, p.body.slug as string);
+      slugs.push(p.body.slug as string);
+    }
+    // Diverge the 6th page so searchTop brings 5 tip-official and diverged brings the 6th.
+    await call(beto, "PUT", `${W(workspaceId)}/pages/${slugs[5]}`, {
+      parentVersion: 1,
+      body: "Texto divergente valor antigo 5.",
+    });
+    const draft6 = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Gamma proposta",
+      body: "Regra gamma valor novo.",
+    });
+    const chk6 = await call(ana, "POST", `${W(workspaceId)}/pages/${draft6.body.slug}/promotion/check`, {});
+    expect(chk6.body.contradictions).toHaveLength(6);
+    const prop6 = await call(ana, "POST", `${W(workspaceId)}/pages/${draft6.body.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      expect: { reportHash: chk6.body.reportHash },
+      proposals: slugs.map((slug, i) => ({
+        slug,
+        note: `Fix ${i}`,
+        edits: [{ oldStr: `valor antigo ${i}`, newStr: `valor novo ${i}` }],
+      })),
+    });
+    expect([prop6.status, prop6.body.outcome]).toEqual([200, "proposed"]);
+    expect(prop6.body.proposals).toHaveLength(6);
+  });
+
+  test("S8: concurrent edit turning a neighbor diverged mid-check never duplicates the neighbor or model call", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const n = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Entrega",
+      body: "Prazo entrega 48 horas. [[reply:Conflito de entrega]]",
+    });
+    await official(workspaceId, n.body.slug as string);
+    const draft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Nova entrega",
+      body: "Prazo entrega 72 horas.",
+    });
+
+    // Trigger a concurrent edit on `Entrega` right after the lexical search finishes (when `vectorOn` runs).
+    const search = server.deps.search as unknown as { vectorOn: () => Promise<boolean> };
+    const origVectorOn = search.vectorOn.bind(search);
+    let flipped = false;
+    search.vectorOn = async () => {
+      if (!flipped) {
+        flipped = true;
+        await call(beto, "PUT", `${W(workspaceId)}/pages/${n.body.slug}`, {
+          parentVersion: 1,
+          body: "Rascunho concorrente.",
+        });
+      }
+      return origVectorOn();
+    };
+    try {
+      const res = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.body.slug}/promotion/check`, {});
+      expect(res.status).toBe(200);
+      expect(res.body.neighbors.map((x: { slug: string }) => x.slug)).toEqual([n.body.slug]);
+      expect(res.body.contradictions).toHaveLength(1);
+    } finally {
+      search.vectorOn = origVectorOn;
+    }
+  });
+
+  function wrapVectorSnapshot(idb: typeof server.deps.db, afterVectorSnapshot: () => Promise<void>) {
+    const dialect = new PgDialect();
+    let sawReadOnlyRepeatable = false;
+    let sawHalfvec = false;
+    let fired = false;
+    const wrapExec = <T extends object>(obj: T, root: boolean): T =>
+      new Proxy(obj, {
+        get(target, prop) {
+          if (prop === "execute") {
+            return async (stmt: Parameters<typeof idb.execute>[0]) => {
+              const text = typeof stmt === "string" ? stmt : dialect.sqlToQuery(stmt.getSQL()).sql;
+              if (text.includes("::halfvec")) {
+                sawHalfvec = true;
+                return { rows: [] };
+              }
+              return (target as typeof idb).execute(stmt);
+            };
+          }
+          if (root && prop === "transaction") {
+            return async (
+              fn: (tx: Parameters<Parameters<typeof idb.transaction>[0]>[0]) => Promise<unknown>,
+              config?: Parameters<typeof idb.transaction>[1],
+            ) => {
+              if (config?.isolationLevel === "repeatable read" && config?.accessMode === "read only") {
+                sawReadOnlyRepeatable = true;
+              }
+              const before = sawHalfvec;
+              const res = await idb.transaction((tx) => fn(wrapExec(tx, false)), config);
+              if (!before && sawHalfvec && !fired) {
+                fired = true;
+                await afterVectorSnapshot();
+              }
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    return {
+      db: wrapExec(idb, true),
+      stats: () => ({ sawReadOnlyRepeatable, sawHalfvec, fired }),
+    };
+  }
+
+  test("S8: 6 pending pages with the 6th edited after pending query yields uncheckedNeighbors=0 and compares each once", async () => {
+    const isolated = await startTestServer();
+    try {
+      const idb = isolated.deps.db;
+      const ana = await signedIn(isolated, "Ana", email("s8-ana"));
+      const { workspaceId } = await seedWorkspace(isolated, ana, "S8 Ops");
+      const beto = await memberOf(isolated, workspaceId, "Beto", email("s8-beto"));
+      const pages = `/api/v1/workspaces/${workspaceId}/wiki/pages`;
+      for (let i = 0; i < 6; i++) {
+        const item = await call(ana, "POST", pages, { title: `Receita ${i}`, body: "Bolo de chocolate" });
+        await call(ana, "POST", `${pages}/${item.body.slug}/promote`, {
+          parentVersion: 1,
+          resolution: "override",
+          reason: "ok",
+        });
+      }
+      const cand = await call(ana, "POST", pages, { title: "Engenharia", body: "Computador" });
+      const row = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+      await idb.execute(
+        sql`alter table search_chunks add column embedding text, add column embedding_model text`,
+      );
+      await idb.execute(sql`update search_chunks set embed_state = 'pending' where source_kind = 'wiki'`);
+      const ordered = await idb
+        .select({ slug: schema.knowledgePages.slug })
+        .from(schema.knowledgePages)
+        .where(eq(schema.knowledgePages.docStatus, "official"))
+        .orderBy(desc(schema.knowledgePages.updatedAt), asc(schema.knowledgePages.id));
+      expect(ordered).toHaveLength(6);
+      const sixth = ordered[5]?.slug ?? "";
+
+      const wrapped = wrapVectorSnapshot(idb, async () => {
+        const edit = await call(beto, "PUT", `${pages}/${sixth}`, {
+          parentVersion: 2,
+          body: "Alterada durante busca",
+        });
+        expect(edit.status).toBe(200);
+        expect(edit.body.officialVersion).toBe(2);
+      });
+      (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
+      const fakeDeps = {
+        ...isolated.deps,
+        db: wrapped.db,
+        testModelFor: async () => () => false,
+        config: {
+          ...isolated.deps.config,
+          search: { ...isolated.deps.config.search, embedder: { kind: "fake" as const } },
+        },
+      };
+      let modelCalls = 0;
+      const report = await checkWikiPromotion(
+        fakeDeps,
+        row,
+        { workspaceId, userId: ana.user.id },
+        {
+          model: async () => ({
+            kind: "anthropic",
+            keySource: "workspace",
+            async *stream() {
+              modelCalls++;
+              yield {
+                type: "turn",
+                content: [{ type: "text", text: "NONE" }],
+                raw: null,
+                stop: "end_turn",
+                usage: emptyUsage(),
+              };
+            },
+          }),
+        },
+      );
+      expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
+      expect(report.neighbors).toHaveLength(6);
+      expect(new Set(report.neighbors.map((x) => x.slug)).size).toBe(6);
+      expect(modelCalls).toBe(6);
+      expect(report.uncheckedNeighbors).toBe(0);
+      expect(blocksPromotion(report)).toBe(false);
+    } finally {
+      await isolated.stop();
+    }
+  });
+
+  test(
+    "S15: 12 pending pages + 5 lexical matches + 11th edited mid-search still counts the 12th and blocks promotePage",
+    async () => {
+      const isolated = await startTestServer();
+      try {
+        const idb = isolated.deps.db;
+        const ana = await signedIn(isolated, "Ana", email("s15-ana"));
+        const { workspaceId } = await seedWorkspace(isolated, ana, "S15 Ops");
+        const beto = await memberOf(isolated, workspaceId, "Beto", email("s15-beto"));
+        const pages = `/api/v1/workspaces/${workspaceId}/wiki/pages`;
+        const slugs: string[] = [];
+        for (let i = 0; i < 12; i++) {
+          const item = await call(ana, "POST", pages, {
+            title: i < 5 ? `Engenharia ${i}` : `Receita ${i}`,
+            body: i < 5 ? "Engenharia computador" : "Bolo de chocolate",
+          });
+          const slug = item.body.slug as string;
+          await call(ana, "POST", `${pages}/${slug}/promote`, {
+            parentVersion: 1,
+            resolution: "override",
+            reason: "ok",
+          });
+          slugs.push(slug);
+        }
+        // Pin deterministic updated_at order: 0..4 lexical (newest), 5..9 direct pending, 10 edited mid-search, 11 unchecked.
+        for (let i = 0; i < slugs.length; i++) {
+          await idb.execute(
+            sql`update knowledge_pages set updated_at = now() - (${i} || ' minutes')::interval where slug = ${slugs[i]}`,
+          );
+        }
+        const cand = await call(ana, "POST", pages, { title: "Engenharia nova", body: "Computador" });
+        const row = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        await idb.execute(
+          sql`alter table search_chunks add column embedding text, add column embedding_model text`,
+        );
+        await idb.execute(sql`update search_chunks set embed_state = 'pending' where source_kind = 'wiki'`);
+
+        const wrapped = wrapVectorSnapshot(idb, async () => {
+          const edit = await call(beto, "PUT", `${pages}/${slugs[10]}`, {
+            parentVersion: 2,
+            body: "Alterada durante busca",
+          });
+          expect(edit.status).toBe(200);
+          expect(edit.body.officialVersion).toBe(2);
+        });
+        (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
+        const fakeDeps = {
+          ...isolated.deps,
+          db: wrapped.db,
+          testModelFor: async () => () => false,
+          config: {
+            ...isolated.deps.config,
+            search: { ...isolated.deps.config.search, embedder: { kind: "fake" as const } },
+          },
+          runtime: {
+            ...isolated.deps.runtime,
+            providerForWorkspace: async () => ({
+              kind: "anthropic" as const,
+              keySource: "workspace" as const,
+              async *stream() {
+                yield {
+                  type: "turn" as const,
+                  content: [{ type: "text" as const, text: "NONE" }],
+                  raw: null,
+                  stop: "end_turn" as const,
+                  usage: emptyUsage(),
+                };
+              },
+            }),
+          },
+        };
+        const outcome = await promotePage(fakeDeps, {
+          row,
+          me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+          parentVersion: 1,
+        });
+        expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
+        expect(outcome.outcome).toBe("conflicts");
+        if (outcome.outcome === "conflicts") {
+          expect(outcome.report.neighbors).toHaveLength(11);
+          expect(new Set(outcome.report.neighbors.map((x) => x.slug)).size).toBe(11);
+          expect(outcome.report.neighbors.map((x) => x.slug)).toContain(slugs[10] ?? "");
+          expect(outcome.report.neighbors.map((x) => x.slug)).not.toContain(slugs[11] ?? "");
+          expect(outcome.report.uncheckedNeighbors).toBe(1);
+        }
+        const after = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        expect(after).toMatchObject({ docStatus: "draft", version: 1, officialVersion: null });
+      } finally {
+        await isolated.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S16: 6 working pages embedded after vector search but before final COUNT(*) still yield uncheckedNeighbors=1 and block promotePage",
+    async () => {
+      const isolated = await startTestServer();
+      try {
+        const idb = isolated.deps.db;
+        const ana = await signedIn(isolated, "Ana", email("s16-ana"));
+        const { workspaceId } = await seedWorkspace(isolated, ana, "S16 Ops");
+        const pages = `/api/v1/workspaces/${workspaceId}/wiki/pages`;
+        const slugs: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          const item = await call(ana, "POST", pages, { title: `Receita ${i}`, body: "Bolo de chocolate" });
+          const slug = item.body.slug as string;
+          await call(ana, "POST", `${pages}/${slug}/promote`, {
+            parentVersion: 1,
+            resolution: "override",
+            reason: "ok",
+          });
+          slugs.push(slug);
+        }
+        for (let i = 0; i < slugs.length; i++) {
+          await idb.execute(
+            sql`update knowledge_pages set updated_at = now() - (${i} || ' minutes')::interval where slug = ${slugs[i]}`,
+          );
+        }
+        const cand = await call(ana, "POST", pages, { title: "Engenharia", body: "Computador" });
+        const row = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        await idb.execute(
+          sql`alter table search_chunks add column embedding text, add column embedding_model text`,
+        );
+        await idb.execute(sql`update search_chunks set embed_state = 'working' where source_kind = 'wiki'`);
+
+        const activeKey = embedderStorageKey(fakeEmbedder());
+        const wrapped = wrapVectorSnapshot(idb, async () => {
+          await idb.execute(
+            sql`update search_chunks set embedding = '[0.1]', embedding_model = ${activeKey}, embed_state = 'done' where source_kind = 'wiki'`,
+          );
+        });
+        (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
+        let modelCalls = 0;
+        const fakeDeps = {
+          ...isolated.deps,
+          db: wrapped.db,
+          testModelFor: async () => () => false,
+          config: {
+            ...isolated.deps.config,
+            search: { ...isolated.deps.config.search, embedder: { kind: "fake" as const } },
+          },
+          runtime: {
+            ...isolated.deps.runtime,
+            providerForWorkspace: async () => ({
+              kind: "anthropic" as const,
+              keySource: "workspace" as const,
+              async *stream() {
+                modelCalls++;
+                yield {
+                  type: "turn" as const,
+                  content: [{ type: "text" as const, text: "NONE" }],
+                  raw: null,
+                  stop: "end_turn" as const,
+                  usage: emptyUsage(),
+                };
+              },
+            }),
+          },
+        };
+        const outcome = await promotePage(fakeDeps, {
+          row,
+          me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+          parentVersion: 1,
+        });
+        expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
+        expect(modelCalls).toBe(5);
+        expect(outcome.outcome).toBe("conflicts");
+        if (outcome.outcome === "conflicts") {
+          expect(outcome.report.neighbors).toHaveLength(5);
+          expect(outcome.report.neighbors.map((x) => x.slug)).not.toContain(slugs[5] ?? "");
+          expect(outcome.report.uncheckedNeighbors).toBe(1);
+        }
+        const after = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        expect(after).toMatchObject({ docStatus: "draft", version: 1, officialVersion: null });
+      } finally {
+        await isolated.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("S12: proposal targetVersion rejects stale diverged tip with 409 without writing, allows current version, and never blocks plain override", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const target = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Politica prazo",
+      body: "Prazo de entrega 48 horas. [[reply:Prazo oficial 48h conflita com 120h]]",
+    });
+    const slug = target.body.slug as string;
+    const promoted = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "seed",
+    });
+    expect(promoted.body.outcome).toBe("promoted");
+    // v3 diverged tip with editable text; official stays pinned at v2.
+    const v3 = await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
+      parentVersion: 2,
+      body: "Novo prazo em análise.",
+    });
+    expect(v3.body).toMatchObject({ version: 3, officialVersion: 2 });
+
+    const cand = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Prazo estendido",
+      body: "Prazo de entrega 120 horas.",
+    });
+    const chk = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promotion/check`, {});
+    expect(chk.body.contradictions[0]).toMatchObject({
+      page: { slug, version: 2, currentVersion: 3 },
+    });
+
+    // Member edits target to v4 keeping "Novo prazo" in a different context.
+    const v4 = await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
+      parentVersion: 3,
+      body: "Novo prazo só para reembolso.",
+    });
+    expect(v4.body).toMatchObject({ version: 4, officialVersion: 2 });
+
+    // Stale targetVersion: 3 is rejected with 409 and writes 0 proposals.
+    const stale = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      expect: { reportHash: chk.body.reportHash },
+      proposals: [
+        {
+          slug,
+          targetVersion: 3,
+          note: "Ajustar prazo",
+          edits: [{ oldStr: "Novo prazo", newStr: "Prazo 120h" }],
+        },
+      ],
+    });
+    expect([stale.status, stale.body.error.code]).toEqual([409, "wiki.official.changed"]);
+    const targetRow = await rowOf(workspaceId, slug);
+    const beforeAnns = await db()
+      .select()
+      .from(schema.pageAnnotations)
+      .where(eq(schema.pageAnnotations.pageId, targetRow.id));
+    expect(beforeAnns).toEqual([]);
+
+    // Re-check reports currentVersion: 4 and accepts targetVersion: 4.
+    const chk2 = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promotion/check`, {});
+    expect(chk2.body.contradictions[0]).toMatchObject({
+      page: { slug, version: 2, currentVersion: 4 },
+    });
+    const ok = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      expect: { reportHash: chk2.body.reportHash },
+      proposals: [
+        {
+          slug,
+          targetVersion: 4,
+          note: "Ajustar prazo",
+          edits: [{ oldStr: "Novo prazo", newStr: "Prazo 120h" }],
+        },
+      ],
+    });
+    expect([ok.status, ok.body.outcome]).toEqual([200, "proposed"]);
+    const afterAnns = await db()
+      .select()
+      .from(schema.pageAnnotations)
+      .where(eq(schema.pageAnnotations.pageId, targetRow.id));
+    expect(afterAnns).toHaveLength(1);
+    expect(afterAnns[0]?.parentVersion).toBe(4);
+
+    // Advancing the neighbor's unpromoted draft to v5 never blocks a normal override on the same reportHash.
+    await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
+      parentVersion: 4,
+      body: "Rascunho v5",
+    });
+    const override = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "override",
+      reason: "Aprovado mesmo com rascunho vizinho em v5",
+      expect: { reportHash: chk2.body.reportHash },
+    });
+    expect([override.status, override.body.outcome]).toEqual([200, "promoted"]);
   });
 });

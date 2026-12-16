@@ -1,9 +1,10 @@
 // What a diagram's text may not do, and how its block shows the drawing, the code and what went wrong.
 // The drawing itself needs a browser's layout: e2e/wiki.e2e.ts checks it.
 import { afterEach, describe, expect, test } from "bun:test";
-import { defaultValueCtx, Editor, rootCtx } from "@milkdown/kit/core";
+import { defaultValueCtx, Editor, editorViewCtx, rootCtx } from "@milkdown/kit/core";
 import { waitFor } from "@testing-library/react";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { codeBlocks } from "./code-block.ts";
 import { checkedDrawing, type Drawing, diagrams, drawDiagram, loadsOutside } from "./mermaid.ts";
 
 const AT = "https://attacker.example/p";
@@ -124,5 +125,211 @@ describe("the block of a diagram", () => {
     const root = await open("js", "let a;", () => Promise.reject(new Error("not a diagram")));
     expect(root.querySelector("pre")?.dataset.language).toBe("js");
     expect(root.querySelector(".wiki-diagram") === null).toBe(true);
+  });
+
+  test("unified codeBlocks dispatcher delegates mermaid, supports custom extensions, and transitions cleanly", async () => {
+    const codeText = {
+      languageLabel: "Code language",
+      plain: "Plain text",
+      diff: "Diff",
+      mermaid: "Mermaid diagram",
+      copy: "Copy",
+      copied: "Copied",
+      copyFailed: "Couldn't copy",
+      copyLabel: "Copy code",
+      copiedLabel: "Code copied",
+    };
+    const root = document.body.appendChild(document.createElement("div"));
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, "```ts\nconst x = 1;\n```\n\n```base\nview: table\n```\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(
+        codeBlocks({
+          code: () => codeText,
+          diagram: () => text,
+          drawDiagram: async () => ({
+            kind: "drawn",
+            svg: document.createElementNS("http://www.w3.org/2000/svg", "svg"),
+          }),
+          extensions: {
+            base: () => {
+              const dom = document.createElement("div");
+              dom.className = "wiki-base-embed";
+              const contentDOM = dom.appendChild(document.createElement("code"));
+              return { dom, contentDOM };
+            },
+          },
+        }),
+      )
+      .create();
+    close = async () => {
+      await editor.destroy();
+      root.remove();
+    };
+
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(1);
+    expect(root.querySelectorAll(".wiki-base-embed")).toHaveLength(1);
+    expect(root.querySelectorAll(".wiki-diagram")).toHaveLength(0);
+
+    // Transition the first block from `ts` -> `mermaid` -> `python`: no orphan DOM remains.
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setNodeMarkup(0, undefined, { language: "mermaid" }));
+    });
+    await waitFor(() => expect(root.querySelectorAll(".wiki-diagram [role=img] svg")).toHaveLength(1));
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(0);
+
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setNodeMarkup(0, undefined, { language: "python" }));
+    });
+    expect(root.querySelectorAll(".wiki-diagram")).toHaveLength(0);
+    expect(root.querySelectorAll(".wiki-code")).toHaveLength(1);
+    expect(root.querySelector<HTMLElement>(".wiki-code")?.dataset.lang).toBe("python");
+  });
+
+  test("codeBlocks guards extensions against Object.prototype keys like __proto__ and constructor (A3)", async () => {
+    const codeText = {
+      languageLabel: "Code language",
+      plain: "Plain text",
+      diff: "Diff",
+      mermaid: "Mermaid diagram",
+      copy: "Copy",
+      copied: "Copied",
+      copyFailed: "Couldn't copy",
+      copyLabel: "Copy code",
+      copiedLabel: "Code copied",
+    };
+    const root = document.body.appendChild(document.createElement("div"));
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, "```__proto__\nalpha\n```\n\n```constructor\nbeta\n```\n");
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(
+        codeBlocks({
+          code: () => codeText,
+          diagram: () => text,
+        }),
+      )
+      .create();
+    close = async () => {
+      await editor.destroy();
+      root.remove();
+    };
+
+    const blocks = [...root.querySelectorAll<HTMLElement>(".wiki-code")];
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]?.querySelector("code")?.textContent).toBe("alpha");
+    expect(blocks[1]?.querySelector("code")?.textContent).toBe("beta");
+  });
+
+  test("64 distinct cold-grammar code blocks coalesce into <= 2 refresh transactions, and 0 if removed before resolution (A4/S6)", async () => {
+    const codeText = {
+      languageLabel: "Code language",
+      plain: "Plain text",
+      diff: "Diff",
+      mermaid: "Mermaid diagram",
+      copy: "Copy",
+      copied: "Copied",
+      copyFailed: "Couldn't copy",
+      copyLabel: "Copy code",
+      copiedLabel: "Code copied",
+    };
+    const sixtyFourZig = Array.from(
+      { length: 64 },
+      (_, i) => `\`\`\`zig\nconst v${i}: usize = ${i};\n\`\`\``,
+    ).join("\n\n");
+    const root = document.body.appendChild(document.createElement("div"));
+    let refreshCount = 0;
+    const editor = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root);
+        ctx.set(defaultValueCtx, `${sixtyFourZig}\n`);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(
+        codeBlocks({
+          code: () => codeText,
+          diagram: () => text,
+        }),
+      )
+      .create();
+    close = async () => {
+      await editor.destroy();
+      root.remove();
+    };
+
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const origDispatch = view.dispatch.bind(view);
+      view.dispatch = (tr) => {
+        if (!tr.docChanged) refreshCount += 1;
+        origDispatch(tr);
+      };
+    });
+
+    await waitFor(() =>
+      expect(root.querySelectorAll('.wiki-code[data-highlighted="true"]')).toHaveLength(64),
+    );
+    expect(refreshCount).toBeLessThanOrEqual(2);
+
+    // Deterministic check: removing blocks before deferred grammar resolves dispatches 0 refreshes.
+    await close();
+    close = undefined;
+
+    let resolveGrammar: ((ok: boolean) => void) | undefined;
+    const deferred = new Promise<boolean>((resolve) => {
+      resolveGrammar = resolve;
+    });
+    const root2 = document.body.appendChild(document.createElement("div"));
+    const sixtyFourElixir = Array.from({ length: 64 }, (_, i) => `\`\`\`elixir\nx_${i} = ${i}\n\`\`\``).join(
+      "\n\n",
+    );
+    let removedRefreshCount = 0;
+    const editor2 = await Editor.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, root2);
+        ctx.set(defaultValueCtx, `${sixtyFourElixir}\n`);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(
+        codeBlocks({
+          code: () => codeText,
+          diagram: () => text,
+          loadGrammar: () => deferred,
+        }),
+      )
+      .create();
+    close = async () => {
+      await editor2.destroy();
+      root2.remove();
+    };
+
+    editor2.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const origDispatch = view.dispatch.bind(view);
+      view.dispatch = (tr) => {
+        if (!tr.docChanged) removedRefreshCount += 1;
+        origDispatch(tr);
+      };
+      // Remove all 64 code blocks before the grammar resolves.
+      const p = view.state.schema.nodes.paragraph?.create();
+      if (p !== undefined) {
+        view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, p));
+      }
+    });
+
+    resolveGrammar?.(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(removedRefreshCount).toBe(0);
   });
 });

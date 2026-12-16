@@ -43,11 +43,16 @@ import {
   createPageFromRoute,
   createPages,
   favoritePage,
+  governedSectors,
+  governorOnly,
+  hasActiveOfficial,
   historyOf,
+  isGovernedStatus,
   listPageNodes,
   listPageSummaries,
   MAX_BODY,
   MAX_ICON,
+  mayWriteText,
   memberOnly,
   movePage,
   pageBySlug,
@@ -545,6 +550,7 @@ export function registerWiki(app: Hono<AppEnv>) {
               z
                 .object({
                   slug: z.string().min(1).max(300),
+                  targetVersion: version.optional(),
                   note: z.string().trim().max(2000).default(""),
                   edits: z
                     .array(
@@ -557,7 +563,13 @@ export function registerWiki(app: Hono<AppEnv>) {
                 })
                 .strict(),
             )
-            .max(PROMOTION_NEIGHBORS)
+            .max(PROMOTION_NEIGHBORS * 3)
+            .optional(),
+          expect: z
+            .object({
+              reportHash: z.string().regex(/^[0-9a-f]{64}$/),
+            })
+            .strict()
             .optional(),
         })
         .strict(),
@@ -778,7 +790,9 @@ export function registerWiki(app: Hono<AppEnv>) {
         title: knowledgePages.title,
         folder: knowledgePages.folder,
         locked: knowledgePages.locked,
+        version: knowledgePages.version,
         docStatus: knowledgePages.docStatus,
+        officialVersion: knowledgePages.officialVersion,
         sectorId: knowledgePages.sectorId,
         deletedAt: knowledgePages.deletedAt,
         deletedBy: knowledgePages.deletedBy,
@@ -797,13 +811,39 @@ export function registerWiki(app: Hono<AppEnv>) {
     const admin = isAdmin(me);
     let creators: Map<string, Author> | undefined;
     let leadSectors: Set<string> | undefined;
+    const pinnedSectors = new Map<string, string | null>();
     if (!admin && rows.length > 0) {
       const draftIds: string[] = [];
       const sectorIds = new Set<string>();
+      const divergedRows = rows.filter(
+        (r) =>
+          !r.locked && hasActiveOfficial(r) && r.officialVersion !== null && r.officialVersion !== r.version,
+      );
+      if (divergedRows.length > 0) {
+        const pinnedRevs = await deps.db
+          .select({
+            pageId: pageRevisions.pageId,
+            version: pageRevisions.version,
+            docKind: pageRevisions.docKind,
+            sectorId: pageRevisions.sectorId,
+          })
+          .from(pageRevisions)
+          .where(
+            inArray(
+              pageRevisions.pageId,
+              divergedRows.map((r) => r.id),
+            ),
+          );
+        for (const r of divergedRows) {
+          const rev = pinnedRevs.find((pr) => pr.pageId === r.id && pr.version === r.officialVersion);
+          if (rev && rev.docKind !== null) pinnedSectors.set(r.id, rev.sectorId);
+        }
+      }
       for (const r of rows) {
         if (r.locked) continue;
-        if (r.docStatus !== "draft") {
-          if (r.sectorId) sectorIds.add(r.sectorId);
+        if (isGovernedStatus(r)) {
+          const pinned = pinnedSectors.has(r.id) ? { sectorId: pinnedSectors.get(r.id) ?? null } : null;
+          for (const s of governedSectors(r, pinned)) if (s) sectorIds.add(s);
         } else {
           draftIds.push(r.id);
         }
@@ -838,8 +878,9 @@ export function registerWiki(app: Hono<AppEnv>) {
         canPurge = true;
       } else if (r.locked) {
         canPurge = false;
-      } else if (r.docStatus !== "draft") {
-        canPurge = !!r.sectorId && !!leadSectors?.has(r.sectorId);
+      } else if (isGovernedStatus(r)) {
+        const pinned = pinnedSectors.has(r.id) ? { sectorId: pinnedSectors.get(r.id) ?? null } : null;
+        canPurge = governedSectors(r, pinned).every((s) => !!s && !!leadSectors?.has(s));
       } else {
         const first = creators?.get(r.id);
         canPurge = first?.type === "person" && first.id === me.userId;
@@ -927,6 +968,7 @@ export function registerWiki(app: Hono<AppEnv>) {
       author: v.author,
       at: v.createdAt.toISOString(),
       note: v.note,
+      promotion: v.promotionMeta ?? null,
       title: v.title,
     });
     const out: WikiDiff = {
@@ -970,6 +1012,7 @@ export function registerWiki(app: Hono<AppEnv>) {
     const row = await page(c, me);
     const { force } = await readWikiJson(c, z.object({ force: z.boolean().optional() }).strict());
     if (row.locked && !isAdmin(me)) throw new HttpError(403, "wiki.page_locked", "This page is locked");
+    if (!(await mayWriteText(deps.db, row, me.userId, me.role))) throw governorOnly(row.sectorId);
     const saved = await deps.wikiLive.publish(row, me$(me), { force, canBypassLock: isAdmin(me) });
     return c.json(await pageView(c, me, saved.slug));
   });
@@ -979,6 +1022,7 @@ export function registerWiki(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await page(c, me);
     if (row.locked && !isAdmin(me)) throw new HttpError(403, "wiki.page_locked", "This page is locked");
+    if (!(await mayWriteText(deps.db, row, me.userId, me.role))) throw governorOnly(row.sectorId);
     await deps.wikiLive.discard(row, me$(me), isAdmin(me));
     return c.json(await pageView(c, me, row.slug));
   });

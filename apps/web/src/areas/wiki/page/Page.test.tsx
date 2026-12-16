@@ -54,13 +54,13 @@ describe("a wiki page", () => {
     await waitFor(() => expect(app.address()).toBe(PAGE));
   });
 
-  test("Edit makes the title a field and Done goes back to reading", async () => {
+  test("Edit makes the title a field and Exit editing goes back to reading", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
     await heading();
     await app.user.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(app.address()).toBe(EDIT));
     expect(((await title()) as HTMLInputElement).value).toBe("Press checklist");
-    await app.user.click(screen.getByRole("button", { name: "Done" }));
+    await app.user.click(screen.getByRole("button", { name: "Exit editing" }));
     await waitFor(() => expect(app.address()).toBe(PAGE));
     expect(await heading()).toBeDefined();
   });
@@ -960,7 +960,8 @@ describe("a wiki page", () => {
       slug: string,
       title: string,
       docKind: "doc" | "policy",
-      docStatus: "official" | "archived",
+      docStatus: "official" | "archived" | "draft",
+      officialVersion: number | null = docStatus === "official" ? 1 : null,
     ) => ({
       workspaceId: "workspace_birchwood",
       id: `pg_${slug}`,
@@ -968,6 +969,7 @@ describe("a wiki page", () => {
       title,
       docKind,
       docStatus,
+      officialVersion,
       folder: "",
       tags: [],
       altTitles: [],
@@ -976,24 +978,45 @@ describe("a wiki page", () => {
       locked: false,
       deletedAt: null,
       deletedBy: null,
-      versions: [
-        {
-          version: 1,
-          title,
-          body: "",
-          author: { type: "person" as const, id: "usr_iris" },
-          at: TEST_NOW.toISOString(),
-          note: null,
-        },
-      ],
+      versions:
+        officialVersion !== null && docStatus === "draft"
+          ? [
+              {
+                version: 1,
+                title,
+                body: "Official v1",
+                author: { type: "person" as const, id: "usr_ana" },
+                at: TEST_NOW.toISOString(),
+                note: "promoted",
+              },
+              {
+                version: 2,
+                title,
+                body: "",
+                author: { type: "person" as const, id: "usr_ana" },
+                at: TEST_NOW.toISOString(),
+                note: null,
+              },
+            ]
+          : [
+              {
+                version: 1,
+                title,
+                body: "",
+                author: { type: "person" as const, id: "usr_iris" },
+                at: TEST_NOW.toISOString(),
+                note: null,
+              },
+            ],
     });
     server.wiki.pages.push(
       blank("official-policy", "Official policy", "policy", "official"),
+      blank("in-review-policy", "In-review policy", "policy", "draft", 1),
       blank("archived-policy", "Archived policy", "policy", "archived"),
       blank("archived-doc", "Archived doc", "doc", "archived"),
     );
 
-    for (const slug of ["official-policy", "archived-policy"] as const) {
+    for (const slug of ["official-policy", "in-review-policy", "archived-policy"] as const) {
       const app = await renderApp({ path: `${WIKI}/${slug}?mode=edit`, signedInAs: "usr_iris", server });
       await title();
       expect(screen.queryByRole("button", { name: "Add icon" })).toBeNull();
@@ -1013,6 +1036,17 @@ describe("a wiki page", () => {
     expect(screen.getByRole("button", { name: "Add cover" })).toBeDefined();
     expect(screen.getByRole("region", { name: "Start with a template" })).toBeDefined();
     expect(within(await actions(docApp)).getByRole("menuitem", { name: "Save as template" })).toBeDefined();
+    docApp.unmount();
+
+    // Header "Make official" shortcut is offered to governors when clean, and hidden from non-governors.
+    const govApp = await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_ana", server });
+    await heading();
+    expect(screen.getByRole("button", { name: "Make official" })).toBeDefined();
+    govApp.unmount();
+
+    await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_iris", server });
+    await heading();
+    expect(screen.queryByRole("button", { name: "Make official" })).toBeNull();
   });
 
   test("cover upload rejects text/plain before private warning or upload and rejects non-image Drive responses while preserving previous cover", async () => {
