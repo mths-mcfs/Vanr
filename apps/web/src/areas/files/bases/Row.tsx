@@ -2,11 +2,17 @@
 // key-value rows that edit in place, its page of text, and who made and changed it. The side panel over
 // the base and the full page share this editor; on the full page the base's name leads back to it.
 // The title saves on leaving it or on Enter; the text saves when asked, and only once it changed.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+// Unsaved title or text is flushed before opening as a page, and guarded on every other exit.
+import { useQueryClient } from "@tanstack/react-query";
+import { type ShouldBlockFn, useBlocker } from "@tanstack/react-router";
+import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Base, BaseTable } from "@vanr/contract";
 import {
   Button,
+  Callout,
   ConfirmDialog,
+  Dialog,
+  DialogContent,
   Drawer,
   DrawerContent,
   Group,
@@ -19,17 +25,71 @@ import {
   Tile,
 } from "@vanr/ui";
 import { Maximize2, Table2, Trash2 } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { AppLink, useGo, useRouteParams } from "../../../app/navigation.tsx";
-import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
+import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useActorName, useRelativeTime } from "../shared.tsx";
 import { MoreMenu, ScreenBar } from "./bar.tsx";
 import { CellEditor, TEXT_MAX } from "./cells.tsx";
-import { useSaveRow } from "./data.ts";
+import { type SaveRowResult, useSaveRow } from "./data.ts";
 import type { CellContext } from "./model.ts";
 
 const BODY_MAX = 500_000;
+
+function UnsavedChangesDialog({
+  open,
+  saving,
+  onKeepEditing,
+  onDiscard,
+  onSaveAndContinue,
+}: {
+  open: boolean;
+  saving: boolean;
+  onKeepEditing: () => void;
+  onDiscard: () => void;
+  onSaveAndContinue: () => void;
+}) {
+  const t = useMessages("files");
+  const common = useMessages("common");
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !saving) onKeepEditing();
+      }}
+    >
+      <DialogContent
+        size="sm"
+        title={t("row.unsavedTitle")}
+        description={t("row.unsavedBody")}
+        closeLabel={common("action.close")}
+        onEscapeKeyDown={(event) => {
+          if (saving) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (saving) event.preventDefault();
+        }}
+        onInteractOutside={(event) => {
+          if (saving) event.preventDefault();
+        }}
+        footer={
+          <>
+            <Button variant="quiet" disabled={saving} onClick={onKeepEditing}>
+              {t("row.unsavedKeep")}
+            </Button>
+            <Button variant="danger" disabled={saving} onClick={onDiscard}>
+              {t("row.unsavedDiscard")}
+            </Button>
+            <Button variant="primary" loading={saving} onClick={onSaveAndContinue}>
+              {t("row.unsavedSave")}
+            </Button>
+          </>
+        }
+      />
+    </Dialog>
+  );
+}
 
 function RowEditor({
   workspaceId,
@@ -42,6 +102,8 @@ function RowEditor({
   aside,
   confirming,
   setConfirming,
+  onGuardChange,
+  renderHeader,
 }: {
   workspaceId: string;
   base: Base;
@@ -56,47 +118,326 @@ function RowEditor({
   /** Whether the person is confirming the row's deletion, asked from outside on the full page. */
   confirming: boolean;
   setConfirming: (confirming: boolean) => void;
+  /** Tells RowPanel when a nested confirmation or flush is active so the Drawer stays open underneath. */
+  onGuardChange?: (active: boolean) => void;
+  /** Renders the drawer header with flush-before-navigation wired to the editor's draft state. */
+  renderHeader?: (controls: { openingFullPage: boolean; onOpenFullPage: () => void }) => ReactNode;
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
   const { locale } = useLocale();
   const names = useActorName(workspaceId);
   const when = useRelativeTime();
-  const row = useApiQuery("getBaseRow", { workspaceId, baseId: base.id, rowId });
+  const describe = useErrorMessage("files");
+  const client = useVanrClient();
+  const queries = useQueryClient();
+  const go = useGo();
+  const rowArgs = { workspaceId, baseId: base.id, rowId };
+  const rowQueryKey = queryKey(client, "getBaseRow", rowArgs);
+  const row = useApiQuery("getBaseRow", rowArgs);
   const save = useSaveRow(workspaceId, base.id);
-  const [title, setTitle] = useState(() => {
-    const value = row.data?.props[table.titlePropId];
-    return typeof value === "string" ? value : "";
-  });
-  const [body, setBody] = useState(() => row.data?.body ?? "");
   const saved = row.data;
   const savedTitle =
     typeof saved?.props[table.titlePropId] === "string" ? String(saved.props[table.titlePropId]) : "";
-  // A change made elsewhere shows here, unless the person typed in the field since they last sent
-  // it: then what they typed stays, even if it happens to match an older text.
+  const savedBody = saved?.body ?? "";
+
+  const [title, setTitle] = useState(() => savedTitle);
+  const [body, setBody] = useState(() => savedBody);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const [savingBody, setSavingBody] = useState(false);
+  const [openingFullPage, setOpeningFullPage] = useState(false);
+  const [resolvingLeave, setResolvingLeave] = useState(false);
+
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const bodyRef = useRef(body);
+  bodyRef.current = body;
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+  const savedTitleRef = useRef(savedTitle);
+  savedTitleRef.current = savedTitle;
+  const savedBodyRef = useRef(savedBody);
+  savedBodyRef.current = savedBody;
+
+  // A change made elsewhere shows here, unless the person typed in the field since the server last
+  // confirmed it: then what they typed stays, even if a refetch arrives or a save fails.
   const titleTyped = useRef(false);
   const bodyTyped = useRef(false);
+  const titleEditSeq = useRef(0);
+  const bodyEditSeq = useRef(0);
+  const draftVersionRef = useRef<number | null>(null);
+  const inFlightRef = useRef<Promise<SaveRowResult> | null>(null);
+  const inFlightCountRef = useRef(0);
+  const savingBodyRef = useRef(false);
+  const openingFullPageRef = useRef(false);
+  const resolvingLeaveRef = useRef(false);
+  const flushLockRef = useRef(false);
+  const bypassNextNavRef = useRef(false);
+
   useEffect(() => {
-    if (!titleTyped.current) setTitle(savedTitle);
+    if (!titleTyped.current) {
+      titleRef.current = savedTitle;
+      setTitle(savedTitle);
+    }
   }, [savedTitle]);
   useEffect(() => {
-    if (!bodyTyped.current) setBody(saved?.body ?? "");
-  }, [saved?.body]);
+    if (!bodyTyped.current) {
+      bodyRef.current = savedBody;
+      setBody(savedBody);
+    }
+  }, [savedBody]);
+
+  const hasPendingEdits = useCallback(() => {
+    if (savedRef.current === undefined) return false;
+    return (
+      titleRef.current !== savedTitleRef.current ||
+      bodyRef.current !== savedBodyRef.current ||
+      inFlightCountRef.current > 0
+    );
+  }, []);
+
+  const shouldBlockFn = useCallback<ShouldBlockFn>(
+    ({ current, next }) => {
+      if (bypassNextNavRef.current) {
+        bypassNextNavRef.current = false;
+        return false;
+      }
+      if (!hasPendingEdits()) return false;
+      if (full) return next.pathname !== current.pathname;
+      if (next.pathname !== current.pathname) return true;
+      const nextSearch = next.search as Record<string, unknown>;
+      return nextSearch.row !== rowId;
+    },
+    [full, hasPendingEdits, rowId],
+  );
+
+  const blocker = useBlocker({
+    shouldBlockFn,
+    enableBeforeUnload: false,
+    withResolver: true,
+  });
+
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasPendingEdits()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasPendingEdits]);
+
+  useEffect(() => {
+    onGuardChange?.(blocker.status === "blocked" || openingFullPage);
+    return () => onGuardChange?.(false);
+  }, [blocker.status, openingFullPage, onGuardChange]);
+
   const files = useApiQuery("listFiles", { workspaceId });
   const remove = useApiMutation("deleteBaseRow", {
     invalidates: () => [{ method: "createBaseTableQuery", args: { workspaceId, tableId: table.id } }],
-    onSuccess: onDeleted,
+    onSuccess: () => {
+      bypassNextNavRef.current = true;
+      titleTyped.current = false;
+      bodyTyped.current = false;
+      draftVersionRef.current = null;
+      onDeleted();
+    },
   });
 
-  if (row.isPending) return <ScreenLoading />;
+  const commit = async (
+    patch: Parameters<typeof save>[1],
+    tracked: { titleSeq?: number; bodySeq?: number } = {},
+  ): Promise<SaveRowResult> => {
+    const currentSaved = savedRef.current;
+    if (currentSaved === undefined) {
+      return { ok: false, error: new Error(t("row.failed")), conflict: false };
+    }
+    const isDraftWrite = tracked.titleSeq !== undefined || tracked.bodySeq !== undefined;
+    const baseVersion =
+      isDraftWrite && draftVersionRef.current !== null ? draftVersionRef.current : currentSaved.version;
+    const baseRow =
+      baseVersion === currentSaved.version ? currentSaved : { ...currentSaved, version: baseVersion };
+
+    if (isDraftWrite) inFlightCountRef.current += 1;
+    const run = save(baseRow, patch);
+    if (isDraftWrite) inFlightRef.current = run;
+    let result: SaveRowResult;
+    try {
+      result = await run;
+    } finally {
+      if (isDraftWrite) {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightRef.current === run) inFlightRef.current = null;
+      }
+    }
+
+    if (!result.ok) {
+      if (isDraftWrite) setSaveError(result.error);
+      return result;
+    }
+
+    // Clear dirty markers only after the server confirms the exact revision typed in each field.
+    if (tracked.titleSeq !== undefined && titleEditSeq.current === tracked.titleSeq) {
+      titleTyped.current = false;
+    }
+    if (tracked.bodySeq !== undefined && bodyEditSeq.current === tracked.bodySeq) {
+      bodyTyped.current = false;
+    }
+
+    const nextTitle =
+      typeof result.row.props[table.titlePropId] === "string"
+        ? String(result.row.props[table.titlePropId])
+        : savedTitleRef.current;
+    const nextBody = patch.body !== undefined ? patch.body : savedBodyRef.current;
+    savedTitleRef.current = nextTitle;
+    savedBodyRef.current = nextBody;
+    const updatedDetail = {
+      ...currentSaved,
+      ...result.row,
+      body: nextBody,
+    };
+    savedRef.current = updatedDetail;
+    queries.setQueryData<typeof currentSaved>(rowQueryKey, (prev) =>
+      prev === undefined
+        ? prev
+        : { ...prev, ...result.row, ...(patch.body !== undefined && { body: patch.body }) },
+    );
+
+    if (titleTyped.current || bodyTyped.current) {
+      if (draftVersionRef.current === null || draftVersionRef.current === baseVersion) {
+        draftVersionRef.current = result.row.version;
+      }
+    } else {
+      draftVersionRef.current = null;
+    }
+    if (isDraftWrite) setSaveError(null);
+    await row.refetch();
+    return result;
+  };
+
+  const flush = async (): Promise<boolean> => {
+    if (flushLockRef.current) return false;
+    flushLockRef.current = true;
+    try {
+      while (inFlightRef.current !== null) {
+        const pending = inFlightRef.current;
+        const settled = await pending;
+        if (!settled.ok) return false;
+      }
+      while (savedRef.current !== undefined) {
+        const titleDirty = titleRef.current !== savedTitleRef.current;
+        const bodyDirty = bodyRef.current !== savedBodyRef.current;
+        if (!titleDirty && !bodyDirty) return true;
+        const capturedTitleSeq = titleDirty ? titleEditSeq.current : undefined;
+        const capturedBodySeq = bodyDirty ? bodyEditSeq.current : undefined;
+        const patch: Parameters<typeof save>[1] = {
+          ...(titleDirty && { props: { [table.titlePropId]: titleRef.current } }),
+          ...(bodyDirty && { body: bodyRef.current }),
+        };
+        const result = await commit(patch, {
+          ...(capturedTitleSeq !== undefined && { titleSeq: capturedTitleSeq }),
+          ...(capturedBodySeq !== undefined && { bodySeq: capturedBodySeq }),
+        });
+        if (!result.ok) return false;
+      }
+      return true;
+    } finally {
+      flushLockRef.current = false;
+    }
+  };
+
+  const saveBody = async () => {
+    if (savingBodyRef.current || savedRef.current === undefined) return;
+    if (bodyRef.current === savedBodyRef.current) return;
+    savingBodyRef.current = true;
+    setSavingBody(true);
+    try {
+      await commit({ body: bodyRef.current }, { bodySeq: bodyEditSeq.current });
+    } finally {
+      savingBodyRef.current = false;
+      setSavingBody(false);
+    }
+  };
+
+  const openFullPage = async () => {
+    if (openingFullPageRef.current) return;
+    if (!hasPendingEdits()) {
+      void go("baseRow", { workspaceId, baseId: base.id, rowId });
+      return;
+    }
+    openingFullPageRef.current = true;
+    setOpeningFullPage(true);
+    try {
+      const ok = await flush();
+      if (!ok) return;
+      bypassNextNavRef.current = true;
+      try {
+        await go("baseRow", { workspaceId, baseId: base.id, rowId });
+      } finally {
+        bypassNextNavRef.current = false;
+      }
+    } finally {
+      openingFullPageRef.current = false;
+      setOpeningFullPage(false);
+    }
+  };
+
+  const keepEditing = () => {
+    if (resolvingLeaveRef.current) return;
+    if (blocker.status === "blocked") blocker.reset();
+  };
+
+  const discardAndLeave = () => {
+    if (resolvingLeaveRef.current) return;
+    titleTyped.current = false;
+    bodyTyped.current = false;
+    draftVersionRef.current = null;
+    titleRef.current = savedTitleRef.current;
+    bodyRef.current = savedBodyRef.current;
+    setTitle(savedTitleRef.current);
+    setBody(savedBodyRef.current);
+    setSaveError(null);
+    if (blocker.status === "blocked") blocker.proceed();
+  };
+
+  const saveAndContinue = async () => {
+    if (resolvingLeaveRef.current || blocker.status !== "blocked") return;
+    resolvingLeaveRef.current = true;
+    setResolvingLeave(true);
+    try {
+      const ok = await flush();
+      if (ok) blocker.proceed();
+      else blocker.reset();
+    } finally {
+      resolvingLeaveRef.current = false;
+      setResolvingLeave(false);
+    }
+  };
+
+  const header = renderHeader?.({
+    openingFullPage,
+    onOpenFullPage: () => void openFullPage(),
+  });
+
+  if (row.isPending) {
+    return (
+      <>
+        {header}
+        <ScreenLoading />
+      </>
+    );
+  }
   if (row.isError || saved === undefined) {
     return (
-      <ScreenError
-        title={t("row.failed")}
-        error={row.error}
-        onRetry={() => void row.refetch()}
-        namespace="files"
-      />
+      <>
+        {header}
+        <ScreenError
+          title={t("row.failed")}
+          error={row.error}
+          onRetry={() => void row.refetch()}
+          namespace="files"
+        />
+      </>
     );
   }
   const fileTitles = new Map((files.data ?? []).map((file) => [file.id, file.title]));
@@ -106,110 +447,138 @@ function RowEditor({
     linked: saved.linked ?? {},
     files: (id) => fileTitles.get(id) ?? id,
   };
-  const commit = async (patch: Parameters<typeof save>[1]) => {
-    await save(saved, patch);
-    await row.refetch();
-  };
+  const saveBodyButton = (
+    <Button
+      variant="primary"
+      loading={savingBody || openingFullPage}
+      disabled={body === saved.body}
+      onClick={() => void saveBody()}
+    >
+      {t("row.saveBody")}
+    </Button>
+  );
+
   return (
-    <div className="bases__row">
-      <Group>
-        <IdentityRow
-          tile={<Tile tone="ink" icon={Table2} />}
-          nameAs="p"
-          name={
-            <input
-              className="bases__row-title"
-              aria-label={t("row.title")}
-              placeholder={t("row.untitled")}
-              value={title}
-              maxLength={TEXT_MAX}
-              onChange={(event) => {
-                titleTyped.current = true;
-                setTitle(event.target.value);
-              }}
-              onBlur={() => {
-                titleTyped.current = false;
-                if (title !== savedTitle) void commit({ props: { [table.titlePropId]: title } });
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") event.currentTarget.blur();
-              }}
-            />
-          }
-          description={lead}
-          trailing={aside}
-        />
-        {table.defs
-          .filter((def) => def.id !== table.titlePropId)
-          .map((def) => (
-            <Row
-              key={def.id}
-              kind="property"
-              className="bases__field"
-              title={def.name}
-              value={
-                <CellEditor
-                  workspaceId={workspaceId}
-                  def={def}
-                  row={saved}
-                  context={context}
-                  rowTitle={savedTitle}
-                  relationTargets={base.relationTargets}
-                  onSave={(value) => void commit({ props: { [def.id]: value } })}
-                />
-              }
-            />
-          ))}
-      </Group>
-      <Group label={t("row.body")}>
-        <textarea
-          className="bases__body"
-          aria-label={t("row.body")}
-          placeholder={t("row.bodyPlaceholder")}
-          rows={full ? 14 : 8}
-          value={body}
-          maxLength={BODY_MAX}
-          onChange={(event) => {
-            bodyTyped.current = true;
-            setBody(event.target.value);
-          }}
-        />
-        <GroupActions>
-          <Button
-            variant="primary"
-            disabled={body === saved.body}
-            onClick={() => {
-              bodyTyped.current = false;
-              void commit({ body });
-            }}
-          >
-            {t("row.saveBody")}
-          </Button>
-        </GroupActions>
-      </Group>
-      <p className="bases__note bases__row-foot">
-        <span>
-          {t("row.made", { name: names(saved.createdBy), when: when(saved.createdAt) })}{" "}
-          {t("row.changed", { name: names(saved.editedBy), when: when(saved.editedAt) })}
-        </span>
-        {!full && (
-          <Button size="sm" variant="quiet" className="bases__danger" onClick={() => setConfirming(true)}>
-            {t("row.delete")}
-          </Button>
+    <>
+      {header}
+      <div className="bases__row">
+        <Group>
+          <IdentityRow
+            tile={<Tile tone="ink" icon={Table2} />}
+            nameAs="p"
+            name={
+              <input
+                className="bases__row-title"
+                aria-label={t("row.title")}
+                placeholder={t("row.untitled")}
+                value={title}
+                maxLength={TEXT_MAX}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  titleEditSeq.current += 1;
+                  titleTyped.current = true;
+                  if (draftVersionRef.current === null) draftVersionRef.current = saved.version;
+                  titleRef.current = next;
+                  setTitle(next);
+                }}
+                onBlur={() => {
+                  const currentTitle = titleRef.current;
+                  if (currentTitle !== savedTitleRef.current) {
+                    void commit(
+                      { props: { [table.titlePropId]: currentTitle } },
+                      { titleSeq: titleEditSeq.current },
+                    );
+                  } else if (inFlightCountRef.current === 0) {
+                    titleTyped.current = false;
+                    if (!bodyTyped.current) draftVersionRef.current = null;
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") event.currentTarget.blur();
+                }}
+              />
+            }
+            description={lead}
+            trailing={aside}
+          />
+          {table.defs
+            .filter((def) => def.id !== table.titlePropId)
+            .map((def) => (
+              <Row
+                key={def.id}
+                kind="property"
+                className="bases__field"
+                title={def.name}
+                value={
+                  <CellEditor
+                    workspaceId={workspaceId}
+                    def={def}
+                    row={saved}
+                    context={context}
+                    rowTitle={savedTitle}
+                    relationTargets={base.relationTargets}
+                    onSave={(value) => void commit({ props: { [def.id]: value } })}
+                  />
+                }
+              />
+            ))}
+        </Group>
+        {saveError !== null && (
+          <Callout tone="danger" role="alert" title={t("base.saveFailed")} className="bases__row-alert">
+            {describe(saveError)}
+          </Callout>
         )}
-      </p>
-      <ConfirmDialog
-        open={confirming}
-        onOpenChange={setConfirming}
-        title={t("row.deleteTitle")}
-        description={t("row.deleteBody")}
-        confirmLabel={t("row.delete")}
-        cancelLabel={common("action.cancel")}
-        tone="danger"
-        confirming={remove.isPending}
-        onConfirm={() => remove.mutate({ workspaceId, baseId: base.id, rowId })}
-      />
-    </div>
+        <Group label={t("row.body")}>
+          <textarea
+            className="bases__body"
+            aria-label={t("row.body")}
+            placeholder={t("row.bodyPlaceholder")}
+            rows={full ? 14 : 8}
+            value={body}
+            maxLength={BODY_MAX}
+            onChange={(event) => {
+              const next = event.target.value;
+              bodyEditSeq.current += 1;
+              bodyTyped.current = true;
+              if (draftVersionRef.current === null) draftVersionRef.current = saved.version;
+              bodyRef.current = next;
+              setBody(next);
+            }}
+          />
+          {full && <GroupActions>{saveBodyButton}</GroupActions>}
+        </Group>
+        <p className="bases__note bases__row-foot">
+          <span>
+            {t("row.made", { name: names(saved.createdBy), when: when(saved.createdAt) })}{" "}
+            {t("row.changed", { name: names(saved.editedBy), when: when(saved.editedAt) })}
+          </span>
+          {!full && (
+            <Button size="sm" variant="quiet" className="bases__danger" onClick={() => setConfirming(true)}>
+              {t("row.delete")}
+            </Button>
+          )}
+        </p>
+        {!full && <div className="bases__row-actions">{saveBodyButton}</div>}
+        <ConfirmDialog
+          open={confirming}
+          onOpenChange={setConfirming}
+          title={t("row.deleteTitle")}
+          description={t("row.deleteBody")}
+          confirmLabel={t("row.delete")}
+          cancelLabel={common("action.cancel")}
+          tone="danger"
+          confirming={remove.isPending}
+          onConfirm={() => remove.mutate({ workspaceId, baseId: base.id, rowId })}
+        />
+        <UnsavedChangesDialog
+          open={blocker.status === "blocked"}
+          saving={resolvingLeave}
+          onKeepEditing={keepEditing}
+          onDiscard={discardAndLeave}
+          onSaveAndContinue={() => void saveAndContinue()}
+        />
+      </div>
+    </>
   );
 }
 
@@ -230,26 +599,30 @@ export function RowPanel({
   const t = useMessages("files");
   const common = useMessages("common");
   const [confirming, setConfirming] = useState(false);
+  const [guardActive, setGuardActive] = useState(false);
+  const holdOpen = confirming || guardActive;
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
+    <Drawer
+      open
+      onOpenChange={(open) => {
+        if (!open && !holdOpen) onClose();
+      }}
+    >
       <DrawerContent
         side="right"
         variant="floating"
         title={t("row.panel")}
         className="bases__drawer bases__panel"
+        onEscapeKeyDown={(event) => {
+          if (holdOpen) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (holdOpen) event.preventDefault();
+        }}
+        onInteractOutside={(event) => {
+          if (holdOpen) event.preventDefault();
+        }}
       >
-        <div className="bases__drawer-head">
-          <AppLink
-            className="bases__drawer-link"
-            route="baseRow"
-            params={{ workspaceId, baseId: base.id, rowId }}
-          >
-            <Icon icon={Maximize2} size="sm" /> {t("row.fullPage")}
-          </AppLink>
-          <Button size="sm" variant="quiet" onClick={onClose}>
-            {common("action.close")}
-          </Button>
-        </div>
         <RowEditor
           // Another row is another draft: nothing typed for one goes to the next.
           key={rowId}
@@ -262,6 +635,36 @@ export function RowPanel({
           lead={base.title}
           confirming={confirming}
           setConfirming={setConfirming}
+          onGuardChange={setGuardActive}
+          renderHeader={({ openingFullPage, onOpenFullPage }) => (
+            <div className="bases__drawer-head">
+              <AppLink
+                className="bases__drawer-link"
+                route="baseRow"
+                params={{ workspaceId, baseId: base.id, rowId }}
+                aria-busy={openingFullPage || undefined}
+                aria-disabled={openingFullPage || undefined}
+                onClick={(event) => {
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey ||
+                    event.button !== 0
+                  ) {
+                    return;
+                  }
+                  event.preventDefault();
+                  onOpenFullPage();
+                }}
+              >
+                <Icon icon={Maximize2} size="sm" /> {t("row.fullPage")}
+              </AppLink>
+              <Button size="sm" variant="quiet" disabled={openingFullPage} onClick={onClose}>
+                {common("action.close")}
+              </Button>
+            </div>
+          )}
         />
       </DrawerContent>
     </Drawer>

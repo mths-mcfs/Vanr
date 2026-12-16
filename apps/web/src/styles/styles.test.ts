@@ -206,3 +206,47 @@ describe("chat's own styles", () => {
     expect(rules.filter(([, , body]) => /display\s*:\s*none/.test(body ?? ""))).toEqual([]);
   });
 });
+
+describe("responsive promotion and bases drawer styles", () => {
+  const ruleBody = (sheet: string, selector: string) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return [...sheet.matchAll(new RegExp(`(?:^|[},\\s])${escaped}\\s*\\{([^}]*)\\}`, "g"))]
+      .map((match) => match[1] ?? "")
+      .join("\n");
+  };
+
+  test("wiki promotion scopes scroll containment and keeps its footer fixed outside scroll", () => {
+    const wiki = readFileSync(join(import.meta.dir, "wiki.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(ruleBody(wiki, '.wiki-about[data-view="promotion"]')).toContain("overflow-y: hidden");
+    expect(ruleBody(wiki, '.wiki-about[data-view="promotion"] > .wiki-about__body')).toContain(
+      "min-height: 0",
+    );
+    expect(ruleBody(wiki, '.wiki-about[data-view="promotion"] .wiki-promotion')).toContain("min-height: 0");
+    const promoBody = ruleBody(wiki, '.wiki-about[data-view="promotion"] .wiki-promotion__body');
+    expect(promoBody).toContain("flex: 1 1 auto");
+    expect(promoBody).toContain("min-height: 0");
+    expect(promoBody).toContain("overflow-y: auto");
+    const promoFoot = ruleBody(wiki, '.wiki-about[data-view="promotion"] .wiki-about__foot');
+    expect(promoFoot).toContain("position: static");
+    expect(promoFoot).toContain("flex: 0 0 auto");
+    const promoBtn = ruleBody(wiki, '.wiki-about[data-view="promotion"] .wiki-about__foot .vr-button');
+    expect(promoBtn).toContain("white-space: normal");
+    expect(promoBtn).toContain("max-width: 100%");
+    // History and Access continue using the unscoped .wiki-about scrolling layout.
+    expect(ruleBody(wiki, ".wiki-about")).toContain("overflow-y: auto");
+  });
+
+  test("bases drawer keeps its header and row save action sticky and wrapping cleanly", () => {
+    const files = readFileSync(join(import.meta.dir, "files.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const head = ruleBody(files, ".bases__drawer-head");
+    expect(head).toContain("position: sticky");
+    expect(head).toContain("top: 0");
+    expect(head).toContain("flex-wrap: wrap");
+    const actions = ruleBody(files, ".bases__panel .bases__row-actions");
+    expect(actions).toContain("position: sticky");
+    expect(actions).toContain("bottom: 0");
+    const actionBtn = ruleBody(files, ".bases__panel .bases__row-actions .vr-button");
+    expect(actionBtn).toContain("white-space: normal");
+    expect(actionBtn).toContain("max-width: 100%");
+  });
+});

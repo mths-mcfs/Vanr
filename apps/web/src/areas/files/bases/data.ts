@@ -3,7 +3,7 @@
 // once in every open query of the same table, the server's answer replaces it, and a conflict or a
 // failure puts the row back, reloads and says so.
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
-import type { BaseQueryResult, BaseRowBody } from "@vanr/client";
+import { type BaseQueryResult, type BaseRowBody, isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Base, BaseFilter, BaseRow, BaseTable, BaseView } from "@vanr/contract";
 import { effectiveFilter, type ViewConfig } from "@vanr/engine/bases/view";
@@ -172,6 +172,9 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   return left;
 }
 
+/** Explicit outcome of saving a row so callers can keep unsaved drafts and abort navigation on failure. */
+export type SaveRowResult = { ok: true; row: BaseRow } | { ok: false; error: unknown; conflict: boolean };
+
 /**
  * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
  * A card moved on a board (`move`) shows at its `position` until the server says where it is. While
@@ -188,7 +191,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   const t = useMessages("files");
   const describe = useErrorMessage("files");
   return useCallback(
-    (row: BaseRow, patch: BaseRowBody, move?: { position: string | undefined }): Promise<BaseRow | null> => {
+    (row: BaseRow, patch: BaseRowBody, move?: { position: string | undefined }): Promise<SaveRowResult> => {
       const { pending, moves, newest, open, confirmed, refused } = savesOf(client);
       const rowsKey = prefixKey(client, {
         method: "createBaseTableQuery",
@@ -232,7 +235,7 @@ export function useSaveRow(workspaceId: string, baseId: string) {
         if (tally(open.tables, row.tableId, -1) === 0) void queries.invalidateQueries({ queryKey: rowsKey });
       };
       const moved = patch.afterId != null || patch.beforeId != null;
-      const send = async (): Promise<BaseRow | null> => {
+      const send = async (): Promise<SaveRowResult> => {
         const current = latest();
         // Only what the card showed when it was moved (the row the board gave): a column the server has
         // since changed, or an edit that isn't a move, stays out.
@@ -253,13 +256,17 @@ export function useSaveRow(workspaceId: string, baseId: string) {
           });
           newest.set(row.id, saved);
           confirmed.set(row.id, fresher(saved, confirmed.get(row.id)));
-          return saved;
+          return { ok: true, row: saved };
         } catch (error) {
           newest.delete(row.id);
           if (move !== undefined && body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)
             refused.set(row.id, { ...refused.get(row.id), ...body.props });
           toast.push({ tone: "danger", title: t("base.saveFailed"), description: describe(error) });
-          return null;
+          return {
+            ok: false,
+            error,
+            conflict: isApiError(error) && (error.status === 409 || error.rawCode === "base.row_conflict"),
+          };
         } finally {
           settle();
         }

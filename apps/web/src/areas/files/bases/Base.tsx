@@ -226,10 +226,20 @@ function Loaded({
   const opening = useRef(0);
   const toast = useToast();
   const baseKey = queryKey(client, "getBase", { workspaceId, baseId: base.id });
-  const rowsStale = (["createBaseTableQuery", "createBaseTableAggregate"] as const).map((method) => ({
-    method,
-    args: { workspaceId, tableId: table.id },
-  }));
+  const rowsStale = useMemo(
+    () =>
+      (["createBaseTableQuery", "createBaseTableAggregate"] as const).map((method) => ({
+        method,
+        args: { workspaceId, tableId: table.id },
+      })),
+    [workspaceId, table.id],
+  );
+  const openRowRef = useRef(address.row);
+  useEffect(() => {
+    const previous = openRowRef.current;
+    openRowRef.current = address.row;
+    if (previous !== undefined && address.row === undefined) void refetch(rowsStale);
+  }, [address.row, refetch, rowsStale]);
   const open = useCallback(
     (next: BaseAddress) =>
       void go("base", { workspaceId, baseId: base.id }, { search: { view: next.view, row: next.row } }),
@@ -916,10 +926,7 @@ function Loaded({
           base={base}
           table={table}
           rowId={address.row}
-          onClose={() => {
-            open({ view: view.id });
-            void refetch(rowsStale);
-          }}
+          onClose={() => open({ view: view.id })}
         />
       )}
       <ConfirmDialog

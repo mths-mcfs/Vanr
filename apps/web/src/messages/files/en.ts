@@ -428,6 +428,11 @@ export default {
   "row.delete": "Delete row",
   "row.deleteTitle": "Delete this row?",
   "row.deleteBody": "It goes for everyone, with its page of text.",
+  "row.unsavedTitle": "Save your changes?",
+  "row.unsavedBody": "You have unsaved changes in this row. Save them before leaving, or discard them.",
+  "row.unsavedSave": "Save and continue",
+  "row.unsavedDiscard": "Discard changes",
+  "row.unsavedKeep": "Continue editing",
 
   "board.needsGroup": "A board needs a group. Choose one under Group.",
   "board.none": "No {prop}",

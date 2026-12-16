@@ -1,6 +1,6 @@
 // Bases in Portuguese: the list, a base's grid and a property's dialog, by what a person reads.
 import { describe, expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const W = "/workspace/workspace_birchwood";
@@ -41,5 +41,31 @@ describe("números em português", () => {
     expect((within(grid).getByRole("textbox", { name: "Hours de Wash" }) as HTMLInputElement).value).toBe(
       "3,5",
     );
+  });
+});
+
+describe("guarda de alterações não salvas em português", () => {
+  test("Fechar exibe o diálogo com três ações e Abrir como página salva antes de navegar", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const wash = tasks?.rows[0];
+    const app = await renderApp({ path: `${W}/bases/${tasks?.id}?row=${wash?.id}`, ...pt, server });
+    const panel = await screen.findByRole("dialog", { name: "Linha" });
+    const body = (await within(panel).findByRole("textbox", {
+      name: "Texto da página",
+    })) as HTMLTextAreaElement;
+    await app.user.type(body, "Anotação pendente");
+    await app.user.click(within(panel).getByRole("button", { name: "Fechar" }));
+    const dialog = await screen.findByRole("dialog", { name: "Salvar as alterações?" });
+    expect(within(dialog).getByRole("button", { name: "Salvar e continuar" })).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Descartar alterações" })).toBeDefined();
+    await app.user.click(within(dialog).getByRole("button", { name: "Continuar editando" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Salvar as alterações?" }) === null).toBe(true),
+    );
+    expect(body.value).toBe("Anotação pendente");
+    await app.user.click(within(panel).getByRole("link", { name: /Abrir como página/ }));
+    await screen.findByRole("link", { name: /Voltar para Tasks/ });
+    expect(wash?.body).toBe("Anotação pendente");
   });
 });
