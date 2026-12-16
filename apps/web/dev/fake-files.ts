@@ -581,6 +581,9 @@ export class FakeFiles {
           "name" in entry && typeof entry.name === "string" && entry.name ? entry.name : "file";
         const titleField = raw.get("title");
         const title = typeof titleField === "string" && titleField.trim() ? titleField.trim() : fileName;
+        const channelIdField = raw.get("channelId");
+        const channelId =
+          typeof channelIdField === "string" && channelIdField.trim() ? channelIdField.trim() : null;
         const now = this.host.now().toISOString();
         const isBoard = fileName.toLowerCase().endsWith(".excalidraw");
         const content = uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
@@ -593,7 +596,7 @@ export class FakeFiles {
           id: this.host.id("fil"),
           title,
           kind: "file",
-          channelId: null,
+          channelId,
           threadId: null,
           createdBy: person(scope.user.id),
           createdAt: now,
@@ -601,7 +604,7 @@ export class FakeFiles {
           versions: [{ version: 1, content, author: person(scope.user.id), createdAt: now, note: null }],
         };
         this.files.push(file);
-        this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId: null });
+        this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId });
         return reply(201, this.detail(file, scope));
       }),
       uploadFileVersion: within(async (scope, params, raw) => {

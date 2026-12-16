@@ -36,9 +36,26 @@ export type FakePage = {
     | { kind: "channel"; channelId: string }
     | null;
   agentEdits?: "direct" | "propose";
+  parentId?: string | null;
+  sortOrder?: number | null;
+  icon?: string | null;
+  cover?: T.WikiCover | null;
+  isTemplate?: boolean;
+  favoritedBy?: string[];
   comments?: T.WikiComment[];
   proposals?: T.WikiProposal[];
 };
+
+function audienceWithin(target: FakePage["access"], source: FakePage["access"]): boolean {
+  if (source == null) return true;
+  if (target == null) return false;
+  if (source.kind === "channel") return target.kind === "channel" && target.channelId === source.channelId;
+  if (target.kind !== "private") return false;
+  return (
+    target.userIds.every((id) => source.userIds.includes(id)) &&
+    target.agentIds.every((id) => source.agentIds.includes(id))
+  );
+}
 
 const DAY_MS = 86_400_000;
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
@@ -252,22 +269,33 @@ export class FakeWiki {
 
   private summary(page: FakePage): T.WikiPageSummary {
     const last = page.versions.at(-1) as Version;
+    const readableParentId =
+      page.parentId != null &&
+      this.live(page.workspaceId).some((other) => (other.id ?? `pg_${other.slug}`) === page.parentId)
+        ? page.parentId
+        : null;
     return {
       agentEdits: page.agentEdits ?? "direct",
       altTitles: page.altTitles,
+      cover: page.cover ?? null,
       excerpt: last.body
         .replace(/[#>*[\]]/g, "")
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 160),
+      favorited: this.viewer !== null && (page.favoritedBy ?? []).includes(this.viewer),
       folder: page.folder,
+      icon: page.icon ?? null,
       id: page.id ?? `pg_${page.slug}`,
+      isTemplate: page.isTemplate ?? false,
       locked: page.locked,
+      parentId: readableParentId,
       pinned: page.pinned,
       props: page.props,
       restricted: (page.access ?? null) !== null,
       ...(page.docKind !== undefined && { docKind: page.docKind }),
       slug: page.slug,
+      sortOrder: page.sortOrder ?? null,
       sourceType: null,
       tags: page.tags,
       title: page.title,
@@ -395,8 +423,8 @@ export class FakeWiki {
       }),
       getWikiPage: onPage((scope, page) => reply(200, this.detail(page, scope))),
       createWikiPage: within((scope, params) => {
-        const title = text(params.title)?.trim() ?? "";
-        if (title === "") return fail(400, "invalid_request", "A title is needed");
+        const rawTitle = text(params.title)?.trim() ?? "";
+        const title = rawTitle === "" ? "Untitled" : rawTitle;
         const slug = this.freeSlug(scope.workspaceId, title);
         const page: FakePage = {
           workspaceId: scope.workspaceId,
@@ -408,6 +436,12 @@ export class FakeWiki {
           props: {},
           pinned: false,
           locked: false,
+          parentId: typeof params.parentId === "string" ? params.parentId : null,
+          sortOrder: typeof params.sortOrder === "number" ? params.sortOrder : null,
+          icon: typeof params.icon === "string" ? params.icon.trim() || null : null,
+          cover:
+            params.cover !== null && typeof params.cover === "object" ? (params.cover as T.WikiCover) : null,
+          isTemplate: params.isTemplate === true,
           deletedAt: null,
           deletedBy: null,
           versions: [
@@ -422,7 +456,7 @@ export class FakeWiki {
           ],
         };
         this.pages.push(page);
-        return reply(200, this.detail(page, scope));
+        return reply(201, this.detail(page, scope));
       }),
       renameWikiPage: writable((scope, page, params) => {
         const title = text(params.title)?.trim() ?? "";
@@ -443,15 +477,63 @@ export class FakeWiki {
           });
         const tags = words(params.tags);
         const altTitles = words(params.altTitles);
-        if (tags !== undefined) page.tags = tags;
-        if (altTitles !== undefined) page.altTitles = altTitles;
+        let versioned = false;
+        if (tags !== undefined) {
+          page.tags = tags;
+          versioned = true;
+        }
+        if (altTitles !== undefined) {
+          page.altTitles = altTitles;
+          versioned = true;
+        }
         if (typeof params.props === "object" && params.props !== null) {
           for (const [id, value] of Object.entries(params.props)) {
             if (value === null) delete page.props[id];
             else page.props[id] = value;
           }
+          versioned = true;
         }
-        this.save(page, scope.user, {}, "meta");
+        if (params.agentEdits === "direct" || params.agentEdits === "propose") {
+          page.agentEdits = params.agentEdits;
+        }
+        if (params.icon === null) page.icon = null;
+        else if (typeof params.icon === "string") page.icon = params.icon.trim() || null;
+        if (params.cover === null) page.cover = null;
+        else if (typeof params.cover === "object" && params.cover !== null)
+          page.cover = params.cover as T.WikiCover;
+        if (typeof params.isTemplate === "boolean") page.isTemplate = params.isTemplate;
+        if (versioned) this.save(page, scope.user, {}, "meta");
+        return reply(200, this.detail(page, scope));
+      }),
+      favoriteWikiPage: onPage((scope, page) => {
+        const list = page.favoritedBy ?? [];
+        if (!list.includes(scope.user.id)) page.favoritedBy = [...list, scope.user.id];
+        return reply(204, null);
+      }),
+      unfavoriteWikiPage: onPage((scope, page) => {
+        page.favoritedBy = (page.favoritedBy ?? []).filter((id) => id !== scope.user.id);
+        return reply(204, null);
+      }),
+      applyWikiTemplate: writable((scope, page, params) => {
+        const last = page.versions.at(-1) as Version;
+        if (params.parentVersion !== undefined && params.parentVersion !== last.version)
+          return fail(409, "wiki.stale_draft", "Someone saved a newer version", {
+            currentVersion: last.version,
+          });
+        if (last.body.trim() !== "")
+          return fail(409, "wiki.not_empty", "Templates can only be applied to an empty page");
+        const tmpl = this.live(scope.workspaceId).find(
+          (each) => (each.id ?? `pg_${each.slug}`) === params.templateId,
+        );
+        if (tmpl === undefined) return notFound();
+        if (tmpl === page || tmpl.isTemplate !== true)
+          return fail(400, "wiki.template.invalid", "The selected page is not a template");
+        if (!audienceWithin(page.access ?? null, tmpl.access ?? null))
+          return fail(403, "wiki.template.access", "This page has a wider audience than the template");
+        if (tmpl.icon != null) page.icon = tmpl.icon;
+        if (tmpl.cover != null) page.cover = tmpl.cover;
+        const body = tmpl.versions.at(-1)?.body ?? "";
+        this.save(page, scope.user, { body }, `applied template "${tmpl.title}"`);
         return reply(200, this.detail(page, scope));
       }),
       pinWikiPage: onPage((scope, page, params) => {

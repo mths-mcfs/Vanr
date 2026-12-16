@@ -239,13 +239,19 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     const title = "Firing schedule";
     await page.goto(`${home}/wiki`);
     await page.getByRole("button", { name: t("wiki", "create.action") }).click();
-    const create = page.getByRole("dialog", { name: t("wiki", "create.title") });
-    await create.getByRole("textbox", { name: t("wiki", "create.pageTitle") }).fill(title);
-    await create.getByRole("textbox", { name: t("wiki", "create.body") }).fill("Bisque on Monday.");
-    await create.getByRole("button", { name: t("wiki", "create.submit") }).click();
-    await expect(page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) })).toContainText(
-      "Bisque on Monday.",
-    );
+    const titleInput = page.getByRole("textbox", { name: t("wiki", "page.title") });
+    await expect(titleInput).toBeFocused();
+    await titleInput.fill(title);
+    await titleInput.press("Enter");
+    const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
+    await expect(editor).toHaveAttribute("contenteditable", "true");
+    await editor.click();
+    await page.keyboard.type("Bisque on Monday.");
+    await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
+    await expect(
+      page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 3 }) }),
+    ).toBeVisible();
+    await expect(editor).toContainText("Bisque on Monday.");
     await openArea(theirs, t, "wiki");
     await theirs.getByRole("link", { name: title }).first().click();
     await expect(theirs.getByRole("textbox", { name: t("wiki", "page.editor", { title }) })).toContainText(

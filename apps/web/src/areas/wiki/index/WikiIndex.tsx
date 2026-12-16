@@ -1,12 +1,13 @@
 // The wiki's index: the pages changed lately, then every page in one tree, a row per page with who
 // owns it and when it changed, folders by indentation. Above them the search on the server (title,
 // body and tags), a filter by tag, the "more" menu and the one primary action, a new page
-// (`?new=Title` opens the form filled in, which is where a [[link]] with no page sends). The menu
+// (clicking creates a blank page immediately and opens it full-screen in edit mode; `?new=Path`
+// does the same with the link's folder and title). The menu
 // imports notes or a vault, exports the wiki, opens the whiteboards, opens the trash as a sub-view of
 // this screen (`?view=trash`) and the Git sync as a dialog over it (`?view=git`). There is no wiki event: the tree is
 // asked again on open and about once a minute.
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useApiQuery } from "@vanr/client/react";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type WikiPageSummary } from "@vanr/contract";
 import {
   Button,
@@ -47,6 +48,7 @@ import {
   type ReactNode,
   useCallback,
   useDeferredValue,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -58,9 +60,17 @@ import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from ".
 import { collator } from "../../../i18n/format.ts";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName, useRole } from "../shared.tsx";
+import {
+  FOLDER_MAX,
+  markNewlyCreated,
+  REFRESH_MS,
+  SEARCH_MAX,
+  splitPath,
+  TITLE_MAX,
+  useActorName,
+  useRole,
+} from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
-import { CreatePageDialog } from "./CreatePage.tsx";
 import { GitSyncDialog } from "./GitSync.tsx";
 import { TrashView } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
@@ -345,13 +355,52 @@ function PageList({
     { workspaceId, query: { q: needle } },
     { enabled: needle !== "", placeholderData: (previous) => previous },
   );
-  // The form opens from the button, or from the address a [[link]] with no page sends to (`?new=`).
-  const [formOpen, setFormOpen] = useState(false);
-  const creating = address.new ?? (formOpen ? "" : undefined);
-  const setCreating = (title: string | undefined) => {
-    setFormOpen(title !== undefined);
-    if (title === undefined && address.new !== undefined) void go("wiki", { workspaceId }, { search: {} });
-  };
+  const [createError, setCreateError] = useState<unknown>(null);
+  const creatingRef = useRef(false);
+  const attemptedNew = useRef<string | null>(null);
+  const createPage = useApiMutation("createWikiPage", {
+    invalidates: () => [{ method: "listWikiPages", args: { workspaceId } }],
+  });
+  const createMutate = createPage.mutate;
+  const createNow = useCallback(
+    (initial?: string, replace = false) => {
+      if (creatingRef.current) return;
+      creatingRef.current = true;
+      setCreateError(null);
+      const start = initial === undefined ? { folder: "", title: "" } : splitPath(initial);
+      createMutate(
+        {
+          workspaceId,
+          body: {
+            ...(start.title !== "" && { title: start.title }),
+            ...(start.folder !== "" && { folder: start.folder }),
+          },
+        },
+        {
+          onSuccess: (page) => {
+            markNewlyCreated(workspaceId, page.slug);
+            void go("wikiPage", { workspaceId, pageId: page.slug }, { search: { mode: "edit" }, replace });
+          },
+          onError: (error) => {
+            setCreateError(error);
+          },
+          onSettled: () => {
+            creatingRef.current = false;
+          },
+        },
+      );
+    },
+    [createMutate, go, workspaceId],
+  );
+  useEffect(() => {
+    if (address.new === undefined) {
+      attemptedNew.current = null;
+      return;
+    }
+    if (attemptedNew.current === address.new) return;
+    attemptedNew.current = address.new;
+    createNow(address.new, true);
+  }, [address.new, createNow]);
   const open = (view: "trash" | "git") => void go("wiki", { workspaceId }, { search: { view } });
 
   const pages = tree.data ?? EMPTY_PAGES;
@@ -480,7 +529,13 @@ function PageList({
           </MenuItem>
         </MenuContent>
       </Menu>
-      <Button variant="primary" icon={<Icon icon={Plus} />} onClick={() => setCreating("")}>
+      <Button
+        variant="primary"
+        icon={<Icon icon={Plus} />}
+        loading={createPage.isPending}
+        disabled={createPage.isPending}
+        onClick={() => createNow()}
+      >
         {t("create.action")}
       </Button>
     </div>
@@ -503,7 +558,12 @@ function PageList({
         title={t("index.empty.title")}
         description={t("index.empty.body")}
         action={
-          <Button variant="primary" onClick={() => setCreating("")}>
+          <Button
+            variant="primary"
+            loading={createPage.isPending}
+            disabled={createPage.isPending}
+            onClick={() => createNow()}
+          >
             {t("create.first")}
           </Button>
         }
@@ -559,6 +619,24 @@ function PageList({
     <Screen className="wiki-index">
       <h1 className="vr-visually-hidden">{t("index.title")}</h1>
       {bar}
+      {createError !== null && (
+        <Callout
+          tone="danger"
+          role="alert"
+          title={t("create.failed")}
+          actions={
+            <Button
+              size="sm"
+              variant="quiet"
+              onClick={() => createNow(address.new, address.new !== undefined)}
+            >
+              {common("action.retry")}
+            </Button>
+          }
+        >
+          {describe(createError)}
+        </Callout>
+      )}
       {transfer.notice !== null && (
         <Callout
           tone={transfer.notice.tone}
@@ -569,14 +647,6 @@ function PageList({
         </Callout>
       )}
       {body}
-      {creating !== undefined && (
-        <CreatePageDialog
-          workspaceId={workspaceId}
-          initial={creating}
-          onClose={() => setCreating(undefined)}
-          onCreated={(slug) => void go("wikiPage", { workspaceId, pageId: slug })}
-        />
-      )}
       {whiteboardOpen && (
         <WhiteboardDialog workspaceId={workspaceId} onClose={() => setWhiteboardOpen(false)} />
       )}

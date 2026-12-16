@@ -4,7 +4,8 @@
 // and failed states.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
+import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
@@ -507,12 +508,246 @@ describe("a wiki page", () => {
     );
   });
 
-  test("a page that is not there offers to create it", async () => {
+  test("a page that is not there offers to create it immediately in edit mode", async () => {
     const app = await renderApp({ path: `${WIKI}/packing-guide`, signedInAs: "usr_ana" });
     expect(await screen.findByText("No page here")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Create this page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe("packing-guide");
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/packing-guide?mode=edit`));
+    const field = (await title()) as HTMLInputElement;
+    expect(field.value).toBe("packing-guide");
+    await waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
+  test("breadcrumbs follow the parentId ancestor chain with clickable links", async () => {
+    const server = newServer();
+    const ink = server.wiki.pages.find((each) => each.slug === "ink-suppliers");
+    if (ink !== undefined) ink.parentId = "pg_press-checklist";
+    const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana", server });
+    await heading("Ink suppliers");
+    const crumbs = screen.getByRole("navigation", { name: "Where the page is" });
+    const parentLink = await within(crumbs).findByRole("link", { name: "Press checklist" });
+    expect(within(crumbs).getByText("Ink suppliers").getAttribute("aria-current")).toBe("page");
+    await app.user.click(parentLink);
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+  });
+
+  test("icon, preset cover, width toggle, favorites and template flag persist cleanly", async () => {
+    window.localStorage.removeItem("vanr.wiki.pageWidth");
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana" });
+    await title();
+
+    // Add icon and verify persistence.
+    await app.user.click(screen.getByRole("button", { name: "Add icon" }));
+    await app.user.click(await screen.findByRole("button", { name: "📘" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.icon).toBe("📘"));
+
+    // Add preset cover, then remove it.
+    await app.user.click(screen.getByRole("button", { name: "Add cover" }));
+    await app.user.click(await screen.findByRole("button", { name: "Ocean gradient" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toEqual({ kind: "preset", value: "ocean" }));
+    expect((await screen.findByTestId("wiki-page-cover")).getAttribute("data-cover-preset")).toBe("ocean");
+    await app.user.click(screen.getByRole("button", { name: "Remove cover" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toBeNull());
+
+    // Toggle wide width and confirm localStorage persistence.
+    await app.user.click(screen.getByRole("button", { name: "Wide page" }));
+    expect(window.localStorage.getItem("vanr.wiki.pageWidth")).toBe("wide");
+    expect(document.querySelector(".wiki-page__column")?.classList.contains("vr-screen--wide")).toBe(true);
+
+    // Toggle favorite star.
+    await app.user.click(screen.getByRole("button", { name: "Add to favorites" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual(["usr_ana"]));
+    await app.user.click(await screen.findByRole("button", { name: "Remove from favorites" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual([]));
+
+    // Toggle "Save as template" in the actions menu.
+    await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Save as template" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.isTemplate).toBe(true));
+    expect(within(await actions(app)).getByRole("menuitem", { name: "Remove from templates" })).toBeDefined();
+    window.localStorage.removeItem("vanr.wiki.pageWidth");
+  });
+
+  test("cover upload passes channelId on channel pages and warns before uploading on private pages", async () => {
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist !== undefined) checklist.access = { kind: "channel", channelId: "chn_print" };
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana", server });
+    await title();
+    await app.user.click(screen.getByRole("button", { name: "Add cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["png"], "banner.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(
+        app.server.files.files.some((file) => file.title === "banner.png" && file.channelId === "chn_print"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover?.kind).toBe("file"));
+    const img = (await screen.findByTestId("wiki-page-cover")).querySelector("img");
+    expect(img?.getAttribute("src")).toContain("/blob?format=inline");
+    app.unmount();
+
+    // Private page: picking a file must warn first and wait for confirmation before uploading.
+    const privateServer = newServer();
+    const salaries = await renderApp({
+      path: `${WIKI}/salaries?mode=edit`,
+      signedInAs: "usr_ana",
+      server: privateServer,
+    });
+    await title();
+    await salaries.user.click(screen.getByRole("button", { name: "Add cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["png"], "secret.png", { type: "image/png" })] },
+    });
+    const warning = await screen.findByRole("alert");
+    expect(within(warning).getByText("Upload image to workspace Drive?")).toBeDefined();
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await salaries.user.click(within(warning).getByRole("button", { name: "Upload image" }));
+    await waitFor(() => expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(true));
+  });
+
+  test("empty page templates apply workspace templates, surface audience errors, and populate starters in live edit", async () => {
+    const server = newServer();
+    server.wiki.pages.push(
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_blank",
+        slug: "blank-page",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_tpl_restricted",
+        slug: "restricted-template",
+        title: "Secret template",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        isTemplate: true,
+        access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Secret template",
+            body: "Private template body.",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_tpl_open",
+        slug: "weekly-template",
+        title: "Weekly sync",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        isTemplate: true,
+        icon: "🗓️",
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Weekly sync",
+            body: "## Updates\n\nAll green.",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+    );
+    const app = await renderApp({ path: `${WIKI}/blank-page?mode=edit`, signedInAs: "usr_ana", server });
+    const strip = await screen.findByRole("region", { name: "Start with a template" });
+    // Applying a restricted template onto a workspace-wide page shows a clear audience error.
+    await app.user.click(within(strip).getByRole("button", { name: "Secret template" }));
+    expect(await screen.findByText("This page reaches more people than the template allows.")).toBeDefined();
+
+    // Applying a workspace-wide template fills body and icon via applyWikiTemplate.
+    await app.user.click(within(strip).getByRole("button", { name: "Weekly sync" }));
+    await waitFor(() =>
+      expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.versions.at(-1)?.body).toBe(
+        "## Updates\n\nAll green.",
+      ),
+    );
+    expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.icon).toBe("🗓️");
+    app.unmount();
+
+    // Built-in starter populates the live Milkdown editor directly.
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    const liveServer = newServer();
+    liveServer.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_live_blank",
+      slug: "live-blank",
+      title: "Untitled",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Untitled",
+          body: "",
+          author: { type: "person", id: "usr_ana" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    const liveApp = await renderApp({
+      path: `${WIKI}/live-blank?mode=edit`,
+      signedInAs: "usr_ana",
+      server: liveServer,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Text of Untitled" }).getAttribute("contenteditable")).toBe(
+        "true",
+      ),
+    );
+    const liveStrip = await screen.findByRole("region", { name: "Start with a template" });
+    await liveApp.user.click(within(liveStrip).getByRole("button", { name: "Meeting notes" }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).toContain("Agenda"),
+    );
   });
 
   test("a page that fails to load says so and tries again", async () => {

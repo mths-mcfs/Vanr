@@ -21,6 +21,18 @@ export const TAG_LENGTH = 40;
 /** The tree has no event of its own: it is asked again on open and about once a minute. */
 export const REFRESH_MS = 60_000;
 
+/** Newly created pages awaiting initial title focus when opened in `?mode=edit`. */
+const newlyCreated = new Set<string>();
+
+export function markNewlyCreated(workspaceId: string, slug: string): void {
+  if (newlyCreated.size > 32) newlyCreated.clear();
+  newlyCreated.add(`${workspaceId}/${slug}`);
+}
+
+export function consumeNewlyCreated(workspaceId: string, slug: string): boolean {
+  return newlyCreated.delete(`${workspaceId}/${slug}`);
+}
+
 /** Every read of a workspace's wiki, to refetch after a write that may change any of them. */
 const WIKI_READS = [
   "listWikiPages",
@@ -149,6 +161,8 @@ export function versionNote(note: string, t: Translate): string {
   }
   if (note === "meta") return t("note.meta");
   if (note === "import" || note === "wiki import") return t("note.import");
+  const template = /^applied template "(.*)"$/s.exec(note);
+  if (template) return t("note.template", { title: template[1] ?? "" });
   return note;
 }
 

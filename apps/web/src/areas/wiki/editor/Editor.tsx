@@ -60,6 +60,8 @@ export type EditorHandle = {
    */
   scrollToHeading: (text: string, nth?: number) => boolean;
   focus: () => void;
+  /** Replaces the open document with parsed Markdown and focuses it; false when no editor is ready. */
+  setMarkdown: (markdown: string) => boolean;
   /**
    * Markdown as the editor's text, read with the editor's own parser and its blocks apart by a blank
    * line, as a picked passage is reported; null while there is no editor.
@@ -400,6 +402,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     },
     focus() {
       editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
+    },
+    setMarkdown(markdown) {
+      let applied = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(markdown);
+        view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
+        view.focus();
+        applied = true;
+      });
+      return applied;
     },
     textOf(markdown) {
       let text: string | null = null;
