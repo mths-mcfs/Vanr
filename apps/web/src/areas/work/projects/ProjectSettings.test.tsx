@@ -296,6 +296,117 @@ describe("ProjectSettingsDialog", () => {
     expect(within(errDialog).queryByRole("form", { name: "Add member" }) === null).toBe(true);
   });
 
+  test("blocks inviting while cached listProjectMembers is revalidating and removes newly enrolled members once fresh (S1)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    await within(dialog).findByRole("form", { name: "Add member" });
+
+    // Enroll Jonas on the server while holding the revalidation triggered by project.updated.
+    const membersGate = server.hold("listProjectMembers");
+    await act(async () => {
+      server.work.projectMembers.push({
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_roadmap",
+        userId: "usr_jonas",
+        role: "manager",
+        createdAt: AT,
+      });
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+
+    // While listProjectMembers is revalidating (isFetching), the invite form must be blocked/hidden.
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("form", { name: "Add member" }) === null).toBe(true),
+    );
+
+    membersGate.release();
+    const freshAddForm = await within(dialog).findByRole("form", { name: "Add member" });
+    const membersList = within(dialog).getByRole("list", { name: "Members" });
+    expect(within(membersList).getByText(/Jonas/)).toBeDefined();
+
+    await openSelect(app, within(freshAddForm).getByRole("combobox", { name: "Person" }));
+    expect(screen.queryByRole("option", { name: /Jonas/ }) === null).toBe(true);
+    await app.user.keyboard("{Escape}");
+  });
+
+  test("hides Retry on a failed listProjectMembers while leaving private so no extra member refetch can fire (S2)", async () => {
+    const server = newServer();
+    server.force("listProjectMembers", { kind: "error", status: 403, code: "forbidden" }, 4);
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    expect(await within(dialog).findByText("The project's members could not be loaded")).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Retry" })).toBeDefined();
+
+    const memberCallsBefore = server.calls.filter((call) => call.method === "listProjectMembers").length;
+    const patchGate = server.hold("updateProject");
+    await pickOption(app, within(dialog).getByRole("combobox", { name: "Visibility" }), "Workspace");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+
+    // While leaving private, Retry must disappear and zero extra listProjectMembers calls may fire.
+    await waitFor(() => expect(within(dialog).queryByRole("button", { name: "Retry" }) === null).toBe(true));
+    expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBe(
+      memberCallsBefore,
+    );
+
+    patchGate.release();
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("heading", { name: "Members" }) === null).toBe(true),
+    );
+    expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBe(
+      memberCallsBefore,
+    );
+  });
+
+  test("updates untouched visibility on remote project.updated without showing a false private notice or reverting it on save (S8)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const nameInput = within(dialog).getByRole("textbox", { name: /Name/ }) as HTMLInputElement;
+    const visibilitySelect = within(dialog).getByRole("combobox", { name: "Visibility" });
+    expect(visibilitySelect.textContent).toBe("Private");
+
+    // Edit only the name, leaving visibility untouched.
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Q4 roadmap renamed");
+
+    // Another user switches the project to workspace on the server.
+    await act(async () => {
+      const target = server.work.projects.find((p) => p.id === "prj_roadmap");
+      if (target !== undefined) target.visibility = "workspace";
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+
+    // Untouched visibility updates to Workspace, edited name stays intact, and no false private notice renders.
+    await waitFor(() => expect(visibilitySelect.textContent).toBe("Workspace"));
+    expect(nameInput.value).toBe("Q4 roadmap renamed");
+    expect(within(dialog).queryByText(/Changing to private/) === null).toBe(true);
+
+    // Saving sends only the edited name and never reverts visibility back to private.
+    const updateCallsBefore = server.calls.filter((call) => call.method === "updateProject").length;
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "updateProject").length).toBe(
+        updateCallsBefore + 1,
+      ),
+    );
+    const lastUpdate = server.calls.filter((call) => call.method === "updateProject").at(-1);
+    expect(lastUpdate?.params.name).toBe("Q4 roadmap renamed");
+    expect(lastUpdate?.params.visibility).toBeUndefined();
+    expect(server.work.projects.find((p) => p.id === "prj_roadmap")?.visibility).toBe("workspace");
+    expect(server.work.projects.find((p) => p.id === "prj_roadmap")?.name).toBe("Q4 roadmap renamed");
+  });
+
   test("suspends member queries and actions while leaving private even when getProject is delayed, and re-enables on error (S2)", async () => {
     const server = newServer();
     server.work.projectMembers.push({

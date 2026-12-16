@@ -18,6 +18,7 @@ import {
   Callout,
   Dialog,
   DialogContent,
+  ErrorState,
   Field,
   Group,
   Input,
@@ -54,6 +55,15 @@ const normalizeDescription = (value: string | null): string | null => {
   return trimmed === "" ? null : trimmed;
 };
 
+type MetadataForm = {
+  name: string;
+  description: string;
+  sectorId: string | null;
+  color: ProjectTone;
+  visibility: ProjectVisibility;
+  defaultView: ProjectViewType;
+};
+
 export type ProjectSettingsDialogProps = {
   workspaceId: string;
   project: Project;
@@ -82,15 +92,9 @@ export function ProjectSettingsDialog({
   const lifecycleHeadingId = useId();
 
   const [saved, setSaved] = useState<Project>(project);
-  // S3: baseline tracks the snapshot this form was initialized or last saved from, so background
-  // `project.updated` events (status edits, archiving, etc.) never overwrite unsaved edits.
-  const [baseline, setBaseline] = useState<Project>(project);
-  const [name, setName] = useState(project.name);
-  const [description, setDescription] = useState(project.description ?? "");
-  const [sectorId, setSectorId] = useState<string | null>(project.sectorId);
-  const [color, setColor] = useState<ProjectTone>(project.color);
-  const [visibility, setVisibility] = useState<ProjectVisibility>(project.visibility);
-  const [defaultView, setDefaultView] = useState<ProjectViewType>(project.defaultView);
+  // S3 & S8: per-field draft preserves only edited fields across background `project.updated` events
+  // while letting untouched fields reflect remote changes immediately.
+  const [draft, setDraft] = useState<Partial<MetadataForm>>({});
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [leavingPrivate, setLeavingPrivate] = useState(false);
 
@@ -116,18 +120,22 @@ export function ProjectSettingsDialog({
     setSaved(project);
     if (prevProjectIdRef.current !== project.id) {
       prevProjectIdRef.current = project.id;
-      setBaseline(project);
-      setName(project.name);
-      setDescription(project.description ?? "");
-      setSectorId(project.sectorId);
-      setColor(project.color);
-      setVisibility(project.visibility);
-      setDefaultView(project.defaultView);
+      setDraft({});
       setConfirmingDelete(false);
       setLeavingPrivate(false);
       onLeavingPrivateRef.current?.(false);
     }
   }, [project]);
+
+  const name = draft.name ?? saved.name;
+  const description = draft.description ?? saved.description ?? "";
+  const sectorId = "sectorId" in draft ? (draft.sectorId ?? null) : saved.sectorId;
+  const color = draft.color ?? saved.color;
+  const rawVisibility = draft.visibility ?? saved.visibility;
+  // Keep sectorId and visibility coherent even if a remote update clears sectorId.
+  const visibility: ProjectVisibility =
+    rawVisibility === "sector" && sectorId === null ? "workspace" : rawVisibility;
+  const defaultView = draft.defaultView ?? saved.defaultView;
 
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   const sectorOptions = useMemo(() => {
@@ -178,13 +186,7 @@ export function ProjectSettingsDialog({
       if (mountedRef.current) {
         savedVisibilityRef.current = updated.visibility;
         setSaved(updated);
-        setBaseline(updated);
-        setName(updated.name);
-        setDescription(updated.description ?? "");
-        setSectorId(updated.sectorId);
-        setColor(updated.color);
-        setVisibility(updated.visibility);
-        setDefaultView(updated.defaultView);
+        setDraft({});
         setLeavingPrivate(false);
       }
       if (updated.visibility === "private") onLeavingPrivateRef.current?.(false);
@@ -257,15 +259,15 @@ export function ProjectSettingsDialog({
   const busy = updateMeta.isPending || toggleArchive.isPending || removeProject.isPending;
   const trimmedName = name.trim();
   const normalizedDescription = normalizeDescription(description);
-  const baselineDescription = normalizeDescription(baseline.description);
+  const savedDescription = normalizeDescription(saved.description);
 
   const dirty =
-    trimmedName !== baseline.name ||
-    normalizedDescription !== baselineDescription ||
-    sectorId !== baseline.sectorId ||
-    color !== baseline.color ||
-    visibility !== baseline.visibility ||
-    defaultView !== baseline.defaultView;
+    trimmedName !== saved.name ||
+    normalizedDescription !== savedDescription ||
+    sectorId !== saved.sectorId ||
+    color !== saved.color ||
+    visibility !== saved.visibility ||
+    defaultView !== saved.defaultView;
 
   const canSave = trimmedName !== "" && dirty && !busy;
   const transitioningToPrivate = saved.visibility !== "private" && visibility === "private";
@@ -273,28 +275,31 @@ export function ProjectSettingsDialog({
 
   const handleSectorChange = (nextValue: string) => {
     const nextSectorId = nextValue === NO_SECTOR ? null : nextValue;
-    setSectorId(nextSectorId);
-    if (nextSectorId === null && visibility === "sector") {
-      setVisibility("workspace");
-    }
+    setDraft((current) => {
+      const next: Partial<MetadataForm> = { ...current, sectorId: nextSectorId };
+      if (nextSectorId === null && (current.visibility ?? saved.visibility) === "sector") {
+        next.visibility = "workspace";
+      }
+      return next;
+    });
   };
 
   const handleVisibilityChange = (nextValue: string) => {
     const next = PROJECT_VISIBILITIES.find((each) => each === nextValue);
     if (next === undefined || (next === "sector" && sectorId === null)) return;
-    setVisibility(next);
+    setDraft((current) => ({ ...current, visibility: next }));
   };
 
   const saveMetadata = (event: FormEvent) => {
     event.preventDefault();
     if (!canSave) return;
     const body: ProjectPatch = {};
-    if (trimmedName !== baseline.name) body.name = trimmedName;
-    if (normalizedDescription !== baselineDescription) body.description = normalizedDescription;
-    if (sectorId !== baseline.sectorId) body.sectorId = sectorId;
-    if (color !== baseline.color) body.color = color;
-    if (visibility !== baseline.visibility) body.visibility = visibility;
-    if (defaultView !== baseline.defaultView) body.defaultView = defaultView;
+    if (trimmedName !== saved.name) body.name = trimmedName;
+    if (normalizedDescription !== savedDescription) body.description = normalizedDescription;
+    if (sectorId !== saved.sectorId) body.sectorId = sectorId;
+    if (color !== saved.color) body.color = color;
+    if (visibility !== saved.visibility) body.visibility = visibility;
+    if (defaultView !== saved.defaultView) body.defaultView = defaultView;
 
     if (saved.visibility === "private" && body.visibility !== undefined && body.visibility !== "private") {
       setLeavingPrivate(true);
@@ -354,7 +359,10 @@ export function ProjectSettingsDialog({
                   value={name}
                   maxLength={PROJECT_NAME_MAX}
                   disabled={busy}
-                  onChange={(event) => setName(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDraft((current) => ({ ...current, name: value }));
+                  }}
                 />
               </Field>
 
@@ -364,7 +372,10 @@ export function ProjectSettingsDialog({
                   value={description}
                   maxLength={PROJECT_DESCRIPTION_MAX}
                   disabled={busy}
-                  onChange={(event) => setDescription(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDraft((current) => ({ ...current, description: value }));
+                  }}
                 />
               </Field>
 
@@ -373,7 +384,7 @@ export function ProjectSettingsDialog({
                   label={t("project.field.color")}
                   value={color}
                   disabled={busy}
-                  onChange={setColor}
+                  onChange={(nextColor) => setDraft((current) => ({ ...current, color: nextColor }))}
                 />
               </Field>
 
@@ -433,7 +444,7 @@ export function ProjectSettingsDialog({
                       disabled={busy}
                       onValueChange={(nextValue) => {
                         const view = PROJECT_VIEW_TYPES.find((each) => each === nextValue);
-                        if (view !== undefined) setDefaultView(view);
+                        if (view !== undefined) setDraft((current) => ({ ...current, defaultView: view }));
                       }}
                     >
                       {PROJECT_VIEW_TYPES.map((view) => (
@@ -613,14 +624,43 @@ function ProjectMembersSection({
     };
   };
 
-  // S1: never show or allow adding members until both listProjectMembers and listMembers succeed.
-  const readyToAdd = !suspended && membersQuery.isSuccess && peopleQuery.isSuccess;
-  const memberBusy = suspended || addMember.isPending || updateMember.isPending || removeMember.isPending;
-  const canAdd = readyToAdd && candidates.some((person) => person.userId === selectedUserId) && !memberBusy;
+  useEffect(() => {
+    if (selectedUserId !== "" && memberIds.has(selectedUserId)) {
+      setSelectedUserId("");
+    }
+  }, [memberIds, selectedUserId]);
+
+  // S1: require fresh (non-fetching) success for both queries so cached stale lists during
+  // revalidation can never offer or overwrite an already-enrolled member.
+  const membersFresh = membersQuery.isSuccess && !membersQuery.isFetching;
+  const peopleFresh = peopleQuery.isSuccess && !peopleQuery.isFetching;
+  const readyToAdd = !suspended && membersFresh && peopleFresh;
+  const memberBusy =
+    suspended ||
+    membersQuery.isFetching ||
+    peopleQuery.isFetching ||
+    addMember.isPending ||
+    updateMember.isPending ||
+    removeMember.isPending;
+  const canAdd =
+    readyToAdd &&
+    !memberIds.has(selectedUserId) &&
+    candidates.some((person) => person.userId === selectedUserId) &&
+    !memberBusy;
 
   const handleAdd = (event: FormEvent) => {
     event.preventDefault();
-    if (!readyToAdd || !canAdd) return;
+    if (
+      suspended ||
+      !membersQuery.isSuccess ||
+      !peopleQuery.isSuccess ||
+      membersQuery.isFetching ||
+      peopleQuery.isFetching ||
+      memberIds.has(selectedUserId) ||
+      !canAdd
+    ) {
+      return;
+    }
     setActionError(null);
     addMember.mutate(
       { workspaceId, projectId, body: { userId: selectedUserId, role: selectedRole } },
@@ -668,11 +708,18 @@ function ProjectMembersSection({
       {membersQuery.isPending ? (
         <PartLoading />
       ) : membersQuery.isError ? (
-        <PartError
-          title={t("project.members.failed")}
-          error={membersQuery.error}
-          onRetry={() => void membersQuery.refetch()}
-        />
+        suspended ? (
+          <ErrorState title={t("project.members.failed")} description={describe(membersQuery.error)} />
+        ) : (
+          <PartError
+            title={t("project.members.failed")}
+            error={membersQuery.error}
+            onRetry={() => {
+              if (suspended) return;
+              void membersQuery.refetch();
+            }}
+          />
+        )
       ) : members.length === 0 ? (
         <p className="project-members__empty">{t("project.members.empty")}</p>
       ) : (
