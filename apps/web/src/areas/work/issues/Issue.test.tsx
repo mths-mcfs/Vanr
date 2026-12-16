@@ -1180,5 +1180,35 @@ describe("human task detail (PR-13)", () => {
     );
     expect(server.calls.filter((c) => c.method === "createIssueChecklist").length).toBe(1);
     expect(server.work.checklists.filter((c) => c.title === "My list").length).toBe(1);
+
+    // Also verify createIssueChecklistItem error (403) after A -> B -> A remount reactively unlocks input for correction & retry.
+    const itemInputBefore = within(checklistsA()).getByRole("textbox", {
+      name: "Add item to My list",
+    }) as HTMLInputElement;
+    server.force("createIssueChecklistItem", { kind: "error", status: 403, code: "forbidden" }, 1);
+    const heldItem = server.hold("createIssueChecklistItem");
+    await app.user.type(itemInputBefore, "Test{Enter}");
+    expect(itemInputBefore.disabled).toBe(true);
+
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("2") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("1") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const remountedItemInput = (await within(checklistsA()).findByRole("textbox", {
+      name: "Add item to My list",
+    })) as HTMLInputElement;
+    expect(remountedItemInput.value).toBe("Test");
+    expect(remountedItemInput.disabled).toBe(true);
+
+    await act(async () => heldItem.release());
+
+    await waitFor(() => expect(remountedItemInput.disabled).toBe(false));
+    await app.user.type(remountedItemInput, " corrected{Enter}");
+    expect(await within(checklistsA()).findByText("Test corrected")).toBeDefined();
   });
 });

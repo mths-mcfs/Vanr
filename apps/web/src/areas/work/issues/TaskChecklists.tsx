@@ -324,10 +324,7 @@ export function TaskChecklists({
               canEdit={canEdit}
               renaming={updateList.isPending && updateList.variables?.checklistId === checklist.id}
               deleting={deleteList.isPending && deleteList.variables?.checklistId === checklist.id}
-              addingItem={
-                (createItem.isPending && createItem.variables?.checklistId === checklist.id) ||
-                isDraftPending(drafts, newItemDraftKey(issue.id, checklist.id))
-              }
+              addingItem={createItem.isPending && createItem.variables?.checklistId === checklist.id}
               pendingItemKeys={pendingItemKeys}
               onRename={(title) => {
                 setActionError(null);
@@ -475,9 +472,10 @@ function ChecklistCard({
   const [titleDraft, setTitleDraft, clearTitleDraft] = useOptionalDraft(
     renameListDraftKey(issueId, checklist.id),
   );
-  const [newItemDraft, setNewItemDraft, clearNewItemDraft] = useOptionalDraft(
-    newItemDraftKey(issueId, checklist.id),
-  );
+  const newItemKey = newItemDraftKey(issueId, checklist.id);
+  const [newItemDraft, setNewItemDraft, clearNewItemDraft] = useOptionalDraft(newItemKey);
+  const newItemInFlight = useDraftPending(newItemKey);
+  const itemAdding = addingItem || newItemInFlight;
   const editingTitle = titleDraft !== undefined && canEdit;
   const newItem = newItemDraft ?? "";
 
@@ -602,7 +600,7 @@ function ChecklistCard({
           onSubmit={(event) => {
             event.preventDefault();
             const title = newItem.trim();
-            if (title === "" || addingItem) return;
+            if (title === "" || itemAdding) return;
             onAddItem(title);
           }}
         >
@@ -612,7 +610,7 @@ function ChecklistCard({
             placeholder={t("checklists.addItemPlaceholder")}
             value={newItem}
             maxLength={ITEM_TITLE_MAX}
-            disabled={addingItem}
+            disabled={itemAdding}
             onChange={(event) => {
               const next = event.target.value;
               if (next === "") clearNewItemDraft();
@@ -624,8 +622,8 @@ function ChecklistCard({
             size="sm"
             variant="quiet"
             icon={<Plus size={14} />}
-            disabled={newItem.trim() === ""}
-            loading={addingItem}
+            disabled={newItem.trim() === "" || itemAdding}
+            loading={itemAdding}
           >
             {t("form.add")}
           </Button>
