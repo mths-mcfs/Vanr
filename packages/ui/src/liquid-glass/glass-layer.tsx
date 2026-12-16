@@ -53,7 +53,17 @@ import {
   useSyncExternalStore,
 } from "react";
 
-import { drawAround, drawDom } from "./dom-snapshot.ts";
+import {
+  drawAround,
+  drawDom,
+  getCachedRect,
+  getCachedStyle,
+  inspectScrollbox,
+  invalidateDomSnapshotCache,
+  invalidateDomSnapshotElement,
+  isCleanCanvas,
+  markCleanCanvas,
+} from "./dom-snapshot.ts";
 import {
   BUD,
   clamp,
@@ -523,6 +533,156 @@ export function GlassReveal({
 
 /** The roots whose glass is being followed. */
 const followed = new WeakSet<Element>();
+
+type ScrollboxWatch = {
+  gen: number;
+  animating: boolean;
+  checkAnim: boolean;
+  listeners: Set<() => void>;
+  ro: ResizeObserver;
+  mo: MutationObserver;
+  cleanupEvents: () => void;
+};
+
+const scrollboxWatches = new WeakMap<Element, ScrollboxWatch>();
+const SCROLLBOX_TRIGGER_EVENTS = ["focusin", "focusout", "mouseover", "mouseout"] as const;
+const SCROLLBOX_ANIM_START_EVENTS = ["transitionstart", "animationstart"] as const;
+const SCROLLBOX_ANIM_END_EVENTS = [
+  "transitionend",
+  "transitioncancel",
+  "animationend",
+  "animationcancel",
+] as const;
+
+function hasRunningAnimations(sc: Element): boolean {
+  if (typeof sc.getAnimations !== "function") return false;
+  for (const anim of sc.getAnimations({ subtree: true })) {
+    if (anim.playState === "running") return true;
+  }
+  return false;
+}
+
+function isGlassInternalMutation(record: MutationRecord): boolean {
+  if (record.type !== "attributes") return false;
+  const target = record.target;
+  if (target instanceof HTMLCanvasElement && isCleanCanvas(target)) return true;
+  const attr = record.attributeName;
+  return (
+    attr === "data-glass-ready" ||
+    attr === "data-glass-tone" ||
+    attr === "data-glass-moving" ||
+    attr === "data-glass-traveling"
+  );
+}
+
+function subscribeScrollbox(sc: Element, onInvalidate: () => void): () => void {
+  let watch = scrollboxWatches.get(sc);
+  if (!watch) {
+    const listeners = new Set<() => void>();
+    const invalidate = () => {
+      if (!watch) return;
+      watch.gen++;
+      for (const notify of listeners) notify();
+    };
+    const onTrigger = () => {
+      if (!watch) return;
+      watch.checkAnim = true;
+      invalidate();
+    };
+    const onAnimStart = () => {
+      if (!watch) return;
+      watch.animating = true;
+      watch.checkAnim = false;
+      invalidate();
+    };
+    const onAnimEnd = () => {
+      if (!watch) return;
+      watch.animating = hasRunningAnimations(sc);
+      watch.checkAnim = false;
+      invalidate();
+    };
+    const ro = new ResizeObserver(invalidate);
+    ro.observe(sc);
+    const mo = new MutationObserver((records) => {
+      if (records.every(isGlassInternalMutation)) return;
+      onTrigger();
+    });
+    mo.observe(sc, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+    });
+    for (const type of SCROLLBOX_TRIGGER_EVENTS) {
+      sc.addEventListener(type, onTrigger, { passive: true });
+    }
+    for (const type of SCROLLBOX_ANIM_START_EVENTS) {
+      sc.addEventListener(type, onAnimStart, { passive: true });
+    }
+    for (const type of SCROLLBOX_ANIM_END_EVENTS) {
+      sc.addEventListener(type, onAnimEnd, { passive: true });
+    }
+    const cleanupEvents = () => {
+      for (const type of SCROLLBOX_TRIGGER_EVENTS) {
+        sc.removeEventListener(type, onTrigger);
+      }
+      for (const type of SCROLLBOX_ANIM_START_EVENTS) {
+        sc.removeEventListener(type, onAnimStart);
+      }
+      for (const type of SCROLLBOX_ANIM_END_EVENTS) {
+        sc.removeEventListener(type, onAnimEnd);
+      }
+    };
+    watch = {
+      gen: 0,
+      animating: hasRunningAnimations(sc),
+      checkAnim: false,
+      listeners,
+      ro,
+      mo,
+      cleanupEvents,
+    };
+    scrollboxWatches.set(sc, watch);
+  }
+  watch.listeners.add(onInvalidate);
+  return () => {
+    watch?.listeners.delete(onInvalidate);
+    if (watch && watch.listeners.size === 0) {
+      watch.ro.disconnect();
+      watch.mo.disconnect();
+      watch.cleanupEvents();
+      scrollboxWatches.delete(sc);
+    }
+  };
+}
+
+function hasSkippedAncestor(from: Element, root: Element, skip: (el: Element) => boolean): boolean {
+  for (let cur: Element | null = from; cur; cur = cur.parentElement) {
+    if (skip(cur)) return true;
+    if (cur === root) break;
+  }
+  return false;
+}
+
+function findScrollbox(host: Element, root: Element): Element | null {
+  let fallback: Element | null = null;
+  for (let el = host.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+    const st = getCachedStyle(el);
+    const ox = st.overflowX;
+    const oy = st.overflowY;
+    const scrollableX = ox === "auto" || ox === "scroll" || ox === "overlay";
+    const scrollableY = oy === "auto" || oy === "scroll" || oy === "overlay";
+    if (scrollableX || scrollableY) {
+      const overflows =
+        (scrollableX && (el.scrollWidth > el.clientWidth + 1 || el.scrollLeft !== 0)) ||
+        (scrollableY && (el.scrollHeight > el.clientHeight + 1 || el.scrollTop !== 0));
+      if (overflows) return el;
+      fallback ??= el;
+    }
+    if (el === root) break;
+  }
+  return fallback;
+}
 /**
  * Glass that CSS moves (a button that grows pushes the ones beside it) is told nothing: for as
  * long as anything under `root` moves, every glass host in it is measured at the start of the
@@ -618,6 +778,7 @@ export function GlassLayer({
     const ctx = canvas?.getContext("2d");
     const engine = effectiveDisabled ? null : getGlassEngine();
     if (!canvas || !host || !ctx || !engine) return;
+    markCleanCanvas(canvas);
 
     const clear = material === "clear";
     let w = 0;
@@ -643,6 +804,7 @@ export function GlassLayer({
     let colorT = 1;
     let unpaintable = false;
     let sampled = false;
+    let resample = false;
     let pressed = false;
     let hovered = false;
     let ready = false;
@@ -682,6 +844,32 @@ export function GlassLayer({
       timer: 0,
       /** The glass this one melted into when the picture was taken (COHESION): left out of it. */
       near: undefined as Element[] | undefined,
+      /** Opaque scrollable ancestor this glass can ride with without recapturing `drawDom`. */
+      scrollbox: null as Element | null,
+      scx: 0,
+      scy: 0,
+      sccw: 0,
+      scch: 0,
+      scsw: 0,
+      scsh: 0,
+      scGen: 0,
+      scRiding: false,
+      overlays: [] as Element[],
+      overlayPainted: [] as Element[],
+      overlayBoxes: [] as { left: number; top: number; right: number; bottom: number }[],
+    };
+    let unwatchScrollbox: (() => void) | null = null;
+    let watchedScrollbox: Element | null = null;
+    const watchScrollbox = (sc: Element | null) => {
+      if (watchedScrollbox === sc) return;
+      unwatchScrollbox?.();
+      unwatchScrollbox = null;
+      watchedScrollbox = sc;
+      if (sc) {
+        unwatchScrollbox = subscribeScrollbox(sc, () => {
+          page.stale = true;
+        });
+      }
     };
     const press: Spring = { x: 0, v: 0 };
     const growX: Spring = { x: 0, v: 0 };
@@ -703,6 +891,7 @@ export function GlassLayer({
       style.setProperty("--glass-drop-x", `${dx.toFixed(1)}px`);
       style.setProperty("--glass-drop-size", size.toFixed(3));
       style.setProperty("--glass-drop-out", out.toFixed(3));
+      invalidateDomSnapshotCache();
     };
     let budPull = 0;
     /** A droplet above the host (`data-glass-drop="above"`): how far over the host's top the body reaches while they are one. */
@@ -739,6 +928,7 @@ export function GlassLayer({
       bent = next;
       if (next) host.style.setProperty("--glass-bend", next);
       else host.style.removeProperty("--glass-bend");
+      invalidateDomSnapshotCache();
     };
     const maxScale = () => 1 + (2 * MAX_GROW_PX) / Math.max(w, 1);
     const view: GlassView = {
@@ -852,7 +1042,10 @@ export function GlassLayer({
         );
       },
       lens: (refresh) => {
-        if (refresh) {
+        if (refresh || resample) {
+          const resampled = !refresh && resample;
+          resample = false;
+          const prevSurface = resampled ? rgbCss(surface) : "";
           w = host.offsetWidth;
           h = host.offsetHeight;
           // The glass takes the host's corners (`rounded-lg`); round enough is a pill.
@@ -929,7 +1122,10 @@ export function GlassLayer({
             const tc: Rgb = t ? [t[0], t[1], t[2]] : luminance > 0.5 ? [1, 1, 1] : [0, 0, 0];
             // Light or dark glass: lets the host pick a readable text colour (data-[glass-tone=…]:).
             const tone = 0.2126 * tc[0] + 0.7152 * tc[1] + 0.0722 * tc[2] > 0.5 ? "light" : "dark";
-            if (host.dataset.glassTone !== tone) host.dataset.glassTone = tone;
+            if (host.dataset.glassTone !== tone) {
+              host.dataset.glassTone = tone;
+              invalidateDomSnapshotCache();
+            }
             darkGlass = tone === "dark";
             color = [tc, tc];
             // An optional line just inside the rim.
@@ -950,12 +1146,16 @@ export function GlassLayer({
               : null;
             colorT = 1;
             sampled = true;
+            if (resampled && rgbCss(surface) !== prevSurface) view.around = "changed";
           } else {
             // Read the host's own fill and border with the glass briefly lifted.
             const had = "glassReady" in host.dataset;
             const transition = host.style.transition;
             host.style.transition = "none";
-            if (had) delete host.dataset.glassReady;
+            if (had) {
+              delete host.dataset.glassReady;
+              invalidateDomSnapshotCache();
+            }
             const st = getComputedStyle(host);
             const fill = engine.resolveColor(st.backgroundColor);
             const bw = st.borderTopStyle === "solid" ? parseFloat(st.borderTopWidth) || 0 : 0;
@@ -966,6 +1166,7 @@ export function GlassLayer({
             if (had) {
               host.dataset.glassReady = "";
               void getComputedStyle(host).backgroundColor;
+              invalidateDomSnapshotCache();
             }
             host.style.transition = transition;
             const next = mixRgb(surface, [fill[0], fill[1], fill[2]], fill[3]);
@@ -988,6 +1189,7 @@ export function GlassLayer({
           if (ready) {
             ready = false;
             delete host.dataset.glassReady;
+            invalidateDomSnapshotCache();
           }
           return null;
         }
@@ -1094,8 +1296,9 @@ export function GlassLayer({
         if (undo !== unstretched || (undo && origin !== unstretchedAt)) {
           canvas.style.transformOrigin = unstretchedAt = origin;
           canvas.style.scale = unstretched = undo;
+          invalidateDomSnapshotElement(canvas);
         }
-        const rect = host.getBoundingClientRect();
+        const rect = getCachedRect(host);
         const pc = clamp(press.x);
         const unit = sh / DESIGN_HEIGHT;
         const bevel = lerp(DESIGN_HEIGHT * 0.42, 62, pc);
@@ -1190,7 +1393,7 @@ export function GlassLayer({
                 height: sh,
                 live,
                 paint: (around, reach) => {
-                  const r = host.getBoundingClientRect();
+                  const r = getCachedRect(host);
                   const box = {
                     left: r.left + (r.width - w) / 2 - padX,
                     top: r.top + (r.height - h) / 2 - padTop,
@@ -1217,14 +1420,32 @@ export function GlassLayer({
                   const fill = rgbCss(surface);
                   const recoloured = fill !== page.fill;
                   page.fill = fill;
-                  back.fillStyle = fill;
-                  back.fillRect(-padX, -padTop, w + 2 * padX + spare, h + padTop + padBottom);
                   const root = (backdrop ? host.closest(backdrop) : null) ?? document.body;
-                  const r = host.getBoundingClientRect();
+                  const shouldSkip = (el: Element) =>
+                    el === host ||
+                    el.hasAttribute("data-glass-skip") ||
+                    !!view.near?.includes(el) ||
+                    (!!except && el.matches(except));
+                  const r = getCachedRect(host);
                   const lx = r.left + (r.width - w) / 2;
                   const ly = r.top + (r.height - h) / 2;
                   const target = back.canvas;
-                  const key = `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}:${Math.round(scrollX)}:${Math.round(scrollY)}`;
+                  const sc =
+                    page.scrollbox?.isConnected && page.scrollbox.contains(host) ? page.scrollbox : null;
+                  const scInfo = sc ? inspectScrollbox(sc, root, engine.resolveColor) : null;
+                  const scWatch = sc ? scrollboxWatches.get(sc) : undefined;
+                  let scAnimating = false;
+                  if (sc && scWatch?.animating) {
+                    if (hasRunningAnimations(sc)) {
+                      scAnimating = true;
+                    } else {
+                      scWatch.animating = false;
+                      page.stale = true;
+                    }
+                  }
+                  const scx = sc ? sc.scrollLeft : 0;
+                  const scy = sc ? sc.scrollTop : 0;
+                  const key = `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}:${Math.round(scrollX)}:${Math.round(scrollY)}:${Math.round(scx)}:${Math.round(scy)}`;
                   const now = performance.now();
                   if (!page.ctx) page.ctx = page.canvas.getContext("2d");
                   const region = {
@@ -1233,18 +1454,26 @@ export function GlassLayer({
                     right: lx + w + padX,
                     bottom: ly + h + padBottom,
                   };
-                  // How far the glass has gone over the page since the picture was taken.
-                  const dx = lx - page.lx + scrollX - page.sx;
-                  const dy = ly - page.ly + scrollY - page.sy;
-                  // Scrolling with the page, the glass keeps the same page behind it: the picture it has
-                  // is still right. Not when something in it moves by itself, or is pinned to the
-                  // viewport (a sticky header) and is in what the glass reads: in the page as it is
-                  // now, or in the picture, where it was painted when that was taken.
-                  // Without a scroll since, what is pinned is as still as the rest of the page: the
-                  // picture is only short of a pinned element the glass has come to since (it holds
-                  // those the glass touched when it was taken, and no other).
+                  // How far the glass has gone over its scrollable surface (window + opaque scrollbox) since capture.
+                  const dx = lx - page.lx + scrollX - page.sx + scx - page.scx;
+                  const dy = ly - page.ly + scrollY - page.sy + scy - page.scy;
+                  const scrollboxValid =
+                    !sc ||
+                    (!!scInfo?.opaque &&
+                      page.scRiding &&
+                      !scAnimating &&
+                      !hasSkippedAncestor(sc, root, shouldSkip) &&
+                      sc.clientWidth === page.sccw &&
+                      sc.clientHeight === page.scch &&
+                      sc.scrollWidth === page.scsw &&
+                      sc.scrollHeight === page.scsh &&
+                      (scWatch?.gen ?? 0) === page.scGen);
+                  // Scrolling with the page or an opaque scrollbox, the glass keeps the same backdrop
+                  // behind it: the picture it has is still right. Not when something in it moves by
+                  // itself, is pinned to the viewport (a sticky header), or sits as an overlay above
+                  // the scrollbox and reaches what the glass reads.
                   const touching = page.pinned.filter((el) => {
-                    const b = el.getBoundingClientRect();
+                    const b = getCachedRect(el);
                     return (
                       b.width > 0 &&
                       b.height > 0 &&
@@ -1254,18 +1483,41 @@ export function GlassLayer({
                       b.top < region.bottom
                     );
                   });
+                  const touchingOverlay = (scInfo?.overlays ?? page.overlays).filter((el) => {
+                    const b = getCachedRect(el);
+                    return (
+                      b.width > 0 &&
+                      b.height > 0 &&
+                      b.right > region.left &&
+                      b.left < region.right &&
+                      b.bottom > region.top &&
+                      b.top < region.bottom
+                    );
+                  });
+                  const scrolledSince =
+                    scrollX !== page.sx || scrollY !== page.sy || scx !== page.scx || scy !== page.scy;
                   const still =
-                    scrollX === page.sx && scrollY === page.sy
-                      ? touching.every((el) => page.painted.includes(el))
+                    scrollboxValid &&
+                    (!scrolledSince
+                      ? touching.every((el) => page.painted.includes(el)) &&
+                        touchingOverlay.every((el) => page.overlayPainted.includes(el))
                       : page.rigid &&
                         !touching.length &&
+                        !touchingOverlay.length &&
                         !page.pins.some(
                           (b) =>
                             b.right > dx - padX &&
                             b.left < dx + w + padX &&
                             b.bottom > dy - padTop &&
                             b.top < dy + h + padBottom,
-                        );
+                        ) &&
+                        !page.overlayBoxes.some(
+                          (b) =>
+                            b.right > dx - padX &&
+                            b.left < dx + w + padX &&
+                            b.bottom > dy - padTop &&
+                            b.top < dy + h + padBottom,
+                        ));
                   const rides =
                     !live &&
                     still &&
@@ -1299,27 +1551,56 @@ export function GlassLayer({
                   }
                   // The page is re-painted when the glass moves over it, and at most every 120 ms otherwise.
                   // `live` reads it again every frame at 60 Hz, and every second or third frame on a faster display.
-                  // Not while the page scrolls and the glass rides along (`carried`): nothing behind it
-                  // changes then, and a picture every 120 ms of a scroll is a hitch every 120 ms on a
-                  // phone. It takes one once the scroll has ended instead, for what the scroll brought in.
-                  // (Glass inside its picture takes the next one where it comes to rest, or at once
-                  // when the colour of the page itself has changed: a theme.)
+                  // Not while the page or an opaque scrollbox scrolls and the glass rides along (`carried`):
+                  // nothing behind it changes then, and a picture every 120 ms of a scroll is a hitch.
+                  // It takes one once the scroll has ended instead, for what the scroll brought in.
                   const aged = now - page.at > (live ? 12 : 120);
                   const carried = rides && byScroll;
                   const again =
                     !!page.ctx &&
-                    (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)));
+                    (page.stale ||
+                      scAnimating ||
+                      (holds ? recoloured : (moved && !rides) || (aged && !carried)));
                   clearTimeout(page.timer);
                   page.timer = 0;
                   if (page.ctx && again) {
                     page.stale = false;
-                    page.key = key;
                     page.at = now;
                     page.size = `${target.width}:${target.height}`;
                     page.lx = lx;
                     page.ly = ly;
                     page.sx = scrollX;
                     page.sy = scrollY;
+                    const nextSc = live ? null : findScrollbox(host, root);
+                    const nextScAllowed =
+                      nextSc && !hasSkippedAncestor(nextSc, root, shouldSkip) ? nextSc : null;
+                    const nextScInfo = nextScAllowed
+                      ? inspectScrollbox(nextScAllowed, root, engine.resolveColor)
+                      : null;
+                    const ridingSc = nextScAllowed && nextScInfo?.opaque ? nextScAllowed : null;
+                    watchScrollbox(ridingSc);
+                    page.scrollbox = ridingSc;
+                    page.scx = ridingSc ? ridingSc.scrollLeft : 0;
+                    page.scy = ridingSc ? ridingSc.scrollTop : 0;
+                    page.sccw = ridingSc ? ridingSc.clientWidth : 0;
+                    page.scch = ridingSc ? ridingSc.clientHeight : 0;
+                    page.scsw = ridingSc ? ridingSc.scrollWidth : 0;
+                    page.scsh = ridingSc ? ridingSc.scrollHeight : 0;
+                    page.scGen = ridingSc ? (scrollboxWatches.get(ridingSc)?.gen ?? 0) : 0;
+                    const nextOverlays = ridingSc && nextScInfo ? nextScInfo.overlays : [];
+                    const hasOverlayHit = nextOverlays.some((el) => {
+                      const b = getCachedRect(el);
+                      return (
+                        b.width > 0 &&
+                        b.height > 0 &&
+                        b.right > region.left &&
+                        b.left < region.right &&
+                        b.bottom > region.top &&
+                        b.top < region.bottom
+                      );
+                    });
+                    page.scRiding = !!ridingSc && !hasOverlayHit;
+                    page.key = `${target.width}:${target.height}:${Math.round(lx * 2)}:${Math.round(ly * 2)}:${Math.round(scrollX)}:${Math.round(scrollY)}:${Math.round(page.scx)}:${Math.round(page.scy)}`;
                     const rx = live ? 0 : roomX;
                     const ry = live ? 0 : roomY;
                     const ex = Math.round(rx * at.a);
@@ -1352,18 +1633,23 @@ export function GlassLayer({
                     const pc2 = page.ctx;
                     pc2.setTransform(1, 0, 0, 1, 0, 0);
                     pc2.clearRect(0, 0, page.canvas.width, page.canvas.height);
+                    if (page.scRiding && ridingSc) {
+                      pc2.fillStyle = getCachedStyle(ridingSc).backgroundColor;
+                      pc2.fillRect(0, 0, page.canvas.width, page.canvas.height);
+                    }
                     pc2.setTransform(at.a, at.b, at.c, at.d, at.e + ex, at.f + ey);
-                    const found = { pinned: [] as Element[], touched: false, loose: false };
-                    drawDom(pc2, root, {
+                    const found = {
+                      pinned: [] as Element[],
+                      touched: false,
+                      loose: false,
+                      rider: ridingSc ?? undefined,
+                    };
+                    drawDom(pc2, page.scRiding && ridingSc ? ridingSc : root, {
                       origin: { left: lx, top: ly },
                       region: reach,
                       // (What is pinned to the viewport is pictured where the glass itself is, not in the room around it.)
                       pinnedIn: region,
-                      skip: (el) =>
-                        el === host ||
-                        el.hasAttribute("data-glass-skip") ||
-                        !!view.near?.includes(el) ||
-                        (!!except && el.matches(except)),
+                      skip: shouldSkip,
                       onStale: () => {
                         page.stale = true;
                         view.dirty = true;
@@ -1373,10 +1659,17 @@ export function GlassLayer({
                     });
                     page.pinned = found.pinned;
                     page.rigid = !found.loose;
+                    if (ridingSc) {
+                      const nextWatch = scrollboxWatches.get(ridingSc);
+                      if (nextWatch?.checkAnim) {
+                        nextWatch.checkAnim = false;
+                        if (hasRunningAnimations(ridingSc)) nextWatch.animating = true;
+                      }
+                    }
                     page.painted = [];
                     page.pins = [];
                     for (const el of found.touched ? found.pinned : []) {
-                      const b = el.getBoundingClientRect();
+                      const b = getCachedRect(el);
                       if (
                         !(
                           b.width > 0 &&
@@ -1396,15 +1689,35 @@ export function GlassLayer({
                         bottom: b.bottom - ly,
                       });
                     }
+                    page.overlays = ridingSc && nextScInfo ? nextScInfo.overlays : [];
+                    page.overlayPainted = [];
+                    page.overlayBoxes = [];
+                    for (const el of page.overlays) {
+                      const b = getCachedRect(el);
+                      if (
+                        !(
+                          b.width > 0 &&
+                          b.height > 0 &&
+                          b.right > region.left &&
+                          b.left < region.right &&
+                          b.bottom > region.top &&
+                          b.top < region.bottom
+                        )
+                      )
+                        continue;
+                      page.overlayPainted.push(el);
+                      page.overlayBoxes.push({
+                        left: b.left - lx,
+                        top: b.top - ly,
+                        right: b.right - lx,
+                        bottom: b.bottom - ly,
+                      });
+                    }
                   }
-                  back.save();
-                  back.setTransform(1, 0, 0, 1, 0, 0);
                   // Whole device pixels: the picture is not resampled on the way.
                   const kept = holds && !again;
                   const ox = kept ? -Math.round(page.ex + page.a * dx + page.e - at.e) : -page.ex;
                   const oy = kept ? -Math.round(page.ey + page.d * dy + page.f - at.f) : -page.ey;
-                  back.drawImage(page.canvas, ox, oy);
-                  back.restore();
                   // Away from where the picture was taken, or asked to draw again with one that has
                   // aged: once the glass has been still for a moment it takes a picture of its own,
                   // where it rests. One glass at a time (SETTLE). A scroll is no reason for glass with
@@ -1422,12 +1735,22 @@ export function GlassLayer({
                       },
                     );
                   }
-                  // The same picture of the page, read from the same place as last time: the engine keeps its texture.
-                  const read = `${target.width}:${target.height}:${ox}:${oy}`;
+                  // The same picture of the page, read from the same place as last time: skip the
+                  // redundant fillRect + drawImage copy and let the engine keep its existing texture.
+                  const read = `${canvas.width}:${canvas.height}:${target.width}:${target.height}:${ox}:${oy}`;
                   const shifted = read !== page.read;
                   page.read = read;
                   if (kept && shifted) movedAt = now;
-                  return again || recoloured || shifted;
+                  const changed = again || recoloured || shifted;
+                  if (changed) {
+                    back.fillStyle = fill;
+                    back.fillRect(-padX, -padTop, w + 2 * padX + spare, h + padTop + padBottom);
+                    back.save();
+                    back.setTransform(1, 0, 0, 1, 0, 0);
+                    back.drawImage(page.canvas, ox, oy);
+                    back.restore();
+                  }
+                  return changed;
                 },
                 refract: lerp(44, 37, pc) * Math.max(0, o?.refraction ?? 1),
                 magnify: Math.max(0, o?.magnify ?? 0),
@@ -1451,9 +1774,16 @@ export function GlassLayer({
         if (ready) return;
         ready = true;
         host.dataset.glassReady = "";
+        invalidateDomSnapshotCache();
       },
       lost: () => {
-        delete host.dataset.glassReady;
+        ready = false;
+        page.read = "";
+        page.stale = true;
+        if ("glassReady" in host.dataset) {
+          delete host.dataset.glassReady;
+          invalidateDomSnapshotCache();
+        }
         view.grow = 1;
       },
     };
@@ -1519,8 +1849,21 @@ export function GlassLayer({
     target.addEventListener("pointerleave", onLeave);
     const io = new IntersectionObserver(([entry]) => {
       if (!entry) return;
+      const was = view.visible;
       view.visible = entry.isIntersecting;
-      dirty();
+      if (!view.visible) {
+        clearTimeout(page.timer);
+        page.timer = 0;
+        if (was && swell) engine.wake();
+        return;
+      }
+      if (sampled) {
+        resample = true;
+        view.repaint = true;
+        engine.wake();
+      } else {
+        dirty();
+      }
     });
     io.observe(host);
     const ro = new ResizeObserver(dirty);
@@ -1552,9 +1895,17 @@ export function GlassLayer({
     // box that scrolls beside it is the engine's to take again: see `around` on GlassView.)
     const onScroll = (e: Event) => {
       const box = e.target instanceof Element ? e.target : null;
-      if (!box) page.scrolled = true;
-      else if (box.contains(host)) page.stale = true;
-      else {
+      if (!box) {
+        page.scrolled = true;
+        if (!view.visible) return;
+      } else if (box === page.scrollbox && page.scRiding) {
+        page.scrolled = true;
+        if (!view.visible) return;
+      } else if (box.contains(host)) {
+        page.stale = true;
+        if (!view.visible) return;
+      } else {
+        if (!view.visible) return;
         const a = box.getBoundingClientRect();
         const b = canvas.getBoundingClientRect();
         if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return;
@@ -1567,6 +1918,7 @@ export function GlassLayer({
 
     return () => {
       engine.remove(view);
+      watchScrollbox(null);
       clearTimeout(page.timer);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       io.disconnect();
@@ -1579,8 +1931,11 @@ export function GlassLayer({
       target.removeEventListener("pointercancel", onUp);
       target.removeEventListener("pointerenter", onEnter);
       target.removeEventListener("pointerleave", onLeave);
-      delete host.dataset.glassReady;
-      delete host.dataset.glassTone;
+      if ("glassReady" in host.dataset || "glassTone" in host.dataset) {
+        delete host.dataset.glassReady;
+        delete host.dataset.glassTone;
+        invalidateDomSnapshotCache();
+      }
       host.style.removeProperty("--glass-bend");
       for (const b of buds)
         for (const name of ["--glass-drop-x", "--glass-drop-size", "--glass-drop-out"])

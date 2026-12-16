@@ -100,13 +100,27 @@ function placeOf(position: string, freeX: number, freeY: number): [number, numbe
 // ── Sources: loading, and keeping the canvas readable ────────────────────────
 
 const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>();
+const cleanCanvases = new WeakSet<HTMLCanvasElement>();
+
+/** Registers a Liquid Glass owned canvas so `isClean` skips its GPU->CPU readback without inheriting across `cloneNode`. */
+export function markCleanCanvas(canvas: HTMLCanvasElement) {
+  cleanCanvases.add(canvas);
+}
+
+/** True when `canvas` is a Liquid Glass owned canvas registered via `markCleanCanvas`. */
+export function isCleanCanvas(canvas: HTMLCanvasElement) {
+  return cleanCanvases.has(canvas);
+}
 
 /**
  * Is this source safe to draw? One image without CORS (or an SVG, in some browsers)
  * taints the whole canvas and WebGL can then no longer read it, so each source is
  * tried once on a 1×1 canvas first. `key` is whatever makes it a different picture.
+ * Only canvases registered via `markCleanCanvas` bypass the GPU->CPU readback;
+ * all external media (`<img>`, `<video>`, third-party or cloned `<canvas>`) still run the first probe.
  */
 function isClean(source: Drawable, key = "") {
+  if (source instanceof HTMLCanvasElement && cleanCanvases.has(source)) return true;
   const known = verdicts.get(source);
   if (known && known.key === key) return known.ok;
   let ok = false;
@@ -213,8 +227,11 @@ function drawFitted(
 }
 
 const svgCache = new WeakMap<Element, { key: string; image: HTMLImageElement }>();
-/** Set when this browser treats an SVG image as unreadable: icons are then left out. */
-let svgTaints = false;
+/**
+ * Whether this browser keeps the canvas readable after drawing a `data:image/svg+xml` image.
+ * Probed once per session; `false` leaves inline SVG icons out.
+ */
+let svgClean: boolean | null = null;
 
 /**
  * Draws an inline SVG as an image. Colours that come from classes are inlined first.
@@ -229,7 +246,7 @@ function drawSvg(
   onStale: (() => void) | undefined,
   cacheKey: string,
 ) {
-  if (svgTaints) return;
+  if (svgClean === false) return;
   const key = `${color}|${cacheKey}|${Math.round(box.w)}x${Math.round(box.h)}`;
   let entry = svgCache.get(svg);
   if (!entry || entry.key !== key) {
@@ -254,8 +271,8 @@ function drawSvg(
     svgCache.set(svg, entry);
   }
   if (!isLoaded(entry.image, onStale)) return;
-  if (isClean(entry.image)) ctx.drawImage(entry.image, box.x, box.y, box.w, box.h);
-  else svgTaints = true;
+  if (svgClean === null) svgClean = isClean(entry.image);
+  if (svgClean) ctx.drawImage(entry.image, box.x, box.y, box.w, box.h);
 }
 
 // ── Backgrounds: gradients and images ────────────────────────────────────────
@@ -771,6 +788,323 @@ function paintMasked(ctx: CanvasRenderingContext2D, box: Box, mask: Gradient, pa
   ctx.restore();
 }
 
+// ── Frame-scoped style/rect cache & scrollbox inspection ────────────────────
+
+type CachedStyle = {
+  style: CSSStyleDeclaration;
+  display: string;
+  position: string;
+  visibility: string;
+};
+
+export type ScrollboxInfo = {
+  element: Element;
+  opaque: boolean;
+  clip: { left: number; top: number; right: number; bottom: number };
+  overlays: Element[];
+};
+
+type DomSnapshotCache = {
+  styles: Map<Element, CachedStyle>;
+  rects: Map<Element, DOMRect>;
+  scrollboxes: Map<Element, { root: Element; info: ScrollboxInfo }>;
+};
+
+let activeCache: DomSnapshotCache | null = null;
+
+function createDomSnapshotCache(): DomSnapshotCache {
+  return { styles: new Map(), rects: new Map(), scrollboxes: new Map() };
+}
+
+function readCachedStyle(cache: DomSnapshotCache, element: Element): CachedStyle {
+  let entry = cache.styles.get(element);
+  if (!entry) {
+    const style = getComputedStyle(element);
+    entry = { style, display: style.display, position: style.position, visibility: style.visibility };
+    cache.styles.set(element, entry);
+  }
+  return entry;
+}
+
+function readCachedRect(cache: DomSnapshotCache, element: Element): DOMRect {
+  let rect = cache.rects.get(element);
+  if (!rect) {
+    rect = element.getBoundingClientRect();
+    cache.rects.set(element, rect);
+  }
+  return rect;
+}
+
+/** Opens a frame-scoped cache for `getComputedStyle`, `getBoundingClientRect`, and scrollbox inspection. */
+export function beginDomSnapshotFrame(): () => void {
+  const prev = activeCache;
+  activeCache = createDomSnapshotCache();
+  return () => {
+    activeCache = prev;
+  };
+}
+
+/** Clears the active frame cache after any DOM visibility or attribute mutation (e.g. `data-glass-ready`). */
+export function invalidateDomSnapshotCache() {
+  if (!activeCache) return;
+  activeCache.styles.clear();
+  activeCache.rects.clear();
+  activeCache.scrollboxes.clear();
+}
+
+/** Drops one element (e.g. a resized positioned glass canvas) from the active frame cache. */
+export function invalidateDomSnapshotElement(element: Element) {
+  if (!activeCache) return;
+  activeCache.styles.delete(element);
+  activeCache.rects.delete(element);
+}
+
+/** Reads `getComputedStyle(element)` through the active frame cache when inside a snapshot frame. */
+export function getCachedStyle(element: Element): CSSStyleDeclaration {
+  return activeCache ? readCachedStyle(activeCache, element).style : getComputedStyle(element);
+}
+
+/** Reads `element.getBoundingClientRect()` through the active frame cache when inside a snapshot frame. */
+export function getCachedRect(element: Element): DOMRect {
+  return activeCache ? readCachedRect(activeCache, element) : element.getBoundingClientRect();
+}
+
+/** Resets session-level SVG taint probe state (for unit tests). */
+export function resetDomSnapshotSvgProbeForTest() {
+  svgClean = null;
+}
+
+function hasContainingBlockInside(
+  element: Element,
+  rider: Element,
+  styleEntryOf: (el: Element) => CachedStyle,
+): boolean {
+  for (let cur = element.parentElement; cur; cur = cur.parentElement) {
+    const entry = styleEntryOf(cur);
+    const st = entry.style;
+    if (
+      entry.position !== "static" ||
+      (st.transform && st.transform !== "none") ||
+      (st.filter && st.filter !== "none") ||
+      (st.backdropFilter && st.backdropFilter !== "none") ||
+      (st.contain && /layout|paint|strict|content/.test(st.contain))
+    ) {
+      return true;
+    }
+    if (cur === rider) return false;
+  }
+  return false;
+}
+
+function createsStackingContext(entry: CachedStyle, inFlexOrGrid: boolean): boolean {
+  const st = entry.style;
+  const positioned = entry.position !== "static";
+  if ((positioned || inFlexOrGrid) && st.zIndex && st.zIndex !== "auto") return true;
+  return (
+    (st.opacity !== "" && Number(st.opacity) < 1) ||
+    (!!st.transform && st.transform !== "none") ||
+    (!!st.filter && st.filter !== "none") ||
+    (!!st.backdropFilter && st.backdropFilter !== "none") ||
+    st.isolation === "isolate" ||
+    (!!st.mixBlendMode && st.mixBlendMode !== "normal") ||
+    (!!st.contain && /layout|paint|strict|content/.test(st.contain)) ||
+    (!!st.willChange && /transform|opacity|filter|backdrop-filter/.test(st.willChange))
+  );
+}
+
+function overlapsClip(
+  rect: DOMRect,
+  clip: { left: number; top: number; right: number; bottom: number },
+): boolean {
+  return (
+    !isEmpty(rect) &&
+    rect.right > clip.left &&
+    rect.left < clip.right &&
+    rect.bottom > clip.top &&
+    rect.top < clip.bottom
+  );
+}
+
+function collectSiblingOverlays(
+  rootSib: Element,
+  rootSibEntry: CachedStyle,
+  parentInFlexOrGrid: boolean,
+  curLayer: number,
+  curZ: number,
+  paintsAfter: boolean,
+  seenCur: boolean,
+  clip: { left: number; top: number; right: number; bottom: number },
+  styleEntryOf: (el: Element) => CachedStyle,
+  rectOf: (el: Element) => DOMRect,
+  overlays: Element[],
+): boolean {
+  if (paintsAfter && rootSibEntry.display === "contents") return true;
+  const visit = (el: Element, entry: CachedStyle, trapped: boolean, aboveCur: boolean): boolean => {
+    const inFG = /flex|grid/.test(entry.display);
+    for (const child of Array.from(el.children)) {
+      if (child.hasAttribute("data-glass-skip")) continue;
+      const ce = styleEntryOf(child);
+      if (ce.display === "none" || (ce.style.opacity !== "" && Number(ce.style.opacity) < 0.01)) {
+        continue;
+      }
+      const visible = ce.visibility !== "hidden";
+      const isPinned = ce.position === "fixed" || ce.position === "sticky";
+      let childAbove = aboveCur || isPinned;
+      if (!childAbove && !trapped) {
+        const [cl, cz] = layerOf(ce.style, inFG);
+        if (cl > curLayer || (cl === curLayer && (cz > curZ || (cz === curZ && seenCur)))) {
+          childAbove = true;
+        }
+      }
+      if (childAbove && ce.display === "contents") return true;
+      if (childAbove && visible && overlapsClip(rectOf(child), clip)) {
+        overlays.push(child);
+      }
+      if (visit(child, ce, trapped || createsStackingContext(ce, inFG), childAbove)) return true;
+    }
+    return false;
+  };
+  if (paintsAfter && rootSibEntry.visibility !== "hidden" && overlapsClip(rectOf(rootSib), clip)) {
+    overlays.push(rootSib);
+  }
+  return visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid), paintsAfter);
+}
+
+/**
+ * Checks whether a scrollable ancestor is opaque and safe for clear glass inside it to ride
+ * without recapturing `drawDom` on every scroll frame, returning its clip box and any siblings
+ * painted above it that intersect that box.
+ */
+export function inspectScrollbox(
+  scrollbox: Element,
+  root: Element,
+  resolveColor: (css: string) => [number, number, number, number],
+): ScrollboxInfo {
+  const cached = activeCache?.scrollboxes.get(scrollbox);
+  if (cached && cached.root === root) return cached.info;
+  const cache = activeCache;
+  const styleEntryOf = (el: Element): CachedStyle =>
+    cache
+      ? readCachedStyle(cache, el)
+      : (() => {
+          const style = getComputedStyle(el);
+          return { style, display: style.display, position: style.position, visibility: style.visibility };
+        })();
+  const rectOf = (el: Element): DOMRect => (cache ? readCachedRect(cache, el) : el.getBoundingClientRect());
+
+  const scRect = rectOf(scrollbox);
+  const clip =
+    scrollbox.clientWidth > 0 && scrollbox.clientHeight > 0
+      ? {
+          left: scRect.left + scrollbox.clientLeft,
+          top: scRect.top + scrollbox.clientTop,
+          right: scRect.left + scrollbox.clientLeft + scrollbox.clientWidth,
+          bottom: scRect.top + scrollbox.clientTop + scrollbox.clientHeight,
+        }
+      : {
+          left: scRect.left,
+          top: scRect.top,
+          right: scRect.right,
+          bottom: scRect.bottom,
+        };
+  const scStyle = styleEntryOf(scrollbox).style;
+  const hasBgImage = !!scStyle.backgroundImage && scStyle.backgroundImage !== "none";
+  const maskValue = scStyle.maskImage || scStyle.webkitMaskImage;
+  const hasMask = !!maskValue && maskValue !== "none";
+  const hasBackdropFilter = !!scStyle.backdropFilter && scStyle.backdropFilter !== "none";
+  const bgAlpha = isVisibleColor(scStyle.backgroundColor) ? resolveColor(scStyle.backgroundColor)[3] : 0;
+  let opaque =
+    (!scStyle.opacity || Number(scStyle.opacity) >= 0.999) &&
+    bgAlpha >= 0.999 &&
+    !hasBgImage &&
+    !hasMask &&
+    !hasBackdropFilter;
+  const overlays: Element[] = [];
+
+  if (opaque) {
+    // Live-repainted canvases or videos inside the scrollbox cannot ride a frozen snapshot.
+    for (const el of Array.from(scrollbox.querySelectorAll("canvas, video"))) {
+      if (el instanceof HTMLVideoElement || (el instanceof HTMLCanvasElement && !cleanCanvases.has(el))) {
+        opaque = false;
+        break;
+      }
+    }
+  }
+
+  if (opaque) {
+    // Intersect clip with any clipping ancestors between scrollbox and root.
+    for (
+      let a = scrollbox.parentElement;
+      a && a !== root && a !== document.body && a !== document.documentElement;
+      a = a.parentElement
+    ) {
+      const aStyle = styleEntryOf(a).style;
+      if (aStyle.overflow !== "visible") {
+        const ar = rectOf(a);
+        clip.left = Math.max(clip.left, ar.left);
+        clip.top = Math.max(clip.top, ar.top);
+        clip.right = Math.min(clip.right, ar.right);
+        clip.bottom = Math.min(clip.bottom, ar.bottom);
+      }
+    }
+    // Collect any sibling or nested fixed/sticky/higher-stacking descendant along the path to root
+    // that paints above scrollbox and overlaps clip (without pruning subtrees by ancestor rect).
+    for (
+      let cur: Element | null = scrollbox;
+      opaque && cur && cur !== root && cur.parentElement;
+      cur = cur.parentElement
+    ) {
+      const parent: Element = cur.parentElement;
+      const parentEntry = styleEntryOf(parent);
+      const inFlexOrGrid = /flex|grid/.test(parentEntry.display);
+      const curEntry = styleEntryOf(cur);
+      const [curLayer, curZ] = layerOf(curEntry.style, inFlexOrGrid);
+      let seenCur = false;
+      for (const sib of Array.from(parent.children)) {
+        if (sib === cur) {
+          seenCur = true;
+          continue;
+        }
+        if (sib.hasAttribute("data-glass-skip")) continue;
+        const sibEntry = styleEntryOf(sib);
+        if (
+          sibEntry.display === "none" ||
+          (sibEntry.style.opacity !== "" && Number(sibEntry.style.opacity) < 0.01)
+        )
+          continue;
+        const isPinned = sibEntry.position === "fixed" || sibEntry.position === "sticky";
+        const [sibLayer, sibZ] = isPinned ? [4, 0] : layerOf(sibEntry.style, inFlexOrGrid);
+        const paintsAfter =
+          isPinned ||
+          sibLayer > curLayer ||
+          (sibLayer === curLayer && (sibZ > curZ || (sibZ === curZ && seenCur)));
+        if (
+          collectSiblingOverlays(
+            sib,
+            sibEntry,
+            inFlexOrGrid,
+            curLayer,
+            curZ,
+            paintsAfter,
+            seenCur,
+            clip,
+            styleEntryOf,
+            rectOf,
+            overlays,
+          )
+        ) {
+          opaque = false;
+          break;
+        }
+      }
+    }
+  }
+
+  const info: ScrollboxInfo = { element: scrollbox, opaque, clip, overlays };
+  cache?.scrollboxes.set(scrollbox, { root, info });
+  return info;
+}
+
 // ── The walk ─────────────────────────────────────────────────────────────────
 
 /**
@@ -815,8 +1149,10 @@ export type DomSnapshotOptions = {
    * Filled in by the walk, for a caller that wants to know whether its picture survives a scroll:
    * `pinned` gets every fixed or sticky element met, `touched` says one of them reaches the region,
    * and `loose` that something painted may move by itself (an animation, an inline transform, a fixed background).
+   * When `rider` is set (an opaque scrollbox), an `absolute` descendant whose containing block lies
+   * outside `rider` also sets `loose`.
    */
-  found?: { pinned: Element[]; touched: boolean; loose: boolean };
+  found?: { pinned: Element[]; touched: boolean; loose: boolean; rider?: Element };
 };
 
 /**
@@ -900,28 +1236,35 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       rect.top < region.bottom);
   const lang = localeOf(document.documentElement.lang);
   const range = document.createRange();
+  const cache = activeCache ?? createDomSnapshotCache();
+  const styleEntryOf = (el: Element) => readCachedStyle(cache, el);
+  const rectOf = (el: Element) => readCachedRect(cache, el);
 
   const walk = (
     element: Element,
     parentOpacity: number,
     isDeferred = false,
-    style = getComputedStyle(element),
+    entry?: CachedStyle,
     measured?: DOMRect,
   ) => {
-    if (skip?.(element)) return;
-    if (style.display === "none" || style.visibility === "hidden") return;
+    if (!entry) {
+      if (skip?.(element)) return;
+      entry = styleEntryOf(element);
+    }
+    const { style, display, position, visibility } = entry;
+    if (display === "none" || visibility === "hidden") return;
     const opacity = parentOpacity * Number(style.opacity);
     if (opacity < 0.01) return;
-    if (!isDeferred && element !== root && (style.position === "fixed" || style.position === "sticky")) {
+    if (!isDeferred && element !== root && (position === "fixed" || position === "sticky")) {
       deferred.push({ element, opacity: parentOpacity });
       found?.pinned.push(element);
       return;
     }
     const drawChildren = () => {
-      const inFlexOrGrid = /flex|grid/.test(style.display);
+      const inFlexOrGrid = /flex|grid/.test(display);
       const children: {
         node: ChildNode;
-        childStyle: CSSStyleDeclaration | null;
+        childEntry: CachedStyle | null;
         layer: number;
         z: number;
         rect?: DOMRect;
@@ -936,10 +1279,12 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       for (const node of element.childNodes) {
         if (summary !== undefined && node !== summary) continue;
         if (!(node instanceof Element)) {
-          children.push({ node, childStyle: null, layer: 1, z: 0 });
+          children.push({ node, childEntry: null, layer: 1, z: 0 });
           continue;
         }
-        const childStyle = getComputedStyle(node);
+        if (skip?.(node)) continue;
+        const childEntry = styleEntryOf(node);
+        if (childEntry.display === "none" || childEntry.visibility === "hidden") continue;
         // Most siblings on the way down to the region lie outside it, and nothing of such a box is
         // painted (see `walk`): it is left out here, before its place among its siblings is worked
         // out, which takes most of what is read of an element. Kept whatever its box: an element
@@ -947,32 +1292,32 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         // without a box of its own (`display: contents`).
         let rect: DOMRect | undefined;
         if (
-          childStyle.position !== "fixed" &&
-          childStyle.position !== "sticky" &&
-          childStyle.display !== "contents"
+          childEntry.position !== "fixed" &&
+          childEntry.position !== "sticky" &&
+          childEntry.display !== "contents"
         ) {
-          rect = node.getBoundingClientRect();
+          rect = rectOf(node);
           if (isEmpty(rect) || !intersects(rect)) continue;
         }
-        const [layer, z] = layerOf(childStyle, inFlexOrGrid);
-        children.push({ node, childStyle, layer, z, rect });
+        const [layer, z] = layerOf(childEntry.style, inFlexOrGrid);
+        children.push({ node, childEntry, layer, z, rect });
       }
       // The sort is stable: within a layer, document order.
       children.sort((a, b) => a.layer - b.layer || a.z - b.z);
-      for (const { node, childStyle, rect } of children) {
-        if (childStyle) walk(node as Element, opacity, false, childStyle, rect);
+      for (const { node, childEntry, rect } of children) {
+        if (childEntry) walk(node as Element, opacity, false, childEntry, rect);
         else if (node.nodeType === Node.TEXT_NODE) {
           ctx.globalAlpha = opacity;
           drawText(ctx, node as Text, style, originX, originY, lang, intersects, range);
         }
       }
     };
-    if (style.display === "contents") {
+    if (display === "contents") {
       drawChildren();
       return;
     }
     // (Nothing on the page moves during a walk: a box measured among its siblings is still right.)
-    const rect = measured ?? element.getBoundingClientRect();
+    const rect = measured ?? rectOf(element);
     // Screen-reader-only text (a 1 px square) and empty boxes are not painted, a hairline is;
     // nothing outside the region is visited.
     if (isEmpty(rect) || !intersects(rect)) return;
@@ -984,7 +1329,12 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         found.loose =
           style.animationName !== "none" ||
           (style.backgroundImage !== "none" && style.backgroundAttachment.includes("fixed")) ||
-          (!!inline && !!(inline.transform || inline.translate || inline.rotate || inline.scale));
+          (!!inline && !!(inline.transform || inline.translate || inline.rotate || inline.scale)) ||
+          (position === "absolute" &&
+            !!found.rider &&
+            element !== found.rider &&
+            found.rider.contains(element) &&
+            !hasContainingBlockInside(element, found.rider, styleEntryOf));
       }
     }
     const box: Box = { x: rect.left - originX, y: rect.top - originY, w: rect.width, h: rect.height };
@@ -1153,8 +1503,9 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
   walk(root, 1);
   for (let i = 0; i < deferred.length; i++) {
     const item = deferred[i]!;
+    let rect: DOMRect | undefined;
     if (pinnedIn) {
-      const rect = item.element.getBoundingClientRect();
+      rect = rectOf(item.element);
       if (
         !(
           rect.right > pinnedIn.left &&
@@ -1165,7 +1516,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       )
         continue;
     }
-    walk(item.element, item.opacity, true);
+    walk(item.element, item.opacity, true, styleEntryOf(item.element), rect);
   }
   ctx.globalAlpha = 1;
 }

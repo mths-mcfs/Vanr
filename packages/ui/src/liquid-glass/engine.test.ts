@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { parseColorSchemeMode } from "./controls/tokens.ts";
+import { getCachedRect } from "./dom-snapshot.ts";
 import {
   COHESION,
   type CohesionCandidate,
@@ -1413,6 +1414,172 @@ describe("coalesced 64x1 glanceProbe batch readback", () => {
       expect(h2.pendingRafCount).toBe(0);
     } finally {
       h2.cleanup();
+    }
+  });
+});
+
+describe("frame-scoped dom-snapshot cache lifecycle in engine", () => {
+  test("shares cached rects across views within one frame and clears cache on frame end", () => {
+    const h = setupMockGlEngine({ initialGlW: 512, initialGlH: 256, dpr: 1 });
+    try {
+      const target = document.createElement("div");
+      document.body.append(target);
+      let rectReads = 0;
+      let top = 10;
+      target.getBoundingClientRect = () => {
+        rectReads++;
+        return {
+          left: 0,
+          top,
+          width: 100,
+          height: 40,
+          right: 100,
+          bottom: top + 40,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+
+      const seenTops: number[] = [];
+      const makeLens = () => ({
+        left: 0,
+        top: 0,
+        width: 80,
+        height: 40,
+        unit: 40 / 120,
+        cx: 40,
+        cy: 20,
+        hx: 30,
+        hy: 15,
+        radius: 15,
+        bodyX: 0,
+        bevel: 40,
+        shadow: 0,
+        shadowSoftness: 10,
+        shadowOffset: 0,
+        strength: 1,
+        color: [1, 1, 1] as [number, number, number],
+        surface: [1, 1, 1] as [number, number, number],
+        edgeClear: 0.2,
+        cursorLight: false,
+        screenX: 40,
+        screenY: 20,
+        refraction: {
+          paint: () => {
+            seenTops.push(getCachedRect(target).top);
+            return true;
+          },
+          refract: 20,
+          magnify: 0,
+          dispersion: 0.1,
+          blurCenter: 0.35,
+          blurEdge: 2.2,
+          frost: 0.5,
+        },
+      });
+
+      const v1 = h.makeView("v1", makeLens);
+      const v2 = h.makeView("v2", makeLens);
+      h.engine.add(v1);
+      h.engine.add(v2);
+
+      // Frame 1: both views read getCachedRect(target) -> only 1 DOM read inside the frame.
+      h.stepFrame(16);
+      expect(rectReads).toBe(1);
+      expect(seenTops).toEqual([10, 10]);
+
+      // Between frames, target moves; frame 2 must read the fresh rect, not stale frame-1 cache.
+      top = 95;
+      seenTops.length = 0;
+      v1.repaint = true;
+      v2.repaint = true;
+      h.engine.wake();
+      h.stepFrame(16);
+      expect(rectReads).toBe(2);
+      expect(seenTops).toEqual([95, 95]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("S7: invalidates frame dom-snapshot cache immediately after v.drawn() in oversized and batched paths", () => {
+    const h = setupMockGlEngine({
+      maxTexSize: 4096,
+      maxRbSize: 4096,
+      maxVpDims: [4096, 4096],
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+    });
+    try {
+      const child = document.createElement("div");
+      document.body.append(child);
+      let childLeft = 0;
+      child.getBoundingClientRect = () =>
+        ({
+          left: childLeft,
+          top: 0,
+          width: 60,
+          height: 60,
+          right: childLeft + 60,
+          bottom: 60,
+          x: childLeft,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      const seenLefts: number[] = [];
+      const makeLens = (width: number) => () => ({
+        left: 0,
+        top: 0,
+        width,
+        height: 60,
+        unit: 60 / 120,
+        cx: width / 2,
+        cy: 30,
+        hx: width / 2 - 4,
+        hy: 26,
+        radius: 12,
+        bodyX: 0,
+        bevel: 40,
+        shadow: 0,
+        shadowSoftness: 10,
+        shadowOffset: 0,
+        strength: 1,
+        color: [1, 1, 1] as [number, number, number],
+        surface: [1, 1, 1] as [number, number, number],
+        edgeClear: 0.2,
+        cursorLight: false,
+        screenX: width / 2,
+        screenY: 30,
+        refraction: {
+          paint: () => {
+            seenLefts.push(getCachedRect(child).left);
+            return true;
+          },
+          refract: 20,
+          magnify: 0,
+          dispersion: 0.1,
+          blurCenter: 0.35,
+          blurEdge: 2.2,
+          frost: 0.5,
+        },
+      });
+
+      // Oversized (> 2048px maxBatchW) view 1 runs v.drawn() mid-frame and shifts child from 0 -> 140.
+      const v1 = h.makeView("oversized", makeLens(2100));
+      v1.drawn = () => {
+        childLeft = 140;
+      };
+      const v2 = h.makeView("second", makeLens(120));
+      h.engine.add(v1);
+      h.engine.add(v2);
+
+      h.stepFrame(16);
+      expect(seenLefts).toEqual([0, 140]);
+    } finally {
+      h.cleanup();
     }
   });
 });

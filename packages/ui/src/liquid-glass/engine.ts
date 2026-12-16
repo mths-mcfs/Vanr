@@ -17,6 +17,11 @@
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
 import { parseColorSchemeMode } from "./controls/tokens.ts";
+import {
+  beginDomSnapshotFrame,
+  invalidateDomSnapshotCache,
+  invalidateDomSnapshotElement,
+} from "./dom-snapshot.ts";
 
 export type Rgb = [number, number, number];
 export type Rgba = [number, number, number, number];
@@ -2699,7 +2704,10 @@ export function createGlassEngine(): GlassEngine | null {
           continue;
         }
         blitTile(job);
-        job.v.drawn?.();
+        if (job.v.drawn) {
+          job.v.drawn();
+          invalidateDomSnapshotCache();
+        }
       }
     } finally {
       flushingBlits = prev;
@@ -3276,8 +3284,14 @@ export function createGlassEngine(): GlassEngine | null {
       : `${(grow * sx).toFixed(5)} ${(grow * sy).toFixed(5)}`;
     // The frame that brings the host to rest is still drawn: a view that draws the pull itself (see `pulled`) must see it end.
     if (moved !== s.moved || scaled !== s.scaled) moving = true;
-    if (moved !== s.moved) host.style.translate = s.moved = moved;
-    if (scaled !== s.scaled) host.style.scale = s.scaled = scaled;
+    if (moved !== s.moved) {
+      host.style.translate = s.moved = moved;
+      invalidateDomSnapshotCache();
+    }
+    if (scaled !== s.scaled) {
+      host.style.scale = s.scaled = scaled;
+      invalidateDomSnapshotCache();
+    }
     const at = v.pulled ?? (v.pulled = { x: 0, y: 0, sx: 1, sy: 1 });
     at.x = on ? s.x.x : 0;
     at.y = on ? s.y.x : 0;
@@ -3649,6 +3663,7 @@ export function createGlassEngine(): GlassEngine | null {
       st.top = `${m.top}px`;
       st.width = `${m.width}px`;
       st.height = `${m.height}px`;
+      invalidateDomSnapshotElement(v.canvas);
     }
     const dpr = softwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     const devW = Math.max(2, Math.round(m.width * dpr));
@@ -4210,7 +4225,10 @@ export function createGlassEngine(): GlassEngine | null {
     const job: BlitJob = { v, tileX, tileY, tileW, tileH, dstX, dstY, devW, devH, cancelled: false };
     if (oversized) {
       blitTile(job);
-      v.drawn?.();
+      if (v.drawn) {
+        v.drawn();
+        invalidateDomSnapshotCache();
+      }
     } else {
       blits.push(job);
     }
@@ -4249,9 +4267,11 @@ export function createGlassEngine(): GlassEngine | null {
     raf = 0;
     if (dead) return;
     frameResolved = new Map();
+    const endSnapshotFrame = beginDomSnapshotFrame();
     try {
       runFrame(now);
     } finally {
+      endSnapshotFrame();
       if (blits.length) resetBatch();
       frameResolved = null;
     }
