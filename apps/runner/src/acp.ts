@@ -22,10 +22,12 @@ export const ACP_STDOUT_LINE_MAX = 2 * 1024 * 1024;
 
 const ACP_FINAL_TEXT_MAX = 2 * 1024 * 1024;
 const ACP_EMIT_CHUNK_MAX = 100_000;
+const ACP_TRACKED_TOOL_CALLS_MAX = 1024;
 const STDERR_KEEP = 4000;
 const DEFAULT_CANCEL_GRACE_MS = 200;
 const DEFAULT_SHUTDOWN_GRACE_MS = 200;
 const DEFAULT_KILL_GRACE_MS = 5000;
+const GROUP_KILL_WAIT_MAX_MS = 2000;
 const RPC_METHOD_NOT_FOUND = -32601;
 const RPC_AUTH_REQUIRED = -32000;
 
@@ -61,6 +63,15 @@ export interface AcpMcpConfig {
 }
 
 export type AcpPermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+
+export type TrackedToolCall = {
+  kind?: string;
+  name?: string;
+  title?: string;
+  _meta?: Record<string, unknown>;
+  confirmedTool?: string;
+  conflict?: boolean;
+};
 
 export interface AcpTurnInput {
   /** ACP executable path or name. */
@@ -102,22 +113,13 @@ export interface AcpTurnInput {
   wrapSandbox?: typeof sandboxed;
 }
 
-const rpcIdSchema = z.union([z.number(), z.string()]);
-
 const rpcErrorSchema = z.object({
   code: maybe.number,
   message: maybe.text,
   data: z.unknown().optional(),
 });
 
-const rpcMessageSchema = z.object({
-  jsonrpc: z.literal("2.0"),
-  id: rpcIdSchema.optional().catch(undefined),
-  method: maybe.string,
-  params: z.unknown().optional(),
-  result: z.unknown().optional(),
-  error: rpcErrorSchema.optional().catch(undefined),
-});
+const rpcMessageSchema = z.looseObject({ jsonrpc: z.literal("2.0") });
 
 const contentBlockSchema = z.object({
   type: maybe.string,
@@ -163,7 +165,7 @@ const setConfigResultSchema = z.object({
 });
 
 const promptResultSchema = z.object({
-  stopReason: maybe.string,
+  stopReason: z.enum(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]),
   model: maybe.string,
   usage: z.unknown().optional(),
   _meta: z.record(z.string(), z.unknown()).optional().catch(undefined),
@@ -320,14 +322,33 @@ export function isAllowedAcpToolCall(
   toolCall: unknown,
   opts: { serverName?: string; allowedTools?: ReadonlySet<string> } = {},
 ): boolean {
-  if (!isPlainObject(toolCall)) return false;
+  return resolveAllowedAcpTool(toolCall, opts).tool !== null;
+}
+
+function resolveAllowedAcpTool(
+  toolCall: unknown,
+  opts: { serverName?: string; allowedTools?: ReadonlySet<string> } = {},
+): { tool: string | null; bad?: boolean } {
+  if (!isPlainObject(toolCall)) return { tool: null };
   const serverName = opts.serverName ?? MCP_SERVER_NAME;
-  if (!SERVER_NAME_RE.test(serverName)) return false;
+  if (!SERVER_NAME_RE.test(serverName)) return { tool: null, bad: true };
   const allowedTools = opts.allowedTools;
-  if (allowedTools && allowedTools.size === 0) return false;
+  if (allowedTools && allowedTools.size === 0) return { tool: null };
   const allowUnderscorePrefix = allowedTools !== undefined;
 
-  if (toolCall.kind !== undefined && toolCall.kind !== "other") return false;
+  if (toolCall.kind != null && toolCall.kind !== "other") return { tool: null, bad: true };
+  const titleStr = nonEmptyString(toolCall.title);
+  const titleExt = titleStr ? extractServerTool(titleStr, serverName, allowUnderscorePrefix) : null;
+  const ok = (tool: string | null) =>
+    tool === null || !toolPermitted(tool, allowedTools) || (titleExt && titleExt !== tool)
+      ? { tool: null, bad: true }
+      : { tool };
+  if (
+    titleStr &&
+    ((titleExt && !toolPermitted(titleExt, allowedTools)) || (!titleExt && /^mcp__|^mcp_/i.test(titleStr)))
+  ) {
+    return ok(null);
+  }
 
   const meta = isPlainObject(toolCall._meta) ? toolCall._meta : null;
   if (meta) {
@@ -338,7 +359,7 @@ export function isAllowedAcpToolCall(
       nonEmptyString(meta.mcp_server) ??
       (metaMcp ? (nonEmptyString(metaMcp.server) ?? nonEmptyString(metaMcp.serverName)) : null);
     if (metaServer !== null) {
-      if (metaServer !== serverName) return false;
+      if (metaServer !== serverName) return { tool: null, bad: true };
       const metaTool =
         nonEmptyString(meta.toolName) ??
         nonEmptyString(meta.tool) ??
@@ -346,70 +367,98 @@ export function isAllowedAcpToolCall(
         (metaMcp ? (nonEmptyString(metaMcp.tool) ?? nonEmptyString(metaMcp.toolName)) : null);
       if (metaTool !== null) {
         const normalized = normalizeMetaTool(metaTool, serverName, allowUnderscorePrefix);
-        return normalized !== null && toolPermitted(normalized, allowedTools);
+        const explicit = nonEmptyString(toolCall.name);
+        if (explicit && normalizeMetaTool(explicit, serverName, allowUnderscorePrefix) !== normalized)
+          return ok(null);
+        return ok(normalized);
       }
-      const fallback = nonEmptyString(toolCall.name) ?? nonEmptyString(toolCall.title);
-      if (!fallback) return false;
-      const normalized = normalizeMetaTool(fallback, serverName, allowUnderscorePrefix);
-      return normalized !== null && toolPermitted(normalized, allowedTools);
+      const explicit = nonEmptyString(toolCall.name);
+      if (explicit) return ok(normalizeMetaTool(explicit, serverName, allowUnderscorePrefix));
+      if (!titleStr) return { tool: null };
+      const normalized = normalizeMetaTool(titleStr, serverName, allowUnderscorePrefix);
+      return normalized && toolPermitted(normalized, allowedTools) ? { tool: normalized } : { tool: null };
     }
 
     const claudeMeta = isPlainObject(meta.claudeCode) ? meta.claudeCode : null;
     const adapterTool = claudeMeta ? nonEmptyString(claudeMeta.toolName) : null;
-    if (adapterTool !== null) {
-      const extracted = extractServerTool(adapterTool, serverName, allowUnderscorePrefix);
-      return extracted !== null && toolPermitted(extracted, allowedTools);
-    }
+    if (adapterTool !== null) return ok(extractServerTool(adapterTool, serverName, allowUnderscorePrefix));
   }
 
   const explicitName = nonEmptyString(toolCall.name);
-  if (explicitName !== null) {
-    const extracted = extractServerTool(explicitName, serverName, allowUnderscorePrefix);
-    return extracted !== null && toolPermitted(extracted, allowedTools);
-  }
+  if (explicitName !== null) return ok(extractServerTool(explicitName, serverName, allowUnderscorePrefix));
+  return titleExt !== null ? ok(titleExt) : { tool: null };
+}
 
-  const title = nonEmptyString(toolCall.title);
-  if (title !== null) {
-    const extracted = extractServerTool(title, serverName, allowUnderscorePrefix);
-    return extracted !== null && toolPermitted(extracted, allowedTools);
+function mergeTrackedToolCall(
+  prev: TrackedToolCall | undefined,
+  raw: unknown,
+  opts: { serverName?: string; allowedTools?: ReadonlySet<string> } = {},
+): TrackedToolCall | null {
+  if (!isPlainObject(raw)) return null;
+  let conflict = prev?.conflict ?? false;
+  if (raw.kind != null && raw.kind !== "other") conflict = true;
+  const kind = raw.kind === "other" ? "other" : prev?.kind;
+  let meta = prev?._meta;
+  if (raw._meta != null) {
+    if (!isPlainObject(raw._meta)) conflict = true;
+    else {
+      const pMcp = meta && isPlainObject(meta.mcp) ? meta.mcp : null;
+      const nMcp = isPlainObject(raw._meta.mcp) ? raw._meta.mcp : null;
+      meta = { ...meta, ...raw._meta, ...(pMcp && nMcp ? { mcp: { ...pMcp, ...nMcp } } : {}) };
+    }
   }
-
-  return false;
+  let name = prev?.name;
+  if (raw.name != null) {
+    const explicit = nonEmptyString(raw.name);
+    if (!explicit || (prev?.name && prev.name !== explicit)) conflict = true;
+    else name = explicit;
+  }
+  let title = prev?.title;
+  if (raw.title != null) {
+    if (typeof raw.title !== "string") conflict = true;
+    else if (raw.title.trim()) {
+      const next = raw.title.trim();
+      const check = resolveAllowedAcpTool({ kind, name, title: next, _meta: meta }, opts);
+      if (check.bad || (prev?.confirmedTool && check.tool && check.tool !== prev.confirmedTool))
+        conflict = true;
+      else if (!prev?.confirmedTool || check.tool === prev.confirmedTool) title = next;
+    }
+  }
+  const merged = { kind, name, title, _meta: meta };
+  const res = conflict ? { tool: null, bad: true } : resolveAllowedAcpTool(merged, opts);
+  if (res.bad || (prev?.confirmedTool && res.tool !== prev.confirmedTool)) conflict = true;
+  const confirmedTool = conflict ? undefined : (res.tool ?? undefined);
+  return { kind, name, title, _meta: meta, confirmedTool, conflict };
 }
 
 /** Chooses the fail-closed ACP `session/request_permission` response payload. */
 export function selectPermissionOutcome(
   params: unknown,
-  opts: { sessionId: string | null; serverName?: string; allowedTools?: ReadonlySet<string> },
+  opts: {
+    sessionId: string | null;
+    serverName?: string;
+    allowedTools?: ReadonlySet<string>;
+    trackedToolCalls?: ReadonlyMap<string, TrackedToolCall>;
+  },
 ): { outcome: AcpPermissionOutcome } {
   const parsed = requestPermissionParamsSchema.safeParse(params);
   if (!parsed.success) return { outcome: { outcome: "cancelled" } };
   const { sessionId, toolCall, options = [] } = parsed.data;
-  const sessionMatches = opts.sessionId !== null && (sessionId === undefined || sessionId === opts.sessionId);
-  const allowed =
-    sessionMatches &&
-    isAllowedAcpToolCall(toolCall, {
-      serverName: opts.serverName,
-      allowedTools: opts.allowedTools,
-    });
+  const sessionMatches = opts.sessionId !== null && sessionId === opts.sessionId;
+  const toolCallId = toolCall ? nonEmptyString(toolCall.toolCallId) : null;
+  const tracked = sessionMatches && toolCallId ? opts.trackedToolCalls?.get(toolCallId) : undefined;
+  const merged = sessionMatches ? mergeTrackedToolCall(tracked, toolCall, opts) : null;
+  const allowed = merged !== null && !merged.conflict && merged.confirmedTool !== undefined;
 
   if (allowed) {
-    const allowOpt =
-      options.find((o) => o.kind === "allow_once") ??
-      options.find((o) => o.kind === "allow") ??
-      options.find((o) => o.optionId === "allow_once" || o.optionId === "allow");
+    const allowOpt = options.find((o) => o.kind === "allow_once");
     return allowOpt
       ? { outcome: { outcome: "selected", optionId: allowOpt.optionId } }
       : { outcome: { outcome: "cancelled" } };
   }
 
   const rejectOpt =
-    options.find((o) => o.kind === "reject_once") ??
-    options.find((o) => o.kind === "reject") ??
-    options.find((o) => o.kind === "reject_always") ??
-    options.find(
-      (o) => o.optionId === "reject_once" || o.optionId === "reject" || o.optionId === "reject_always",
-    );
+    options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always");
   return rejectOpt
     ? { outcome: { outcome: "selected", optionId: rejectOpt.optionId } }
     : { outcome: { outcome: "cancelled" } };
@@ -490,13 +539,13 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     throw new RunnerError("canceled", "Canceled");
   }
 
-  const env = acpEnv(input.cwd, input.env);
   const cancelGraceMs = Math.max(0, input.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS);
   const killGraceMs = Math.max(50, input.killGraceMs ?? DEFAULT_KILL_GRACE_MS);
   const timeoutMs = Math.max(1, input.timeoutMs);
 
   let child: ChildProcess;
   try {
+    const env = acpEnv(input.cwd, input.env);
     child = spawn("/bin/sh", ["-c", wrapped.command], {
       cwd: input.cwd,
       env,
@@ -511,8 +560,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     );
   }
 
+  const pgid = child.pid ?? null;
   let nextId = 0;
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
+  const toolCalls = new Map<string, TrackedToolCall>();
   let activeSessionId: string | null = null;
   let terminalError: RunnerError | null = null;
   let stderr = "";
@@ -522,6 +573,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
   let reportedModel: string | null = null;
   let exited = false;
   let stopping = false;
+  let termSentAt: number | null = null;
+  let sigkillSent = false;
   let cancelTimer: ReturnType<typeof setTimeout> | null = null;
   let killTimer: ReturnType<typeof setTimeout> | null = null;
   let shutdownTimer: ReturnType<typeof setTimeout> | null = null;
@@ -532,28 +585,38 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     resolveClosed = r;
   });
 
+  const groupAlive = (): boolean => {
+    if (pgid === null) return false;
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+
   const markExited = () => {
     if (exited) return;
     exited = true;
     if (cancelTimer) clearTimeout(cancelTimer);
-    if (killTimer) clearTimeout(killTimer);
     if (shutdownTimer) clearTimeout(shutdownTimer);
     cancelTimer = null;
-    killTimer = null;
     shutdownTimer = null;
     resolveClosed();
   };
 
   const killGroup = (signal: NodeJS.Signals) => {
-    if (exited) return;
+    if (exited && !pgid) return;
     try {
-      if (child.pid) process.kill(-child.pid, signal);
+      if (pgid) process.kill(-pgid, signal);
       else child.kill(signal);
     } catch {
-      try {
-        child.kill(signal);
-      } catch {
-        // already exited
+      if (!exited) {
+        try {
+          child.kill(signal);
+        } catch {
+          // already exited
+        }
       }
     }
   };
@@ -588,8 +651,13 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       } catch {
         // ignore closed stdin
       }
+      termSentAt = Date.now();
       killGroup("SIGTERM");
-      killTimer = setTimeout(() => killGroup("SIGKILL"), killGraceMs);
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        sigkillSent = true;
+        killGroup("SIGKILL");
+      }, killGraceMs);
       killTimer.unref();
     }
     if (terminalError) rejectAllPending(terminalError);
@@ -636,13 +704,27 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     }
   };
 
+  const recordToolCall = (raw: unknown) => {
+    const id = isPlainObject(raw) ? nonEmptyString(raw.toolCallId) : null;
+    if (!id) return;
+    const prev = toolCalls.get(id);
+    const merged = mergeTrackedToolCall(prev, raw, { serverName: mcpServer.name, allowedTools });
+    if (!merged) return;
+    if (!prev && toolCalls.size >= ACP_TRACKED_TOOL_CALLS_MAX) {
+      const oldest = toolCalls.keys().next().value;
+      if (oldest !== undefined) toolCalls.delete(oldest);
+    }
+    toolCalls.set(id, merged);
+  };
+
   const handleNotification = (method: string, params: unknown) => {
     if (terminalError || method !== "session/update") return;
     const parsed = sessionUpdateParamsSchema.safeParse(params);
     if (!parsed.success || !parsed.data.update) return;
-    if (parsed.data.sessionId !== undefined && parsed.data.sessionId !== activeSessionId) return;
+    if (activeSessionId === null || parsed.data.sessionId !== activeSessionId) return;
     const update = parsed.data.update;
     const kind = nonEmptyString(update.sessionUpdate);
+    if (kind === "tool_call" || kind === "tool_call_update") recordToolCall(update);
     if (kind === "agent_message_chunk") {
       emitText(extractTextContent(update.content));
     }
@@ -659,7 +741,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
             sessionId: activeSessionId,
             serverName: mcpServer.name,
             allowedTools,
+            trackedToolCalls: toolCalls,
           });
+      const p = !terminalError && activeSessionId && isPlainObject(params) ? params : null;
+      if (p?.sessionId === activeSessionId) recordToolCall(p.toolCall);
       writeJson({ jsonrpc: "2.0", id, result });
       return;
     }
@@ -673,20 +758,28 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
   const handleLine = (line: string) => {
     const msg = parseLine(rpcMessageSchema, line);
     if (!msg) return;
-    if (msg.method !== undefined) {
-      if (msg.id !== undefined) handleServerRequest(msg.id, msg.method, msg.params);
-      else handleNotification(msg.method, msg.params);
+    if (typeof msg.method === "string") {
+      if (typeof msg.id === "string" || typeof msg.id === "number") {
+        handleServerRequest(msg.id, msg.method, msg.params);
+      } else if (msg.id === undefined) handleNotification(msg.method, msg.params);
       return;
     }
     if (typeof msg.id === "number") {
       const entry = pending.get(msg.id);
       if (!entry) return;
       pending.delete(msg.id);
-      if (msg.error) {
-        entry.reject(new AcpRpcError(msg.error.code, msg.error.message, msg.error.data));
-      } else {
-        entry.resolve(msg.result);
-      }
+      const hasResult = "result" in msg && msg.result !== undefined;
+      const hasError = "error" in msg && msg.error !== undefined;
+      if (hasResult === hasError) {
+        entry.reject(new RunnerError("harness_failed", "ACP returned an invalid JSON-RPC response"));
+      } else if (hasError) {
+        const err = rpcErrorSchema.safeParse(msg.error);
+        entry.reject(
+          err.success
+            ? new AcpRpcError(err.data.code, err.data.message, err.data.data)
+            : new RunnerError("harness_failed", "ACP returned an invalid JSON-RPC error response"),
+        );
+      } else entry.resolve(msg.result);
     }
   };
 
@@ -767,6 +860,28 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     rejectAllPending(closeErr);
   });
 
+  const waitForGroupExit = async () => {
+    if (killTimer) clearTimeout(killTimer);
+    killTimer = null;
+    if (!groupAlive()) return;
+    if (termSentAt === null) {
+      termSentAt = Date.now();
+      killGroup("SIGTERM");
+    }
+    let deadline = sigkillSent ? Date.now() + GROUP_KILL_WAIT_MAX_MS : 0;
+    while (groupAlive()) {
+      if (!sigkillSent && Date.now() >= termSentAt + killGraceMs) {
+        sigkillSent = true;
+        deadline = Date.now() + GROUP_KILL_WAIT_MAX_MS;
+      }
+      if (sigkillSent) {
+        if (Date.now() >= deadline) break;
+        killGroup("SIGKILL");
+      }
+      await Bun.sleep(20);
+    }
+  };
+
   const shutdownChild = async () => {
     if (turnTimer) {
       clearTimeout(turnTimer);
@@ -794,11 +909,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       }
       await closed;
     }
+    await waitForGroupExit();
     wrapped.release();
   };
 
   try {
-    await request("initialize", {
+    const rawInit = await request("initialize", {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientInfo: { name: ACP_CLIENT_NAME, version: input.clientVersion ?? RUNNER_VERSION },
       clientCapabilities: {
@@ -807,6 +923,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       },
     });
     if (terminalError) throw terminalError;
+    if (!isPlainObject(rawInit) || rawInit.protocolVersion !== ACP_PROTOCOL_VERSION) {
+      const got = isPlainObject(rawInit) ? String(rawInit.protocolVersion) : "missing";
+      const err = new RunnerError("harness_failed", `Unsupported ACP protocolVersion: ${got}`);
+      forceStop(err);
+      throw err;
+    }
 
     const rawSession = await request("session/new", {
       cwd: input.cwd,
@@ -876,6 +998,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       if (promptParsed.data.model) reportedModel = promptParsed.data.model.slice(0, 100);
       const resultUsage = extractAcpUsage(promptParsed.data.usage ?? promptParsed.data._meta?.usage);
       if (resultUsage) usage = resultUsage;
+    } else {
+      throw new RunnerError("harness_failed", "ACP session/prompt did not return a valid stopReason");
     }
 
     return { text: finalText, usage, model: reportedModel };

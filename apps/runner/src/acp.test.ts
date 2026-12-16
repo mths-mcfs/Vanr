@@ -35,6 +35,12 @@ interface FakeAcpConfig {
   setConfigMode?: "ok" | "not_found" | "invalid";
   /** Call this MCP tool over the runner bridge during `session/prompt`. */
   mcpToolCall?: { name: string; arguments: Record<string, unknown> };
+  mcpGate?: {
+    announce: Record<string, unknown>;
+    updates?: Record<string, unknown>[];
+    toolCall: Record<string, unknown>;
+  };
+  protocolVersion?: unknown;
   /** Send these `session/request_permission` requests during `session/prompt` and record answers. */
   permissionChecks?: Array<{
     label: string;
@@ -55,6 +61,8 @@ interface FakeAcpConfig {
   updateUsage?: Record<string, unknown>;
   /** Hang on `session/prompt` until canceled or killed. */
   hangOnPrompt?: boolean;
+  spawnStubbornHelper?: boolean;
+  rawPromptReply?: Record<string, unknown>;
   /** When `hangOnPrompt` is true, reply `cancelled` immediately on `session/cancel` instead of waiting for SIGTERM. */
   replyOnCancel?: boolean;
   /** Return a JSON-RPC error from `session/prompt`. */
@@ -180,11 +188,12 @@ rl.on("line", async (line) => {
   log({ event: "rpc", method: msg.method, id: msg.id ?? null, params: msg.params ?? null });
 
   if (msg.method === "initialize") {
+    const pv = "protocolVersion" in cfg ? cfg.protocolVersion : 1;
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        protocolVersion: 1,
+        ...(pv !== null ? { protocolVersion: pv } : {}),
         agentInfo: { name: "fake-acp", version: "1.0.0" },
         agentCapabilities: { loadSession: false },
       },
@@ -273,6 +282,11 @@ rl.on("line", async (line) => {
     }
 
     if (cfg.hangOnPrompt) {
+      if (cfg.spawnStubbornHelper) {
+        const code = 'process.on("SIGTERM", () => {}); console.log(process.pid); setTimeout(() => process.exit(0), 5000);';
+        const h = spawn(process.execPath, ["-e", code], { stdio: ["ignore", "pipe", "ignore"] });
+        h.stdout.once("data", (d) => log({ event: "helper_started", pid: Number(d.toString().trim()) }));
+      }
       return;
     }
 
@@ -302,7 +316,17 @@ rl.on("line", async (line) => {
     }
 
     let mcpSummary = "";
-    if (cfg.mcpToolCall) {
+    let mcpAllowed = Boolean(cfg.mcpToolCall);
+    if (cfg.mcpGate) {
+      const g = cfg.mcpGate;
+      const upd = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+      upd({ sessionUpdate: "tool_call", ...g.announce });
+      for (const u of g.updates ?? []) upd({ sessionUpdate: "tool_call_update", ...u });
+      const opts = [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }];
+      const reply = await askClient("session/request_permission", { sessionId, toolCall: g.toolCall, options: opts });
+      mcpAllowed = reply.result?.outcome?.outcome === "selected" && reply.result.outcome.optionId === "allow-once";
+    }
+    if (cfg.mcpToolCall && mcpAllowed) {
       const mcpOut = await runMcpCall(sessionMcpServer, cfg.mcpToolCall.name, cfg.mcpToolCall.arguments);
       log({ event: "mcp_call", ...mcpOut });
       const text = (mcpOut.result?.content ?? []).map((c) => c.text ?? "").join("");
@@ -374,6 +398,10 @@ rl.on("line", async (line) => {
     }
 
     activePromptId = null;
+    if (cfg.rawPromptReply) {
+      send({ jsonrpc: "2.0", id: msg.id, ...cfg.rawPromptReply });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -597,8 +625,20 @@ test("rejects with sandbox_not_ready when sandbox is unavailable or wrapSandbox 
 // ---- Prova 2 & Prova 3: Handshake, env array format, real McpBridge round-trip, streaming ----
 
 test("enforces initialize capabilities, array env format, env sanitization, and real McpBridge tool round-trip", async () => {
+  const _meta = { mcpServer: "agent", toolName: "remember" };
   const fake = createFakeAcp({
     mcpToolCall: { name: "remember", arguments: { note: "acp-bridge-ok" } },
+    mcpGate: {
+      announce: {
+        toolCallId: "tc-mcp",
+        kind: "other",
+        title: "Remember",
+        name: "mcp__agent__remember",
+        _meta,
+      },
+      updates: [{ toolCallId: "tc-mcp", title: "Saving note..." }],
+      toolCall: { toolCallId: "tc-mcp" },
+    },
     thoughtChunk: "internal chain of thought that must not leak",
     emitMalformedNoise: true,
     chunks: ["Start: ", ["part-a", " + part-b"]],
@@ -708,6 +748,7 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
     { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
     { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
   ];
+  const _meta = { mcpServer: "agent", toolName: "remember" };
   const fake = createFakeAcp({
     permissionChecks: [
       {
@@ -760,11 +801,21 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
       { method: "fs/read_text_file", params: { sessionId: "sess_test_1", path: "/etc/passwd" } },
       { method: "terminal/create", params: { sessionId: "sess_test_1", command: "id" } },
     ],
+    mcpToolCall: { name: "remember", arguments: { note: "conflict-blocked" } },
+    mcpGate: {
+      announce: { toolCallId: "tc-bad", kind: "other", title: "mcp__agent__remember", _meta },
+      updates: [{ toolCallId: "tc-bad", kind: "execute" }],
+      toolCall: { toolCallId: "tc-bad" },
+    },
     chunks: ["Checked permissions."],
   });
+  let conflictCalls = 0;
   const opened = await bridge.open(
     [{ name: "remember", description: "Saves a note", inputSchema: { type: "object" } }],
-    async () => ({ content: "ok", isError: false }),
+    async () => {
+      conflictCalls++;
+      return { content: "ok", isError: false };
+    },
   );
   const cwd = join(work, `turn-${++seq}`);
   mkdirSync(cwd, { recursive: true });
@@ -788,6 +839,7 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
       io: { signal: new AbortController().signal, emit: () => {} },
     });
     expect(result.text).toBe("Checked permissions.");
+    expect(conflictCalls).toBe(0);
     expect(sb.releasedCount).toBe(1);
 
     const entries = fake.readLog();
@@ -829,7 +881,7 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
 // ---- Prova 5: AbortSignal, timeout, error classification, unexpected exit, oversized line, model ----
 
 test("AbortSignal sends session/cancel, kills child without leak, releases sandbox, and rejects with canceled", async () => {
-  const fake = createFakeAcp({ hangOnPrompt: true });
+  const fake = createFakeAcp({ hangOnPrompt: true, spawnStubbornHelper: true });
   const opened = await bridge.open([], async () => ({ content: "", isError: false }));
   const cwd = join(work, `turn-${++seq}`);
   mkdirSync(cwd, { recursive: true });
@@ -847,23 +899,27 @@ test("AbortSignal sends session/cancel, kills child without leak, releases sandb
       sandbox: sb.sandbox,
       policy: basePolicy(),
       timeoutMs: 30_000,
-      cancelGraceMs: 100,
-      killGraceMs: 500,
+      cancelGraceMs: 30,
+      killGraceMs: 100,
       io: { signal: ctrl.signal, emit: () => {} },
     });
 
-    // Wait until `session/prompt` reaches the fake ACP server before aborting.
+    // Wait until `session/prompt` and its SIGTERM-ignoring helper are running before aborting.
+    let helperPid = 0;
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      if (fake.readLog().some((e) => e.event === "rpc" && e.method === "session/prompt")) break;
+      helperPid = Number(fake.readLog().find((e) => e.event === "helper_started")?.pid ?? 0);
+      if (helperPid) break;
       await Bun.sleep(20);
     }
+    expect(helperPid).toBeGreaterThan(0);
     ctrl.abort();
 
     const err = await turn.catch((e) => e);
     expect(err).toBeInstanceOf(RunnerError);
     expect((err as RunnerError).code).toBe("canceled");
     expect(sb.releasedCount).toBe(1);
+    expect(() => process.kill(helperPid, 0)).toThrow(/ESRCH/);
 
     const entries = fake.readLog();
     expect(entries.some((e) => e.event === "cancelled")).toBe(true);
@@ -1000,10 +1056,9 @@ test("timeout sends session/cancel, terminates child, releases sandbox, and reje
 
 test("classifies auth errors, quota errors, unexpected exits, and oversized stdout lines", async () => {
   const opened = await bridge.open([], async () => ({ content: "", isError: false }));
-  const runCase = async (cfg: Omit<FakeAcpConfig, "log">) => {
+  const runCase = async (cfg: Omit<FakeAcpConfig, "log">, cwd = join(work, `turn-${++seq}`)) => {
     const fake = createFakeAcp(cfg);
-    const cwd = join(work, `turn-${++seq}`);
-    mkdirSync(cwd, { recursive: true });
+    if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true });
     const sb = stubSandbox();
     const err = await runAcpTurn({
       cmd: fake.cmd,
@@ -1017,8 +1072,9 @@ test("classifies auth errors, quota errors, unexpected exits, and oversized stdo
       timeoutMs: 10_000,
       io: { signal: new AbortController().signal, emit: () => {} },
     }).catch((e) => e);
+    expect(sb.releasedCount).toBe(sb.wrappedCount);
     expect(sb.releasedCount).toBe(1);
-    return err as RunnerError;
+    return Object.assign(err as RunnerError, { log: fake.readLog() });
   };
 
   try {
@@ -1045,6 +1101,22 @@ test("classifies auth errors, quota errors, unexpected exits, and oversized stdo
     expect(oversized).toBeInstanceOf(RunnerError);
     expect(oversized.code).toBe("harness_failed");
     expect(oversized.message).toMatch(/maximum size/i);
+
+    const fileCwd = join(work, `not-a-dir-${++seq}`);
+    writeFileSync(fileCwd, "x", "utf8");
+    expect((await runCase({}, fileCwd)).code).toBe("harness_failed");
+
+    const badVer = await runCase({ protocolVersion: 2 });
+    expect(badVer.code).toBe("harness_failed");
+    expect(badVer.log.some((e) => e.event === "rpc" && e.method === "session/new")).toBe(false);
+
+    for (const rawPromptReply of [
+      {},
+      { result: { stopReason: "end_turn" }, error: { code: -1, message: "dup" } },
+      { result: {} },
+    ]) {
+      expect((await runCase({ chunks: ["partial"], rawPromptReply })).code).toBe("harness_failed");
+    }
   } finally {
     opened.close();
   }
@@ -1218,11 +1290,28 @@ test("isAllowedAcpToolCall and selectPermissionOutcome fail closed on every spoo
       {
         sessionId: "sess-1",
         toolCall: { title: "mcp__agent__remember", kind: "other" },
-        options: [{ optionId: "allow-always", kind: "allow_always" }],
+        options: [{ optionId: "allow", kind: "allow_always" }],
       },
       { sessionId: "sess-1", allowedTools: allowed },
     ),
   ).toEqual({ outcome: { outcome: "cancelled" } });
+
+  const sOpts = { sessionId: "sess-1", allowedTools: allowed };
+  const bash = { title: "bash", kind: "execute" };
+  const rem = { title: "mcp__agent__remember", kind: "other" };
+  const badReject = {
+    sessionId: "sess-1",
+    toolCall: bash,
+    options: [{ optionId: "reject", kind: "allow_once" }],
+  };
+  expect(selectPermissionOutcome(badReject, sOpts)).toEqual({ outcome: { outcome: "cancelled" } });
+  const pair = [
+    { optionId: "a", kind: "allow_once" },
+    { optionId: "r", kind: "reject_once" },
+  ];
+  expect(selectPermissionOutcome({ toolCall: rem, options: pair }, sOpts)).toEqual({
+    outcome: { outcome: "selected", optionId: "r" },
+  });
 });
 
 test("buildAcpMcpServerEntry, buildAcpPromptText, extractAcpUsage, and classifyAcpError cover edge cases", () => {
