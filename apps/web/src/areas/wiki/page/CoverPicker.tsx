@@ -1,5 +1,6 @@
 // Cover picker popover for a wiki page: built-in theme presets and Drive image upload (passing channelId
 // for channel-scoped pages and warning explicitly before uploading on private pages).
+import { endpoints } from "@vanr/client";
 import { useVanrClient } from "@vanr/client/react";
 import type { WikiAccess, WikiCover } from "@vanr/contract";
 import { Button, Callout, Icon, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
@@ -12,7 +13,10 @@ export const COVER_PRESETS = ["sage", "ocean", "amber", "rose", "violet", "ink",
 export type CoverPreset = (typeof COVER_PRESETS)[number];
 
 export function coverFileUrl(workspaceId: string, fileId: string): string {
-  return `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/files/${encodeURIComponent(fileId)}/blob?format=inline`;
+  const path = endpoints.getFileBlob.path
+    .replace(":workspaceId", encodeURIComponent(workspaceId))
+    .replace(":fileId", encodeURIComponent(fileId));
+  return `${path}?format=inline`;
 }
 
 export function CoverPicker({
