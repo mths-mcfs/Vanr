@@ -45,13 +45,29 @@ import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { log } from "./logger";
 import { dbAccess, embedderFor, rowsOf } from "./search-index";
-import type { WikiRow } from "./wiki";
+import {
+  divergedOfficialSql,
+  hasActiveOfficialSql,
+  officialColumns,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorScope,
+  type WikiRow,
+} from "./wiki";
 import { readablePagesSql, type WikiViewer } from "./wiki-access";
 import { targetsFor } from "./wiki-links";
 import { onWorkspaceBudget } from "./workspace-spend";
 
-const { wikiChecks, pageLinks, knowledgePages, processes, knowledgeWatchers, dbDatabases, searchChunks } =
-  schema;
+const {
+  wikiChecks,
+  pageLinks,
+  knowledgePages,
+  pageRevisions,
+  processes,
+  knowledgeWatchers,
+  dbDatabases,
+  searchChunks,
+} = schema;
 
 export const CHECK_MODEL = "claude-haiku-5-5";
 /** How often a daily tick would check a workspace's wiki (no tick runs it yet). */
@@ -474,26 +490,31 @@ export async function brokenLinksOf(
 
 /**
  * The official pages `page` meets, as `viewer` reads them: a sector page meets its sector's and the
- * workspace's; a workspace page meets every sector's.
+ * workspace's; a workspace page meets every sector's. Must be used on a query that LEFT JOINs `officialRev`
+ * via `officialRevisionJoinOn()`.
  */
 function meetsSql(page: WikiRow, viewer: WikiViewer): SQL {
   return and(
     eq(knowledgePages.workspaceId, page.workspaceId),
     isNull(knowledgePages.deletedAt),
-    eq(knowledgePages.docStatus, "official"),
+    hasActiveOfficialSql(),
     ne(knowledgePages.id, page.id),
     readablePagesSql(viewer),
-    page.sectorId
-      ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, page.sectorId))
-      : undefined,
+    page.sectorId ? officialSectorScope(page.sectorId) : undefined,
   ) as SQL;
 }
 
-/** The ids and versions of the official pages `page` meets, as one hash. */
+/** Active official pages whose tip still matches their pinned official version (so `search_chunks` is current). */
+function tipOfficialMeetsSql(page: WikiRow, viewer: WikiViewer): SQL {
+  return and(meetsSql(page, viewer), eq(knowledgePages.docStatus, "official")) as SQL;
+}
+
+/** The ids and pinned official versions of the official pages `page` meets, as one hash (excluding `page` itself). */
 export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer): Promise<string> {
   const rows = await db
-    .select({ id: knowledgePages.id, version: knowledgePages.version })
+    .select({ id: knowledgePages.id, version: officialColumns.version })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(meetsSql(page, viewer))
     .orderBy(asc(knowledgePages.id));
   return createHash("sha256")
@@ -521,16 +542,29 @@ async function queryVector(deps: AppDeps, embedder: Embedder, workspaceId: strin
   return { literal: `[${(vectors[0] ?? []).join(",")}]`, key: embedderStorageKey(embedder) };
 }
 
+type OfficialNeighbor = {
+  id: string;
+  slug: string;
+  title: string;
+  body: string;
+  version: number;
+  docKind: WikiDocKind;
+  sectorId: string | null;
+};
+
 /**
  * The official pages closest to the page: a lexical leg (any of its words) and, with pgvector and an
- * embedder, a vector leg, both searched among the pages it meets only (`meetsSql` inside the query, before
- * the limit, so no number of drafts pushes an official page out), fused by rank (RRF).
+ * embedder, a vector leg, both searched among the tip-official pages it meets only (`tipOfficialMeetsSql`
+ * inside the query, before the limit, so no number of drafts pushes an official page out), fused by rank
+ * (RRF). Official pages whose tip diverged into review (`doc_status = 'draft' AND official_version IS NOT NULL`)
+ * are excluded from `search_chunks` (which indexes only the tip) and have their pinned official revisions
+ * compared directly, counting any excess past `PROMOTION_NEIGHBORS` in `unsearched`.
  */
 async function neighborsOf(
   deps: AppDeps,
   page: WikiRow,
   viewer: WikiViewer,
-): Promise<{ rows: WikiRow[]; unsearched: number }> {
+): Promise<{ rows: OfficialNeighbor[]; unsearched: number }> {
   const embedder = embedderFor(deps.config, deps.fetchExternal);
   const access = dbAccess(deps.db);
   // A cloud embedder sees workspace and public-channel text only (the index's `canEmbed` rule): it never
@@ -555,14 +589,15 @@ async function neighborsOf(
     const [eligible] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
       .where(and(meetsSql(page, viewer), embeddableSql));
     return { rows: [], unsearched: Number(eligible?.n ?? 0) };
   }
-  const meets = sql`exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${meetsSql(page, viewer)})`;
+  const meetsTip = sql`exists (select 1 from ${knowledgePages} left join ${pageRevisions} "official_rev" on ${officialRevisionJoinOn()} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${tipOfficialMeetsSql(page, viewer)})`;
   const chunks = and(
     eq(searchChunks.workspaceId, page.workspaceId),
     eq(searchChunks.sourceKind, "wiki"),
-    meets,
+    meetsTip,
   );
   const any = words.split(" ").join(" | ");
   const tsq = sql`(to_tsquery('portuguese', ${any}) || to_tsquery('simple', ${any}))`;
@@ -597,8 +632,13 @@ async function neighborsOf(
         await deps.db
           .select({ id: knowledgePages.id })
           .from(knowledgePages)
+          .leftJoin(officialRev, officialRevisionJoinOn())
           .where(
-            and(meetsSql(page, viewer), embeddableSql, sql`not ${embedded} and (${queued} or not ${never})`),
+            and(
+              tipOfficialMeetsSql(page, viewer),
+              embeddableSql,
+              sql`not ${embedded} and (${queued} or not ${never})`,
+            ),
           )
           .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
           .limit(PROMOTION_NEIGHBORS * 2 + 1)
@@ -615,31 +655,62 @@ async function neighborsOf(
     vectorFailed = true;
     log.warn("wiki.promotion_embed_failed", { workspaceId: page.workspaceId, err });
   }
+  // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
+  // not the pinned official revision, so compare their pinned revisions directly and count overflow.
+  const divergedTop = await deps.db
+    .select({ id: knowledgePages.id })
+    .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
+    .where(and(meetsSql(page, viewer), divergedOfficialSql()))
+    .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
+    .limit(PROMOTION_NEIGHBORS + 1);
+  let divergedOverflow = 0;
+  if (divergedTop.length > PROMOTION_NEIGHBORS) {
+    const [totalDiverged] = await deps.db
+      .select({ n: count() })
+      .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
+      .where(and(meetsSql(page, viewer), divergedOfficialSql()));
+    divergedOverflow = Math.max(0, Number(totalDiverged?.n ?? 0) - PROMOTION_NEIGHBORS);
+  }
+  const divergedSelected = divergedTop.slice(0, PROMOTION_NEIGHBORS).map((r) => r.id);
+
   const score = new Map<string, number>();
   for (const leg of legs)
     for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
   const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
   const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
   const pendingExtra = pending.filter((id) => !searchTop.includes(id));
-  const order = [...searchTop, ...pendingExtra.slice(0, PROMOTION_NEIGHBORS)];
-  const found = order.length
+  const order = [...searchTop, ...pendingExtra.slice(0, PROMOTION_NEIGHBORS), ...divergedSelected];
+  const found: OfficialNeighbor[] = order.length
     ? await deps.db
-        .select()
+        .select({
+          id: knowledgePages.id,
+          slug: knowledgePages.slug,
+          title: officialColumns.title,
+          body: officialColumns.body,
+          version: officialColumns.version,
+          docKind: officialColumns.docKind,
+          sectorId: officialColumns.sectorId,
+        })
         .from(knowledgePages)
+        .leftJoin(officialRev, officialRevisionJoinOn())
         .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)))
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  let unsearched = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
+  const pendingOverflow = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
+  let tipUnsearched = pendingOverflow;
   // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
-  // official page it could have found unsearched, unless the words already brought it.
+  // tip-official page it could have found unsearched, unless the words already brought it.
   if (vectorFailed) {
     const [eligible] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
       .where(
         and(
-          meetsSql(page, viewer),
+          tipOfficialMeetsSql(page, viewer),
           embeddableSql,
           rows.length
             ? notInArray(
@@ -649,9 +720,9 @@ async function neighborsOf(
             : undefined,
         ),
       );
-    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0));
+    tipUnsearched = Math.max(tipUnsearched, Number(eligible?.n ?? 0));
   }
-  return { rows, unsearched };
+  return { rows, unsearched: tipUnsearched + divergedOverflow };
 }
 
 async function impactedOf(db: Db, page: WikiRow) {
@@ -716,6 +787,7 @@ export async function checkWikiPromotion(
   const contradictions: PromotionReport["contradictions"] = [];
   let outOfBudget = false;
   let answered = 0;
+  let evaluated = 0;
   if (model)
     for (const n of neighbors) {
       const res = await askPair(deps, page.workspaceId, model, page, n).catch((err) => {
@@ -729,9 +801,13 @@ export async function checkWikiPromotion(
       if (res === "failed") continue;
       // "skipped": the test model, asked only the pairs made for it, answers the others with no contradiction.
       answered++;
-      if (res !== "skipped" && res.summary)
-        contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
+      if (res !== "skipped") {
+        evaluated++;
+        if (res.summary)
+          contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
+      }
     }
+  const testModel = model?.test ?? false;
   return {
     pageId: page.id,
     version: page.version,
@@ -745,10 +821,10 @@ export async function checkWikiPromotion(
       sectorId: n.sectorId,
     })),
     ...impacted,
-    modelChecked: neighbors.length === answered && unsearched === 0,
+    modelChecked: !testModel && neighbors.length === evaluated && unsearched === 0,
     uncheckedNeighbors: neighbors.length - answered + unsearched,
     officialSnapshot: snapshot,
     outOfBudget,
-    testModel: model?.test ?? false,
+    testModel,
   };
 }

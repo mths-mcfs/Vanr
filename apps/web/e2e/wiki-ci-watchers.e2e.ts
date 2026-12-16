@@ -366,9 +366,11 @@ test("publishing stays clickable beside the wide history panel at 820x900 and 12
     expect(publishBox.x + publishBox.width).toBeLessThanOrEqual(historyBox.x);
     expect(actionsBox.x + actionsBox.width).toBeLessThanOrEqual(historyBox.x);
     await publishButton.click();
+    await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.inReview") })).toBeVisible();
     await expect(
-      page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version }) }),
+      page.getByRole("status").filter({ hasText: t("wiki", "draft.officialPinned", { version: 2 }) }),
     ).toBeVisible();
+    await expect(history.getByText(t("wiki", "history.version", { version }))).toBeVisible();
   };
 
   await publishWithWidePanel(1280, 800, " Applies to all orders.", 3);
@@ -390,7 +392,10 @@ test("publishing stays clickable beside the wide history panel at 820x900 and 12
     const readerPage = await readerContext.newPage();
     await readerPage.goto(`/workspace/${owner.workspace.id}/wiki/${created.slug}?about=notes`);
     await expect(
-      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 4 }) }),
+      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.inReview") }),
+    ).toBeVisible();
+    await expect(
+      readerPage.getByRole("status").filter({ hasText: t("wiki", "draft.officialPinned", { version: 2 }) }),
     ).toBeVisible();
     const readerNotes = readerPage.getByRole("dialog", { name: t("wiki", "about.notes") });
     await expect(readerNotes.getByText(t("wiki", "comments.empty"))).toBeVisible();

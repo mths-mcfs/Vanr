@@ -64,6 +64,7 @@ async function seedPolicy(
   by: Person,
   extra: Partial<typeof knowledgePages.$inferInsert> = {},
 ) {
+  const docStatus = extra.docStatus ?? "official";
   await server.deps.db.insert(knowledgePages).values({
     id: newId("wiki"),
     workspaceId,
@@ -73,7 +74,8 @@ async function seedPolicy(
     body,
     updatedBy: { type: "person", id: by.user.id },
     docKind: "policy",
-    docStatus: "official",
+    docStatus,
+    officialVersion: docStatus === "official" ? (extra.version ?? 1) : null,
     ...extra,
   });
 }

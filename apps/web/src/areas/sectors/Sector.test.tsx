@@ -277,6 +277,19 @@ describe("a sector's knowledge", () => {
     expect(within(base).getByText("Base with 42 rows")).toBeDefined();
     expect(base.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/bases/base_stock`);
   });
+
+  test("an official policy with a draft revision in review says so with its pinned official version", async () => {
+    const { server, sectors } = setup();
+    const policy = sectors.pages.find((each) => each.slug === "discount-policy");
+    if (policy !== undefined) {
+      policy.docStatus = "draft";
+      policy.officialVersion = 1;
+    }
+    await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+    const knowledge = await group("Knowledge");
+    const row = await knowledge.findByRole("link", { name: /Discount policy/ });
+    expect(within(row).getByText("Policy in review (official v1)")).toBeDefined();
+  });
 });
 
 describe("a sector's settings", () => {

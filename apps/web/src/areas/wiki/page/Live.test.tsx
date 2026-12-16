@@ -70,7 +70,7 @@ describe("a live wiki page", () => {
       signedInAs: "usr_ana",
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     const editor = await liveEditor("Text of Press checklist");
     editor.focus();
     // Jonas publishes: the page has a new version and the server says so on the socket.
@@ -83,7 +83,7 @@ describe("a live wiki page", () => {
     await act(async () =>
       socket().pushStateless("wiki/workspace_birchwood/press-checklist", { type: "published", version: 3 }),
     );
-    await waitFor(() => expect(status()).toBe("Version 3 published"));
+    await waitFor(() => expect(status()).toBe("Published (v3)"));
     expect(document.activeElement === editor).toBe(true);
     expect(screen.getByRole("textbox", { name: "Text of Press checklist" }) === editor).toBe(true);
     expect(editor.isConnected).toBe(true);
@@ -91,7 +91,7 @@ describe("a live wiki page", () => {
 
   test("a dropped connection keeps the editor and lets edits wait: offline, then live again", async () => {
     await renderApp({ path: `${WIKI}/press-checklist?mode=edit`, signedInAs: "usr_ana", wikiSocket: live });
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     const editor = await liveEditor("Text of Press checklist");
     FakeCollabSocket.autoOpen = false;
     await act(async () => socket().serverClose(1006));
@@ -106,7 +106,7 @@ describe("a live wiki page", () => {
     // The retry gets through: the same editor is live again.
     FakeCollabSocket.autoOpen = true;
     await act(async () => FakeCollabSocket.instances.at(-1)?.open());
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(screen.getByRole("textbox", { name: "Text of Press checklist" }) === editor).toBe(true);
   });
 
@@ -122,13 +122,13 @@ describe("a live wiki page", () => {
         signedInAs: "usr_ana",
         wikiSocket: live,
       });
-      await waitFor(() => expect(status()).toBe("Version 2 published"));
+      await waitFor(() => expect(status()).toBe("Published (v2)"));
       await liveEditor("Text of Press checklist");
       await act(async () => {
         await app.runtime.router.navigate({ to: `${WIKI}/ink-suppliers` });
       });
       await waitFor(() => expect(socket(0).closed).toBe(true));
-      await waitFor(() => expect(status()).toBe("Version 1 published"));
+      await waitFor(() => expect(status()).toBe("Published (v1)"));
       app.unmount();
       await new Promise((resolve) => setTimeout(resolve, 300));
     } finally {
@@ -162,7 +162,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     expect(screen.getByRole("textbox", { name: "Page title" })).toBeDefined();
     const page = server.wiki.pages.find((each) => each.slug === "iris-note");
     if (page !== undefined) page.locked = true;
@@ -185,7 +185,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     // The live editor goes away under a document that stays: nothing may throw from it afterwards.
     const thrown: unknown[] = [];
     const onError = (event: ErrorEvent) => thrown.push(event.error ?? event.message);
@@ -212,7 +212,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Move to trash" }));
     expect(await screen.findByRole("alertdialog")).toBeDefined();
@@ -239,7 +239,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Add a property" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "New property…" }));
     await app.user.type(await screen.findByRole("textbox", { name: "Property name" }), "Priority");
@@ -257,7 +257,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     await app.user.click(screen.getByRole("button", { name: "Add a property" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Owner" }));
     const owner = await screen.findByRole("textbox", { name: "Owner" });
@@ -277,7 +277,7 @@ describe("a live wiki page", () => {
       wikiSocket: live,
       server,
     });
-    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    await waitFor(() => expect(status()).toBe("Published (v1)"));
     const held = app.server.hold("updateWikiPageMeta");
     const field = screen.getByRole("textbox", { name: "Add to Tags" });
     await app.user.type(field, "a{Enter}");
@@ -318,7 +318,7 @@ describe("a live wiki page", () => {
         wikiSocket: live,
       });
       await waitFor(() => expect(scrolled).toContain("live:After"));
-      expect(status()).toBe("Version 2 published");
+      expect(status()).toBe("Published (v2)");
       // Only the address's heading changes (back, forward, a link): the open editor goes there too.
       await act(async () => {
         await app.runtime.router.navigate({
@@ -340,7 +340,7 @@ describe("a live wiki page", () => {
       signedInAs: "usr_iris",
       wikiSocket: live,
     });
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     const panel = await screen.findByRole("dialog", { name: "Comments and proposals" });
     expect(
       await within(panel).findByText("No comments yet. Select some text to comment on it."),
@@ -420,7 +420,7 @@ describe("a live wiki page", () => {
       },
     ];
     await act(async () => socket().open());
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(await within(panel).findByText("Created before socket synced")).toBeDefined();
 
     // Disconnect, add another comment while offline, then reconnect.
@@ -447,7 +447,7 @@ describe("a live wiki page", () => {
     ];
     FakeCollabSocket.autoOpen = true;
     await act(async () => FakeCollabSocket.instances.at(-1)?.open());
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(await within(panel).findByText("Created while offline")).toBeDefined();
   });
 
@@ -502,7 +502,7 @@ describe("a live wiki page", () => {
     ];
 
     await act(async () => socket().open());
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(await within(panel).findByText("Arrived while initial GET was pending")).toBeDefined();
 
     // Releasing the stale initial GET must not overwrite the newer annotations.
@@ -547,7 +547,7 @@ describe("a live wiki page", () => {
     await waitFor(() => expect(annotationsCalls).toBe(1));
     await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
     await act(async () => socket().open());
-    await waitFor(() => expect(status()).toBe("Version 2 published"));
+    await waitFor(() => expect(status()).toBe("Published (v2)"));
     await waitFor(() => expect(annotationsCalls).toBe(2));
 
     const checklist = server.wiki.pages[0];

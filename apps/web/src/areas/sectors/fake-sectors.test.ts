@@ -47,6 +47,7 @@ const page = (
   altTitles: [],
   docKind: "doc",
   docStatus: "draft",
+  officialVersion: fields.docStatus === "official" ? (fields.version ?? 1) : null,
   excerpt: "",
   folder: "",
   locked: false,

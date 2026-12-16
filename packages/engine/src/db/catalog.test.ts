@@ -99,6 +99,67 @@ const durableHardening: MigrationDelta = {
   ],
 };
 
+const wikiOfficialVersionPinning: MigrationDelta = {
+  columns: [
+    {
+      table: "knowledge_pages",
+      name: "official_version",
+      type: "integer",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "page_revisions",
+      name: "doc_kind",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "page_revisions",
+      name: "policy_spec_json",
+      type: "jsonb",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "page_revisions",
+      name: "promotion_meta",
+      type: "jsonb",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "page_revisions",
+      name: "sector_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+  constraints: [
+    {
+      table: "knowledge_pages",
+      name: "knowledge_pages_official_version_chk",
+      type: "c",
+      definition:
+        "CHECK ((((doc_status = 'official'::text) AND (official_version IS NOT NULL) AND (official_version = version)) OR ((doc_status = 'archived'::text) AND (official_version IS NULL)) OR ((doc_status = 'draft'::text) AND ((official_version IS NULL) OR ((official_version >= 1) AND (official_version < version))))))",
+    },
+    {
+      table: "page_revisions",
+      name: "page_revisions_doc_kind_chk",
+      type: "c",
+      definition:
+        "CHECK (((doc_kind IS NULL) OR (doc_kind = ANY (ARRAY['doc'::text, 'policy'::text, 'faq_external'::text]))))",
+    },
+  ],
+};
+
 /** What each migration after the initial one changes, in the order of the journal. */
 const additions: MigrationDelta[] = [
   basesRelations,
@@ -128,6 +189,7 @@ const additions: MigrationDelta[] = [
   wikiNotionMeta,
   ledgerCountersAndRunsHasUsageLines,
   searchTitleTrgmGistIdx,
+  wikiOfficialVersionPinning,
 ];
 
 const sections = [
@@ -1526,6 +1588,123 @@ describe("the migrations", () => {
         { run_id: "run_cross" },
         { run_id: "run_same" },
       ]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0027 backfills official_version from proven domain_events, snapshots page_revisions metadata, and enforces strict CHECK invariants", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0027_")) ?? "";
+      expect(target).toStartWith("0027_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec_a', 'w1', 'Sales', 'sales'),
+          ('sec_b', 'w1', 'Ops', 'ops');
+        -- 1. Playtest bug: promoted at v2 (policy in sec_a), edited at v3 (even with forged note 'promoted' and changed to doc in sec_b).
+        insert into knowledge_pages (id, workspace_id, slug, title, body, version, doc_kind, doc_status, sector_id, policy_spec_json, updated_by) values
+          ('pg_diverged', 'w1', 'diverged', 'SLA', '120 hours', 3, 'doc', 'official', 'sec_b', '{"hours":48}', '{"type":"person","id":"u1"}'),
+          -- 2. Clean official at tip v2.
+          ('pg_clean', 'w1', 'clean', 'Clean', '48 hours', 2, 'policy', 'official', 'sec_a', '{"hours":48}', '{"type":"person","id":"u1"}'),
+          -- 3. Created directly as official at v1.
+          ('pg_created_off', 'w1', 'created-off', 'Direct', 'Rule', 1, 'policy', 'official', 'sec_a', null, '{"type":"person","id":"u1"}'),
+          -- 4. Promoted v2 -> demoted v3 -> promoted v4 -> edited v5.
+          ('pg_repromoted', 'w1', 'repromoted', 'Repromoted', 'v5 body', 5, 'doc', 'official', null, null, '{"type":"person","id":"u1"}'),
+          -- 5. Official with no proven event (requires revalidation -> draft, null).
+          ('pg_unproven', 'w1', 'unproven', 'Unproven', 'v2 body', 2, 'doc', 'official', null, null, '{"type":"person","id":"u1"}'),
+          -- 6. Plain draft and archived pages.
+          ('pg_draft', 'w1', 'draft', 'Draft', 'text', 1, 'doc', 'draft', null, null, '{"type":"person","id":"u1"}'),
+          ('pg_archived', 'w1', 'archived', 'Archived', 'old', 2, 'policy', 'archived', 'sec_a', null, '{"type":"person","id":"u1"}');
+
+        insert into page_revisions (page_id, version, title, body, author, note) values
+          ('pg_diverged', 1, 'SLA', 'draft', '{"type":"person","id":"u1"}', null),
+          ('pg_diverged', 2, 'SLA', '48 hours', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_diverged', 3, 'SLA', '120 hours', '{"type":"person","id":"u2"}', 'promoted'),
+          ('pg_clean', 1, 'Clean', 'draft', '{"type":"person","id":"u1"}', null),
+          ('pg_clean', 2, 'Clean', '48 hours', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_created_off', 1, 'Direct', 'Rule', '{"type":"person","id":"u1"}', null),
+          ('pg_repromoted', 2, 'Repromoted', 'v2', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_repromoted', 3, 'Repromoted', 'v3', '{"type":"person","id":"u1"}', 'meta'),
+          ('pg_repromoted', 4, 'Repromoted', 'v4', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_repromoted', 5, 'Repromoted', 'v5 body', '{"type":"person","id":"u2"}', 'publish'),
+          ('pg_unproven', 1, 'Unproven', 'v1', '{"type":"person","id":"u1"}', null),
+          ('pg_unproven', 2, 'Unproven', 'v2 body', '{"type":"person","id":"u1"}', 'promoted');
+
+        insert into domain_events (id, workspace_id, sector_id, type, subject_kind, subject_id, payload_json) values
+          ('ev_d1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":1,"action":"created","docKind":"policy","docStatus":"draft"}'),
+          ('ev_d2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
+          ('ev_d3', 'w1', 'sec_b', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":3,"action":"updated","docKind":"doc","docStatus":"official"}'),
+          ('ev_c1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":1,"action":"created","docKind":"policy","docStatus":"draft"}'),
+          ('ev_c2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
+          ('ev_o1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_created_off', '{"pageId":"pg_created_off","version":1,"action":"created","docKind":"policy","docStatus":"official"}'),
+          ('ev_r2', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_repromoted', '{"pageId":"pg_repromoted","version":2,"action":"promoted","docKind":"doc","docStatus":"official"}'),
+          ('ev_r3', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_repromoted', '{"pageId":"pg_repromoted","version":3,"action":"updated","docKind":"doc","docStatus":"draft"}'),
+          ('ev_r4', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_repromoted', '{"pageId":"pg_repromoted","version":4,"action":"promoted","docKind":"doc","docStatus":"official"}'),
+          ('ev_r5', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_repromoted', '{"pageId":"pg_repromoted","version":5,"action":"updated","docKind":"doc","docStatus":"official"}'),
+          ('ev_u2', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_unproven', '{"pageId":"pg_unproven","version":2,"action":"updated","docKind":"doc","docStatus":"official"}');
+      `);
+
+      await run(target);
+
+      expect(
+        (await pg.query("select id, doc_status, version, official_version from knowledge_pages order by id"))
+          .rows,
+      ).toEqual([
+        { id: "pg_archived", doc_status: "archived", version: 2, official_version: null },
+        { id: "pg_clean", doc_status: "official", version: 2, official_version: 2 },
+        { id: "pg_created_off", doc_status: "official", version: 1, official_version: 1 },
+        { id: "pg_diverged", doc_status: "draft", version: 3, official_version: 2 },
+        { id: "pg_draft", doc_status: "draft", version: 1, official_version: null },
+        { id: "pg_repromoted", doc_status: "draft", version: 5, official_version: 4 },
+        { id: "pg_unproven", doc_status: "draft", version: 2, official_version: null },
+      ]);
+
+      // page_revisions recovered per-version doc_kind and sector_id from domain_events.
+      expect(
+        (
+          await pg.query(
+            "select version, doc_kind, sector_id, policy_spec_json from page_revisions where page_id = 'pg_diverged' order by version",
+          )
+        ).rows,
+      ).toEqual([
+        { version: 1, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: { hours: 48 } },
+        { version: 2, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: { hours: 48 } },
+        { version: 3, doc_kind: "doc", sector_id: "sec_b", policy_spec_json: { hours: 48 } },
+      ]);
+
+      // Strict CHECK rejects every illegal combination of (doc_status, version, official_version).
+      for (const bad of [
+        "update knowledge_pages set doc_status = 'official', official_version = null where id = 'pg_diverged'",
+        "update knowledge_pages set doc_status = 'official', official_version = 2 where id = 'pg_diverged'",
+        "update knowledge_pages set doc_status = 'archived', official_version = 2 where id = 'pg_diverged'",
+        "update knowledge_pages set doc_status = 'draft', official_version = 3 where id = 'pg_diverged'",
+        "update knowledge_pages set doc_status = 'draft', official_version = 4 where id = 'pg_diverged'",
+        "update knowledge_pages set doc_status = 'draft', official_version = 0 where id = 'pg_diverged'",
+      ]) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code: "23514" });
+      }
+      await expect(
+        pg.exec("update page_revisions set doc_kind = 'invalid' where page_id = 'pg_clean' and version = 1"),
+      ).rejects.toMatchObject({ code: "23514" });
     } finally {
       await pg.close();
     }

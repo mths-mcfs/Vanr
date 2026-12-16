@@ -24,6 +24,7 @@ import {
   useToast,
 } from "@vanr/ui";
 import {
+  BadgeCheck,
   BookTemplate,
   Check,
   EyeOff,
@@ -74,7 +75,16 @@ import {
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { EmptyTemplates } from "./EmptyTemplates.tsx";
-import { docKindOf, docStatusOf, GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
+import {
+  docKindOf,
+  docStatusOf,
+  GovernanceBar,
+  hasActiveOfficial,
+  isInReview,
+  officialVersionOf,
+  useGoverns,
+  waitsForDraft,
+} from "./Governance.tsx";
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
 import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
@@ -93,6 +103,7 @@ const PageAddress = z.object({
   at: z.string().max(400).optional(),
   mode: z.enum(["edit"]).optional(),
   about: z.enum(ABOUT_VIEWS).optional(),
+  version: z.coerce.number().int().min(1).optional(),
 });
 type Address = z.infer<typeof PageAddress>;
 const NO_ANCHOR: z.infer<typeof PageAddress> = {};
@@ -189,12 +200,17 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     (change: Partial<Address>) => {
       const next: Record<string, string | undefined> = {};
       for (const [key, value] of Object.entries({ ...addressNow.current, ...change }))
-        if (value !== undefined) next[key] = value;
+        if (value !== undefined) next[key] = String(value);
       void go("wikiPage", { workspaceId, pageId: slug }, { search: next });
     },
     [go, slug, workspaceId],
   );
-  const openAbout = useCallback((view: AboutView | undefined) => goTo({ about: view }), [goTo]);
+  const openAbout = useCallback(
+    (view: AboutView | undefined, version?: number) =>
+      goTo({ about: view, version: view === "history" ? version : undefined }),
+    [goTo],
+  );
+  const openOfficialVersion = useCallback((version: number) => openAbout("history", version), [openAbout]);
   const setMode = (mode: Address["mode"]) => goTo({ mode });
   const sheet = useRef<HTMLElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -567,7 +583,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     live.status !== "denied" &&
     !live.readOnly &&
     !restricting &&
-    (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
+    (docKindOf(p) !== "policy" || (!hasActiveOfficial(p) && docStatusOf(p) !== "archived") || governs);
   const canApplyTemplateNow = canEditNotionMetaNow && editing;
   const liveEditableNow = canApplyTemplateNow && source?.kind === "live";
   const liveSyncedNow = live.status === "synced";
@@ -627,14 +643,16 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const createdIt = firstAuthor?.type === "person" && firstAuthor.id === userId;
   // A read the live document revoked counts at once, even before (or if never) the page reads again.
   const denied = live.status === "denied";
-  const mayDelete = !denied && (admin || (!p.locked && createdIt && !live.readOnly));
+  const pageGoverned = hasActiveOfficial(p) || docStatusOf(p) === "archived";
+  const mayDelete =
+    !denied && (admin || (!p.locked && !live.readOnly && (pageGoverned ? governs : createdIt)));
   // Offline, the live document still takes edits: they wait in it and sync on reconnect.
   // One rule for every write control: the page says this person may edit it, and the live document has
   // not said otherwise since (a lock seen live, a revoked read). While who reads it is being saved the
   // controls rest too, but the writes already waiting their turn still go: they are finished first.
   const mayEdit = p.editable && live.status !== "denied" && !live.readOnly;
   const canWrite = mayEdit && !restricting;
-  const canEditMeta = canWrite && (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
+  const canEditMeta = canWrite && (docKindOf(p) !== "policy" || !pageGoverned || governs);
   const editable = canWrite && editing && source?.kind === "live";
   if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
   const toggleWide = () => {
@@ -826,21 +844,35 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     await refresh();
   };
 
-  const status =
+  const pinnedOfficial = officialVersionOf(p);
+  const inReview = isInReview(p);
+  const docStatus = docStatusOf(p);
+  const status: {
+    tone: "neutral" | "warning" | "danger" | "success";
+    text: string;
+    officialVersion?: number;
+  } =
     live.status === "denied"
-      ? { tone: "neutral" as const, text: t("draft.readOnly") }
+      ? { tone: "neutral", text: t("draft.readOnly") }
       : live.status === "offline"
-        ? { tone: "warning" as const, text: t("draft.offline") }
+        ? { tone: "warning", text: t("draft.offline") }
         : live.status === "connecting"
-          ? { tone: "neutral" as const, text: t("draft.connecting") }
+          ? { tone: "neutral", text: t("draft.connecting") }
           : conflict !== null
-            ? { tone: "danger" as const, text: t("draft.conflict") }
+            ? { tone: "danger", text: t("draft.conflict") }
             : live.unsynced > 0
-              ? { tone: "neutral" as const, text: t("draft.saving") }
+              ? { tone: "neutral", text: t("draft.saving") }
               : dirty
-                ? { tone: "warning" as const, text: t("draft.unpublished") }
-                : { tone: "success" as const, text: t("draft.published", { version: p.version }) };
+                ? { tone: "warning", text: t("draft.unpublished") }
+                : docStatus === "official"
+                  ? { tone: "success", text: t("draft.official", { version: p.version }) }
+                  : inReview && pinnedOfficial !== null
+                    ? { tone: "warning", text: t("draft.inReview"), officialVersion: pinnedOfficial }
+                    : docStatus === "archived"
+                      ? { tone: "neutral", text: t("draft.archived", { version: p.version }) }
+                      : { tone: "success", text: t("draft.published", { version: p.version }) };
 
+  const statusOfficial = status.officialVersion;
   const pendingProposals = canWrite
     ? (review.notes.data?.proposals ?? []).filter((proposal) => proposal.status === "pending").length
     : 0;
@@ -884,6 +916,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       busy={busy.has("meta")}
       onMeta={writeMeta}
       onPromote={() => openAbout("promotion")}
+      onOpenOfficialVersion={openOfficialVersion}
     />
   );
   const comment = () => {
@@ -934,7 +967,28 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           </ul>
           <span className="wiki-page__status" role="status" data-tone={status.tone}>
             {status.text}
+            {statusOfficial !== undefined && (
+              <>
+                {" · "}
+                <button
+                  type="button"
+                  className="wiki-about__missing"
+                  onClick={() => openOfficialVersion(statusOfficial)}
+                >
+                  {t("draft.officialPinned", { version: statusOfficial })}
+                </button>
+              </>
+            )}
           </span>
+          {statusOfficial === undefined && inReview && pinnedOfficial !== null && (
+            <button
+              type="button"
+              className="wiki-page__flag wiki-about__missing"
+              onClick={() => openOfficialVersion(pinnedOfficial)}
+            >
+              {t("draft.officialPinned", { version: pinnedOfficial })}
+            </button>
+          )}
           {p.locked && (
             <span className="wiki-page__flag">
               <Icon icon={Lock} /> {t("page.locked")}
@@ -972,33 +1026,39 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 {t("proposals.title", { count: pendingProposals })}
               </Button>
             )}
+            {canWrite && governs && docStatus !== "official" && docStatus !== "archived" && !unpublished && (
+              <Button
+                variant="quiet"
+                icon={<Icon icon={BadgeCheck} />}
+                onClick={(event) => openAboutFrom("promotion", event.currentTarget)}
+              >
+                {t("governance.promote")}
+              </Button>
+            )}
             {canWrite && !editing && (
-              <Button variant="primary" icon={<Icon icon={Pencil} />} onClick={() => setMode("edit")}>
+              <Button
+                variant={mayPublish ? "quiet" : "primary"}
+                icon={<Icon icon={Pencil} />}
+                onClick={() => setMode("edit")}
+              >
                 {t("page.edit")}
               </Button>
             )}
             {canWrite && editing && (
-              <>
-                {mayPublish && (
-                  <Button variant="quiet" onClick={() => setMode(undefined)}>
-                    {t("page.done")}
-                  </Button>
-                )}
-                {mayPublish ? (
-                  <Button
-                    variant="primary"
-                    icon={<Icon icon={Check} />}
-                    loading={busy.has("publish")}
-                    onClick={() => void publish()}
-                  >
-                    {t("draft.publish")}
-                  </Button>
-                ) : (
-                  <Button variant="primary" onClick={() => setMode(undefined)}>
-                    {t("page.done")}
-                  </Button>
-                )}
-              </>
+              <Button variant={mayPublish ? "quiet" : "primary"} onClick={() => setMode(undefined)}>
+                {t("page.done")}
+              </Button>
+            )}
+            {mayPublish && (
+              <Button
+                variant="primary"
+                icon={<Icon icon={Check} />}
+                loading={busy.has("publish")}
+                disabled={live.unsynced > 0}
+                onClick={() => void publish()}
+              >
+                {t("draft.publish")}
+              </Button>
             )}
             <Menu>
               <MenuTrigger asChild>
@@ -1356,6 +1416,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             <HistoryView
               workspaceId={workspaceId}
               page={{ ...p, editable: canWrite }}
+              initialVersion={address.version}
               onRestored={(saved, from) => {
                 openAbout(undefined);
                 toast.push({

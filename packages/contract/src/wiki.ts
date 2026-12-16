@@ -51,6 +51,8 @@ export interface WikiPageSummary {
   id?: string;
   isTemplate?: boolean;
   locked: boolean;
+  /** Pinned official version in effect (equals `version` when `docStatus === "official"`, `< version` while under review, null otherwise). */
+  officialVersion?: number | null;
   parentId?: string | null;
   pinned: boolean;
   /** Typed properties (`{ [propId]: value }`), defined by `listWikiProps`. */
@@ -69,10 +71,22 @@ export interface WikiPageSummary {
   version: number;
 }
 
+/** Promotion record persisted on a promoted revision (or recovered from historical override events). */
+export interface WikiPromotionMeta {
+  brokenLinks: number;
+  contradictions: number;
+  exception: boolean;
+  reason: string | null;
+  /** Null when recovered from historical events recorded before `testModel` was stored. */
+  testModel: boolean | null;
+  uncheckedNeighbors: number;
+}
+
 export interface WikiVersion {
   at: string;
   author: ActorRef & { actingFor?: string };
   note: string | null;
+  promotion?: WikiPromotionMeta | null;
   version: number;
 }
 

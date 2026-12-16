@@ -28,21 +28,29 @@ const GLOBAL = "global";
 
 export const docKindOf = (page: Pick<WikiPage, "docKind">): WikiDocKind => page.docKind ?? "doc";
 export const docStatusOf = (page: Pick<WikiPage, "docStatus">): WikiDocStatus => page.docStatus ?? "draft";
+export const officialVersionOf = (page: Pick<WikiPage, "officialVersion">): number | null =>
+  page.officialVersion ?? null;
+export const hasActiveOfficial = (page: Pick<WikiPage, "docStatus" | "officialVersion">): boolean =>
+  docStatusOf(page) === "official" || officialVersionOf(page) !== null;
+export const isInReview = (page: Pick<WikiPage, "docStatus" | "officialVersion">): boolean =>
+  docStatusOf(page) === "draft" && officialVersionOf(page) !== null;
 
 /**
  * Whether a write leaves the server keeping only the page's published text: archiving it, or changing the kind or
- * scope of a page that isn't a draft (an official or archived policy drops other people's unpublished text). Such a
- * write waits until the shared draft is published or discarded.
+ * scope of a governed page (official, in review over official, or archived). Such a write waits until the shared
+ * draft is published or discarded.
  */
-export const waitsForDraft = (page: Pick<WikiPage, "docStatus">, write: MetaWrite) =>
+export const waitsForDraft = (page: Pick<WikiPage, "docStatus" | "officialVersion">, write: MetaWrite) =>
   write.docStatus === "archived" ||
-  (docStatusOf(page) !== "draft" && (write.docKind !== undefined || write.sectorId !== undefined));
+  ((hasActiveOfficial(page) || docStatusOf(page) === "archived") &&
+    (write.docKind !== undefined || write.sectorId !== undefined));
 
 /** A change waiting for its confirmation, and where the page stood when it was asked. */
 type Confirming = {
   write: MetaWrite;
   version: number;
   status: WikiDocStatus;
+  officialVersion: number | null;
   kind: WikiDocKind;
   sectorId: string | null;
 };
@@ -110,6 +118,7 @@ export function GovernanceBar({
   busy,
   onMeta,
   onPromote,
+  onOpenOfficialVersion,
 }: {
   workspaceId: string;
   page: WikiPage;
@@ -128,20 +137,26 @@ export function GovernanceBar({
   /** Writes the change over `parentVersion`, the version this person decided on. */
   onMeta: (write: MetaWrite, parentVersion: number) => Promise<unknown>;
   onPromote: () => void;
+  /** Opens the page's history directly on the pinned official version `vM`. */
+  onOpenOfficialVersion?: (version: number) => void;
 }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
   const sectors = useApiQuery("listSectors", { workspaceId }, { retry: false });
   const kind = docKindOf(page);
   const status = docStatusOf(page);
+  const officialVersion = officialVersionOf(page);
+  const activeOfficial = hasActiveOfficial(page);
+  const inReview = isInReview(page);
+  const governed = activeOfficial || status === "archived";
   const sectorId = page.sectorId ?? null;
   const admin = can(role, "configure");
   const [confirming, setConfirming] = useState<Confirming | null>(null);
   // A page's sector stays listed even if this person doesn't read it among the sectors.
   const listed: Pick<Sector, "id" | "name">[] = sectors.data ?? [];
   const known = sectorId === null ? undefined : listed.find((sector) => sector.id === sectorId);
-  // A draft's fields are its writers'; an official or archived page's, the governor's (the server's rule).
-  const fieldsEditable = editable && (status === "draft" || governs);
+  // A plain draft's fields are its writers'; a governed page's (official, in review, archived), the governor's.
+  const fieldsEditable = editable && (!governed || governs);
   const roles = useSectorRoles(
     workspaceId,
     listed.map((sector) => sector.id),
@@ -149,14 +164,9 @@ export function GovernanceBar({
     fieldsEditable && !admin,
   );
   // Where this person may put the page: a sector they are in (leaving the current one takes being in it too),
-  // and for a page that isn't a draft, one they govern as well.
+  // and for a governed page, one they govern as well.
   const mayPut = (id: string | null) =>
-    admin ||
-    (id === null
-      ? status === "draft"
-      : status === "draft"
-        ? roles?.has(id) === true
-        : roles?.get(id) === "lead");
+    admin || (id === null ? !governed : !governed ? roles?.has(id) === true : roles?.get(id) === "lead");
   const scopeEditable = fieldsEditable && (sectorId === null || mayPut(sectorId));
   const options = [
     ...listed.filter((sector) => sector.id === sectorId || mayPut(sector.id)),
@@ -172,17 +182,21 @@ export function GovernanceBar({
     confirming !== null &&
     (confirming.version !== page.version ||
       confirming.status !== status ||
+      confirming.officialVersion !== officialVersion ||
       confirming.kind !== kind ||
       confirming.sectorId !== sectorId);
-  // Kind and scope of a page that isn't a draft wait for the shared draft, as archiving and promoting do.
-  const held = unpublished && status !== "draft";
+  // Kind and scope of a governed page wait for the shared draft, as archiving and promoting do.
+  const held = unpublished && governed;
   /**
-   * Archiving, and any change to an official page or to an archived page's fields, is confirmed first; the rest
-   * is written at once. Either way over the version on screen when it was decided.
+   * Archiving, and any change to a page with an active official version or to an archived page's fields, is
+   * confirmed first; the rest is written at once. Either way over the version on screen when it was decided.
    */
   const write = (change: MetaWrite) => {
-    const asked = official || change.docStatus === "archived" || (status === "archived" && !change.docStatus);
-    setConfirming(asked ? { write: change, version: page.version, status, kind, sectorId } : null);
+    const asked =
+      activeOfficial || change.docStatus === "archived" || (status === "archived" && !change.docStatus);
+    setConfirming(
+      asked ? { write: change, version: page.version, status, officialVersion, kind, sectorId } : null,
+    );
     if (!asked) void onMeta(change, page.version);
   };
   const confirmText = ({ write: change, status: was }: Confirming) =>
@@ -224,19 +238,41 @@ export function GovernanceBar({
       editable &&
       (sectorId === null ? t("governance.onlyAdmins") : t("governance.onlyLeads")),
   ].filter((note): note is string => typeof note === "string");
-  const promote = status !== "official" && governs && editable;
-  const toDraft = governs && editable && status !== "draft";
+  const promote = !official && governs && editable;
+  const toDraft = governs && editable && governed;
   const archive = governs && editable && status !== "archived";
+  const displayState = inReview ? "in_review" : status;
+  const toDraftLabel = activeOfficial ? t("governance.removeOfficial") : t("governance.unarchive");
 
   return (
-    <section className="wiki-governance" aria-label={t("governance.label")} data-status={status}>
+    <section className="wiki-governance" aria-label={t("governance.label")} data-status={displayState}>
       <Group label={t("governance.label")}>
         <Row
           kind="property"
           title={t("governance.state")}
           value={
-            <span className="wiki-governance__status" data-status={status} role="note">
-              {t(`governance.status.${status}`)}
+            <span className="wiki-governance__status" data-status={displayState} role="note">
+              {official ? (
+                t("governance.status.officialVersion", { version: page.version })
+              ) : inReview && officialVersion !== null ? (
+                <>
+                  {t("governance.status.inReview")}
+                  {" · "}
+                  {onOpenOfficialVersion ? (
+                    <button
+                      type="button"
+                      className="wiki-about__missing"
+                      onClick={() => onOpenOfficialVersion(officialVersion)}
+                    >
+                      {t("governance.officialLink", { version: officialVersion })}
+                    </button>
+                  ) : (
+                    t("governance.officialLink", { version: officialVersion })
+                  )}
+                </>
+              ) : (
+                t(`governance.status.${status}`)
+              )}
             </span>
           }
         />
@@ -310,7 +346,7 @@ export function GovernanceBar({
             )}
             {toDraft && (
               <Button variant="quiet" disabled={busy} onClick={() => write({ docStatus: "draft" })}>
-                {t("governance.toDraft")}
+                {toDraftLabel}
               </Button>
             )}
             {promote && (
@@ -341,7 +377,7 @@ export function GovernanceBar({
           confirming?.write.docStatus === "archived"
             ? t("governance.archive")
             : confirming?.write.docStatus === "draft"
-              ? t("governance.toDraft")
+              ? toDraftLabel
               : t("governance.confirm.change")
         }
         cancelLabel={common("action.cancel")}

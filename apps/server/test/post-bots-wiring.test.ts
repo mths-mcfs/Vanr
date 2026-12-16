@@ -182,6 +182,7 @@ for (const target of TARGETS) {
           updatedBy: { type: "person", id: owner.user.id },
           docKind: "policy",
           docStatus: "official",
+          officialVersion: 1,
         });
         const { row: item } = await enqueueDecision(
           server.deps.db,

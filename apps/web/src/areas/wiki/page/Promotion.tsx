@@ -142,6 +142,15 @@ export function PromotionView({
     try {
       // Cancelling writes nothing; anything else makes the checked version official over the shared draft.
       if (how !== "cancel") await confirmPublished(report.version);
+      const expect =
+        how === "cancel"
+          ? undefined
+          : {
+              officialSnapshot: report.officialSnapshot,
+              brokenLinks: report.brokenLinks,
+              contradictionSlugs: report.contradictions.map((c) => c.page.slug).sort(),
+              uncheckedNeighbors: report.uncheckedNeighbors,
+            };
       const outcome: WikiPromotionOutcome = await api.promoteWikiPage({
         workspaceId,
         pageId: page.slug,
@@ -150,6 +159,7 @@ export function PromotionView({
           ...(how === "plain" ? {} : { resolution: how }),
           ...(how === "override" && { reason: reason.trim() }),
           ...(how === "propose" && { proposals }),
+          ...(expect !== undefined && { expect }),
         },
       });
       switch (outcome.outcome) {
@@ -224,9 +234,16 @@ export function PromotionView({
         ) : (
           <>
             <p className="wiki-promotion__lead">
-              {t("promotion.checked", { version: report.version, count: report.neighbors.length })}
+              {t(report.testModel ? "promotion.checkedSimulated" : "promotion.checked", {
+                version: report.version,
+                count: report.neighbors.length,
+              })}
             </p>
-            {report.testModel && <Callout tone="info">{t("promotion.testModel")}</Callout>}
+            {report.testModel && blocked && (
+              <Callout tone="warning" title={t("promotion.simulatedTitle")}>
+                {t("promotion.simulatedBlockedBody")}
+              </Callout>
+            )}
             {report.outOfBudget && <Callout tone="warning">{t("promotion.outOfBudget")}</Callout>}
             {stale && (
               <Callout
@@ -250,9 +267,15 @@ export function PromotionView({
             <Approved workspaceId={workspaceId} document={report.document} />
             <Findings workspaceId={workspaceId} report={report} />
             {!blocked ? (
-              <Callout tone="success" title={t("promotion.clear")}>
-                {t("promotion.clearBody")}
-              </Callout>
+              report.testModel ? (
+                <Callout tone="warning" title={t("promotion.simulatedTitle")}>
+                  {t("promotion.simulatedBody")}
+                </Callout>
+              ) : (
+                <Callout tone="success" title={t("promotion.clear")}>
+                  {t("promotion.clearBody")}
+                </Callout>
+              )
             ) : (
               <section className="wiki-promotion__resolve" aria-label={t("promotion.resolve")}>
                 <h3 className="wiki-promotion__subhead">{t("promotion.resolve")}</h3>
@@ -387,7 +410,7 @@ export function PromotionView({
                 loading={sending}
                 onClick={() => void promote("plain")}
               >
-                {t("promotion.confirm")}
+                {t(report.testModel ? "promotion.confirmSimulated" : "promotion.confirm")}
               </Button>
             )}
             {blocked && resolution === "cancel" && (

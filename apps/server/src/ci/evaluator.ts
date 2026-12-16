@@ -39,7 +39,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { canonicalJson, type RunRisk } from "@vanr/engine/effects";
 import type { PropDef } from "@vanr/engine/props";
-import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { precedentPort } from "../agent-memory";
 import { tableIn } from "../bases/core";
 import { aggregateRows } from "../bases/query";
@@ -60,6 +60,15 @@ import {
   runBusinessCISemanticReview,
 } from "../runtime/reviewer";
 import { sectorBudget } from "../sectors";
+import {
+  hasActiveOfficialSql,
+  officialColumns,
+  officialDocKindIs,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorIn,
+  parsePolicySpec,
+} from "../wiki";
 import { canReadPage, viewerOfActor } from "../wiki-access";
 
 const { knowledgePages, sectors, dbDatabases, sectorGrants } = schema;
@@ -550,24 +559,23 @@ export function sectorsIn(db: Db): BusinessCIPorts["sectorsIn"] {
  */
 export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
   return async ({ workspaceId, sectorIds, actor, actingFor }) => {
-    const scope = sectorIds.length
-      ? or(isNull(knowledgePages.sectorId), inArray(knowledgePages.sectorId, [...sectorIds]))
-      : isNull(knowledgePages.sectorId);
+    const scope = officialSectorIn(sectorIds);
     const rows = await db
       .select({
         id: knowledgePages.id,
-        sectorId: knowledgePages.sectorId,
-        title: knowledgePages.title,
-        body: knowledgePages.body,
-        spec: knowledgePages.policySpec,
+        sectorId: officialColumns.sectorId,
+        title: officialColumns.title,
+        body: officialColumns.body,
+        spec: officialColumns.policySpec,
         access: knowledgePages.access,
       })
       .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
       .where(
         and(
           eq(knowledgePages.workspaceId, workspaceId),
-          eq(knowledgePages.docKind, "policy"),
-          eq(knowledgePages.docStatus, "official"),
+          hasActiveOfficialSql(),
+          officialDocKindIs("policy"),
           isNull(knowledgePages.deletedAt),
           scope,
         ),
@@ -581,7 +589,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
     for (const { access, ...r } of rows)
       out.push({
         ...r,
-        spec: r.spec ?? null,
+        spec: parsePolicySpec(r.spec),
         readable: await canReadPage(db, viewer, { workspaceId, access }),
         restricted: access !== null,
       });

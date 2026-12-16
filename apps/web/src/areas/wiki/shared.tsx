@@ -161,6 +161,8 @@ export function versionNote(note: string, t: Translate): string {
   }
   if (note === "meta") return t("note.meta");
   if (note === "import" || note === "wiki import") return t("note.import");
+  if (note === "promoted") return t("note.promoted");
+  if (note === "promoted with an exception") return t("note.promotedException");
   const template = /^applied template "(.*)"$/s.exec(note);
   if (template) return t("note.template", { title: template[1] ?? "" });
   return note;
