@@ -37,6 +37,7 @@ import { log } from "./logger";
 import { postMessage } from "./messages";
 import { readableRuns } from "./run-access";
 import { requireCanTalk } from "./runners/plans";
+import { canDelegateToAgent } from "./work-access";
 
 const { boardColumns, budgetCounters, channels, issueSessions, issues, messageDispatches, runs, runEvents } =
   schema;
@@ -197,7 +198,18 @@ async function openLocked(
   const closedMeanwhile =
     before.columnId !== plan.input.issue.columnId && isClosed(stages.get(before.columnId));
   if (isClosed(stages.get(saved.columnId)) || closedMeanwhile) throw closedIssue();
-  await requireInScope(tx, saved, by?.userId ?? null, agent.id);
+  if (trigger === "mention") {
+    const reader = {
+      workspaceId: saved.workspaceId,
+      agentId: agent.id,
+      ...(by ? { userId: by.userId } : {}),
+    };
+    if (!(await seesIssue(tx, saved, reader))) {
+      throw forbidden("The agent or you aren't in this issue's scope");
+    }
+  } else {
+    await requireInScope(tx, saved, by?.userId ?? null, agent.id);
+  }
   const mine = and(
     eq(issueSessions.issueId, saved.id),
     eq(issueSessions.agentId, agent.id),
@@ -464,13 +476,12 @@ export async function endSessionsIfUndelegated(deps: AppDeps, issue: IssueRow) {
  */
 export async function requireInScope(
   db: Db,
-  issue: Pick<IssueRow, "workspaceId" | "channelId">,
+  issue: Pick<IssueRow, "workspaceId" | "channelId"> & { projectId?: string | null },
   userId: string | null,
   agentId: string,
 ): Promise<void> {
-  const reader = { workspaceId: issue.workspaceId, agentId, ...(userId ? { userId } : {}) };
-  if (!(await seesIssue(db, issue, reader)))
-    throw forbidden("The agent or you aren't in this issue's channel");
+  if (!(await canDelegateToAgent(db, issue, agentId, userId)))
+    throw forbidden("The agent or you aren't in this issue's scope");
 }
 
 /**

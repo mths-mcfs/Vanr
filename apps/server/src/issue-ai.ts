@@ -24,6 +24,7 @@ import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
+import { canDelegateToAgent } from "./work-access";
 
 const { messages, members, users, agents } = schema;
 
@@ -419,10 +420,14 @@ export async function suggestTriage(
     .from(members)
     .innerJoin(users, eq(users.id, members.userId))
     .where(eq(members.workspaceId, me.workspaceId));
-  const team = await db
+  const activeAgents = await db
     .select({ id: agents.id, name: agents.name, role: agents.role })
     .from(agents)
     .where(and(eq(agents.workspaceId, me.workspaceId), isNull(agents.archivedAt)));
+  const team: typeof activeAgents = [];
+  for (const a of activeAgents) {
+    if (await canDelegateToAgent(db, issue, a.id, me.userId)) team.push(a);
+  }
   const cols = await columnsForBoard(db, me.workspaceId, issue.projectId);
   // The labels in use, the most used first (up to 100), from the issues read by everyone who reads this one (the
   // workspace's, the public channels'/workspace projects', and its own channel/project): the suggestion is saved

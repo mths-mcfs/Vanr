@@ -913,15 +913,19 @@ describe("an issue of a private channel and its sessions", () => {
         })
         .returning();
       if (!privCol) throw new Error("missing private column");
-      await db.insert(schema.issues).values({
-        workspaceId,
-        projectId: privProjectId,
-        id: newId("iss"),
-        columnId: privCol.id,
-        number: 2,
-        title: "Secret card",
-        createdBy: { type: "person", id: ana.user.id },
-      });
+      const [privIssue] = await db
+        .insert(schema.issues)
+        .values({
+          workspaceId,
+          projectId: privProjectId,
+          id: newId("iss"),
+          columnId: privCol.id,
+          number: 2,
+          title: "Secret card",
+          createdBy: { type: "person", id: ana.user.id },
+        })
+        .returning();
+      if (!privIssue) throw new Error("missing private issue");
 
       // S1: list_issues (both list and by-number) resolves the project column stage instead of undefined.
       const listed = (await runTool("list_issues", {})).content;
@@ -941,6 +945,47 @@ describe("an issue of a private channel and its sessions", () => {
       expect(reloaded.columnId).toBe(projTodo.id);
       expect((await runTool("list_issues", { number: 1 })).content).toContain("#1 Project card · todo");
       expect((await runTool("update_issue", { number: 2, status: "todo" })).content).toBe("Issue not found");
+
+      // D4: sector project allows agent delegation; only delegated tasks are visible until delegate=null.
+      const secId = newId("sec");
+      const pid = newId("prj");
+      await db.insert(schema.sectors).values({ workspaceId, id: secId, name: "Ops", slug: `ops-${n}` });
+      await db
+        .insert(schema.projects)
+        .values({ workspaceId, id: pid, name: "Ops", visibility: "sector", sectorId: secId });
+      const base = { workspaceId, projectId: pid };
+      const [secDoing, secTodo] = await db
+        .insert(schema.boardColumns)
+        .values([
+          { ...base, id: newId("col"), name: "Doing", stage: "in_progress", position: 0 },
+          { ...base, id: newId("col"), name: "Todo", stage: "todo", position: 1 },
+        ])
+        .returning();
+      if (!secDoing || !secTodo) throw new Error("missing sector columns");
+      const createdBy = { type: "person" as const, id: ana.user.id };
+      const [secDel] = await db
+        .insert(schema.issues)
+        .values([
+          { ...base, id: newId("iss"), columnId: secDoing.id, number: 3, title: "Sec del", createdBy },
+          { ...base, id: newId("iss"), columnId: secDoing.id, number: 4, title: "Sec hid", createdBy },
+        ])
+        .returning();
+      if (!secDel) throw new Error("missing sector issue");
+      await api(ana).ask(secDel.id, agent.id);
+      const t = (tool: string, args: Record<string, unknown>) => runTool(tool, args).then((r) => r.content);
+      expect(await t("list_issues", { number: 3 })).toContain("#3 Sec del · in_progress");
+      expect(await t("list_issues", { number: 4 })).toBe("Issue not found");
+      expect(await t("update_issue", { number: 3, status: "todo" })).toBe("Updated issue #3.");
+      expect((await api(ana).get(3)).columnId).toBe(secTodo.id);
+      await api(ana).update(secDel.id, { delegate: null });
+      expect(await t("list_issues", { number: 3 })).toBe("Issue not found");
+      // D4: private project rejects agent delegation with 403.
+      const deny = (m: string, p: string, b: unknown) =>
+        failed(call(ana, workspaceId, m, p, b)).then((r) => r.status);
+      expect(
+        await deny("PATCH", `/issues/${privIssue.id}`, { delegate: { type: "agent", id: agent.id } }),
+      ).toBe(403);
+      expect(await deny("POST", `/issues/${privIssue.id}/ask-agent`, { agentId: agent.id })).toBe(403);
     },
     SERVER_TEST_MS,
   );

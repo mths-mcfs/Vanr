@@ -11,6 +11,10 @@
 // - `private` project: only workspace admins or `project_members` (`viewer` read-only, `editor` task writes and
 //   delegation, `manager` full project capabilities).
 //
+// - Agents: editor access on `workspace` projects; on `sector` projects (with non-null `sectorId`), eligible
+//   for delegation by an authorized member (`canDelegateToAgent`) and able to view/edit only tasks currently
+//   delegated to them; blocked on `private` projects and null-sector `sector` projects.
+//
 // Both SQL (`visibleProjectsSql`, `visibleIssuesSql`) and JS (`resolveProjectAccess`, `seesIssue`) resolve
 // workspace roles from `members` so callers without `viewer.role` (such as `routes/issue-fields` and
 // `mcp-server`) get identical results. Invisible resources always answer 404; forbidden actions on visible
@@ -185,15 +189,45 @@ export function visibleProjectsSql(viewer: WorkViewer): SQL {
   return and(...parts) as SQL;
 }
 
+/** Whether a project allows delegating tasks to an agent (`workspace`, or `sector` with a live `sectorId`). */
+export function projectAllowsAgentDelegation(project: Pick<ProjectRow, "visibility" | "sectorId">): boolean {
+  if (project.visibility === "workspace") return true;
+  if (project.visibility === "sector") return project.sectorId !== null;
+  return false;
+}
+
+function isIssueDelegatedToAgent(issue: { delegate?: WorkIssueRow["delegate"] }, agentId: string): boolean {
+  return issue.delegate?.type === "agent" && issue.delegate.id === agentId;
+}
+
 /** SQL predicate on `issues`: requires matching workspace, visible project (if any), and visible channel (if any). */
 export function visibleIssuesSql(viewer: WorkViewer): SQL {
   const parts: SQL[] = [eq(issues.workspaceId, viewer.workspaceId)];
   if (viewer.userId) {
     parts.push(isWorkspaceMemberSql(viewer.workspaceId, viewer.userId));
   }
+  const projectParts: SQL[] = [eq(projects.workspaceId, viewer.workspaceId)];
+  if (viewer.userId) {
+    projectParts.push(visibleProjectsSql({ workspaceId: viewer.workspaceId, userId: viewer.userId }));
+  }
+  if (viewer.agentId) {
+    projectParts.push(sql`(
+      ${projects.visibility} = 'workspace'
+      or (
+        ${projects.visibility} = 'sector'
+        and ${projects.sectorId} is not null
+        and ${issues.delegate}->>'type' = 'agent'
+        and ${issues.delegate}->>'id' = ${viewer.agentId}
+      )
+    )`);
+  } else if (!viewer.userId) {
+    projectParts.push(eq(projects.visibility, "workspace"));
+  }
   parts.push(
-    sql`(${issues.projectId} is null or ${issues.projectId} in (
-      select ${projects.id} from ${projects} where ${visibleProjectsSql(viewer)}
+    sql`(${issues.projectId} is null or exists (
+      select 1 from ${projects}
+      where ${projects.id} = ${issues.projectId}
+        and ${and(...projectParts)}
     ))`,
   );
   const channelReads: SQL[] = [];
@@ -354,16 +388,82 @@ async function seesIssueChannel(
   return true;
 }
 
+/** Single delegation-eligibility boundary: `workspace` or live `sector` (`sectorId !== null`) + channel/member checks. */
+export async function canDelegateToAgent(
+  db: Db,
+  scope: { workspaceId: string; projectId?: string | null; channelId: string | null },
+  agentId: string,
+  userId?: string | null,
+): Promise<boolean> {
+  if (scope.projectId) {
+    const [project] = await db
+      .select()
+      .from(projects)
+      .where(and(eq(projects.workspaceId, scope.workspaceId), eq(projects.id, scope.projectId)));
+    if (!project || !projectAllowsAgentDelegation(project)) return false;
+    if (userId) {
+      const access = await resolveProjectAccess(db, { workspaceId: scope.workspaceId, userId }, project);
+      if (!access.canDelegate) return false;
+    }
+  } else if (userId && !(await workspaceMemberOf(db, scope.workspaceId, userId))) {
+    return false;
+  }
+  return seesIssueChannel(db, scope.workspaceId, scope.channelId, {
+    workspaceId: scope.workspaceId,
+    agentId,
+    ...(userId ? { userId } : {}),
+  });
+}
+
+async function resolveIssueProjectAccess(
+  db: Db,
+  viewer: WorkViewer,
+  issue: Pick<WorkIssueRow, "workspaceId"> & {
+    projectId?: string | null;
+    delegate?: WorkIssueRow["delegate"];
+  },
+): Promise<ProjectAccess | null> {
+  if (!issue.projectId) return null;
+  const [project] = await db
+    .select()
+    .from(projects)
+    .where(and(eq(projects.workspaceId, viewer.workspaceId), eq(projects.id, issue.projectId)));
+  if (!project) return null;
+  if (!viewer.agentId) return resolveProjectAccess(db, viewer, project);
+  const agentAllowed =
+    project.visibility === "workspace" ||
+    (project.visibility === "sector" &&
+      project.sectorId !== null &&
+      isIssueDelegatedToAgent(issue, viewer.agentId));
+  if (!agentAllowed) return noAccess(project);
+  if (!viewer.userId) return editorAccess(project);
+  const person = await resolveProjectAccess(
+    db,
+    { workspaceId: viewer.workspaceId, userId: viewer.userId },
+    project,
+  );
+  if (!person.canView) return noAccess(project);
+  return {
+    ...editorAccess(project),
+    canCreateTask: person.canCreateTask,
+    canEditTask: person.canEditTask,
+    canDelegate: person.canDelegate,
+  };
+}
+
 /** JS parity with `visibleIssuesSql`: workspace + project (when set) + channel (when set), for person and agent. */
 export async function seesIssue(
   db: Db,
-  issue: Pick<WorkIssueRow, "workspaceId" | "channelId"> & { projectId?: string | null },
+  issue: Pick<WorkIssueRow, "workspaceId" | "channelId"> & {
+    projectId?: string | null;
+    delegate?: WorkIssueRow["delegate"];
+  },
   viewer: WorkViewer,
 ): Promise<boolean> {
   if (issue.workspaceId !== viewer.workspaceId) return false;
   if (viewer.userId && !(await workspaceMemberOf(db, viewer.workspaceId, viewer.userId))) return false;
   if (issue.projectId) {
-    const access = await projectAccess(db, viewer, issue.projectId);
+    const access = await resolveIssueProjectAccess(db, viewer, issue);
     if (!access?.canView) return false;
   }
   return seesIssueChannel(db, issue.workspaceId, issue.channelId, viewer);
@@ -399,7 +499,7 @@ export async function requireTaskAccess(
   if (!issue) throw notFound("Issue not found");
   const member = viewer.userId ? await workspaceMemberOf(db, viewer.workspaceId, viewer.userId) : null;
   if (viewer.userId && !member) throw notFound("Issue not found");
-  const project = issue.projectId ? await projectAccess(db, viewer, issue.projectId) : null;
+  const project = issue.projectId ? await resolveIssueProjectAccess(db, viewer, issue) : null;
   if (issue.projectId && !project?.canView) throw notFound("Issue not found");
   if (!(await seesIssueChannel(db, issue.workspaceId, issue.channelId, viewer))) {
     throw notFound("Issue not found");

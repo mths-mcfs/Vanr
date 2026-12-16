@@ -596,98 +596,117 @@ describe("triage with a suggestion and its reason", () => {
   );
 
   test(
-    "project issue triage uses the project's own columns, accepts via PATCH 200, and hides private-project labels",
+    "project issue triage respects D4 agent eligibility and project columns across private, sector and workspace",
     async () => {
       const { workspaceId, ana, beto, lia, api } = await team();
       const { db } = server.deps;
       const wsIssue = await api(beto).create({ title: "Workspace task" });
-      const projectId = newId("prj");
+      const sectorId = newId("sec");
       await db
-        .insert(schema.projects)
-        .values({ workspaceId, id: projectId, name: "Launch", visibility: "workspace" });
-      const projCols = await db
-        .insert(schema.boardColumns)
-        .values([
-          { workspaceId, projectId, id: newId("col"), name: "Doing", stage: "in_progress", position: 0 },
-          { workspaceId, projectId, id: newId("col"), name: "Queued", stage: "todo", position: 1 },
-        ])
-        .returning();
-      const projDoing = projCols.find((c) => c.stage === "in_progress");
-      const projTodo = projCols.find((c) => c.stage === "todo");
-      if (!projDoing || !projTodo) throw new Error("missing project columns");
+        .insert(schema.sectors)
+        .values({ workspaceId, id: sectorId, name: "LaunchSec", slug: `sec-${n}` });
 
-      const projIssueId = newId("iss");
-      await db.insert(schema.issues).values({
-        workspaceId,
-        projectId,
-        id: projIssueId,
-        columnId: projDoing.id,
-        number: wsIssue.number + 1,
-        title: "Project launch card",
-        createdBy: { type: "person", id: ana.user.id },
-      });
-
-      const privProjectId = newId("prj");
-      await db
-        .insert(schema.projects)
-        .values({ workspaceId, id: privProjectId, name: "Vault", visibility: "private" });
-      const [privCol] = await db
-        .insert(schema.boardColumns)
-        .values({
+      const cases: {
+        visibility: "private" | "sector" | "workspace";
+        sectorId: string | null;
+        allowsAgent: boolean;
+      }[] = [
+        { visibility: "private", sectorId: null, allowsAgent: false },
+        { visibility: "sector", sectorId: null, allowsAgent: false },
+        { visibility: "sector", sectorId, allowsAgent: true },
+        { visibility: "workspace", sectorId: null, allowsAgent: true },
+      ];
+      let seq = wsIssue.number;
+      const seeded = [];
+      for (const spec of cases) {
+        const projectId = newId("prj");
+        await db.insert(schema.projects).values({
           workspaceId,
-          projectId: privProjectId,
-          id: newId("col"),
-          name: "Todo",
-          stage: "todo",
-          position: 0,
-        })
-        .returning();
-      if (!privCol) throw new Error("missing private column");
-      await db.insert(schema.issues).values({
-        workspaceId,
-        projectId: privProjectId,
-        id: newId("iss"),
-        columnId: privCol.id,
-        number: wsIssue.number + 2,
-        title: "Secret project card",
-        labels: ["siriema-only"],
-        createdBy: { type: "person", id: ana.user.id },
-      });
+          id: projectId,
+          name: `${spec.visibility}-${spec.sectorId ? "live" : "null"}`,
+          visibility: spec.visibility,
+          sectorId: spec.sectorId,
+          createdBy: ana.user.id,
+        });
+        const cols = await db
+          .insert(schema.boardColumns)
+          .values([
+            { workspaceId, projectId, id: newId("col"), name: "Doing", stage: "in_progress", position: 0 },
+            { workspaceId, projectId, id: newId("col"), name: "Queued", stage: "todo", position: 1 },
+          ])
+          .returning();
+        const doing = cols.find((c) => c.stage === "in_progress");
+        const todo = cols.find((c) => c.stage === "todo");
+        if (!doing || !todo) throw new Error("missing project columns");
+        const issueId = newId("iss");
+        await db.insert(schema.issues).values({
+          workspaceId,
+          projectId,
+          id: issueId,
+          columnId: doing.id,
+          number: ++seq,
+          title: `Card ${spec.visibility}`,
+          labels: spec.visibility === "private" ? ["siriema-only"] : [],
+          createdBy: { type: "person", id: ana.user.id },
+        });
+        seeded.push({ ...spec, issueId, doing, todo });
+      }
 
       const origComplete = server.deps.runtime.complete;
       const prompts: string[] = [];
       server.deps.runtime.complete = async (req) => {
         prompts.push(req.prompt);
         const colLine = req.prompt.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
+        const agentLine = req.prompt.split("\n").find((l) => l.startsWith("Agents:")) ?? "";
         const todoId = colLine.match(/(col_\w+) \(todo/)?.[1];
+        const offeredAgent = agentLine.match(/(agt_\w+)/)?.[1];
+        // Even when no agent is offered (private / null sector), return `lia` to prove cleanTriage strips it.
         return {
           ok: true,
           text: JSON.stringify({
-            triage: { ...(todoId ? { columnId: todoId } : {}), reason: "Move to todo" },
+            triage: {
+              ...(todoId ? { columnId: todoId } : {}),
+              delegate: offeredAgent ?? lia,
+              reason: "Triage",
+            },
           }),
           runId: newId("run"),
         };
       };
       try {
-        const triaged = await ok<Issue>(api(ana).triage(projIssueId, lia));
-        const projColsLine = prompts[0]?.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
-        expect(projColsLine).toContain(projTodo.id);
-        expect(projColsLine).toContain(projDoing.id);
-        expect(projColsLine).not.toContain(wsIssue.columnId);
-        expect(triaged.triage?.suggestion.columnId).toBe(projTodo.id);
+        for (const [idx, item] of seeded.entries()) {
+          const triaged = await ok<Issue>(api(ana).triage(item.issueId, lia));
+          const prompt = prompts[idx] ?? "";
+          const colsLine = prompt.split("\n").find((l) => l.startsWith("Columns:")) ?? "";
+          const agentsLine = prompt.split("\n").find((l) => l.startsWith("Agents:")) ?? "";
+          expect(colsLine).toContain(item.todo.id);
+          expect(colsLine).toContain(item.doing.id);
+          expect(colsLine).not.toContain(wsIssue.columnId);
+          expect(triaged.triage?.suggestion.columnId).toBe(item.todo.id);
+          if (item.allowsAgent) {
+            expect(agentsLine).toContain(lia);
+            expect(triaged.triage?.suggestion.delegate).toBe(lia);
+          } else {
+            expect(agentsLine).toBe("Agents: (none)");
+            expect(triaged.triage?.suggestion.delegate).toBeUndefined();
+          }
 
-        const accepted = await ok<Issue>(
-          api(ana).update(projIssueId, {
+          // Applying the entire triage suggestion (as the web's triagePatch does) succeeds with 200 in every case.
+          const suggestion = triaged.triage?.suggestion;
+          const patch = {
             triage: "accepted",
-            columnId: triaged.triage?.suggestion.columnId,
-          }),
-        );
-        expect(accepted.status).toBe("todo");
-        expect(accepted.columnId).toBe(projTodo.id);
+            ...(suggestion?.columnId ? { columnId: suggestion.columnId } : {}),
+            ...(suggestion?.delegate ? { delegate: { type: "agent", id: suggestion.delegate } } : {}),
+          };
+          const accepted = await ok<Issue>(api(ana).update(item.issueId, patch));
+          expect(accepted.status).toBe("todo");
+          expect(accepted.columnId).toBe(item.todo.id);
+          expect(accepted.delegate).toEqual(item.allowsAgent ? { type: "agent", id: lia } : null);
+        }
 
         // Private project labels must not leak into a workspace issue's triage prompt.
         await ok<Issue>(api(beto).triage(wsIssue.id, lia));
-        expect(prompts[1]).not.toContain("siriema-only");
+        expect(prompts.at(-1)).not.toContain("siriema-only");
       } finally {
         server.deps.runtime.complete = origComplete;
       }

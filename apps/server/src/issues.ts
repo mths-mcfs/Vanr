@@ -14,17 +14,10 @@ import { log } from "./logger";
 import { notify } from "./notifications";
 import { domainEventData, fireRoutineEvent } from "./routines";
 import { reindex } from "./search-index";
-import {
-  issueAudience,
-  seesIssue,
-  visibleIssuesSql,
-  visibleProjectsSql,
-  type WorkViewer,
-} from "./work-access";
+import { issueAudience, seesIssue, visibleIssuesSql, type WorkViewer } from "./work-access";
 
 const {
   issues,
-  projects,
   boardColumns,
   issueTimeline,
   issueBlocks,
@@ -387,15 +380,7 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
     const extraCols = await db
       .select()
       .from(boardColumns)
-      .where(
-        and(
-          eq(boardColumns.workspaceId, workspaceId),
-          inArray(boardColumns.id, missingColIds),
-          sql`(${boardColumns.projectId} is null or ${boardColumns.projectId} in (
-            select ${projects.id} from ${projects} where ${visibleProjectsSql(viewer)}
-          ))`,
-        ),
-      );
+      .where(and(eq(boardColumns.workspaceId, workspaceId), inArray(boardColumns.id, missingColIds)));
     for (const c of extraCols) cols.set(c.id, c);
   }
   const debatesLinked = await db

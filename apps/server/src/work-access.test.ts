@@ -24,6 +24,7 @@ import { fireRoutineEvent, handleDomainEventForRoutines, registerFire, startRout
 import { dbAccess, reindex } from "./search-index";
 import type { RunningServer } from "./server";
 import {
+  canDelegateToAgent,
   issueAudience,
   projectAccess,
   projectAudienceUserIds,
@@ -213,6 +214,7 @@ async function seedIssueRow(opts: {
   columnId: string;
   createdBy?: Person;
   assignee?: Person | null;
+  delegate?: { type: "agent"; id: string } | null;
   dueDate?: string | null;
   archivedAt?: Date | null;
 }) {
@@ -230,6 +232,7 @@ async function seedIssueRow(opts: {
       channelId: opts.channelId ?? null,
       createdBy: person(opts.createdBy ?? ana),
       assignee: opts.assignee ? person(opts.assignee) : null,
+      delegate: opts.delegate ?? null,
       dueDate: opts.dueDate ?? null,
       archivedAt: opts.archivedAt ?? null,
     })
@@ -326,6 +329,12 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
           );
         }
       }
+      for (const p of [projSec, projSecNull, projPriv]) {
+        const opts = { title: `D_${p.project.name}`, projectId: p.project.id, columnId: p.todo.id };
+        seededIssues.push(await seedIssueRow({ ...opts, delegate: { type: "agent", id: botId } }));
+      }
+      const [secDel, secNullDel, privDel] = seededIssues.slice(-3);
+      if (!secDel || !secNullDel || !privDel) throw new Error("missing delegated issues");
       const foreignIssue = await seedIssueRow({
         ws: otherWorkspaceId,
         title: "Foreign",
@@ -448,6 +457,26 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
       expect(await projectAudienceUserIds(db, workspaceId, projWs.project)).toBe("workspace");
       const privAud = await projectAudienceUserIds(db, workspaceId, projPriv.project);
       expect(privAud).toEqual([admin.user.id, ana.user.id, caio.user.id, duda.user.id, owner.user.id].sort());
+
+      // 5. D4: delegation eligibility, delegated-only sector visibility, and immediate revocation.
+      const del = (p: typeof projWs, u: Person) =>
+        canDelegateToAgent(db, { workspaceId, projectId: p.project.id, channelId: null }, botId, u.user.id);
+      const see = (iss: typeof secDel, u?: Person) =>
+        seesIssue(db, iss, { workspaceId, agentId: botId, ...(u ? { userId: u.user.id } : {}) });
+      const secPlain = seededIssues.find((i) => i.projectId === projSec.project.id && !i.channelId);
+      if (!secPlain) throw new Error("missing undelegated sector issue");
+      const okDel = [del(projWs, bia), del(projSec, caio)];
+      const noDel = [del(projSec, bia), del(projSecNull, owner), del(projPriv, owner)];
+      expect(await Promise.all(okDel)).toEqual([true, true]);
+      expect(await Promise.all(noDel)).toEqual([false, false, false]);
+      const delVis = [see(secDel), see(secDel, ana), see(secDel, bia)];
+      const hidVis = [see(secPlain), see(secNullDel), see(privDel)];
+      expect(await Promise.all(delVis)).toEqual([true, true, false]);
+      expect(await Promise.all(hidVis)).toEqual([false, false, false]);
+      await db.update(issues).set({ delegate: null }).where(eq(issues.id, secDel.id));
+      expect(await see({ ...secDel, delegate: null })).toBe(false);
+      const revSql = and(eq(issues.id, secDel.id), visibleIssuesSql({ workspaceId, agentId: botId }));
+      expect(await db.select({ id: issues.id }).from(issues).where(revSql)).toEqual([]);
     },
     SERVER_TEST_MS,
   );
