@@ -14,8 +14,16 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
-import { notFound, param, readJson } from "../http";
-import { checkCriteria, draftSpec, requireIssueAiAgent, suggestTriage } from "../issue-ai";
+import { conflict, notFound, param, readJson } from "../http";
+import {
+  checkCriteria,
+  draftSpec,
+  type IssueAiScopeSnapshot,
+  readIssueAiScope,
+  requireIssueAiAgent,
+  sameIssueAiScope,
+  suggestTriage,
+} from "../issue-ai";
 import { type IssueRow, logEvent, publishIssue, toIssue } from "../issues";
 import { assertTaskAccess, requireTaskAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
@@ -52,8 +60,9 @@ const evidenceBody = z
 const agentBody = z.object({ agentId: id64 }).strict() satisfies z.ZodType<IssueAgentInput>;
 
 /** The issue in the path, checked for visibility (404) and edit permission (403). */
-const issueOf = async (c: Ctx, me: WorkspaceMember) =>
-  (await requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), "edit")).issue;
+const issueAccessOf = (c: Ctx, me: WorkspaceMember) =>
+  requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), "edit");
+const issueOf = async (c: Ctx, me: WorkspaceMember) => (await issueAccessOf(c, me)).issue;
 
 /**
  * Rewrites the criteria from the issue as it is now, locked, so an edit made while this request waited (on a file
@@ -91,14 +100,16 @@ class AiProjectLockRetryError extends Error {
 
 /**
  * Locks the task's project (`FOR SHARE`, when set) before the task row (`FOR UPDATE`), preserving the
- * canonical `projects -> issues` lock order, and revalidates both person edit access and D4 executor access
- * under lock before writing any AI result or timeline event (S15).
+ * canonical `projects -> issues` lock order, revalidates person edit access and D4 executor access, and
+ * verifies the live audience scope still matches `expectedScope` before writing any AI result or event
+ * (S15, S24, S25).
  */
 async function withLockedAiIssue<T>(
   deps: AppDeps,
   me: WorkspaceMember,
   row: Pick<IssueRow, "id" | "projectId">,
   agentId: string,
+  expectedScope: IssueAiScopeSnapshot,
   fn: (tx: Db, current: IssueRow) => Promise<T>,
 ): Promise<T> {
   let hintProjectId: string | null | undefined;
@@ -130,19 +141,28 @@ async function withLockedAiIssue<T>(
           throw new AiProjectLockRetryError(current.projectId);
         }
         const txDb = tx as unknown as Db;
-        await assertTaskAccess(txDb, { workspaceId: me.workspaceId, userId: me.userId }, current, "edit");
+        const projectAccess = await assertTaskAccess(
+          txDb,
+          { workspaceId: me.workspaceId, userId: me.userId },
+          current,
+          "edit",
+        );
         await requireIssueAiAgent(deps, me, current, agentId, txDb);
+        const liveScope = await readIssueAiScope(txDb, current, projectAccess?.project ?? null);
+        if (!sameIssueAiScope(liveScope, expectedScope)) {
+          throw conflict("version.stale", "This issue's scope changed while the AI action ran; try again");
+        }
         return fn(txDb, current);
       });
     } catch (err) {
-      if (err instanceof AiProjectLockRetryError && attempt < 4) {
+      if (err instanceof AiProjectLockRetryError) {
         hintProjectId = err.projectId;
         continue;
       }
       throw err;
     }
   }
-  throw notFound("Issue not found");
+  throw conflict("version.stale", "This issue changed concurrently; try again");
 }
 
 export function registerIssueAi(app: Hono<AppEnv>) {
@@ -186,16 +206,24 @@ export function registerIssueAi(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/issues/:issueId/criteria/check`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const { issue: row, project: initialProject } = await issueAccessOf(c, me);
     const { agentId } = await readJson(c, agentBody);
-    await requireIssueAiAgent(deps, me, row, agentId);
-    if (row.criteria.length === 0) return c.json(await toIssue(deps, me, row));
-    const checked = await checkCriteria(deps, me, row, agentId);
+    if (row.criteria.length === 0) {
+      await requireIssueAiAgent(deps, me, row, agentId);
+      return c.json(await toIssue(deps, me, row));
+    }
+    const { criteria: checked, scope } = await checkCriteria(
+      deps,
+      me,
+      row,
+      agentId,
+      initialProject?.project ?? null,
+    );
     const byId = new Map(checked.map((x) => [x.id, x]));
     const asAsked = new Map(row.criteria.map((x) => [x.id, JSON.stringify([x.text, x.evidence ?? []])]));
-    // Revalidate person and executor under canonical lock order (`projects FOR SHARE -> issues FOR UPDATE`)
-    // and write the criteria update + `criteria_checked` event atomically inside the same transaction (S15).
-    const saved = await withLockedAiIssue(deps, me, row, agentId, async (txDb, current) => {
+    // Revalidate person, executor, and scope under canonical lock order (`projects FOR SHARE -> issues FOR UPDATE`)
+    // and write the criteria update + `criteria_checked` event atomically inside the same transaction (S15, S24).
+    const saved = await withLockedAiIssue(deps, me, row, agentId, scope, async (txDb, current) => {
       let total = 0;
       let passed = 0;
       // A criterion edited while the model thought doesn't get the check of the old text.
@@ -232,10 +260,10 @@ export function registerIssueAi(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/issues/:issueId/triage`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const { issue: row, project: initialProject } = await issueAccessOf(c, me);
     const { agentId } = await readJson(c, agentBody);
-    const triage = await suggestTriage(deps, me, row, agentId);
-    const updated = await withLockedAiIssue(deps, me, row, agentId, async (txDb, current) => {
+    const { triage, scope } = await suggestTriage(deps, me, row, agentId, initialProject?.project ?? null);
+    const updated = await withLockedAiIssue(deps, me, row, agentId, scope, async (txDb, current) => {
       const [next] = await txDb
         .update(issues)
         .set({ triage, updatedAt: deps.now() })

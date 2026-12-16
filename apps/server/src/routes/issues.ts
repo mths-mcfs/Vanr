@@ -439,8 +439,10 @@ export function registerIssues(app: Hono<AppEnv>) {
       // that agent off too, or it would read as the delegate again.
       if (delegate === null && change.assignee === undefined && row.assignee?.type === "agent")
         change.assignee = null;
+      // S19: validate destination column auto-delegation for any PATCH without an explicit delegate that names
+      // `projectId` or `columnId`, even when `input.projectId === row.projectId` on the initial read.
       const expectedColumnAgentId =
-        asked === undefined && (projectChanged || input.columnId !== undefined)
+        asked === undefined && (input.projectId !== undefined || input.columnId !== undefined)
           ? (fromColumn?.id ?? null)
           : undefined;
       try {
@@ -469,11 +471,11 @@ export function registerIssues(app: Hono<AppEnv>) {
         if (delegate === null) await endSessionsIfUndelegated(deps, updated);
         return reply(c, me, updated);
       } catch (err) {
-        if (err instanceof ColumnAgentChangedError && attempt < 3) continue;
+        if (err instanceof ColumnAgentChangedError) continue;
         throw err;
       }
     }
-    throw conflict("issue.column_changed", "The destination column changed concurrently; try again");
+    throw conflict("version.stale", "The destination column changed concurrently; try again");
   });
 
   app.put(`${WORKSPACE}/issues/:issueId/criteria/:criterionId`, async (c) => {

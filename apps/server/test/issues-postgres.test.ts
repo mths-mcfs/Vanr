@@ -8,7 +8,7 @@
 // VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and expects
 // these tests to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
 // These run only in the CI postgres job.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
@@ -19,11 +19,12 @@ import type { AppDeps } from "../src/context";
 import { isUniqueViolation } from "../src/db-errors";
 import { HttpError } from "../src/http";
 import { addColumn, columnsOf, createIssue, setCriterion, updateIssue } from "../src/issues";
+import { log } from "../src/logger";
 import { applyConsolidation, normalizeItems } from "../src/memory-consolidation";
 import { approveReview, queueMemoryReview } from "../src/memory-reviews";
 import { createProject, updateProject } from "../src/projects";
 import { saveSkill } from "../src/routes/skills";
-import { reindex } from "../src/search-index";
+import { reindex, reindexMany } from "../src/search-index";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, gate, instrumented, outcome, sqlText, WAIT_MS } from "./lock-double";
@@ -61,6 +62,24 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   ...deps,
   db: instrumented(deps.db, hooks),
 });
+
+async function waitForLockOrDone(
+  admin: postgres.Sql,
+  pids: Set<number>,
+  isDone: () => boolean,
+  label: string,
+): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
+  while (!isDone()) {
+    for (const pid of pids) {
+      const rows = await admin<{ wait_event_type: string | null }[]>`
+        select wait_event_type from pg_stat_activity where pid = ${pid}`;
+      if (rows.some((r) => r.wait_event_type === "Lock")) return;
+    }
+    if (Date.now() > deadline) throw new Error(`${label} neither finished nor waited on a lock`);
+    await Bun.sleep(25);
+  }
+}
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at once on Postgres"), () => {
   test("a merge and a create review replacing its source finish without deadlock", async () => {
@@ -552,94 +571,199 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
       const by = { type: "person" as const, id: userId };
 
-      const waitForLockOrDone = async (pids: Set<number>, isDone: () => boolean, label: string) => {
-        const deadline = Date.now() + WAIT_MS;
-        while (!isDone()) {
-          const list = [...pids];
-          if (list.length > 0) {
-            const rows = await admin<{ wait_event_type: string | null }[]>`
-              select wait_event_type from pg_stat_activity where pid = any(${admin.array(list)}::int[])`;
-            if (rows.some((r) => r.wait_event_type === "Lock")) return;
-          }
-          if (Date.now() > deadline) throw new Error(`${label} neither finished nor waited on a lock`);
-          await Bun.sleep(25);
-        }
+      const trackReindex = (baseDeps: AppDeps, hooks: Parameters<typeof instrumented>[1]) => {
+        const txErrors: unknown[] = [];
+        let txCommitted = 0;
+        const wrappedDb = instrumented(baseDeps.db, hooks);
+        const dbProxy = new Proxy(wrappedDb, {
+          get(target, prop) {
+            if (prop !== "transaction") {
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            }
+            return (...args: Parameters<Db["transaction"]>) =>
+              target.transaction(...args).then(
+                (out) => {
+                  txCommitted += 1;
+                  return out;
+                },
+                (err) => {
+                  txErrors.push(err);
+                  throw err;
+                },
+              );
+          },
+        });
+        return {
+          deps: { ...baseDeps, db: dbProxy },
+          get txCommitted() {
+            return txCommitted;
+          },
+          txErrors,
+        };
       };
 
-      // Interleaving 1: updateProject holds projects FOR NO KEY UPDATE; concurrent reindex waits on projects FOR SHARE.
-      const { project: p1 } = await createProject(server.deps, me, {
-        name: "Reindex race 1",
-        visibility: "workspace",
-      });
-      const iss1 = await createIssue(server.deps, {
-        workspaceId,
-        projectId: p1.id,
-        title: "Secret alpha",
-        author: by,
-        viewer: me,
-      });
-      await reindex(server.deps, { kind: "issue", id: iss1.id });
-      const held1 = gate();
-      const release1 = gate();
-      const pending1: Promise<unknown>[] = [];
-      try {
-        const restricting = updateProject(
-          withDb(server.deps, {
-            pids: new Set(),
-            after: {
-              kind: "select",
-              match: 'from "projects"',
-              run: async () => {
-                held1.open();
-                await release1.opened;
-              },
-            },
-          }),
-          me,
-          p1.id,
-          { visibility: "private" },
-        );
-        pending1.push(restricting);
-        await held1.opened;
-        const pids = new Set<number>();
-        let done = false;
-        const reindexing = reindex(withDb(server.deps, { pids }), { kind: "issue", id: iss1.id }).finally(
-          () => {
-            done = true;
-          },
-        );
-        pending1.push(reindexing);
-        await waitForLockOrDone(pids, () => done, "reindex");
-        release1.open();
-        await Promise.all([restricting, reindexing]);
-        const chunks = await db
+      const chunksOfIssue = (issueId: string) =>
+        db
           .select()
           .from(schema.searchChunks)
-          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, iss1.id)));
-        expect(chunks).toHaveLength(0);
-      } finally {
-        release1.open();
-        await Promise.allSettled(pending1);
-      }
+          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, issueId)));
 
-      // Interleaving 2: reindex holds projects FOR SHARE then issues FOR SHARE; concurrent updateProject waits on projects.
-      const { project: p2 } = await createProject(server.deps, me, {
-        name: "Reindex race 2",
+      const { project: pubProj } = await createProject(server.deps, me, {
+        name: "Public batch sibling",
         visibility: "workspace",
       });
-      const iss2 = await createIssue(server.deps, {
-        workspaceId,
-        projectId: p2.id,
-        title: "Secret beta",
-        author: by,
-        viewer: me,
-      });
-      const held2 = gate();
-      const release2 = gate();
-      const pending2: Promise<unknown>[] = [];
+
+      const errSpy = spyOn(log, "error");
+      const warnSpy = spyOn(log, "warn");
       try {
-        const reindexing = reindex(
-          withDb(server.deps, {
+        // Interleaving 1a: updateProject holds projects FOR NO KEY UPDATE; concurrent single reindex waits on projects FOR SHARE.
+        const { project: p1 } = await createProject(server.deps, me, {
+          name: "Reindex race 1",
+          visibility: "workspace",
+        });
+        const iss1 = await createIssue(server.deps, {
+          workspaceId,
+          projectId: p1.id,
+          title: "Secret alpha",
+          author: by,
+          viewer: me,
+        });
+        await reindex(server.deps, { kind: "issue", id: iss1.id });
+        const held1 = gate();
+        const release1 = gate();
+        const pending1: Promise<unknown>[] = [];
+        try {
+          const restricting = updateProject(
+            withDb(server.deps, {
+              pids: new Set(),
+              after: {
+                kind: "select",
+                match: 'from "projects"',
+                run: async () => {
+                  held1.open();
+                  await release1.opened;
+                },
+              },
+            }),
+            me,
+            p1.id,
+            { visibility: "private" },
+          );
+          pending1.push(restricting);
+          await held1.opened;
+          const pids = new Set<number>();
+          let done = false;
+          const tracked1 = trackReindex(server.deps, { pids });
+          const reindexing = reindex(tracked1.deps, { kind: "issue", id: iss1.id }).finally(() => {
+            done = true;
+          });
+          pending1.push(reindexing);
+          await waitForLockOrDone(admin, pids, () => done, "reindex");
+          release1.open();
+          await Promise.all([restricting, reindexing]);
+          expect(tracked1.txErrors).toEqual([]);
+          expect(tracked1.txCommitted).toBe(1);
+          expect(await chunksOfIssue(iss1.id)).toHaveLength(0);
+        } finally {
+          release1.open();
+          await Promise.allSettled(pending1);
+        }
+
+        // Interleaving 1b: updateProject holds projects FOR NO KEY UPDATE; concurrent reindexMany with a public
+        // sibling waits on projects FOR SHARE and commits both cleanup (restricted) and indexing (public) without abort.
+        const { project: p1b } = await createProject(server.deps, me, {
+          name: "Reindex race 1b",
+          visibility: "workspace",
+        });
+        const iss1b = await createIssue(server.deps, {
+          workspaceId,
+          projectId: p1b.id,
+          title: "Secret alpha batch",
+          author: by,
+          viewer: me,
+        });
+        const pub1 = await createIssue(server.deps, {
+          workspaceId,
+          projectId: pubProj.id,
+          title: "Public batch sibling 1",
+          author: by,
+          viewer: me,
+        });
+        await db
+          .delete(schema.searchChunks)
+          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, pub1.id)));
+        expect(await chunksOfIssue(pub1.id)).toHaveLength(0);
+        const held1b = gate();
+        const release1b = gate();
+        const pending1b: Promise<unknown>[] = [];
+        try {
+          const restricting = updateProject(
+            withDb(server.deps, {
+              pids: new Set(),
+              after: {
+                kind: "select",
+                match: 'from "projects"',
+                run: async () => {
+                  held1b.open();
+                  await release1b.opened;
+                },
+              },
+            }),
+            me,
+            p1b.id,
+            { visibility: "private" },
+          );
+          pending1b.push(restricting);
+          await held1b.opened;
+          const pids = new Set<number>();
+          let done = false;
+          const tracked1b = trackReindex(server.deps, { pids });
+          const reindexing = reindexMany(tracked1b.deps, "issue", [iss1b.id, pub1.id]).finally(() => {
+            done = true;
+          });
+          pending1b.push(reindexing);
+          await waitForLockOrDone(admin, pids, () => done, "reindexMany");
+          release1b.open();
+          await Promise.all([restricting, reindexing]);
+          expect(tracked1b.txErrors).toEqual([]);
+          expect(tracked1b.txCommitted).toBe(1);
+          expect(await chunksOfIssue(iss1b.id)).toHaveLength(0);
+          expect((await chunksOfIssue(pub1.id)).length).toBeGreaterThan(0);
+        } finally {
+          release1b.open();
+          await Promise.allSettled(pending1b);
+        }
+
+        // Interleaving 2: reindexMany holds projects FOR SHARE then issues FOR SHARE; concurrent updateProject waits
+        // on projects FOR NO KEY UPDATE, then cleans up the restricted issue while the public sibling stays indexed.
+        const { project: p2 } = await createProject(server.deps, me, {
+          name: "Reindex race 2",
+          visibility: "workspace",
+        });
+        const iss2 = await createIssue(server.deps, {
+          workspaceId,
+          projectId: p2.id,
+          title: "Secret beta",
+          author: by,
+          viewer: me,
+        });
+        const pub2 = await createIssue(server.deps, {
+          workspaceId,
+          projectId: pubProj.id,
+          title: "Public batch sibling 2",
+          author: by,
+          viewer: me,
+        });
+        await db
+          .delete(schema.searchChunks)
+          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, pub2.id)));
+        expect(await chunksOfIssue(pub2.id)).toHaveLength(0);
+        const held2 = gate();
+        const release2 = gate();
+        const pending2: Promise<unknown>[] = [];
+        try {
+          const tracked2 = trackReindex(server.deps, {
             pids: new Set(),
             after: {
               kind: "select",
@@ -649,30 +773,35 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
                 await release2.opened;
               },
             },
-          }),
-          { kind: "issue", id: iss2.id },
-        );
-        pending2.push(reindexing);
-        await held2.opened;
-        const pids = new Set<number>();
-        let done = false;
-        const restricting = updateProject(withDb(server.deps, { pids }), me, p2.id, {
-          visibility: "private",
-        }).finally(() => {
-          done = true;
-        });
-        pending2.push(restricting);
-        await waitForLockOrDone(pids, () => done, "updateProject");
-        release2.open();
-        await Promise.all([reindexing, restricting]);
-        const chunks = await db
-          .select()
-          .from(schema.searchChunks)
-          .where(and(eq(schema.searchChunks.sourceKind, "issue"), eq(schema.searchChunks.sourceId, iss2.id)));
-        expect(chunks).toHaveLength(0);
+          });
+          const reindexing = reindexMany(tracked2.deps, "issue", [iss2.id, pub2.id]);
+          pending2.push(reindexing);
+          await held2.opened;
+          const pids = new Set<number>();
+          let done = false;
+          const restricting = updateProject(withDb(server.deps, { pids }), me, p2.id, {
+            visibility: "private",
+          }).finally(() => {
+            done = true;
+          });
+          pending2.push(restricting);
+          await waitForLockOrDone(admin, pids, () => done, "updateProject");
+          release2.open();
+          await Promise.all([reindexing, restricting]);
+          expect(tracked2.txErrors).toEqual([]);
+          expect(tracked2.txCommitted).toBe(1);
+          expect(await chunksOfIssue(iss2.id)).toHaveLength(0);
+          expect((await chunksOfIssue(pub2.id)).length).toBeGreaterThan(0);
+        } finally {
+          release2.open();
+          await Promise.allSettled(pending2);
+        }
+
+        expect(errSpy).toHaveBeenCalledTimes(0);
+        expect(warnSpy).toHaveBeenCalledTimes(0);
       } finally {
-        release2.open();
-        await Promise.allSettled(pending2);
+        errSpy.mockRestore();
+        warnSpy.mockRestore();
       }
     });
   }, 60_000);
@@ -697,19 +826,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         name: "Source workspace",
         visibility: "workspace",
       });
-      const waitForLockOrDone = async (pids: Set<number>, isDone: () => boolean, label: string) => {
-        const deadline = Date.now() + WAIT_MS;
-        while (!isDone()) {
-          const list = [...pids];
-          if (list.length > 0) {
-            const rows = await admin<{ wait_event_type: string | null }[]>`
-              select wait_event_type from pg_stat_activity where pid = any(${admin.array(list)}::int[])`;
-            if (rows.some((r) => r.wait_event_type === "Lock")) return;
-          }
-          if (Date.now() > deadline) throw new Error(`${label} neither finished nor waited on a lock`);
-          await Bun.sleep(25);
-        }
-      };
 
       // Order 1: updateProject commits private first while delegated transfer + delegated create wait on projects lock.
       const { project: dst1 } = await createProject(server.deps, me, {
@@ -792,8 +908,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
             createDone = true;
           });
         pending1.push(moving, creating);
-        await waitForLockOrDone(movePids, () => moveDone, "updateIssue");
-        await waitForLockOrDone(createPids, () => createDone, "createIssue");
+        await waitForLockOrDone(admin, movePids, () => moveDone, "updateIssue");
+        await waitForLockOrDone(admin, createPids, () => createDone, "createIssue");
         release1.open();
         const [, moved, createdStatus] = await Promise.all([restricting, moving, creating]);
         expect(createdStatus).toBe(403);
@@ -866,7 +982,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
           restrictDone = true;
         });
         pending2.push(restricting);
-        await waitForLockOrDone(restrictPids, () => restrictDone, "updateProject after transfer");
+        await waitForLockOrDone(admin, restrictPids, () => restrictDone, "updateProject after transfer");
         release2.open();
         await Promise.all([moving, restricting]);
         const [finalTask2] = await db.select().from(schema.issues).where(eq(schema.issues.id, task2.id));
@@ -923,7 +1039,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
           restrictDone = true;
         });
         pending3.push(restricting);
-        await waitForLockOrDone(restrictPids, () => restrictDone, "updateProject after create");
+        await waitForLockOrDone(admin, restrictPids, () => restrictDone, "updateProject after create");
         release3.open();
         const [created3] = await Promise.all([creating, restricting]);
         const [finalTask3] = await db.select().from(schema.issues).where(eq(schema.issues.id, created3.id));

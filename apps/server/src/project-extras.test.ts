@@ -1666,3 +1666,493 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
     }
   });
 });
+
+describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
+  test("S15: pausing consultable and moving the task to private yields 403 and zero runtime.complete calls for triage and criteria/check", async () => {
+    const origComplete = server.deps.runtime.complete;
+    const origDb = server.deps.db;
+
+    const pauseOnSecondConsultable = (onConsultable: () => Promise<void>) => {
+      let agentLookups = 0;
+      let triggered = false;
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "select") return typeof value === "function" ? value.bind(target) : value;
+          return (...args: unknown[]) =>
+            wrapQuery((value as (...a: unknown[]) => unknown).apply(target, args), async (query) => {
+              const sqlStr = query?.toSQL?.().sql ?? "";
+              if (sqlStr.includes('from "agents"') && sqlStr.includes('"agents"."id" =')) {
+                agentLookups += 1;
+                if (agentLookups === 2 && !triggered) {
+                  triggered = true;
+                  server.deps.db = origDb;
+                  await onConsultable();
+                }
+              }
+            });
+        },
+      });
+      return () => triggered;
+    };
+
+    // 1. Triage: task moves to private project during the final consultable lookup -> 403, 0 model calls.
+    const triageTask = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", { title: "Secret triage title S15", projectId: wsProj.project.id }),
+      ),
+    );
+    let modelCalls = 0;
+    server.deps.runtime.complete = async () => {
+      modelCalls += 1;
+      return {
+        ok: true,
+        text: JSON.stringify({ triage: { priority: "high", reason: "Must never run" } }),
+        runId: newId("run"),
+      };
+    };
+    const triageTriggered = pauseOnSecondConsultable(async () => {
+      const moveRes = await api(
+        ana,
+        `/issues/${triageTask.id}`,
+        jsonInit("PATCH", { projectId: privProj.project.id }),
+      );
+      expect(moveRes.status).toBe(200);
+    });
+    try {
+      const res = await api(ana, `/issues/${triageTask.id}/triage`, jsonInit("POST", { agentId }));
+      expect(res.status).toBe(403);
+      expect(triageTriggered()).toBe(true);
+      expect(modelCalls).toBe(0);
+      const [row] = await origDb.select().from(schema.issues).where(eq(schema.issues.id, triageTask.id));
+      expect(row?.triage).toBeNull();
+    } finally {
+      server.deps.db = origDb;
+      server.deps.runtime.complete = origComplete;
+    }
+
+    // 2. Criteria check: task moves to private project during the final consultable lookup -> 403, 0 model calls.
+    const critTask = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Secret criteria title S15",
+          projectId: wsProj.project.id,
+          criteria: ["Passes check"],
+        }),
+      ),
+    );
+    const critId = must(critTask.criteria[0], "criterion").id;
+    expect(
+      (
+        await api(
+          ana,
+          `/issues/${critTask.id}/criteria/${critId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "test", text: "all green" }] }),
+        )
+      ).status,
+    ).toBe(200);
+    modelCalls = 0;
+    server.deps.runtime.complete = async () => {
+      modelCalls += 1;
+      return {
+        ok: true,
+        text: JSON.stringify({ checks: [{ id: critId, passes: true, reason: "Must never run" }] }),
+        runId: newId("run"),
+      };
+    };
+    const critTriggered = pauseOnSecondConsultable(async () => {
+      const moveRes = await api(
+        ana,
+        `/issues/${critTask.id}`,
+        jsonInit("PATCH", { projectId: privProj.project.id }),
+      );
+      expect(moveRes.status).toBe(200);
+    });
+    try {
+      const res = await api(ana, `/issues/${critTask.id}/criteria/check`, jsonInit("POST", { agentId }));
+      expect(res.status).toBe(403);
+      expect(critTriggered()).toBe(true);
+      expect(modelCalls).toBe(0);
+      const [row] = await origDb.select().from(schema.issues).where(eq(schema.issues.id, critTask.id));
+      expect(row?.criteria[0]?.check).toBeUndefined();
+      const events = await origDb.select().from(issueTimeline).where(eq(issueTimeline.issueId, critTask.id));
+      expect(events.some((e) => e.event === "criteria_checked")).toBe(false);
+    } finally {
+      server.deps.db = origDb;
+      server.deps.runtime.complete = origComplete;
+    }
+  });
+
+  test("S16: patching only the human assignee on a legacy agent row already in sector or private never promotes delegate", async () => {
+    const secProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Sector S16 in-place", sectorId: activeSectorId, visibility: "sector" }),
+      ),
+    );
+
+    const secTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", { title: "Legacy in sector", projectId: secProj.project.id }),
+      ),
+    );
+    await server.deps.db
+      .update(schema.issues)
+      .set({ assignee: { type: "agent", id: agentId }, delegate: null })
+      .where(eq(schema.issues.id, secTask.id));
+
+    const privTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", { title: "Legacy in private", projectId: privProj.project.id }),
+      ),
+    );
+    await server.deps.db
+      .update(schema.issues)
+      .set({ assignee: { type: "agent", id: agentId }, delegate: null })
+      .where(eq(schema.issues.id, privTask.id));
+
+    expect(
+      (
+        await api(
+          owner,
+          `/issues/${secTask.id}`,
+          jsonInit("PATCH", { assignee: { type: "person", id: ana.user.id } }),
+        )
+      ).status,
+    ).toBe(200);
+    const [secAfter] = await server.deps.db
+      .select()
+      .from(schema.issues)
+      .where(eq(schema.issues.id, secTask.id));
+    expect(secAfter?.assignee).toEqual({ type: "person", id: ana.user.id });
+    expect(secAfter?.delegate).toBeNull();
+    expect(await seesIssue(server.deps.db, must(secAfter, "secAfter"), { workspaceId, agentId })).toBe(false);
+
+    expect(
+      (
+        await api(
+          owner,
+          `/issues/${privTask.id}`,
+          jsonInit("PATCH", { assignee: { type: "person", id: ana.user.id } }),
+        )
+      ).status,
+    ).toBe(200);
+    const [privAfter] = await server.deps.db
+      .select()
+      .from(schema.issues)
+      .where(eq(schema.issues.id, privTask.id));
+    expect(privAfter?.assignee).toEqual({ type: "person", id: ana.user.id });
+    expect(privAfter?.delegate).toBeNull();
+    expect(await seesIssue(server.deps.db, must(privAfter, "privAfter"), { workspaceId, agentId })).toBe(
+      false,
+    );
+  });
+
+  test("S19: PATCH { projectId: A } starting while already in A re-plans and opens column session after concurrent move to B", async () => {
+    const projA = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S19 Project A", visibility: "workspace" })),
+    );
+    const projB = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S19 Project B", visibility: "workspace" })),
+    );
+    const todoA = statusOf(projA.statuses, "todo");
+    expect(
+      (await api(owner, `/projects/${projA.project.id}/statuses/${todoA.id}`, jsonInit("PATCH", { agentId })))
+        .status,
+    ).toBe(200);
+
+    const task = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "Already in A", projectId: projA.project.id })),
+    );
+    expect(task.projectId).toBe(projA.project.id);
+    expect(task.delegate).toBeNull();
+
+    const origDb = server.deps.db;
+    let movedToB = false;
+    server.deps.db = new Proxy(origDb, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+        return async (fn: unknown, ...rest: unknown[]) => {
+          if (!movedToB && String(fn).includes("updateIssueTx")) {
+            movedToB = true;
+            server.deps.db = origDb;
+            const moveRes = await api(
+              owner,
+              `/issues/${task.id}`,
+              jsonInit("PATCH", { projectId: projB.project.id }),
+            );
+            expect(moveRes.status).toBe(200);
+          }
+          return (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+        };
+      },
+    });
+    try {
+      const res = await api(owner, `/issues/${task.id}`, jsonInit("PATCH", { projectId: projA.project.id }));
+      expect(res.status).toBe(200);
+      expect(movedToB).toBe(true);
+      const updated = await readJson<Issue>(res);
+      expect(updated.projectId).toBe(projA.project.id);
+      expect(updated.columnId).toBe(todoA.id);
+      expect(updated.delegate).toEqual({ type: "agent", id: agentId });
+      const sessions = await origDb.select().from(issueSessions).where(eq(issueSessions.issueId, task.id));
+      expect(sessions.some((s) => s.agentId === agentId && s.trigger === "column")).toBe(true);
+    } finally {
+      server.deps.db = origDb;
+    }
+  });
+
+  test("S24: transferring a sector task to workspace during runtime.complete discards triage and criteria results with 409", async () => {
+    const secProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        ana,
+        "/projects",
+        jsonInit("POST", { name: "Sector S24 leak guard", sectorId: activeSectorId, visibility: "sector" }),
+      ),
+    );
+    const secretLabel = "sector-exclusive-falcon";
+    const taskA = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Sector label source",
+          projectId: secProj.project.id,
+          labels: [secretLabel],
+        }),
+      ),
+    );
+    const taskB = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Sector triage target",
+          projectId: secProj.project.id,
+          delegate: { type: "agent", id: agentId },
+        }),
+      ),
+    );
+    const taskC = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Sector criteria target",
+          projectId: secProj.project.id,
+          delegate: { type: "agent", id: agentId },
+          criteria: ["Matches sector spec"],
+        }),
+      ),
+    );
+    const critCId = must(taskC.criteria[0], "criterion C").id;
+    expect(
+      (
+        await api(
+          ana,
+          `/issues/${taskC.id}/criteria/${critCId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "test", text: "sector proof" }] }),
+        )
+      ).status,
+    ).toBe(200);
+
+    // Bia is outside activeSectorId and cannot see Task A.
+    expect((await api(bia, `/issues/seq/${taskA.number}`)).status).toBe(404);
+
+    const origComplete = server.deps.runtime.complete;
+    let sawSecretLabelInPrompt = false;
+    server.deps.runtime.complete = async (req) => {
+      if (req.what?.startsWith("triage")) {
+        sawSecretLabelInPrompt = req.prompt.includes(secretLabel);
+        const moveRes = await api(
+          ana,
+          `/issues/${taskB.id}`,
+          jsonInit("PATCH", { projectId: wsProj.project.id }),
+        );
+        expect(moveRes.status).toBe(200);
+        return {
+          ok: true,
+          text: JSON.stringify({ triage: { labels: [secretLabel], reason: "Matched sector label" } }),
+          runId: newId("run"),
+        };
+      }
+      const moveRes = await api(
+        ana,
+        `/issues/${taskC.id}`,
+        jsonInit("PATCH", { projectId: wsProj.project.id }),
+      );
+      expect(moveRes.status).toBe(200);
+      return {
+        ok: true,
+        text: JSON.stringify({ checks: [{ id: critCId, passes: true, reason: "Saw sector screenshot" }] }),
+        runId: newId("run"),
+      };
+    };
+    try {
+      const triageRes = await api(ana, `/issues/${taskB.id}/triage`, jsonInit("POST", { agentId }));
+      expect(triageRes.status).toBe(409);
+      expect(await readJson(triageRes)).toMatchObject({ error: { code: "version.stale" } });
+      expect(sawSecretLabelInPrompt).toBe(true);
+
+      // Bia can now view Task B in wsProj, must see no leaked triage labels, and still gets 404 on Task A.
+      expect((await api(bia, `/issues/seq/${taskA.number}`)).status).toBe(404);
+      const biaTaskBRes = await api(bia, `/issues/seq/${taskB.number}`);
+      expect(biaTaskBRes.status).toBe(200);
+      const biaTaskB = await readJson<Issue>(biaTaskBRes);
+      expect(biaTaskB.triage).toBeNull();
+      expect(JSON.stringify(biaTaskB)).not.toContain(secretLabel);
+
+      const critRes = await api(ana, `/issues/${taskC.id}/criteria/check`, jsonInit("POST", { agentId }));
+      expect(critRes.status).toBe(409);
+      expect(await readJson(critRes)).toMatchObject({ error: { code: "version.stale" } });
+      const [rowC] = await server.deps.db.select().from(schema.issues).where(eq(schema.issues.id, taskC.id));
+      expect(rowC?.criteria[0]?.done).toBe(false);
+      expect(rowC?.criteria[0]?.check).toBeUndefined();
+      const eventsC = await server.deps.db
+        .select()
+        .from(issueTimeline)
+        .where(eq(issueTimeline.issueId, taskC.id));
+      expect(eventsC.some((e) => e.event === "criteria_checked")).toBe(false);
+    } finally {
+      server.deps.runtime.complete = origComplete;
+    }
+  });
+
+  test("S25: exhausting retry loops in PATCH /issues/:id and withLockedAiIssue returns 409 without writes or events", async () => {
+    const origDb = server.deps.db;
+    const origComplete = server.deps.runtime.complete;
+
+    // 1. Toggle destination column agent on all 4 attempts of PATCH /issues/:id -> 409 version.stale, no write/session.
+    const destProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S25 Column Race", visibility: "workspace" })),
+    );
+    const destTodo = statusOf(destProj.statuses, "todo");
+    const colTask = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "S25 column retry exhaustion" })),
+    );
+    let colToggles = 0;
+    const installColProxy = () => {
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+          return async (fn: unknown, ...rest: unknown[]) => {
+            if (String(fn).includes("updateIssueTx")) {
+              colToggles += 1;
+              const nextAgent = colToggles % 2 === 1 ? agentId : null;
+              server.deps.db = origDb;
+              const toggleRes = await api(
+                owner,
+                `/projects/${destProj.project.id}/statuses/${destTodo.id}`,
+                jsonInit("PATCH", { agentId: nextAgent }),
+              );
+              expect(toggleRes.status).toBe(200);
+              installColProxy();
+            }
+            return (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+          };
+        },
+      });
+    };
+    installColProxy();
+    try {
+      const res = await api(
+        owner,
+        `/issues/${colTask.id}`,
+        jsonInit("PATCH", { projectId: destProj.project.id }),
+      );
+      expect(res.status).toBe(409);
+      expect(await readJson(res)).toMatchObject({ error: { code: "version.stale" } });
+      expect(colToggles).toBe(4);
+      const [row] = await origDb.select().from(schema.issues).where(eq(schema.issues.id, colTask.id));
+      expect(row?.projectId).toBeNull();
+      expect(row?.delegate).toBeNull();
+      const sessions = await origDb.select().from(issueSessions).where(eq(issueSessions.issueId, colTask.id));
+      expect(sessions).toHaveLength(0);
+    } finally {
+      server.deps.db = origDb;
+    }
+
+    // 2. Alternate projectId between probe/hint and lock across all 5 attempts of withLockedAiIssue -> 409 version.stale.
+    const aiProj1 = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S25 AI Proj 1", visibility: "workspace" })),
+    );
+    const aiProj2 = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(owner, "/projects", jsonInit("POST", { name: "S25 AI Proj 2", visibility: "workspace" })),
+    );
+    const aiCol1 = statusOf(aiProj1.statuses, "todo").id;
+    const aiCol2 = statusOf(aiProj2.statuses, "todo").id;
+    const aiTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "S25 AI lock retry exhaustion",
+          projectId: aiProj1.project.id,
+          criteria: ["Retry safe"],
+        }),
+      ),
+    );
+    const aiCritId = must(aiTask.criteria[0], "ai criterion").id;
+    expect(
+      (
+        await api(
+          owner,
+          `/issues/${aiTask.id}/criteria/${aiCritId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "test", text: "ok" }] }),
+        )
+      ).status,
+    ).toBe(200);
+
+    let aiFlips = 0;
+    server.deps.runtime.complete = async () => {
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+          return async (fn: unknown, ...rest: unknown[]) => {
+            aiFlips += 1;
+            const flipTo2 = aiFlips % 2 === 1;
+            await origDb
+              .update(schema.issues)
+              .set({
+                projectId: flipTo2 ? aiProj2.project.id : aiProj1.project.id,
+                columnId: flipTo2 ? aiCol2 : aiCol1,
+              })
+              .where(eq(schema.issues.id, aiTask.id));
+            return (value as (...a: unknown[]) => Promise<unknown>).call(target, fn, ...rest);
+          };
+        },
+      });
+      return {
+        ok: true,
+        text: JSON.stringify({ checks: [{ id: aiCritId, passes: true, reason: "Checked" }] }),
+        runId: newId("run"),
+      };
+    };
+    try {
+      const res = await api(owner, `/issues/${aiTask.id}/criteria/check`, jsonInit("POST", { agentId }));
+      expect(res.status).toBe(409);
+      expect(await readJson(res)).toMatchObject({ error: { code: "version.stale" } });
+      expect(aiFlips).toBe(5);
+      const [row] = await origDb.select().from(schema.issues).where(eq(schema.issues.id, aiTask.id));
+      expect(row?.criteria[0]?.done).toBe(false);
+      expect(row?.criteria[0]?.check).toBeUndefined();
+      const events = await origDb.select().from(issueTimeline).where(eq(issueTimeline.issueId, aiTask.id));
+      expect(events.some((e) => e.event === "criteria_checked")).toBe(false);
+    } finally {
+      server.deps.db = origDb;
+      server.deps.runtime.complete = origComplete;
+    }
+  });
+});

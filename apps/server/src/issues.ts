@@ -1112,14 +1112,14 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
       await afterCommit();
       return row;
     } catch (err) {
-      if (err instanceof ProjectLockRetryError && attempt < 4) {
+      if (err instanceof ProjectLockRetryError) {
         hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
         continue;
       }
       throw err;
     }
   }
-  throw new Error("createIssue exhausted project lock retries");
+  throw conflict("version.stale", "This issue's project changed concurrently; try again");
 }
 
 /**
@@ -1818,12 +1818,14 @@ export async function updateIssueTx(
       : current.boardPosition;
 
   // An issue from before the delegate kept its agent in the assignee's place: a new assignee moves that
-  // agent to the delegate instead of dropping it (except when entering a restricted project where D4 applies).
+  // agent to the delegate instead of dropping it, except in a restricted project where D4 forbids implicit
+  // legacy promotion regardless of whether the project changed (S16).
+  const targetIsRestricted = targetProject !== null && targetProject.visibility !== "workspace";
   const keeps =
     change.assignee !== undefined &&
     change.delegate === undefined &&
     !clearedDelegateForScope &&
-    !(projectChanged && (targetForbidsAllAgents || targetIsSector)) &&
+    !targetIsRestricted &&
     current.delegate === null &&
     current.assignee?.type === "agent"
       ? { delegate: current.assignee }
@@ -2039,12 +2041,12 @@ export async function updateIssue(
       await afterCommit();
       return updated;
     } catch (err) {
-      if (err instanceof ProjectLockRetryError && attempt < 4) {
+      if (err instanceof ProjectLockRetryError) {
         hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
         continue;
       }
       throw err;
     }
   }
-  throw new Error("updateIssue exhausted project lock retries");
+  throw conflict("version.stale", "This issue changed concurrently; try again");
 }

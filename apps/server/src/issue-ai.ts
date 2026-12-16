@@ -15,16 +15,16 @@ import { type Db, schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
-import { agentInWorkspace } from "./agents";
+import { type AgentRow, agentInWorkspace } from "./agents";
 import { canReadChannel, channelInWorkspace } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
-import { forbidden, HttpError, notFound } from "./http";
+import { conflict, forbidden, HttpError, notFound } from "./http";
 import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
-import { canDelegateToAgent, requireTaskAccess, seesIssue } from "./work-access";
+import { assertTaskAccess, canDelegateToAgent, type ProjectRow, seesIssue } from "./work-access";
 
 const { messages, members, users, agents } = schema;
 
@@ -40,18 +40,78 @@ async function consultable(deps: AppDeps, me: WorkspaceMember, agentId: string, 
   return agent;
 }
 
-/**
- * Enforces D4 on project tasks before an AI job (triage or criteria check) builds a prompt or calls the model:
- * private projects never allow agents; sector projects allow only the agent currently delegated to the task.
- */
-export async function requireIssueAiAgent(
-  deps: AppDeps,
+/** Visibility scope of an issue at the moment AI prompt context is assembled (S24). */
+export interface IssueAiScopeSnapshot {
+  projectId: string | null;
+  projectVisibility: ProjectRow["visibility"] | null;
+  projectSectorId: string | null;
+  channelId: string | null;
+  channelVisibility: string | null;
+}
+
+/** Captures the issue's current visibility scope (project + channel) to detect audience shifts before save. */
+export async function readIssueAiScope(
+  db: Db,
+  issue: Pick<IssueRow, "workspaceId" | "projectId" | "channelId">,
+  loadedProject?: Pick<ProjectRow, "id" | "visibility" | "sectorId"> | null,
+): Promise<IssueAiScopeSnapshot> {
+  let projectVisibility: ProjectRow["visibility"] | null = null;
+  let projectSectorId: string | null = null;
+  if (issue.projectId !== null) {
+    const project =
+      loadedProject && loadedProject.id === issue.projectId
+        ? loadedProject
+        : (
+            await db
+              .select({
+                id: schema.projects.id,
+                visibility: schema.projects.visibility,
+                sectorId: schema.projects.sectorId,
+              })
+              .from(schema.projects)
+              .where(
+                and(
+                  eq(schema.projects.workspaceId, issue.workspaceId),
+                  eq(schema.projects.id, issue.projectId),
+                ),
+              )
+          )[0];
+    if (project) {
+      projectVisibility = project.visibility;
+      projectSectorId = project.sectorId;
+    }
+  }
+  let channelVisibility: string | null = null;
+  if (issue.channelId !== null) {
+    const ch = await channelInWorkspace(db, issue.workspaceId, issue.channelId);
+    channelVisibility = ch ? `${ch.kind}:${ch.visibility}` : null;
+  }
+  return {
+    projectId: issue.projectId,
+    projectVisibility,
+    projectSectorId,
+    channelId: issue.channelId,
+    channelVisibility,
+  };
+}
+
+export function sameIssueAiScope(a: IssueAiScopeSnapshot, b: IssueAiScopeSnapshot): boolean {
+  return (
+    a.projectId === b.projectId &&
+    a.projectVisibility === b.projectVisibility &&
+    a.projectSectorId === b.projectSectorId &&
+    a.channelId === b.channelId &&
+    a.channelVisibility === b.channelVisibility
+  );
+}
+
+/** Enforces D4 project access rules for an already-resolved agent on a specific issue row. */
+async function assertIssueAiAgentOnRow(
+  db: Db,
   me: WorkspaceMember,
   issue: IssueRow,
   agentId: string,
-  db: Db = deps.db,
 ): Promise<void> {
-  await consultable(deps, me, agentId, db);
   if (!issue.projectId) return;
   const canDelegate = await canDelegateToAgent(
     db,
@@ -72,16 +132,100 @@ export async function requireIssueAiAgent(
   }
 }
 
-/** Re-reads the live issue and revalidates both person edit access and D4 executor access before calling the model. */
+/**
+ * Enforces D4 on project tasks before an AI job (triage or criteria check) builds a prompt or calls the model:
+ * private projects never allow agents; sector projects allow only the agent currently delegated to the task.
+ */
+export async function requireIssueAiAgent(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  issue: IssueRow,
+  agentId: string,
+  db: Db = deps.db,
+): Promise<AgentRow> {
+  const agent = await consultable(deps, me, agentId, db);
+  await assertIssueAiAgentOnRow(db, me, issue, agent.id);
+  return agent;
+}
+
+class IssueAiProjectLockRetryError extends Error {
+  constructor(readonly projectId: string | null) {
+    super("issue_ai_project_lock_retry");
+  }
+}
+
+/**
+ * Resolves the agent FIRST, then runs the final authorized scope check in a short `projects FOR SHARE ->
+ * issues FOR SHARE` transaction immediately before `runtime.complete` (never holding DB locks across the
+ * model call, and leaving zero DB queries between this check and `runtime.complete`; S15, S24, S25).
+ */
 async function revalidateLiveIssueAi(
   deps: AppDeps,
   me: WorkspaceMember,
   issueId: string,
   agentId: string,
-): Promise<IssueRow> {
-  const { issue: live } = await requireTaskAccess(deps.db, me, issueId, "edit");
-  await requireIssueAiAgent(deps, me, live, agentId);
-  return live;
+  expectedScope: IssueAiScopeSnapshot,
+): Promise<AgentRow> {
+  const agent = await consultable(deps, me, agentId);
+  let hintProjectId: string | null | undefined;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let candidateProjectId = hintProjectId;
+    if (candidateProjectId === undefined) {
+      const [probe] = await deps.db
+        .select({ projectId: schema.issues.projectId })
+        .from(schema.issues)
+        .where(and(eq(schema.issues.id, issueId), eq(schema.issues.workspaceId, me.workspaceId)));
+      candidateProjectId = probe ? probe.projectId : expectedScope.projectId;
+    }
+    try {
+      await deps.db.transaction(async (tx) => {
+        if (candidateProjectId !== null) {
+          await tx
+            .select({ id: schema.projects.id })
+            .from(schema.projects)
+            .where(
+              and(
+                eq(schema.projects.workspaceId, me.workspaceId),
+                eq(schema.projects.id, candidateProjectId),
+              ),
+            )
+            .for("share");
+        }
+        const [live] = await tx
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.id, issueId), eq(schema.issues.workspaceId, me.workspaceId)))
+          .for("share");
+        if (!live) throw notFound("Issue not found");
+        if (live.projectId !== candidateProjectId) {
+          throw new IssueAiProjectLockRetryError(live.projectId);
+        }
+        const txDb = tx as unknown as Db;
+        const projectAccess = await assertTaskAccess(
+          txDb,
+          { workspaceId: me.workspaceId, userId: me.userId },
+          live,
+          "edit",
+        );
+        await assertIssueAiAgentOnRow(txDb, me, live, agent.id);
+        const liveScope = await readIssueAiScope(txDb, live, projectAccess?.project ?? null);
+        if (!sameIssueAiScope(liveScope, expectedScope)) {
+          throw conflict(
+            "version.stale",
+            "This issue's scope changed while preparing the AI action; try again",
+          );
+        }
+      });
+      return agent;
+    } catch (err) {
+      if (err instanceof IssueAiProjectLockRetryError) {
+        hintProjectId = err.projectId;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw conflict("version.stale", "This issue changed concurrently; try again");
 }
 
 /** The answer's first JSON object (the model sometimes writes around it). */
@@ -99,7 +243,7 @@ function jsonOf(text: string): unknown {
 async function callJson<T>(
   deps: AppDeps,
   me: WorkspaceMember,
-  agentId: string,
+  agent: AgentRow,
   opts: {
     system: string;
     prompt: string;
@@ -110,7 +254,6 @@ async function callJson<T>(
     images?: { mediaType: ImageMediaType; data: string }[];
   },
 ): Promise<T> {
-  const agent = await consultable(deps, me, agentId);
   const res = await deps.runtime.complete({
     agent,
     initiatedBy: me.userId,
@@ -256,7 +399,8 @@ export async function draftSpec(
     lines.unshift(text);
   }
   lines.unshift(...head);
-  const { spec } = await callJson(deps, me, input.agentId, {
+  const agent = await consultable(deps, me, input.agentId);
+  const { spec } = await callJson(deps, me, agent, {
     system: SPEC_SYSTEM,
     prompt: `<conversation>\n${lines.join("\n")}\n</conversation>`,
     what: "issue spec",
@@ -354,9 +498,11 @@ export async function checkCriteria(
   me: WorkspaceMember,
   issue: IssueRow,
   agentId: string,
-): Promise<Criterion[]> {
+  loadedProject?: Pick<ProjectRow, "id" | "visibility" | "sectorId"> | null,
+): Promise<{ criteria: Criterion[]; scope: IssueAiScopeSnapshot }> {
   // Checked even when no criterion has evidence (no model call): it signs the check.
   await requireIssueAiAgent(deps, me, issue, agentId);
+  const scope = await readIssueAiScope(deps.db, issue, loadedProject);
   const at = deps.now().toISOString();
   const withEvidence = issue.criteria.filter((c) => (c.evidence ?? []).length > 0);
   const verdicts = new Map<string, { passes: boolean; reason: string }>();
@@ -383,9 +529,9 @@ export async function checkCriteria(
       }
       blocks.push(`## Criterion ${c.id}: ${fence(c.text)}\n<evidence>\n${ev.join("\n\n")}\n</evidence>`);
     }
-    // Revalidate live task scope and executor immediately before invoking the model (S15).
-    await revalidateLiveIssueAi(deps, me, issue.id, agentId);
-    const { checks } = await callJson(deps, me, agentId, {
+    // Resolve the agent, then revalidate live task scope and executor immediately before invoking the model (S15, S24).
+    const agent = await revalidateLiveIssueAi(deps, me, issue.id, agentId, scope);
+    const { checks } = await callJson(deps, me, agent, {
       system: CHECK_SYSTEM,
       prompt: [`<issue>#${issue.number} ${fence(issue.title)}</issue>`, ...blocks].join("\n\n"),
       images,
@@ -397,7 +543,7 @@ export async function checkCriteria(
     const asked = new Set(withEvidence.map((c) => c.id));
     for (const v of checks) if (asked.has(v.id) && !verdicts.has(v.id)) verdicts.set(v.id, v);
   }
-  return issue.criteria.map((c) => {
+  const criteria = issue.criteria.map((c) => {
     const v =
       (c.evidence ?? []).length === 0
         ? { passes: false, reason: "No evidence yet." }
@@ -408,6 +554,7 @@ export async function checkCriteria(
     const check: CriterionCheck = { passes: v.passes, reason: v.reason.slice(0, 500), at, agentId };
     return { ...c, done: v.passes, check };
   });
+  return { criteria, scope };
 }
 
 // ---- triage ----
@@ -466,8 +613,10 @@ export async function suggestTriage(
   me: WorkspaceMember,
   issue: IssueRow,
   agentId: string,
-): Promise<IssueTriage> {
+  loadedProject?: Pick<ProjectRow, "id" | "visibility" | "sectorId"> | null,
+): Promise<{ triage: IssueTriage; scope: IssueAiScopeSnapshot }> {
   await requireIssueAiAgent(deps, me, issue, agentId);
+  const scope = await readIssueAiScope(deps.db, issue, loadedProject);
   const { db } = deps;
   const people = await db
     .select({ id: users.id, name: users.name })
@@ -506,9 +655,9 @@ export async function suggestTriage(
     `Agents: ${team.map((a) => `${a.id} (${fence(a.name)}, ${fence(a.role)})`).join(", ") || "(none)"}`,
     `Columns: ${cols.map((c) => `${c.id} (${c.stage}${c.name ? `, ${fence(c.name)}` : ""})`).join(", ")}`,
   ].join("\n");
-  // Revalidate live task scope and executor immediately before invoking the model (S15).
-  await revalidateLiveIssueAi(deps, me, issue.id, agentId);
-  const { triage } = await callJson(deps, me, agentId, {
+  // Resolve the agent, then revalidate live task scope and executor immediately before invoking the model (S15, S24).
+  const agent = await revalidateLiveIssueAi(deps, me, issue.id, agentId, scope);
+  const { triage } = await callJson(deps, me, agent, {
     system: TRIAGE_SYSTEM,
     prompt: `${allowed}\n\n<issue>\n#${issue.number} ${fence(issue.title)}\n\n${cut(issue.description, 8000)}\nLabels: ${issue.labels.map(fence).join(", ") || "(none)"}\n</issue>`,
     what: `triage #${issue.number}`,
@@ -523,10 +672,13 @@ export async function suggestTriage(
     columns: cols.map((c) => c.id),
   });
   return {
-    state: "pending",
-    agentId,
-    at: deps.now().toISOString(),
-    reason: triage.reason.trim().slice(0, 1000),
-    suggestion,
+    triage: {
+      state: "pending",
+      agentId,
+      at: deps.now().toISOString(),
+      reason: triage.reason.trim().slice(0, 1000),
+      suggestion,
+    },
+    scope,
   };
 }

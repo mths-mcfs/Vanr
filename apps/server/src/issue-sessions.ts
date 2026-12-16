@@ -117,7 +117,7 @@ export async function startSession(deps: AppDeps, input: SessionInput): Promise<
   const { issue, agent } = input;
   const plan = await planSession(deps, input, issue.columnId);
   let hintProjectIds: string[] = [];
-  let locked: Locked | null = null;
+  let locked: Locked | null | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
     const [probe] = await deps.db
       .select({ projectId: issues.projectId })
@@ -150,12 +150,15 @@ export async function startSession(deps: AppDeps, input: SessionInput): Promise<
       });
       break;
     } catch (err) {
-      if (err instanceof ProjectLockRetryError && attempt < 4) {
+      if (err instanceof ProjectLockRetryError) {
         hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
         continue;
       }
       throw err;
     }
+  }
+  if (locked === undefined) {
+    throw conflict("version.stale", "This issue changed concurrently; try again");
   }
   return locked ? deliverSession(deps, plan, locked) : null;
 }
