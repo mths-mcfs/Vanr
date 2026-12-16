@@ -266,8 +266,7 @@ export function ProjectListView({
     (issue: Issue): Issue => {
       const entry = confirmedIssues.get(issue.id);
       if (entry === undefined) return issue;
-      const inFlight = (pendingPatchCountsRef.current.get(issue.id) ?? 0) > 0;
-      return inFlight || issuesVariantSyncSeq <= entry.confirmedAfterSeq ? entry.issue : issue;
+      return issuesVariantSyncSeq <= entry.confirmedAfterSeq ? entry.issue : issue;
     },
     [confirmedIssues, issuesVariantSyncSeq],
   );

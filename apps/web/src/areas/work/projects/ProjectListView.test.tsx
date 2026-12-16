@@ -1210,6 +1210,95 @@ describe("PR-9 review regression guards (S1-S9)", () => {
     );
   }, 15_000);
 
+  test("S2d: in-flight priority PATCH never resurrects older confirmed labels over a fresher listIssues sync", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    server.work.workTags.push(
+      {
+        id: "wtag_press",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "press",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtag_release",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "release",
+        color: "moss",
+        createdAt: AT,
+      },
+    );
+
+    let releaseSecondPriority = () => {};
+    const secondPriorityGate = new Promise<void>((resolve) => {
+      releaseSecondPriority = resolve;
+    });
+    let holdNextHighPriority = false;
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (parsed.pathname.endsWith(`/issues/${first.id}`) && init?.method === "PATCH") {
+          const parsedBody =
+            typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          if (holdNextHighPriority && parsedBody.priority === "high") {
+            holdNextHighPriority = false;
+            await secondPriorityGate;
+          }
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // 1. Change priority to Urgent and wait for listIssues to settle (stores confirmedIssues with ["print"]).
+    const listBefore = server.calls.filter((c) => c.method === "listIssues").length;
+    await pickOption(app, screen.getByRole("combobox", { name: "Priority of #1" }), "Urgent");
+    await waitFor(() =>
+      expect(server.calls.filter((c) => c.method === "listIssues").length).toBeGreaterThan(listBefore),
+    );
+
+    // 2. Another user adds `press` on the server; refresh listIssues and confirm `press` is visible.
+    const serverIssue = server.work.issues.find((i) => i.id === first.id);
+    if (!serverIssue) throw new Error("Expected first issue");
+    serverIssue.labels = ["print", "press"];
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+    await screen.findByText("press");
+
+    // 3. Start a second priority PATCH (High) held in flight and refresh listIssues again: `press` MUST stay visible.
+    holdNextHighPriority = true;
+    await pickOption(app, screen.getByRole("combobox", { name: "Priority of #1" }), "High");
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+    expect(screen.getByText("press")).toBeDefined();
+
+    // 4. Toggle `release` while High PATCH is still held, then release High PATCH -> all three labels persist.
+    await app.user.click(screen.getByRole("button", { name: "Tags of #1" }));
+    await app.user.click(await screen.findByRole("button", { name: "Toggle tag release" }));
+    await act(async () => releaseSecondPriority());
+
+    await waitFor(() =>
+      expect(server.work.issues.find((i) => i.id === first.id)?.labels).toEqual([
+        "print",
+        "press",
+        "release",
+      ]),
+    );
+  }, 15_000);
+
   test("S3d: revoked 403/404 project stays hidden after leaving and returning to the route during a 503", async () => {
     const server = newServer();
     server.work.projectMembers.push({
