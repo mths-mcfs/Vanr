@@ -174,11 +174,15 @@ export function useProjectShell(): ProjectViewProps {
 
 const ProjectBoardView = lazy(() => import("./ProjectBoardView.tsx"));
 const ProjectCalendarView = lazy(() => import("./ProjectCalendarView.tsx"));
+const ProjectTimelineView = lazy(() =>
+  import("./ProjectTimelineView.tsx").then((module) => ({ default: module.ProjectTimelineView })),
+);
 
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
   { id: "list", component: ProjectListView },
   { id: "board", component: ProjectBoardView },
   { id: "calendar", component: ProjectCalendarView },
+  { id: "timeline", component: ProjectTimelineView },
 ];
 
 function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
