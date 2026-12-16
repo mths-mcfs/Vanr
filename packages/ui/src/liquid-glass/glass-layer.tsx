@@ -61,6 +61,8 @@ import {
   inspectScrollbox,
   invalidateDomSnapshotCache,
   invalidateDomSnapshotElement,
+  isCleanCanvas,
+  markCleanCanvas,
 } from "./dom-snapshot.ts";
 import {
   BUD,
@@ -537,14 +539,23 @@ type ScrollboxWatch = {
   listeners: Set<() => void>;
   ro: ResizeObserver;
   mo: MutationObserver;
+  cleanupEvents: () => void;
 };
 
 const scrollboxWatches = new WeakMap<Element, ScrollboxWatch>();
+const SCROLLBOX_INVALIDATE_EVENTS = [
+  "focusin",
+  "focusout",
+  "mouseover",
+  "mouseout",
+  "animationstart",
+  "transitionstart",
+] as const;
 
 function isGlassInternalMutation(record: MutationRecord): boolean {
   if (record.type !== "attributes") return false;
   const target = record.target;
-  if (target instanceof HTMLCanvasElement && target.hasAttribute("data-glass-clean")) return true;
+  if (target instanceof HTMLCanvasElement && isCleanCanvas(target)) return true;
   const attr = record.attributeName;
   return (
     attr === "data-glass-ready" ||
@@ -575,7 +586,15 @@ function subscribeScrollbox(sc: Element, onInvalidate: () => void): () => void {
       characterData: true,
       attributes: true,
     });
-    watch = { gen: 0, listeners, ro, mo };
+    for (const type of SCROLLBOX_INVALIDATE_EVENTS) {
+      sc.addEventListener(type, invalidate, { passive: true });
+    }
+    const cleanupEvents = () => {
+      for (const type of SCROLLBOX_INVALIDATE_EVENTS) {
+        sc.removeEventListener(type, invalidate);
+      }
+    };
+    watch = { gen: 0, listeners, ro, mo, cleanupEvents };
     scrollboxWatches.set(sc, watch);
   }
   watch.listeners.add(onInvalidate);
@@ -584,9 +603,18 @@ function subscribeScrollbox(sc: Element, onInvalidate: () => void): () => void {
     if (watch && watch.listeners.size === 0) {
       watch.ro.disconnect();
       watch.mo.disconnect();
+      watch.cleanupEvents();
       scrollboxWatches.delete(sc);
     }
   };
+}
+
+function hasSkippedAncestor(from: Element, root: Element, skip: (el: Element) => boolean): boolean {
+  for (let cur: Element | null = from; cur; cur = cur.parentElement) {
+    if (skip(cur)) return true;
+    if (cur === root) break;
+  }
+  return false;
 }
 
 function findScrollbox(host: Element, root: Element): Element | null {
@@ -703,6 +731,7 @@ export function GlassLayer({
     const ctx = canvas?.getContext("2d");
     const engine = effectiveDisabled ? null : getGlassEngine();
     if (!canvas || !host || !ctx || !engine) return;
+    markCleanCanvas(canvas);
 
     const clear = material === "clear";
     let w = 0;
@@ -728,6 +757,7 @@ export function GlassLayer({
     let colorT = 1;
     let unpaintable = false;
     let sampled = false;
+    let resample = false;
     let pressed = false;
     let hovered = false;
     let ready = false;
@@ -965,7 +995,10 @@ export function GlassLayer({
         );
       },
       lens: (refresh) => {
-        if (refresh) {
+        if (refresh || resample) {
+          const resampled = !refresh && resample;
+          resample = false;
+          const prevSurface = resampled ? rgbCss(surface) : "";
           w = host.offsetWidth;
           h = host.offsetHeight;
           // The glass takes the host's corners (`rounded-lg`); round enough is a pill.
@@ -1066,6 +1099,7 @@ export function GlassLayer({
               : null;
             colorT = 1;
             sampled = true;
+            if (resampled && rgbCss(surface) !== prevSurface) view.around = "changed";
           } else {
             // Read the host's own fill and border with the glass briefly lifted.
             const had = "glassReady" in host.dataset;
@@ -1340,6 +1374,11 @@ export function GlassLayer({
                   const recoloured = fill !== page.fill;
                   page.fill = fill;
                   const root = (backdrop ? host.closest(backdrop) : null) ?? document.body;
+                  const shouldSkip = (el: Element) =>
+                    el === host ||
+                    el.hasAttribute("data-glass-skip") ||
+                    !!view.near?.includes(el) ||
+                    (!!except && el.matches(except));
                   const r = getCachedRect(host);
                   const lx = r.left + (r.width - w) / 2;
                   const ly = r.top + (r.height - h) / 2;
@@ -1366,6 +1405,7 @@ export function GlassLayer({
                     !sc ||
                     (!!scInfo?.opaque &&
                       page.scRiding &&
+                      !hasSkippedAncestor(sc, root, shouldSkip) &&
                       sc.clientWidth === page.sccw &&
                       sc.clientHeight === page.scch &&
                       sc.scrollWidth === page.scsw &&
@@ -1473,8 +1513,12 @@ export function GlassLayer({
                     page.sx = scrollX;
                     page.sy = scrollY;
                     const nextSc = live ? null : findScrollbox(host, root);
-                    const nextScInfo = nextSc ? inspectScrollbox(nextSc, root, engine.resolveColor) : null;
-                    const ridingSc = nextSc && nextScInfo?.opaque ? nextSc : null;
+                    const nextScAllowed =
+                      nextSc && !hasSkippedAncestor(nextSc, root, shouldSkip) ? nextSc : null;
+                    const nextScInfo = nextScAllowed
+                      ? inspectScrollbox(nextScAllowed, root, engine.resolveColor)
+                      : null;
+                    const ridingSc = nextScAllowed && nextScInfo?.opaque ? nextScAllowed : null;
                     watchScrollbox(ridingSc);
                     page.scrollbox = ridingSc;
                     page.scx = ridingSc ? ridingSc.scrollLeft : 0;
@@ -1546,11 +1590,7 @@ export function GlassLayer({
                       region: reach,
                       // (What is pinned to the viewport is pictured where the glass itself is, not in the room around it.)
                       pinnedIn: region,
-                      skip: (el) =>
-                        el === host ||
-                        el.hasAttribute("data-glass-skip") ||
-                        !!view.near?.includes(el) ||
-                        (!!except && el.matches(except)),
+                      skip: shouldSkip,
                       onStale: () => {
                         page.stale = true;
                         view.dirty = true;
@@ -1752,6 +1792,7 @@ export function GlassLayer({
         return;
       }
       if (sampled) {
+        resample = true;
         view.repaint = true;
         engine.wake();
       } else {
@@ -1862,7 +1903,6 @@ export function GlassLayer({
         <canvas
           ref={canvasRef}
           aria-hidden
-          data-glass-clean=""
           style={{
             position: "absolute",
             maxWidth: "none",

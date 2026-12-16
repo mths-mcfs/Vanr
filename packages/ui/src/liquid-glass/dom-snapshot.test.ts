@@ -5,7 +5,10 @@ import { createRoot, type Root } from "react-dom/client";
 import {
   beginDomSnapshotFrame,
   drawDom,
+  inspectScrollbox,
   invalidateDomSnapshotCache,
+  isCleanCanvas,
+  markCleanCanvas,
   resetDomSnapshotSvgProbeForTest,
 } from "./dom-snapshot.ts";
 import * as engineMod from "./engine.ts";
@@ -253,7 +256,7 @@ describe("dom-snapshot isClean readback avoidance and Phase 3 taint guard", () =
     HTMLCanvasElement.prototype.getContext = origGetContext;
   });
 
-  test("skips getImageData for data-glass-clean canvases while probing external canvases, images, and videos", () => {
+  test("skips getImageData for registered clean canvases while probing cloned canvases, external canvases, images, and videos", () => {
     const taintedSources = new Set<unknown>();
     const probeCalls: unknown[] = [];
 
@@ -275,29 +278,35 @@ describe("dom-snapshot isClean readback avoidance and Phase 3 taint guard", () =
     container.getBoundingClientRect = () => makeRect(0, 0, 400, 400);
     document.body.append(container);
 
-    // 1. Liquid Glass's own canvas marked data-glass-clean=""
+    // 1. Liquid Glass's own canvas registered via markCleanCanvas (no DOM attribute to clone).
     const ownCanvas = document.createElement("canvas");
     ownCanvas.width = 40;
     ownCanvas.height = 40;
-    ownCanvas.setAttribute("data-glass-clean", "");
+    markCleanCanvas(ownCanvas);
     ownCanvas.getBoundingClientRect = () => makeRect(10, 10, 40, 40);
 
-    // 2. External clean canvas (no data-glass-clean)
+    // 1b. S1 regression: cloneNode() of a Liquid Glass canvas must NOT inherit clean status.
+    const clonedTaintedCanvas = ownCanvas.cloneNode(true) as HTMLCanvasElement;
+    clonedTaintedCanvas.width = 40;
+    clonedTaintedCanvas.height = 40;
+    clonedTaintedCanvas.getBoundingClientRect = () => makeRect(35, 10, 40, 40);
+    taintedSources.add(clonedTaintedCanvas);
+
+    // 2. External clean canvas (unregistered)
     const extCleanCanvas = document.createElement("canvas");
     extCleanCanvas.width = 40;
     extCleanCanvas.height = 40;
     extCleanCanvas.getBoundingClientRect = () => makeRect(60, 10, 40, 40);
 
-    // 3. External tainted canvas (no data-glass-clean, throws SecurityError on probe)
+    // 3. External tainted canvas (throws SecurityError on probe)
     const extTaintedCanvas = document.createElement("canvas");
     extTaintedCanvas.width = 40;
     extTaintedCanvas.height = 40;
     extTaintedCanvas.getBoundingClientRect = () => makeRect(110, 10, 40, 40);
     taintedSources.add(extTaintedCanvas);
 
-    // 4. Cross-origin tainted <img> (even if data-glass-clean were set on <img>, MUST still probe!)
+    // 4. Cross-origin tainted <img> MUST still probe.
     const taintedImg = document.createElement("img");
-    taintedImg.setAttribute("data-glass-clean", "");
     Object.defineProperties(taintedImg, {
       complete: { value: true, configurable: true },
       naturalWidth: { value: 32, configurable: true },
@@ -328,7 +337,15 @@ describe("dom-snapshot isClean readback avoidance and Phase 3 taint guard", () =
     taintedVideo.getBoundingClientRect = () => makeRect(240, 10, 64, 36);
     taintedSources.add(taintedVideo);
 
-    container.append(ownCanvas, extCleanCanvas, extTaintedCanvas, taintedImg, cleanImg, taintedVideo);
+    container.append(
+      ownCanvas,
+      clonedTaintedCanvas,
+      extCleanCanvas,
+      extTaintedCanvas,
+      taintedImg,
+      cleanImg,
+      taintedVideo,
+    );
 
     const outCanvas = document.createElement("canvas");
     outCanvas.width = 400;
@@ -339,9 +356,15 @@ describe("dom-snapshot isClean readback avoidance and Phase 3 taint guard", () =
       origin: { left: 0, top: 0 },
     });
 
-    // Own data-glass-clean canvas bypassed getImageData completely and was drawn.
+    // Own registered canvas bypassed getImageData completely and was drawn.
+    expect(isCleanCanvas(ownCanvas)).toBe(true);
     expect(probeCalls.includes(ownCanvas)).toBe(false);
     expect(outCtx.draws.some((d) => d.kind === "drawImage" && d.source === ownCanvas)).toBe(true);
+
+    // Cloned canvas is NOT in WeakSet, ran the first isClean probe, and was skipped when tainted.
+    expect(isCleanCanvas(clonedTaintedCanvas)).toBe(false);
+    expect(probeCalls.filter((s) => s === clonedTaintedCanvas).length).toBe(1);
+    expect(outCtx.draws.some((d) => d.kind === "drawImage" && d.source === clonedTaintedCanvas)).toBe(false);
 
     // External clean canvas & clean img were probed once and drawn.
     expect(probeCalls.filter((s) => s === extCleanCanvas).length).toBe(1);
@@ -349,7 +372,7 @@ describe("dom-snapshot isClean readback avoidance and Phase 3 taint guard", () =
     expect(probeCalls.filter((s) => s === cleanImg).length).toBe(1);
     expect(outCtx.draws.some((d) => d.kind === "drawImage" && d.source === cleanImg)).toBe(true);
 
-    // Tainted external canvas, tainted <img> (despite data-glass-clean attr), and tainted <video>
+    // Tainted external canvas, tainted <img>, and tainted <video>
     // all ran the first isClean probe and were NOT drawn onto the snapshot canvas!
     expect(probeCalls.filter((s) => s === extTaintedCanvas).length).toBe(1);
     expect(outCtx.draws.some((d) => d.kind === "drawImage" && d.source === extTaintedCanvas)).toBe(false);
@@ -712,7 +735,7 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
     return { canvas, ctx };
   }
 
-  test("marks GlassLayer and GlassLens canvases with data-glass-clean", async () => {
+  test("registers GlassLayer and GlassLens canvases in clean WeakSet without leaking DOM attributes to clones", async () => {
     await act(async () => {
       root!.render(
         React.createElement(
@@ -732,10 +755,14 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
       );
     });
 
-    const layerCanvas = document.querySelector("#btn-host canvas");
-    const lensCanvas = document.querySelector("#lens-host canvas");
-    expect(layerCanvas?.hasAttribute("data-glass-clean")).toBe(true);
-    expect(lensCanvas?.hasAttribute("data-glass-clean")).toBe(true);
+    const layerCanvas = document.querySelector("#btn-host canvas") as HTMLCanvasElement;
+    const lensCanvas = document.querySelector("#lens-host canvas") as HTMLCanvasElement;
+    expect(isCleanCanvas(layerCanvas)).toBe(true);
+    expect(isCleanCanvas(lensCanvas)).toBe(true);
+    expect(layerCanvas.hasAttribute("data-glass-clean")).toBe(false);
+    expect(lensCanvas.hasAttribute("data-glass-clean")).toBe(false);
+    expect(isCleanCanvas(layerCanvas.cloneNode(true) as HTMLCanvasElement)).toBe(false);
+    expect(isCleanCanvas(lensCanvas.cloneNode(true) as HTMLCanvasElement)).toBe(false);
   });
 
   test("rides opaque scrollbox without drawDom or redundant back.fillRect/drawImage, and invalidates on resize, mutation, and overlay", async () => {
@@ -942,5 +969,297 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
     expect(changed2).toBe(true);
     expect(back.ctx.draws.filter((d) => d.kind === "fillRect").length).toBe(1);
     expect(back.ctx.draws.filter((d) => d.kind === "drawImage").length).toBe(1);
+  });
+
+  test("S2: re-samples --glass-tint and updates data-glass-tone on IntersectionObserver re-entry", async () => {
+    const state = { scrollTop: 0, hostBaseTop: 120 };
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          "div",
+          {
+            id: "scrollbox",
+            style: {
+              overflowY: "auto",
+              backgroundColor: "rgb(255, 255, 255)",
+              opacity: "1",
+              ["--glass-tint" as string]: "rgb(255, 255, 255)",
+            },
+          },
+          React.createElement(
+            "button",
+            { id: "host", type: "button", "data-glass-host": "" },
+            React.createElement(GlassLayer, { material: "clear" }),
+          ),
+        ),
+      );
+    });
+
+    const scrollbox = document.getElementById("scrollbox") as HTMLElement;
+    const host = document.getElementById("host") as HTMLElement;
+    setupScrollboxGeometry(scrollbox, host, state);
+
+    const origGcs = window.getComputedStyle;
+    let tintValue = "rgb(255, 255, 255)";
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      const style = origGcs.call(window, el, pseudo);
+      if (el !== host) return style;
+      return new Proxy(style, {
+        get(target, prop) {
+          if (prop === "getPropertyValue") {
+            return (name: string) => (name === "--glass-tint" ? tintValue : target.getPropertyValue(name));
+          }
+          const v = Reflect.get(target, prop);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    }) as typeof window.getComputedStyle;
+
+    try {
+      const view = views[0]!;
+      view.canvas.width = 160;
+      view.canvas.height = 100;
+      triggerIO(host, true);
+      view.dirty = false;
+      const back = makeBackTarget();
+      view
+        .lens(true)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        );
+      expect(host.dataset.glassTone).toBe("light");
+
+      // Leave viewport, switch --glass-tint to dark blue, re-enter viewport.
+      triggerIO(host, false);
+      tintValue = "rgb(0, 0, 200)";
+      triggerIO(host, true);
+      expect(view.repaint).toBe(true);
+      expect(view.dirty).toBe(false);
+
+      // Next lens(false) must re-sample --glass-tint and update data-glass-tone to dark.
+      const lensReentry = view.lens(false)!;
+      expect(host.dataset.glassTone).toBe("dark");
+      expect(lensReentry.color[2]).toBeGreaterThan(0.7);
+      expect(lensReentry.color[0]).toBeLessThan(0.1);
+    } finally {
+      window.getComputedStyle = origGcs;
+    }
+  });
+
+  test("S3: disables scrollbox riding when scrollbox or an ancestor matches data-glass-skip or except", async () => {
+    const state = { scrollTop: 0, hostBaseTop: 120 };
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          "div",
+          {
+            id: "outer",
+            style: { backgroundColor: "rgb(255, 255, 0)" },
+          },
+          React.createElement(
+            "div",
+            {
+              id: "skipped-ancestor",
+              "data-glass-skip": "",
+            },
+            React.createElement(
+              "div",
+              {
+                id: "scrollbox",
+                className: "sc",
+                style: { overflowY: "auto", backgroundColor: "rgb(0, 180, 0)" },
+              },
+              React.createElement("div", { id: "inner-red", style: { backgroundColor: "rgb(220, 0, 0)" } }),
+              React.createElement(
+                "button",
+                { id: "host", type: "button", "data-glass-host": "" },
+                React.createElement(GlassLayer, { material: "clear", except: ".sc" }),
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+
+    const outer = document.getElementById("outer") as HTMLElement;
+    const skippedAncestor = document.getElementById("skipped-ancestor") as HTMLElement;
+    const scrollbox = document.getElementById("scrollbox") as HTMLElement;
+    const innerRed = document.getElementById("inner-red") as HTMLElement;
+    const host = document.getElementById("host") as HTMLElement;
+    document.body.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+    container!.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+    outer.getBoundingClientRect = () => makeRect(0, 0, 500, 400);
+    skippedAncestor.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    innerRed.getBoundingClientRect = () => makeRect(20, 100 - state.scrollTop, 200, 80);
+    setupScrollboxGeometry(scrollbox, host, state);
+
+    const view = views[0]!;
+    view.canvas.width = 160;
+    view.canvas.height = 100;
+    triggerIO(host, true);
+    view.dirty = false;
+
+    const back = makeBackTarget();
+    const changed1 = view
+      .lens(true)!
+      .refraction!.paint(
+        back.ctx as unknown as CanvasRenderingContext2D,
+        back.ctx as unknown as CanvasRenderingContext2D,
+      );
+    expect(changed1).toBe(true);
+    // Page canvas must NOT have pre-filled or drawn the skipped green scrollbox / red content.
+    const pageCanvas = back.ctx.draws.find((d) => d.kind === "drawImage")?.source as HTMLCanvasElement;
+    const pageCtx = pageCanvas.getContext("2d") as unknown as FakeCtx2D;
+    expect(pageCtx.draws.some((d) => d.fillStyle === "rgb(0, 180, 0)")).toBe(false);
+    expect(pageCtx.draws.some((d) => d.fillStyle === "rgb(220, 0, 0)")).toBe(false);
+    expect(pageCtx.draws.some((d) => d.fillStyle === "rgb(255, 255, 0)")).toBe(true);
+
+    // Scrolling must fall back to recapture rather than riding the skipped scrollbox.
+    state.scrollTop = 40;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    const changed2 = view
+      .lens(false)!
+      .refraction!.paint(
+        back.ctx as unknown as CanvasRenderingContext2D,
+        back.ctx as unknown as CanvasRenderingContext2D,
+      );
+    expect(changed2).toBe(true);
+  });
+
+  test("S4/S5/S6: inspectScrollbox catches earlier-sibling fixed overlays, non-glass canvas/video, and background-attachment: local gradients", () => {
+    const resolve = (css: string) => engineMod.parseAbsoluteRgba(css) ?? [1, 1, 1, 1];
+
+    // S4: earlier overlapping sibling containing a nested position: fixed overlay.
+    const rootEl = document.createElement("div");
+    rootEl.getBoundingClientRect = () => makeRect(0, 0, 500, 400);
+    const earlierSib = document.createElement("div");
+    earlierSib.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    const nestedFixed = document.createElement("div");
+    nestedFixed.style.position = "fixed";
+    nestedFixed.style.zIndex = "99";
+    nestedFixed.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    earlierSib.append(nestedFixed);
+    const scrollbox = document.createElement("div");
+    scrollbox.style.overflowY = "auto";
+    scrollbox.style.backgroundColor = "rgb(255, 255, 255)";
+    scrollbox.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+    rootEl.append(earlierSib, scrollbox);
+    document.body.append(rootEl);
+
+    const s4Info = inspectScrollbox(scrollbox, rootEl, resolve);
+    expect(s4Info.overlays).toContain(nestedFixed);
+
+    // S5: non-glass <canvas> inside scrollbox disables opaque riding; registered glass canvas does not.
+    earlierSib.remove();
+    const glassCanvas = document.createElement("canvas");
+    markCleanCanvas(glassCanvas);
+    scrollbox.append(glassCanvas);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(true);
+
+    const userCanvas = document.createElement("canvas");
+    scrollbox.append(userCanvas);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+    userCanvas.remove();
+
+    const video = document.createElement("video");
+    scrollbox.append(video);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+    video.remove();
+
+    // S6: background-image with background-attachment: local disables opaque riding.
+    scrollbox.style.backgroundImage = "linear-gradient(red, blue)";
+    scrollbox.style.backgroundAttachment = "local";
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+  });
+
+  test("S5: focusin and mouseover on opaque scrollbox invalidate snapshot on the next scroll frame", async () => {
+    const state = { scrollTop: 0, hostBaseTop: 120 };
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          "div",
+          {
+            id: "scrollbox",
+            tabIndex: 0,
+            style: { overflowY: "auto", backgroundColor: "rgb(255, 255, 255)" },
+          },
+          React.createElement(
+            "button",
+            { id: "host", type: "button", "data-glass-host": "" },
+            React.createElement(GlassLayer, { material: "clear" }),
+          ),
+        ),
+      );
+    });
+
+    const scrollbox = document.getElementById("scrollbox") as HTMLElement;
+    const host = document.getElementById("host") as HTMLElement;
+    setupScrollboxGeometry(scrollbox, host, state);
+
+    const view = views[0]!;
+    view.canvas.width = 160;
+    view.canvas.height = 100;
+    triggerIO(host, true);
+    view.dirty = false;
+    const back = makeBackTarget();
+    expect(
+      view
+        .lens(true)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(true);
+
+    // Steady scroll rides (false).
+    state.scrollTop = 10;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(
+      view
+        .lens(false)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(false);
+
+    // focusin invalidates -> next scroll frame recaptures (true).
+    scrollbox.dispatchEvent(new Event("focusin"));
+    state.scrollTop = 20;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(
+      view
+        .lens(false)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(true);
+
+    // Next frame rides again (false).
+    state.scrollTop = 30;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(
+      view
+        .lens(false)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(false);
+
+    // mouseover invalidates -> next scroll frame recaptures (true).
+    scrollbox.dispatchEvent(new Event("mouseover"));
+    state.scrollTop = 40;
+    scrollbox.dispatchEvent(new Event("scroll"));
+    expect(
+      view
+        .lens(false)!
+        .refraction!.paint(
+          back.ctx as unknown as CanvasRenderingContext2D,
+          back.ctx as unknown as CanvasRenderingContext2D,
+        ),
+    ).toBe(true);
   });
 });

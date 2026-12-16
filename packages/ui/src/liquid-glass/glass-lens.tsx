@@ -32,7 +32,7 @@
 
 import { useEffect, useRef } from "react";
 
-import { drawAround, invalidateDomSnapshotCache } from "./dom-snapshot.ts";
+import { drawAround, invalidateDomSnapshotCache, markCleanCanvas } from "./dom-snapshot.ts";
 import {
   clamp,
   type GlassView,
@@ -211,6 +211,7 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
     const ctx = canvas?.getContext("2d");
     const engine = effectiveDisabled ? null : getGlassEngine();
     if (!canvas || !root || !ctx || !engine) return;
+    markCleanCanvas(canvas);
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 
     let target: Box | null = null;
@@ -749,7 +750,6 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       <canvas
         ref={canvasRef}
         aria-hidden
-        data-glass-clean=""
         style={{
           position: "absolute",
           zIndex: 30,

@@ -100,16 +100,27 @@ function placeOf(position: string, freeX: number, freeY: number): [number, numbe
 // ── Sources: loading, and keeping the canvas readable ────────────────────────
 
 const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>();
+const cleanCanvases = new WeakSet<HTMLCanvasElement>();
+
+/** Registers a Liquid Glass owned canvas so `isClean` skips its GPU->CPU readback without inheriting across `cloneNode`. */
+export function markCleanCanvas(canvas: HTMLCanvasElement) {
+  cleanCanvases.add(canvas);
+}
+
+/** True when `canvas` is a Liquid Glass owned canvas registered via `markCleanCanvas`. */
+export function isCleanCanvas(canvas: HTMLCanvasElement) {
+  return cleanCanvases.has(canvas);
+}
 
 /**
  * Is this source safe to draw? One image without CORS (or an SVG, in some browsers)
  * taints the whole canvas and WebGL can then no longer read it, so each source is
  * tried once on a 1×1 canvas first. `key` is whatever makes it a different picture.
- * Liquid Glass's own canvases carry `data-glass-clean` and bypass the GPU->CPU readback;
- * all external media (`<img>`, `<video>`, third-party `<canvas>`) still run the first probe.
+ * Only canvases registered via `markCleanCanvas` bypass the GPU->CPU readback;
+ * all external media (`<img>`, `<video>`, third-party or cloned `<canvas>`) still run the first probe.
  */
 function isClean(source: Drawable, key = "") {
-  if (source instanceof HTMLCanvasElement && source.hasAttribute("data-glass-clean")) return true;
+  if (source instanceof HTMLCanvasElement && cleanCanvases.has(source)) return true;
   const known = verdicts.get(source);
   if (known && known.key === key) return known.ok;
   let ok = false;
@@ -885,6 +896,78 @@ function hasContainingBlockInside(
   return false;
 }
 
+function createsStackingContext(entry: CachedStyle, inFlexOrGrid: boolean): boolean {
+  const st = entry.style;
+  const positioned = entry.position !== "static";
+  if ((positioned || inFlexOrGrid) && st.zIndex && st.zIndex !== "auto") return true;
+  return (
+    (st.opacity !== "" && Number(st.opacity) < 1) ||
+    (!!st.transform && st.transform !== "none") ||
+    (!!st.filter && st.filter !== "none") ||
+    (!!st.backdropFilter && st.backdropFilter !== "none") ||
+    st.isolation === "isolate" ||
+    (!!st.mixBlendMode && st.mixBlendMode !== "normal") ||
+    (!!st.contain && /layout|paint|strict|content/.test(st.contain)) ||
+    (!!st.willChange && /transform|opacity|filter|backdrop-filter/.test(st.willChange))
+  );
+}
+
+function overlapsClip(
+  rect: DOMRect,
+  clip: { left: number; top: number; right: number; bottom: number },
+): boolean {
+  return (
+    !isEmpty(rect) &&
+    rect.right > clip.left &&
+    rect.left < clip.right &&
+    rect.bottom > clip.top &&
+    rect.top < clip.bottom
+  );
+}
+
+function collectEarlierSiblingOverlays(
+  rootSib: Element,
+  rootSibEntry: CachedStyle,
+  parentInFlexOrGrid: boolean,
+  curLayer: number,
+  curZ: number,
+  clip: { left: number; top: number; right: number; bottom: number },
+  styleEntryOf: (el: Element) => CachedStyle,
+  rectOf: (el: Element) => DOMRect,
+  overlays: Element[],
+) {
+  const visit = (el: Element, entry: CachedStyle, trapped: boolean) => {
+    const inFG = /flex|grid/.test(entry.display);
+    for (const child of Array.from(el.children)) {
+      if (child.hasAttribute("data-glass-skip")) continue;
+      const ce = styleEntryOf(child);
+      if (
+        ce.display === "none" ||
+        ce.visibility === "hidden" ||
+        (ce.style.opacity !== "" && Number(ce.style.opacity) < 0.01)
+      ) {
+        continue;
+      }
+      if (ce.position === "fixed" || ce.position === "sticky") {
+        if (overlapsClip(rectOf(child), clip)) overlays.push(child);
+        continue;
+      }
+      if (!trapped) {
+        const [cl, cz] = layerOf(ce.style, inFG);
+        if (cl > curLayer || (cl === curLayer && cz > curZ)) {
+          if (ce.display !== "contents" && overlapsClip(rectOf(child), clip)) {
+            overlays.push(child);
+            continue;
+          }
+        }
+      }
+      if (ce.display !== "contents" && !overlapsClip(rectOf(child), clip)) continue;
+      visit(child, ce, trapped || createsStackingContext(ce, inFG));
+    }
+  };
+  visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid));
+}
+
 /**
  * Checks whether a scrollable ancestor is opaque and safe for clear glass inside it to ride
  * without recapturing `drawDom` on every scroll frame, returning its clip box and any siblings
@@ -923,10 +1006,7 @@ export function inspectScrollbox(
           bottom: scRect.bottom,
         };
   const scStyle = styleEntryOf(scrollbox).style;
-  const hasFixedOrScrollBgImage =
-    !!scStyle.backgroundImage &&
-    scStyle.backgroundImage !== "none" &&
-    !splitTop(scStyle.backgroundAttachment || "scroll", ",").every((part) => part === "local");
+  const hasBgImage = !!scStyle.backgroundImage && scStyle.backgroundImage !== "none";
   const maskValue = scStyle.maskImage || scStyle.webkitMaskImage;
   const hasMask = !!maskValue && maskValue !== "none";
   const hasBackdropFilter = !!scStyle.backdropFilter && scStyle.backdropFilter !== "none";
@@ -934,10 +1014,20 @@ export function inspectScrollbox(
   let opaque =
     (!scStyle.opacity || Number(scStyle.opacity) >= 0.999) &&
     bgAlpha >= 0.999 &&
-    !hasFixedOrScrollBgImage &&
+    !hasBgImage &&
     !hasMask &&
     !hasBackdropFilter;
   const overlays: Element[] = [];
+
+  if (opaque) {
+    // Live-repainted canvases or videos inside the scrollbox cannot ride a frozen snapshot.
+    for (const el of Array.from(scrollbox.querySelectorAll("canvas, video"))) {
+      if (el instanceof HTMLVideoElement || (el instanceof HTMLCanvasElement && !cleanCanvases.has(el))) {
+        opaque = false;
+        break;
+      }
+    }
+  }
 
   if (opaque) {
     // Intersect clip with any clipping ancestors between scrollbox and root.
@@ -955,7 +1045,8 @@ export function inspectScrollbox(
         clip.bottom = Math.min(clip.bottom, ar.bottom);
       }
     }
-    // Collect any non-fixed sibling painted after scrollbox along the path to root that overlaps clip.
+    // Collect any sibling (or fixed/sticky/higher-stacking descendant of an overlapping earlier sibling)
+    // painted above scrollbox along the path to root that overlaps clip.
     for (
       let cur: Element | null = scrollbox;
       cur && cur !== root && cur.parentElement;
@@ -977,40 +1068,37 @@ export function inspectScrollbox(
         if (
           sibEntry.display === "none" ||
           sibEntry.visibility === "hidden" ||
-          Number(sibEntry.style.opacity) < 0.01
+          (sibEntry.style.opacity !== "" && Number(sibEntry.style.opacity) < 0.01)
         )
           continue;
         if (sibEntry.position === "fixed" || sibEntry.position === "sticky") {
-          const r = rectOf(sib);
-          if (
-            !isEmpty(r) &&
-            r.right > clip.left &&
-            r.left < clip.right &&
-            r.bottom > clip.top &&
-            r.top < clip.bottom
-          ) {
-            overlays.push(sib);
-          }
+          if (overlapsClip(rectOf(sib), clip)) overlays.push(sib);
           continue;
         }
         const [sibLayer, sibZ] = layerOf(sibEntry.style, inFlexOrGrid);
         const paintsAfter =
           sibLayer > curLayer || (sibLayer === curLayer && (sibZ > curZ || (sibZ === curZ && seenCur)));
-        if (!paintsAfter) continue;
+        if (!paintsAfter) {
+          if (sibEntry.display === "contents" || overlapsClip(rectOf(sib), clip)) {
+            collectEarlierSiblingOverlays(
+              sib,
+              sibEntry,
+              inFlexOrGrid,
+              curLayer,
+              curZ,
+              clip,
+              styleEntryOf,
+              rectOf,
+              overlays,
+            );
+          }
+          continue;
+        }
         if (sibEntry.display === "contents") {
           opaque = false;
           break;
         }
-        const r = rectOf(sib);
-        if (
-          !isEmpty(r) &&
-          r.right > clip.left &&
-          r.left < clip.right &&
-          r.bottom > clip.top &&
-          r.top < clip.bottom
-        ) {
-          overlays.push(sib);
-        }
+        if (overlapsClip(rectOf(sib), clip)) overlays.push(sib);
       }
       if (!opaque) break;
     }

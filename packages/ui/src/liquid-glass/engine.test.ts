@@ -1502,4 +1502,84 @@ describe("frame-scoped dom-snapshot cache lifecycle in engine", () => {
       h.cleanup();
     }
   });
+
+  test("S7: invalidates frame dom-snapshot cache immediately after v.drawn() in oversized and batched paths", () => {
+    const h = setupMockGlEngine({
+      maxTexSize: 4096,
+      maxRbSize: 4096,
+      maxVpDims: [4096, 4096],
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+    });
+    try {
+      const child = document.createElement("div");
+      document.body.append(child);
+      let childLeft = 0;
+      child.getBoundingClientRect = () =>
+        ({
+          left: childLeft,
+          top: 0,
+          width: 60,
+          height: 60,
+          right: childLeft + 60,
+          bottom: 60,
+          x: childLeft,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      const seenLefts: number[] = [];
+      const makeLens = (width: number) => () => ({
+        left: 0,
+        top: 0,
+        width,
+        height: 60,
+        unit: 60 / 120,
+        cx: width / 2,
+        cy: 30,
+        hx: width / 2 - 4,
+        hy: 26,
+        radius: 12,
+        bodyX: 0,
+        bevel: 40,
+        shadow: 0,
+        shadowSoftness: 10,
+        shadowOffset: 0,
+        strength: 1,
+        color: [1, 1, 1] as [number, number, number],
+        surface: [1, 1, 1] as [number, number, number],
+        edgeClear: 0.2,
+        cursorLight: false,
+        screenX: width / 2,
+        screenY: 30,
+        refraction: {
+          paint: () => {
+            seenLefts.push(getCachedRect(child).left);
+            return true;
+          },
+          refract: 20,
+          magnify: 0,
+          dispersion: 0.1,
+          blurCenter: 0.35,
+          blurEdge: 2.2,
+          frost: 0.5,
+        },
+      });
+
+      // Oversized (> 2048px maxBatchW) view 1 runs v.drawn() mid-frame and shifts child from 0 -> 140.
+      const v1 = h.makeView("oversized", makeLens(2100));
+      v1.drawn = () => {
+        childLeft = 140;
+      };
+      const v2 = h.makeView("second", makeLens(120));
+      h.engine.add(v1);
+      h.engine.add(v2);
+
+      h.stepFrame(16);
+      expect(seenLefts).toEqual([0, 140]);
+    } finally {
+      h.cleanup();
+    }
+  });
 });

@@ -2704,7 +2704,10 @@ export function createGlassEngine(): GlassEngine | null {
           continue;
         }
         blitTile(job);
-        job.v.drawn?.();
+        if (job.v.drawn) {
+          job.v.drawn();
+          invalidateDomSnapshotCache();
+        }
       }
     } finally {
       flushingBlits = prev;
@@ -4222,7 +4225,10 @@ export function createGlassEngine(): GlassEngine | null {
     const job: BlitJob = { v, tileX, tileY, tileW, tileH, dstX, dstY, devW, devH, cancelled: false };
     if (oversized) {
       blitTile(job);
-      v.drawn?.();
+      if (v.drawn) {
+        v.drawn();
+        invalidateDomSnapshotCache();
+      }
     } else {
       blits.push(job);
     }
