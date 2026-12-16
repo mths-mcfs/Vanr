@@ -945,15 +945,26 @@ describe("the live session without a test in the origin", () => {
     expect(v2.body).toContain("Ana edit.");
     expect(v2.history[0]).toMatchObject({ note: "session", author: { type: "person", id: ana.user.id } });
 
-    // A8: deleting or inserting paragraphs in a dirty v1 draft never shifts escapes onto neighboring blocks.
+    // A8: dirty v1 draft upgrades preserve intact blocks, restore tokens on edited lines, and never alter code.
     const at = new Date("2026-10-22T12:00:00Z");
     const editors = [{ type: "person" as const, id: beto.user.id }];
-    const seedAndOpen = async (title: string, body: string, draftParas: string[]) => {
+    const seedAndOpen = async (
+      title: string,
+      body: string,
+      draftBlocks: (string | { code: string; lang: string })[],
+    ) => {
       const ydoc = new Y.Doc();
-      for (const text of draftParas) {
-        const p = new Y.XmlElement("paragraph");
-        p.insert(0, [new Y.XmlText(text)]);
-        ydoc.getXmlFragment(YFRAGMENT).push([p]);
+      for (const blk of draftBlocks) {
+        const el =
+          typeof blk === "string"
+            ? new Y.XmlElement("paragraph")
+            : (() => {
+                const cb = new Y.XmlElement("code_block");
+                cb.setAttribute("language", blk.lang);
+                return cb;
+              })();
+        el.insert(0, [new Y.XmlText(typeof blk === "string" ? blk : blk.code)]);
+        ydoc.getXmlFragment(YFRAGMENT).push([el]);
       }
       const state = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
       ydoc.destroy();
@@ -981,7 +992,44 @@ describe("the live session without a test in the origin", () => {
     const delM = await seedAndOpen("A8 del mention", `${mLit}\n\n${mReal}\n`, [mReal]);
     expect(delM.pmJson).toContain('"type":"wiki_mention"');
     expect(delM.body).toBe(`${mReal}\n`);
+
+    // A8 (Round 5): editing a word on a line preserves its highlight + mention; converting to code block never inserts `\`.
+    const editedLine = await seedAndOpen(
+      "A8 edited line",
+      "Status ==x=42== for @(vanr:issue:iss_7) today.\n",
+      ["Status ==x=42== for @(vanr:issue:iss_7) tomorrow."],
+    );
+    expect(editedLine.pmJson).toContain('"type":"highlight"');
+    expect(editedLine.pmJson).toContain('"type":"wiki_mention"');
+    expect(editedLine.body).toBe("Status ==x=42== for @(vanr:issue:iss_7) tomorrow.\n");
+
+    const codeFence = await seedAndOpen("A8 para to code block", `Example \\==y=43==\n\n${mReal}\n`, [
+      { code: "Example ==y=43==", lang: "txt" },
+      mReal,
+    ]);
+    expect(codeFence.pmJson).toContain('"type":"code_block"');
+    expect(codeFence.pmJson).toContain('"type":"wiki_mention"');
+    expect(codeFence.body).toBe(`\`\`\`txt\nExample ==y=43==\n\`\`\`\n\n${mReal}\n`);
+
     expect(upgradeLegacyDraftMarkdown(`${mLit}\n`, `${mReal}\n\n${mLit}\n`)).toBe(`${mLit}\n`);
+    expect(
+      upgradeLegacyDraftMarkdown(
+        "Lit \\==foo and \\==a=1== and \\==b=2== and `\\==c=3==` tomorrow.\n",
+        "Lit \\==foo and ==a=1== and \\==b=2== and `\\==c=3==` today.\n",
+      ),
+    ).toBe("Lit \\==foo and ==a=1== and \\==b=2== and `\\==c=3==` tomorrow.\n");
+    expect(upgradeLegacyDraftMarkdown("\\==x=42\\==**bold** tomorrow.\n", "==x=42==**bold** today.\n")).toBe(
+      "==x=42==**bold** tomorrow.\n",
+    );
+    expect(upgradeLegacyDraftMarkdown("Example \\==y=43==\n", "```txt\nExample ==y=43==\n```\n")).toBe(
+      "Example \\==y=43==\n",
+    );
+    expect(
+      upgradeLegacyDraftMarkdown(
+        "Middle\n\nStatus \\==x=42== tomorrow.\n",
+        "Real ==x=42==\n\nMiddle\n\nStatus \\==x=42== today.\n",
+      ),
+    ).toBe("Middle\n\nStatus \\==x=42== tomorrow.\n");
 
     // A9: monotonic codeRanges cursor scales linearly O(N) on 16,000 repeated code + highlight tokens.
     const bigBase = `${"`x` ==x=42== ".repeat(16_000)}\n`;

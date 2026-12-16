@@ -1774,59 +1774,106 @@ function isBackslashEscaped(text: string, pos: number): boolean {
   return (slashes & 1) === 1;
 }
 
-type LineSlice = { start: number; end: number; raw: string; key: string };
+const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+type LineSlice = { start: number; end: number; raw: string; key: string; crossCode: boolean };
+type TokenOccurrence = [key: string, a: number, aEsc: boolean, b: number, bEsc: boolean];
 
-/** Splits non-blank lines and normalizes `\==` / `\@(vanr:...)` outside `codeRanges` via a monotonic cursor. */
-function splitNormalizedLines(text: string): LineSlice[] {
-  const ranges = codeRanges(text);
+/** Returns disjoint, sorted code ranges so a single monotonic cursor handles nested ranges cleanly. */
+function mergedCodeRanges(text: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [a, b] of codeRanges(text)) {
+    if (a >= b) continue;
+    const prev = out[out.length - 1];
+    if (prev && a <= prev[1]) {
+      if (b > prev[1]) prev[1] = b;
+    } else out.push([a, b]);
+  }
+  return out;
+}
+
+function dropChars(text: string, start: number, end: number, drops: number[]): string {
+  if (drops.length === 0) return text.slice(start, end);
+  if (drops.length > 1) drops.sort((a, b) => a - b);
+  const out: string[] = [];
+  let p = start;
+  for (const at of drops) {
+    if (at >= p) {
+      out.push(text.slice(p, at));
+      p = at + 1;
+    }
+  }
+  return out.concat(text.slice(p, end)).join("");
+}
+
+/** Scans `text[start..end)` strictly outside `ranges` (monotonic `cur`) for `@(vanr:...)` and non-triple `==`. */
+function scanLineV2Tokens(
+  text: string,
+  start: number,
+  end: number,
+  ranges: readonly [number, number][],
+  cur: { idx: number },
+  onTok: (raw: string | null, pos: number, esc: boolean) => void,
+): void {
+  for (let i = start; i < end; ) {
+    while (cur.idx < ranges.length && (ranges[cur.idx]?.[1] ?? 0) <= i) cur.idx++;
+    const r = ranges[cur.idx];
+    if (r && i >= r[0] && i < r[1]) {
+      i = r[1] < end ? r[1] : end;
+      continue;
+    }
+    const ch = text.charCodeAt(i);
+    if (ch === 64 && text.startsWith("@(vanr:", i)) {
+      const m = matchWikiMentionAt(text, i);
+      if (m && m.end <= end) {
+        onTok(m.raw, i, i > start && isBackslashEscaped(text, i));
+        i = m.end;
+        continue;
+      }
+    } else if (ch === 61 && i + 1 < end && text.charCodeAt(i + 1) === 61) {
+      const prevEq = i > start && text.charCodeAt(i - 1) === 61 && !isBackslashEscaped(text, i - 1);
+      if (prevEq || (i + 2 < end && text.charCodeAt(i + 2) === 61)) {
+        while (i < end && text.charCodeAt(i) === 61) i++;
+        continue;
+      }
+      onTok(null, i, i > start && isBackslashEscaped(text, i));
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+}
+
+/**
+ * Splits non-blank lines excluding any line fully covered by `ranges` (fenced code blocks, multi-line
+ * code spans/comments, full-line code spans), normalizing `\==` / `\@(vanr:...)` strictly outside code.
+ */
+function splitNonCodeLines(text: string, ranges: readonly [number, number][]): LineSlice[] {
   const lines: LineSlice[] = [];
-  let rangeIdx = 0;
+  const cur = { idx: 0 };
   for (let pos = 0; pos <= text.length; ) {
     const nl = text.indexOf("\n", pos);
     const rawEnd = nl < 0 ? text.length : nl;
     const end = rawEnd > pos && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
     const raw = text.slice(pos, end);
     if (raw.trim()) {
-      const parts: string[] = [];
-      let last = pos;
-      const drop = (at: number) => {
-        if (at > pos && isBackslashEscaped(text, at)) {
-          parts.push(text.slice(last, at - 1));
-          last = at;
-        }
-      };
-      for (let i = pos; i < end; ) {
-        while (rangeIdx < ranges.length && (ranges[rangeIdx]?.[1] ?? 0) <= i) rangeIdx++;
-        const r = ranges[rangeIdx];
-        if (r && i >= r[0] && i < r[1]) {
-          i = r[1] < end ? r[1] : end;
-          continue;
-        }
-        if (text.charCodeAt(i) === 64 && text.startsWith("@(vanr:", i)) {
-          const m = matchWikiMentionAt(text, i);
-          if (m && m.end <= end) {
-            drop(i);
-            i = m.end;
-            continue;
-          }
-        } else if (text.charCodeAt(i) === 61 && i + 1 < end && text.charCodeAt(i + 1) === 61) {
-          const prevEq = i > pos && text.charCodeAt(i - 1) === 61 && !isBackslashEscaped(text, i - 1);
-          if (prevEq || (i + 2 < end && text.charCodeAt(i + 2) === 61)) {
-            while (i < end && text.charCodeAt(i) === 61) i++;
-            continue;
-          }
-          drop(i);
-          i += 2;
-          continue;
-        }
-        i++;
+      while (cur.idx < ranges.length && (ranges[cur.idx]?.[1] ?? 0) <= pos) cur.idx++;
+      const startRange = ranges[cur.idx];
+      if (!startRange || startRange[0] > pos || startRange[1] < end) {
+        let crossCode = Boolean(startRange && startRange[0] < pos && startRange[1] > pos);
+        const drops: number[] = [];
+        scanLineV2Tokens(text, pos, end, ranges, cur, (_raw, at, esc) => {
+          if (esc) drops.push(at - 1);
+        });
+        const endRange = ranges[cur.idx];
+        if (endRange && endRange[0] < end && endRange[1] > end) crossCode = true;
+        lines.push({
+          start: pos,
+          end,
+          raw,
+          key: drops.length ? dropChars(text, pos, end, drops) : raw,
+          crossCode,
+        });
       }
-      lines.push({
-        start: pos,
-        end,
-        raw,
-        key: parts.length ? parts.concat(text.slice(last, end)).join("") : raw,
-      });
     }
     if (nl < 0) break;
     pos = nl + 1;
@@ -1834,44 +1881,160 @@ function splitNormalizedLines(text: string): LineSlice[] {
   return lines;
 }
 
+/** Visits mentions and paired `==...==` spans outside `ranges` on one line using a monotonic cursor. */
+function scanLinePairs(
+  text: string,
+  line: LineSlice,
+  ranges: readonly [number, number][],
+  cur: { idx: number },
+  onPair: (key: string, a: number, aEsc: boolean, b: number, bEsc: boolean) => void,
+): void {
+  let open = -1;
+  let openEsc = false;
+  const innerSlashes: number[] = [];
+  scanLineV2Tokens(text, line.start, line.end, ranges, cur, (raw, pos, esc) => {
+    if (raw !== null) {
+      if (open >= 0 && esc) innerSlashes.push(pos - 1);
+      onPair(raw, pos, esc, -1, false);
+      return;
+    }
+    const prev = esc ? pos - 2 : pos - 1;
+    if (open >= 0 && prev > open + 1 && !isWs(text.charCodeAt(prev))) {
+      const closeStart = esc ? pos - 1 : pos;
+      const inner = innerSlashes.length
+        ? dropChars(text, open + 2, closeStart, innerSlashes)
+        : text.slice(open + 2, closeStart);
+      onPair(`==${inner}==`, open, openEsc, pos, esc);
+      open = -1;
+      innerSlashes.length = 0;
+    } else if (pos + 2 < line.end && !isWs(text.charCodeAt(pos + 2))) {
+      open = pos;
+      openEsc = esc;
+      innerSlashes.length = 0;
+    }
+  });
+}
+
 /**
  * Restores v2 syntax (`@(vanr:<kind>:<id>)` and `==...==`) that v2's serializer escaped solely
- * because a legacy v1 draft stored those tokens as plain text. Aligns unchanged lines against
- * `baseBody` verbatim (prefix/suffix + monotonic pool, O(N)) and scans `codeRanges` monotonically.
+ * because a legacy v1 draft stored those tokens as plain text. Never touches anything inside
+ * `codeRanges(draftMd)`. Layer 1 aligns intact non-code lines verbatim against `baseBody` (O(N));
+ * Layer 2 restores exact unescaped tokens from unconsumed base lines inside edited gaps (O(N)).
  */
 export function upgradeLegacyDraftMarkdown(draftMd: string, baseBody: string): string {
   if (!draftMd.includes("\\==") && !draftMd.includes("\\@(vanr:")) return draftMd;
-  const [baseLines, draftLines] = [splitNormalizedLines(baseBody), splitNormalizedLines(draftMd)];
+  const baseCode = mergedCodeRanges(baseBody);
+  const draftCode = mergedCodeRanges(draftMd);
+  const baseLines = splitNonCodeLines(baseBody, baseCode);
+  const draftLines = splitNonCodeLines(draftMd, draftCode);
   if (!baseLines.length || !draftLines.length) return draftMd;
+
+  // Layer 1: align intact non-code lines (excluding lines intersecting multi-line code spans).
   const matched: (number | null)[] = new Array(draftLines.length).fill(null);
   let [b0, b1, d0, d1] = [0, baseLines.length, 0, draftLines.length];
-  while (b0 < b1 && d0 < d1 && baseLines[b0]?.key === draftLines[d0]?.key) matched[d0++] = b0++;
-  while (b0 < b1 && d0 < d1 && baseLines[b1 - 1]?.key === draftLines[d1 - 1]?.key) matched[--d1] = --b1;
+  while (
+    b0 < b1 &&
+    d0 < d1 &&
+    !baseLines[b0]?.crossCode &&
+    !draftLines[d0]?.crossCode &&
+    baseLines[b0]?.key === draftLines[d0]?.key
+  ) {
+    matched[d0++] = b0++;
+  }
+  while (
+    b0 < b1 &&
+    d0 < d1 &&
+    !baseLines[b1 - 1]?.crossCode &&
+    !draftLines[d1 - 1]?.crossCode &&
+    baseLines[b1 - 1]?.key === draftLines[d1 - 1]?.key
+  ) {
+    matched[--d1] = --b1;
+  }
   if (b0 < b1 && d0 < d1) {
     const pool = new Map<string, { list: number[]; pos: number }>();
     for (let i = b0; i < b1; i++) {
-      const k = (baseLines[i] as LineSlice).key;
-      const e = pool.get(k);
+      const bl = baseLines[i] as LineSlice;
+      if (bl.crossCode) continue;
+      const e = pool.get(bl.key);
       if (e) e.list.push(i);
-      else pool.set(k, { list: [i], pos: 0 });
+      else pool.set(bl.key, { list: [i], pos: 0 });
     }
     let last = b0 - 1;
     for (let j = d0; j < d1; j++) {
-      const e = pool.get((draftLines[j] as LineSlice).key);
+      const dl = draftLines[j] as LineSlice;
+      if (dl.crossCode) continue;
+      const e = pool.get(dl.key);
       if (!e) continue;
       while (e.pos < e.list.length && (e.list[e.pos] as number) <= last) e.pos++;
       if (e.pos < e.list.length) matched[j] = e.list[e.pos++] as number;
       if (matched[j] != null) last = matched[j] as number;
     }
   }
+
+  // Layer 2: for edited non-code lines in each gap, restore tokens unescaped in unconsumed base lines.
+  const patched = new Map<number, string>();
+  const baseCur = { idx: 0 };
+  const draftCur = { idx: 0 };
+  const restoreGap = (gb0: number, gb1: number, gd0: number, gd1: number) => {
+    if (gb0 >= gb1 || gd0 >= gd1) return;
+    const draftToks: { j: number; items: TokenOccurrence[] }[] = [];
+    const wanted = new Set<string>();
+    for (let j = gd0; j < gd1; j++) {
+      const items: TokenOccurrence[] = [];
+      scanLinePairs(draftMd, draftLines[j] as LineSlice, draftCode, draftCur, (k, a, ae, b, be) => {
+        items.push([k, a, ae, b, be]);
+        if (ae || be) wanted.add(k);
+      });
+      if (items.length) draftToks.push({ j, items });
+    }
+    if (wanted.size === 0) return;
+    const baseEscaped = new Map<string, boolean[]>();
+    for (let i = gb0; i < gb1; i++) {
+      scanLinePairs(baseBody, baseLines[i] as LineSlice, baseCode, baseCur, (k, _a, ae, _b, be) => {
+        if (!wanted.has(k)) return;
+        const q = baseEscaped.get(k);
+        if (q) q.push(ae || be);
+        else baseEscaped.set(k, [ae || be]);
+      });
+    }
+    if (baseEscaped.size === 0) return;
+    const seen = new Map<string, number>();
+    for (const { j, items } of draftToks) {
+      const drops: number[] = [];
+      for (const [k, a, ae, b, be] of items) {
+        const q = baseEscaped.get(k);
+        if (!q) continue;
+        const idx = seen.get(k) ?? 0;
+        seen.set(k, idx + 1);
+        if (q[idx] === false) {
+          if (ae) drops.push(a - 1);
+          if (be) drops.push(b - 1);
+        }
+      }
+      if (drops.length) {
+        const dl = draftLines[j] as LineSlice;
+        patched.set(j, dropChars(draftMd, dl.start, dl.end, drops));
+      }
+    }
+  };
+  let [prevB, prevD] = [0, 0];
+  for (let j = 0; j < draftLines.length; j++) {
+    const bi = matched[j];
+    if (bi == null) continue;
+    restoreGap(prevB, bi, prevD, j);
+    prevB = bi + 1;
+    prevD = j + 1;
+  }
+  restoreGap(prevB, baseLines.length, prevD, draftLines.length);
+
   const parts: string[] = [];
   let pos = 0;
   for (let j = 0; j < draftLines.length; j++) {
-    const bi = matched[j];
     const dl = draftLines[j] as LineSlice;
-    const bl = bi == null ? undefined : baseLines[bi];
-    if (!bl || bl.raw === dl.raw) continue;
-    parts.push(draftMd.slice(pos, dl.start), bl.raw);
+    const bi = matched[j];
+    const next = bi != null ? (baseLines[bi] as LineSlice).raw : patched.get(j);
+    if (next === undefined || next === dl.raw) continue;
+    parts.push(draftMd.slice(pos, dl.start), next);
     pos = dl.end;
   }
   return parts.length ? parts.concat(draftMd.slice(pos)).join("") : draftMd;
