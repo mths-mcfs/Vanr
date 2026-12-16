@@ -29,11 +29,7 @@ export function useSession(): {
   };
 }
 
-/**
- * Opt-in session hook that also tracks `isFetching` and `isSuccess` for fail-closed permission gates
- * during live revalidation (kept separate from `useSession` so screens that don't need revalidation
- * tracking keep TanStack Query's tracked-property subscription surface unchanged).
- */
+/** Opt-in session hook that also subscribes to background revalidation (`isFetching` / `isSuccess`). */
 export function useLiveSession(): {
   me: Me | null | undefined;
   isLoading: boolean;

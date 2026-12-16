@@ -32,7 +32,16 @@ export type LiveEvent =
   /** The server changed what this person may do on the page (a lock, a revoked read): read it again. */
   | { type: "rights" };
 
-export type Live = { doc: Y.Doc; provider: HocuspocusProvider };
+export type Live = {
+  doc: Y.Doc;
+  provider: HocuspocusProvider;
+  /** Synchronous read-only flag updated immediately on 4409/4403/4422/4401/4412/4413/readonly sync. */
+  isReadOnly?: () => boolean;
+  /** Synchronous access-revocation flag updated immediately on 4403/4401/auth failure. */
+  isRevoked?: () => boolean;
+  /** Subscribes to synchronous read-only transitions before React flushes state updates. */
+  onReadOnlyChange?: (listener: (readOnly: boolean) => void) => () => void;
+};
 
 export type LiveState = {
   live: Live | null;
@@ -131,9 +140,19 @@ export function useLive(
     let stopped = false;
     // What the first sync brings is the draft as the page was read; what the server sends after it is new.
     let synced = false;
+    let syncReadOnly = false;
+    let syncRevoked = false;
+    const readOnlyListeners = new Set<(readOnly: boolean) => void>();
+    const setSyncReadOnly = (next: boolean) => {
+      if (syncReadOnly === next) return;
+      syncReadOnly = next;
+      for (const listener of readOnlyListeners) listener(next);
+    };
     /** The server took the page away from this person: stop for good, never reconnect. */
     const deny = () => {
       stopped = true;
+      syncRevoked = true;
+      setSyncReadOnly(true);
       setStatus("denied");
       socket.disconnect();
       handler.current({ type: "rights" });
@@ -141,6 +160,7 @@ export function useLive(
     /** The client's editor schema is older than the server's: stop reconnecting and ask for a reload. */
     const outdated = () => {
       stopped = true;
+      setSyncReadOnly(true);
       setStatus("outdated");
       socket.disconnect();
     };
@@ -158,9 +178,11 @@ export function useLive(
       },
       onSynced: () => {
         synced = true;
+        const ro = provider.authorizedScope === "readonly";
+        setSyncReadOnly(ro);
         setStatus("synced");
         setReady(true);
-        setReadOnly(provider.authorizedScope === "readonly");
+        setReadOnly(ro);
         handler.current({ type: "synced" });
       },
       onAuthenticationFailed: deny,
@@ -172,19 +194,28 @@ export function useLive(
           setStatus((current) => (current === "connecting" ? "connecting" : "offline"));
       },
       onClose: ({ event }) => {
-        if (event.code === WIKI_CLOSE.sessionEnded) gate.ended();
-        else if (
+        if (event.code === WIKI_CLOSE.sessionEnded) {
+          stopped = true;
+          syncRevoked = true;
+          setSyncReadOnly(true);
+          setStatus("denied");
+          socket.disconnect();
+          gate.ended();
+        } else if (
           event.code === WIKI_CLOSE.OUTDATED_SCHEMA ||
           (event.code === WIKI_CLOSE.revoked && event.reason === "outdated-schema")
         )
           outdated();
         else if (event.code === WIKI_CLOSE.revoked) deny();
         else if (event.code === WIKI_CLOSE.readOnly) {
-          // Locked while open: write nothing until the reconnect says which scope this person has now.
+          // Locked while open: block edits synchronously before React renders, until reconnect confirms scope.
+          setSyncReadOnly(true);
           setReadOnly(true);
           handler.current({ type: "rights" });
-        } else if (event.code === WIKI_CLOSE.outOfSync || event.code === WIKI_CLOSE.tooLarge)
+        } else if (event.code === WIKI_CLOSE.outOfSync || event.code === WIKI_CLOSE.tooLarge) {
+          setSyncReadOnly(true);
           setGeneration((n) => n + 1);
+        }
       },
       onUnsyncedChanges: ({ number }) => setUnsynced(number),
       onAwarenessChange: () => setPeers(peersOf(provider)),
@@ -201,8 +232,20 @@ export function useLive(
     setStatus("connecting");
     setReady(false);
     setTouched(false);
-    setLive({ doc, provider });
+    setLive({
+      doc,
+      provider,
+      isReadOnly: () => syncReadOnly,
+      isRevoked: () => syncRevoked,
+      onReadOnlyChange: (listener) => {
+        readOnlyListeners.add(listener);
+        return () => {
+          readOnlyListeners.delete(listener);
+        };
+      },
+    });
     return () => {
+      readOnlyListeners.clear();
       doc.off("update", onUpdate);
       setLive(null);
       setPeers([]);

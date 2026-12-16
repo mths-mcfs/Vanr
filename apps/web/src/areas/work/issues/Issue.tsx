@@ -7,15 +7,16 @@
 import { useIsFetching } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type {
-  Issue,
-  IssueActivity,
-  IssueColumn,
-  IssuePatch,
-  IssuePriority,
-  ProjectMember,
-  ProjectVisibility,
-  Sector,
+import {
+  can,
+  type Issue,
+  type IssueActivity,
+  type IssueColumn,
+  type IssuePatch,
+  type IssuePriority,
+  type ProjectMember,
+  type ProjectVisibility,
+  type Sector,
 } from "@vanr/contract";
 import {
   Button,
@@ -43,18 +44,20 @@ import {
   BookOpen,
   Check,
   CircleDot,
+  LayoutTemplate,
   MoreHorizontal,
   Pencil,
   Settings2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useLiveSession } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { TemplatesDialog } from "../projects/TemplatesDialog.tsx";
 import { RichText } from "../RichText.tsx";
 import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
@@ -128,8 +131,8 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
   );
   if (!valid) return <Missing workspaceId={workspaceId} />;
   if (issue.isPending) return <ScreenLoading />;
-  // A 404 on a later read (the issue went, or its channel was left) wins over what was read before.
-  if (issue.isError && isApiError(issue.error) && issue.error.status === 404)
+  // A 404/403 on a later read (the issue went, or access was revoked) wins over what was read before.
+  if (issue.isError && isApiError(issue.error) && (issue.error.status === 404 || issue.error.status === 403))
     return <Missing workspaceId={workspaceId} />;
   if (issue.isError && issue.data === undefined) {
     return (
@@ -143,7 +146,12 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
   }
   return (
     <Screen width="narrow" className="work-issue">
-      <IssueDetail workspaceId={workspaceId} issue={issue.data} />
+      <IssueDetail
+        workspaceId={workspaceId}
+        issue={issue.data}
+        sourceFetching={issue.isFetching}
+        sourceError={issue.isError ? issue.error : null}
+      />
     </Screen>
   );
 }
@@ -183,18 +191,31 @@ export function IssueDetail({
   columns: providedColumns,
   peek,
   onClose,
+  sourceFetching = false,
+  sourceError = null,
 }: {
   workspaceId: string;
   issue: Issue;
   columns?: readonly IssueColumn[];
   peek?: boolean;
   onClose?: () => void;
+  sourceFetching?: boolean;
+  sourceError?: unknown;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const client = useVanrClient();
   const actors = useActors(workspaceId);
   const session = useLiveSession();
+  const liveSession = session;
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const sessionErrored =
+    liveSession.failed || (!liveSession.isLoading && !liveSession.isFetching && liveSession.me === null);
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
 
@@ -315,10 +336,32 @@ export function IssueDetail({
   const sector = useIssueSector(workspaceId, currentProject?.sectorId ?? null, issue.channelId);
   const outcome = useOutcome();
   const [managing, setManaging] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(issue.title);
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(issue.description);
+
+  // S1: require live, settled session + source issue + project/member queries before allowing Save as template
+  // (cached admin role cannot unlock saving during getMe or getIssueBySeq revalidation or error).
+  const permissionsChecking =
+    liveSession.isFetching ||
+    sourceFetching ||
+    (projectId !== null && currentProjectQuery.isFetching) ||
+    (projectId !== null &&
+      currentProject?.visibility === "private" &&
+      !isAdminLive &&
+      privateMembers.isFetching);
+  const canEditLive =
+    sessionLive &&
+    sourceError === null &&
+    !sourceFetching &&
+    canEdit &&
+    !permissionsChecking &&
+    (projectId === null ||
+      currentProject?.visibility !== "private" ||
+      isAdminLive ||
+      (!privateMembers.isPending && !privateMembers.isError && privateMembers.data !== undefined));
 
   useEffect(() => {
     if (!canEdit) {
@@ -326,6 +369,28 @@ export function IssueDetail({
       setEditingDesc(false);
     }
   }, [canEdit]);
+
+  // S1: close Save as template dialog if session, source issue, or source edit permission is lost or errored.
+  useEffect(() => {
+    if (!savingTemplate) return;
+    if (
+      sessionErrored ||
+      sourceError !== null ||
+      permissionsError !== null ||
+      (!permissionsChecking && !canEditLive)
+    ) {
+      setSavingTemplate(false);
+    }
+  }, [canEditLive, permissionsChecking, permissionsError, savingTemplate, sessionErrored, sourceError]);
+
+  const prevTemplateSourceRef = useRef(`${issue.id}:${projectId ?? ""}`);
+  useEffect(() => {
+    const key = `${issue.id}:${projectId ?? ""}`;
+    if (prevTemplateSourceRef.current !== key) {
+      prevTemplateSourceRef.current = key;
+      setSavingTemplate(false);
+    }
+  }, [issue.id, projectId]);
 
   const refreshes = (args: { body: IssuePatch }, updated: Issue) => {
     const targetProjectId =
@@ -577,6 +642,11 @@ export function IssueDetail({
                         onSelect={toggleArchive}
                       >
                         {archived ? t("issue.restore") : t("issue.archive")}
+                      </MenuItem>
+                    )}
+                    {canEditLive && (
+                      <MenuItem icon={<LayoutTemplate size={14} />} onSelect={() => setSavingTemplate(true)}>
+                        {t("templates.saveTask")}
                       </MenuItem>
                     )}
                     <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
@@ -832,6 +902,18 @@ export function IssueDetail({
             workspaceId={workspaceId}
             fields={fields.data ?? []}
             onClose={() => setManaging(false)}
+          />
+        )}
+        {savingTemplate && (
+          <TemplatesDialog
+            workspaceId={workspaceId}
+            mode={{
+              kind: "save-task",
+              issue,
+              project: currentProject,
+            }}
+            canEditSource={canEditLive}
+            onClose={() => setSavingTemplate(false)}
           />
         )}
       </div>

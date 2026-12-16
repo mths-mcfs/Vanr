@@ -1306,7 +1306,9 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
     await app.user.upload(input, [one, two]);
 
     // Wait for both uploads to finish and for the first PATCH (`one.txt`) to start in flight.
-    await waitFor(() => expect(server.calls.filter((c) => c.method === "completeFileUpload")).toHaveLength(2));
+    await waitFor(() =>
+      expect(server.calls.filter((c) => c.method === "completeFileUpload")).toHaveLength(2),
+    );
     await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
 
     const cancelOne = (await screen.findByRole("button", { name: "Cancel one.txt" })) as HTMLButtonElement;

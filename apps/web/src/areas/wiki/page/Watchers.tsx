@@ -125,10 +125,10 @@ export function Watchers({
   const common = useMessages("common");
   const watchers = useApiQuery("listWikiWatchers", { workspaceId, query: { pageId: page.slug } });
   const [editing, setEditing] = useState<KnowledgeWatcher | "new" | null>(null);
-  const list = watchers.data ?? [];
+  const list = watchers.isError ? [] : (watchers.data ?? []);
   return (
     <section className="wiki-watchers" aria-label={t("watchers.title")}>
-      {watchers.isError && watchers.data === undefined ? (
+      {watchers.isError ? (
         // A side section that fails to load says so in place, without interrupting the page it sits beside.
         <Callout
           tone="danger"
@@ -160,7 +160,7 @@ export function Watchers({
           ))}
         </ul>
       )}
-      {editable && (
+      {editable && !watchers.isError && (
         <div className="wiki-watchers__add">
           <Button size="sm" variant="quiet" icon={<Icon icon={Plus} />} onClick={() => setEditing("new")}>
             {t("watchers.add")}

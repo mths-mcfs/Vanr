@@ -893,3 +893,69 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
     });
   });
 });
+
+describe("cross-project column guard in Issues and Commands", () => {
+  test("offers only the task's own project statuses in Commands for a project task, and only global columns for a projectless task", async () => {
+    const server = newServer();
+    // Rename prj_catalogue statuses so they are clearly distinct from workspace global columns.
+    const catTodo = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_todo");
+    const catProgress = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_in_progress");
+    const roadmapTodo = server.work.projectStatuses.find((st) => st.id === "col_prj_roadmap_todo");
+    if (!catTodo || !catProgress || !roadmapTodo) throw new Error("Expected seeded project statuses");
+    catTodo.name = "Catalogue queue";
+    catProgress.name = "Catalogue press";
+    roadmapTodo.name = "Roadmap intake";
+
+    // Attach #1 to prj_catalogue; keep #2 workspace-global (projectId: null).
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    const second = server.work.issues.find((issue) => issue.number === 2);
+    if (!first || !second) throw new Error("Expected seeded issues #1 and #2");
+    first.projectId = "prj_catalogue";
+    first.columnId = catTodo.id;
+    first.status = "todo";
+    second.projectId = null;
+
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "To do" });
+
+    // Select project task #1 and open Commands via `.` shortcut.
+    const firstLink = screen.getByRole("link", { name: /^#1 Reprint the spring catalogue/ });
+    await act(async () => firstLink.focus());
+    fireEvent.keyDown(window, { key: "." });
+
+    const dialog1 = await screen.findByRole("dialog", { name: "Commands for #1" });
+    await waitFor(() =>
+      expect(within(dialog1).getByRole("option", { name: /Move to Catalogue press/ })).toBeDefined(),
+    );
+    const moveOptions1 = within(dialog1)
+      .getAllByRole("option")
+      .map((opt) => opt.textContent ?? "")
+      .filter((text) => text.startsWith("Move to "));
+    // Must contain prj_catalogue statuses and NEVER global "In progress" or other project "Roadmap intake".
+    expect(moveOptions1).toContain("Move to Catalogue press");
+    expect(moveOptions1).not.toContain("Move to In progress");
+    expect(moveOptions1).not.toContain("Move to Roadmap intake");
+
+    // Moving #1 via Commands updates its columnId to Catalogue press.
+    await app.user.click(within(dialog1).getByRole("option", { name: "Move to Catalogue press" }));
+    await waitFor(() =>
+      expect(server.work.issues.find((issue) => issue.number === 1)?.columnId).toBe(catProgress.id),
+    );
+
+    // Select workspace-global task #2 and open Commands via `.` shortcut.
+    const secondLink = screen.getByRole("link", { name: /^#2 Draft the release notes/ });
+    await act(async () => secondLink.focus());
+    fireEvent.keyDown(window, { key: "." });
+
+    const dialog2 = await screen.findByRole("dialog", { name: "Commands for #2" });
+    const moveOptions2 = within(dialog2)
+      .getAllByRole("option")
+      .map((opt) => opt.textContent ?? "")
+      .filter((text) => text.startsWith("Move to "));
+    // Must contain only workspace-global columns, never prj_catalogue or prj_roadmap statuses.
+    expect(moveOptions2).toContain("Move to To do");
+    expect(moveOptions2).not.toContain("Move to Catalogue queue");
+    expect(moveOptions2).not.toContain("Move to Catalogue press");
+    expect(moveOptions2).not.toContain("Move to Roadmap intake");
+  });
+});

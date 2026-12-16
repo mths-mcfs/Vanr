@@ -38,6 +38,7 @@ export type CodeBlockText = {
   plain: string;
   diff: string;
   mermaid: string;
+  base?: string;
   copy: string;
   copied: string;
   copyFailed: string;
@@ -45,10 +46,22 @@ export type CodeBlockText = {
   copiedLabel: string;
 };
 
+export type CodeBlockExtensionContext = {
+  createSelect: (
+    initialLanguage: string,
+    onChange: (nextLanguage: string) => void,
+  ) => {
+    select: HTMLSelectElement;
+    destroy: () => void;
+  };
+  editableListeners: Set<() => void>;
+};
+
 export type CodeBlockRenderer = (
   node: ProseMirrorNode,
   view: EditorView,
   getPos: () => number | undefined,
+  context: CodeBlockExtensionContext,
 ) => NodeView;
 
 export type CodeBlocksOptions = {
@@ -100,6 +113,7 @@ function displayLanguage(raw: string, text: CodeBlockText): string {
     return LANGUAGE_LABELS[canonical] ?? trimmed;
   }
   if (trimmed.toLowerCase() === "mermaid") return text.mermaid;
+  if (trimmed.toLowerCase() === "base" && text.base !== undefined) return text.base;
   return trimmed;
 }
 
@@ -120,6 +134,13 @@ function populateLanguageSelect(select: HTMLSelectElement, labels: CodeBlockText
   mermaid.value = "mermaid";
   mermaid.textContent = labels.mermaid;
   select.append(mermaid);
+
+  if (labels.base !== undefined) {
+    const base = document.createElement("option");
+    base.value = "base";
+    base.textContent = labels.base;
+    select.append(base);
+  }
 }
 
 function createStandaloneLanguageSelect(
@@ -146,6 +167,7 @@ function normalizedSelectValue(raw: string): string {
   if (trimmed === "") return "";
   const lower = trimmed.toLowerCase();
   if (lower === "mermaid") return "mermaid";
+  if (lower === "base") return "base";
   return normalizeLanguage(trimmed) ?? trimmed;
 }
 
@@ -439,9 +461,15 @@ export function codeBlocks(options: CodeBlocksOptions): MilkdownPlugin[] {
 
   const isSpecialized = (lang: string): boolean => rendererFor(lang) !== null;
 
+  const extensionContext: CodeBlockExtensionContext = {
+    createSelect: (initialLanguage, onChange) =>
+      createStandaloneLanguageSelect(options.code, initialLanguage, onChange),
+    editableListeners,
+  };
+
   const viewPlugin = $view(codeBlockSchema.node, () => (node, view, getPos) => {
     const specialized = rendererFor(String(node.attrs.language ?? ""));
-    if (specialized !== null) return specialized(node, view, getPos);
+    if (specialized !== null) return specialized(node, view, getPos, extensionContext);
     return new CodeBlockView(node, view, getPos, options.code, isSpecialized, editableListeners);
   });
 

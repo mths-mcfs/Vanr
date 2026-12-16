@@ -16,6 +16,7 @@ import { KnowledgeGroup } from "./KnowledgeTab.tsx";
 import { PeopleView } from "./Members.tsx";
 import { BudgetView, SectorIdentity } from "./Overview.tsx";
 import { ProcessesGroup } from "./ProcessesTab.tsx";
+import { ProjectsGroup } from "./ProjectsGroup.tsx";
 import { SettingsView, SetupGroup } from "./Settings.tsx";
 import { isArchived } from "./shared.ts";
 import { SECTOR_VIEWS, SectorLink, type SectorSubView, SectorTile } from "./TabState.tsx";
@@ -60,6 +61,7 @@ function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: 
         <>
           <SectorIdentity {...props} />
           <ProcessesGroup {...props} />
+          <ProjectsGroup {...props} />
           <KnowledgeGroup {...props} />
           <SetupGroup {...props} />
         </>

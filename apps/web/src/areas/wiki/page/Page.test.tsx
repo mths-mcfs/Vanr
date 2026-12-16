@@ -607,6 +607,108 @@ describe("a wiki page", () => {
     await waitFor(() => expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(true));
   });
 
+  test("inline editor upload inherits channelId on channel pages, confirms on private pages, and blocks after 4409 lock", async () => {
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    const wikiSocket = FakeCollabSocket as unknown as new (url: string) => WebSocket;
+
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist !== undefined) checklist.access = { kind: "channel", channelId: "chn_print" };
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana", server, wikiSocket });
+    await title();
+    const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+    await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("true"));
+
+    fireEvent.change(screen.getByTestId("wiki-upload-image"), {
+      target: { files: [new File(["png"], "diagram.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(
+        app.server.files.files.some((file) => file.title === "diagram.png" && file.channelId === "chn_print"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(editor.querySelector('img[src*="/blob?format=inline"]')).not.toBeNull());
+
+    // Simulate a 4409 lock from the collab server AND immediately trigger paste/input in the SAME
+    // synchronous turn before React flushes setReadOnly(true) (A4): zero API calls.
+    const callsBeforeLock = server.calls.filter((call) => call.method === "uploadFile").length;
+    await act(async () => {
+      FakeCollabSocket.instances.at(-1)?.serverClose(4409, "reconnect-read-only");
+      fireEvent.paste(editor, {
+        clipboardData: { files: [new File(["png"], "same-turn-lock.png", { type: "image/png" })], items: [] },
+      });
+      fireEvent.change(screen.getByTestId("wiki-upload-image"), {
+        target: { files: [new File(["png"], "after-lock.png", { type: "image/png" })] },
+      });
+    });
+    await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("false"));
+    expect(server.calls.filter((call) => call.method === "uploadFile")).toHaveLength(callsBeforeLock);
+    app.unmount();
+
+    // A1: cached page says channel, but server changed page access to private before upload triggers.
+    FakeCollabSocket.instances = [];
+    const staleServer = newServer();
+    const stalePage = staleServer.wiki.pages[0];
+    if (stalePage !== undefined) stalePage.access = { kind: "channel", channelId: "chn_print" };
+    const staleApp = await renderApp({ path: EDIT, signedInAs: "usr_ana", server: staleServer, wikiSocket });
+    await title();
+    const staleEditor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+    await waitFor(() => expect(staleEditor.getAttribute("contenteditable")).toBe("true"));
+    // Mutate server-side access to private without triggering client refetch yet.
+    if (stalePage !== undefined) {
+      stalePage.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
+    }
+    fireEvent.paste(staleEditor, {
+      clipboardData: { files: [new File(["png"], "revalidated.png", { type: "image/png" })], items: [] },
+    });
+    const revalDialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    expect(staleServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await staleApp.user.click(within(revalDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(staleServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    staleApp.unmount();
+
+    // Private page: upload must show ConfirmDialog before any uploadFile API call.
+    FakeCollabSocket.instances = [];
+    const privateServer = newServer();
+    const salaries = await renderApp({
+      path: `${WIKI}/salaries?mode=edit`,
+      signedInAs: "usr_ana",
+      server: privateServer,
+      wikiSocket,
+    });
+    await title();
+    const privateEditor = await screen.findByRole("textbox", { name: "Text of Salaries" });
+    await waitFor(() => expect(privateEditor.getAttribute("contenteditable")).toBe("true"));
+
+    fireEvent.change(screen.getByTestId("wiki-upload-attachment"), {
+      target: { files: [new File(["pdf"], "payroll.pdf", { type: "application/pdf" })] },
+    });
+    const dialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await salaries.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+
+    fireEvent.change(screen.getByTestId("wiki-upload-attachment"), {
+      target: { files: [new File(["pdf"], "payroll.pdf", { type: "application/pdf" })] },
+    });
+    const dialog2 = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    await salaries.user.click(within(dialog2).getByRole("button", { name: "Upload anyway" }));
+    await waitFor(() =>
+      expect(
+        privateServer.files.files.some((file) => file.title === "payroll.pdf" && file.channelId === null),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(privateEditor.querySelector('a[href*="/blob?format=inline"]')?.textContent).toBe("payroll.pdf"),
+    );
+    salaries.unmount();
+  });
+
   test("empty page templates apply workspace templates, surface audience errors, and populate starters in live edit", async () => {
     const server = newServer();
     server.wiki.pages.push(
@@ -1392,6 +1494,219 @@ describe("a wiki page", () => {
     server.unforce("getWikiPage");
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await heading()).toBeDefined();
+  });
+
+  test("creating a subpage from [[ on a restricted page inherits parentId and parent access", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_secret_parent",
+      slug: "secret-parent",
+      title: "Secret parent",
+      folder: "Private",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Secret parent",
+          body: "[[New Secret Child",
+          author: { type: "person", id: "usr_ana" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Child Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/secret-parent?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Secret parent" });
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Secret parent" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Secret parent" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Child Spe"));
+
+      // Focus the editor and move the caret to the end of `[[Child Spe`, then finish typing `c`.
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Child Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Child Spec”" });
+      fireEvent.mouseDown(option);
+
+      await waitFor(() =>
+        expect(
+          server.calls.some(
+            (call) =>
+              call.method === "createWikiPage" &&
+              call.params.title === "Child Spec" &&
+              call.params.parentId === "pg_secret_parent" &&
+              call.params.inheritParentAccess === true,
+          ),
+        ).toBe(true),
+      );
+      const child = server.wiki.pages.find((page) => page.title === "Child Spec");
+      expect(child?.parentId).toBe("pg_secret_parent");
+      expect(child?.access).toEqual({ kind: "private", userIds: ["usr_ana"], agentIds: [] });
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("A1: collab close 4409 synchronously blocks menu subpage creation and Yjs writes in the same tick", async () => {
+    const server = newServer();
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Locked Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Locked Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Locked Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Locked Spec”" });
+
+      const ws = FakeCollabSocket.instances[0];
+      expect(ws).toBeDefined();
+      const sentAfterLock: Uint8Array[] = [];
+      if (ws !== undefined) {
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          sentAfterLock.push(bytes);
+          origSend(data);
+        };
+      }
+
+      // Fire 4409 and click the still-mounted option in the EXACT same synchronous tick before React re-renders.
+      act(() => {
+        ws?.serverClose(4409, "page_locked");
+        fireEvent.mouseDown(option);
+        fireEvent.keyDown(editorEl, { key: "Enter" });
+      });
+
+      await waitFor(() => expect(screen.queryByRole("option", { name: /Locked Spec/ })).toBeNull());
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+      expect(sentAfterLock).toEqual([]);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("A5: missing parent page id blocks quick subpage creation instead of creating an open root page", async () => {
+    const server = newServer();
+    const baseDetail = (
+      server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }
+    ).detail.bind(server.wiki);
+    (server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }).detail = (
+      ...args: unknown[]
+    ) => {
+      const result = { ...baseDetail(...args) };
+      delete result.id;
+      return result;
+    };
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Orphan Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Orphan Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Orphan Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(screen.queryByRole("option", { name: /Create subpage/ })).toBeNull();
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
   });
 
   describe("automatic table of contents (PageToc)", () => {
