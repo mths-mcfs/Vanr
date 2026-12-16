@@ -7,7 +7,20 @@ import { DesktopRelease, RunnerOutages } from "./shapes.ts";
 
 export type ReduceRunnerAccessBody =
   | { removeFolder: { path: string; agentId?: string } }
-  | { disableTool: "browser" | "claude" | "codex" | "commands" };
+  | {
+      disableTool:
+        | "browser"
+        | "claude"
+        | "codex"
+        | "commands"
+        | "antigravity"
+        | "acp"
+        | "opencode"
+        | "cursor"
+        | "cline"
+        | "copilot"
+        | "hermes";
+    };
 
 export const runners = {
   listRunners: e("GET", "/api/v1/workspaces/:workspaceId/runners", s.field("runners", s.array(C.Runner))),

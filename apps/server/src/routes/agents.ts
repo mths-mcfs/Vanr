@@ -11,6 +11,7 @@ import {
   type Credential,
   type CustomModelSpec,
   can,
+  HARNESS_EXECUTORS,
   type InstructionVersion,
   type Model,
   type Run,
@@ -80,7 +81,14 @@ import {
 } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
-import { type Executor, executorModelOk, harnessView, withPlanOwner, withPlanOwners } from "../runners/plans";
+import {
+  type Executor,
+  executorModelOk,
+  executorOptionFor,
+  harnessView,
+  withPlanOwner,
+  withPlanOwners,
+} from "../runners/plans";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { toSkill } from "./skills";
 
@@ -952,7 +960,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       c,
       z
         .object({
-          harness: z.enum(["model", "claude_code", "codex"]),
+          harness: z.enum(["model", ...HARNESS_EXECUTORS]),
           model: z.string().max(120).optional(),
           fallback: z.boolean().optional(),
           agreeToPlanTerms: z.boolean().optional(),
@@ -969,7 +977,9 @@ export function registerAgents(app: Hono<AppEnv>) {
       if (input.harness !== row.harnessKind || modelChanged) throw forbidden();
     }
     const view = await harnessView(deps, row, me.userId);
-    const option = view.options.find((o) => o.kind === input.harness);
+    const option =
+      view.options.find((o) => o.kind === input.harness) ??
+      (input.harness !== "model" ? await executorOptionFor(deps, row, input.harness, me.userId) : undefined);
     // Choosing again the harness already saved asks for nothing (e.g. only changing the model).
     if (remote && input.harness !== row.harnessKind && !option?.available) {
       throw conflict("harness.unavailable", "This harness is not available on the agent's environment", {

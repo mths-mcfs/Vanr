@@ -10,7 +10,13 @@ import { z } from "zod";
 import type { AppDeps } from "../context";
 import { RunnerCallError } from "../runners/hub";
 import { networkPolicyFor } from "../runners/network";
-import { EXECUTOR_NAME, type Executor, type RunHarness, type UnavailableCode } from "../runners/plans";
+import {
+  EXECUTOR_NAME,
+  EXECUTOR_SPECS,
+  type Executor,
+  type RunHarness,
+  type UnavailableCode,
+} from "../runners/plans";
 
 /** The cap of one turn on the runner (it includes waiting for a tool's approval). */
 const HARNESS_TURN_SECONDS = 6 * 3600;
@@ -81,6 +87,7 @@ const CODE_FROM_RUNNER: Partial<Record<string, UnavailableCode>> = {
   not_allowed: "tool_off",
   not_logged_in: "not_logged_in",
   plan_limit: "plan_limit",
+  unsupported: "runner_old",
 };
 
 function harnessError(err: unknown, executor: Executor, runnerId: string): unknown {
@@ -131,6 +138,19 @@ export function remoteProvider(
       // The harness only reaches its own CLI's domain; the mode goes along because the runner has a single proxy.
       const canceled = () => new RunnerCallError("canceled", "Canceled before the turn ended");
       if (req.signal.aborted) throw canceled();
+      const requiredFeature = EXECUTOR_SPECS[harness.executor].requiresFeature;
+      if (
+        requiredFeature &&
+        deps.runners.isOnline(harness.runner.id) &&
+        !deps.runners.has(harness.runner.id, requiredFeature)
+      ) {
+        throw new HarnessError(
+          "runner_old",
+          `${EXECUTOR_NAME[harness.executor]} requires a newer runner (${requiredFeature})`,
+          harness.executor,
+          harness.runner.id,
+        );
+      }
       // The access is taken before the policy read: a revoke during it still cancels the turn.
       const authorized = deps.runners.authorization(harness.runner.id, input.agent.id);
       const network = await networkPolicyFor(deps, {
@@ -227,6 +247,7 @@ const NOTICE_TEXT: Partial<Record<UnavailableCode, string>> = {
   not_logged_in: "is not logged in to a plan on the runner",
   plan_limit: "hit the plan's usage limit; try again later",
   no_environment: "needs a paired runner",
+  runner_old: "requires a newer runner version",
 };
 
 /** The agent's message when the runner's harness couldn't answer (it shows translated). */

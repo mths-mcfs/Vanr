@@ -220,6 +220,13 @@ export default {
   "harness.kind.model": "Modelo",
   "harness.kind.claude_code": "Claude Code",
   "harness.kind.codex": "Codex",
+  "harness.kind.antigravity": "Antigravity",
+  "harness.kind.acp": "Agente ACP",
+  "harness.kind.opencode": "OpenCode",
+  "harness.kind.cursor": "Cursor",
+  "harness.kind.cline": "Cline",
+  "harness.kind.copilot": "GitHub Copilot",
+  "harness.kind.hermes": "Hermes",
 
   "agentSkills.title": "Skills",
   "agentSkills.failed": "Não foi possível carregar as skills",

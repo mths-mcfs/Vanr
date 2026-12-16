@@ -7,7 +7,7 @@
 
 import { encodeLiveFrame, type Role, type RunnerAccess } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import type { RunnerFrame } from "@vanr/engine/runner-protocol";
+import { RUNNER_TOOLS, type RunnerFrame } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
@@ -482,8 +482,8 @@ export async function updateRunnerAccess(deps: AppDeps, runnerId: string, access
   const workspaceId = await deps.db.transaction(async (tx) => {
     const [runner] = await tx.select().from(runners).where(eq(runners.id, runnerId)).for("update");
     if (!runner) return null;
-    const toolsReduced = (["browser", "claude", "codex", "commands"] as const).some(
-      (tool) => runner.access.tools[tool] && !access.tools[tool],
+    const toolsReduced = RUNNER_TOOLS.some(
+      (tool) => Boolean(runner.access.tools[tool]) && !access.tools[tool],
     );
     const foldersReduced = runner.access.folders.some((folder) => {
       const grants = access.folders.filter((grant) => grant.path === folder.path);

@@ -2,8 +2,10 @@ import type {
   BrowserLevel,
   CommandApprovalMode,
   CommandRule,
+  HarnessExecutor,
   InjectionSignal,
   InterventionFailReason,
+  RunnerAccess,
   RunnerCli,
   RunnerSandbox,
   SecretBrowserBinding,
@@ -34,7 +36,7 @@ const workspace = () =>
 
 export interface RunnerAccessRow {
   folders: { path: string; agents: string[] }[];
-  tools: { claude: boolean; codex: boolean; commands: boolean; browser: boolean };
+  tools: RunnerAccess["tools"];
 }
 
 /**
@@ -72,9 +74,9 @@ export const runners = pgTable(
       .$type<RunnerAccessRow>()
       .notNull()
       .default({ folders: [], tools: { claude: false, codex: false, commands: false, browser: false } }),
-    executors: jsonb("executors").$type<("claude_code" | "codex")[]>().notNull().default([]),
-    /** Claude Code and Codex login on the runner (subscription, API key, none). */
-    cli: jsonb("cli").$type<{ claude_code?: RunnerCli; codex?: RunnerCli }>().notNull().default({}),
+    executors: jsonb("executors").$type<HarnessExecutor[]>().notNull().default([]),
+    /** Login/configuration state of each CLI on the runner (`subscription`, `configured`, `api_key`, `none`). */
+    cli: jsonb("cli").$type<Partial<Record<HarnessExecutor, RunnerCli>>>().notNull().default({}),
     browser: boolean("browser").notNull().default(false),
     paused: boolean("paused").notNull().default(false),
     lastOnlineAt: ts("last_online_at"),

@@ -10,6 +10,7 @@ import type {
   AssignmentRole,
   AssignmentSubmission,
   AssignmentUsage,
+  HarnessExecutor,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -232,10 +233,18 @@ export async function agentOf(db: Db, row: AssignmentRow): Promise<AgentRow> {
   return a;
 }
 
-const executorsOf = (m: {
-  executors: ("claude_code" | "codex")[];
+type JobExecutor = "claude_code" | "codex";
+
+const isJobExecutor = (executor: HarnessExecutor): executor is JobExecutor =>
+  executor === "claude_code" || executor === "codex";
+
+export const executorsOf = (m: {
+  executors: readonly HarnessExecutor[];
   access: { tools: { claude: boolean; codex: boolean } };
-}) => m.executors.filter((e) => (e === "claude_code" ? m.access.tools.claude : m.access.tools.codex));
+}): JobExecutor[] =>
+  m.executors
+    .filter(isJobExecutor)
+    .filter((e) => (e === "claude_code" ? m.access.tools.claude : m.access.tools.codex));
 
 export async function runningJobsOf(db: Db, assignmentId: string) {
   return db
