@@ -571,6 +571,58 @@ function paragraphFromText(schema: Schema, text: string): ProseMirrorNode {
   return text === "" ? paragraph.create() : paragraph.create(null, schema.text(text));
 }
 
+function escapeMarkdownAlt(alt: string): string {
+  return alt
+    .replace(/([\\[\]])/g, "\\$1")
+    .replace(/&/g, "&amp;")
+    .replace(/\r\n|\r|\n/g, "&#10;");
+}
+
+function hasBalancedParens(text: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function formatMarkdownDestination(dest: string): string {
+  // CommonMark bare destinations cannot contain whitespace, ASCII control chars, `<`, `>`, `\`,
+  // or unbalanced parentheses; wrap in `<...>` and escape `\`, `<`, `>` when any apply.
+  const needsAngleBrackets =
+    dest === "" ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: CommonMark forbids ASCII control chars in bare destinations
+    /[\u0000-\u0020\u007f]/.test(dest) ||
+    /\s/.test(dest) ||
+    dest.includes("<") ||
+    dest.includes(">") ||
+    dest.includes("\\") ||
+    !hasBalancedParens(dest);
+  if (!needsAngleBrackets) return dest;
+  const escaped = dest.replace(/([\\<>])/g, "\\$1").replace(/\r\n|\r|\n/g, "%0A");
+  return `<${escaped}>`;
+}
+
+function escapeMarkdownTitle(title: string): string {
+  return title
+    .replace(/([\\"])/g, "\\$1")
+    .replace(/&/g, "&amp;")
+    .replace(/\r\n|\r|\n/g, "&#10;");
+}
+
+function formatMarkdownImage(src: string, alt: string, title: string): string {
+  if (src === "" && title === "") return alt;
+  const escapedAlt = escapeMarkdownAlt(alt);
+  const dest = formatMarkdownDestination(src);
+  const titlePart = title !== "" ? ` "${escapeMarkdownTitle(title)}"` : "";
+  return `![${escapedAlt}](${dest}${titlePart})`;
+}
+
 function atomLeafText(leaf: ProseMirrorNode): string {
   switch (leaf.type.name) {
     case "wiki_link":
@@ -586,7 +638,8 @@ function atomLeafText(leaf: ProseMirrorNode): string {
     case "image": {
       const src = String(leaf.attrs.src ?? "");
       const alt = String(leaf.attrs.alt ?? "");
-      return src === "" ? alt : `![${alt}](${src})`;
+      const title = typeof leaf.attrs.title === "string" ? leaf.attrs.title : "";
+      return formatMarkdownImage(src, alt, title);
     }
     default:
       return leaf.textContent;
@@ -607,7 +660,10 @@ function markDelimiters(mark: Mark): [string, string] | null {
       return ["`", "`"];
     case "link": {
       const href = String(mark.attrs.href ?? "");
-      return ["[", `](${href})`];
+      const title = typeof mark.attrs.title === "string" ? mark.attrs.title : "";
+      const dest = formatMarkdownDestination(href);
+      const titlePart = title !== "" ? ` "${escapeMarkdownTitle(title)}"` : "";
+      return ["[", `](${dest}${titlePart})`];
     }
     default:
       return null;

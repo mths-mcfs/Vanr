@@ -13,6 +13,7 @@ import {
   type Usage,
 } from "@vanr/engine/models/types";
 import { and, eq, inArray } from "drizzle-orm";
+import { officialPolicies } from "../src/ci/evaluator";
 import type { SectorCompleteInput } from "../src/context";
 import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
@@ -152,6 +153,7 @@ describe("wiki writes (S3, A3)", () => {
       updatedBy: by(),
       docKind: "policy",
       docStatus: "official",
+      officialVersion: 1,
     });
     const { run } = await runStep(
       wikiStep("update", { pageId: id, title: "Refunds", body: "Refunds within 30 days!" }),
@@ -159,9 +161,13 @@ describe("wiki writes (S3, A3)", () => {
     expect(run?.status).toBe("succeeded");
     expect(await pageRow(id)).toMatchObject({
       sectorId: null,
-      docStatus: "official",
+      docStatus: "draft",
+      officialVersion: 1,
       body: "Refunds within 30 days!",
     });
+    // S3: writeVersion materialized v1 before writing v2 so Business CI keeps reading the pinned official text.
+    const active = await officialPolicies(server.deps.db)({ workspaceId, sectorIds: [], actor: by() });
+    expect(active.find((p) => p.id === id)?.body).toBe("Refunds within 30 days.");
   });
 
   test("a run the agent started, with nobody asking, puts no page in the sector (S7)", async () => {
@@ -477,6 +483,7 @@ describe("business_ci on the server's evaluator (S2)", () => {
       updatedBy: by(),
       docKind: "policy",
       docStatus: "official",
+      officialVersion: 1,
     });
     // Only the reviewer's verdict is fake: it decides on what the prompt shows it.
     const { reviews, restore } = fakeReviews((prompt) => {
@@ -601,7 +608,13 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
     const { db } = server.deps;
     const ops = newId("sec");
     await db.insert(sectors).values({ id: ops, workspaceId, name: "Ops", slug: `ops-${++n}` });
-    const page = { workspaceId, sectorId: ops, docKind: "policy", docStatus: "official" } as const;
+    const page = {
+      workspaceId,
+      sectorId: ops,
+      docKind: "policy",
+      docStatus: "official",
+      officialVersion: 1,
+    } as const;
     const policy = async (policySpec: unknown, body = "", access: unknown = null) => {
       const id = newId("wiki");
       const values = { ...page, id, slug: `p-${++n}`, title: `Policy ${n}`, body, updatedBy: by() };
@@ -993,6 +1006,7 @@ describe("a whole process on a sector with no agent (PR-4 live scenario)", () =>
       updatedBy: by(),
       docKind: "policy",
       docStatus: "official",
+      officialVersion: 1,
     });
     const processId = newId("proc");
     await db

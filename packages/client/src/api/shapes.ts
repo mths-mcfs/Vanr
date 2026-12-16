@@ -296,7 +296,12 @@ export const WikiPromotionReport = s.object({
     policySpec: s.nullable(C.WikiPolicySpec),
   }),
   brokenLinks: s.array(s.object({ target: s.string, state: s.literal("missing", "trashed") })),
-  contradictions: s.array(s.object({ page: s.object(PageRefShape), summary: s.string })),
+  contradictions: s.array(
+    s.object({
+      page: s.object({ ...PageRefShape, version: s.number, currentVersion: s.optional(s.number) }),
+      summary: s.string,
+    }),
+  ),
   neighbors: s.array(s.object({ ...PageRefShape, docKind: C.WikiDocKind, sectorId: s.nullable(s.string) })),
   impactedProcesses: s.array(
     s.object({ id: s.string, name: s.string, sectorId: s.string, status: s.string }),
@@ -305,6 +310,7 @@ export const WikiPromotionReport = s.object({
   modelChecked: s.boolean,
   uncheckedNeighbors: s.number,
   officialSnapshot: s.string,
+  reportHash: s.string,
   outOfBudget: s.boolean,
   testModel: s.boolean,
 });

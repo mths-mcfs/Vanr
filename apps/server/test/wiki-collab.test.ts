@@ -393,6 +393,7 @@ describe("attacks on the collaboration socket", () => {
     expect(await admin.md()).not.toContain("INTRUSION");
     expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
     expect((await apiError(beto.api.wiki.publishWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
+    expect((await apiError(beto.api.wiki.deleteWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
     // Unlocking drops the connections; on reconnecting, the check applies again.
     admin.close();
     member.close();
@@ -1308,5 +1309,73 @@ describe("live annotation notifications (#111)", () => {
     await Bun.sleep(100);
     expect(b.stateless.filter((e) => e.type === "annotations_changed")).toEqual([]);
     b.close();
+  });
+
+  test("an official policy in review keeps blocking non-governor live writes until explicitly demoted (F5)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const W = `/api/v1/workspaces/${workspaceId}/wiki`;
+    const created = await ana.browser.json(`${W}/pages`, "POST", {
+      title: "Policy in review",
+      body: BODY,
+      docKind: "policy",
+    });
+    expect(created.status).toBe(201);
+    const page = (await created.json()) as { slug: string; version: number };
+    const promoted = await ana.browser.json(`${W}/pages/${page.slug}/promote`, "POST", {
+      parentVersion: page.version,
+    });
+    expect(promoted.status).toBe(200);
+    // Governor edits the official policy: tip enters review (draft + officialVersion = 2).
+    const inReview = await ana.api.wiki.replaceWikiPage(workspaceId, page.slug, {
+      body: "# Plan\n\nRevised in review.\n",
+      parentVersion: 2,
+    });
+    expect(inReview).toMatchObject({ docStatus: "draft", version: 3, officialVersion: 2 });
+
+    // Even if the draft tip's docKind changes to doc, the pinned official revision is still a policy.
+    const kindChanged = await ana.browser.json(`${W}/pages/${page.slug}/meta`, "PATCH", {
+      parentVersion: 3,
+      docKind: "doc",
+    });
+    expect(kindChanged.status).toBe(200);
+    expect(await kindChanged.json()).toMatchObject({
+      docKind: "doc",
+      docStatus: "draft",
+      version: 4,
+      officialVersion: 2,
+    });
+
+    const name = `wiki/${workspaceId}/${page.slug}`;
+    const member = connect(server, beto.browser, workspaceId, name);
+    await member.synced;
+    await member.edit((md) => md.replace("Revised", "INTRUSION"));
+    await until(() => member.syncStatus.includes(false));
+    await server.deps.wikiLive.settled();
+    expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
+    expect((await apiError(beto.api.wiki.publishWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
+    expect((await apiError(beto.api.wiki.deleteWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
+
+    // Explicit demote clears officialVersion and triggers recheckPage on open connections.
+    let closed = false;
+    member.provider.on("close", () => {
+      closed = true;
+    });
+    const demoted = await ana.browser.json(`${W}/pages/${page.slug}/meta`, "PATCH", {
+      parentVersion: 4,
+      docStatus: "draft",
+    });
+    expect(demoted.status).toBe(200);
+    expect(await demoted.json()).toMatchObject({ docStatus: "draft", version: 5, officialVersion: null });
+    await until(() => closed);
+    member.close();
+
+    // After demotion, a plain member can edit and publish live again.
+    const memberAfter = connect(server, beto.browser, workspaceId, name);
+    await memberAfter.synced;
+    await memberAfter.edit((md) => md.replace("Revised", "Member edit"));
+    await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
+    const published = await beto.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
+    expect(published.body).toContain("Member edit");
+    memberAfter.close();
   });
 });

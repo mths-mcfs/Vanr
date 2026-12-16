@@ -2,7 +2,14 @@
 // `select`, the options with ids); each issue's value is in `issues.fields`, checked here against the kind.
 // A view keeps an AND/OR filter that the web app applies to the issues the person sees (the list is already
 // scoped to them); the server only checks its shape.
-import type { IssueField, IssueFieldValue, IssueFilter, IssueView } from "@vanr/contract";
+import type {
+  IssueField,
+  IssueFieldValue,
+  IssueFilter,
+  IssueView,
+  IssueViewSort,
+  ProjectViewType,
+} from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -187,10 +194,37 @@ export const filterSchema = z
       ctx.addIssue({ code: "custom", message: `At most ${FILTER_MAX_RULES} rules` });
   }) as unknown as z.ZodType<IssueFilter>;
 
+export const EMPTY_ISSUE_FILTER: IssueFilter = { match: "all", rules: [] };
+export const VIEW_TYPES = [
+  "list",
+  "board",
+  "calendar",
+  "timeline",
+] as const satisfies readonly ProjectViewType[];
+export const viewFieldKeySchema = z
+  .string()
+  .regex(/^(?:[a-zA-Z][a-zA-Z0-9_]{0,31}|field:[A-Za-z0-9_-]{1,64})$/);
+export const viewSortSchema = z
+  .array(
+    z
+      .object({
+        key: viewFieldKeySchema,
+        dir: z.enum(["asc", "desc"]),
+      })
+      .strict(),
+  )
+  .max(10) as unknown as z.ZodType<IssueViewSort[]>;
+export const viewColumnsSchema = z.array(viewFieldKeySchema).max(40);
+
 export const toView = (r: ViewRow): IssueView => ({
   id: r.id,
   name: r.name,
   filter: r.filter,
+  projectId: r.projectId,
+  viewType: r.viewType,
+  groupBy: r.groupBy,
+  sortBy: r.sortBy,
+  columns: r.columns,
   shared: r.shared,
   createdBy: r.createdBy,
   createdAt: r.createdAt.toISOString(),

@@ -112,6 +112,7 @@ async function policyIn(sectorId: string, body: string) {
     updatedBy: by(),
     docKind: "policy",
     docStatus: "official",
+    officialVersion: 1,
   });
   return id;
 }

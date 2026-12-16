@@ -186,7 +186,7 @@ describe("the issues' other states", () => {
 });
 
 describe("a new issue", () => {
-  test("its list lines become criteria, and it lands on top of its column", async () => {
+  test("human creation keeps Markdown list lines in the description without creating AI criteria, and lands on top of its column", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
@@ -194,14 +194,14 @@ describe("a new issue", () => {
     expect(within(dialog).queryByText(/of 300 characters/) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Fix the guillotine");
     await app.user.click(within(dialog).getByRole("textbox", { name: "Description" }));
-    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done\n- ");
-    expect(within(dialog).getByText(/2 acceptance criteria/)).toBeDefined();
+    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done");
+    expect(within(dialog).queryByText(/acceptance criteria/) === null).toBe(true);
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
     const created = app.server.work.issues.find((issue) => issue.number === 4);
-    expect([created?.description, created?.criteria.map((c) => c.text), created?.priority]).toEqual([
-      "The blade drifts.",
-      ["Blade aligned", "Test cut done"],
+    expect([created?.description, created?.criteria, created?.priority]).toEqual([
+      "The blade drifts.\n- Blade aligned\n- [ ] Test cut done",
+      [],
       "none",
     ]);
     await waitFor(() => expect(rowNumbers(group("To do"))).toEqual([4, 1]));

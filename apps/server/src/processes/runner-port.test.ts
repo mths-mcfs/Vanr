@@ -353,6 +353,7 @@ beforeAll(async () => {
     title: "Ship policy",
     docKind: "policy",
     docStatus: "official",
+    officialVersion: 1,
     sectorId: sector,
     updatedBy: { type: "person", id: ana.id } as never,
     policySpec: {

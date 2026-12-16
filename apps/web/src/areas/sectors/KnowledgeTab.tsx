@@ -35,15 +35,23 @@ export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
           </SheetNote>
         ) : (
           <Group label={label}>
-            {pages.map((page) => (
-              <Row
-                key={page.slug}
-                title={page.title}
-                detail={t(`knowledge.detail.${page.docKind ?? "doc"}.${page.docStatus ?? "draft"}`)}
-                value={t("knowledge.updated", { when: when(page.updatedAt) })}
-                link={<AppLink route="wikiPage" params={{ workspaceId, pageId: page.slug }} />}
-              />
-            ))}
+            {pages.map((page) => {
+              const kind = page.docKind ?? "doc";
+              const status = page.docStatus ?? "draft";
+              const detail =
+                status === "draft" && page.officialVersion != null
+                  ? t(`knowledge.detail.${kind}.in_review`, { version: page.officialVersion })
+                  : t(`knowledge.detail.${kind}.${status}`);
+              return (
+                <Row
+                  key={page.slug}
+                  title={page.title}
+                  detail={detail}
+                  value={t("knowledge.updated", { when: when(page.updatedAt) })}
+                  link={<AppLink route="wikiPage" params={{ workspaceId, pageId: page.slug }} />}
+                />
+              );
+            })}
             {held.map((base) => (
               <Row
                 key={base.id}

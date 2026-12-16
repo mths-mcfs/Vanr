@@ -526,6 +526,7 @@ describe("desk outcomes", () => {
         updatedBy: by,
         docKind: "faq_external" as const,
         docStatus: "official" as const,
+        officialVersion: 1,
       });
       const delivery = faq("delivery", "Delivery", "Five days.\n\n## Returns\n\nAsk the courier.", null);
       const returns = faq("returns", "Returns", "Thirty days, with the receipt.", world.sectorId);

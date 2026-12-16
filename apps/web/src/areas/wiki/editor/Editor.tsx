@@ -17,11 +17,17 @@ import { BlockProvider, block } from "@milkdown/kit/plugin/block";
 import { clipboard } from "@milkdown/kit/plugin/clipboard";
 import { cursor } from "@milkdown/kit/plugin/cursor";
 import { indent } from "@milkdown/kit/plugin/indent";
+import type { Node as ProseNode } from "@milkdown/kit/prose/model";
 import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
-import { configureWikiMarkdown, wikiLinkNode, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import {
+  configureWikiMarkdown,
+  linkLabel,
+  wikiLinkNode,
+  wikiMarkdownPlugins,
+} from "@vanr/engine/wiki/milkdown";
 import { Icon } from "@vanr/ui";
 import { FilePlus, FileText, GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
@@ -44,6 +50,7 @@ import {
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
+import { sameTocHeadings, type TocHeading } from "../page/PageToc.tsx";
 import { BlockMenu } from "./BlockMenu.tsx";
 import { BubbleMenu, type SelectionRect } from "./BubbleMenu.tsx";
 import {
@@ -62,7 +69,9 @@ import {
   toggleInlineMark,
   turnBlockInto,
 } from "./blockOps.ts";
-import { diagrams } from "./mermaid.ts";
+import { callouts } from "./callout.ts";
+import { codeBlocks } from "./code-block.ts";
+import { type CommentHighlights, commentHighlightsKey, commentHighlightsPlugin } from "./comments-plugin.ts";
 import {
   blockTargetKey,
   blockTargetPlugin,
@@ -70,14 +79,16 @@ import {
   openForcedSlashMeta,
   type TrackedBlockTarget,
   type Trigger,
+  taskCheckboxes,
   triggerPlugin,
   wikiLinkInputRule,
   wikiLinkView,
 } from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
-import { filterSlash, fold, type SlashItem } from "./slash.ts";
+import { filterSlash, fold, type SlashCategory, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
+import { toggles } from "./toggle.ts";
 
 export type LinkCandidate = { slug: string; title: string; folder: string; altTitles: readonly string[] };
 
@@ -87,6 +98,10 @@ export type EditorHandle = {
    * share it; false when there is none.
    */
   scrollToHeading: (text: string, nth?: number) => boolean;
+  /** Scrolls to the `index`-th H1–H4 heading in document order (used by PageToc); false when absent. */
+  scrollToTocHeading: (index: number) => boolean;
+  /** Scrolls to an inline comment highlight matching `annotationId`; false when not found. */
+  scrollToComment: (annotationId: string) => boolean;
   focus: () => void;
   /** Whether the mounted editor serializes to empty Markdown; null while Milkdown is still mounting. */
   isEmpty: () => boolean | null;
@@ -125,6 +140,8 @@ type Props = {
   hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links" | "hasSlashMatch">;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
+  /** Optional inline highlights for open anchored comments. */
+  commentHighlights?: CommentHighlights | null;
   /** Optional discrete per-block Human vs Agent provenance overlay. */
   provenance?: ProvenanceOverlay | null;
   /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
@@ -133,6 +150,10 @@ type Props = {
   onPick?: (picked: Picked | null) => void;
   /** Triggered when the person asks to comment on the currently selected passage. */
   onComment?: (picked: Picked) => void;
+  /** Triggered when a person clicks an inline comment highlight in the document. */
+  onSelectComment?: (annotationId: string) => void;
+  /** Triggered when the document's H1–H4 headings change (initial mount and live edits). */
+  onHeadingsChange?: (headings: TocHeading[]) => void;
   /** The editor is made and holds its document: the live one, or the published text read only. */
   onReady?: (kind: EditorSource["kind"]) => void;
 };
@@ -153,6 +174,78 @@ export function trimPicked(raw: string, before: string, after: string): Picked |
 
 const AROUND = 64;
 const BLOCKS = "\n\n";
+
+function visibleHeadingText(heading: ProseNode): string {
+  const parts: string[] = [];
+  heading.descendants((child) => {
+    if (child.isText && child.text !== undefined) {
+      parts.push(child.text);
+      return false;
+    }
+    if (child.type.name === "wiki_link") {
+      parts.push(linkLabel(String(child.attrs.raw ?? "")));
+      return false;
+    }
+    if (child.type.name === "wiki_mention") {
+      const kind = String(child.attrs.kind ?? "");
+      if (kind !== "") parts.push(`@${kind}`);
+      return false;
+    }
+    if (child.type.name === "wiki_raw") {
+      parts.push(String(child.attrs.raw ?? ""));
+      return false;
+    }
+    if (child.type.name === "image") {
+      const alt = String(child.attrs.alt ?? "");
+      if (alt !== "") parts.push(alt);
+      return false;
+    }
+    return true;
+  });
+  return parts.join("").trim();
+}
+
+function extractDocHeadings(doc: ProseNode): TocHeading[] {
+  const items: TocHeading[] = [];
+  const seen = new Map<string, number>();
+  let domIndex = 0;
+  doc.descendants((node) => {
+    if (node.type.name !== "heading") return true;
+    const level = Number(node.attrs.level ?? 1);
+    if (level < 1 || level > 4) return false;
+    const currentIndex = domIndex;
+    domIndex += 1;
+    const text = visibleHeadingText(node);
+    if (text === "") return false;
+    const norm = text.toLowerCase();
+    const nth = seen.get(norm) ?? 0;
+    seen.set(norm, nth + 1);
+    items.push({ level, text, nth, index: currentIndex, id: `${level}:${norm}:${nth}` });
+    return false;
+  });
+  return items;
+}
+
+/** Emits the document's headings on mount and whenever the ProseMirror document changes. */
+const headingsPlugin = (onHeadings: () => ((headings: TocHeading[]) => void) | undefined) =>
+  $prose(
+    () =>
+      new Plugin({
+        view(initialView) {
+          let last = extractDocHeadings(initialView.state.doc);
+          onHeadings()?.(last);
+          return {
+            update(view, previous) {
+              if (previous.doc.eq(view.state.doc)) return;
+              const next = extractDocHeadings(view.state.doc);
+              if (sameTocHeadings(last, next)) return;
+              last = next;
+              onHeadings()?.(next);
+            },
+          };
+        },
+      }),
+  );
 
 type SelectionSnapshot = {
   format: SelectionFormatState;
@@ -246,7 +339,7 @@ const selectionPlugin = (callbacks: {
   );
 
 type MenuItem =
-  | { kind: "slash"; item: SlashItem; label: string; icon: LucideIcon }
+  | { kind: "slash"; item: SlashItem; label: string; description: string; icon: LucideIcon }
   | { kind: "page"; page: LinkCandidate; label: string; icon: LucideIcon }
   | { kind: "create"; title: string; label: string; icon: LucideIcon };
 
@@ -304,6 +397,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const gripButtonRef = useRef<HTMLButtonElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const keyboardMenuNavRef = useRef(false);
   const blockProviderRef = useRef<BlockProvider | null>(null);
   const draggedRef = useRef(false);
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
@@ -340,7 +435,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     href: (resolved, target, anchor) => latest.current.hooks.href(resolved, target, anchor),
     links: new Set(),
     hasSlashMatch: (query, place) =>
-      filterSlash(query, (item) => words.current(`slash.${item.id}`), place).length > 0,
+      filterSlash(
+        query,
+        (item) => words.current(`slash.${item.id}`),
+        place,
+        (item) => words.current(`slash.desc.${item.id}`),
+      ).length > 0,
     trigger: (next) =>
       setTrigger((current) =>
         current !== null &&
@@ -354,9 +454,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     menuKey: (key) => {
       const open = menu.current;
       if (open.items.length === 0) return false;
-      if (key === "ArrowDown") setActive((index) => (index + 1) % open.items.length);
-      else if (key === "ArrowUp") setActive((index) => (index - 1 + open.items.length) % open.items.length);
-      else {
+      if (key === "ArrowDown") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index + 1) % open.items.length);
+      } else if (key === "ArrowUp") {
+        keyboardMenuNavRef.current = true;
+        setActive((index) => (index - 1 + open.items.length) % open.items.length);
+      } else {
         const item = open.items[open.active];
         if (item !== undefined) open.pick(item);
       }
@@ -378,6 +482,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     editorRef.current?.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       view.dispatch(view.state.tr.setMeta(proposedKey, latest.current.proposed));
+    });
+  }, []);
+
+  const showComments = useCallback(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setMeta(commentHighlightsKey, latest.current.commentHighlights ?? null));
     });
   }, []);
 
@@ -484,16 +595,47 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }),
       )
       .use(proposedChanges(frame, setEdited))
+      .use(commentHighlightsPlugin(() => latest.current.onSelectComment))
+      .use(headingsPlugin(() => latest.current.onHeadingsChange))
       .use(provenanceBlocks())
+      .use(taskCheckboxes)
       .use(tables)
       .use(
-        diagrams(() => ({
-          label: words.current("diagram.label"),
-          showSource: words.current("diagram.showSource"),
-          hideSource: words.current("diagram.hideSource"),
-          broken: words.current("diagram.broken"),
-          outside: words.current("diagram.outside"),
+        callouts(() => ({
+          typeLabel: words.current("callout.type"),
+          info: words.current("callout.info"),
+          tip: words.current("callout.tip"),
+          warning: words.current("callout.warning"),
+          note: words.current("callout.note"),
         })),
+      )
+      .use(
+        toggles(() => ({
+          expand: words.current("toggle.expand"),
+          collapse: words.current("toggle.collapse"),
+        })),
+      )
+      .use(
+        codeBlocks({
+          code: () => ({
+            languageLabel: words.current("code.language"),
+            plain: words.current("code.plain"),
+            diff: words.current("code.diff"),
+            mermaid: words.current("code.mermaid"),
+            copy: words.current("code.copy"),
+            copied: words.current("code.copied"),
+            copyFailed: words.current("code.copyFailed"),
+            copyLabel: words.current("code.copyLabel"),
+            copiedLabel: words.current("code.copiedLabel"),
+          }),
+          diagram: () => ({
+            label: words.current("diagram.label"),
+            showSource: words.current("diagram.showSource"),
+            hideSource: words.current("diagram.hideSource"),
+            broken: words.current("diagram.broken"),
+            outside: words.current("diagram.outside"),
+          }),
+        }),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
     editor.use(
@@ -521,6 +663,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       }
       editorRef.current = editor;
       showProposed();
+      showComments();
       showProvenance();
       if (live === null) {
         latest.current.onReady?.("static");
@@ -544,10 +687,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showProvenance]);
+  }, [source, frame, showProposed, showComments, showProvenance]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: comment highlights are read through `latest`; updates re-apply pure inline decorations.
+  useEffect(() => showComments(), [props.commentHighlights, showComments]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the overlay is read through `latest`; changes re-apply block gutter decorations.
   useEffect(() => showProvenance(), [props.provenance, showProvenance]);
@@ -701,7 +847,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         let seen = 0;
         view.state.doc.descendants((node, position) => {
           if (at !== null) return false;
-          if (node.type.name === "heading" && node.textContent.trim().toLowerCase() === wanted) {
+          if (node.type.name === "heading" && visibleHeadingText(node).toLowerCase() === wanted) {
             if (seen === nth) at = position;
             seen += 1;
           }
@@ -712,6 +858,61 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         if (dom instanceof HTMLElement) {
           dom.scrollIntoView({ block: "start", behavior: "smooth" });
           found = true;
+        }
+      });
+      return found;
+    },
+    scrollToTocHeading(index) {
+      let found = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        let at: number | null = null;
+        let seen = 0;
+        view.state.doc.descendants((node, position) => {
+          if (at !== null) return false;
+          if (node.type.name === "heading") {
+            const level = Number(node.attrs.level ?? 1);
+            if (level >= 1 && level <= 4) {
+              if (seen === index) at = position;
+              seen += 1;
+            }
+            return false;
+          }
+          return true;
+        });
+        if (at === null) return;
+        const dom = view.nodeDOM(at);
+        if (dom instanceof HTMLElement) {
+          dom.scrollIntoView({ block: "start", behavior: "smooth" });
+          found = true;
+        }
+      });
+      return found;
+    },
+    scrollToComment(annotationId) {
+      let found = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        for (const el of view.dom.querySelectorAll<HTMLElement>(
+          "[data-annotation-ids], [data-annotation-id]",
+        )) {
+          const ids = el.getAttribute("data-annotation-ids")?.split(" ") ?? [];
+          if (ids.includes(annotationId) || el.getAttribute("data-annotation-id") === annotationId) {
+            el.scrollIntoView({ block: "center", behavior: "smooth" });
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          const range = commentHighlightsKey.getState(view.state)?.resolved.get(annotationId);
+          if (range !== null && range !== undefined) {
+            const dom = view.domAtPos(range.from).node;
+            const target = dom instanceof HTMLElement ? dom : dom.parentElement;
+            if (target !== null) {
+              target.scrollIntoView({ block: "center", behavior: "smooth" });
+              found = true;
+            }
+          }
         }
       });
       return found;
@@ -827,11 +1028,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const items = useMemo<MenuItem[]>(() => {
     if (trigger === null) return [];
     const slashLabel = (item: SlashItem) => t(`slash.${item.id}`);
+    const slashDesc = (item: SlashItem) => t(`slash.desc.${item.id}`);
     if (trigger.kind === "slash") {
-      return filterSlash(trigger.query, slashLabel, trigger.place).map((item) => ({
+      return filterSlash(trigger.query, slashLabel, trigger.place, slashDesc).map((item) => ({
         kind: "slash",
         item,
         label: slashLabel(item),
+        description: slashDesc(item),
         icon: item.icon,
       }));
     }
@@ -854,6 +1057,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the menu goes back to its first item when it changes.
   useEffect(() => setActive(0), [trigger?.kind, trigger?.from, trigger?.query]);
+
+  // Keep the keyboard-selected `/` or `[[` menu item scrolled into view without moving focus off the editor.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll whenever keyboard navigation updates `active`.
+  useEffect(() => {
+    if (!keyboardMenuNavRef.current) return;
+    keyboardMenuNavRef.current = false;
+    const selected = menuRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+    if (typeof selected?.scrollIntoView === "function") {
+      selected.scrollIntoView({ block: "nearest" });
+    }
+  }, [active, trigger]);
 
   const pick = (item: MenuItem) => {
     const editor = editorRef.current;
@@ -1206,6 +1420,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       )}
       {props.editable && at !== null && (
         <div
+          ref={menuRef}
           className="wiki-menu"
           role="listbox"
           aria-label={
@@ -1215,26 +1430,61 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           }
           style={at}
         >
-          {items.map((item, index) => (
-            <button
-              key={`${item.kind}:${item.kind === "page" ? item.page.slug : item.label}`}
-              type="button"
-              role="option"
-              aria-selected={index === active}
-              className="wiki-menu__item"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pick(item);
-              }}
-              onMouseEnter={() => setActive(index)}
-            >
-              <Icon icon={item.icon} />
-              <span>{item.label}</span>
-              {item.kind === "page" && item.page.folder !== "" && (
-                <span className="wiki-menu__hint">{item.page.folder}</span>
-              )}
-            </button>
-          ))}
+          {(() => {
+            let lastCategory: SlashCategory | null = null;
+            const showCategories = trigger?.kind === "slash" && trigger.place === "text";
+            return items.map((item, index) => {
+              const categoryHeading =
+                showCategories && item.kind === "slash" && item.item.category !== lastCategory
+                  ? item.item.category
+                  : null;
+              if (item.kind === "slash") lastCategory = item.item.category;
+              const descId = item.kind === "slash" ? `wiki-slash-desc-${item.item.id}` : undefined;
+              return (
+                <div
+                  key={`${item.kind}:${item.kind === "page" ? item.page.slug : item.kind === "slash" ? item.item.id : item.label}`}
+                  className="wiki-menu__entry"
+                  role="presentation"
+                >
+                  {categoryHeading !== null && (
+                    <div className="wiki-menu__group" role="presentation">
+                      {t(`slash.group.${categoryHeading}`)}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={index === active}
+                    aria-label={item.kind === "slash" ? item.label : undefined}
+                    aria-describedby={descId}
+                    className="wiki-menu__item"
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      pick(item);
+                    }}
+                    onMouseEnter={() => setActive(index)}
+                  >
+                    <Icon icon={item.icon} />
+                    {item.kind === "slash" ? (
+                      <span className="wiki-menu__text">
+                        <span className="wiki-menu__title">{item.label}</span>
+                        <span id={descId} className="wiki-menu__desc">
+                          {item.description}
+                        </span>
+                      </span>
+                    ) : (
+                      <>
+                        <span>{item.label}</span>
+                        {item.kind === "page" && item.page.folder !== "" && (
+                          <span className="wiki-menu__hint">{item.page.folder}</span>
+                        )}
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            });
+          })()}
         </div>
       )}
     </div>

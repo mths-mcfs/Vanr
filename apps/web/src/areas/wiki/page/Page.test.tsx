@@ -54,13 +54,13 @@ describe("a wiki page", () => {
     await waitFor(() => expect(app.address()).toBe(PAGE));
   });
 
-  test("Edit makes the title a field and Done goes back to reading", async () => {
+  test("Edit makes the title a field and Exit editing goes back to reading", async () => {
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
     await heading();
     await app.user.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(app.address()).toBe(EDIT));
     expect(((await title()) as HTMLInputElement).value).toBe("Press checklist");
-    await app.user.click(screen.getByRole("button", { name: "Done" }));
+    await app.user.click(screen.getByRole("button", { name: "Exit editing" }));
     await waitFor(() => expect(app.address()).toBe(PAGE));
     expect(await heading()).toBeDefined();
   });
@@ -960,7 +960,8 @@ describe("a wiki page", () => {
       slug: string,
       title: string,
       docKind: "doc" | "policy",
-      docStatus: "official" | "archived",
+      docStatus: "official" | "archived" | "draft",
+      officialVersion: number | null = docStatus === "official" ? 1 : null,
     ) => ({
       workspaceId: "workspace_birchwood",
       id: `pg_${slug}`,
@@ -968,6 +969,7 @@ describe("a wiki page", () => {
       title,
       docKind,
       docStatus,
+      officialVersion,
       folder: "",
       tags: [],
       altTitles: [],
@@ -976,24 +978,45 @@ describe("a wiki page", () => {
       locked: false,
       deletedAt: null,
       deletedBy: null,
-      versions: [
-        {
-          version: 1,
-          title,
-          body: "",
-          author: { type: "person" as const, id: "usr_iris" },
-          at: TEST_NOW.toISOString(),
-          note: null,
-        },
-      ],
+      versions:
+        officialVersion !== null && docStatus === "draft"
+          ? [
+              {
+                version: 1,
+                title,
+                body: "Official v1",
+                author: { type: "person" as const, id: "usr_ana" },
+                at: TEST_NOW.toISOString(),
+                note: "promoted",
+              },
+              {
+                version: 2,
+                title,
+                body: "",
+                author: { type: "person" as const, id: "usr_ana" },
+                at: TEST_NOW.toISOString(),
+                note: null,
+              },
+            ]
+          : [
+              {
+                version: 1,
+                title,
+                body: "",
+                author: { type: "person" as const, id: "usr_iris" },
+                at: TEST_NOW.toISOString(),
+                note: null,
+              },
+            ],
     });
     server.wiki.pages.push(
       blank("official-policy", "Official policy", "policy", "official"),
+      blank("in-review-policy", "In-review policy", "policy", "draft", 1),
       blank("archived-policy", "Archived policy", "policy", "archived"),
       blank("archived-doc", "Archived doc", "doc", "archived"),
     );
 
-    for (const slug of ["official-policy", "archived-policy"] as const) {
+    for (const slug of ["official-policy", "in-review-policy", "archived-policy"] as const) {
       const app = await renderApp({ path: `${WIKI}/${slug}?mode=edit`, signedInAs: "usr_iris", server });
       await title();
       expect(screen.queryByRole("button", { name: "Add icon" })).toBeNull();
@@ -1013,6 +1036,17 @@ describe("a wiki page", () => {
     expect(screen.getByRole("button", { name: "Add cover" })).toBeDefined();
     expect(screen.getByRole("region", { name: "Start with a template" })).toBeDefined();
     expect(within(await actions(docApp)).getByRole("menuitem", { name: "Save as template" })).toBeDefined();
+    docApp.unmount();
+
+    // Header "Make official" shortcut is offered to governors when clean, and hidden from non-governors.
+    const govApp = await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_ana", server });
+    await heading();
+    expect(screen.getByRole("button", { name: "Make official" })).toBeDefined();
+    govApp.unmount();
+
+    await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_iris", server });
+    await heading();
+    expect(screen.queryByRole("button", { name: "Make official" })).toBeNull();
   });
 
   test("cover upload rejects text/plain before private warning or upload and rejects non-image Drive responses while preserving previous cover", async () => {
@@ -1146,5 +1180,266 @@ describe("a wiki page", () => {
     server.unforce("getWikiPage");
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await heading()).toBeDefined();
+  });
+
+  describe("automatic table of contents (PageToc)", () => {
+    const withViewport = (narrow: boolean) => {
+      const original = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: narrow && query === "(max-width: 1199px)",
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as typeof window.matchMedia;
+      return () => {
+        window.matchMedia = original;
+      };
+    };
+
+    test("renders headings, navigates on click (including duplicate names), collapses/expands, and hides when the About panel opens", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body = "## Overview\n\nIntro.\n\n### Notes\n\nFirst notes.\n\n### Notes\n\nSecond notes.\n";
+      }
+      const hit: number[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        hit.push([...document.querySelectorAll(".wiki-prose h2, .wiki-prose h3")].indexOf(this));
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Overview", "Notes", "Notes"]);
+        expect(buttons[0]?.getAttribute("aria-current")).toBe("location");
+
+        // Clicking the 2nd "Notes" scrolls to the 2nd Notes heading (index 2) and updates aria-current.
+        await app.user.click(buttons[2] as HTMLElement);
+        expect(hit).toEqual([2]);
+        expect(buttons[2]?.getAttribute("aria-current")).toBe("location");
+        expect(buttons[0]?.hasAttribute("aria-current")).toBe(false);
+
+        // Collapse and expand the TOC discreetly.
+        await app.user.click(screen.getByRole("button", { name: "Hide table of contents" }));
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        await app.user.click(screen.getByRole("button", { name: "Show table of contents" }));
+        expect(screen.getByRole("navigation", { name: "Table of contents" })).toBeDefined();
+
+        // Opening any About drawer automatically hides PageToc so it never overlaps text or the panel.
+        await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
+        await screen.findByRole("dialog", { name: "History of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        expect(document.querySelector(".wiki-toc")).toBeNull();
+
+        // Closing the About drawer brings PageToc back.
+        await app.user.click(screen.getByRole("button", { name: "Close" }));
+        expect(await screen.findByRole("navigation", { name: "Table of contents" })).toBeDefined();
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("does not render when the page has fewer than 2 headings or on narrow viewports", async () => {
+      const restoreWide = withViewport(false);
+      try {
+        const server = newServer();
+        const last = server.wiki.pages[0]?.versions.at(-1);
+        if (last !== undefined) last.body = "## Only one heading\n\nBody text.";
+        const app1 = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        app1.unmount();
+      } finally {
+        restoreWide();
+      }
+
+      // With >= 2 headings on a narrow viewport (e.g. 820x900), PageToc stays hidden.
+      const restoreNarrow = withViewport(true);
+      try {
+        const server2 = newServer();
+        await renderApp({ path: PAGE, server: server2, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+      } finally {
+        restoreNarrow();
+      }
+    });
+
+    test("tracks active section via IntersectionObserver and disconnects cleanly on unmount", async () => {
+      const restoreViewport = withViewport(false);
+      const observed: Element[] = [];
+      let disconnected = 0;
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {
+          disconnected += 1;
+        }
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      try {
+        const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        await waitFor(() => expect(observed.length).toBeGreaterThanOrEqual(2));
+
+        const afterHeading = observed.find((el) => el.textContent?.trim() === "After");
+        expect(afterHeading).toBeDefined();
+        await act(async () => {
+          callback?.(
+            [
+              {
+                target: afterHeading as Element,
+                isIntersecting: true,
+              } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "After" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        app.unmount();
+        expect(disconnected).toBeGreaterThan(0);
+      } finally {
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
+
+    test("S3/A5: PageToc indexes and scrolls H1–H4 headings without being shifted by H5–H6 headings of the same name", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "##### Details\n\nDeep note.\n\n## Details\n\nSection two.\n\n### Details\n\nSection three.\n";
+      }
+      const scrolledTags: string[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Details"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("S4/A6: headings containing wiki links appear with visible labels, scroll accurately, and update aria-current via IntersectionObserver", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "## [[Details]]\n\nFirst section.\n\n### Open [[press-checklist|more]] info\n\nSecond section.\n";
+      }
+
+      const observed: Element[] = [];
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      const scrolledTags: string[] = [];
+      const originalScroll = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Open more info"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+
+        await waitFor(() => expect(observed).toHaveLength(2));
+        const h2 = observed.find((el) => el.tagName === "H2");
+        const h3 = observed.find((el) => el.tagName === "H3");
+        expect(h2).toBeDefined();
+        expect(h3).toBeDefined();
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: true } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: false } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Details" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: false } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: true } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Open more info" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+      } finally {
+        HTMLElement.prototype.scrollIntoView = originalScroll;
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
   });
 });

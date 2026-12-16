@@ -83,6 +83,14 @@ import { domainEventData, fireRoutineEvent, registerRoutineWorkflow, routineWork
 import { BUSINESS_CI_TOO_LONG } from "./runtime/reviewer";
 import { reindex } from "./search-index";
 import { sectorIn } from "./sectors";
+import {
+  hasActiveOfficialSql,
+  officialColumns,
+  officialDocKindIs,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorEq,
+} from "./wiki";
 import { readablePagesSql } from "./wiki-access";
 
 const { debates, debatePosts, agents, sectors, issues, projects, channelMemberships, knowledgePages } =
@@ -1441,19 +1449,20 @@ export function sectorTurnPrompt(sector: PromptSector, row: PromptDebate, part: 
  */
 async function sectorPolicies(db: Db, workspaceId: string, sectorId: string) {
   return db
-    .select({ title: knowledgePages.title, body: knowledgePages.body })
+    .select({ title: officialColumns.title, body: officialColumns.body })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(
       and(
         eq(knowledgePages.workspaceId, workspaceId),
-        eq(knowledgePages.sectorId, sectorId),
-        eq(knowledgePages.docKind, "policy"),
-        eq(knowledgePages.docStatus, "official"),
+        officialSectorEq(sectorId),
+        officialDocKindIs("policy"),
+        hasActiveOfficialSql(),
         isNull(knowledgePages.deletedAt),
         isNull(knowledgePages.access),
       ),
     )
-    .orderBy(asc(knowledgePages.title), asc(knowledgePages.id))
+    .orderBy(asc(officialColumns.title), asc(knowledgePages.id))
     .limit(SECTOR_POLICIES);
 }
 

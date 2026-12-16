@@ -45,13 +45,29 @@ import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { log } from "./logger";
 import { dbAccess, embedderFor, rowsOf } from "./search-index";
-import type { WikiRow } from "./wiki";
+import {
+  divergedOfficialSql,
+  hasActiveOfficialSql,
+  officialColumns,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorScope,
+  type WikiRow,
+} from "./wiki";
 import { readablePagesSql, type WikiViewer } from "./wiki-access";
 import { targetsFor } from "./wiki-links";
 import { onWorkspaceBudget } from "./workspace-spend";
 
-const { wikiChecks, pageLinks, knowledgePages, processes, knowledgeWatchers, dbDatabases, searchChunks } =
-  schema;
+const {
+  wikiChecks,
+  pageLinks,
+  knowledgePages,
+  pageRevisions,
+  processes,
+  knowledgeWatchers,
+  dbDatabases,
+  searchChunks,
+} = schema;
 
 export const CHECK_MODEL = "claude-haiku-5-5";
 /** How often a daily tick would check a workspace's wiki (no tick runs it yet). */
@@ -382,6 +398,7 @@ const QUERY_WORDS = 48;
 const MAX_IMPACTED = 50;
 
 type PageRef = { slug: string; title: string };
+type ContradictionPageRef = PageRef & { version: number; currentVersion?: number };
 
 /** What promoting a page would run into, as the promoter reads the wiki. Nothing here names a page they can't read. */
 export interface PromotionReport {
@@ -392,7 +409,7 @@ export interface PromotionReport {
   /** Links of the page that lead nowhere for the promoter: they block the promotion. */
   brokenLinks: { target: string; state: "missing" | "trashed" }[];
   /** Official pages the model found saying the opposite: they block the promotion. */
-  contradictions: { page: PageRef; summary: string }[];
+  contradictions: { page: ContradictionPageRef; summary: string }[];
   /** The official pages the search found closest, asked or not. */
   neighbors: (PageRef & { docKind: WikiDocKind; sectorId: string | null })[];
   /** Processes the page governs: its sector's, or every sector's for a workspace policy. */
@@ -408,9 +425,47 @@ export interface PromotionReport {
   uncheckedNeighbors: number;
   /** The official pages the check compared against (ids and versions): the promotion commits only over them. */
   officialSnapshot: string;
+  /** Canonical SHA-256 hash of the report's findings, official snapshot and check mode for `expect`. */
+  reportHash: string;
   /** The month's budget stopped the questions before every neighbor was asked. */
   outOfBudget: boolean;
   testModel: boolean;
+}
+
+/** Canonical SHA-256 hash of broken links (independent of length or count). */
+export function brokenLinksHash(links: readonly { target: string; state: string }[]): string {
+  const items = links.map((l) => `${l.state}:${l.target}`).sort();
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
+}
+
+/** Canonical SHA-256 hash binding a promotion confirmation to the exact report shown. */
+export function promotionReportHash(
+  r: Pick<
+    PromotionReport,
+    | "officialSnapshot"
+    | "testModel"
+    | "modelChecked"
+    | "uncheckedNeighbors"
+    | "brokenLinks"
+    | "contradictions"
+  >,
+): string {
+  const broken = r.brokenLinks.map((l) => `${l.state}:${l.target}`).sort();
+  const contradictions = r.contradictions
+    .map((c) => `${c.page.slug}\0${c.page.version}\0${c.summary}`)
+    .sort();
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        officialSnapshot: r.officialSnapshot,
+        testModel: r.testModel,
+        modelChecked: r.modelChecked,
+        uncheckedNeighbors: r.uncheckedNeighbors,
+        brokenLinks: broken,
+        contradictions,
+      }),
+    )
+    .digest("hex");
 }
 
 /** Whether the report keeps a page from becoming official without an override. */
@@ -474,26 +529,31 @@ export async function brokenLinksOf(
 
 /**
  * The official pages `page` meets, as `viewer` reads them: a sector page meets its sector's and the
- * workspace's; a workspace page meets every sector's.
+ * workspace's; a workspace page meets every sector's. Must be used on a query that LEFT JOINs `officialRev`
+ * via `officialRevisionJoinOn()`.
  */
 function meetsSql(page: WikiRow, viewer: WikiViewer): SQL {
   return and(
     eq(knowledgePages.workspaceId, page.workspaceId),
     isNull(knowledgePages.deletedAt),
-    eq(knowledgePages.docStatus, "official"),
+    hasActiveOfficialSql(),
     ne(knowledgePages.id, page.id),
     readablePagesSql(viewer),
-    page.sectorId
-      ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, page.sectorId))
-      : undefined,
+    page.sectorId ? officialSectorScope(page.sectorId) : undefined,
   ) as SQL;
 }
 
-/** The ids and versions of the official pages `page` meets, as one hash. */
+/** Active official pages whose tip still matches their pinned official version (so `search_chunks` is current). */
+function tipOfficialMeetsSql(page: WikiRow, viewer: WikiViewer): SQL {
+  return and(meetsSql(page, viewer), eq(knowledgePages.docStatus, "official")) as SQL;
+}
+
+/** The ids and pinned official versions of the official pages `page` meets, as one hash (excluding `page` itself). */
 export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer): Promise<string> {
   const rows = await db
-    .select({ id: knowledgePages.id, version: knowledgePages.version })
+    .select({ id: knowledgePages.id, version: officialColumns.version })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(meetsSql(page, viewer))
     .orderBy(asc(knowledgePages.id));
   return createHash("sha256")
@@ -521,16 +581,30 @@ async function queryVector(deps: AppDeps, embedder: Embedder, workspaceId: strin
   return { literal: `[${(vectors[0] ?? []).join(",")}]`, key: embedderStorageKey(embedder) };
 }
 
+type OfficialNeighbor = {
+  id: string;
+  slug: string;
+  title: string;
+  body: string;
+  version: number;
+  currentVersion: number;
+  docKind: WikiDocKind;
+  sectorId: string | null;
+};
+
 /**
  * The official pages closest to the page: a lexical leg (any of its words) and, with pgvector and an
- * embedder, a vector leg, both searched among the pages it meets only (`meetsSql` inside the query, before
- * the limit, so no number of drafts pushes an official page out), fused by rank (RRF).
+ * embedder, a vector leg, both searched among the tip-official pages it meets only (`tipOfficialMeetsSql`
+ * inside the query, before the limit, so no number of drafts pushes an official page out), fused by rank
+ * (RRF). Official pages whose tip diverged into review (`doc_status = 'draft' AND official_version IS NOT NULL`)
+ * are excluded from `search_chunks` (which indexes only the tip) and have their pinned official revisions
+ * compared directly, counting any excess past `PROMOTION_NEIGHBORS` in `unsearched`.
  */
 async function neighborsOf(
   deps: AppDeps,
   page: WikiRow,
   viewer: WikiViewer,
-): Promise<{ rows: WikiRow[]; unsearched: number }> {
+): Promise<{ rows: OfficialNeighbor[]; unsearched: number }> {
   const embedder = embedderFor(deps.config, deps.fetchExternal);
   const access = dbAccess(deps.db);
   // A cloud embedder sees workspace and public-channel text only (the index's `canEmbed` rule): it never
@@ -555,14 +629,15 @@ async function neighborsOf(
     const [eligible] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
+      .leftJoin(officialRev, officialRevisionJoinOn())
       .where(and(meetsSql(page, viewer), embeddableSql));
     return { rows: [], unsearched: Number(eligible?.n ?? 0) };
   }
-  const meets = sql`exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${meetsSql(page, viewer)})`;
+  const meetsTip = sql`exists (select 1 from ${knowledgePages} left join ${pageRevisions} "official_rev" on ${officialRevisionJoinOn()} where ${knowledgePages.id} = ${searchChunks.sourceId} and ${tipOfficialMeetsSql(page, viewer)})`;
   const chunks = and(
     eq(searchChunks.workspaceId, page.workspaceId),
     eq(searchChunks.sourceKind, "wiki"),
-    meets,
+    meetsTip,
   );
   const any = words.split(" ").join(" | ");
   const tsq = sql`(to_tsquery('portuguese', ${any}) || to_tsquery('simple', ${any}))`;
@@ -581,6 +656,7 @@ async function neighborsOf(
   // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
   // they are compared directly, after the search's own; past the cap they count as unsearched.
   let pending: string[] = [];
+  let pendingCondition: SQL | undefined;
   let vectorFailed = false;
   try {
     const vectorOn = !!embedder && (await deps.search.vectorOn());
@@ -593,22 +669,31 @@ async function neighborsOf(
       // Chunks the index marked `none` (never embedded) wait for nothing, unless others are queued.
       const queued = chunk(sql`embed_state in ('pending', 'working')`);
       const never = chunk(sql`embed_state = 'none'`);
-      pending = (
-        await deps.db
-          .select({ id: knowledgePages.id })
-          .from(knowledgePages)
-          .where(
-            and(meetsSql(page, viewer), embeddableSql, sql`not ${embedded} and (${queued} or not ${never})`),
-          )
-          .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
-          .limit(PROMOTION_NEIGHBORS * 2 + 1)
-      ).map((r) => r.id);
-      const near = await deps.db.execute(sql`
-        select ${searchChunks.sourceId} as id from ${searchChunks}
-        where ${chunks} and embedding is not null and embedding_model = ${v.key}
-        group by ${searchChunks.sourceId}
-        order by min(embedding <=> ${v.literal}::halfvec), ${searchChunks.sourceId}
-        limit ${PROMOTION_NEIGHBORS}`);
+      const cond = and(
+        eq(knowledgePages.docStatus, "official"),
+        embeddableSql,
+        sql`not ${embedded} and (${queued} or not ${never})`,
+      );
+      const [pendingRows, near] = await deps.db.transaction(
+        async (tx) => {
+          const pendingIds = await tx
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .leftJoin(officialRev, officialRevisionJoinOn())
+            .where(and(meetsSql(page, viewer), cond))
+            .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id));
+          const hits = await tx.execute(sql`
+            select ${searchChunks.sourceId} as id from ${searchChunks}
+            where ${chunks} and embedding is not null and embedding_model = ${v.key}
+            group by ${searchChunks.sourceId}
+            order by min(embedding <=> ${v.literal}::halfvec), ${searchChunks.sourceId}
+            limit ${PROMOTION_NEIGHBORS}`);
+          return [pendingIds, hits] as const;
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      pendingCondition = cond;
+      pending = pendingRows.map((r) => r.id);
       legs.push(rowsOf(near).map((r) => String(r.id)));
     }
   } catch (err) {
@@ -620,38 +705,73 @@ async function neighborsOf(
     for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
   const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
   const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
-  const pendingExtra = pending.filter((id) => !searchTop.includes(id));
-  const order = [...searchTop, ...pendingExtra.slice(0, PROMOTION_NEIGHBORS)];
-  const found = order.length
+  const seen = new Set<string>(searchTop);
+  const pendingTaken = pending.filter((id) => !seen.has(id)).slice(0, PROMOTION_NEIGHBORS);
+  for (const id of pendingTaken) seen.add(id);
+
+  // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
+  // not the pinned official revision, so compare their pinned revisions directly (excluding IDs already selected
+  // above to avoid duplicates under concurrent edits).
+  const divergedTop = await deps.db
+    .select({ id: knowledgePages.id })
+    .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
+    .where(
+      and(
+        meetsSql(page, viewer),
+        divergedOfficialSql(),
+        seen.size ? notInArray(knowledgePages.id, [...seen]) : undefined,
+      ),
+    )
+    .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
+    .limit(PROMOTION_NEIGHBORS);
+  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedTop.map((r) => r.id)])];
+  const comparedIds = new Set(order);
+  const found: OfficialNeighbor[] = order.length
     ? await deps.db
-        .select()
+        .select({
+          id: knowledgePages.id,
+          slug: knowledgePages.slug,
+          title: officialColumns.title,
+          body: officialColumns.body,
+          version: officialColumns.version,
+          currentVersion: knowledgePages.version,
+          docKind: officialColumns.docKind,
+          sectorId: officialColumns.sectorId,
+        })
         .from(knowledgePages)
+        .leftJoin(officialRev, officialRevisionJoinOn())
         .where(and(inArray(knowledgePages.id, order), meetsSql(page, viewer)))
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  let unsearched = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
-  // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
-  // official page it could have found unsearched, unless the words already brought it.
-  if (vectorFailed) {
-    const [eligible] = await deps.db
-      .select({ n: count() })
-      .from(knowledgePages)
-      .where(
-        and(
-          meetsSql(page, viewer),
-          embeddableSql,
-          rows.length
-            ? notInArray(
-                knowledgePages.id,
-                rows.map((r) => r.id),
-              )
-            : undefined,
-        ),
-      );
-    unsearched = Math.max(unsearched, Number(eligible?.n ?? 0));
-  }
-  return { rows, unsearched };
+  // Count every eligible official page not in `comparedIds` that still needs direct comparison: diverged
+  // official pages, pending-embedding tip-official pages (including any that were pending in the vector
+  // snapshot even if their embeddings finished right after `near`), or (when vector search failed/skipped)
+  // any embeddable tip-official page. A single COUNT(*) over one OR avoids double-counting and cap drift.
+  const leftoverPending = pending.filter((id) => !comparedIds.has(id));
+  const tipUnsearchedCondition = vectorFailed
+    ? and(eq(knowledgePages.docStatus, "official"), embeddableSql)
+    : pendingCondition
+      ? leftoverPending.length
+        ? or(pendingCondition, inArray(knowledgePages.id, leftoverPending))
+        : pendingCondition
+      : undefined;
+  const unsearchedCondition = tipUnsearchedCondition
+    ? or(divergedOfficialSql(), tipUnsearchedCondition)
+    : divergedOfficialSql();
+  const [unsearchedRow] = await deps.db
+    .select({ n: count() })
+    .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
+    .where(
+      and(
+        meetsSql(page, viewer),
+        unsearchedCondition,
+        comparedIds.size ? notInArray(knowledgePages.id, [...comparedIds]) : undefined,
+      ),
+    );
+  return { rows, unsearched: Number(unsearchedRow?.n ?? 0) };
 }
 
 async function impactedOf(db: Db, page: WikiRow) {
@@ -716,6 +836,7 @@ export async function checkWikiPromotion(
   const contradictions: PromotionReport["contradictions"] = [];
   let outOfBudget = false;
   let answered = 0;
+  let evaluated = 0;
   if (model)
     for (const n of neighbors) {
       const res = await askPair(deps, page.workspaceId, model, page, n).catch((err) => {
@@ -729,9 +850,31 @@ export async function checkWikiPromotion(
       if (res === "failed") continue;
       // "skipped": the test model, asked only the pairs made for it, answers the others with no contradiction.
       answered++;
-      if (res !== "skipped" && res.summary)
-        contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
+      if (res !== "skipped") {
+        evaluated++;
+        if (res.summary)
+          contradictions.push({
+            page: {
+              slug: n.slug,
+              title: n.title,
+              version: n.version,
+              ...(n.currentVersion !== n.version ? { currentVersion: n.currentVersion } : {}),
+            },
+            summary: res.summary,
+          });
+      }
     }
+  const testModel = model?.test ?? false;
+  const modelChecked = !testModel && neighbors.length === evaluated && unsearched === 0;
+  const uncheckedNeighbors = neighbors.length - answered + unsearched;
+  const reportHash = promotionReportHash({
+    officialSnapshot: snapshot,
+    testModel,
+    modelChecked,
+    uncheckedNeighbors,
+    brokenLinks,
+    contradictions,
+  });
   return {
     pageId: page.id,
     version: page.version,
@@ -745,10 +888,11 @@ export async function checkWikiPromotion(
       sectorId: n.sectorId,
     })),
     ...impacted,
-    modelChecked: neighbors.length === answered && unsearched === 0,
-    uncheckedNeighbors: neighbors.length - answered + unsearched,
+    modelChecked,
+    uncheckedNeighbors,
     officialSnapshot: snapshot,
+    reportHash,
     outOfBudget,
-    testModel: model?.test ?? false,
+    testModel,
   };
 }

@@ -412,10 +412,13 @@ export function registerIssues(app: Hono<AppEnv>) {
       const current = peopleOf(row).delegate;
       const targetAllowsAgents =
         targetProject === null || projectAllowsAgentDelegation(targetProject.project);
+      const nextArchived = input.archived === undefined ? row.archivedAt !== null : input.archived;
       // The column's trigger: entering another open column with an agent delegates to it (including stage-remapped
-      // columns on project move), unless the edit picked another delegate or the destination forbids agents (D4).
+      // columns on project move), unless the edit picked another delegate, the task is archived, or the destination
+      // forbids agents (D4).
       const fromColumn =
         asked === undefined &&
+        !nextArchived &&
         targetAllowsAgents &&
         (!targetProject || targetProject.canDelegate) &&
         target.id !== row.columnId &&

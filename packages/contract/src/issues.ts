@@ -199,7 +199,7 @@ export interface IssueView {
 /** Body of `createIssueView`. */
 export interface IssueViewInput {
   columns?: string[] | null;
-  filter: IssueFilter;
+  filter?: IssueFilter;
   groupBy?: string | null;
   name: string;
   projectId?: string | null;

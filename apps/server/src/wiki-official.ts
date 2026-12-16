@@ -23,7 +23,7 @@ import { can } from "@vanr/contract";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { type DecisionRow, fromWikiPromoteConflict } from "./decisions/projectors";
 import { enqueueDecision } from "./decisions/service";
@@ -40,14 +40,26 @@ import {
   governedText,
   governorOnly,
   governs,
+  hasActiveOfficial,
+  hasActiveOfficialSql,
   insertPage,
+  isGovernedStatus,
+  isTipOfficial,
   livePage,
   MAX_BODY,
   memberLock,
+  officialColumns,
+  officialDocKindIs,
+  officialRev,
+  officialRevisionJoinOn,
+  officialSectorIsNull,
+  officialSectorScope,
   pageBySlug,
   pageLock,
   pageLocked,
+  pinnedOfficialMeta,
   rejectNul,
+  requirePageGovernor,
   requireReader,
   requireVisibleCover,
   requireWriter,
@@ -63,6 +75,7 @@ import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
 import {
   blocksPromotion,
+  brokenLinksHash,
   brokenLinksOf,
   checkWikiPromotion,
   officialSnapshot,
@@ -92,9 +105,7 @@ async function requireGovernor(tx: Tx, workspaceId: string, who: ActorRef, secto
 
 /** The route's check that `me` governs the page's official status (before the promotion's check is paid). */
 export async function requireGovernorOf(deps: AppDeps, row: WikiRow, me: WorkspaceMember) {
-  await writeTx(deps.db, (tx) =>
-    requireGovernor(tx, row.workspaceId, { type: "person", id: me.userId }, row.sectorId),
-  );
+  await writeTx(deps.db, (tx) => requirePageGovernor(tx, row, { type: "person", id: me.userId }));
 }
 
 /** A page goes into or out of a sector only by someone in it (or an admin): no team moves another's pages. */
@@ -137,11 +148,15 @@ async function checkDocChange(
     status: doc.docStatus ?? before.status,
     sectorId: doc.sectorId !== undefined ? doc.sectorId : before.sectorId,
   };
+  const removingOfficial = doc.docStatus === "draft" && page !== null && hasActiveOfficial(page);
+  const explicitOfficial = doc.docStatus === "official";
   const touched =
     (doc.docKind !== undefined && doc.docKind !== page?.docKind) ||
     (doc.policySpec !== undefined && page !== null) ||
     after.sectorId !== before.sectorId ||
-    after.status !== before.status;
+    after.status !== before.status ||
+    removingOfficial ||
+    explicitOfficial;
   if (!touched) return;
   const authority = who.type === "agent" ? requesterOf(requesterUserId) : who;
   // The requester an agent stands on must still be a member of the workspace (S7).
@@ -154,8 +169,11 @@ async function checkDocChange(
     // A sector page's kind or limits change for a requester in that sector only, as a move would.
     await requireInSector(tx, workspaceId, authority, after.sectorId);
   }
-  if (before.status !== "draft") await requireGovernor(tx, workspaceId, authority, before.sectorId);
-  if (after.status !== "draft") await requireGovernor(tx, workspaceId, authority, after.sectorId);
+  const beforeGoverned = page !== null && isGovernedStatus(page);
+  if (beforeGoverned) await requirePageGovernor(tx, page, authority);
+  const afterGoverned =
+    after.status !== "draft" || (doc.docStatus === undefined && page !== null && hasActiveOfficial(page));
+  if (afterGoverned) await requireGovernor(tx, workspaceId, authority, after.sectorId);
 }
 
 /** The person an agent's document change stands on; an agent nobody asked has none. */
@@ -203,9 +221,11 @@ export async function patchMeta(
   checkCoverShape(input.cover);
   const version = { author: who, canBypassLock: can(me.role, "configure"), note: "meta" };
   checkVersion({ ...version, aliases: input.aliases, tags: input.tags, props: input.props, doc }, row);
+  const removingOfficial = doc.docStatus === "draft" && hasActiveOfficial(row);
   const docChanged =
     (doc.docKind !== undefined && doc.docKind !== row.docKind) ||
     (doc.docStatus !== undefined && doc.docStatus !== row.docStatus) ||
+    removingOfficial ||
     (doc.sectorId !== undefined && doc.sectorId !== row.sectorId) ||
     (doc.policySpec !== undefined && JSON.stringify(doc.policySpec) !== JSON.stringify(row.policySpec));
   const versioned = !!(input.props || input.aliases || input.tags || docChanged);
@@ -257,12 +277,10 @@ export async function patchMeta(
     }
     if (Object.keys(directPatch).length > 0) {
       if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
-      if (
-        notionMetaChanged &&
-        governedText(page) &&
-        !(await governs(tx, page.workspaceId, who, page.sectorId))
-      )
-        throw governorOnly(page.sectorId);
+      if (notionMetaChanged) {
+        const pinned = hasActiveOfficial(page) ? await pinnedOfficialMeta(tx, page) : null;
+        if (governedText(page, pinned)) await requirePageGovernor(tx, page, who, pinned);
+      }
       const [updated] = await tx
         .update(knowledgePages)
         .set(directPatch)
@@ -277,7 +295,10 @@ export async function patchMeta(
   if (
     (doc.docKind !== undefined && doc.docKind !== row.docKind) ||
     (doc.docStatus !== undefined && doc.docStatus !== row.docStatus) ||
-    (doc.sectorId !== undefined && doc.sectorId !== row.sectorId)
+    removingOfficial ||
+    (doc.sectorId !== undefined && doc.sectorId !== row.sectorId) ||
+    result.docStatus !== row.docStatus ||
+    result.officialVersion !== row.officialVersion
   )
     await deps.wikiLive.recheckPage(result);
   return result;
@@ -286,21 +307,20 @@ export async function patchMeta(
 /** A proposal opened on a page in conflict: what to change there, checked like an agent's proposal. */
 export interface ConflictProposal {
   slug: string;
+  targetVersion?: number;
   note: string;
   edits: { oldStr: string; newStr: string }[];
 }
 
+const promotionChanged = () =>
+  new HttpError(409, "wiki.official.changed", "The check found something else than what was approved", {
+    retry: true,
+  });
+
 /** What an approval of a promotion saw: `promotePage` refuses to commit over anything else. */
 export interface PromotionExpectation {
-  officialSnapshot: string;
-  brokenLinks: readonly PromotionReport["brokenLinks"][number][];
-  contradictionSlugs: readonly string[];
-  uncheckedNeighbors: number;
+  reportHash: string;
 }
-
-const slugsKey = (slugs: readonly string[]) => JSON.stringify([...slugs].sort());
-const linksKey = (links: readonly { target: string; state: string }[]) =>
-  slugsKey(links.map((l) => `${l.state}:${l.target}`));
 
 export type PromotionOutcome =
   | { outcome: "cancelled" }
@@ -331,13 +351,8 @@ export async function promotePage(
   },
 ): Promise<PromotionOutcome> {
   const { row, me, expect } = input;
-  const changed = () =>
-    new HttpError(409, "wiki.official.changed", "The check found something else than what was approved", {
-      retry: true,
-    });
   const who: ActorRef = { type: "person", id: me.userId };
-  if (row.docStatus === "official")
-    throw new HttpError(409, "wiki.official.already", "The page is already official");
+  if (isTipOfficial(row)) throw new HttpError(409, "wiki.official.already", "The page is already official");
   // Checked before the model is paid for, and again in the promotion's transaction.
   await requireGovernorOf(deps, row, me);
   if (input.parentVersion !== row.version)
@@ -348,14 +363,7 @@ export async function promotePage(
   const report = await checkWikiPromotion(deps, row, viewerOf(me), {
     model: () => deps.runtime.providerForWorkspace(row.workspaceId),
   });
-  if (
-    expect &&
-    (report.officialSnapshot !== expect.officialSnapshot ||
-      report.uncheckedNeighbors !== expect.uncheckedNeighbors ||
-      linksKey(report.brokenLinks) !== linksKey(expect.brokenLinks) ||
-      slugsKey(report.contradictions.map((c) => c.page.slug)) !== slugsKey(expect.contradictionSlugs))
-  )
-    throw changed();
+  if (expect && report.reportHash !== expect.reportHash) throw promotionChanged();
   // Proposals never promote: with no page in conflict left there is nothing to propose to.
   if (input.resolution === "propose") {
     if (!report.contradictions.length)
@@ -382,12 +390,12 @@ export async function promotePage(
     await requireWriter(tx, locked.workspaceId, who);
     await requireReader(tx, locked, who);
     if (locked.locked && !(await bypassesLock(tx, locked.workspaceId, who))) throw pageLocked();
-    await requireGovernor(tx, locked.workspaceId, who, locked.sectorId);
+    await requirePageGovernor(tx, locked, who);
     if (locked.version !== input.parentVersion)
       throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
         currentVersion: locked.version,
       });
-    if (locked.docStatus === "official")
+    if (isTipOfficial(locked))
       throw new HttpError(409, "wiki.official.already", "The page is already official");
     if ((locked.sectorId ?? null) !== (row.sectorId ?? null))
       throw new HttpError(409, "wiki.official.moved", "The page changed sector; check it again");
@@ -396,8 +404,11 @@ export async function promotePage(
         retry: true,
       });
     // A link target trashed or restricted after the check: the approval didn't see that link broken.
-    if (expect && linksKey(await brokenLinksOf(tx, locked, viewerOf(me))) !== linksKey(expect.brokenLinks))
-      throw changed();
+    if (
+      expect &&
+      brokenLinksHash(await brokenLinksOf(tx, locked, viewerOf(me))) !== brokenLinksHash(report.brokenLinks)
+    )
+      throw promotionChanged();
     // A version of its own: what was written before it (an agent's draft, its undo) no longer stands alone.
     const { row: updated } = await writeVersion(
       tx,
@@ -409,6 +420,14 @@ export async function promotePage(
         note: blocked ? "promoted with an exception" : "promoted",
         doc: { docStatus: "official" },
         event: { action: "promoted", extra: { exception: blocked } },
+        promotionMeta: {
+          exception: blocked,
+          reason: blocked ? reason.slice(0, 1000) : null,
+          brokenLinks: report.brokenLinks.length,
+          contradictions: report.contradictions.length,
+          uncheckedNeighbors: report.uncheckedNeighbors,
+          testModel: report.testModel,
+        },
       },
       deps.now(),
     );
@@ -463,14 +482,18 @@ async function queueConflicts(deps: AppDeps, row: WikiRow, me: WorkspaceMember, 
       !page ||
       page.workspaceId !== row.workspaceId ||
       page.deletedAt ||
-      page.docStatus === "official" ||
+      isTipOfficial(page) ||
       page.version !== row.version ||
       (page.sectorId ?? null) !== (row.sectorId ?? null)
     )
       return null;
     if (!(await memberLock.role(tx, page.workspaceId, me.userId))) return null;
     if (!(await canReadPage(tx, viewerOf(me), page))) return null;
-    if (!(await governs(tx, page.workspaceId, who, page.sectorId))) return null;
+    try {
+      await requirePageGovernor(tx, page, who);
+    } catch {
+      return null;
+    }
     const slugs = [...new Set(report.contradictions.map((c) => c.page.slug))];
     const ids = new Map(
       (
@@ -571,20 +594,24 @@ async function openProposals(
     for (const id of ids) rows.set(id, await livePage(tx, id));
     const from = rows.get(source.id) as WikiRow;
     await requireReader(tx, from, author);
-    await requireGovernor(tx, from.workspaceId, author, from.sectorId);
+    await requirePageGovernor(tx, from, author);
     if (from.version !== parentVersion)
       throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
         currentVersion: from.version,
       });
-    if (from.docStatus === "official")
+    if (isTipOfficial(from))
       throw new HttpError(409, "wiki.official.already", "The page is already official");
     if ((from.sectorId ?? null) !== (source.sectorId ?? null))
       throw new HttpError(409, "wiki.official.moved", "The page changed sector; check it again");
-    const out: { slug: string; id: string }[] = [];
     for (const { page, p } of targets) {
       const locked = rows.get(page.id) as WikiRow;
       await requireReader(tx, locked, author);
       if (locked.locked) throw pageLocked();
+      if (p.targetVersion !== undefined && locked.version !== p.targetVersion) throw promotionChanged();
+    }
+    const out: { slug: string; id: string }[] = [];
+    for (const { page, p } of targets) {
+      const locked = rows.get(page.id) as WikiRow;
       for (const [index, edit] of p.edits.entries()) {
         const res = applyEdits(locked.body, [edit]);
         if (!res.ok) throw new HttpError(400, "wiki.proposal.invalid", editFailureMessage({ ...res, index }));
@@ -704,6 +731,7 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
             ...version,
             title: input.title,
             doc,
+            ...(doc.docStatus === "official" ? { event: { action: "promoted" as const } } : {}),
             inTx: (t, page) =>
               checkDocChange(t, page.workspaceId, page, doc, input.actor, input.requesterUserId ?? null),
           },
@@ -749,21 +777,20 @@ export async function externalFaqPages(
     .select({
       id: knowledgePages.id,
       slug: knowledgePages.slug,
-      title: knowledgePages.title,
-      body: knowledgePages.body,
-      sectorId: knowledgePages.sectorId,
+      title: officialColumns.title,
+      body: officialColumns.body,
+      sectorId: officialColumns.sectorId,
     })
     .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
     .where(
       and(
         eq(knowledgePages.workspaceId, input.workspaceId),
         isNull(knowledgePages.deletedAt),
         isNull(knowledgePages.access),
-        eq(knowledgePages.docKind, "faq_external"),
-        eq(knowledgePages.docStatus, "official"),
-        input.sectorId
-          ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, input.sectorId))
-          : isNull(knowledgePages.sectorId),
+        hasActiveOfficialSql(),
+        officialDocKindIs("faq_external"),
+        input.sectorId ? officialSectorScope(input.sectorId) : officialSectorIsNull(),
       ),
     );
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);

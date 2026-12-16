@@ -6,6 +6,8 @@ import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
+import type { WikiComment } from "@vanr/contract";
+import { anchorAt, locate } from "@vanr/engine/wiki/anchor";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
@@ -14,6 +16,7 @@ import { LocaleProvider } from "../../../i18n/react.tsx";
 import { memoryStore } from "../../../platform/storage.ts";
 import { anchorFor } from "../page/Annotations.tsx";
 import type { Live } from "../page/collab.ts";
+import type { TocHeading } from "../page/PageToc.tsx";
 import {
   ALL_TURN_INTO_KINDS,
   deleteBlock,
@@ -22,6 +25,7 @@ import {
   turnBlockInto,
   validateLinkUrl,
 } from "./blockOps.ts";
+import { type CommentHighlights, commentHighlightsKey, commentHighlightsPlugin } from "./comments-plugin.ts";
 import { Editor, type EditorHandle, type Picked, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
@@ -224,7 +228,11 @@ describe("proposed changes in the live text", () => {
       if (edited) await act(async () => typeAtBlock(theirs, 1, "Really. "));
       const marks = [...text.querySelectorAll(".wiki-proposed__old")];
       for (const each of marks) each.replaceWith(`<${each.textContent}>`);
-      return text.firstElementChild?.textContent?.replace("change p/0", "");
+      const clone = text.firstElementChild?.cloneNode(true) as Element | undefined;
+      if (clone !== undefined) {
+        for (const bar of clone.querySelectorAll(".wiki-code__bar")) bar.remove();
+      }
+      return clone?.textContent?.replace("change p/0", "");
     };
     expect(await struck("Go … … on.", "Go …", "Go")).toBe("Go< …> … on.");
     expect(await struck("- Dry.\n- Wash.\n- Wash.\n- Pack.", "Dry.\n- Wash.", "Dry.")).toBe(
@@ -1938,5 +1946,1333 @@ describe("lateral block handle and BlockMenu", () => {
 
     expect(acceptedCases).toBeGreaterThan(100);
     expect(failures).toEqual([]);
+  });
+});
+
+describe("inline comment highlights and heading updates", () => {
+  const makeComment = (
+    id: string,
+    anchor: WikiComment["anchor"],
+    status: WikiComment["status"] = "open",
+  ): WikiComment => ({
+    id,
+    parentId: null,
+    author: { type: "person", id: "usr_jonas" },
+    body: `Comment ${id}`,
+    anchor,
+    anchorState: anchor === null ? null : "ok",
+    status,
+    agentId: null,
+    handledBy: null,
+    handledAt: null,
+    createdAt: "2026-11-14T10:00:00.000Z",
+  });
+
+  test("highlights only the 2nd occurrence of a repeated word, omits resolved/ambiguous/orphan, coexists with proposals, and emits zero Yjs updates", async () => {
+    const body =
+      "# Overview\n\nCheck the valve on the left first.\n\n## Details\n\nThen inspect the valve on the right carefully.\n\nCover the oven. Then leave.\n";
+    const { mine } = shared(body);
+    let yUpdates = 0;
+    mine.on("update", () => {
+      yUpdates += 1;
+    });
+
+    const secondStart = body.lastIndexOf("valve");
+    const secondAnchor = anchorAt(body, secondStart, "valve".length);
+    const resolvedAnchor = anchorAt(body, body.indexOf("valve"), "valve".length);
+    const ambiguousAnchor = { quote: "valve", prefix: "", suffix: "" };
+    const orphanAnchor = { quote: "nonexistent phrase", prefix: "missing ", suffix: " end" };
+
+    const comments: WikiComment[] = [
+      makeComment("ann_second", secondAnchor, "open"),
+      makeComment("ann_resolved", resolvedAnchor, "resolved"),
+      makeComment("ann_ambiguous", ambiguousAnchor, "open"),
+      makeComment("ann_orphan", orphanAnchor, "open"),
+    ];
+
+    const selected: string[] = [];
+    const headingSnapshots: TocHeading[][] = [];
+    const source = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+    const proposed = asksOn(body, ["Cover the oven.", "Cover the stove."]);
+
+    const screenOf = (highlights: CommentHighlights) => (
+      <LocaleProvider initial="en" store={memoryStore()}>
+        <Editor
+          source={source}
+          editable
+          label="Text"
+          pages={[]}
+          hooks={hooks}
+          proposed={proposed}
+          commentHighlights={highlights}
+          onSelectComment={(id) => selected.push(id)}
+          onHeadingsChange={(next) => headingSnapshots.push(next)}
+          renderChange={(key, edited) => <p data-edited={edited}>change {key}</p>}
+        />
+      </LocaleProvider>
+    );
+
+    const view = await act(async () => render(screenOf({ body, comments, activeId: null })));
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => {
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1);
+    });
+
+    const marks = [...text.querySelectorAll<HTMLElement>(".wiki-comment-mark")];
+    expect(marks).toHaveLength(1);
+    const mark = marks[0] as HTMLElement;
+    expect(mark.getAttribute("data-annotation-id")).toBe("ann_second");
+    expect(mark.textContent).toBe("valve");
+    expect(mark.closest("p")?.textContent).toContain("valve on the right carefully");
+    expect(mark.hasAttribute("data-active")).toBe(false);
+
+    // Proposals coexist cleanly without interference.
+    expect(text.querySelectorAll(".wiki-proposed__old")).toHaveLength(1);
+    expect(text.querySelector(".wiki-proposed__old")?.textContent).toBe("oven");
+
+    // Clicking the highlight notifies onSelectComment.
+    fireEvent.click(mark);
+    expect(selected).toEqual(["ann_second"]);
+
+    // Activating the comment updates its active class/attribute without touching Y.Doc.
+    await act(async () => {
+      view.rerender(screenOf({ body, comments, activeId: "ann_second" }));
+    });
+    await waitFor(() => {
+      const activeMark = text.querySelector<HTMLElement>('[data-annotation-id="ann_second"]');
+      expect(activeMark?.getAttribute("data-active")).toBe("true");
+      expect(activeMark?.classList.contains("wiki-comment-mark--active")).toBe(true);
+    });
+
+    // Initial headings emitted for PageToc.
+    expect(headingSnapshots.at(-1)?.map((h) => [h.level, h.text])).toEqual([
+      [1, "Overview"],
+      [2, "Details"],
+    ]);
+
+    // Zero Yjs updates emitted by rendering, updating, activating, or clicking highlights.
+    expect(yUpdates).toBe(0);
+    view.unmount();
+  });
+
+  test("preserves comment highlight after live edits in the same paragraph and updates headings live", async () => {
+    const body = "# First\n\nCheck the valve now.\n\n## Second\n\nDone.\n";
+    const { mine } = shared(body);
+    const valveStart = body.indexOf("valve");
+    const comments: WikiComment[] = [
+      makeComment("ann_v", anchorAt(body, valveStart, "valve".length), "open"),
+    ];
+    const editorRef = createRef<EditorHandle>();
+    const headingSnapshots: TocHeading[][] = [];
+    const source = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={source}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{ body, comments, activeId: null }}
+            onHeadingsChange={(next) => headingSnapshots.push(next)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+    // Edit the live document to add a prefix in the commented paragraph AND add a third heading.
+    await act(async () => {
+      editorRef.current?.setMarkdown(
+        "# First\n\nPlease check the valve now.\n\n## Second\n\nDone.\n\n### Third\n",
+      );
+    });
+
+    await waitFor(() => {
+      const mark = text.querySelector<HTMLElement>('[data-annotation-id="ann_v"]');
+      expect(mark?.textContent).toBe("valve");
+    });
+    expect(headingSnapshots.at(-1)?.map((h) => [h.level, h.text])).toEqual([
+      [1, "First"],
+      [2, "Second"],
+      [3, "Third"],
+    ]);
+    view.unmount();
+  });
+
+  test("S1/A2: never migrates highlight across formatting mismatch on Yjs peer edit and drops highlight when inline atoms are inserted or altered", async () => {
+    // (a) Left has **valve**, Right has plain valve. Replacing Right's valve with pump via a peer Y.Doc
+    // must leave zero highlights (never jump to Left's **valve**).
+    const bodyFormatting =
+      "## Left\n\nCheck the **valve** before closing.\n\n## Right\n\nCheck the valve before closing.\n";
+    const { mine, theirs } = shared(bodyFormatting);
+    const rightValve = bodyFormatting.lastIndexOf("valve");
+    const commentsFormatting: WikiComment[] = [
+      makeComment("ann_right", anchorAt(bodyFormatting, rightValve, "valve".length), "open"),
+    ];
+    const sourceFormatting = {
+      kind: "live" as const,
+      live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+    };
+    const view1 = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            source={sourceFormatting}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyFormatting)}
+            commentHighlights={{ body: bodyFormatting, comments: commentsFormatting, activeId: null }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text1 = await within(view1.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text1.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+    expect(
+      text1.querySelector('[data-annotation-id="ann_right"]')?.closest("p")?.querySelector("strong"),
+    ).toBeNull();
+
+    // Second Y.Doc peer replaces Right's "valve" with "pump" while keeping Left's "**valve**".
+    const peerHost = document.createElement("div");
+    document.body.appendChild(peerHost);
+    const peerEditor = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, peerHost);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(collab)
+      .create();
+    try {
+      await act(async () => {
+        peerEditor.action((ctx) => {
+          const service = ctx.get(collabServiceCtx);
+          service.bindDoc(theirs);
+          service.connect();
+          const view = ctx.get(editorViewCtx);
+          let targetPos: number | null = null;
+          view.state.doc.descendants((node, pos) => {
+            if (
+              node.isText &&
+              node.text?.includes("valve") &&
+              !node.marks.some((m) => m.type.name === "strong")
+            ) {
+              targetPos = pos + node.text.indexOf("valve");
+            }
+          });
+          if (targetPos === null) throw new Error("expected plain valve in peer doc");
+          view.dispatch(view.state.tr.insertText("pump", targetPos, targetPos + "valve".length));
+        });
+      });
+      await waitFor(() => expect(text1.textContent).toContain("Check the pump before closing."));
+      expect(text1.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+    } finally {
+      peerEditor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
+      await peerEditor.destroy();
+      peerHost.remove();
+      view1.unmount();
+    }
+
+    // (b1) target -> tar[[Wiki]]get drops highlight instead of matching across wiki_link atom.
+    const bodyAtom = "Check target carefully.\n";
+    const { mine: atomDoc } = shared(bodyAtom);
+    const atomRef = createRef<EditorHandle>();
+    const atomView = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={atomRef}
+            source={{
+              kind: "live",
+              live: { doc: atomDoc, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyAtom)}
+            commentHighlights={{
+              body: bodyAtom,
+              comments: [
+                makeComment("ann_target", anchorAt(bodyAtom, bodyAtom.indexOf("target"), 6), "open"),
+              ],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const atomText = await within(atomView.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(atomText.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+    await act(async () => {
+      atomRef.current?.setMarkdown("Check tar[[Wiki]]get carefully.\n");
+    });
+    await waitFor(() => expect(atomText.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
+    atomView.unmount();
+
+    // (b2) Changing mention usr_1 -> usr_2 drops highlight instead of matching the altered atom.
+    const bodyMention = "Ping @(vanr:person:usr_1) now.\n";
+    const { mine: mentionDoc } = shared(bodyMention);
+    const mentionRef = createRef<EditorHandle>();
+    const phrase = "Ping @(vanr:person:usr_1) now";
+    const mentionView = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={mentionRef}
+            source={{
+              kind: "live",
+              live: { doc: mentionDoc, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(bodyMention)}
+            commentHighlights={{
+              body: bodyMention,
+              comments: [
+                makeComment(
+                  "ann_mention",
+                  anchorAt(bodyMention, bodyMention.indexOf(phrase), phrase.length),
+                  "open",
+                ),
+              ],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const mentionText = await within(mentionView.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(mentionText.querySelectorAll(".wiki-comment-mark").length).toBeGreaterThan(0));
+    await act(async () => {
+      mentionRef.current?.setMarkdown("Ping @(vanr:person:usr_2) now.\n");
+    });
+    await waitFor(() => expect(mentionText.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
+    mentionView.unmount();
+  });
+
+  test("S2/A1: overlapping comments preserve all IDs for scrollToComment and clicking inner range opens the innermost thread", async () => {
+    const body = "Inspect the valve here carefully.\n";
+    const { mine } = shared(body);
+    const outerPhrase = "the valve here";
+    const innerPhrase = "valve";
+    const comments: WikiComment[] = [
+      makeComment("ann_outer", anchorAt(body, body.indexOf(outerPhrase), outerPhrase.length), "open"),
+      makeComment("ann_inner_1", anchorAt(body, body.indexOf(innerPhrase), innerPhrase.length), "open"),
+      makeComment("ann_inner_2", anchorAt(body, body.indexOf(innerPhrase), innerPhrase.length), "open"),
+    ];
+    const selected: string[] = [];
+    const editorRef = createRef<EditorHandle>();
+    const scrolled: string[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this.getAttribute("data-annotation-ids") ?? this.textContent ?? "");
+    };
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{ body, comments, activeId: null }}
+            onSelectComment={(id) => selected.push(id)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    try {
+      const text = await within(view.container).findByRole("textbox", { name: "Text" });
+      await waitFor(() =>
+        expect(text.querySelectorAll(".wiki-comment-mark").length).toBeGreaterThanOrEqual(3),
+      );
+
+      // Both exact-same-span comments and the outer comment scroll cleanly.
+      expect(editorRef.current?.scrollToComment("ann_outer")).toBe(true);
+      expect(editorRef.current?.scrollToComment("ann_inner_1")).toBe(true);
+      expect(editorRef.current?.scrollToComment("ann_inner_2")).toBe(true);
+      expect(scrolled.length).toBe(3);
+
+      // Clicking "valve" opens the innermost (shortest) comment, not the outer span.
+      const valveMark = [...text.querySelectorAll<HTMLElement>(".wiki-comment-mark")].find(
+        (el) => el.textContent === "valve",
+      );
+      expect(valveMark).toBeDefined();
+      expect(valveMark?.getAttribute("data-annotation-ids")).toBe("ann_inner_1 ann_inner_2 ann_outer");
+      fireEvent.click(valveMark as HTMLElement);
+      expect(selected).toEqual(["ann_inner_1"]);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+      view.unmount();
+    }
+  });
+
+  test("A3: typing with 500 open comments on a 3000-block document stays fast via tr.mapping", async () => {
+    const body = "word\n\n".repeat(3000);
+    const comments: WikiComment[] = [];
+    for (let i = 0; i < 500; i++) {
+      const offset = (i * 5 + 2) * 6; // "word\n\n" is 6 chars; spread across 3000 blocks
+      comments.push(makeComment(`ann_perf_${i}`, anchorAt(body, offset, 4), "open"));
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        const loaded = view.state.apply(
+          view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content),
+        );
+        const withHighlights = loaded.apply(
+          loaded.tr.setMeta(commentHighlightsKey, { body, comments, activeId: null }),
+        );
+        expect(commentHighlightsKey.getState(withHighlights)?.resolved.size).toBe(500);
+
+        // Warm up once, then measure character insertion in EditorState.apply.
+        const warm = withHighlights.apply(withHighlights.tr.insertText("a", 1));
+        const start = performance.now();
+        const afterType = warm.apply(warm.tr.insertText("b", 2));
+        const elapsed = performance.now() - start;
+
+        expect(commentHighlightsKey.getState(afterType)?.resolved.size).toBe(500);
+        expect(elapsed).toBeLessThan(50);
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+  });
+
+  test("S1 (round 2): extended bold in another section never steals highlight after remote peer replaces the commented passage", async () => {
+    const body =
+      "## Left\n\nCheck the **valve before closing.**\n\n## Right\n\nCheck the valve before closing.\n";
+    const { mine, theirs } = shared(body);
+    const rightValve = body.lastIndexOf("valve");
+    const rightAnchor = anchorAt(body, rightValve, "valve".length);
+    const editorRef = createRef<EditorHandle>();
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{
+              body,
+              comments: [makeComment("ann_right_ext", rightAnchor, "open")],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+    const peerHost = document.createElement("div");
+    document.body.appendChild(peerHost);
+    const peerEditor = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, peerHost);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(collab)
+      .create();
+    try {
+      await act(async () => {
+        peerEditor.action((ctx) => {
+          const service = ctx.get(collabServiceCtx);
+          service.bindDoc(theirs);
+          service.connect();
+          const v = ctx.get(editorViewCtx);
+          let targetPos: number | null = null;
+          v.state.doc.descendants((node, pos) => {
+            if (
+              node.isText &&
+              node.text?.includes("valve") &&
+              !node.marks.some((m) => m.type.name === "strong")
+            ) {
+              targetPos = pos + node.text.indexOf("valve");
+            }
+          });
+          if (targetPos === null) throw new Error("expected plain valve in Right");
+          v.dispatch(v.state.tr.insertText("pump", targetPos, targetPos + "valve".length));
+        });
+      });
+
+      await waitFor(() => expect(text.textContent).toContain("Check the pump before closing."));
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_right_ext")).toBe(false);
+      // Matches server locate() returning null on the serialized live draft.
+      expect(locate(markdownOf(mine), rightAnchor)).toBeNull();
+    } finally {
+      peerEditor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
+      await peerEditor.destroy();
+      peerHost.remove();
+      view.unmount();
+    }
+  });
+
+  test("A2 (round 2): plain text quote never matches hidden syntax inside wiki_link or image atoms", async () => {
+    const body = "target\n";
+    const { mine } = shared(body);
+    const editorRef = createRef<EditorHandle>();
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            ref={editorRef}
+            source={{
+              kind: "live",
+              live: { doc: mine, provider: { awareness: null } } as unknown as Live,
+            }}
+            editable
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            commentHighlights={{
+              body,
+              comments: [makeComment("ann_plain", anchorAt(body, 0, "target".length), "open")],
+              activeId: null,
+            }}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    try {
+      const text = await within(view.container).findByRole("textbox", { name: "Text" });
+      await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+      // Replacing plain `target` with `[[target|Other]]` must not highlight "Other".
+      await act(async () => {
+        editorRef.current?.setMarkdown("[[target|Other]]\n");
+      });
+      await waitFor(() => expect(text.textContent).toContain("Other"));
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_plain")).toBe(false);
+
+      // Replacing with `![dog](target.png)` must not highlight the image atom.
+      await act(async () => {
+        editorRef.current?.setMarkdown("![dog](target.png)\n");
+      });
+      await waitFor(() => expect(text.querySelector("img")).not.toBeNull());
+      expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
+      expect(editorRef.current?.scrollToComment("ann_plain")).toBe(false);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("A3 (round 2): restoring Bold mark steps or editing a multiline quote restores the inline highlight", async () => {
+    const body = "Check target\n\nMore text here.\n\nSpare.\n";
+    const targetAnchor = anchorAt(body, body.indexOf("target"), "target".length);
+    const multiQuote = "target\n\nMore";
+    const multiAnchor = anchorAt(body, body.indexOf(multiQuote), multiQuote.length);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
+        view.dispatch(
+          view.state.tr.setMeta(commentHighlightsKey, {
+            body,
+            comments: [
+              makeComment("ann_mark", targetAnchor, "open"),
+              makeComment("ann_multi", multiAnchor, "open"),
+            ],
+            activeId: null,
+          }),
+        );
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).not.toBeNull();
+
+        // 1) Mark steps: edit `Spare.` -> `Spare!` so doc !== published, then toggle strong ON and OFF on `arg`.
+        let spareDotPos = -1;
+        let argPos = -1;
+        view.state.doc.descendants((node, pos) => {
+          if (node.isText && node.text?.includes("Spare.")) {
+            spareDotPos = pos + node.text.indexOf(".");
+          }
+          if (node.isText && node.text?.includes("target")) {
+            argPos = pos + node.text.indexOf("arg");
+          }
+        });
+        expect(spareDotPos).toBeGreaterThan(0);
+        expect(argPos).toBeGreaterThan(0);
+        view.dispatch(view.state.tr.insertText("!", spareDotPos, spareDotPos + 1));
+
+        const strong = view.state.schema.marks.strong;
+        if (strong === undefined) throw new Error("expected strong mark in schema");
+        view.dispatch(view.state.tr.addMark(argPos, argPos + 3, strong.create()));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).toBeNull();
+
+        view.dispatch(view.state.tr.removeMark(argPos, argPos + 3, strong));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
+
+        // 2) Multiline quote: insert and delete 1 character inside `target` (only touching block 0).
+        view.dispatch(view.state.tr.insertText("x", argPos, argPos));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).toBeNull();
+
+        view.dispatch(view.state.tr.delete(argPos, argPos + 1));
+        expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).not.toBeNull();
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+  });
+
+  test("A3 (round 4): typing at pos 1 after 1-2 highlights become unmatched stays fast with minimal doc.nodesBetween calls", async () => {
+    const body = "word\n\n".repeat(3000);
+    const comments: WikiComment[] = [];
+    for (let i = 0; i < 500; i++) {
+      const offset = (i * 5 + 2) * 6;
+      comments.push(makeComment(`ann_miss_${i}`, anchorAt(body, offset, 4), "open"));
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const ed = await Milkdown.make()
+      .config((ctx) => {
+        ctx.set(rootCtx, host);
+        configureWikiMarkdown(ctx);
+      })
+      .use(wikiMarkdownPlugins)
+      .use(commentHighlightsPlugin(() => undefined))
+      .create();
+
+    try {
+      ed.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parsed = ctx.get(parserCtx)(body);
+        const loaded = view.state.apply(
+          view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content),
+        );
+        const base = loaded.apply(
+          loaded.tr.setMeta(commentHighlightsKey, { body, comments, activeId: null }),
+        );
+        const countNulls = (state: typeof base) =>
+          [...(commentHighlightsKey.getState(state)?.resolved.values() ?? [])].filter((v) => v === null)
+            .length;
+        expect(countNulls(base)).toBe(0);
+
+        const docProto = Object.getPrototypeOf(base.doc) as {
+          nodesBetween: (...args: unknown[]) => unknown;
+        };
+        const origNodesBetween = docProto.nodesBetween;
+        const measureKeystroke = (state: typeof base, pos: number) => {
+          const warmed = state.apply(state.tr.insertText("a", pos));
+          let topDocCalls = 0;
+          docProto.nodesBetween = function (this: Node, ...args: unknown[]) {
+            if (this.type.name === "doc") topDocCalls++;
+            return origNodesBetween.apply(this, args);
+          };
+          try {
+            const t0 = performance.now();
+            const next = warmed.apply(warmed.tr.insertText("b", pos));
+            return { next, elapsed: performance.now() - t0, topDocCalls };
+          } finally {
+            docProto.nodesBetween = origNodesBetween;
+          }
+        };
+
+        // 1 missing highlight (edit inside quoted block at pos 7515), then type at pos 1.
+        const oneMissing = base.apply(base.tr.insertText("x", 7515));
+        expect(countNulls(oneMissing)).toBe(1);
+        const res1 = measureKeystroke(oneMissing, 1);
+        expect(countNulls(res1.next)).toBe(1);
+        expect(res1.topDocCalls).toBeLessThanOrEqual(10);
+        expect(res1.elapsed).toBeLessThan(100);
+
+        // 2 missing highlights (also edit at pos 3765), then type at pos 1.
+        const twoMissing = oneMissing.apply(oneMissing.tr.insertText("x", 3765));
+        expect(countNulls(twoMissing)).toBe(2);
+        const res2 = measureKeystroke(twoMissing, 1);
+        expect(countNulls(res2.next)).toBe(2);
+        expect(res2.topDocCalls).toBeLessThanOrEqual(12);
+        expect(res2.elapsed).toBeLessThan(100);
+
+        // Editing block 0 so it no longer contains "word" (pos 2) must not expand into neighbor block 1
+        // for single-block missing quotes, avoiding any full-doc canonical index scan.
+        const resNoMatch = measureKeystroke(twoMissing, 2);
+        expect(countNulls(resNoMatch.next)).toBe(2);
+        expect(resNoMatch.topDocCalls).toBeLessThanOrEqual(4);
+        expect(resNoMatch.elapsed).toBeLessThan(100);
+
+        // Continued typing inside the broken quote at pos 7515 also avoids full-doc scans.
+        const resInside = measureKeystroke(oneMissing, 7515);
+        expect(countNulls(resInside.next)).toBe(1);
+        expect(resInside.topDocCalls).toBeLessThanOrEqual(4);
+        expect(resInside.elapsed).toBeLessThan(100);
+      });
+    } finally {
+      await ed.destroy();
+      host.remove();
+    }
+  });
+});
+
+describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and categorized / menu", () => {
+  test("opening a page with callouts, Shiki code blocks, Mermaid, toggle, and checklist emits zero Yjs updates", async () => {
+    const body = [
+      "> [!info] Info callout",
+      "> Useful details.",
+      "",
+      "> [!TIP] Tip callout",
+      "",
+      "> [!WARNING] Watch out",
+      "",
+      "> [!note] Quiet note",
+      "",
+      "> Plain quote without marker.",
+      "",
+      "```ts",
+      'const greeting: string = "hello";',
+      "```",
+      "",
+      "```diff",
+      "-old line",
+      "+new line",
+      "```",
+      "",
+      "```mermaid",
+      "graph LR; A-->B",
+      "```",
+      "",
+      "<details><summary>Expandable FAQ</summary>",
+      "",
+      "- [x] Done item",
+      "- [ ] Open item",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      await waitFor(() =>
+        expect(
+          ed.text.querySelector('.wiki-code[data-lang="typescript"]')?.getAttribute("data-highlighted"),
+        ).toBe("true"),
+      );
+      expect(written).toEqual([]);
+      expect(ed.text.querySelectorAll("blockquote.wiki-callout")).toHaveLength(4);
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="info"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="tip"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="note"]')).not.toBeNull();
+      // Plain blockquote stays a regular quote, never upgraded to a callout.
+      expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
+      expect(ed.text.querySelector(".wiki-diagram")).not.toBeNull();
+      expect(ed.text.querySelector('details.wiki-toggle[data-open="true"]')).not.toBeNull();
+      expect(ed.text.querySelectorAll("input.wiki-task-checkbox")).toHaveLength(2);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("code blocks highlight with CSS variables only, switch language cleanly (including <-> mermaid), copy safely, and keep proposal marks", async () => {
+    const body = "```ts\nconst answer: number = 42;\n```\n\nThe end.\n";
+    const ed = await openInteractive(body, { editable: false });
+    const origClipboard = navigator.clipboard;
+    let copiedText = "";
+    try {
+      const codeEl = ed.text.querySelector<HTMLElement>(".wiki-code");
+      expect(codeEl).not.toBeNull();
+      await waitFor(() => expect(codeEl?.getAttribute("data-highlighted")).toBe("true"));
+
+      const tokens = [...ed.text.querySelectorAll<HTMLElement>(".wiki-code__token")];
+      expect(tokens.length).toBeGreaterThan(2);
+      const literal = /#[0-9a-f]{3,8}\b|\b(rgb|rgba|hsl|hsla|oklch)\(/i;
+      for (const token of tokens) {
+        if (token.style.color !== "") {
+          expect(literal.test(token.style.color)).toBe(false);
+          expect(token.style.color.startsWith("var(--wiki-shiki-")).toBe(true);
+        }
+      }
+
+      // Read-only shows language badge and hides/disables selector.
+      const select = ed.text.querySelector<HTMLSelectElement>(".wiki-code__select");
+      const badge = ed.text.querySelector<HTMLElement>(".wiki-code__lang");
+      expect(select?.hidden).toBe(true);
+      expect(select?.disabled).toBe(true);
+      expect(badge?.hidden).toBe(false);
+      expect(badge?.textContent).toBe("TypeScript");
+
+      // Copy button works in read-only mode and handles clipboard rejection cleanly.
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copiedText = text;
+          },
+        },
+      });
+      const copyBtn = within(ed.text).getByRole("button", { name: "Copy code" });
+      await act(async () => fireEvent.click(copyBtn));
+      await waitFor(() => expect(copyBtn.getAttribute("data-copied")).toBe("true"));
+      expect(copiedText).toBe("const answer: number = 42;");
+
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async () => {
+            throw new Error("denied");
+          },
+        },
+      });
+      const origExec = document.execCommand;
+      document.execCommand = () => false;
+      try {
+        await act(async () => fireEvent.click(copyBtn));
+        await waitFor(() => expect(copyBtn.getAttribute("data-failed")).toBe("true"));
+      } finally {
+        document.execCommand = origExec;
+      }
+
+      // Switch to edit mode: selector becomes visible and switches language `ts` -> `python` -> `mermaid`.
+      await ed.setEditable(true);
+      expect(select?.hidden).toBe(false);
+      expect(select?.disabled).toBe(false);
+      expect(badge?.hidden).toBe(true);
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "python" } });
+      });
+      expect(ed.markdown()).toContain("```python\nconst answer: number = 42;\n```");
+      await waitFor(() =>
+        expect(
+          ed.text.querySelector('.wiki-code[data-lang="python"]')?.getAttribute("data-highlighted"),
+        ).toBe("true"),
+      );
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "mermaid" } });
+      });
+      expect(ed.markdown()).toContain("```mermaid\n");
+      expect(ed.text.querySelectorAll(".wiki-diagram")).toHaveLength(1);
+      expect(ed.text.querySelectorAll(".wiki-code")).toHaveLength(0);
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClipboard });
+      ed.unmount();
+    }
+
+    // Proposal decoration on a highlighted TypeScript code block stays intact alongside Shiki tokens.
+    const propBody = "```ts\nconst answer = 42;\n```\n\nThe end.\n";
+    const { mine } = shared(propBody);
+    const propEditor = await open(mine, asksOn(propBody, ["const answer = 42;", "const answer = 99;"]));
+    await waitFor(() =>
+      expect(propEditor.text.querySelector(".wiki-code")?.getAttribute("data-highlighted")).toBe("true"),
+    );
+    expect(propEditor.struck()).toEqual(["42"]);
+  });
+
+  test("callouts preserve wiki_raw in read-only mode, switch types in edit mode, and keep md1 === md2", async () => {
+    const body = "> [!INFO] Check the pressure.\n>\n> Second line.\n\n> Regular quote.\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const callout = ed.text.querySelector<HTMLElement>("blockquote.wiki-callout");
+      expect(callout?.dataset.callout).toBe("info");
+      const select = callout?.querySelector<HTMLSelectElement>(".wiki-callout__select");
+      const title = callout?.querySelector<HTMLElement>(".wiki-callout__title");
+      expect(select?.hidden).toBe(true);
+      expect(title?.hidden).toBe(false);
+      expect(title?.textContent).toBe("Info");
+      expect(written).toEqual([]);
+
+      // Edit mode reveals the compact callout type selector and updates only the wiki_raw atom.
+      await ed.setEditable(true);
+      expect(select?.hidden).toBe(false);
+      expect(title?.hidden).toBe(true);
+
+      await act(async () => {
+        if (select) fireEvent.change(select, { target: { value: "warning" } });
+      });
+      expect(callout?.dataset.callout).toBe("warning");
+      const md1 = ed.markdown();
+      expect(md1).toBe("> [!warning] Check the pressure.\n>\n> Second line.\n\n> Regular quote.\n");
+      expect(serialize(parse(md1))).toBe(md1);
+
+      // Plain blockquote stays untouched.
+      expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("toggle collapses and expands locally via click and keyboard without emitting Yjs updates, and stays inline-editable", async () => {
+    const body = "<details><summary>Release steps</summary>\n\nRun checks.\n\n</details>\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const details = ed.text.querySelector<HTMLElement>("details.wiki-toggle");
+      const trigger = within(ed.text).getByRole("button", { name: "Collapse toggle" });
+      expect(details?.dataset.open).toBe("true");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+      // Read-only: click collapses, Enter expands, Space collapses — all with ZERO Yjs writes.
+      await act(async () => fireEvent.click(trigger));
+      expect(details?.dataset.open).toBe("false");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+      await act(async () => fireEvent.keyDown(trigger, { key: "Enter" }));
+      expect(details?.dataset.open).toBe("true");
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+      await act(async () => fireEvent.keyDown(trigger, { key: " " }));
+      expect(details?.dataset.open).toBe("false");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(written).toEqual([]);
+
+      // Switch to edit mode: collapsing/expanding still emits zero Yjs updates.
+      await ed.setEditable(true);
+      await act(async () => fireEvent.click(trigger));
+      expect(details?.dataset.open).toBe("true");
+      expect(written).toEqual([]);
+
+      // Editing inside toggle_summary and pressing Enter into body works cleanly.
+      await ed.selectSubstring("steps");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        ed.ref.current?.insertText(" v2");
+      });
+      expect(ed.markdown()).toContain("<details><summary>Release steps v2</summary>");
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+      await act(async () => {
+        ed.ref.current?.insertText("New first step.");
+      });
+      const md1 = ed.markdown();
+      expect(md1).toContain("New first step.");
+      expect(serialize(parse(md1))).toBe(md1);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("GFM checkboxes toggle cleanly in edit mode and are disabled without mutating Y.Doc in read-only mode", async () => {
+    const body = "- [ ] First task\n- [x] Second task\n";
+    const { mine } = shared(body);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const ed = await openInteractive(body, { editable: false, doc: mine });
+    try {
+      const boxes = () => [...ed.text.querySelectorAll<HTMLInputElement>("input.wiki-task-checkbox")];
+      expect(boxes()).toHaveLength(2);
+      expect(boxes()[0]?.checked).toBe(false);
+      expect(boxes()[0]?.disabled).toBe(true);
+      expect(boxes()[1]?.checked).toBe(true);
+      expect(boxes()[1]?.disabled).toBe(true);
+
+      // Clicking a read-only checkbox emits zero Yjs updates and never mutates the document.
+      await act(async () => {
+        fireEvent.click(boxes()[0] as HTMLInputElement);
+      });
+      expect(written).toEqual([]);
+      expect(ed.markdown()).toBe(body);
+
+      // Switching to edit mode enables checkboxes and toggling updates Markdown.
+      await ed.setEditable(true);
+      expect(boxes()[0]?.disabled).toBe(false);
+      await act(async () => {
+        fireEvent.click(boxes()[0] as HTMLInputElement);
+      });
+      expect(ed.markdown()).toBe("- [x] First task\n- [x] Second task\n");
+      expect(boxes()[0]?.checked).toBe(true);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("categorized / menu shows section headings and inserts callouts and toggles from the UI", async () => {
+    const ed = await openInteractive("Start.\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
+      expect(within(listbox).getByText("Text", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Lists", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Rich blocks", { selector: ".wiki-menu__group" })).toBeDefined();
+      expect(within(listbox).getByText("Tables & diagrams", { selector: ".wiki-menu__group" })).toBeDefined();
+
+      // Insert a Warning callout from the slash menu.
+      const warningOpt = within(listbox).getByRole("option", { name: "Warning callout" });
+      await act(async () => fireEvent.mouseDown(warningOpt));
+      expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
+      expect(ed.markdown()).toContain("> [!warning]");
+
+      // Insert a Toggle from the slash menu.
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const toggleOpt = within(ed.container).getByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      expect(ed.text.querySelector("details.wiki-toggle")).not.toBeNull();
+      expect(ed.markdown()).toContain("<details><summary></summary>");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S3: language picker switches typescript -> mermaid -> typescript via UI and hides in read-only mode", async () => {
+    const ed = await openInteractive("```ts\ngraph LR; A-->B\n```\n", { editable: true });
+    try {
+      const codeSelect = within(ed.text).getByRole("combobox", {
+        name: "Code language",
+      }) as HTMLSelectElement;
+      expect(codeSelect.value).toBe("typescript");
+
+      await act(async () => fireEvent.change(codeSelect, { target: { value: "mermaid" } }));
+      expect(ed.text.querySelector(".wiki-diagram")).not.toBeNull();
+      expect(ed.text.querySelector(".wiki-code")).toBeNull();
+      expect(ed.markdown()).toContain("```mermaid\n");
+
+      const mermaidSelect = within(ed.text).getByRole("combobox", {
+        name: "Code language",
+      }) as HTMLSelectElement;
+      expect(mermaidSelect.value).toBe("mermaid");
+      expect(mermaidSelect.hidden).toBe(false);
+
+      // Read-only hides and disables the Mermaid language picker.
+      await ed.setEditable(false);
+      expect(mermaidSelect.hidden).toBe(true);
+      expect(mermaidSelect.disabled).toBe(true);
+
+      // Edit mode restores it and lets the user switch back to typescript via UI.
+      await ed.setEditable(true);
+      expect(mermaidSelect.hidden).toBe(false);
+      await act(async () => fireEvent.change(mermaidSelect, { target: { value: "typescript" } }));
+      expect(ed.text.querySelector(".wiki-diagram")).toBeNull();
+      expect(ed.text.querySelector('.wiki-code[data-lang="typescript"]')).not.toBeNull();
+      expect(ed.markdown()).toContain("```typescript\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S4: ArrowUp in / menu scrolls the 17th option into view while keeping focus in the editor", async () => {
+    const ed = await openInteractive("Start.\n", { editable: true });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(2, 2);
+      });
+      await act(async () =>
+        fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
+      );
+      const listbox = within(ed.container).getByRole("listbox", { name: "Turn into" });
+      const options = within(listbox).getAllByRole("option");
+      expect(options).toHaveLength(17);
+
+      const scrolled: unknown[] = [];
+      const lastOption = options[16] as HTMLElement;
+      lastOption.scrollIntoView = ((arg?: unknown) => {
+        scrolled.push(arg);
+      }) as typeof lastOption.scrollIntoView;
+
+      ed.text.focus();
+      await act(async () => fireEvent.keyDown(ed.text, { key: "ArrowUp" }));
+
+      expect(lastOption.getAttribute("aria-selected")).toBe("true");
+      expect(scrolled).toEqual([{ block: "nearest" }]);
+      expect(document.activeElement).toBe(ed.text);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1/A1 & S2/A2: /toggle splits lists across synced Y.Docs, preserves toggle bodies, and keeps inline atoms", async () => {
+    const { mine, theirs } = shared("- Alpha\n- Beta\n- Gamma\n");
+    const ed = await openInteractive("- Alpha\n- Beta\n- Gamma\n", { editable: true, doc: mine });
+    try {
+      await ed.selectSubstring("Beta");
+      await act(async () => {
+        const sel = ed.ref.current?.readSelection();
+        if (sel) ed.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        ed.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(ed.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+
+      expect(markdownOf(mine)).toContain("- Alpha");
+      expect(markdownOf(mine)).toContain("<details><summary>Beta");
+      expect(markdownOf(mine)).toContain("- Gamma");
+      expect(markdownOf(theirs)).toBe(markdownOf(mine));
+    } finally {
+      ed.unmount();
+    }
+
+    // Invoking /toggle inside an existing toggle_summary keeps the toggle body intact.
+    const existing = "<details><summary>Keep</summary>\n\nBody paragraph.\n\n</details>\n";
+    const edToggle = await openInteractive(existing, { editable: true });
+    try {
+      await edToggle.selectSubstring("Keep");
+      await act(async () => {
+        const sel = edToggle.ref.current?.readSelection();
+        if (sel) edToggle.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        edToggle.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(edToggle.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      expect(edToggle.markdown()).toContain("Body paragraph.");
+    } finally {
+      edToggle.unmount();
+    }
+
+    // Invoking /toggle on a paragraph with link, mention, tag, and image preserves all of them.
+    const atomsBody = "[[Plan]] and @(vanr:person:usr_1) #tag ![pic](https://example.com/p.png)\n";
+    const edAtoms = await openInteractive(atomsBody, { editable: true });
+    try {
+      await edAtoms.selectSubstring("and");
+      await act(async () => {
+        const sel = edAtoms.ref.current?.readSelection();
+        if (sel) edAtoms.ref.current?.selectRange(sel.to, sel.to);
+      });
+      await act(async () => {
+        edAtoms.ref.current?.insertText(" /toggle");
+      });
+      const toggleOpt = await within(edAtoms.container).findByRole("option", { name: "Toggle" });
+      await act(async () => fireEvent.mouseDown(toggleOpt));
+      const md = edAtoms.markdown();
+      expect(md).toContain("[[Plan]]");
+      expect(md).toContain("@(vanr:person:usr_1)");
+      expect(md).toContain("#tag");
+      expect(md).toContain("![pic](https://example.com/p.png)");
+      expect(serialize(parse(md))).toBe(md);
+    } finally {
+      edAtoms.unmount();
+    }
+  });
+
+  test("S2/A2: /toggle and turnBlockInto preserve image and link multiline/escaped titles across both synced Y.Docs", async () => {
+    const extractFirstImage = (summaryMarkdown: string) => {
+      const images: { alt: string; src: string; title: string }[] = [];
+      parse(`${summaryMarkdown}\n`).descendants((node) => {
+        if (node.type.name === "image") {
+          images.push({
+            alt: String(node.attrs.alt ?? ""),
+            src: String(node.attrs.src ?? ""),
+            title: String(node.attrs.title ?? ""),
+          });
+        }
+      });
+      return images[0] ?? null;
+    };
+
+    const extractFirstLink = (summaryMarkdown: string) => {
+      const links: { text: string; href: string; title: string }[] = [];
+      parse(`${summaryMarkdown}\n`).descendants((node) => {
+        if (node.isText) {
+          const linkMark = node.marks.find((mark) => mark.type.name === "link");
+          if (linkMark) {
+            links.push({
+              text: node.text ?? "",
+              href: String(linkMark.attrs.href ?? ""),
+              title: String(linkMark.attrs.title ?? ""),
+            });
+          }
+        }
+      });
+      return links[0] ?? null;
+    };
+
+    const cases = [
+      {
+        kind: "image" as const,
+        body: 'See [[Guide]] ![chart](<https://example.com/report Q1.png> "Trend for Q1") $x^2$\n',
+        expected: { alt: "chart", src: "https://example.com/report Q1.png", title: "Trend for Q1" },
+        hasGuideAndMath: true,
+      },
+      {
+        kind: "image" as const,
+        body: '![chart](https://example.com/chart.png "Trend for Q1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for Q1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "image" as const,
+        body: '![chart](https://example.com/chart.png "Trend for\nQ1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "image" as const,
+        body: '![chart](https://example.com/chart.png "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "R&D &amp; &#10;\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "link" as const,
+        body: '[report](https://example.com/report "Trend for\nQ1")\n',
+        expected: { text: "report", href: "https://example.com/report", title: "Trend for\nQ1" },
+        hasGuideAndMath: false,
+      },
+      {
+        kind: "link" as const,
+        body: '[report](https://example.com/report "R&D &amp;amp; &amp;#10;\nQ1")\n',
+        expected: { text: "report", href: "https://example.com/report", title: "R&D &amp; &#10;\nQ1" },
+        hasGuideAndMath: false,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { body, hasGuideAndMath } = testCase;
+
+      const assertSummary = (summaryText: string) => {
+        if (testCase.kind === "image") {
+          expect(extractFirstImage(summaryText)).toEqual(testCase.expected);
+        } else {
+          expect(extractFirstLink(summaryText)).toEqual(testCase.expected);
+        }
+        if (hasGuideAndMath) {
+          expect(summaryText).toContain("[[Guide]]");
+          expect(summaryText).toContain("$x^2$");
+        }
+      };
+
+      // 1) Via typing `/toggle` at the start of the line and pressing Enter across synced Y.Docs.
+      const { mine, theirs } = shared(body);
+      const ed = await openInteractive(body, { editable: true, doc: mine });
+      try {
+        await act(async () => {
+          ed.ref.current?.selectRange(1, 1);
+        });
+        await act(async () => {
+          ed.ref.current?.insertText("/toggle");
+        });
+        await within(ed.container).findByRole("option", { name: "Toggle" });
+        await act(async () => {
+          fireEvent.keyDown(ed.text, { key: "Enter" });
+        });
+
+        const mineMd = markdownOf(mine);
+        const theirsMd = markdownOf(theirs);
+        expect(theirsMd).toBe(mineMd);
+        expect(serialize(parse(mineMd))).toBe(mineMd);
+
+        for (const peerDoc of [mine, theirs]) {
+          const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
+          pmDoc.check();
+          expect(pmDoc.firstChild?.childCount).toBe(1);
+          const summary = pmDoc.firstChild?.firstChild;
+          expect(summary?.type.name).toBe("toggle_summary");
+          assertSummary(summary?.textContent ?? "");
+        }
+      } finally {
+        ed.unmount();
+      }
+
+      // 2) Via `turnBlockInto(..., "toggle")` directly through BlockMenu across synced Y.Docs.
+      const pair = shared(body);
+      const edTurn = await openInteractive(body, { editable: true, doc: pair.mine });
+      try {
+        await act(async () => {
+          edTurn.ref.current?.selectRange(1, 1);
+        });
+        await act(async () =>
+          fireEvent.click(within(edTurn.container).getByRole("button", { name: "Block actions" })),
+        );
+        const menu = within(edTurn.container).getByRole("menu", { name: "Block actions" });
+        await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Toggle" })));
+
+        const mineMd = markdownOf(pair.mine);
+        const theirsMd = markdownOf(pair.theirs);
+        expect(theirsMd).toBe(mineMd);
+        expect(serialize(parse(mineMd))).toBe(mineMd);
+
+        for (const peerDoc of [pair.mine, pair.theirs]) {
+          const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
+          pmDoc.check();
+          expect(pmDoc.firstChild?.childCount).toBe(1);
+          const summary = pmDoc.firstChild?.firstChild;
+          expect(summary?.type.name).toBe("toggle_summary");
+          assertSummary(summary?.textContent ?? "");
+        }
+      } finally {
+        edTurn.unmount();
+      }
+    }
   });
 });

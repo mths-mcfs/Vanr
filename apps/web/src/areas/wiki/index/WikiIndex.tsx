@@ -33,6 +33,7 @@ import {
   BadgeCheck,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   EyeOff,
   Folder,
@@ -133,6 +134,11 @@ function Marks({ page }: { page: WikiPageSummary }) {
   const t = useMessages("wiki");
   const marks = [
     page.docStatus === "official" && { icon: BadgeCheck, label: t("index.official") },
+    page.docStatus !== "official" &&
+      page.officialVersion != null && {
+        icon: Clock,
+        label: t("index.inReview", { version: page.officialVersion }),
+      },
     page.pinned && { icon: Pin, label: t("page.pinned") },
     page.locked && { icon: Lock, label: t("page.locked") },
     page.restricted && { icon: EyeOff, label: t("access.restricted") },

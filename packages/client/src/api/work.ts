@@ -277,7 +277,7 @@ export const work = {
     "GET",
     "/api/v1/workspaces/:workspaceId/issue-views",
     s.field("views", s.array(C.IssueView)),
-  ),
+  ).query<{ projectId?: string }>(),
   createIssueView: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/issue-views",

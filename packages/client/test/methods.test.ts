@@ -173,6 +173,13 @@ const EXTRAS: Record<string, string> = {
   deleteIssueLink: "deletes a link from a task (#393 PR-5); after the table",
   removeCommentAttachment:
     "unlinks one file attachment from a task comment without deleting the Drive file (#393 PR-5); after the table",
+  getMyWork: "lists the signed-in person's open tasks bucketed by due date (#393 PR-6); after the table",
+  bulkUpdateIssues: "applies one atomic update to up to 100 tasks (#393 PR-6); after the table",
+  listWorkTemplates: "lists workspace and visible project templates (#393 PR-6); after the table",
+  createWorkTemplate: "creates a reusable project or task template (#393 PR-6); after the table",
+  updateWorkTemplate: "updates a reusable project or task template (#393 PR-6); after the table",
+  deleteWorkTemplate: "deletes a reusable project or task template (#393 PR-6); after the table",
+  applyWorkTemplate: "atomically applies a project or task template (#393 PR-6); after the table",
 };
 
 const rows: Row[] = table.methods;

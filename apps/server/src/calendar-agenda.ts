@@ -6,7 +6,7 @@
 import type { CalendarRange, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { occurrences } from "@vanr/engine/recurrence";
-import { and, desc, eq, gte, inArray, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { seesSpend } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { estimateRoutineWithSpeakers, loadRoutineSpeakers, recentRoutineCosts } from "./estimates";
@@ -208,7 +208,7 @@ async function withCosts(
     .sort((a, b) => a.at.localeCompare(b.at));
 }
 
-/** Due dates of the open issues the person sees in the range (YYYY-MM-DD dates), with assignee and delegate. */
+/** Due items of the open issues the person sees whose startDate..dueDate range overlaps [fromDate, toDate]. */
 export async function dueSlots(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -224,8 +224,9 @@ export async function dueSlots(
         visibleIssuesSql(me),
         isNull(issues.archivedAt),
         openIssueStageSql(me.workspaceId),
+        isNotNull(issues.dueDate),
         gte(issues.dueDate, fromDate),
-        lte(issues.dueDate, toDate),
+        sql`coalesce(${issues.startDate}, ${issues.dueDate}) <= ${toDate}`,
       ),
     )
     .limit(1000);
@@ -234,6 +235,9 @@ export async function dueSlots(
     number: r.number,
     title: r.title,
     date: r.dueDate ?? "",
+    startDate: r.startDate,
+    projectId: r.projectId,
+    priority: r.priority,
     ...peopleOf(r),
   }));
 }

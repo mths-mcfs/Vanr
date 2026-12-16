@@ -129,6 +129,51 @@ export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<Colum
   return list();
 }
 
+/** Strictly read-only lookup of a board's columns (never lazily seeds workspace default columns). */
+export async function readColumnsForBoard(
+  db: Db | Tx,
+  workspaceId: string,
+  projectId: string | null,
+): Promise<ColumnRow[]> {
+  return db
+    .select()
+    .from(boardColumns)
+    .where(
+      and(
+        eq(boardColumns.workspaceId, workspaceId),
+        projectId === null ? isNull(boardColumns.projectId) : eq(boardColumns.projectId, projectId),
+      ),
+    )
+    .orderBy(asc(boardColumns.position));
+}
+
+/**
+ * Columns for one board inside an active transaction that already holds `lockColumns(tx, workspaceId)`:
+ * seeds workspace default columns inside `tx` itself so any rollback leaves zero columns behind (S2).
+ */
+export async function columnsForBoardTx(
+  tx: Tx,
+  workspaceId: string,
+  projectId: string | null,
+): Promise<ColumnRow[]> {
+  const existing = await readColumnsForBoard(tx, workspaceId, projectId);
+  if (projectId !== null || existing.length > 0) return existing;
+  const seeded = await tx
+    .insert(boardColumns)
+    .values(
+      STAGES.map((stage, position) => ({
+        id: newId("col"),
+        workspaceId,
+        projectId: null,
+        name: "",
+        stage,
+        position,
+      })),
+    )
+    .returning();
+  return seeded.sort((a, b) => a.position - b.position);
+}
+
 /** Columns belonging to one board: workspace default columns when `projectId` is null, else that project's. */
 export async function columnsForBoard(
   db: Db | Tx,
@@ -136,11 +181,7 @@ export async function columnsForBoard(
   projectId: string | null,
 ): Promise<ColumnRow[]> {
   if (!projectId) return columnsOf(db, workspaceId);
-  return db
-    .select()
-    .from(boardColumns)
-    .where(and(eq(boardColumns.workspaceId, workspaceId), eq(boardColumns.projectId, projectId)))
-    .orderBy(asc(boardColumns.position));
+  return readColumnsForBoard(db, workspaceId, projectId);
 }
 
 /** Renumbers the positions and keeps the columns grouped in the order of the stages. */
@@ -287,6 +328,14 @@ export function deleteColumn(
         throw new HttpError(400, "issue.column_move_to", "Pick another column");
       if (cols.filter((x) => x.stage === col.stage).length === 1)
         throw new HttpError(409, "issue.column_last_of_stage", "Each stage keeps at least one column");
+      // Pre-lock every remapped issue in ascending `id` order (`FOR NO KEY UPDATE`) before running the
+      // board-position-ordered remap UPDATE so concurrent non-column bulk edits cannot deadlock (S11).
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.workspaceId, workspaceId), eq(issues.columnId, col.id)))
+        .orderBy(asc(issues.id))
+        .for("no key update");
       const atIso = new Date().toISOString();
       const completedExpr = completedAtRemapSql(col.stage, target.stage, atIso);
       await tx.execute(sql`
@@ -392,7 +441,7 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
   if (rows.length === 0) return [];
   const { db } = deps;
   const { workspaceId } = viewer;
-  const cols = new Map((await columnsOf(db, workspaceId)).map((c) => [c.id, c]));
+  const cols = new Map((await readColumnsForBoard(db, workspaceId, null)).map((c) => [c.id, c]));
   const ids = rows.map((r) => r.id);
   const seen = and(eq(issues.workspaceId, workspaceId), visibleIssuesSql(viewer));
   const brief = { id: issues.id, number: issues.number, title: issues.title, columnId: issues.columnId };
@@ -648,7 +697,7 @@ export async function checkParent(db: Db, viewer: IssueReader, parentId: string)
   });
 }
 
-const lockParents = (tx: Tx, workspaceId: string) =>
+export const lockParents = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-parents:${workspaceId}`}))`);
 
 /**
@@ -1215,15 +1264,30 @@ export async function createIssueTx(
   deps: AppDeps,
   tx: Tx,
   input: NewIssue & { processRunId?: string },
-  txOpts: { lockProjectIds?: readonly string[] } = {},
+  txOpts: {
+    lockProjectIds?: readonly string[];
+    lockedProjectIds?: ReadonlySet<string>;
+    boardLocked?: boolean;
+    columnsLocked?: boolean;
+    parentsLocked?: boolean;
+  } = {},
 ): Promise<{ row: IssueRow; afterCommit: () => Promise<void> }> {
   // Canonical lock order: projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents -> row locks.
-  const prelockIds =
-    txOpts.lockProjectIds !== undefined ? txOpts.lockProjectIds : input.projectId ? [input.projectId] : [];
-  const lockedProjects = await lockProjectsShare(tx, input.workspaceId, prelockIds);
-  await lockBoard(tx, input.workspaceId);
-  await lockColumns(tx, input.workspaceId);
-  if (input.parentId) await lockParents(tx, input.workspaceId);
+  const lockedProjects =
+    txOpts.lockedProjectIds !== undefined
+      ? txOpts.lockedProjectIds
+      : await lockProjectsShare(
+          tx,
+          input.workspaceId,
+          txOpts.lockProjectIds !== undefined
+            ? txOpts.lockProjectIds
+            : input.projectId
+              ? [input.projectId]
+              : [],
+        );
+  if (!txOpts.boardLocked) await lockBoard(tx, input.workspaceId);
+  if (!txOpts.columnsLocked) await lockColumns(tx, input.workspaceId);
+  if (input.parentId && !txOpts.parentsLocked) await lockParents(tx, input.workspaceId);
 
   const txDb = tx as unknown as Db;
   const viewer = input.viewer ?? viewerFromActor(input.workspaceId, input.author);
@@ -1270,7 +1334,9 @@ export async function createIssueTx(
     await checkDelegatedSector(tx, input.workspaceId, input.delegatedSectorId, viewer);
   }
 
-  const cols = await columnsForBoard(tx, input.workspaceId, projectId);
+  const cols = input.columnId
+    ? await readColumnsForBoard(tx, input.workspaceId, projectId)
+    : await columnsForBoardTx(tx, input.workspaceId, projectId);
   const column = input.columnId
     ? cols.find((c) => c.id === input.columnId)
     : (cols.find((c) => c.stage === "todo") ?? cols[0]);
@@ -1863,6 +1929,8 @@ export interface UpdateIssueOptions {
   parentsLocked?: boolean;
   /** Pre-collected project IDs to lock `FOR SHARE` first before board/column/issue locks (S18). */
   lockProjectIds?: readonly string[];
+  /** Caller already holds `FOR SHARE` on these project IDs in canonical order (bulk updates). */
+  lockedProjectIds?: ReadonlySet<string>;
   /**
    * When defined, revalidated against the resolved destination column's `agentId` under `lockColumns` before
    * writing; throws `ColumnAgentChangedError` on mismatch so `PATCH /issues/:issueId` re-plans cleanly (S19).
@@ -1901,11 +1969,16 @@ export async function updateIssueTx(
   const touchesColumns = change.columnId !== undefined || change.projectId !== undefined;
   const touchesParents = change.parentId !== undefined || change.projectId !== undefined;
 
-  const prelockIds =
-    opts.lockProjectIds !== undefined
-      ? opts.lockProjectIds
-      : [...(row.projectId ? [row.projectId] : []), ...(change.projectId ? [change.projectId] : [])];
-  const lockedProjects = await lockProjectsShare(tx, row.workspaceId, prelockIds);
+  const lockedProjects =
+    opts.lockedProjectIds !== undefined
+      ? opts.lockedProjectIds
+      : await lockProjectsShare(
+          tx,
+          row.workspaceId,
+          opts.lockProjectIds !== undefined
+            ? opts.lockProjectIds
+            : [...(row.projectId ? [row.projectId] : []), ...(change.projectId ? [change.projectId] : [])],
+        );
 
   if (places && !opts.boardLocked) await lockBoard(tx, row.workspaceId);
   if (touchesColumns && !opts.columnsLocked) await lockColumns(tx, row.workspaceId);
@@ -1997,7 +2070,7 @@ export async function updateIssueTx(
     if (!found) throw notFound("Column not found");
     toCol = found;
   } else if (projectChanged) {
-    const targetCols = await columnsForBoard(tx, current.workspaceId, nextProjectId);
+    const targetCols = await columnsForBoardTx(tx, current.workspaceId, nextProjectId);
     toCol =
       targetCols.find((c) => c.stage === (fromCol?.stage ?? "todo")) ??
       targetCols.find((c) => c.stage === "todo") ??
@@ -2006,12 +2079,15 @@ export async function updateIssueTx(
   }
   const columnId = toCol?.id ?? current.columnId;
 
+  const archivedAt =
+    archived === undefined ? current.archivedAt : archived ? (current.archivedAt ?? at) : null;
   const targetProject = targetProjectAccess?.project ?? null;
   const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
   // S19: under `projects FOR SHARE -> lockColumns -> issues FOR NO KEY UPDATE`, verify the resolved column's
   // auto-delegation agent still matches what the route planned before checking delegate or writing anything.
   if (opts.expectedColumnAgentId !== undefined) {
     const liveColumnAgentId =
+      archivedAt === null &&
       toCol &&
       toCol.id !== current.columnId &&
       toCol.agentId &&
@@ -2132,8 +2208,6 @@ export async function updateIssueTx(
         .map((id) => fieldPatch.names[id] ?? id)
     : [];
   const completedAt = nextCompletedAt(current.completedAt, fromCol?.stage, toCol?.stage, at);
-  const archivedAt =
-    archived === undefined ? current.archivedAt : archived ? (current.archivedAt ?? at) : null;
   const beforeAudience = projectChanged ? await issueAudience(txDb, current) : null;
 
   const [next] = await tx

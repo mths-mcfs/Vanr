@@ -466,17 +466,20 @@ describe("Round 2: inputs, keys, roles and the drafter's context (A8, A10, A11, 
   });
 
   test("the drafter's model sees only official policies the caller reads, and who asks", async () => {
-    const page = (id: string, extra: Record<string, unknown>) =>
-      opened.db.insert(schema.knowledgePages).values({
+    const page = (id: string, extra: Record<string, unknown>) => {
+      const docStatus = (extra.docStatus as "draft" | "official" | "archived" | undefined) ?? "official";
+      return opened.db.insert(schema.knowledgePages).values({
         id,
         workspaceId: ws,
         slug: id,
         title: `Title ${id}`,
         docKind: "policy",
-        docStatus: "official",
+        docStatus,
+        officialVersion: docStatus === "official" ? ((extra.version as number | undefined) ?? 1) : null,
         updatedBy: { type: "person", id: ana.id } as never,
         ...extra,
       });
+    };
     await page("pg_sales", { sectorId: sales });
     await page("pg_global", { sectorId: null });
     await page("pg_draft", { sectorId: sales, docStatus: "draft" });
