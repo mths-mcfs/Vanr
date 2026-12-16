@@ -7,7 +7,12 @@ import { $prose } from "@milkdown/kit/utils";
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Callout, Dialog, DialogContent, Field } from "@vanr/ui";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
-import { ySyncPluginKey } from "y-prosemirror";
+import {
+  absolutePositionToRelativePosition,
+  relativePositionToAbsolutePosition,
+  ySyncPluginKey,
+} from "y-prosemirror";
+import * as Y from "yjs";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { CodeBlockExtensionContext, CodeBlockRenderer } from "./code-block.ts";
@@ -108,6 +113,11 @@ export type BaseInsertTarget = {
   end: number;
   innerPos: number;
   typeName: string;
+  /** Yjs anchor for the target block so whole-doc `ySyncPlugin` refreshes keep surviving targets intact. */
+  yjs?: {
+    relPos: Y.RelativePosition;
+    element: Y.XmlElement;
+  };
 };
 
 export const baseInsertTargetKey = new PluginKey<BaseInsertTarget | null>("wiki-base-insert-target");
@@ -118,18 +128,46 @@ export function captureBaseInsertTarget(view: EditorView): BaseInsertTarget | nu
   if ($from.depth < 1) return null;
   const pos = $from.before($from.depth);
   const end = $from.after($from.depth);
+  const innerPos = pos + 1;
+  const typeName = $from.parent.type.name;
+
+  let yjs: BaseInsertTarget["yjs"];
+  const sync = ySyncPluginKey.getState(view.state);
+  if (sync?.binding) {
+    const relPos = absolutePositionToRelativePosition(innerPos, sync.type, sync.binding.mapping);
+    const decoded = Y.createAbsolutePositionFromRelativePosition(relPos, sync.doc);
+    let current: Y.AbstractType<unknown> | null = decoded?.type ?? null;
+    let element: Y.XmlElement | null = null;
+    while (current !== null && current !== sync.type) {
+      if (current instanceof Y.XmlElement) {
+        element = current;
+        break;
+      }
+      const parent = current._item?.parent;
+      current = parent instanceof Y.AbstractType ? parent : null;
+    }
+    if (element !== null && element._item !== null && !element._item.deleted) {
+      yjs = {
+        relPos: new Y.RelativePosition(element._item.id, null, null),
+        element,
+      };
+    }
+  }
+
   return {
     pos,
     end,
-    innerPos: pos + 1,
-    typeName: $from.parent.type.name,
+    innerPos,
+    typeName,
+    ...(yjs !== undefined && { yjs }),
   };
 }
 
 /**
  * Tracks the original block targeted by `/base` across ProseMirror/Yjs transactions.
- * Selection changes never retarget it; if a remote peer deletes or replaces the block, the target
- * clears to `null` and `onLost` fires so the open picker cancels instead of inserting elsewhere.
+ * Selection changes never retarget it. Remote Yjs edits on sibling blocks preserve the target via
+ * its `Y.XmlElement` identity and `Y.RelativePosition`; deleting the target block itself clears it
+ * to `null` and fires `onLost` so the open picker cancels instead of inserting elsewhere.
  */
 export const baseInsertTargetPlugin = (onLost: () => void) =>
   $prose(
@@ -138,12 +176,50 @@ export const baseInsertTargetPlugin = (onLost: () => void) =>
         key: baseInsertTargetKey,
         state: {
           init: () => null,
-          apply(tr, value, _oldState, newState) {
+          apply(tr, value, oldState, newState) {
             const meta: unknown = tr.getMeta(baseInsertTargetKey);
             if (meta !== undefined) {
               return meta === null ? null : (meta as BaseInsertTarget);
             }
             if (value === null || !tr.docChanged) return value;
+
+            const sync = ySyncPluginKey.getState(newState) ?? ySyncPluginKey.getState(oldState);
+            if (value.yjs !== undefined && sync?.binding && tr.getMeta(ySyncPluginKey) !== undefined) {
+              const { element, relPos } = value.yjs;
+              const mappedNode = sync.binding.mapping.get(element);
+              if (
+                element._item === null ||
+                element._item.deleted ||
+                !Y.isParentOf(sync.type, element._item) ||
+                mappedNode === undefined
+              ) {
+                return null;
+              }
+              const absPos = relativePositionToAbsolutePosition(
+                sync.doc,
+                sync.type,
+                relPos,
+                sync.binding.mapping,
+              );
+              if (absPos === null || absPos < 1 || absPos > newState.doc.content.size) return null;
+              const $at = newState.doc.resolve(absPos);
+              for (let depth = $at.depth; depth >= 1; depth--) {
+                const ancestor = $at.node(depth);
+                if (ancestor === mappedNode && ancestor.type.name === value.typeName) {
+                  const nextPos = $at.before(depth);
+                  const nextEnd = $at.after(depth);
+                  return {
+                    pos: nextPos,
+                    end: nextEnd,
+                    innerPos: nextPos + 1,
+                    typeName: value.typeName,
+                    yjs: value.yjs,
+                  };
+                }
+              }
+              return null;
+            }
+
             const innerRes = tr.mapping.mapResult(value.innerPos, 1);
             if (innerRes.deleted) return null;
             const startRes = tr.mapping.mapResult(value.pos, 1);
@@ -156,6 +232,7 @@ export const baseInsertTargetPlugin = (onLost: () => void) =>
               end: nextEnd,
               innerPos: innerRes.pos,
               typeName: value.typeName,
+              ...(value.yjs !== undefined && { yjs: value.yjs }),
             };
           },
         },

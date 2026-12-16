@@ -640,6 +640,122 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
     }
   });
 
+  test("S2 survival: /base keeps the dialog open and inserts at the exact target after remote sibling edits and insertions before it", async () => {
+    const server = newServer();
+    const projects = server.bases.bases.find((each) => each.title === "Projects");
+    const projectsView = projects?.views[0];
+    if (projects === undefined || projectsView === undefined) throw new Error("seeded Projects base missing");
+
+    // Case 1: remote peer appends "!" to "Three" while /base is open on the middle paragraph.
+    const body1 = "One\n\nMiddle\n\nThree\n";
+    const pair1 = sharedDocs(body1);
+    const ed1 = await mountLiveEditor(server, body1, true, pair1.mine);
+    try {
+      // <p>One</p> (0..5), <p>Middle</p> (5..13 -> inner 6..12), <p>Three</p> (13..20)
+      await act(async () => {
+        ed1.ref.current?.selectRange(6, 12);
+        ed1.ref.current?.insertText("/base");
+      });
+      const option = await within(ed1.container).findByRole("option", { name: "Base view" });
+      await act(async () => {
+        fireEvent.mouseDown(option);
+      });
+      const dialog = await screen.findByRole("dialog", { name: "Embed a Base view" });
+      const baseSelect = within(dialog).getByRole("combobox", { name: /Base/ }) as HTMLSelectElement;
+      await waitFor(() => expect(baseSelect.disabled).toBe(false));
+      await act(async () => {
+        fireEvent.change(baseSelect, { target: { value: projects.id } });
+      });
+      const viewSelect = (await within(dialog).findByRole("combobox", { name: /View/ })) as HTMLSelectElement;
+      const embedBtn = within(dialog).getByRole("button", { name: "Embed view" }) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(viewSelect.value).toBe(projectsView.id);
+        expect(embedBtn.disabled).toBe(false);
+      });
+
+      // Remote peer appends "!" to "Three".
+      await act(async () => {
+        const three = textOf(pair1.theirs).get(2);
+        const yText = three instanceof Y.XmlElement ? three.get(0) : undefined;
+        if (!(yText instanceof Y.XmlText)) throw new Error("expected Three paragraph text");
+        yText.insert(yText.length, "!");
+      });
+
+      // Dialog stays open with Projects / Grid still selected.
+      expect(screen.getByRole("dialog", { name: "Embed a Base view" })).toBeDefined();
+      expect(baseSelect.value).toBe(projects.id);
+      expect(viewSelect.value).toBe(projectsView.id);
+      expect(embedBtn.disabled).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(embedBtn);
+      });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull());
+      const md1 = markdownOf(pair1.mine);
+      expect(md1).toContain(`"baseId": "${projects.id}"`);
+      expect(md1).toContain(`"viewId": "${projectsView.id}"`);
+      expect(md1.indexOf("One")).toBeLessThan(md1.indexOf("```base"));
+      expect(md1.indexOf("```base")).toBeLessThan(md1.indexOf("Three!"));
+    } finally {
+      ed1.unmount();
+    }
+
+    // Case 2: remote peer inserts a new paragraph before "One" AND local selection moves to "Three".
+    const body2 = "One\n\nMiddle\n\nThree\n";
+    const pair2 = sharedDocs(body2);
+    const ed2 = await mountLiveEditor(server, body2, true, pair2.mine);
+    try {
+      await act(async () => {
+        ed2.ref.current?.selectRange(6, 12);
+        ed2.ref.current?.insertText("/base");
+      });
+      const option = await within(ed2.container).findByRole("option", { name: "Base view" });
+      await act(async () => {
+        fireEvent.mouseDown(option);
+      });
+      const dialog = await screen.findByRole("dialog", { name: "Embed a Base view" });
+      const baseSelect = within(dialog).getByRole("combobox", { name: /Base/ }) as HTMLSelectElement;
+      await waitFor(() => expect(baseSelect.disabled).toBe(false));
+      await act(async () => {
+        fireEvent.change(baseSelect, { target: { value: projects.id } });
+      });
+      const viewSelect = (await within(dialog).findByRole("combobox", { name: /View/ })) as HTMLSelectElement;
+      const embedBtn = within(dialog).getByRole("button", { name: "Embed view" }) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(viewSelect.value).toBe(projectsView.id);
+        expect(embedBtn.disabled).toBe(false);
+      });
+
+      // Remote peer inserts "Zero" before "One".
+      await act(async () => {
+        const zero = new Y.XmlElement("paragraph");
+        zero.insert(0, [new Y.XmlText("Zero")]);
+        textOf(pair2.theirs).insert(0, [zero]);
+      });
+
+      // Also move local selection into "Three".
+      await act(async () => {
+        ed2.ref.current?.selectRange(16, 16);
+      });
+
+      expect(screen.getByRole("dialog", { name: "Embed a Base view" })).toBeDefined();
+      expect(baseSelect.value).toBe(projects.id);
+      expect(viewSelect.value).toBe(projectsView.id);
+
+      await act(async () => {
+        fireEvent.click(embedBtn);
+      });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull());
+      const md2 = markdownOf(pair2.mine);
+      expect(md2).toContain(`"baseId": "${projects.id}"`);
+      expect(md2.indexOf("Zero")).toBeLessThan(md2.indexOf("One"));
+      expect(md2.indexOf("One")).toBeLessThan(md2.indexOf("```base"));
+      expect(md2.indexOf("```base")).toBeLessThan(md2.indexOf("Three"));
+    } finally {
+      ed2.unmount();
+    }
+  });
+
   test("S3/A4: /base leaves caret in a visible trailing paragraph and folded base source blocks accidental typing/paste", async () => {
     const server = newServer();
     const tasks = server.bases.bases.find((each) => each.title === "Tasks");
