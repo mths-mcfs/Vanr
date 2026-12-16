@@ -159,6 +159,68 @@ describe("what a day holds", () => {
     ]);
     expect(day.map(agentOf)).toEqual([null, "agt_scout", "agt_scout", null, null, "agt_scout", "agt_scout"]);
   });
+
+  test("a due item with startDate..date spans every visible day and clips cleanly at window edges", () => {
+    const map = dayParts(
+      range({
+        dueItems: [
+          {
+            issueId: "iss_inside",
+            number: 11,
+            title: "Press proof",
+            startDate: "2026-11-10",
+            date: "2026-11-12",
+            assignee: null,
+            delegate: null,
+          },
+          {
+            issueId: "iss_left",
+            number: 12,
+            title: "Paper delivery",
+            startDate: "2026-11-05",
+            date: "2026-11-10",
+            assignee: null,
+            delegate: null,
+          },
+          {
+            issueId: "iss_right",
+            number: 13,
+            title: "Binding run",
+            startDate: "2026-11-14",
+            date: "2026-11-20",
+            assignee: null,
+            delegate: null,
+          },
+          {
+            issueId: "iss_same",
+            number: 14,
+            title: "One day",
+            startDate: "2026-11-13",
+            date: "2026-11-13",
+            assignee: null,
+            delegate: null,
+          },
+        ],
+      }),
+      week,
+    );
+
+    const spansOf = (day: Date | undefined) =>
+      (map.get(dayKey(day ?? new Date(0))) ?? [])
+        .filter((entry): entry is Extract<Entry, { kind: "due" }> => entry.kind === "due")
+        .map((entry) => [entry.due.number, entry.span ?? "single"]);
+
+    expect(spansOf(week[0])).toEqual([[12, "middle"]]);
+    expect(spansOf(week[1])).toEqual([
+      [11, "start"],
+      [12, "end"],
+    ]);
+    expect(spansOf(week[2])).toEqual([[11, "middle"]]);
+    expect(spansOf(week[3])).toEqual([[11, "end"]]);
+    expect(spansOf(week[4])).toEqual([[14, "single"]]);
+    expect(spansOf(week[5])).toEqual([[13, "start"]]);
+    expect(spansOf(week[6])).toEqual([[13, "middle"]]);
+  });
 });
 
 describe("views and moves", () => {

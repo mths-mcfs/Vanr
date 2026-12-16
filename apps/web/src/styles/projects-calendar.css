@@ -1,0 +1,506 @@
+/*
+ * Project calendar view and global calendar due-item span styles.
+ * Tokens only: no literal colors, font faces/sizes, or animations/transitions (styles.test.ts checks this).
+ */
+@layer vanr.app {
+  /* ---------- Global calendar multi-day due-item span cues ---------- */
+
+  .work-cal-entry[data-kind="due"][data-span] {
+    border-inline-start: 3px solid var(--vr-accent);
+  }
+
+  .work-cal-entry[data-kind="due"][data-span="start"] {
+    border-start-end-radius: var(--vr-radius-1);
+    border-end-end-radius: var(--vr-radius-1);
+  }
+
+  .work-cal-entry[data-kind="due"][data-span="middle"] {
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-accent-wash);
+  }
+
+  .work-cal-entry[data-kind="due"][data-span="end"] {
+    border-start-start-radius: var(--vr-radius-1);
+    border-end-start-radius: var(--vr-radius-1);
+  }
+
+  /* ---------- Project calendar bar ---------- */
+
+  .project-cal {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+
+  .project-cal__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .project-cal__nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .project-cal__range {
+    margin: 0;
+    margin-inline-start: var(--vr-space-2);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-cal__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .project-cal__mode {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    padding: 2px;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .project-cal__filter-empty {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  /* ---------- Monthly & weekly grids ---------- */
+
+  .project-cal__month,
+  .project-cal__week {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-canvas);
+    overflow: hidden;
+  }
+
+  .project-cal__weekday {
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-block-end: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-cal__cell,
+  .project-cal__col {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    padding: var(--vr-space-2);
+    border-block-start: var(--vr-border) solid var(--vr-line);
+  }
+
+  .project-cal__cell {
+    min-height: 7.5rem;
+  }
+
+  .project-cal__col {
+    min-height: 24rem;
+    border-block-start: 0;
+  }
+
+  .project-cal__cell:not(:nth-child(7n + 1)),
+  .project-cal__col + .project-cal__col {
+    border-inline-start: var(--vr-border) solid var(--vr-line);
+  }
+
+  .project-cal__cell[data-outside="true"] {
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .project-cal__cell[data-drop="true"],
+  .project-cal__col[data-drop="true"] {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .project-cal__day-head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    min-height: 1.75rem;
+  }
+
+  .project-cal__col-weekday {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-cal__date {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.75rem;
+    height: 1.75rem;
+    padding: 0 var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-pill);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .project-cal__date--btn {
+    cursor: pointer;
+  }
+
+  .project-cal__date--btn:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .project-cal__date--btn:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .project-cal__cell-fill {
+    flex: 1 1 0.5rem;
+    min-height: 0.5rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+
+  .project-cal__cell[data-outside="true"] .project-cal__date {
+    color: var(--vr-fg-disabled);
+  }
+
+  .project-cal__cell[data-today="true"] .project-cal__date,
+  .project-cal__col[data-today="true"] .project-cal__date {
+    background-color: var(--vr-bg-inverse);
+    color: var(--vr-fg-inverse);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .project-cal__add-btn {
+    margin-inline-start: auto;
+    opacity: 0;
+  }
+
+  .project-cal__cell:hover .project-cal__add-btn,
+  .project-cal__cell:focus-within .project-cal__add-btn,
+  .project-cal__col:hover .project-cal__add-btn,
+  .project-cal__col:focus-within .project-cal__add-btn {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .project-cal__add-btn {
+      opacity: 1;
+    }
+  }
+
+  /* ---------- Task chips & span markers ---------- */
+
+  .project-cal__entries {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .project-cal__item {
+    min-width: 0;
+  }
+
+  .project-cal__task {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    border-radius: var(--vr-radius-2);
+    border-inline-start: 3px solid var(--vr-agent-ink-ink);
+    background-color: var(--vr-agent-ink-wash);
+    color: var(--vr-fg);
+  }
+
+  .project-cal__task[data-tone="teal"] {
+    border-inline-start-color: var(--vr-agent-teal-ink);
+    background-color: var(--vr-agent-teal-wash);
+  }
+
+  .project-cal__task[data-tone="cobalt"] {
+    border-inline-start-color: var(--vr-agent-cobalt-ink);
+    background-color: var(--vr-agent-cobalt-wash);
+  }
+
+  .project-cal__task[data-tone="amber"] {
+    border-inline-start-color: var(--vr-agent-amber-ink);
+    background-color: var(--vr-agent-amber-wash);
+  }
+
+  .project-cal__task[data-tone="rose"] {
+    border-inline-start-color: var(--vr-agent-rose-ink);
+    background-color: var(--vr-agent-rose-wash);
+  }
+
+  .project-cal__task[data-tone="violet"] {
+    border-inline-start-color: var(--vr-agent-violet-ink);
+    background-color: var(--vr-agent-violet-wash);
+  }
+
+  .project-cal__task[data-tone="moss"] {
+    border-inline-start-color: var(--vr-agent-moss-ink);
+    background-color: var(--vr-agent-moss-wash);
+  }
+
+  .project-cal__task[data-tone="clay"] {
+    border-inline-start-color: var(--vr-agent-clay-ink);
+    background-color: var(--vr-agent-clay-wash);
+  }
+
+  .project-cal__task[data-tone="ink"] {
+    border-inline-start-color: var(--vr-agent-ink-ink);
+    background-color: var(--vr-agent-ink-wash);
+  }
+
+  .project-cal__task[data-span="start"] {
+    border-start-end-radius: var(--vr-radius-1);
+    border-end-end-radius: var(--vr-radius-1);
+  }
+
+  .project-cal__task[data-span="middle"] {
+    border-radius: var(--vr-radius-1);
+  }
+
+  .project-cal__task[data-span="end"] {
+    border-start-start-radius: var(--vr-radius-1);
+    border-end-start-radius: var(--vr-radius-1);
+  }
+
+  .project-cal__task-open[draggable="true"] {
+    cursor: grab;
+  }
+
+  .project-cal__task-open {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background: none;
+    color: var(--vr-fg);
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .project-cal__task-open:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: -2px;
+  }
+
+  .project-cal__task-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .project-cal__task[data-archived="true"] .project-cal__task-text {
+    color: var(--vr-fg-muted);
+    text-decoration: line-through;
+  }
+
+  .project-cal__span-badge {
+    flex: none;
+    padding: 0 var(--vr-space-1);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-cal__reschedule-btn {
+    flex: none;
+    margin-inline-end: 2px;
+  }
+
+  .project-cal__more {
+    align-self: flex-start;
+    padding: 0 var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background: none;
+    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .project-cal__more:hover {
+    color: var(--vr-fg);
+  }
+
+  .project-cal__more:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  /* ---------- Inline quick-create ---------- */
+
+  .project-cal__quick-create {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin-top: var(--vr-space-1);
+    padding: var(--vr-space-2);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .project-cal__quick-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  /* ---------- Reschedule popover ---------- */
+
+  .project-cal__popover {
+    width: 17.5rem;
+  }
+
+  .project-cal__reschedule-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .project-cal__popover-title {
+    margin: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .project-cal__shift-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-2);
+  }
+
+  .project-cal__shift-label {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .project-cal__shift-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .project-cal__date-fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .project-cal__error {
+    margin: 0;
+    color: var(--vr-danger-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .project-cal__popover-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-1);
+  }
+
+  /* ---------- Undated tasks tray ---------- */
+
+  .project-cal__undated {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-3);
+    border: var(--vr-border) solid var(--vr-line);
+    border-radius: var(--vr-radius-3);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .project-cal__undated-head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+  }
+
+  .project-cal__undated-title {
+    margin: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .project-cal__undated-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .project-cal__undated-item {
+    min-width: 0;
+  }
+
+  @media (max-width: 720px) {
+    .project-cal__month,
+    .project-cal__week {
+      overflow-x: auto;
+    }
+  }
+}

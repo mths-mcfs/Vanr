@@ -15,10 +15,12 @@ export const AGENDA_DAYS = 14;
 type Due = CalendarRange["dueItems"][number];
 type Session = CalendarRange["sessions"][number];
 
+export type DueSpanPosition = "start" | "middle" | "end";
+
 export type Entry =
   | { kind: "event"; key: string; at: number; allDay: boolean; event: CalendarEvent }
   | { kind: "busy"; key: string; at: number; end: number }
-  | { kind: "due"; key: string; due: Due }
+  | { kind: "due"; key: string; due: Due; span?: DueSpanPosition }
   | { kind: "run"; key: string; at: number; run: CalendarRoutineRun }
   | { kind: "session"; key: string; at: number; session: Session };
 
@@ -126,7 +128,21 @@ export function dayParts(range: CalendarRange, days: Date[]): Map<string, Day> {
     const at = new Date(session.at);
     put(dayKey(at), { kind: "session", key: `session:${session.sessionId}`, at: at.getTime(), session });
   }
-  for (const due of range.dueItems) put(due.date, { kind: "due", key: `due:${due.issueId}`, due });
+  for (const due of range.dueItems) {
+    const dueDay = due.date.slice(0, 10);
+    const startDay = due.startDate ? due.startDate.slice(0, 10) : null;
+    if (startDay !== null && startDay < dueDay) {
+      // Only the shown days are walked, however long the span: a multi-week task still shows in this window.
+      for (const day of keys) {
+        if (day >= startDay && day <= dueDay) {
+          const span: DueSpanPosition = day === startDay ? "start" : day === dueDay ? "end" : "middle";
+          put(day, { kind: "due", key: `due:${due.issueId}`, due, span });
+        }
+      }
+    } else {
+      put(dueDay, { kind: "due", key: `due:${due.issueId}`, due });
+    }
+  }
   for (const day of out.values()) day.sort(order);
   return out;
 }

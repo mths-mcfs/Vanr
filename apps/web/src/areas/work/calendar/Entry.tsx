@@ -11,7 +11,7 @@ import { AppLink } from "../../../app/navigation.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { toneOf } from "../../sectors/shared.ts";
 import { useActors } from "../issues/shared.tsx";
-import { agentOf, type Entry } from "./layout.ts";
+import { agentOf, type DueSpanPosition, type Entry } from "./layout.ts";
 
 const OPEN_STATES = ["active", "pending", "awaiting_input"] as const;
 type Open = (typeof OPEN_STATES)[number];
@@ -68,6 +68,28 @@ export function EntryMark({
   );
 }
 
+/** Accessible and visible label for a due item, reflecting start/middle/end on multi-day spans. */
+export function dueEntryLabel(
+  t: ReturnType<typeof useMessages<"work">>,
+  due: Extract<Entry, { kind: "due" }>["due"],
+  span: DueSpanPosition | undefined,
+  agentName: string | undefined,
+): string {
+  if (span === "start") {
+    return agentName === undefined
+      ? t("cal.dueSpanStart", { number: due.number, title: due.title })
+      : t("cal.dueSpanStartBy", { number: due.number, title: due.title, agent: agentName });
+  }
+  if (span === "middle") {
+    return agentName === undefined
+      ? t("cal.dueSpanMiddle", { number: due.number, title: due.title })
+      : t("cal.dueSpanMiddleBy", { number: due.number, title: due.title, agent: agentName });
+  }
+  return agentName === undefined
+    ? t("week.dueOn", { number: due.number, title: due.title })
+    : t("cal.dueBy", { number: due.number, title: due.title, agent: agentName });
+}
+
 export function DayEntry({
   workspaceId,
   entry,
@@ -93,25 +115,20 @@ export function DayEntry({
   const mark = <EntryMark workspaceId={workspaceId} entry={entry} sectorOf={sectorOf} />;
   switch (entry.kind) {
     case "due": {
-      const { due } = entry;
+      const { due, span } = entry;
       const agent = due.delegate?.type === "agent" ? due.delegate.id : undefined;
+      const agentName =
+        agent === undefined || compact ? undefined : actors.name({ type: "agent", id: agent });
       return (
         <AppLink
           className="work-cal-entry"
           data-kind="due"
+          data-span={span}
           route="issue"
           params={{ workspaceId, issueSeq: String(due.number) }}
         >
           {mark}
-          <span className="work-cal-entry__title">
-            {agent === undefined || compact
-              ? t("week.dueOn", { number: due.number, title: due.title })
-              : t("cal.dueBy", {
-                  number: due.number,
-                  title: due.title,
-                  agent: actors.name({ type: "agent", id: agent }),
-                })}
-          </span>
+          <span className="work-cal-entry__title">{dueEntryLabel(t, due, span, agentName)}</span>
         </AppLink>
       );
     }
