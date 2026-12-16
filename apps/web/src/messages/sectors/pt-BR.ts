@@ -133,6 +133,15 @@ export default {
   "processes.run.failed": "falhou {when}",
   "processes.run.canceled": "cancelado {when}",
 
+  "projects.title": "Projetos",
+  "projects.failed": "Não foi possível carregar os projetos do setor",
+  "projects.empty": "Nenhum projeto vinculado a este setor ainda.",
+  "projects.new": "Novo projeto",
+  "projects.visibility.workspace": "Espaço de trabalho",
+  "projects.visibility.sector": "Setor",
+  "projects.visibility.private": "Privado",
+  "projects.openCount": { one: "{count} aberta", other: "{count} abertas" },
+
   "knowledge.wiki": "Abrir a wiki",
   "knowledge.title": "Conhecimento",
   "knowledge.failed": "Não foi possível carregar as páginas do setor",

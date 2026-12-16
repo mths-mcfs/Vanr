@@ -177,7 +177,17 @@ export class FakeIssueExtras {
     const refused = this.startRefusal(kit, scope, issue.status, agentId);
     if (refused !== null) return refused;
     const at = kit.now();
-    this.endSessions(issue.id, null, at);
+    if (trigger === "mention") {
+      for (const session of this.sessions) {
+        if (session.issueId === issue.id && session.agentId === agentId && OPEN.includes(session.state)) {
+          session.state = "canceled";
+          session.endedAt = at;
+          session.updatedAt = at;
+        }
+      }
+    } else {
+      this.endSessions(issue.id, null, at);
+    }
     this.sessions.push({
       id: kit.id("ises"),
       workspaceId: issue.workspaceId,

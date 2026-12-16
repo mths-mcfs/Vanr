@@ -161,6 +161,8 @@ export const updateIssueBody = z
     subtaskPosition: positionNumber.nullable().optional(),
     labels: labels.optional(),
     fileIds: fileIdsSchema.optional(),
+    addFileIds: fileIdsSchema.optional(),
+    removeFileIds: fileIdsSchema.optional(),
     triage: z.enum(["accepted", "dismissed"]).optional(),
   })
   .strict() satisfies z.ZodType<IssuePatch>;
@@ -371,6 +373,12 @@ export function registerIssues(app: Hono<AppEnv>) {
     const issueId = param(c, "issueId");
     const initial = await requireTaskAccess(deps.db, me, issueId, "edit");
     const input = await readJson(c, updateIssueBody);
+    if (
+      input.fileIds !== undefined &&
+      (input.addFileIds !== undefined || input.removeFileIds !== undefined)
+    ) {
+      throw new HttpError(400, "invalid_request", "Cannot combine fileIds with addFileIds or removeFileIds");
+    }
     const { delegation: rawDelegation, fields: rawFields, triage: closeTriage, ...rest } = input;
     const { assignee, delegate: asked } = splitPeople(input);
     const fieldPatch =

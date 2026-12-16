@@ -158,6 +158,7 @@ export const ROUTES = {
   baseRow: inWorkspace("/bases/$baseId/rows/$rowId", "files"),
 
   // Work.
+  myWork: inWorkspace("/my-work", "work"),
   assignments: inWorkspace("/assignments", "work"),
   assignment: inWorkspace("/assignments/$assignmentId", "work"),
   issues: inWorkspace("/issues", "work"),

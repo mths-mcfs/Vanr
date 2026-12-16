@@ -1027,6 +1027,29 @@ interface NewIssue {
 export const lockBoard = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-board:${workspaceId}`}))`);
 
+/** Maximum number of files attached directly to one issue. */
+export const ISSUE_FILES_MAX = 50;
+
+/**
+ * Ensures a newly linked file's project/channel scope does not conflict with the target task's scope:
+ * global files (`projectId == null && channelId == null`) and files matching the task's own project/channel
+ * are allowed; files from another project or channel are rejected so cross-scope files are never linked.
+ */
+export function assertFileScopeCompatible(
+  file: { projectId: string | null; channelId: string | null },
+  scope: { projectId: string | null; channelId: string | null },
+): void {
+  const projectOk = file.projectId === null || file.projectId === scope.projectId;
+  const channelOk = file.channelId === null || file.channelId === scope.channelId;
+  if (!projectOk || !channelOk) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "This file belongs to a different project or channel than the task",
+    );
+  }
+}
+
 /** What an issue points to by id: each one has to be of the issue's workspace. */
 interface Links {
   columnId?: string;
@@ -1037,6 +1060,8 @@ interface Links {
   delegate?: ActorRef | null;
   source?: Issue["source"];
   fileIds?: string[];
+  fileScope?: { projectId: string | null; channelId: string | null };
+  existingFileIds?: ReadonlySet<string>;
 }
 
 /**
@@ -1128,7 +1153,10 @@ async function checkLinks(tx: Tx, workspaceId: string, links: Links, actor: Acto
     );
   const wanted = [...new Set(links.fileIds ?? [])];
   for (const fileId of wanted) {
-    await fileFor(tx as unknown as Db, workspaceId, fileId, actor);
+    const fileRow = await fileFor(tx as unknown as Db, workspaceId, fileId, actor);
+    if (links.fileScope && !links.existingFileIds?.has(fileId)) {
+      assertFileScopeCompatible(fileRow, links.fileScope);
+    }
   }
 }
 
@@ -1360,6 +1388,7 @@ export async function createIssueTx(
       delegate: input.delegate,
       source: input.source,
       fileIds,
+      fileScope: { projectId, channelId },
     },
     input.author,
   );
@@ -1628,8 +1657,10 @@ export async function addComment(
         }
         const txDb = tx as unknown as Db;
         await assertTaskAccess(txDb, viewerFromActor(current.workspaceId, by), current, "comment");
+        const taskScope = { projectId: current.projectId, channelId: current.channelId };
         for (const fileId of dedupedAttachments) {
-          await fileFor(txDb, current.workspaceId, fileId, by);
+          const fileRow = await fileFor(txDb, current.workspaceId, fileId, by);
+          assertFileScopeCompatible(fileRow, taskScope);
         }
         let resolvedPageRefs: IssuePageRef[] = [];
         if (dedupedPageIds.length > 0) {
@@ -1915,6 +1946,8 @@ export interface IssueChange {
   labels?: string[];
   pullRequests?: string[];
   fileIds?: string[];
+  addFileIds?: string[];
+  removeFileIds?: string[];
   triage?: IssueRow["triage"];
 }
 
@@ -1960,7 +1993,10 @@ export async function updateIssueTx(
   opts: UpdateIssueOptions = {},
 ): Promise<{ row: IssueRow; before: IssueRow; afterCommit: () => Promise<void> }> {
   const at = deps.now();
-  const { after, fieldPatch, archived, ...fields } = change;
+  const { after, fieldPatch, archived, addFileIds, removeFileIds, ...fields } = change;
+  if (change.fileIds !== undefined && (addFileIds !== undefined || removeFileIds !== undefined)) {
+    throw new HttpError(400, "invalid_request", "Cannot combine fileIds with addFileIds or removeFileIds");
+  }
   const places =
     change.columnId !== undefined ||
     change.boardPosition !== undefined ||
@@ -2102,14 +2138,54 @@ export async function updateIssueTx(
     }
   }
 
-  const dedupedFileIds = change.fileIds !== undefined ? [...new Set(change.fileIds)] : undefined;
+  const taskScope = { projectId: nextProjectId, channelId: current.channelId };
+  let nextFileIds: string[] | undefined;
+  if (addFileIds !== undefined || removeFileIds !== undefined) {
+    const toAdd = [...new Set(addFileIds ?? [])];
+    const toRemove = [...new Set(removeFileIds ?? [])];
+    for (const fileId of toAdd) {
+      const fileRow = await fileFor(txDb, current.workspaceId, fileId, by);
+      assertFileScopeCompatible(fileRow, taskScope);
+    }
+    const currentSet = new Set(current.fileIds);
+    for (const fileId of toRemove) {
+      if (currentSet.has(fileId)) {
+        // Verify caller can see the attachment before unlinking so invisible files cannot be probed or removed.
+        await fileFor(txDb, current.workspaceId, fileId, by);
+      }
+    }
+    const removeSet = new Set(toRemove);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const id of current.fileIds) {
+      if (removeSet.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      merged.push(id);
+    }
+    for (const id of toAdd) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      merged.push(id);
+    }
+    if (merged.length > ISSUE_FILES_MAX) {
+      throw new HttpError(400, "invalid_request", `At most ${ISSUE_FILES_MAX} files per issue`);
+    }
+    nextFileIds = merged;
+  } else if (change.fileIds !== undefined) {
+    nextFileIds = [...new Set(change.fileIds)];
+    if (nextFileIds.length > ISSUE_FILES_MAX) {
+      throw new HttpError(400, "invalid_request", `At most ${ISSUE_FILES_MAX} files per issue`);
+    }
+  }
   await checkLinks(
     tx,
     current.workspaceId,
     {
       assignee: change.assignee,
       delegate: change.delegate,
-      fileIds: dedupedFileIds,
+      fileIds: change.fileIds !== undefined ? nextFileIds : undefined,
+      fileScope: taskScope,
+      existingFileIds: new Set(current.fileIds),
     },
     by,
   );
@@ -2214,7 +2290,7 @@ export async function updateIssueTx(
     .update(issues)
     .set({
       ...fields,
-      ...(dedupedFileIds !== undefined ? { fileIds: dedupedFileIds } : {}),
+      ...(nextFileIds !== undefined ? { fileIds: nextFileIds } : {}),
       ...(values ? { fields: values } : {}),
       ...keeps,
       // Every write of the delegate (the same agent again too) is a new delegation: the session goes with it.
