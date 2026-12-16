@@ -13,6 +13,7 @@ import {
   type Usage,
 } from "@vanr/engine/models/types";
 import { and, eq, inArray } from "drizzle-orm";
+import { officialPolicies } from "../src/ci/evaluator";
 import type { SectorCompleteInput } from "../src/context";
 import { resolveDecision } from "../src/decisions/service";
 import type { ProcessMotor } from "../src/processes/motor";
@@ -164,6 +165,9 @@ describe("wiki writes (S3, A3)", () => {
       officialVersion: 1,
       body: "Refunds within 30 days!",
     });
+    // S3: writeVersion materialized v1 before writing v2 so Business CI keeps reading the pinned official text.
+    const active = await officialPolicies(server.deps.db)({ workspaceId, sectorIds: [], actor: by() });
+    expect(active.find((p) => p.id === id)?.body).toBe("Refunds within 30 days.");
   });
 
   test("a run the agent started, with nobody asking, puts no page in the sector (S7)", async () => {

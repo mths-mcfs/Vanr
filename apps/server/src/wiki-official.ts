@@ -75,6 +75,7 @@ import { MAX_HUNKS } from "./wiki-annotations";
 import { logChange } from "./wiki-changes";
 import {
   blocksPromotion,
+  brokenLinksHash,
   brokenLinksOf,
   checkWikiPromotion,
   officialSnapshot,
@@ -148,12 +149,14 @@ async function checkDocChange(
     sectorId: doc.sectorId !== undefined ? doc.sectorId : before.sectorId,
   };
   const removingOfficial = doc.docStatus === "draft" && page !== null && hasActiveOfficial(page);
+  const explicitOfficial = doc.docStatus === "official";
   const touched =
     (doc.docKind !== undefined && doc.docKind !== page?.docKind) ||
     (doc.policySpec !== undefined && page !== null) ||
     after.sectorId !== before.sectorId ||
     after.status !== before.status ||
-    removingOfficial;
+    removingOfficial ||
+    explicitOfficial;
   if (!touched) return;
   const authority = who.type === "agent" ? requesterOf(requesterUserId) : who;
   // The requester an agent stands on must still be a member of the workspace (S7).
@@ -310,15 +313,8 @@ export interface ConflictProposal {
 
 /** What an approval of a promotion saw: `promotePage` refuses to commit over anything else. */
 export interface PromotionExpectation {
-  officialSnapshot: string;
-  brokenLinks: readonly PromotionReport["brokenLinks"][number][];
-  contradictionSlugs: readonly string[];
-  uncheckedNeighbors: number;
+  reportHash: string;
 }
-
-const slugsKey = (slugs: readonly string[]) => JSON.stringify([...slugs].sort());
-const linksKey = (links: readonly { target: string; state: string }[]) =>
-  slugsKey(links.map((l) => `${l.state}:${l.target}`));
 
 export type PromotionOutcome =
   | { outcome: "cancelled" }
@@ -365,14 +361,7 @@ export async function promotePage(
   const report = await checkWikiPromotion(deps, row, viewerOf(me), {
     model: () => deps.runtime.providerForWorkspace(row.workspaceId),
   });
-  if (
-    expect &&
-    (report.officialSnapshot !== expect.officialSnapshot ||
-      report.uncheckedNeighbors !== expect.uncheckedNeighbors ||
-      linksKey(report.brokenLinks) !== linksKey(expect.brokenLinks) ||
-      slugsKey(report.contradictions.map((c) => c.page.slug)) !== slugsKey(expect.contradictionSlugs))
-  )
-    throw changed();
+  if (expect && report.reportHash !== expect.reportHash) throw changed();
   // Proposals never promote: with no page in conflict left there is nothing to propose to.
   if (input.resolution === "propose") {
     if (!report.contradictions.length)
@@ -413,7 +402,10 @@ export async function promotePage(
         retry: true,
       });
     // A link target trashed or restricted after the check: the approval didn't see that link broken.
-    if (expect && linksKey(await brokenLinksOf(tx, locked, viewerOf(me))) !== linksKey(expect.brokenLinks))
+    if (
+      expect &&
+      brokenLinksHash(await brokenLinksOf(tx, locked, viewerOf(me))) !== brokenLinksHash(report.brokenLinks)
+    )
       throw changed();
     // A version of its own: what was written before it (an agent's draft, its undo) no longer stands alone.
     const { row: updated } = await writeVersion(

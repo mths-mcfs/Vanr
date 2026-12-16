@@ -514,23 +514,11 @@ export function registerWiki(app: Hono<AppEnv>) {
                 })
                 .strict(),
             )
-            .max(PROMOTION_NEIGHBORS)
+            .max(PROMOTION_NEIGHBORS * 3)
             .optional(),
           expect: z
             .object({
-              officialSnapshot: z.string().min(1).max(128),
-              brokenLinks: z
-                .array(
-                  z
-                    .object({
-                      target: z.string().min(1).max(400),
-                      state: z.enum(["missing", "trashed"]),
-                    })
-                    .strict(),
-                )
-                .max(500),
-              contradictionSlugs: z.array(z.string().min(1).max(300)).max(PROMOTION_NEIGHBORS * 4),
-              uncheckedNeighbors: z.number().int().min(0).max(INT32_MAX),
+              reportHash: z.string().regex(/^[0-9a-f]{64}$/),
             })
             .strict()
             .optional(),

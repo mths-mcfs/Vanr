@@ -34,6 +34,8 @@ const sector = (id: string, name: string): Sector => ({
 });
 const SECTORS = [sector("sec_ops", "Operations"), sector("sec_sales", "Sales")];
 
+const HASH = "a".repeat(64);
+
 const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport => ({
   pageId: "kp_press",
   version: 2,
@@ -46,6 +48,7 @@ const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport =>
   modelChecked: true,
   uncheckedNeighbors: 0,
   officialSnapshot: "snap",
+  reportHash: HASH,
   outOfBudget: false,
   testModel: false,
   ...over,
@@ -53,7 +56,7 @@ const report = (over: Partial<WikiPromotionReport> = {}): WikiPromotionReport =>
 const CONFLICT = report({
   contradictions: [
     {
-      page: { slug: "ink-suppliers", title: "Ink suppliers" },
+      page: { slug: "ink-suppliers", title: "Ink suppliers", version: 1 },
       summary: "Ink suppliers says rollers are cleaned weekly; this page says daily.",
     },
   ],
@@ -429,7 +432,9 @@ describe("who changes where a page stands", () => {
     const ask = within(
       await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
     );
-    expect(ask.getByText(/It becomes a Document/)).toBeDefined();
+    expect(ask.getByText(/The new version becomes a Document in review/)).toBeDefined();
+    expect(ask.getByText(/remains active in Business CI and the customer FAQ/)).toBeDefined();
+    expect(ask.queryByText(/at once/) === null).toBe(true);
     await app.user.click(ask.getByRole("button", { name: "Cancel" }));
     expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
 
@@ -669,12 +674,7 @@ describe("making a page official", () => {
     expect(await screen.findByText("Press checklist is official")).toBeDefined();
     expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toEqual({
       parentVersion: 2,
-      expect: {
-        officialSnapshot: "snap",
-        brokenLinks: [],
-        contradictionSlugs: [],
-        uncheckedNeighbors: 0,
-      },
+      expect: { reportHash: HASH },
     });
     await waitFor(() => expect(bar.getByRole("note").textContent).toBe("Official (v2)"));
     expect(screen.queryByRole("dialog", { name: "Make Press checklist official" }) === null).toBe(true);
@@ -722,12 +722,7 @@ describe("making a page official", () => {
       parentVersion: 2,
       resolution: "override",
       reason: "The supplier page is outdated.",
-      expect: {
-        officialSnapshot: "snap",
-        brokenLinks: [],
-        contradictionSlugs: ["ink-suppliers"],
-        uncheckedNeighbors: 0,
-      },
+      expect: { reportHash: HASH },
     });
   });
 
@@ -767,12 +762,7 @@ describe("making a page official", () => {
           ],
         },
       ],
-      expect: {
-        officialSnapshot: "snap",
-        brokenLinks: [],
-        contradictionSlugs: ["ink-suppliers"],
-        uncheckedNeighbors: 0,
-      },
+      expect: { reportHash: HASH },
     });
     expect(bar.getByRole("note").textContent).toBe("Not official");
   });
@@ -1139,5 +1129,42 @@ describe("official version pinning, simulated Wiki CI and history exception card
     await app.user.click(screen.getByRole("button", { name: "Exit editing" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeDefined());
     expect(screen.getByRole("button", { name: "Publish" })).toBeDefined();
+  });
+
+  test("S7: diverged conflict links to the compared official version in history and warns that proposals target the current version", async () => {
+    const diverged = report({
+      contradictions: [
+        {
+          page: { slug: "ink-suppliers", title: "Ink suppliers", version: 2, currentVersion: 3 },
+          summary: "Official v2 says 48h; candidate says 120h.",
+        },
+      ],
+    });
+    const { app, bar } = await open({ check: () => diverged });
+    const drawer = await startPromotion(app, bar);
+    const conflictLink = drawer.getByRole("link", { name: "Ink suppliers" });
+    expect(conflictLink.getAttribute("href")).toContain("/wiki/ink-suppliers?about=history&version=2");
+    expect(drawer.getByText("(Official v2)")).toBeDefined();
+    expect(drawer.getByText(/Conflict comes from official v2; proposals apply to current v3/)).toBeDefined();
+    const currentLinks = drawer.getAllByRole("link", { name: "Open current v3" });
+    expect(currentLinks[0]?.getAttribute("href")).toContain("/wiki/ink-suppliers");
+    expect(currentLinks[0]?.getAttribute("href")).not.toContain("about=history");
+    await app.user.click(drawer.getByRole("radio", { name: "Propose fixes to the pages in conflict" }));
+    const fix = within(drawer.getByRole("group", { name: "Change to Ink suppliers" }));
+    expect(fix.getByText(/Conflict comes from official v2; proposals apply to current v3/)).toBeDefined();
+  });
+
+  test("S9: changing scope of an official page clarifies that the previous official version stays active until promoted", async () => {
+    const { app, bar } = await open({ meta: { docStatus: "official", docKind: "policy" } });
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    const ask = within(
+      await screen.findByRole("alertdialog", { name: "Change the official page Press checklist?" }),
+    );
+    expect(
+      ask.getByText(
+        /The new version will belong to Operations in review\. The previous official version remains active in Business CI under its previous scope/,
+      ),
+    ).toBeDefined();
+    expect(ask.queryByText(/at once/) === null).toBe(true);
   });
 });

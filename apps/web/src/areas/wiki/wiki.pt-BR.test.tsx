@@ -16,6 +16,11 @@ describe("a wiki em português", () => {
     expect(Object.entries(ptBR).filter(([, text]) => text === "")).toEqual([]);
     expect(Object.keys(sectorsPtBR).sort()).toEqual(Object.keys(sectorsEn).sort());
     expect(Object.entries(sectorsPtBR).filter(([, text]) => text === "")).toEqual([]);
+    // S9: confirmações de mudança de tipo/setor de página oficial nunca prometem efeito imediato ("na hora").
+    expect(ptBR["governance.confirm.kindBody"]).toContain("continua vigente");
+    expect(ptBR["governance.confirm.kindBody"]).not.toContain("na hora");
+    expect(ptBR["governance.confirm.scopeBody"]).toContain("continua vigente");
+    expect(ptBR["governance.confirm.scopeBody"]).not.toContain("na hora");
   });
 
   test("o índice marca páginas em revisão sem selo oficial na ponta", async () => {

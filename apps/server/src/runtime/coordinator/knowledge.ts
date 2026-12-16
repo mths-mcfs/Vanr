@@ -373,6 +373,7 @@ type PlannedPromotion =
       pageId: string;
       version: number;
       officialSnapshot: string;
+      reportHash: string;
       brokenLinks: PromotionReport["brokenLinks"];
       contradictionSlugs: string[];
       uncheckedNeighbors: number;
@@ -450,6 +451,7 @@ async function planPromotion(
       pageId: page.id,
       version: page.version,
       officialSnapshot: report.officialSnapshot,
+      reportHash: report.reportHash,
       brokenLinks: report.brokenLinks,
       contradictionSlugs: report.contradictions.map((c) => c.page.slug).sort(),
       uncheckedNeighbors: report.uncheckedNeighbors,
@@ -527,17 +529,12 @@ export const promoteWikiPage = () =>
           row: page,
           me,
           parentVersion: payload.version,
-          // An override covers only what the person approved: the same check, up to the commit.
+          // Always bind commit to the exact report (findings + check mode) the person approved.
+          expect: { reportHash: payload.reportHash },
           ...(payload.override
             ? {
                 resolution: "override" as const,
                 reason: payload.reason ?? "",
-                expect: {
-                  officialSnapshot: payload.officialSnapshot,
-                  brokenLinks: payload.brokenLinks,
-                  contradictionSlugs: payload.contradictionSlugs,
-                  uncheckedNeighbors: payload.uncheckedNeighbors,
-                },
               }
             : {}),
         });

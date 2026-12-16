@@ -39,10 +39,7 @@ export interface WikiWatcherAssertion {
 }
 
 export interface PromoteWikiPageExpect {
-  officialSnapshot: string;
-  brokenLinks: { target: string; state: "missing" | "trashed" }[];
-  contradictionSlugs: string[];
-  uncheckedNeighbors: number;
+  reportHash: string;
 }
 
 export interface PromoteWikiPageBody {

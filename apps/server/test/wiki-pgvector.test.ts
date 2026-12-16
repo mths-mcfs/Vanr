@@ -176,7 +176,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       expect(report.neighbors[0]?.slug).toBe(neighbor);
       expect(report.contradictions).toEqual([
         {
-          page: { slug: neighbor, title: "Money-back guarantee" },
+          page: { slug: neighbor, title: "Money-back guarantee", version: 1 },
           summary: "Conflicting reimbursement periods",
         },
       ]);
@@ -824,7 +824,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       expect(blocked.body.outcome).toBe("conflicts");
       expect(blocked.body.report.contradictions).toEqual([
         {
-          page: { slug: neighbor, title: "Money-back guarantee" },
+          page: { slug: neighbor, title: "Money-back guarantee", version: 1, currentVersion: 2 },
           summary: "Conflicting periods",
         },
       ]);

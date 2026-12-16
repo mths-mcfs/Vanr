@@ -142,15 +142,7 @@ export function PromotionView({
     try {
       // Cancelling writes nothing; anything else makes the checked version official over the shared draft.
       if (how !== "cancel") await confirmPublished(report.version);
-      const expect =
-        how === "cancel"
-          ? undefined
-          : {
-              officialSnapshot: report.officialSnapshot,
-              brokenLinks: report.brokenLinks,
-              contradictionSlugs: report.contradictions.map((c) => c.page.slug).sort(),
-              uncheckedNeighbors: report.uncheckedNeighbors,
-            };
+      const expect = how === "cancel" ? undefined : { reportHash: report.reportHash };
       const outcome: WikiPromotionOutcome = await api.promoteWikiPage({
         workspaceId,
         pageId: page.slug,
@@ -317,6 +309,17 @@ export function PromotionView({
                           {t("promotion.fixFor", { title: other.title })}
                         </legend>
                         <p className="wiki-promotion__summary">{summary}</p>
+                        {other.currentVersion !== undefined && other.currentVersion !== other.version && (
+                          <Callout tone="warning">
+                            {t("promotion.divergedConflict", {
+                              version: other.version,
+                              currentVersion: other.currentVersion,
+                            })}{" "}
+                            <AppLink route="wikiPage" params={{ workspaceId, pageId: other.slug }}>
+                              {t("promotion.openCurrentVersion", { version: other.currentVersion })}
+                            </AppLink>
+                          </Callout>
+                        )}
                         {fix.edits.map((edit, index) => (
                           <div key={edit.id} className="wiki-promotion__edit">
                             <Field
@@ -505,10 +508,28 @@ function Findings({ workspaceId, report }: { workspaceId: string; report: WikiPr
           <ul className="wiki-promotion__list">
             {report.contradictions.map((each) => (
               <li key={`${each.page.slug}:${each.summary}`} className="wiki-promotion__finding">
-                <AppLink route="wikiPage" params={{ workspaceId, pageId: each.page.slug }}>
+                <AppLink
+                  route="wikiPage"
+                  params={{ workspaceId, pageId: each.page.slug }}
+                  search={{ about: "history", version: String(each.page.version) }}
+                >
                   {each.page.title}
-                </AppLink>
+                </AppLink>{" "}
+                <span className="page__muted">
+                  ({t("promotion.comparedVersion", { version: each.page.version })})
+                </span>
                 <p className="wiki-promotion__summary">{each.summary}</p>
+                {each.page.currentVersion !== undefined && each.page.currentVersion !== each.page.version && (
+                  <p className="page__muted">
+                    {t("promotion.divergedConflict", {
+                      version: each.page.version,
+                      currentVersion: each.page.currentVersion,
+                    })}{" "}
+                    <AppLink route="wikiPage" params={{ workspaceId, pageId: each.page.slug }}>
+                      {t("promotion.openCurrentVersion", { version: each.page.currentVersion })}
+                    </AppLink>
+                  </p>
+                )}
               </li>
             ))}
           </ul>

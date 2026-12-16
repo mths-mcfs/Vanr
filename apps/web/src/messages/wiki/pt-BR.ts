@@ -553,9 +553,9 @@ export default {
   "governance.confirm.changeTitle": "Mudar a página oficial {title}?",
   "governance.confirm.changeArchivedTitle": "Mudar a página arquivada {title}?",
   "governance.confirm.kindBody":
-    "Ela passa a ser do tipo {kind}. O Business CI e o FAQ para clientes leem as páginas oficiais pelo tipo, então isso vale para eles na hora.",
+    "A nova versão passa a ser do tipo {kind} em revisão. A versão oficial anterior continua vigente no Business CI e no FAQ para clientes até que a nova versão seja promovida ou o selo oficial seja removido.",
   "governance.confirm.scopeBody":
-    "Ela vai pertencer a {scope}. O Business CI lê as páginas oficiais pelo setor, então isso vale para ele na hora.",
+    "A nova versão vai pertencer a {scope} em revisão. A versão oficial anterior continua vigente no Business CI no escopo anterior até que a nova versão seja promovida ou o selo oficial seja removido.",
   "governance.confirm.change": "Mudar",
   "promotion.title": "Tornar {title} oficial",
   "promotion.checking": "Conferindo a página com as páginas oficiais…",
@@ -611,6 +611,10 @@ export default {
   "promotion.confirm": "Tornar oficial",
   "promotion.confirmCancel": "Cancelar a promoção",
   "promotion.confirmOverride": "Tornar oficial com exceção",
+  "promotion.comparedVersion": "Oficial v{version}",
+  "promotion.divergedConflict":
+    "O conflito veio da versão oficial v{version}; propostas são aplicadas à versão atual v{currentVersion}.",
+  "promotion.openCurrentVersion": "Abrir versão atual v{version}",
   "promotion.confirmPropose": {
     one: "Propor mudanças a {count} página",
     other: "Propor mudanças a {count} páginas",

@@ -77,9 +77,16 @@ export const isGovernedStatus = (row: Pick<WikiRow, "docStatus" | "officialVersi
 /** Alias used by all official readers to LEFT JOIN the pinned official revision in `page_revisions`. */
 export const officialRev = alias(pageRevisions, "official_rev");
 
-/** SQL predicate: the page has an active official version (tip official or pinned earlier version). */
+/** SQL predicate: the page has an active official version (tip official, or diverged with its pinned revision present). */
 export const hasActiveOfficialSql = () =>
-  or(eq(knowledgePages.docStatus, "official"), isNotNull(knowledgePages.officialVersion)) as SQL;
+  or(
+    eq(knowledgePages.docStatus, "official"),
+    and(
+      eq(knowledgePages.docStatus, "draft"),
+      isNotNull(knowledgePages.officialVersion),
+      isNotNull(officialRev.pageId),
+    ),
+  ) as SQL;
 
 /** SQL predicate: the page's tip diverged from its pinned official version (`draft` with `official_version`). */
 export const divergedOfficialSql = () =>
@@ -89,24 +96,24 @@ export const divergedOfficialSql = () =>
 export const officialVersionExpr = () =>
   sql<number>`coalesce(${knowledgePages.officialVersion}, ${knowledgePages.version})`;
 
-/** LEFT JOIN condition pairing each page with its pinned official revision (safe fallback for revision-less fixtures). */
+/** LEFT JOIN condition pairing each page with its pinned official revision. */
 export const officialRevisionJoinOn = () =>
   and(eq(officialRev.pageId, knowledgePages.id), eq(officialRev.version, officialVersionExpr())) as SQL;
 
 /**
- * Projected fields of the pinned official version, falling back to `knowledge_pages` only when no revision
- * snapshot exists (`official_rev.doc_kind is null`). Checking `doc_kind is not null` preserves legitimate
- * NULL values of `sector_id` (global) and `policy_spec_json` on the pinned revision.
+ * Projected fields of the pinned official version. Falls back to `knowledge_pages` ONLY when the tip itself
+ * is official (`doc_status = 'official'`); when diverged (`draft`), requires the pinned `page_revisions` row
+ * so draft tip content or metadata can never leak as official.
  */
 export const officialColumns = {
   version: officialVersionExpr(),
-  title: sql<string>`coalesce(${officialRev.title}, ${knowledgePages.title})`,
-  body: sql<string>`coalesce(${officialRev.body}, ${knowledgePages.body})`,
-  docKind: sql<WikiDocKind>`case when ${officialRev.docKind} is not null then ${officialRev.docKind} else ${knowledgePages.docKind} end`,
+  title: sql<string>`case when ${officialRev.pageId} is not null then ${officialRev.title} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.title} else null end`,
+  body: sql<string>`case when ${officialRev.pageId} is not null then ${officialRev.body} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.body} else null end`,
+  docKind: sql<WikiDocKind>`case when ${officialRev.docKind} is not null then ${officialRev.docKind} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.docKind} else null end`,
   sectorId: sql<
     string | null
-  >`case when ${officialRev.docKind} is not null then ${officialRev.sectorId} else ${knowledgePages.sectorId} end`,
-  policySpec: sql<WikiPolicySpec | null>`case when ${officialRev.docKind} is not null then ${officialRev.policySpec} else ${knowledgePages.policySpec} end`,
+  >`case when ${officialRev.docKind} is not null then ${officialRev.sectorId} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.sectorId} else null end`,
+  policySpec: sql<WikiPolicySpec | null>`case when ${officialRev.docKind} is not null then ${officialRev.policySpec} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.policySpec} else null end`,
 };
 
 export const officialDocKindIs = (kind: WikiDocKind): SQL => sql`${officialColumns.docKind} = ${kind}`;
@@ -1963,6 +1970,25 @@ export async function writeVersion(
   } else {
     nextDocStatus = row.docStatus;
     nextOfficialVersion = row.officialVersion;
+  }
+  if (row.docStatus === "official") {
+    await tx
+      .insert(pageRevisions)
+      .values({
+        pageId: row.id,
+        version: row.version,
+        title: row.title,
+        body: row.body,
+        props: row.props,
+        docKind: row.docKind,
+        sectorId: row.sectorId,
+        policySpec: row.policySpec,
+        promotionMeta: null,
+        author: row.updatedBy,
+        note: null,
+        createdAt: row.updatedAt,
+      })
+      .onConflictDoNothing();
   }
   const [updated] = await tx
     .update(knowledgePages)

@@ -849,6 +849,11 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(plan.preview.body).toContain("Check found no conflicts.");
       expect(plan.preview.body).toContain("No conflicts found:");
       expect(plan.preview.body).not.toContain("Simulated check");
+
+      // S5: if the workspace falls back to testModel=true between plan and run, commit is refused.
+      const switched = await tool.run(ctx(), { page: clean }, { payload: plan.payload, approved: true });
+      expect(typeof switched === "string" ? false : switched.isError).toBe(true);
+      expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");
     },
     SERVER_TEST_MS,
   );

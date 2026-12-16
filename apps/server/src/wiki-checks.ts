@@ -398,6 +398,7 @@ const QUERY_WORDS = 48;
 const MAX_IMPACTED = 50;
 
 type PageRef = { slug: string; title: string };
+type ContradictionPageRef = PageRef & { version: number; currentVersion?: number };
 
 /** What promoting a page would run into, as the promoter reads the wiki. Nothing here names a page they can't read. */
 export interface PromotionReport {
@@ -408,7 +409,7 @@ export interface PromotionReport {
   /** Links of the page that lead nowhere for the promoter: they block the promotion. */
   brokenLinks: { target: string; state: "missing" | "trashed" }[];
   /** Official pages the model found saying the opposite: they block the promotion. */
-  contradictions: { page: PageRef; summary: string }[];
+  contradictions: { page: ContradictionPageRef; summary: string }[];
   /** The official pages the search found closest, asked or not. */
   neighbors: (PageRef & { docKind: WikiDocKind; sectorId: string | null })[];
   /** Processes the page governs: its sector's, or every sector's for a workspace policy. */
@@ -424,9 +425,47 @@ export interface PromotionReport {
   uncheckedNeighbors: number;
   /** The official pages the check compared against (ids and versions): the promotion commits only over them. */
   officialSnapshot: string;
+  /** Canonical SHA-256 hash of the report's findings, official snapshot and check mode for `expect`. */
+  reportHash: string;
   /** The month's budget stopped the questions before every neighbor was asked. */
   outOfBudget: boolean;
   testModel: boolean;
+}
+
+/** Canonical SHA-256 hash of broken links (independent of length or count). */
+export function brokenLinksHash(links: readonly { target: string; state: string }[]): string {
+  const items = links.map((l) => `${l.state}:${l.target}`).sort();
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
+}
+
+/** Canonical SHA-256 hash binding a promotion confirmation to the exact report shown. */
+export function promotionReportHash(
+  r: Pick<
+    PromotionReport,
+    | "officialSnapshot"
+    | "testModel"
+    | "modelChecked"
+    | "uncheckedNeighbors"
+    | "brokenLinks"
+    | "contradictions"
+  >,
+): string {
+  const broken = r.brokenLinks.map((l) => `${l.state}:${l.target}`).sort();
+  const contradictions = r.contradictions
+    .map((c) => `${c.page.slug}\0${c.page.version}\0${c.summary}`)
+    .sort();
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        officialSnapshot: r.officialSnapshot,
+        testModel: r.testModel,
+        modelChecked: r.modelChecked,
+        uncheckedNeighbors: r.uncheckedNeighbors,
+        brokenLinks: broken,
+        contradictions,
+      }),
+    )
+    .digest("hex");
 }
 
 /** Whether the report keeps a page from becoming official without an override. */
@@ -548,6 +587,7 @@ type OfficialNeighbor = {
   title: string;
   body: string;
   version: number;
+  currentVersion: number;
   docKind: WikiDocKind;
   sectorId: string | null;
 };
@@ -655,13 +695,30 @@ async function neighborsOf(
     vectorFailed = true;
     log.warn("wiki.promotion_embed_failed", { workspaceId: page.workspaceId, err });
   }
+  const score = new Map<string, number>();
+  for (const leg of legs)
+    for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
+  const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
+  const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
+  const seen = new Set<string>(searchTop);
+  const pendingExtra = pending.filter((id) => !seen.has(id));
+  const pendingTaken = pendingExtra.slice(0, PROMOTION_NEIGHBORS);
+  for (const id of pendingTaken) seen.add(id);
+  const pendingOverflow = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
+
   // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
-  // not the pinned official revision, so compare their pinned revisions directly and count overflow.
+  // not the pinned official revision, so compare their pinned revisions directly (excluding IDs already selected
+  // above to avoid duplicates under concurrent edits) and count overflow.
+  const divergedFilter = and(
+    meetsSql(page, viewer),
+    divergedOfficialSql(),
+    seen.size ? notInArray(knowledgePages.id, [...seen]) : undefined,
+  );
   const divergedTop = await deps.db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
     .leftJoin(officialRev, officialRevisionJoinOn())
-    .where(and(meetsSql(page, viewer), divergedOfficialSql()))
+    .where(divergedFilter)
     .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
     .limit(PROMOTION_NEIGHBORS + 1);
   let divergedOverflow = 0;
@@ -670,18 +727,11 @@ async function neighborsOf(
       .select({ n: count() })
       .from(knowledgePages)
       .leftJoin(officialRev, officialRevisionJoinOn())
-      .where(and(meetsSql(page, viewer), divergedOfficialSql()));
+      .where(divergedFilter);
     divergedOverflow = Math.max(0, Number(totalDiverged?.n ?? 0) - PROMOTION_NEIGHBORS);
   }
   const divergedSelected = divergedTop.slice(0, PROMOTION_NEIGHBORS).map((r) => r.id);
-
-  const score = new Map<string, number>();
-  for (const leg of legs)
-    for (const [i, id] of leg.entries()) score.set(id, (score.get(id) ?? 0) + 1 / (61 + i));
-  const ranked = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([id]) => id);
-  const searchTop = ranked.slice(0, PROMOTION_NEIGHBORS);
-  const pendingExtra = pending.filter((id) => !searchTop.includes(id));
-  const order = [...searchTop, ...pendingExtra.slice(0, PROMOTION_NEIGHBORS), ...divergedSelected];
+  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedSelected])];
   const found: OfficialNeighbor[] = order.length
     ? await deps.db
         .select({
@@ -690,6 +740,7 @@ async function neighborsOf(
           title: officialColumns.title,
           body: officialColumns.body,
           version: officialColumns.version,
+          currentVersion: knowledgePages.version,
           docKind: officialColumns.docKind,
           sectorId: officialColumns.sectorId,
         })
@@ -699,7 +750,6 @@ async function neighborsOf(
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  const pendingOverflow = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
   let tipUnsearched = pendingOverflow;
   // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
   // tip-official page it could have found unsearched, unless the words already brought it.
@@ -804,10 +854,28 @@ export async function checkWikiPromotion(
       if (res !== "skipped") {
         evaluated++;
         if (res.summary)
-          contradictions.push({ page: { slug: n.slug, title: n.title }, summary: res.summary });
+          contradictions.push({
+            page: {
+              slug: n.slug,
+              title: n.title,
+              version: n.version,
+              ...(n.currentVersion !== n.version ? { currentVersion: n.currentVersion } : {}),
+            },
+            summary: res.summary,
+          });
       }
     }
   const testModel = model?.test ?? false;
+  const modelChecked = !testModel && neighbors.length === evaluated && unsearched === 0;
+  const uncheckedNeighbors = neighbors.length - answered + unsearched;
+  const reportHash = promotionReportHash({
+    officialSnapshot: snapshot,
+    testModel,
+    modelChecked,
+    uncheckedNeighbors,
+    brokenLinks,
+    contradictions,
+  });
   return {
     pageId: page.id,
     version: page.version,
@@ -821,9 +889,10 @@ export async function checkWikiPromotion(
       sectorId: n.sectorId,
     })),
     ...impacted,
-    modelChecked: !testModel && neighbors.length === evaluated && unsearched === 0,
-    uncheckedNeighbors: neighbors.length - answered + unsearched,
+    modelChecked,
+    uncheckedNeighbors,
     officialSnapshot: snapshot,
+    reportHash,
     outOfBudget,
     testModel,
   };

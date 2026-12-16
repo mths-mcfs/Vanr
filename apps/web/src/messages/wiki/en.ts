@@ -542,9 +542,9 @@ export default {
   "governance.confirm.changeTitle": "Change the official page {title}?",
   "governance.confirm.changeArchivedTitle": "Change the archived page {title}?",
   "governance.confirm.kindBody":
-    "It becomes a {kind}. Business CI and the customer FAQ read official pages by their kind, so this applies to them at once.",
+    "The new version becomes a {kind} in review. The previous official version remains active in Business CI and the customer FAQ until the new version is made official or official status is removed.",
   "governance.confirm.scopeBody":
-    "It will belong to {scope}. Business CI reads official pages by their sector, so this applies to it at once.",
+    "The new version will belong to {scope} in review. The previous official version remains active in Business CI under its previous scope until the new version is made official or official status is removed.",
   "governance.confirm.change": "Change it",
   "promotion.title": "Make {title} official",
   "promotion.checking": "Checking the page against the official pages…",
@@ -597,6 +597,10 @@ export default {
   "promotion.confirm": "Make official",
   "promotion.confirmCancel": "Cancel the promotion",
   "promotion.confirmOverride": "Make official with an exception",
+  "promotion.comparedVersion": "Official v{version}",
+  "promotion.divergedConflict":
+    "Conflict comes from official v{version}; proposals apply to current v{currentVersion}.",
+  "promotion.openCurrentVersion": "Open current v{version}",
   "promotion.confirmPropose": {
     one: "Propose changes to {count} page",
     other: "Propose changes to {count} pages",
