@@ -21,10 +21,12 @@ import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state"
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
+import { isApiError } from "@vanr/client";
 import { configureWikiMarkdown, wikiLinkNode, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
-import { Icon } from "@vanr/ui";
+import { Button, Callout, ConfirmDialog, Icon } from "@vanr/ui";
 import { FilePlus, FileText, GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
+  type ChangeEvent,
   forwardRef,
   type ReactNode,
   useCallback,
@@ -42,6 +44,7 @@ import {
   yXmlFragmentToProseMirrorRootNode,
 } from "y-prosemirror";
 import * as Y from "yjs";
+import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
 import { BlockMenu } from "./BlockMenu.tsx";
@@ -81,6 +84,19 @@ import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./prove
 import { filterSlash, fold, type SlashCategory, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
 import { toggles } from "./toggle.ts";
+import {
+  inlineUploadPlugin,
+  insertUploadedAssets,
+  normalizeUploadFileName,
+  resolveUploadedAsset,
+  resolveUploadScope,
+  type UploadDropRequest,
+  type UploadedInlineAsset,
+  type UploadMode,
+  validateUploadFile,
+  type WikiFileUploader,
+  type WikiUploadAccess,
+} from "./upload.ts";
 
 export type LinkCandidate = { slug: string; title: string; folder: string; altTitles: readonly string[] };
 
@@ -130,6 +146,14 @@ type Props = {
   proposed: Proposed;
   /** Optional discrete per-block Human vs Agent provenance overlay. */
   provenance?: ProvenanceOverlay | null;
+  /** Workspace ID for inline image and attachment uploads. */
+  workspaceId?: string;
+  /** Page slug/ID used to drop in-flight uploads after navigation. */
+  pageId?: string;
+  /** Page ACL scope: channel pages send `channelId`; private pages ask for confirmation first. */
+  access?: WikiUploadAccess;
+  /** Uploads a file to the workspace Drive (`POST /files/files`). */
+  onUploadFile?: WikiFileUploader;
   /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
   renderChange: (key: string, edited: boolean) => ReactNode;
   /** The passage selected now, with a little of the text around it (null: nothing selected). */
@@ -300,6 +324,8 @@ function caret(user: { name?: string; color?: string; kind?: string }): HTMLElem
 
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref) {
   const t = useMessages("wiki");
+  const common = useMessages("common");
+  const describeError = useErrorMessage("wiki");
   const containerRef = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLDivElement>(null);
@@ -308,20 +334,40 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const bubbleRef = useRef<HTMLDivElement>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
   const keyboardMenuNavRef = useRef(false);
   const blockProviderRef = useRef<BlockProvider | null>(null);
   const draggedRef = useRef(false);
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
+  const pendingSlashInsertPosRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const uploadEpochRef = useRef(0);
+  const activeUploadControllersRef = useRef(new Set<AbortController>());
   const editorRef = useRef<Milkdown | null>(null);
   const editable = useRef(props.editable);
   const latest = useRef(props);
   latest.current = props;
   const words = useRef(t);
   words.current = t;
+  const describeErrorRef = useRef(describeError);
+  describeErrorRef.current = describeError;
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState(0);
   const [selectionUi, setSelectionUi] = useState<SelectionSnapshot | null>(null);
   const [dismissedSelection, setDismissedSelection] = useState<{ from: number; to: number } | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{
+    fileName: string;
+    current: number;
+    total: number;
+  } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingPrivateUpload, setPendingPrivateUpload] = useState<{
+    files: File[];
+    mode: UploadMode;
+    pos?: number;
+  } | null>(null);
   const selectionUiRef = useRef<SelectionSnapshot | null>(null);
   selectionUiRef.current = selectionUi;
   const dismissedSelectionRef = useRef<{ from: number; to: number } | null>(null);
@@ -401,6 +447,179 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       view.dispatch(view.state.tr.setMeta(provenanceKey, latest.current.provenance ?? null));
     });
   }, []);
+
+  const cancelInFlightUploads = useCallback(() => {
+    uploadEpochRef.current += 1;
+    pendingSlashInsertPosRef.current = null;
+    for (const controller of activeUploadControllersRef.current) controller.abort();
+    activeUploadControllersRef.current.clear();
+    if (mountedRef.current) {
+      setUploadProgress(null);
+      setPendingPrivateUpload(null);
+      setDragActive(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      uploadEpochRef.current += 1;
+      for (const controller of activeUploadControllersRef.current) controller.abort();
+      activeUploadControllersRef.current.clear();
+    };
+  }, []);
+
+  const runUpload = useCallback(
+    async (batch: { files: readonly File[]; mode: UploadMode; pos?: number; channelId?: string }) => {
+      const { workspaceId, pageId, onUploadFile: uploader, source: startedSource } = latest.current;
+      if (!editable.current || workspaceId === undefined || uploader === undefined) return;
+      if (batch.files.length === 0) return;
+
+      const epoch = uploadEpochRef.current;
+      const controller = new AbortController();
+      activeUploadControllersRef.current.add(controller);
+
+      const isStale = () =>
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        uploadEpochRef.current !== epoch ||
+        !editable.current ||
+        latest.current.source !== startedSource ||
+        latest.current.workspaceId !== workspaceId ||
+        latest.current.pageId !== pageId;
+
+      setUploadError(null);
+      const inserted: UploadedInlineAsset[] = [];
+      let rejectedInvalidImage = false;
+      try {
+        for (let i = 0; i < batch.files.length; i++) {
+          if (isStale()) return;
+          const file = batch.files[i];
+          if (file === undefined) continue;
+          const fileName = normalizeUploadFileName(file);
+          setUploadProgress({ fileName, current: i + 1, total: batch.files.length });
+          const uploaded = await uploader({
+            workspaceId,
+            file,
+            fileName,
+            channelId: batch.channelId,
+            signal: controller.signal,
+          });
+          if (isStale()) return;
+          const asset = resolveUploadedAsset(workspaceId, uploaded, file, batch.mode);
+          if (asset === null) {
+            rejectedInvalidImage = true;
+            continue;
+          }
+          inserted.push(asset);
+        }
+        if (isStale()) return;
+        if (inserted.length > 0) {
+          editorRef.current?.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            if (isStale() || !view.editable) return;
+            insertUploadedAssets(view, inserted, batch.pos);
+            view.focus();
+          });
+        }
+        if (rejectedInvalidImage) {
+          setUploadError(words.current("upload.invalidImage"));
+        }
+      } catch (error) {
+        if (isStale() || (isApiError(error) && error.code === "canceled")) return;
+        const message = isApiError(error) ? describeErrorRef.current(error) : words.current("upload.failed");
+        setUploadError(message || words.current("upload.failed"));
+      } finally {
+        activeUploadControllersRef.current.delete(controller);
+        if (activeUploadControllersRef.current.size === 0 && mountedRef.current) {
+          setUploadProgress(null);
+        }
+      }
+    },
+    [],
+  );
+
+  const queueUpload = useCallback(
+    (request: UploadDropRequest) => {
+      if (
+        !editable.current ||
+        latest.current.workspaceId === undefined ||
+        latest.current.onUploadFile === undefined
+      ) {
+        return;
+      }
+      if (request.files.length === 0) return;
+
+      for (const file of request.files) {
+        const validation = validateUploadFile(file, request.mode);
+        if (validation !== null) {
+          setUploadError(
+            words.current(validation === "tooLarge" ? "upload.tooLarge" : "upload.invalidImage"),
+          );
+          return;
+        }
+      }
+
+      setUploadError(null);
+      const scope = resolveUploadScope(latest.current.access);
+      if (scope.requiresPrivateConfirm) {
+        setPendingPrivateUpload({
+          files: [...request.files],
+          mode: request.mode,
+          ...(request.pos !== undefined && { pos: request.pos }),
+        });
+        return;
+      }
+      void runUpload({
+        files: [...request.files],
+        mode: request.mode,
+        ...(request.pos !== undefined && { pos: request.pos }),
+        ...(scope.channelId !== undefined && { channelId: scope.channelId }),
+      });
+    },
+    [runUpload],
+  );
+
+  const queueUploadRef = useRef(queueUpload);
+  queueUploadRef.current = queueUpload;
+
+  const confirmPrivateUpload = useCallback(() => {
+    if (!editable.current || pendingPrivateUpload === null) {
+      setPendingPrivateUpload(null);
+      return;
+    }
+    const batch = pendingPrivateUpload;
+    setPendingPrivateUpload(null);
+    const scope = resolveUploadScope(latest.current.access);
+    void runUpload({
+      files: batch.files,
+      mode: batch.mode,
+      ...(batch.pos !== undefined && { pos: batch.pos }),
+      ...(scope.channelId !== undefined && { channelId: scope.channelId }),
+    });
+  }, [pendingPrivateUpload, runUpload]);
+
+  const openFilePicker = useCallback((kind: "image" | "attachment") => {
+    if (
+      !editable.current ||
+      latest.current.workspaceId === undefined ||
+      latest.current.onUploadFile === undefined
+    ) {
+      return;
+    }
+    const input = kind === "image" ? imageInputRef.current : attachmentInputRef.current;
+    input?.click();
+  }, []);
+
+  const handleFileInputChange = (mode: "image" | "attachment") => (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = "";
+    const pos = pendingSlashInsertPosRef.current ?? undefined;
+    pendingSlashInsertPosRef.current = null;
+    if (files.length === 0 || !editable.current) return;
+    queueUpload({ files, mode, ...(pos !== undefined && { pos }) });
+  };
 
   const source = props.source;
   // The editor is made once per document; everything else reaches it through the refs, since making it
@@ -483,6 +702,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       })
       // First, so an open menu has the arrows before a table moves the cursor with them.
       .use(triggerPlugin(hooks))
+      .use(
+        inlineUploadPlugin({
+          canUpload: () =>
+            editable.current &&
+            latest.current.workspaceId !== undefined &&
+            latest.current.onUploadFile !== undefined,
+          onFiles: (request) => queueUploadRef.current(request),
+          onDragActive: (activeDrag) => setDragActive(activeDrag),
+        }),
+      )
       .use(wikiMarkdownPlugins)
       .use(clipboard)
       .use(cursor)
@@ -579,6 +808,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
     return () => {
       disposed = true;
+      cancelInFlightUploads();
       editorRef.current = null;
       blockProviderRef.current = null;
       if (editor.status !== "Created") return;
@@ -587,7 +817,14 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showProvenance]);
+  }, [source, frame, showProposed, showProvenance, cancelInFlightUploads]);
+
+  // Cancel any in-flight uploads or pending private confirmation if the page identity changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: page identity changes abort stale uploads.
+  useEffect(() => {
+    cancelInFlightUploads();
+    setUploadError(null);
+  }, [props.workspaceId, props.pageId, cancelInFlightUploads]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
@@ -599,6 +836,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   useEffect(() => {
     editable.current = props.editable;
     if (!props.editable) {
+      cancelInFlightUploads();
       blockProviderRef.current?.hide();
       setBlockMenu(null);
       setTrigger(null);
@@ -922,10 +1160,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       const view = ctx.get(editorViewCtx);
       if (!editable.current || !view.editable) return;
       if (item.kind === "slash") {
+        const isUpload = item.item.id === "image" || item.item.id === "attachment";
         const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
         if (open.from !== open.to) tr.delete(open.from, open.to);
         view.dispatch(tr);
-        item.item.run(ctx);
+        if (isUpload) pendingSlashInsertPosRef.current = view.state.selection.from;
+        item.item.run(ctx, { pickUpload: openFilePicker });
+        if (!isUpload) view.focus();
       } else {
         const title = item.kind === "page" ? item.page.title : item.title;
         // Two pages with this title: the link carries the folder.
@@ -938,8 +1179,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         const raw = `${open.embed ? "!" : ""}[[${target}${rest}]]`;
         view.dispatch(view.state.tr.replaceWith(open.from, open.to, wikiLinkNode.type(ctx).create({ raw })));
         if (item.kind === "create") latest.current.hooks.create(item.title);
+        view.focus();
       }
-      view.focus();
     });
     setTrigger(null);
   };
@@ -1188,7 +1429,50 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     <div
       ref={containerRef}
       className={props.provenance != null ? "wiki-editor wiki-editor--provenance" : "wiki-editor"}
+      data-drop-active={props.editable && dragActive ? "true" : undefined}
     >
+      <input
+        ref={imageInputRef}
+        type="file"
+        hidden
+        accept="image/*"
+        aria-label={t("upload.pickImage")}
+        data-testid="wiki-upload-image"
+        onChange={handleFileInputChange("image")}
+      />
+      <input
+        ref={attachmentInputRef}
+        type="file"
+        hidden
+        aria-label={t("upload.pickAttachment")}
+        data-testid="wiki-upload-attachment"
+        onChange={handleFileInputChange("attachment")}
+      />
+      {uploadProgress !== null && (
+        <div className="wiki-upload__status" role="status" aria-live="polite">
+          {uploadProgress.total > 1
+            ? t("upload.uploadingMany", {
+                current: uploadProgress.current,
+                total: uploadProgress.total,
+                name: uploadProgress.fileName,
+              })
+            : t("upload.uploading", { name: uploadProgress.fileName })}
+        </div>
+      )}
+      {uploadError !== null && (
+        <Callout
+          tone="danger"
+          role="alert"
+          className="wiki-upload__error"
+          actions={
+            <Button size="sm" variant="quiet" onClick={() => setUploadError(null)}>
+              {t("upload.dismiss")}
+            </Button>
+          }
+        >
+          {uploadError}
+        </Callout>
+      )}
       <div ref={handle} className="wiki-editor__handle" hidden={!props.editable}>
         {props.editable && (
           <>
@@ -1329,6 +1613,18 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           })()}
         </div>
       )}
+      <ConfirmDialog
+        open={pendingPrivateUpload !== null && props.editable}
+        onOpenChange={(open) => {
+          if (!open) setPendingPrivateUpload(null);
+        }}
+        title={t("upload.privateTitle")}
+        description={t("upload.privateBody")}
+        confirmLabel={t("upload.privateConfirm")}
+        cancelLabel={common("action.cancel")}
+        onConfirm={confirmPrivateUpload}
+        returnFocus={focusEditor}
+      />
     </div>
   );
 });

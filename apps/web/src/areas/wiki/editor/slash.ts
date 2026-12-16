@@ -35,6 +35,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Image as ImageIcon,
   Info,
   Lightbulb,
   List,
@@ -42,6 +43,7 @@ import {
   ListOrdered,
   type LucideIcon,
   Minus,
+  Paperclip,
   Pilcrow,
   Quote,
   Table,
@@ -66,6 +68,8 @@ export type SlashId =
   | "calloutNote"
   | "toggle"
   | "code"
+  | "image"
+  | "attachment"
   | "diagram"
   | "table"
   | "divider"
@@ -84,12 +88,16 @@ export const SLASH_CATEGORIES: readonly SlashCategory[] = ["basic", "lists", "bl
 /** Where the cursor is: in a table, its first row can't be deleted, since Markdown has no table without it. */
 export type SlashPlace = "text" | "tableHead" | "tableBody";
 
+export type SlashRunActions = {
+  pickUpload?: (kind: "image" | "attachment") => void;
+};
+
 export type SlashItem = {
   id: SlashId;
   category: SlashCategory;
   icon: LucideIcon;
   keywords: readonly string[];
-  run: (ctx: Ctx) => void;
+  run: (ctx: Ctx, actions?: SlashRunActions) => void;
 };
 
 const call = <T>(ctx: Ctx, key: CmdKey<T>, payload?: T) => ctx.get(commandsCtx).call(key, payload);
@@ -335,7 +343,29 @@ const TEXT_ITEMS: readonly SlashItem[] = [
     keywords: ["code", "snippet", "fence", "codigo", "bloco"],
     run: (ctx) => call(ctx, createCodeBlockCommand.key),
   },
-  // Tables & diagrams
+  // Media, tables & diagrams
+  {
+    id: "image",
+    category: "media",
+    icon: ImageIcon,
+    keywords: ["image", "photo", "picture", "img", "imagem", "foto", "figura", "upload"],
+    run: (ctx, actions) => {
+      const view = ctx.get(editorViewCtx);
+      if (!view.editable) return;
+      actions?.pickUpload?.("image");
+    },
+  },
+  {
+    id: "attachment",
+    category: "media",
+    icon: Paperclip,
+    keywords: ["attachment", "file", "upload", "pdf", "anexo", "arquivo", "enviar"],
+    run: (ctx, actions) => {
+      const view = ctx.get(editorViewCtx);
+      if (!view.editable) return;
+      actions?.pickUpload?.("attachment");
+    },
+  },
   {
     id: "table",
     category: "media",

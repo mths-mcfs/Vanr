@@ -607,6 +607,81 @@ describe("a wiki page", () => {
     await waitFor(() => expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(true));
   });
 
+  test("inline editor upload inherits channelId on channel pages, confirms on private pages, and blocks after 4409 lock", async () => {
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    const wikiSocket = FakeCollabSocket as unknown as new (url: string) => WebSocket;
+
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist !== undefined) checklist.access = { kind: "channel", channelId: "chn_print" };
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana", server, wikiSocket });
+    await title();
+    const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+    await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("true"));
+
+    fireEvent.change(screen.getByTestId("wiki-upload-image"), {
+      target: { files: [new File(["png"], "diagram.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(
+        app.server.files.files.some((file) => file.title === "diagram.png" && file.channelId === "chn_print"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(editor.querySelector('img[src*="/blob?format=inline"]')).not.toBeNull());
+
+    // Simulate a 4409 lock from the collab server: further uploads must be blocked with zero API calls.
+    const callsBeforeLock = server.calls.filter((call) => call.method === "uploadFile").length;
+    await act(async () => {
+      FakeCollabSocket.instances.at(-1)?.serverClose(4409, "reconnect-read-only");
+    });
+    await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("false"));
+    fireEvent.change(screen.getByTestId("wiki-upload-image"), {
+      target: { files: [new File(["png"], "after-lock.png", { type: "image/png" })] },
+    });
+    expect(server.calls.filter((call) => call.method === "uploadFile")).toHaveLength(callsBeforeLock);
+    app.unmount();
+
+    // Private page: upload must show ConfirmDialog before any uploadFile API call.
+    FakeCollabSocket.instances = [];
+    const privateServer = newServer();
+    const salaries = await renderApp({
+      path: `${WIKI}/salaries?mode=edit`,
+      signedInAs: "usr_ana",
+      server: privateServer,
+      wikiSocket,
+    });
+    await title();
+    const privateEditor = await screen.findByRole("textbox", { name: "Text of Salaries" });
+    await waitFor(() => expect(privateEditor.getAttribute("contenteditable")).toBe("true"));
+
+    fireEvent.change(screen.getByTestId("wiki-upload-attachment"), {
+      target: { files: [new File(["pdf"], "payroll.pdf", { type: "application/pdf" })] },
+    });
+    const dialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await salaries.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+
+    fireEvent.change(screen.getByTestId("wiki-upload-attachment"), {
+      target: { files: [new File(["pdf"], "payroll.pdf", { type: "application/pdf" })] },
+    });
+    const dialog2 = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    await salaries.user.click(within(dialog2).getByRole("button", { name: "Upload anyway" }));
+    await waitFor(() =>
+      expect(
+        privateServer.files.files.some((file) => file.title === "payroll.pdf" && file.channelId === null),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(privateEditor.querySelector('a[href*="/blob?format=inline"]')?.textContent).toBe("payroll.pdf"),
+    );
+    salaries.unmount();
+  });
+
   test("empty page templates apply workspace templates, surface audience errors, and populate starters in live edit", async () => {
     const server = newServer();
     server.wiki.pages.push(

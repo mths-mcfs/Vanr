@@ -52,6 +52,7 @@ import { href } from "../../../routes.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
+import { createWikiFileUploader } from "../editor/upload.ts";
 import {
   consumeNewlyCreated,
   linkResolver,
@@ -148,6 +149,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const go = useGo();
   const toast = useToast();
   const { api } = useVanrClient();
+  const uploadInlineFile = useMemo(() => createWikiFileUploader(api), [api]);
   const { role, userId } = useRole(workspaceId);
   const refresh = useWikiRefresh(workspaceId);
   const page = useApiQuery("getWikiPage", { workspaceId, pageId: slug }, { refetchOnMount: "always" });
@@ -1330,6 +1332,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   hooks={hooks}
                   proposed={proposed}
                   provenance={provenanceOverlay}
+                  workspaceId={workspaceId}
+                  pageId={slug}
+                  access={p.access}
+                  onUploadFile={uploadInlineFile}
                   renderChange={(change, edited) => (
                     <ProposedChangeCard
                       workspaceId={workspaceId}
