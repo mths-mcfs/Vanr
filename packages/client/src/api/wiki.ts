@@ -50,7 +50,7 @@ export const wiki = {
   getWikiSearch: e("GET", "/api/v1/workspaces/:workspaceId/wiki/search", Pages).query<{ q: string }>(),
   getWikiPage: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage),
   createWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages", C.WikiPage).body<{
-    title: string;
+    title?: string;
     folder?: string;
     body?: string;
     tags?: string[];
@@ -60,6 +60,13 @@ export const wiki = {
     docKind?: T.WikiDocKind;
     sectorId?: string | null;
     policySpec?: T.WikiPolicySpec | null;
+    parentId?: string | null;
+    sortOrder?: number | null;
+    icon?: string | null;
+    cover?: T.WikiCover | null;
+    isTemplate?: boolean;
+    fromTemplateId?: string;
+    access?: T.WikiAccessInput;
   }>(),
   replaceWikiPage: e("PUT", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage).body<{
     body: string;
@@ -81,6 +88,9 @@ export const wiki = {
     docStatus?: "draft" | "archived";
     sectorId?: string | null;
     policySpec?: T.WikiPolicySpec | null;
+    icon?: string | null;
+    cover?: T.WikiCover | null;
+    isTemplate?: boolean;
   }>(),
   renameWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/rename", C.WikiPage).body<{
     title: string;
@@ -93,6 +103,19 @@ export const wiki = {
   }>(),
   pinWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/pin", C.WikiPage).body<{
     pinned: boolean;
+  }>(),
+  /** Marks a wiki page as a personal favorite for the current user (idempotent). */
+  favoriteWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/favorite", NOTHING),
+  /** Removes a wiki page from the current user's personal favorites (idempotent). */
+  unfavoriteWikiPage: e("DELETE", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/favorite", NOTHING),
+  /** Applies an active template's body, icon and cover to an empty wiki page. */
+  applyWikiTemplate: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/apply-template",
+    C.WikiPage,
+  ).body<{
+    templateId: string;
+    parentVersion?: number;
   }>(),
   appendWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/append", C.WikiPage).body<{
     text: string;

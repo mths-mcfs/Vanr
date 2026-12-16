@@ -169,6 +169,13 @@
       "when": 1797376680240,
       "tag": "0023_human_project_management",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797380653560,
+      "tag": "0024_wiki_notion_meta",
+      "breakpoints": true
     }
   ]
 }

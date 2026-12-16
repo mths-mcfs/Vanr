@@ -31,6 +31,7 @@ import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
 import singletonPrincipalCutover from "./fixtures/catalog-singleton-principal-cutover.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
+import wikiNotionMeta from "./fixtures/catalog-wiki-notion-meta.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
 // The fixture is the catalog of the database the product ran on before the port, with every name
@@ -122,6 +123,7 @@ const additions: MigrationDelta[] = [
   singletonPrincipalCutover,
   hotPollingPartialIndexes,
   humanProjectManagement,
+  wikiNotionMeta,
 ];
 
 const sections = [

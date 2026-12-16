@@ -1,0 +1,155 @@
+{
+  "extensions": [],
+  "tables": ["wiki_page_favorites"],
+  "columns": [
+    {
+      "table": "knowledge_pages",
+      "name": "cover",
+      "type": "jsonb",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "icon",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "is_template",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "parent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "sort_order",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "page_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_is_template_not_null",
+      "type": "n",
+      "definition": "NOT NULL is_template"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_parent_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, parent_id) REFERENCES knowledge_pages(workspace_id, id) ON DELETE SET NULL (parent_id)"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_page_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL page_id"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_page_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, page_id) REFERENCES knowledge_pages(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL user_id"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_workspace_id_user_id_page_id_pk",
+      "type": "p",
+      "definition": "PRIMARY KEY (workspace_id, user_id, page_id)"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_parent_idx",
+      "definition": "CREATE INDEX knowledge_pages_parent_idx ON public.knowledge_pages USING btree (workspace_id, parent_id)"
+    },
+    {
+      "table": "wiki_page_favorites",
+      "name": "wiki_page_favorites_workspace_id_user_id_page_id_pk",
+      "definition": "CREATE UNIQUE INDEX wiki_page_favorites_workspace_id_user_id_page_id_pk ON public.wiki_page_favorites USING btree (workspace_id, user_id, page_id)"
+    }
+  ],
+  "sequences": [],
+  "triggers": [],
+  "functions": []
+}
