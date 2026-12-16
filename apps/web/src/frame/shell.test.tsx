@@ -328,6 +328,77 @@ describe("the command palette", () => {
     await app.user.keyboard("{Enter}");
     await waitFor(() => expect(app.address()).toBe(`${HOME}/channel/ch_reuniao`));
   });
+
+  test("indexes active visible projects with accent-folded search and navigates to the chosen project", async () => {
+    const server = newServer();
+    server.work.projects.push({
+      id: "prj_operacao",
+      workspaceId: WS,
+      sectorId: null,
+      name: "Operação Gráfica",
+      description: "",
+      color: "teal",
+      icon: null,
+      visibility: "workspace",
+      position: 2,
+      defaultView: "list",
+      archivedAt: null,
+      createdBy: "usr_ana",
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+    });
+    const app = await open(HOME, { server });
+    await palette();
+    await waitFor(() => expect(options()).toContain("Spring catalogue"));
+    expect(options()).toContain("Q4 roadmap");
+    expect(options()).toContain("Operação Gráfica");
+
+    const projectsGroup = screen.getByRole("group", { name: "Projects" });
+    expect(within(projectsGroup).getByRole("option", { name: "Spring catalogue" })).toBeDefined();
+    expect(within(projectsGroup).getByRole("option", { name: "Operação Gráfica" })).toBeDefined();
+
+    await app.user.keyboard("operacao grafica");
+    expect(options()[0]).toBe("Operação Gráfica");
+    await app.user.keyboard("{Enter}");
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/projects/prj_operacao`));
+    await waitFor(() => expect(document.activeElement?.id).toBe("content"));
+  });
+
+  test("omits archived projects and invisible private projects for non-members", async () => {
+    const server = newServer();
+    server.work.projects.push({
+      id: "prj_archived",
+      workspaceId: WS,
+      sectorId: null,
+      name: "Archived campaign",
+      description: "",
+      color: "ink",
+      icon: null,
+      visibility: "workspace",
+      position: 3,
+      defaultView: "list",
+      archivedAt: new Date(0).toISOString(),
+      createdBy: "usr_ana",
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+    });
+    // usr_iris is a workspace member who is not a member of private prj_roadmap.
+    const app = await open(HOME, { server, signedInAs: "usr_iris" });
+    await palette();
+    await waitFor(() => expect(options()).toContain("Spring catalogue"));
+    expect(options()).not.toContain("Archived campaign");
+    expect(options()).not.toContain("Q4 roadmap");
+
+    await app.user.keyboard("roadmap");
+    expect(screen.getByText("No place or action has that name.")).toBeDefined();
+    expect(options()).not.toContain("Q4 roadmap");
+
+    const input = await field();
+    await app.user.clear(input);
+    await app.user.keyboard("Archived campaign");
+    expect(screen.getByText("No place or action has that name.")).toBeDefined();
+    expect(options()).not.toContain("Archived campaign");
+  });
 });
 
 describe("Ctrl+B", () => {

@@ -1,10 +1,20 @@
-// Mod+K, or the "search or ask" field of the top bar: accent-folded fuzzy search across channels, the
-// Principal Agent, workspace areas and frame actions via MiniSearch, always falling back to full
-// workspace search.
+// Mod+K, or the "search or ask" field of the top bar: accent-folded fuzzy search across channels,
+// projects, the Principal Agent, workspace areas and frame actions via MiniSearch, always falling
+// back to full workspace search.
 import { useApiQuery } from "@vanr/client/react";
 import type { Role } from "@vanr/contract";
 import { AgentSigil, Dialog, DialogContent, Icon } from "@vanr/ui";
-import { Bell, Hash, Keyboard, type LucideIcon, Moon, PanelLeft, Search, Sun } from "lucide-react";
+import {
+  Bell,
+  FolderKanban,
+  Hash,
+  Keyboard,
+  type LucideIcon,
+  Moon,
+  PanelLeft,
+  Search,
+  Sun,
+} from "lucide-react";
 import MiniSearch from "minisearch";
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useGo } from "../app/navigation.tsx";
@@ -14,7 +24,7 @@ import { useMediaQuery } from "./hooks.ts";
 import { placeOf, visibleAreaRoutesFor } from "./sections.ts";
 
 type FocusTarget = "content" | "opener" | "dialog";
-type GroupId = "channels" | "agents" | "areas" | "actions";
+type GroupId = "channels" | "projects" | "agents" | "areas" | "actions";
 
 type Item = {
   id: string;
@@ -28,8 +38,8 @@ type Item = {
 
 type Group = { id: GroupId; items: readonly Item[] };
 
-const GROUP_ORDER: readonly GroupId[] = ["channels", "agents", "areas", "actions"];
-const LIMITED_GROUPS: ReadonlySet<GroupId> = new Set(["channels", "agents"]);
+const GROUP_ORDER: readonly GroupId[] = ["channels", "projects", "agents", "areas", "actions"];
+const LIMITED_GROUPS: ReadonlySet<GroupId> = new Set(["channels", "projects", "agents"]);
 
 /** How many of each group show: the field is the way to the others. */
 const SHOWN = 6;
@@ -173,6 +183,7 @@ function Commands({
   const list = useRef<HTMLDivElement>(null);
 
   const channels = useApiQuery("listChannels", { workspaceId }).data;
+  const projects = useApiQuery("listProjects", { workspaceId }).data;
   const dms = useApiQuery("getDms", { workspaceId }).data;
   const agents = useApiQuery("listAgents", { workspaceId }).data;
   const typed = query.trim();
@@ -190,6 +201,18 @@ function Commands({
         icon: icon(Hash),
         focusAfter: "content" as const,
         run: () => void go("channel", { workspaceId, channelId: channel.id }),
+      }));
+
+    const projectItems: Item[] = (projects ?? [])
+      .filter((project) => project.archivedAt === null)
+      .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name))
+      .map((project) => ({
+        id: `project-${project.id}`,
+        group: "projects" as const,
+        label: project.name,
+        icon: icon(FolderKanban),
+        focusAfter: "content" as const,
+        run: () => void go("project", { workspaceId, projectId: project.id }),
       }));
 
     // The workspace's one agent, talked to in its own place.
@@ -240,9 +263,10 @@ function Commands({
       },
     ];
 
-    return [...channelItems, ...agentItems, ...areaItems, ...actionItems];
+    return [...channelItems, ...projectItems, ...agentItems, ...areaItems, ...actionItems];
   }, [
     channels,
+    projects,
     dms,
     agents,
     dark,

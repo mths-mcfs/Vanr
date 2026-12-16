@@ -71,6 +71,7 @@ export default {
   "palette.placeholder": "A channel, an agent, an area or an action",
   "palette.results": "Places and actions",
   "palette.channels": "Channels",
+  "palette.projects": "Projects",
   "palette.agents": "Agents",
   "palette.areas": "Areas",
   "palette.actions": "Actions",
