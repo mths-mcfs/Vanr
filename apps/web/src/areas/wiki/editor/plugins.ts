@@ -8,20 +8,31 @@ import type { Node as ProseMirrorNode, ResolvedPos } from "@milkdown/kit/prose/m
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
+import type { WikiMentionKind, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
 import { parseLinkInner } from "@vanr/engine/wiki/links";
-import { linkLabel, wikiLinkNode } from "@vanr/engine/wiki/milkdown";
+import { isValidMentionId, isWikiMentionKind } from "@vanr/engine/wiki/mentions";
+import { linkLabel, wikiLinkNode, wikiMentionNode } from "@vanr/engine/wiki/milkdown";
 import { ySyncPluginKey } from "y-prosemirror";
 import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
-  kind: "slash" | "link";
-  /** Where the trigger starts (the `/` or the first `[`) and the cursor. */
+  kind: "slash" | "link" | "mention";
+  /** Where the trigger starts (the `/`, the first `[`, or the `@`) and the cursor. */
   from: number;
   to: number;
   query: string;
   embed: boolean;
   place: SlashPlace;
 };
+
+export type AnchorRect = { left: number; right: number; top: number; bottom: number };
+
+export type LinkHoverPayload = { slug: string; anchorRect: AnchorRect };
+
+export type ResolvedMentionState =
+  | { status: "loading" }
+  | { status: "resolved"; mention: WikiResolvedMention }
+  | { status: "restricted" };
 
 export type ResolvedLink =
   /** A page: its slug. */
@@ -45,6 +56,20 @@ export type EditorHooks = {
   menuKey: (key: string) => boolean;
   /** The links on screen: each resolves again when the list of pages changes. */
   links: Set<() => void>;
+  /** Hover/focus preview notification for resolved `wiki_link` page links. */
+  onLinkHover: (preview: LinkHoverPayload | null) => void;
+  /** Resolves one opaque `wiki_mention` chip against the current client-side batch cache. */
+  resolveMention: (kind: WikiMentionKind, id: string) => ResolvedMentionState;
+  /** Localized fallback label for redacted or revoked mentions. */
+  mentionRestrictedLabel: () => string;
+  /** Localized neutral placeholder while a batch mention resolve is in flight. */
+  mentionLoadingLabel: () => string;
+  /** Navigates to an internal workspace address returned by mention resolution. */
+  openAddress: (href: string) => void;
+  /** Mention chips currently mounted in the editor: refreshed when batch resolution settles. */
+  mentions: Set<() => void>;
+  /** Notified whenever the deduplicated set of `wiki_mention` refs in the document changes. */
+  onMentionsChange: (refs: readonly WikiMentionRef[]) => void;
   /** Whether a forced slash query still matches at least one slash command. */
   hasSlashMatch: (query: string, place: SlashPlace) => boolean;
 };
@@ -54,6 +79,7 @@ type Hooks = { readonly current: EditorHooks };
 const SLASH = /(?:^|\s)\/([\p{L}\p{N}]{0,24})$/u;
 const FORCED_QUERY = /^[\p{L}\p{N}]{0,24}$/u;
 const LINK = /(!?)\[\[([^\]\n]{0,120})$/;
+const MENTION = /(?:^|[\s([{"'“‘«])@(|[^\s@\n￼][^\n@￼]{0,60})$/;
 
 type TriggerPluginState = { dismissed: number | null; forced: number | null };
 const triggerKey = new PluginKey<TriggerPluginState>("wiki-trigger");
@@ -120,6 +146,11 @@ function placeOf($from: ResolvedPos): SlashPlace {
   return "text";
 }
 
+function hasInlineCodeMark(view: EditorView, $from: ResolvedPos): boolean {
+  const marks = view.state.storedMarks ?? $from.marks();
+  return marks.some((mark) => mark.type.name === "inlineCode");
+}
+
 function currentTrigger(view: EditorView): Trigger | null {
   if (!view.editable) return null;
   const { selection } = view.state;
@@ -151,6 +182,20 @@ function currentTrigger(view: EditorView): Trigger | null {
       embed: false,
       place,
     };
+  }
+  if (!hasInlineCodeMark(view, $from)) {
+    const mention = MENTION.exec(before);
+    if (mention) {
+      const query = mention[1] ?? "";
+      return {
+        kind: "mention",
+        from: $from.pos - (query.length + 1),
+        to: $from.pos,
+        query,
+        embed: false,
+        place,
+      };
+    }
   }
   const forced = triggerKey.getState(view.state)?.forced ?? null;
   if (forced !== null && $from.start() === forced && $from.pos >= forced) {
@@ -276,6 +321,22 @@ export const wikiLinkView = (hooks: Hooks) =>
     link.textContent = linkLabel(raw);
     let image: { element: HTMLImageElement; fileId: string; url?: string; failed?: boolean } | null = null;
     let gone = false;
+    let previewing = false;
+
+    const showPreview = () => {
+      if (gone || resolved.kind !== "page") return;
+      const rect = link.getBoundingClientRect();
+      previewing = true;
+      hooks.current.onLinkHover({
+        slug: resolved.slug,
+        anchorRect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+      });
+    };
+    const hidePreview = () => {
+      if (!previewing) return;
+      previewing = false;
+      hooks.current.onLinkHover(null);
+    };
 
     const dropImage = () => {
       if (image?.url !== undefined) URL.revokeObjectURL(image.url);
@@ -284,6 +345,7 @@ export const wikiLinkView = (hooks: Hooks) =>
     const showImage = (fileId: string, name: string) => {
       // The same image on its way or shown stays; one that failed is asked for again.
       if (image?.fileId === fileId && !image.failed) return;
+      hidePreview();
       dropImage();
       const element = document.createElement("img");
       element.className = "wiki-embed";
@@ -310,6 +372,7 @@ export const wikiLinkView = (hooks: Hooks) =>
     };
     const showLink = () => {
       dropImage();
+      if (resolved.kind !== "page") hidePreview();
       const missing = resolved.kind === "missing";
       const name = `wiki-link${embed ? " wiki-link--embed" : ""}${missing ? " wiki-link--missing" : ""}`;
       if (link.className !== name) link.className = name;
@@ -329,10 +392,15 @@ export const wikiLinkView = (hooks: Hooks) =>
     };
     render();
     hooks.current.links.add(refresh);
+    link.addEventListener("mouseenter", showPreview);
+    link.addEventListener("mouseleave", hidePreview);
+    link.addEventListener("focus", showPreview);
+    link.addEventListener("blur", hidePreview);
     link.addEventListener("click", (event: MouseEvent) => {
       // A click with a modifier is the browser's: a new tab or window.
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
+      hidePreview();
       if (resolved.kind === "page") hooks.current.open(resolved.slug, anchor ?? null);
       else if (resolved.kind === "file") hooks.current.openFile(resolved.fileId);
       else if (target !== "") hooks.current.create(target);
@@ -343,8 +411,147 @@ export const wikiLinkView = (hooks: Hooks) =>
       stopEvent: (event) => event.type === "click",
       destroy: () => {
         gone = true;
+        hidePreview();
         dropImage();
         hooks.current.links.delete(refresh);
+      },
+    };
+  });
+
+function isSafeInternalHref(value: string | null): value is string {
+  return value?.startsWith("/") === true && !value.startsWith("//");
+}
+
+function mentionChipText(mention: WikiResolvedMention): string {
+  const label = mention.label ?? "";
+  if (mention.kind === "person" || mention.kind === "agent") return `@${label}`;
+  if (mention.kind === "issue" && mention.subtitle?.startsWith("#")) return `${mention.subtitle} ${label}`;
+  return label;
+}
+
+/** Collects deduplicated valid `wiki_mention` references from a ProseMirror document. */
+export function collectMentionRefs(doc: ProseMirrorNode): WikiMentionRef[] {
+  const seen = new Set<string>();
+  const refs: WikiMentionRef[] = [];
+  doc.descendants((node) => {
+    if (node.type.name !== "wiki_mention") return true;
+    const kind = String(node.attrs.kind ?? "");
+    const id = String(node.attrs.id ?? "");
+    if (!isWikiMentionKind(kind) || !isValidMentionId(id)) return false;
+    const key = `${kind}:${id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    refs.push({ kind, id });
+    return false;
+  });
+  return refs;
+}
+
+const mentionCollectorKey = new PluginKey("wiki-mention-collector");
+
+/**
+ * Observes `wiki_mention` nodes in the document (including remote Yjs updates) and notifies
+ * the screen so it can resolve them in batches without ever emitting a Yjs update.
+ */
+export const mentionCollectorPlugin = (hooks: Hooks) =>
+  $prose(
+    () =>
+      new Plugin({
+        key: mentionCollectorKey,
+        view(editorView) {
+          let lastSignature = "";
+          const sync = (doc: ProseMirrorNode) => {
+            const refs = collectMentionRefs(doc);
+            const signature = refs
+              .map((ref) => `${ref.kind}:${ref.id}`)
+              .sort()
+              .join("\n");
+            if (signature === lastSignature) return;
+            lastSignature = signature;
+            hooks.current.onMentionsChange(refs);
+          };
+          sync(editorView.state.doc);
+          return {
+            update(view, prevState) {
+              if (!prevState.doc.eq(view.state.doc)) sync(view.state.doc);
+            },
+          };
+        },
+      }),
+  );
+
+/**
+ * Renders opaque `@(vanr:<kind>:<id>)` mentions as clickable chips when resolved for the active
+ * reader, or as neutral redacted chips when omitted/revoked, emitting zero Yjs updates.
+ */
+export const wikiMentionView = (hooks: Hooks) =>
+  $view(wikiMentionNode.node, () => (node) => {
+    const kind = String(node.attrs.kind ?? "");
+    const id = String(node.attrs.id ?? "");
+    const valid = isWikiMentionKind(kind) && isValidMentionId(id);
+    const frame = document.createElement("span");
+    frame.className = "wiki-node";
+    frame.contentEditable = "false";
+    frame.dataset.mentionKind = kind;
+    frame.dataset.mentionId = id;
+
+    const anchor = document.createElement("a");
+    const badge = document.createElement("span");
+    let currentHref: string | null = null;
+
+    anchor.addEventListener("click", (event: MouseEvent) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (currentHref !== null) hooks.current.openAddress(currentHref);
+    });
+
+    const render = () => {
+      const state: ResolvedMentionState = valid
+        ? hooks.current.resolveMention(kind, id)
+        : { status: "restricted" };
+      if (
+        state.status === "resolved" &&
+        state.mention.accessible &&
+        state.mention.label !== null &&
+        isSafeInternalHref(state.mention.href)
+      ) {
+        currentHref = state.mention.href;
+        anchor.className = `wiki-mention wiki-mention--${kind}`;
+        anchor.dataset.mentionKind = kind;
+        anchor.dataset.mentionId = id;
+        anchor.setAttribute("href", state.mention.href);
+        anchor.textContent = mentionChipText(state.mention);
+        if (state.mention.subtitle) anchor.title = state.mention.subtitle;
+        else anchor.removeAttribute("title");
+        if (frame.firstChild !== anchor) frame.replaceChildren(anchor);
+        return;
+      }
+
+      currentHref = null;
+      badge.dataset.mentionKind = kind;
+      badge.dataset.mentionId = id;
+      if (state.status === "loading") {
+        badge.className = "wiki-mention wiki-mention--loading";
+        badge.setAttribute("aria-busy", "true");
+        delete badge.dataset.restricted;
+        badge.textContent = hooks.current.mentionLoadingLabel();
+      } else {
+        badge.className = "wiki-mention wiki-mention--restricted";
+        badge.removeAttribute("aria-busy");
+        badge.dataset.restricted = "true";
+        badge.textContent = hooks.current.mentionRestrictedLabel();
+      }
+      if (frame.firstChild !== badge) frame.replaceChildren(badge);
+    };
+
+    render();
+    hooks.current.mentions.add(render);
+    return {
+      dom: frame,
+      ignoreMutation: () => true,
+      stopEvent: (event) => event.type === "click",
+      destroy: () => {
+        hooks.current.mentions.delete(render);
       },
     };
   });

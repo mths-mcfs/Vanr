@@ -1181,4 +1181,92 @@ describe("a wiki page", () => {
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await heading()).toBeDefined();
   });
+
+  test("creating a subpage from [[ on a restricted page inherits parentId and parent access", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_secret_parent",
+      slug: "secret-parent",
+      title: "Secret parent",
+      folder: "Private",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Secret parent",
+          body: "[[New Secret Child",
+          author: { type: "person", id: "usr_ana" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Child Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/secret-parent?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Secret parent" });
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Secret parent" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Secret parent" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Child Spe"));
+
+      // Focus the editor and move the caret to the end of `[[Child Spe`, then finish typing `c`.
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Child Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Child Spec”" });
+      fireEvent.mouseDown(option);
+
+      await waitFor(() =>
+        expect(
+          server.calls.some(
+            (call) =>
+              call.method === "createWikiPage" &&
+              call.params.title === "Child Spec" &&
+              call.params.parentId === "pg_secret_parent" &&
+              call.params.inheritParentAccess === true,
+          ),
+        ).toBe(true),
+      );
+      const child = server.wiki.pages.find((page) => page.title === "Child Spec");
+      expect(child?.parentId).toBe("pg_secret_parent");
+      expect(child?.access).toEqual({ kind: "private", userIds: ["usr_ana"], agentIds: [] });
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
 });

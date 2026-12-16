@@ -8,7 +8,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import { can, type WikiAnchor, type WikiPropDef } from "@vanr/contract";
+import { can, type WikiAnchor, type WikiMentionRef, type WikiPropDef } from "@vanr/contract";
 import {
   AgentSigil,
   Avatar,
@@ -44,7 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
+import { useGo, useGoToAddress, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -72,6 +72,7 @@ import {
   useProposed,
   useReview,
 } from "./Annotations.tsx";
+import { BacklinksFooter } from "./BacklinksFooter.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { EmptyTemplates } from "./EmptyTemplates.tsx";
 import {
@@ -146,6 +147,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const when = useRelativeTime();
   const name = useActorName(workspaceId);
   const go = useGo();
+  const goToAddress = useGoToAddress();
   const toast = useToast();
   const { api } = useVanrClient();
   const { role, userId } = useRole(workspaceId);
@@ -422,6 +424,42 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const create = useCallback(
     (target: string) => void go("wiki", { workspaceId }, { search: { new: target } }),
     [go, workspaceId],
+  );
+  const searchMentions = useCallback(
+    async (q: string) => {
+      const result = await api.searchWikiMentions({ workspaceId, query: { q, limit: 20 } });
+      return result.items;
+    },
+    [api, workspaceId],
+  );
+  const resolveMentions = useCallback(
+    async (refs: readonly WikiMentionRef[]) => {
+      const result = await api.resolveWikiMentions({ workspaceId, body: { refs: [...refs] } });
+      return result.mentions;
+    },
+    [api, workspaceId],
+  );
+  const createSubpage = useCallback(
+    async (subpageTitle: string): Promise<{ slug: string; title: string } | null> => {
+      const current = page.data;
+      if (current === undefined || !mayWrite.current) return null;
+      try {
+        const created = await api.createWikiPage({
+          workspaceId,
+          body: {
+            title: subpageTitle,
+            ...(current.id !== undefined && { parentId: current.id, inheritParentAccess: true }),
+            ...(current.folder !== "" && { folder: current.folder }),
+          },
+        });
+        void refresh();
+        return { slug: created.slug, title: created.title };
+      } catch (error) {
+        setFailure(error);
+        return null;
+      }
+    },
+    [api, page.data, refresh, workspaceId],
   );
   const hooks = useMemo(
     () => ({
@@ -1328,6 +1366,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   label={t("page.editor", { title: p.title })}
                   pages={pages}
                   hooks={hooks}
+                  searchMentions={searchMentions}
+                  resolveMentions={resolveMentions}
+                  openAddress={(next) => void goToAddress(next)}
+                  onCreateSubpage={createSubpage}
                   proposed={proposed}
                   provenance={provenanceOverlay}
                   renderChange={(change, edited) => (
@@ -1368,6 +1410,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 }}
               />
             )}
+            <BacklinksFooter
+              workspaceId={workspaceId}
+              slug={p.slug}
+              inboundLinks={p.inboundLinks}
+              pages={pages}
+            />
           </article>
         </Screen>
       </div>

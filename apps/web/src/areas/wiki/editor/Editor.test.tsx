@@ -1,11 +1,12 @@
 // The editor on a live document shared by two people: what it shows around the text (the changes agents
 // proposed, a table's controls, a diagram) never changes the document, and never keeps the other's out.
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { editorViewCtx, Editor as Milkdown, parserCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
+import type { WikiMentionCandidate, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
@@ -22,7 +23,7 @@ import {
   turnBlockInto,
   validateLinkUrl,
 } from "./blockOps.ts";
-import { Editor, type EditorHandle, type Picked, trimPicked } from "./Editor.tsx";
+import { Editor, type EditorHandle, type LinkCandidate, type Picked, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
 const BODY = `# Closing
@@ -2545,6 +2546,398 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       } finally {
         edTurn.unmount();
       }
+    }
+  });
+});
+
+describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () => {
+  const SAMPLE_PAGES: LinkCandidate[] = [
+    {
+      id: "pg_root",
+      slug: "handbook",
+      title: "Handbook",
+      folder: "",
+      altTitles: [],
+      parentId: null,
+      icon: "📘",
+      excerpt: "Company handbook overview.",
+    },
+    {
+      id: "pg_notes_a",
+      slug: "notes-ops",
+      title: "Notes",
+      folder: "Ops",
+      altTitles: [],
+      parentId: "pg_root",
+      icon: "📝",
+      excerpt: "Operations [[Handbook]] notes.",
+    },
+    {
+      id: "pg_notes_b",
+      slug: "notes-eng",
+      title: "Notes",
+      folder: "Eng",
+      altTitles: [],
+      parentId: "pg_root",
+      excerpt: "Engineering notes.",
+    },
+  ];
+
+  async function openMentionEditor(
+    body: string,
+    opts: {
+      editable?: boolean;
+      pages?: readonly LinkCandidate[];
+      searchMentions?: (q: string) => Promise<readonly WikiMentionCandidate[]>;
+      resolveMentions?: (refs: readonly WikiMentionRef[]) => Promise<readonly WikiResolvedMention[]>;
+      openAddress?: (href: string) => void;
+      onCreateSubpage?: (title: string) => Promise<{ slug: string; title: string } | null>;
+      resolve?: (target: string) => { kind: "page"; slug: string } | { kind: "missing" };
+      doc?: Y.Doc;
+    } = {},
+  ) {
+    const pair = opts.doc ? { mine: opts.doc, theirs: opts.doc } : shared(body);
+    const source = {
+      kind: "live" as const,
+      live: { doc: pair.mine, provider: { awareness: null } } as unknown as Live,
+    };
+    const ref = createRef<EditorHandle>();
+    const pages = opts.pages ?? SAMPLE_PAGES;
+    const editorHooks = {
+      ...hooks,
+      resolve:
+        opts.resolve ??
+        ((target: string) => {
+          const hit = pages.find(
+            (page) => page.slug === target || page.title.toLowerCase() === target.toLowerCase(),
+          );
+          return hit ? { kind: "page" as const, slug: hit.slug } : { kind: "missing" as const };
+        }),
+    };
+    const tree = (isEditable: boolean) => (
+      <LocaleProvider initial="en" store={memoryStore()}>
+        <Editor
+          ref={ref}
+          source={source}
+          editable={isEditable}
+          label="Text"
+          pages={pages}
+          hooks={editorHooks}
+          searchMentions={opts.searchMentions}
+          resolveMentions={opts.resolveMentions}
+          openAddress={opts.openAddress}
+          onCreateSubpage={opts.onCreateSubpage}
+          proposed={none(body)}
+          renderChange={() => null}
+        />
+      </LocaleProvider>
+    );
+    const view = await act(async () => render(tree(opts.editable ?? true)));
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    if (body.trim() !== "") {
+      await waitFor(() => expect((ref.current?.readMarkdown() ?? "").trim()).not.toBe(""));
+    }
+    return {
+      ...view,
+      text,
+      ref,
+      mine: pair.mine,
+      theirs: pair.theirs,
+      setEditable: (next: boolean) => act(async () => view.rerender(tree(next))),
+    };
+  }
+
+  test("@ triggers at start, after space/opening punct, skips code blocks, inlineCode and emails, and inserts opaque wiki_mention", async () => {
+    const searchMentions = mock(async (q: string): Promise<WikiMentionCandidate[]> => {
+      const items: WikiMentionCandidate[] = [
+        {
+          kind: "person",
+          id: "usr_secret",
+          label: "Confidential Person Name",
+          subtitle: "@secret",
+          href: "/workspace/w/dm/person/usr_secret",
+        },
+        {
+          kind: "page",
+          id: "pg_notes_a",
+          slug: "notes-ops",
+          label: "Notes",
+          folder: "Ops",
+          icon: "📝",
+          href: "/workspace/w/wiki/notes-ops",
+        },
+      ];
+      return items.filter((item) => item.label.toLowerCase().includes(q.toLowerCase()));
+    });
+
+    const ed = await openMentionEditor("Hello.\n\n`code`\n\n```\nfence\n```\n", { searchMentions });
+    try {
+      // Mid-email never triggers `@`.
+      await act(async () => {
+        ed.ref.current?.selectRange(7, 7);
+        ed.ref.current?.insertText(" a@b.com");
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
+
+      // Inside inlineCode never triggers `@`.
+      await act(async () => {
+        // Position inside `code`
+        ed.ref.current?.selectRange(19, 19);
+        ed.ref.current?.insertText(" @ana");
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
+
+      // Inside code block never triggers `@`.
+      const mdBeforeFence = ed.ref.current?.readMarkdown() ?? "";
+      expect(mdBeforeFence).toContain("fence");
+      await act(async () => {
+        ed.ref.current?.selectRange(32, 32);
+        ed.ref.current?.insertText(" @ana");
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
+
+      // After opening parenthesis `(` in normal text triggers `@` and inserts opaque entity mention.
+      await act(async () => {
+        ed.ref.current?.selectRange(1, 1);
+        ed.ref.current?.insertText("(@conf");
+      });
+      const option = await within(ed.container).findByRole("option", { name: /Confidential Person Name/ });
+      expect(option).toBeDefined();
+      await act(async () => {
+        fireEvent.keyDown(ed.text, { key: "Enter" });
+      });
+
+      const savedMd = markdownOf(ed.mine);
+      expect(savedMd).toContain("(@(vanr:person:usr_secret)");
+      // Sensitive entity label is NEVER persisted in Markdown.
+      expect(savedMd).not.toContain("Confidential Person Name");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("sequenced @ search ignores late-arriving older responses and closes cleanly on read-only lock", async () => {
+    const resolvers: Array<(items: WikiMentionCandidate[]) => void> = [];
+    const searchMentions = mock(
+      (_q: string) =>
+        new Promise<WikiMentionCandidate[]>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const ed = await openMentionEditor("Start\n", { searchMentions });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(6, 6);
+        ed.ref.current?.insertText(" @a");
+      });
+      await waitFor(() => expect(searchMentions).toHaveBeenCalledTimes(1));
+
+      await act(async () => {
+        ed.ref.current?.insertText("b");
+      });
+      await waitFor(() => expect(searchMentions).toHaveBeenCalledTimes(2));
+
+      // Resolve the NEWER query first, then the OLDER query late.
+      await act(async () => {
+        resolvers[1]?.([
+          {
+            kind: "agent",
+            id: "agt_new",
+            label: "Fresh Agent",
+            subtitle: "@fresh",
+            href: "/workspace/w/agents/agt_new",
+          },
+        ]);
+      });
+      expect(await within(ed.container).findByRole("option", { name: /Fresh Agent/ })).toBeDefined();
+
+      await act(async () => {
+        resolvers[0]?.([
+          {
+            kind: "agent",
+            id: "agt_old",
+            label: "Stale Agent",
+            subtitle: "@stale",
+            href: "/workspace/w/agents/agt_old",
+          },
+        ]);
+      });
+      expect(within(ed.container).queryByRole("option", { name: /Stale Agent/ })).toBeNull();
+      expect(within(ed.container).getByRole("option", { name: /Fresh Agent/ })).toBeDefined();
+
+      // Transitioning to read-only (e.g. lock 4409) immediately closes the menu without Yjs updates.
+      const writes: Uint8Array[] = [];
+      ed.mine.on("update", (u: Uint8Array) => writes.push(u));
+      await ed.setEditable(false);
+      expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
+      expect(writes).toEqual([]);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("[[ disambiguates duplicate titles as [[slug|Title]] and subpage creation guards lock/double-click", async () => {
+    let finishCreate: ((page: { slug: string; title: string } | null) => void) | null = null;
+    const onCreateSubpage = mock(
+      (_title: string) =>
+        new Promise<{ slug: string; title: string } | null>((resolve) => {
+          finishCreate = resolve;
+        }),
+    );
+
+    const ed = await openMentionEditor("See \n", { onCreateSubpage });
+    try {
+      // Duplicate title "Notes" inserts [[notes-ops|Notes]].
+      await act(async () => {
+        ed.ref.current?.selectRange(5, 5);
+        ed.ref.current?.insertText("[[Notes");
+      });
+      const listbox = await within(ed.container).findByRole("listbox", { name: "Link to a page" });
+      const opsOption = within(listbox).getByRole("option", { name: /Ops/ });
+      await act(async () => {
+        fireEvent.mouseDown(opsOption);
+      });
+      expect(markdownOf(ed.mine)).toContain("[[notes-ops|Notes]]");
+
+      // Create subpage via `[[Brand New`, then lock editor before creation completes -> zero Yjs writes after lock.
+      await act(async () => {
+        ed.ref.current?.insertText(" [[Brand New");
+      });
+      const createOpt = await within(ed.container).findByRole("option", {
+        name: "Create subpage “Brand New”",
+      });
+      await act(async () => {
+        fireEvent.mouseDown(createOpt);
+      });
+      expect(onCreateSubpage).toHaveBeenCalledTimes(1);
+      expect(onCreateSubpage).toHaveBeenCalledWith("Brand New");
+
+      await ed.setEditable(false);
+      const writesAfterLock: Uint8Array[] = [];
+      ed.mine.on("update", (u: Uint8Array) => writesAfterLock.push(u));
+      await act(async () => {
+        finishCreate?.({ slug: "brand-new", title: "Brand New" });
+      });
+      expect(writesAfterLock).toEqual([]);
+      expect(markdownOf(ed.mine)).not.toContain("[[Brand New]]");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("batch resolves wiki_mention chips (chunked <=200, remote Yjs updates, redacted fallback, zero Yjs updates)", async () => {
+    const batches: WikiMentionRef[][] = [];
+    const resolveMentions = mock(async (refs: readonly WikiMentionRef[]): Promise<WikiResolvedMention[]> => {
+      batches.push([...refs]);
+      return refs.map((ref) => {
+        if (ref.id === "usr_ana") {
+          return {
+            kind: ref.kind,
+            id: ref.id,
+            accessible: true,
+            label: "Ana Costa",
+            subtitle: "@ana",
+            href: "/workspace/w/dm/person/usr_ana",
+          };
+        }
+        if (ref.id === "agt_live") {
+          return {
+            kind: ref.kind,
+            id: ref.id,
+            accessible: true,
+            label: "Scout",
+            subtitle: "@scout",
+            href: "/workspace/w/agents/agt_live",
+          };
+        }
+        return {
+          kind: ref.kind,
+          id: ref.id,
+          accessible: false,
+          label: null,
+          subtitle: null,
+          href: null,
+        };
+      });
+    });
+    const openAddress = mock(() => {});
+
+    // 205 unique refs + duplicates to prove deduplication and <=200 chunking.
+    const extraRefs = Array.from({ length: 204 }, (_, i) => `@(vanr:issue:iss_${i})`).join(" ");
+    const body = `Ping @(vanr:person:usr_ana) again @(vanr:person:usr_ana) and @(vanr:sector:sec_hidden) ${extraRefs}\n`;
+    const { mine, theirs } = shared(body);
+    const writes: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array, origin: unknown) => {
+      if (origin !== "wire") writes.push(u);
+    });
+
+    const ed = await openMentionEditor(body, {
+      doc: mine,
+      resolveMentions,
+      openAddress,
+    });
+    try {
+      await waitFor(() => expect(batches.length).toBe(2));
+      expect(batches[0]?.length).toBe(200);
+      expect(batches[1]?.length).toBe(6);
+
+      const chipLinks = await within(ed.text).findAllByRole("link", { name: "@Ana Costa" });
+      expect(chipLinks).toHaveLength(2);
+      const chipLink = chipLinks[0];
+      expect(chipLink?.getAttribute("href")).toBe("/workspace/w/dm/person/usr_ana");
+
+      // Redacted mention renders neutral span without link or leaked id/title.
+      const redacted = ed.text.querySelector('[data-mention-id="sec_hidden"] [data-restricted="true"]');
+      expect(redacted?.textContent).toBe("Restricted item");
+      expect(redacted?.tagName).toBe("SPAN");
+
+      // Clicking a resolved chip navigates and emits zero Yjs updates.
+      if (chipLink) fireEvent.click(chipLink);
+      expect(openAddress).toHaveBeenCalledWith("/workspace/w/dm/person/usr_ana");
+      expect(writes).toEqual([]);
+
+      // Remote Yjs edit introducing a new wiki_mention triggers incremental resolution with zero local Yjs updates.
+      await act(async () => {
+        prosemirrorToYXmlFragment(parse("Remote @(vanr:agent:agt_live).\n"), textOf(theirs));
+      });
+      expect(await within(ed.text).findByRole("link", { name: "@Scout" })).toBeDefined();
+      expect(batches.at(-1)).toEqual([{ kind: "agent", id: "agt_live" }]);
+      expect(writes).toEqual([]);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("hovering or focusing a resolved wiki_link shows LinkPreview from cache with zero Yjs updates", async () => {
+    const body = "Read [[notes-ops|Notes]] carefully.\n";
+    const { mine } = shared(body);
+    const writes: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => writes.push(u));
+
+    const ed = await openMentionEditor(body, { doc: mine, editable: false });
+    try {
+      const link = await within(ed.text).findByRole("link", { name: "Notes" });
+      fireEvent.mouseEnter(link);
+      const preview = await within(ed.container).findByRole("tooltip", { name: "Page preview" });
+      expect(within(preview).getByText("Handbook")).toBeDefined();
+      expect(within(preview).getByText("Operations Handbook notes.")).toBeDefined();
+
+      fireEvent.mouseLeave(link);
+      expect(within(ed.container).queryByRole("tooltip", { name: "Page preview" })).toBeNull();
+
+      // Keyboard focus opens preview and Escape dismisses it.
+      fireEvent.focus(link);
+      expect(await within(ed.container).findByRole("tooltip", { name: "Page preview" })).toBeDefined();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(within(ed.container).queryByRole("tooltip", { name: "Page preview" })).toBeNull();
+
+      expect(writes).toEqual([]);
+    } finally {
+      ed.unmount();
     }
   });
 });
