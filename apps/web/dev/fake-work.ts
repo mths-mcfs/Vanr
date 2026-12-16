@@ -110,6 +110,31 @@ type ParseOk<V> = { ok: true; value: V };
 type ParseErr = { ok: false; reply: FilesReply };
 type ParseResult<V> = ParseOk<V> | ParseErr;
 
+function parseJsonBodyRecord(
+  raw: unknown,
+  allowedKeys: readonly string[],
+): ParseResult<Record<string, unknown>> {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return { ok: false, reply: fail(400, "invalid_request", "Invalid body") };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reply: fail(400, "invalid_request", "Invalid JSON body") };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reply: fail(400, "invalid_request", "Invalid body") };
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.includes(key)) {
+      return { ok: false, reply: fail(400, "invalid_request", `Unknown key "${key}" in body`) };
+    }
+  }
+  return { ok: true, value: obj };
+}
+
 function parseTrimmedTemplateText(
   raw: unknown,
   min: number,
@@ -1286,12 +1311,15 @@ export class FakeWork {
 
   private kit!: IssueKit<FakeIssue>;
 
-  operations(): Record<string, (params: Record<string, unknown>, session: string | undefined) => FilesReply> {
+  operations(): Record<
+    string,
+    (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => FilesReply
+  > {
     const within =
-      (handler: (scope: Scope, params: Record<string, unknown>) => FilesReply) =>
-      (params: Record<string, unknown>, session: string | undefined) => {
+      (handler: (scope: Scope, params: Record<string, unknown>, raw?: unknown) => FilesReply) =>
+      (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => {
         const scope = this.host.scope(params, session);
-        return "status" in scope ? scope : handler(scope, params);
+        return "status" in scope ? scope : handler(scope, params, raw);
       };
     const withProject = (
       need: "view" | "manage",
@@ -3551,36 +3579,29 @@ export class FakeWork {
             .map(({ workspaceId: _, ...tpl }) => tpl),
         });
       }),
-      createWorkTemplate: within((scope, params) => {
-        const allowedCreateKeys = ["workspaceId", "kind", "name", "description", "projectId", "payload"];
-        for (const key of Object.keys(params)) {
-          if (!allowedCreateKeys.includes(key)) {
-            return fail(400, "invalid_request", `Unknown key "${key}" in body`);
-          }
-        }
-        const kind = text(params.kind) as T.WorkTemplateKind | undefined;
+      createWorkTemplate: within((scope, _params, raw) => {
+        const parsedBody = parseJsonBodyRecord(raw, ["kind", "name", "description", "projectId", "payload"]);
+        if (!parsedBody.ok) return parsedBody.reply;
+        const body = parsedBody.value;
+        const kind = text(body.kind) as T.WorkTemplateKind | undefined;
         if (kind !== "project" && kind !== "task") return fail(400, "invalid_request", "Invalid kind");
-        const parsedName = parseTrimmedTemplateText(params.name, 1, 120, "name");
+        const parsedName = parseTrimmedTemplateText(body.name, 1, 120, "name");
         if (!parsedName.ok) return parsedName.reply;
         let description: string | null = null;
-        if ("description" in params && params.description !== undefined && params.description !== null) {
-          if (typeof params.description !== "string" || params.description.length > 4000) {
+        if ("description" in body && body.description !== undefined && body.description !== null) {
+          if (typeof body.description !== "string" || body.description.length > 4000) {
             return fail(400, "invalid_request", "Template description must be at most 4000 characters");
           }
-          description = params.description;
+          description = body.description;
         }
         let projectId: string | null = null;
-        if ("projectId" in params && params.projectId !== undefined && params.projectId !== null) {
-          if (
-            typeof params.projectId !== "string" ||
-            params.projectId.length < 1 ||
-            params.projectId.length > 64
-          ) {
+        if ("projectId" in body && body.projectId !== undefined && body.projectId !== null) {
+          if (typeof body.projectId !== "string" || body.projectId.length < 1 || body.projectId.length > 64) {
             return fail(400, "invalid_request", "Invalid projectId");
           }
-          projectId = params.projectId;
+          projectId = body.projectId;
         }
-        const parsedPayload = parseWorkTemplatePayload(kind, params.payload);
+        const parsedPayload = parseWorkTemplatePayload(kind, body.payload);
         if (!parsedPayload.ok) return parsedPayload.reply;
         if (projectId !== null) {
           const proj = checkProjectAction(scope, projectId, "edit_task");
@@ -3618,13 +3639,10 @@ export class FakeWork {
         const { workspaceId: _, ...template } = created;
         return reply(201, { template });
       }),
-      updateWorkTemplate: within((scope, params) => {
-        const allowedUpdateKeys = ["workspaceId", "templateId", "name", "description", "payload"];
-        for (const key of Object.keys(params)) {
-          if (!allowedUpdateKeys.includes(key)) {
-            return fail(400, "invalid_request", `Unknown key "${key}" in body`);
-          }
-        }
+      updateWorkTemplate: within((scope, params, raw) => {
+        const parsedBody = parseJsonBodyRecord(raw, ["name", "description", "payload"]);
+        if (!parsedBody.ok) return parsedBody.reply;
+        const body = parsedBody.value;
         const tpl = this.workTemplates.find(
           (t) => t.workspaceId === scope.workspaceId && t.id === params.templateId,
         );
@@ -3640,25 +3658,25 @@ export class FakeWork {
         }
         // Validate the entire patch before mutating the stored template or emitting events (S9).
         let nextName: string | undefined;
-        if ("name" in params && params.name !== undefined) {
-          const parsedName = parseTrimmedTemplateText(params.name, 1, 120, "name");
+        if ("name" in body && body.name !== undefined) {
+          const parsedName = parseTrimmedTemplateText(body.name, 1, 120, "name");
           if (!parsedName.ok) return parsedName.reply;
           nextName = parsedName.value;
         }
         let hasDescription = false;
         let nextDescription: string | null = null;
-        if ("description" in params && params.description !== undefined) {
-          if (params.description !== null) {
-            if (typeof params.description !== "string" || params.description.length > 4000) {
+        if ("description" in body && body.description !== undefined) {
+          if (body.description !== null) {
+            if (typeof body.description !== "string" || body.description.length > 4000) {
               return fail(400, "invalid_request", "Template description must be at most 4000 characters");
             }
-            nextDescription = params.description;
+            nextDescription = body.description;
           }
           hasDescription = true;
         }
         let nextPayload: T.WorkTemplatePayload | undefined;
-        if ("payload" in params && params.payload !== undefined) {
-          const parsedPayload = parseWorkTemplatePayload(tpl.kind, params.payload);
+        if ("payload" in body && body.payload !== undefined) {
+          const parsedPayload = parseWorkTemplatePayload(tpl.kind, body.payload);
           if (!parsedPayload.ok) return parsedPayload.reply;
           nextPayload = parsedPayload.value;
         }

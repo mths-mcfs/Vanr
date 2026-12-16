@@ -100,7 +100,8 @@ describe("days across a change of clocks", () => {
 
 describe("web fake-work template payload validation (S9)", () => {
   test("rejects malformed inner task payload fields before mutating state or emitting work_template.list_updated", async () => {
-    const server = new FakeServer({ seed: "team", now: () => new Date(Date.UTC(2026, 10, 14, 12)) });
+    let nowMs = Date.UTC(2026, 10, 14, 12);
+    const server = new FakeServer({ seed: "team", now: () => new Date(nowMs) });
     const jar = newJar();
     jar.session = server.sessionFor("usr_ana");
     const fetchFn = server.fetch(jar);
@@ -117,7 +118,8 @@ describe("web fake-work template payload validation (S9)", () => {
     const before = await api.listWorkTemplates({ workspaceId });
     const taskTpl = before.find((t) => t.kind === "task");
     if (!taskTpl) throw new Error("Expected a seeded task template in web fake");
-    const originalName = taskTpl.name;
+    const originalSnapshot = structuredClone(taskTpl);
+    nowMs += 60_000;
 
     // 1. Raw malformed PATCH with empty `task: {}` returns 400, emits nothing, and keeps original name.
     const rawRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
@@ -186,11 +188,51 @@ describe("web fake-work template payload validation (S9)", () => {
       .catch((e) => e);
     expect(longProjectCreate).toMatchObject({ status: 400, code: "invalid_request" });
 
+    // 4. Direct HTTP edge cases: literal `body.*` keys, query-param injection, and non-object JSON bodies.
+    const literalPatchRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Changed", "body.templateId": "extra" }),
+    });
+    expect(literalPatchRes.status).toBe(400);
+    expect((await literalPatchRes.json()).error.code).toBe("invalid_request");
+
+    const literalPostRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "task",
+        name: "With literal body key",
+        "body.workspaceId": "extra",
+        payload: { task: { title: "OK" } },
+      }),
+    });
+    expect(literalPostRes.status).toBe(400);
+    expect((await literalPostRes.json()).error.code).toBe("invalid_request");
+
+    const queryKindRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates?kind=task`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Test", payload: { task: { title: "OK" } } }),
+    });
+    expect(queryKindRes.status).toBe(400);
+    expect((await queryKindRes.json()).error.code).toBe("invalid_request");
+
+    for (const rawBody of ["null", "[]"]) {
+      const nonObjPatchRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: rawBody,
+      });
+      expect(nonObjPatchRes.status).toBe(400);
+      expect((await nonObjPatchRes.json()).error.code).toBe("invalid_request");
+    }
+
     expect(emitted).toEqual([]);
 
-    // Subsequent listWorkTemplates decodes cleanly through @vanr/client schemas with the original name intact.
+    // Subsequent listWorkTemplates decodes cleanly through @vanr/client schemas with the full template intact.
     const after = await api.listWorkTemplates({ workspaceId });
-    expect(after.find((t) => t.id === taskTpl.id)?.name).toBe(originalName);
+    expect(after.find((t) => t.id === taskTpl.id)).toEqual(originalSnapshot);
     expect(after).toHaveLength(before.length);
   });
 });
