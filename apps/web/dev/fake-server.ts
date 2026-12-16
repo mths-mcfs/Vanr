@@ -385,7 +385,7 @@ export class FakeServer {
         (p) =>
           p.workspaceId === scope.workspaceId &&
           p.deletedAt === null &&
-          (p.id === pageIdOrSlug || p.slug === pageIdOrSlug),
+          ((p.id ?? `pg_${p.slug}`) === pageIdOrSlug || p.slug === pageIdOrSlug),
       );
       if (!page) return null;
       if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
@@ -395,7 +395,25 @@ export class FakeServer {
       ) {
         return null;
       }
-      return { pageId: page.id ?? page.slug, slug: page.slug, title: page.title };
+      return { pageId: page.id ?? `pg_${page.slug}`, slug: page.slug, title: page.title };
+    };
+    const resolveWikiPageById = (
+      scope: { workspaceId: string; user: T.User; role: T.Role },
+      pageId: string,
+    ): { pageId: string; slug: string; title: string } | null => {
+      const page = this.wiki.pages.find(
+        (p) =>
+          p.workspaceId === scope.workspaceId && p.deletedAt === null && (p.id ?? `pg_${p.slug}`) === pageId,
+      );
+      if (!page) return null;
+      if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
+      if (
+        page.access?.kind === "channel" &&
+        !readsChannel(scope.user.id, page.access.channelId, scope.workspaceId)
+      ) {
+        return null;
+      }
+      return { pageId: page.id ?? `pg_${page.slug}`, slug: page.slug, title: page.title };
     };
     const canReadBase = (
       scope: { workspaceId: string; user: T.User; role: T.Role },
@@ -418,6 +436,8 @@ export class FakeServer {
       readsChannel,
       canSeeProject: (scope, projectId) => this.work.canSeeProject(scope, projectId),
       checkProjectUpload: (scope, projectId) => this.work.checkProjectUpload(scope, projectId),
+      checkIssueUploadScope: (scope, issueId, expected) =>
+        this.work.checkIssueUploadScope(scope, issueId, expected),
       isProjectRestricted: (workspaceId, projectId) => this.work.isProjectRestricted(workspaceId, projectId),
     });
     this.bases = new FakeBases({
@@ -517,6 +537,11 @@ export class FakeServer {
       emitToUser: (workspaceId, userId, event) => this.emitToUser(workspaceId, userId, event),
       messages: () => this.state.messages,
       readsChannel,
+      agentInChannel: (agentId, channelId, workspaceId) => {
+        const agent = this.agents.find((a) => a.id === agentId && a.workspaceId === workspaceId);
+        if (!agent) return false;
+        return this.agentWork.extra(agent).channels.some((c) => c.id === channelId);
+      },
       canSeeFile: (userId, fileId, workspaceId) => {
         const file = this.files.files.find(
           (candidate) =>
@@ -530,7 +555,21 @@ export class FakeServer {
         }
         return file.channelId === null || readsChannel(userId, file.channelId, workspaceId);
       },
-      resolveWikiPage,
+      getVisibleFile: (userId, fileId, workspaceId) => {
+        const file = this.files.files.find(
+          (candidate) =>
+            candidate.id === fileId && candidate.workspaceId === workspaceId && candidate.deletedAt === null,
+        );
+        if (file === undefined) return null;
+        if (file.projectId) {
+          const role = this.memberOf(workspaceId, userId)?.role ?? "member";
+          const user = this.state.users.find((u) => u.id === userId);
+          if (!user || !this.work.canSeeProject({ workspaceId, user, role }, file.projectId)) return null;
+        }
+        if (file.channelId !== null && !readsChannel(userId, file.channelId, workspaceId)) return null;
+        return { projectId: file.projectId ?? null, channelId: file.channelId };
+      },
+      resolveWikiPage: resolveWikiPageById,
       resolveBase: (scope, baseId) => {
         const base = this.bases.bases.find((b) => b.workspaceId === scope.workspaceId && b.id === baseId);
         if (!base || !canReadBase(scope, base)) return null;
@@ -566,8 +605,7 @@ export class FakeServer {
           return Boolean(
             link.targetId &&
               this.wiki.pages.some(
-                (p) =>
-                  p.workspaceId === link.workspaceId && (p.id === link.targetId || p.slug === link.targetId),
+                (p) => p.workspaceId === link.workspaceId && (p.id ?? `pg_${p.slug}`) === link.targetId,
               ),
           );
         }

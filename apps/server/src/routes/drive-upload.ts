@@ -14,10 +14,11 @@ import { z } from "zod";
 import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import {
   addVersion,
+  assertIssueUploadScope,
   createFile,
   fileDetailFor,
   fileFor,
-  requireLockedProjectComment,
+  runWithLockedUploadScope,
   sha256Of,
   titleSchema,
   versionOf,
@@ -133,6 +134,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
           channelId: z.string().optional(),
           threadId: z.string().optional(),
           projectId: z.string().trim().min(1).max(64).optional(),
+          issueId: z.string().trim().min(1).max(64).optional(),
           note: z.string().trim().max(500).optional(),
           fileId: z.string().optional(),
           parentVersion: z.number().int().min(1).optional(),
@@ -147,6 +149,9 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
       throw new HttpError(413, "file.too_large", "File is larger than 1 GB", {
         maxBytes: MAX_RESUMABLE_BYTES,
       });
+    if (input.fileId && input.issueId) {
+      throw new HttpError(400, "invalid_request", "issueId cannot be combined with fileId");
+    }
     // Where it will land is checked now (an error before sending 1 GB) and again when completing.
     let sessionProjectId: string | null = null;
     if (input.fileId) {
@@ -163,6 +168,12 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
     } else {
       const where = await placement(deps, me, input.channelId, input.threadId, input.projectId);
       sessionProjectId = where.projectId;
+      if (input.issueId) {
+        await assertIssueUploadScope(deps.db, me.workspaceId, me$(me), input.issueId, {
+          projectId: sessionProjectId,
+          channelId: where.channelId,
+        });
+      }
     }
     const now = deps.now();
     const [open_] = await deps.db
@@ -187,34 +198,42 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
     await (await open(stagingPath(deps, id), "w")).close();
     let row: SessionRow | undefined;
     try {
-      row = await deps.db.transaction(async (tx) => {
-        if (sessionProjectId) {
-          await requireLockedProjectComment(tx, me.workspaceId, me$(me), sessionProjectId);
-        }
-        const [inserted] = await tx
-          .insert(uploadSessions)
-          .values({
-            id,
-            workspaceId: me.workspaceId,
-            userId: me.userId,
-            fileId: input.fileId ?? null,
-            parentVersion: input.parentVersion ?? null,
-            channelId: input.channelId ?? null,
-            threadId: input.threadId ?? null,
-            projectId: sessionProjectId,
-            title: input.title ?? null,
-            note: input.note ?? null,
-            fileName: input.fileName,
-            contentType: input.contentType || "application/octet-stream",
-            size: input.size,
-            sha256: input.sha256 ?? null,
-            createdAt: now,
-            updatedAt: now,
-            expiresAt: new Date(now.getTime() + SESSION_MS),
-          })
-          .returning();
-        return inserted;
-      });
+      row = await runWithLockedUploadScope(
+        deps.db,
+        me.workspaceId,
+        me$(me),
+        {
+          issueId: input.issueId ?? null,
+          projectId: sessionProjectId,
+          channelId: input.channelId ?? null,
+        },
+        async (tx) => {
+          const [inserted] = await tx
+            .insert(uploadSessions)
+            .values({
+              id,
+              workspaceId: me.workspaceId,
+              userId: me.userId,
+              fileId: input.fileId ?? null,
+              parentVersion: input.parentVersion ?? null,
+              channelId: input.channelId ?? null,
+              threadId: input.threadId ?? null,
+              projectId: sessionProjectId,
+              issueId: input.issueId ?? null,
+              title: input.title ?? null,
+              note: input.note ?? null,
+              fileName: input.fileName,
+              contentType: input.contentType || "application/octet-stream",
+              size: input.size,
+              sha256: input.sha256 ?? null,
+              createdAt: now,
+              updatedAt: now,
+              expiresAt: new Date(now.getTime() + SESSION_MS),
+            })
+            .returning();
+          return inserted;
+        },
+      );
     } catch (err) {
       await rm(stagingPath(deps, id), { force: true });
       throw err;
@@ -364,6 +383,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
           title: row.title ?? row.fileName,
           author: me$(me),
           note: row.note,
+          issueId: row.issueId ?? null,
           file,
           ...(await placement(
             deps,

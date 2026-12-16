@@ -22,7 +22,7 @@ import { createFile } from "./drive";
 import { columnsOf, issueById, seesIssue, updateIssueTx } from "./issues";
 import type { RunningServer } from "./server";
 
-const { sectors, sectorMembers, issueSessions, issueTimeline } = schema;
+const { issues, sectors, sectorMembers, issueSessions, issueTimeline } = schema;
 
 let server: RunningServer;
 let owner: Person;
@@ -197,9 +197,23 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(secretAttach.status).toBe(404);
 
-    // Create in wsProj's done status with all human fields + both files
+    // S4: attaching a channel-scoped file when creating a task outside that channel is rejected -> 400
     const wsDone = statusOf(wsProj.statuses, "done");
     const wsInProgress = statusOf(wsProj.statuses, "in_progress");
+    const crossScopeCreate = await api(
+      ana,
+      "/issues",
+      jsonInit("POST", {
+        title: "Ship v1",
+        projectId: wsProj.project.id,
+        columnId: wsDone.id,
+        fileIds: [publicFile.id, secretFile.id],
+      }),
+    );
+    expect(crossScopeCreate.status).toBe(400);
+
+    // Create in wsProj's done status with all human fields + publicFile, then seed secretFile as a
+    // historical attachment on the task to verify read-side ACL filtering in Issue.files.
     const createRes = await api(
       ana,
       "/issues",
@@ -211,7 +225,7 @@ describe("updateIssueTx and human task fields", () => {
         dueDate: "2026-12-15",
         subtaskPosition: 10,
         delegatedSectorId: activeSectorId,
-        fileIds: [publicFile.id, secretFile.id],
+        fileIds: [publicFile.id],
       }),
     );
     expect(createRes.status).toBe(201);
@@ -223,7 +237,16 @@ describe("updateIssueTx and human task fields", () => {
     expect(created.delegatedSectorId).toBe(activeSectorId);
     expect(created.completedAt).toBeTruthy();
     expect(created.archivedAt).toBeNull();
-    expect(created.files).toEqual([publicFile.id, secretFile.id]);
+    expect(created.files).toEqual([publicFile.id]);
+
+    await server.deps.db
+      .update(issues)
+      .set({ fileIds: [publicFile.id, secretFile.id] })
+      .where(eq(issues.id, created.id));
+
+    const anaRead = await api(ana, `/issues/seq/${created.number}`);
+    expect(anaRead.status).toBe(200);
+    expect((await readJson<Issue>(anaRead)).files).toEqual([publicFile.id, secretFile.id]);
 
     // Bia sees the workspace task, but secretFile is filtered out of Issue.files
     const biaRead = await api(bia, `/issues/seq/${created.number}`);

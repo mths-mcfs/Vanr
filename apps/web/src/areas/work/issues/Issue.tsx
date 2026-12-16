@@ -4,8 +4,9 @@
 // structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
 // an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
 // activity log with the comment box. The same detail opens in the board/project side-peek.
+import { useIsFetching } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
   can,
   type Issue,
@@ -13,6 +14,8 @@ import {
   type IssueColumn,
   type IssuePatch,
   type IssuePriority,
+  type ProjectMember,
+  type ProjectVisibility,
   type Sector,
 } from "@vanr/contract";
 import {
@@ -38,7 +41,7 @@ import {
 import {
   Archive,
   ArchiveRestore,
-  ArrowUp,
+  BookOpen,
   Check,
   CircleDot,
   LayoutTemplate,
@@ -52,7 +55,7 @@ import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { useDraft, useLiveSession } from "../../../session/react.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { TemplatesDialog } from "../projects/TemplatesDialog.tsx";
 import { RichText } from "../RichText.tsx";
@@ -60,7 +63,6 @@ import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
 import {
   type Actors,
-  COMMENT_MAX,
   DESCRIPTION_MAX,
   ISSUES_REFRESH_MS,
   NOBODY,
@@ -75,8 +77,11 @@ import {
   useMyId,
   useOutcome,
 } from "./shared.tsx";
+import { CommentAttachments, TaskAttachments } from "./TaskAttachments.tsx";
 import { TaskChecklists } from "./TaskChecklists.tsx";
+import { TaskCommentComposer } from "./TaskCommentComposer.tsx";
 import { type DelegationAiAccess, TaskDelegationDrawer } from "./TaskDelegationDrawer.tsx";
+import { TaskLinksPanel } from "./TaskLinksPanel.tsx";
 import { TaskTagsPicker } from "./TaskTagsPicker.tsx";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
@@ -199,8 +204,10 @@ export function IssueDetail({
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
+  const client = useVanrClient();
   const actors = useActors(workspaceId);
-  const liveSession = useLiveSession();
+  const session = useLiveSession();
+  const liveSession = session;
   const sessionLive =
     liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
   const sessionErrored =
@@ -273,21 +280,28 @@ export function IssueDetail({
   const isSectorLead =
     sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
 
-  // S1: fail closed whenever a task belongs to a project whose metadata or private membership is
-  // loading or errored — errors always take precedence over stale cached data on revalidation.
+  // S1 / S3: fail closed whenever permission-bearing queries (`getMe`, `getProject`, or private
+  // `listProjectMembers`) are loading, revalidating (`isFetching`), or errored — errors always take
+  // precedence over stale cached data on revalidation.
+  const sessionStable = session.isSuccess && !session.failed && !session.isFetching && session.me != null;
   let canEdit = false;
   let canComment = false;
   let canManageProject = false;
   let aiAccess: DelegationAiAccess = "allowed";
   let permissionsError: unknown = null;
-  if (projectId === null) {
+  if (session.failed) {
+    aiAccess = projectId !== null && currentProjectQuery.isError ? "error" : "loading";
+    permissionsError = session.error;
+  } else if (!sessionStable) {
+    aiAccess = projectId === null ? "allowed" : "loading";
+  } else if (projectId === null) {
     canEdit = true;
     canComment = true;
     aiAccess = "allowed";
   } else if (currentProjectQuery.isError) {
     aiAccess = "error";
     permissionsError = currentProjectQuery.error;
-  } else if (currentProject === null) {
+  } else if (!currentProjectQuery.isSuccess || currentProjectQuery.isFetching || currentProject === null) {
     aiAccess = "loading";
   } else if (currentProject.visibility === "private") {
     aiAccess = "private";
@@ -297,7 +311,7 @@ export function IssueDetail({
       canManageProject = true;
     } else if (privateMembers.isError) {
       permissionsError = privateMembers.error;
-    } else if (privateMembers.data !== undefined) {
+    } else if (privateMembers.isSuccess && !privateMembers.isFetching && privateMembers.data !== undefined) {
       const privateRole = privateMembers.data.find((member) => member.userId === myId)?.role ?? null;
       canEdit = privateRole === "editor" || privateRole === "manager";
       canComment = canEdit;
@@ -311,6 +325,7 @@ export function IssueDetail({
   }
 
   const retryPermissions = () => {
+    if (session.failed) session.retry();
     if (projectId !== null && currentProjectQuery.isError) void currentProjectQuery.refetch();
     if (currentProject?.visibility === "private" && !isAdmin && privateMembers.isError) {
       void privateMembers.refetch();
@@ -417,6 +432,19 @@ export function IssueDetail({
     outcome.done(t("issue.saved"));
     return updated;
   };
+
+  const patchFilesAsync = async (body: Pick<IssuePatch, "addFileIds" | "removeFileIds">): Promise<Issue> => {
+    return update.mutateAsync({ workspaceId, issueId: issue.id, body });
+  };
+
+  const issueFetching =
+    useIsFetching({
+      queryKey: queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(issue.number) }),
+    }) > 0;
+  const scopeBusy =
+    (update.isPending && update.variables?.body.projectId !== undefined) ||
+    issueFetching ||
+    (projectId !== null && (currentProjectQuery.isPending || currentProjectQuery.isFetching));
 
   const columnName = useColumnName();
   const ago = useRelativeTime();
@@ -832,6 +860,15 @@ export function IssueDetail({
         </Part>
         <TaskChecklists workspaceId={workspaceId} issue={issue} actors={actors} canEdit={canEdit} />
         <Relations workspaceId={workspaceId} issue={issue} columns={mutableColumns} canEdit={canEdit} />
+        <TaskAttachments
+          workspaceId={workspaceId}
+          issue={issue}
+          canEdit={canEdit}
+          busy={busy}
+          scopeBusy={scopeBusy}
+          onPatchFiles={patchFilesAsync}
+        />
+        <TaskLinksPanel workspaceId={workspaceId} issue={issue} canEdit={canEdit} />
         <TaskDelegationDrawer
           workspaceId={workspaceId}
           issue={issue}
@@ -844,7 +881,22 @@ export function IssueDetail({
           canEdit={canEdit}
           onPatch={(body) => patch(body)}
         />
-        <Activity workspaceId={workspaceId} issue={issue} actors={actors} canComment={canComment} />
+        <Activity
+          workspaceId={workspaceId}
+          issue={issue}
+          projectVisibility={currentProject?.visibility ?? null}
+          privateProjectMembers={
+            projectId !== null && currentProject?.visibility === "private" && !isAdmin
+              ? privateMembers.isError
+                ? null
+                : (privateMembers.data ?? null)
+              : undefined
+          }
+          actors={actors}
+          canEdit={canEdit}
+          canComment={canComment}
+          scopeBusy={scopeBusy}
+        />
         {managing && (
           <FieldsDialog
             workspaceId={workspaceId}
@@ -952,55 +1004,43 @@ function IssueDates({
 function Activity({
   workspaceId,
   issue,
+  projectVisibility,
+  privateProjectMembers,
   actors,
+  canEdit,
   canComment,
+  scopeBusy,
 }: {
   workspaceId: string;
   issue: Issue;
+  projectVisibility: ProjectVisibility | null;
+  privateProjectMembers?: readonly ProjectMember[] | null;
   actors: Actors;
+  canEdit: boolean;
   canComment: boolean;
+  scopeBusy: boolean;
 }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
-  const outcome = useOutcome();
   const me = useMyId();
   const activity = useApiQuery(
     "getIssueActivity",
     { workspaceId, issueId: issue.id },
     { refetchInterval: ISSUES_REFRESH_MS },
   );
-  const [text, setText, discard] = useDraft(`work.issue-comment.${issue.id}`);
-  const comment = useApiMutation("createIssueComment", {
-    invalidates: () => [{ method: "getIssueActivity", args: { workspaceId, issueId: issue.id } }],
-    onError: (error) => outcome.failed(error),
-  });
   const line = useActivityLine(actors);
-  const send = () => {
-    const body = text.trim();
-    if (!canComment || body === "" || comment.isPending) return;
-    comment.mutate(
-      { workspaceId, issueId: issue.id, body: { text: body } },
-      {
-        onSuccess: () => {
-          setText("");
-          discard();
-          outcome.done(t("issue.commented"));
-        },
-      },
-    );
-  };
 
   return (
     <Part label={t("issue.activity")}>
       {activity.isPending ? (
         <PartLoading />
-      ) : activity.isError && activity.data === undefined ? (
+      ) : activity.isError ? (
         <PartError
           title={t("issue.activityFailed")}
           error={activity.error}
           onRetry={() => void activity.refetch()}
         />
-      ) : activity.data.length === 0 ? (
+      ) : (activity.data?.length ?? 0) === 0 ? (
         <p className="work-issue__quiet">{t("issue.noActivity")}</p>
       ) : (
         <ol className="work-log">
@@ -1019,8 +1059,45 @@ function Activity({
                   <time dateTime={entry.createdAt}>{ago(entry.createdAt)}</time>
                 </p>
                 <div className="work-log__text">
-                  <RichText text={entry.text} />
+                  <RichText text={entry.text} highlightMentions />
                 </div>
+                {entry.pageRefs !== undefined && entry.pageRefs.length > 0 && (
+                  <ul className="work-page-refs" aria-label={t("composer.commentPageRefs")}>
+                    {entry.pageRefs.map((ref) => {
+                      const slug = ref.slug?.trim();
+                      return (
+                        <li key={ref.pageId}>
+                          {slug ? (
+                            <AppLink
+                              className="work-page-ref"
+                              route="wikiPage"
+                              params={{ workspaceId, pageId: slug }}
+                            >
+                              <BookOpen size={12} aria-hidden="true" />
+                              <span>{ref.title}</span>
+                            </AppLink>
+                          ) : (
+                            <span className="work-page-ref is-disabled">
+                              <BookOpen size={12} aria-hidden="true" />
+                              <span>{ref.title}</span>
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {entry.attachments.length > 0 && (
+                  <CommentAttachments
+                    workspaceId={workspaceId}
+                    issueId={issue.id}
+                    activityId={entry.id}
+                    fileIds={entry.attachments}
+                    canUnlink={
+                      canComment && ((entry.author.type === "person" && entry.author.id === me) || canEdit)
+                    }
+                  />
+                )}
               </li>
             ) : (
               <li key={entry.id} className="work-log__event">
@@ -1032,35 +1109,16 @@ function Activity({
           )}
         </ol>
       )}
-      <form
-        className="work-composer"
-        onSubmit={(event) => {
-          event.preventDefault();
-          send();
-        }}
-      >
-        <Textarea
-          className="work-composer__field"
-          rows={2}
-          aria-label={t("issue.comment")}
-          value={text}
-          maxLength={COMMENT_MAX}
-          placeholder={t("issue.commentPlaceholder")}
-          // What is typed while it goes out would be emptied with what went out.
-          disabled={!canComment || comment.isPending}
-          onChange={(event) => setText(event.target.value)}
-        />
-        <Button
-          className="work-composer__send"
-          variant="primary"
-          size="sm"
-          type="submit"
-          icon={<ArrowUp size={16} />}
-          aria-label={t("issue.commentSend")}
-          disabled={!canComment || text.trim() === ""}
-          loading={comment.isPending}
-        />
-      </form>
+      <TaskCommentComposer
+        key={issue.id}
+        workspaceId={workspaceId}
+        issue={issue}
+        projectVisibility={projectVisibility}
+        privateProjectMembers={privateProjectMembers}
+        actors={actors}
+        canComment={canComment}
+        scopeBusy={scopeBusy}
+      />
     </Part>
   );
 }

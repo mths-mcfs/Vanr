@@ -160,6 +160,19 @@ const wikiOfficialVersionPinning: MigrationDelta = {
   ],
 };
 
+const uploadSessionsIssueId: MigrationDelta = {
+  columns: [
+    {
+      table: "upload_sessions",
+      name: "issue_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+};
+
 /** What each migration after the initial one changes, in the order of the journal. */
 const additions: MigrationDelta[] = [
   basesRelations,
@@ -190,6 +203,7 @@ const additions: MigrationDelta[] = [
   ledgerCountersAndRunsHasUsageLines,
   searchTitleTrgmGistIdx,
   wikiOfficialVersionPinning,
+  uploadSessionsIssueId,
 ];
 
 const sections = [
@@ -1840,6 +1854,58 @@ describe("the migrations", () => {
       await pg.close();
     }
   });
+
+  test("0028 adds upload_sessions.issue_id additively, preserves existing rows as NULL, and allows rolling-upgrade inserts", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0028_")) ?? "";
+      expect(target).toStartWith("0028_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into upload_sessions (id, workspace_id, user_id, file_name, content_type, size, expires_at)
+          values ('upl_legacy', 'w1', 'u1', 'old.bin', 'application/octet-stream', 10, now() + interval '1 day');
+      `);
+      await run(target);
+      expect(
+        (await pg.query("select id, issue_id from upload_sessions where id = 'upl_legacy'")).rows,
+      ).toEqual([{ id: "upl_legacy", issue_id: null }]);
+      // Old-binary insert omitting issue_id succeeds during rolling upgrade; new-binary write stores issue_id.
+      await pg.exec(`
+        insert into upload_sessions (id, workspace_id, user_id, file_name, content_type, size, expires_at)
+          values ('upl_rolling', 'w1', 'u1', 'roll.bin', 'application/octet-stream', 10, now() + interval '1 day');
+        insert into upload_sessions (id, workspace_id, user_id, issue_id, file_name, content_type, size, expires_at)
+          values ('upl_task', 'w1', 'u1', 'iss_1', 'task.bin', 'application/octet-stream', 10, now() + interval '1 day');
+      `);
+      expect(
+        (
+          await pg.query(
+            "select id, issue_id from upload_sessions where id in ('upl_rolling', 'upl_task') order by id",
+          )
+        ).rows,
+      ).toEqual([
+        { id: "upl_rolling", issue_id: null },
+        { id: "upl_task", issue_id: "iss_1" },
+      ]);
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
 
   // The comparison has to see these drifts; each one leaves every other part of the catalog alone.
   const drifts = [
