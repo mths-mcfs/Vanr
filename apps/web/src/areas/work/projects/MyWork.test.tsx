@@ -1267,4 +1267,177 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       app.unmount();
     }
   }, 15_000);
+
+  test("S5 (Round 4): completeTask recomputes access directly from QueryClient cache on role downgrade, private detail, and viewer membership without waiting for re-render", async () => {
+    // Case 1: admin demoted to member (viewer on private project) while listProjectStatuses is held -> release immediately without waiting for UI re-render.
+    {
+      const server = newServer();
+      seedMyWorkIssues(server, "usr_jonas");
+      const overdue = server.work.issues.find((i) => i.id === "iss_mw_overdue");
+      if (overdue) {
+        overdue.projectId = "prj_roadmap";
+        overdue.columnId = "col_prj_roadmap_todo";
+      }
+      server.work.projectMembers = server.work.projectMembers.filter(
+        (m) => !(m.projectId === "prj_roadmap" && m.userId === "usr_jonas"),
+      );
+      server.work.projectMembers.push({
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_roadmap",
+        userId: "usr_jonas",
+        role: "viewer",
+        createdAt: AT,
+      });
+
+      const heldProjects = server.hold("listProjects");
+      const heldStatuses = server.hold("listProjectStatuses");
+
+      const app = await renderApp({ path: MY_WORK, signedInAs: "usr_jonas", server });
+      await screen.findByRole("heading", { level: 1, name: "My Work" });
+      const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+      await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+      await app.user.click(completeBtn);
+      await waitFor(() =>
+        expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
+      );
+
+      // Demote usr_jonas from admin -> member and settle getMe in QueryClient cache, then immediately release statuses (no waitFor render).
+      const jonasMember = server.state.members.find(
+        (m) => m.workspaceId === "workspace_birchwood" && m.userId === "usr_jonas",
+      );
+      if (!jonasMember) throw new Error("Expected usr_jonas workspace membership");
+      jonasMember.role = "member";
+      await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+      heldStatuses.release();
+
+      await waitFor(() => expect(completeBtn.getAttribute("aria-busy")).not.toBe("true"));
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+      heldProjects.release();
+      app.unmount();
+    }
+
+    // Case 3: private project editor demoted to viewer in listProjectMembers while listProjectStatuses is held -> release immediately without waiting for re-render.
+    {
+      const server = newServer();
+      seedMyWorkIssues(server, "usr_iris");
+      const overdue = server.work.issues.find((i) => i.id === "iss_mw_overdue");
+      if (overdue) {
+        overdue.projectId = "prj_roadmap";
+        overdue.columnId = "col_prj_roadmap_todo";
+      }
+      server.work.projectMembers.push({
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_roadmap",
+        userId: "usr_iris",
+        role: "editor",
+        createdAt: AT,
+      });
+
+      const baseFetch = server.fetch.bind(server);
+      const heldStatuses = server.hold("listProjectStatuses");
+      server.fetch = (jar) => {
+        const send = baseFetch(jar);
+        return async (url, init) => {
+          const response = await send(url, init);
+          const parsed = new URL(url, "http://vanr.test");
+          if (parsed.pathname.endsWith("/projects") && (init?.method ?? "GET") === "GET" && response.ok) {
+            const payload = (await response.json()) as { projects: typeof server.work.projects };
+            return Response.json({
+              projects: payload.projects.map((project) =>
+                project.id === "prj_roadmap" ? { ...project, statuses: [] } : project,
+              ),
+            });
+          }
+          return response;
+        };
+      };
+
+      const app = await renderApp({ path: MY_WORK, signedInAs: "usr_iris", server });
+      await screen.findByRole("heading", { level: 1, name: "My Work" });
+      const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+      await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+      await app.user.click(completeBtn);
+      await waitFor(() =>
+        expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
+      );
+
+      // Demote usr_iris to viewer in project_members and settle listProjectMembers in QueryClient, then release statuses immediately.
+      const irisProjectMember = server.work.projectMembers.find(
+        (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+      );
+      if (!irisProjectMember) throw new Error("Expected usr_iris project membership");
+      irisProjectMember.role = "viewer";
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listProjectMembers"),
+      });
+      heldStatuses.release();
+
+      await waitFor(() => expect(completeBtn.getAttribute("aria-busy")).not.toBe("true"));
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+      app.unmount();
+    }
+
+    // Case 2: member sees workspace project in listProjects (missing done status) -> getProject returns visibility: "private" -> aborts with 0 updateIssue calls.
+    {
+      const server = newServer();
+      seedMyWorkIssues(server, "usr_iris");
+      const cat = server.work.projects.find((p) => p.id === "prj_catalogue");
+      if (!cat) throw new Error("Expected prj_catalogue");
+      const origStatuses = server.work.projectStatuses.filter((s) => s.projectId === "prj_catalogue");
+      // Strip done status from listProjects response while getProject returns private + done status.
+      const baseFetch = server.fetch.bind(server);
+      server.fetch = (jar) => {
+        const send = baseFetch(jar);
+        return async (url, init) => {
+          const response = await send(url, init);
+          const parsed = new URL(url, "http://vanr.test");
+          if (parsed.pathname.endsWith("/projects") && (init?.method ?? "GET") === "GET" && response.ok) {
+            const payload = (await response.json()) as { projects: typeof server.work.projects };
+            return Response.json({
+              projects: payload.projects.map((project) =>
+                project.id === "prj_catalogue"
+                  ? {
+                      ...project,
+                      visibility: "workspace",
+                      statuses: origStatuses.filter((s) => s.stage !== "done"),
+                    }
+                  : project,
+              ),
+            });
+          }
+          if (
+            parsed.pathname.endsWith("/projects/prj_catalogue/statuses") &&
+            (init?.method ?? "GET") === "GET" &&
+            response.ok
+          ) {
+            return Response.json({ statuses: origStatuses.filter((s) => s.stage !== "done") });
+          }
+          if (
+            parsed.pathname.endsWith("/projects/prj_catalogue") &&
+            (init?.method ?? "GET") === "GET" &&
+            response.ok
+          ) {
+            const payload = (await response.json()) as { project: typeof cat };
+            return Response.json({
+              project: { ...payload.project, visibility: "private", statuses: origStatuses },
+            });
+          }
+          return response;
+        };
+      };
+
+      const app = await renderApp({ path: MY_WORK, signedInAs: "usr_iris", server });
+      await screen.findByRole("heading", { level: 1, name: "My Work" });
+      const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+      await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+      await app.user.click(completeBtn);
+      await waitFor(() => expect(server.calls.some((call) => call.method === "getProject")).toBe(true));
+      await waitFor(() => expect(completeBtn.getAttribute("aria-busy")).not.toBe("true"));
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+      app.unmount();
+    }
+  }, 15_000);
 });

@@ -17,12 +17,14 @@ import {
   type Issue,
   type IssuePatch,
   type IssuePriority,
+  type Me,
   type MyWorkResponse,
   type Project,
+  type ProjectMember,
 } from "@vanr/contract";
 import { Button, EmptyState, Group, Input, Screen, Select, SelectItem } from "@vanr/ui";
 import { Check } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
@@ -208,8 +210,69 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     },
     [isAdminLive, privateWriteAccess, projectsById, projectsFresh, sessionLive],
   );
-  const canEditIssueRef = useRef(canEditIssue);
-  canEditIssueRef.current = canEditIssue;
+
+  // S5: synchronous QueryClient-backed access check so async handlers never rely on a
+  // stale React render closure after awaiting status/project/column queries.
+  const canEditIssueNow = useCallback(
+    (issue: Issue, fetchedProject?: Project): boolean => {
+      const sessionState = queryClient.getQueryState<Me | null>(sessionHandle.options.queryKey);
+      if (
+        sessionState === undefined ||
+        sessionState.status !== "success" ||
+        sessionState.fetchStatus !== "idle" ||
+        sessionState.data === null ||
+        sessionState.data === undefined
+      ) {
+        return false;
+      }
+      const liveMe = sessionState.data;
+      const liveWorkspaceRole =
+        liveMe.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null;
+      const liveIsAdminNow = liveWorkspaceRole !== null && can(liveWorkspaceRole, "configure");
+      const projectId = issue.projectId ?? null;
+      if (projectId === null || liveIsAdminNow) return true;
+
+      const projectsState = queryClient.getQueryState<readonly Project[]>(
+        queryKey(client, "listProjects", { workspaceId }),
+      );
+      if (
+        projectsState === undefined ||
+        projectsState.status !== "success" ||
+        projectsState.fetchStatus !== "idle" ||
+        projectsState.data === undefined
+      ) {
+        return false;
+      }
+      const listProject = projectsState.data.find((project) => project.id === projectId);
+      if (listProject === undefined && fetchedProject === undefined) return false;
+
+      const cachedDetailState = queryClient.getQueryState<Project>(
+        queryKey(client, "getProject", { workspaceId, projectId }),
+      );
+      if (cachedDetailState?.status === "error") return false;
+
+      const isPrivateNow =
+        fetchedProject?.visibility === "private" ||
+        listProject?.visibility === "private" ||
+        cachedDetailState?.data?.visibility === "private";
+      if (!isPrivateNow) return true;
+
+      const membersState = queryClient.getQueryState<readonly ProjectMember[]>(
+        queryKey(client, "listProjectMembers", { workspaceId, projectId }),
+      );
+      if (
+        membersState === undefined ||
+        membersState.status !== "success" ||
+        membersState.fetchStatus !== "idle" ||
+        membersState.data === undefined
+      ) {
+        return false;
+      }
+      const memberRole = membersState.data.find((member) => member.userId === liveMe.user.id)?.role ?? null;
+      return memberRole === "editor" || memberRole === "manager";
+    },
+    [client, queryClient, sessionHandle.options.queryKey, workspaceId],
+  );
 
   // S5: after a denied write (403/404), revalidate session, rows, and affected project permissions immediately.
   const invalidateOnDenied = useCallback(
@@ -272,7 +335,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
 
   const patchTask = useCallback(
     async (issue: Issue, body: IssuePatch) => {
-      if (!canEditIssue(issue)) return;
+      if (!canEditIssue(issue) || !canEditIssueNow(issue)) return;
       setUpdatingIds((prev) => new Set(prev).add(issue.id));
       try {
         await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body });
@@ -291,15 +354,16 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
         });
       }
     },
-    [canEditIssue, invalidateOnDenied, outcome, t, updateIssue, workspaceId],
+    [canEditIssue, canEditIssueNow, invalidateOnDenied, outcome, t, updateIssue, workspaceId],
   );
 
   const completeTask = useCallback(
     async (issue: Issue) => {
-      if (!canEditIssue(issue) || completingIds.has(issue.id)) return;
+      if (!canEditIssue(issue) || !canEditIssueNow(issue) || completingIds.has(issue.id)) return;
       setCompletingIds((prev) => new Set(prev).add(issue.id));
       try {
         let doneColumnId: string | undefined;
+        let fetchedProject: Project | undefined;
         const projectId = issue.projectId ?? null;
         if (projectId !== null) {
           const cached = projectsById.get(projectId)?.statuses;
@@ -311,6 +375,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
           doneColumnId = sorted.find((col) => col.stage === "done")?.id;
           if (doneColumnId === undefined) {
             const detail = await client.api.getProject({ workspaceId, projectId });
+            fetchedProject = detail;
             statuses = detail.statuses ?? [];
             sorted = [...statuses].sort((a, b) => a.position - b.position);
             doneColumnId = sorted.find((col) => col.stage === "done")?.id;
@@ -327,15 +392,9 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
           outcome.failed(new Error(t("myWork.noDoneStatus")), t("myWork.noDoneStatus"));
           return;
         }
-        // S5: re-verify live session and per-project write access after awaiting status/column fetches.
-        const sessionState = queryClient.getQueryState(sessionHandle.options.queryKey);
-        const sessionStillLive =
-          sessionState !== undefined &&
-          sessionState.status === "success" &&
-          sessionState.fetchStatus === "idle" &&
-          sessionState.data !== null &&
-          sessionState.data !== undefined;
-        if (!sessionStillLive || !canEditIssueRef.current(issue)) {
+        // S5: re-verify live session, project visibility, and private membership directly from
+        // QueryClient state before firing the mutation (even before React re-renders).
+        if (!canEditIssueNow(issue, fetchedProject)) {
           return;
         }
         await updateIssue.mutateAsync({
@@ -359,14 +418,13 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     },
     [
       canEditIssue,
+      canEditIssueNow,
       client.api,
       completingIds,
       globalColumnsQuery.data,
       invalidateOnDenied,
       outcome,
       projectsById,
-      queryClient,
-      sessionHandle,
       t,
       updateIssue,
       workspaceId,
