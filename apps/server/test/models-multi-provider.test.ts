@@ -142,9 +142,11 @@ const clientOf = (who: Person): Api =>
     fetch: (url, init) => who.browser.fetch(url, init),
   }).api;
 
+type NativeCredentialProvider = Exclude<CredentialProvider, "custom">;
+
 let n = 0;
-/** The model an agent of each provider's key starts on. */
-const KEY_DEFAULT: Record<CredentialProvider, string> = {
+/** The model an agent of each native provider's key starts on. */
+const KEY_DEFAULT: Record<NativeCredentialProvider, string> = {
   anthropic: "claude-haiku-5-5",
   openai: "gpt-6-luna",
   google: "gemini-3.8-flash",
@@ -161,7 +163,7 @@ async function team() {
   const ana = await signedIn(server, "Ana", `ana${++n}@providers.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
   const client = clientOf(ana);
-  const key = (provider: CredentialProvider, apiKey = `sk-workspace-${provider}`) =>
+  const key = (provider: NativeCredentialProvider, apiKey = `sk-workspace-${provider}`) =>
     client.createCredential({ workspaceId, body: { label: provider, provider, apiKey } });
   const post = async (body: string) => {
     const message = await client.createChannelMessage({
@@ -182,7 +184,8 @@ async function team() {
     const provider = more.credentialId
       ? (await client.listCredentials({ workspaceId })).find((c) => c.id === more.credentialId)?.provider
       : undefined;
-    const model = more.model ?? (provider ? KEY_DEFAULT[provider] : "claude-haiku-5-5");
+    const model =
+      more.model ?? (provider && provider !== "custom" ? KEY_DEFAULT[provider] : "claude-haiku-5-5");
     const body = { name, model, credentialId: more.credentialId ?? null };
     const agent = await client.updateAgent({ workspaceId, agentId, body });
     await client.setAgentChannels({

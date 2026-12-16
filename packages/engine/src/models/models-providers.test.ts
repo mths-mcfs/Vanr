@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystem
 import { CREDENTIAL_PROVIDERS } from "@vanr/contract";
 import { costUsd } from "../usage";
 import { callCostUsd, contextWindowOf, findModel, MODELS, utilityModel } from "./catalog";
-import { type PiProviderKind, piProvider } from "./pi-provider";
+import { customProvider, type PiProviderKind, piProvider } from "./pi-provider";
 import { PRICE_LIST, PRICES } from "./prices";
 import { ModelError, type ModelEvent, type ModelRequest } from "./types";
 
@@ -440,4 +440,57 @@ describe("piProvider wire behavior for the 6 new providers", () => {
       }
     });
   }
+});
+
+describe("customProvider wire behavior", () => {
+  test("omits Authorization header when apiKey is empty and exposes credential utility model, window, and priceBook", async () => {
+    answers = [() => sse(completionsText("hello local"))];
+    const provider = customProvider({
+      baseUrl: `${api.url.origin}/v1///`,
+      apiKey: "",
+      models: [
+        { id: "llama3.2", label: "Llama 3.2", contextWindow: 8192 },
+        { id: "qwen2.5", inputPricePerMillion: 2, outputPricePerMillion: 6 },
+      ],
+    });
+    expect(provider.kind).toBe("custom");
+    expect(provider.utilityModel?.("claude-haiku-5-5")).toBe("llama3.2");
+    expect(provider.contextWindowOf?.("llama3.2")).toBe(8192);
+    expect(provider.contextWindowOf?.("qwen2.5")).toBe(128_000);
+    expect(provider.priceBook?.at("llama3.2", new Date())).toMatchObject({
+      input: 0,
+      output: 0,
+      version: "llama3.2@custom",
+    });
+
+    const events: ModelEvent[] = [];
+    for await (const e of provider.stream(request("llama3.2"))) events.push(e);
+    const turn = events.at(-1);
+    expect(turn?.type).toBe("turn");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.path).toBe("/v1/chat/completions");
+    expect(sent[0]?.headers.authorization).toBeUndefined();
+    expect(sent[0]?.body.model).toBe("llama3.2");
+  });
+
+  test("sends Bearer Authorization when apiKey is set and rejects undeclared models", async () => {
+    answers = [() => sse(completionsText("hello gateway"))];
+    const provider = customProvider({
+      baseUrl: `${api.url.origin}/v1`,
+      apiKey: "  gw-token-123  ",
+      models: [{ id: "my-model" }],
+    });
+    const events: ModelEvent[] = [];
+    for await (const e of provider.stream(request("my-model"))) events.push(e);
+    expect(events.at(-1)?.type).toBe("turn");
+    expect(sent[0]?.headers.authorization).toBe("Bearer gw-token-123");
+
+    const err = await (async () => {
+      for await (const _ of provider.stream(request("undeclared"))) {
+        // unreachable
+      }
+    })().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ModelError);
+    expect((err as ModelError).code).toBe("bad_request");
+  });
 });

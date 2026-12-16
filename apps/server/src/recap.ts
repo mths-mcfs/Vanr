@@ -6,7 +6,7 @@
 // The cost goes into the ledger as `recap`, on the workspace's month budget, with a cap per person.
 import type { ActorRef, Recap, RecapPoint, RecapSource } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { utilityModel } from "@vanr/engine/models/catalog";
+import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { emptyUsage, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
@@ -171,7 +171,7 @@ export async function recapConversation(
       reason: lookup.error,
     });
   const provider = lookup;
-  const model = utilityModel(provider.kind, RECAP_MODEL);
+  const model = utilityModelFor(provider, RECAP_MODEL);
 
   const list = rows
     .map(

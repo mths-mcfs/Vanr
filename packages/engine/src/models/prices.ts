@@ -8,6 +8,7 @@
 // Non-Anthropic models are priced by the list bundled in `@pydantic/genai-prices` when present, or by dated rows
 // in `PRICE_TABLE` above. A model in neither has no price, and a call on it is refused (usage.ts).
 import { calcPrice, type ModelPrice } from "@pydantic/genai-prices";
+import type { CustomModelSpec } from "@vanr/contract";
 import { type DatedPrice, datedPriceBook, type Price, type PriceBook, type TokenPrice } from "../usage";
 
 const tokens = (input: number, output: number, cacheRead: number): TokenPrice => ({
@@ -121,3 +122,28 @@ export const PRICES: PriceBook = {
     return null;
   },
 };
+
+/**
+ * Credential-scoped price book for a custom OpenAI-compatible provider.
+ * Uses only the credential's declared rates (defaulting to $0), never falling back to catalog prices.
+ */
+export function customPriceBook(models: readonly CustomModelSpec[]): PriceBook {
+  const byId = new Map<string, Price>();
+  for (const m of models) {
+    const input = m.inputPricePerMillion ?? 0;
+    const output = m.outputPricePerMillion ?? 0;
+    byId.set(m.id, {
+      input,
+      output,
+      cacheRead: input,
+      cacheWrite5m: input,
+      cacheWrite1h: input,
+      version: `${m.id}@custom`,
+    });
+  }
+  return {
+    at(model) {
+      return byId.get(model) ?? null;
+    },
+  };
+}

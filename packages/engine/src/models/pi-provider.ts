@@ -25,10 +25,10 @@ import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { CredentialProvider } from "@vanr/contract";
+import type { CredentialProvider, CustomModelSpec } from "@vanr/contract";
 import { z } from "zod";
-import { findModel } from "./catalog";
-import { PRICES } from "./prices";
+import { DEFAULT_CONTEXT_WINDOW, findModel } from "./catalog";
+import { customPriceBook, PRICES } from "./prices";
 import {
   type ModelContent,
   ModelError,
@@ -42,7 +42,17 @@ import {
   type Usage,
 } from "./types";
 
-export type PiProviderKind = Exclude<CredentialProvider, "anthropic">;
+export type PiProviderKind = Exclude<CredentialProvider, "anthropic" | "custom">;
+
+/** Local non-secret sentinel passed to pi-ai when a custom provider has no API key (e.g. Ollama). */
+export const CUSTOM_NO_KEY_SENTINEL = "vanr-custom-no-key";
+
+export interface CustomProviderOptions {
+  baseUrl: string;
+  apiKey?: string;
+  models: readonly CustomModelSpec[];
+  fetch?: typeof fetch;
+}
 
 const INCEPTION_BASE_URL = "https://api.inceptionlabs.ai/v1";
 
@@ -322,6 +332,118 @@ export function piProvider(
         else if (event.type === "error") {
           const { errorMessage, usage } = event.error;
           throw new ModelError(errorCode(status), errorMessage ?? `The ${kind} call failed`, usageOf(usage));
+        }
+      }
+    },
+  };
+}
+
+/** Custom OpenAI-compatible provider (Ollama, LM Studio, vLLM, gateways). Allows an empty API key. */
+export function customProvider(opts: CustomProviderOptions): ModelProvider {
+  const baseUrl = opts.baseUrl.trim().replace(/\/+$/, "");
+  if (!baseUrl) throw new ModelError("bad_request", "The custom credential has no base URL");
+  if (opts.models.length === 0) throw new ModelError("bad_request", "The custom credential has no models");
+  const key = (opts.apiKey ?? "").trim();
+  const transport = opts.fetch ?? fetch;
+  const api = openAICompletionsApi();
+  const priceBook = customPriceBook(opts.models);
+  const firstModelId = opts.models[0]?.id ?? "";
+  const windows = new Map<string, number>();
+  const piModels = new Map<string, Model<"openai-completions">>();
+  for (const spec of opts.models) {
+    const inputPrice = spec.inputPricePerMillion ?? 0;
+    const outputPrice = spec.outputPricePerMillion ?? 0;
+    const contextWindow = spec.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    windows.set(spec.id, contextWindow);
+    piModels.set(spec.id, {
+      id: spec.id,
+      name: spec.label?.trim() || spec.id,
+      api: "openai-completions",
+      provider: "custom",
+      baseUrl,
+      reasoning: false,
+      input: ["text"],
+      cost: { input: inputPrice, output: outputPrice, cacheRead: inputPrice, cacheWrite: inputPrice },
+      contextWindow,
+      maxTokens: Math.min(32_768, contextWindow),
+      compat: {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        maxTokensField: "max_tokens",
+        supportsStrictMode: false,
+      },
+    });
+  }
+  return {
+    kind: "custom",
+    priceBook,
+    utilityModel: () => firstModelId,
+    contextWindowOf: (modelId) => windows.get(modelId) ?? DEFAULT_CONTEXT_WINDOW,
+    async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
+      const model = piModels.get(req.model);
+      if (!model)
+        throw new ModelError("bad_request", `The model ${req.model} does not run on a custom credential`);
+      const common = req.tools.filter((t) => !t.builtin);
+      let status: number | null = null;
+      let blockedMessage: string | null = null;
+      const send = async (url: string | URL | Request, init?: RequestInit) => {
+        status = null;
+        const headers = new Headers({ accept: "*/*", "content-type": "application/json" });
+        if (key) headers.set("authorization", `Bearer ${key}`);
+        try {
+          const res = await transport(url, { ...init, headers });
+          status = res.status;
+          return res;
+        } catch (err) {
+          if (
+            err &&
+            typeof err === "object" &&
+            "status" in err &&
+            (err as { status: unknown }).status === 400
+          ) {
+            status = 400;
+            blockedMessage = err instanceof Error ? err.message : String(err);
+            return Response.json(
+              { error: { message: blockedMessage } },
+              { status: 400, headers: { "x-should-retry": "false" } },
+            );
+          }
+          throw err;
+        }
+      };
+      const events = api.streamSimple(
+        model,
+        normalizeContext({
+          systemPrompt: req.system,
+          messages: messagesOf(req.messages),
+          tools: common.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.inputSchema,
+          })),
+        }),
+        {
+          // pi-ai rejects an empty apiKey before calling fetch; the sentinel is stripped by `send` above.
+          apiKey: key || CUSTOM_NO_KEY_SENTINEL,
+          fetch: send as typeof fetch,
+          signal: req.signal,
+          maxTokens: req.maxTokens,
+          maxRetries: req.retries ?? RETRIES,
+          reasoning: "low",
+          cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
+        },
+      );
+      for await (const event of events) {
+        if (event.type === "text_delta") yield { type: "text", text: event.delta };
+        else if (event.type === "thinking_start") yield { type: "thinking" };
+        else if (event.type === "done") yield turnOf(event.message);
+        else if (event.type === "error") {
+          const { errorMessage, usage } = event.error;
+          throw new ModelError(
+            errorCode(status),
+            blockedMessage ?? errorMessage ?? "The custom call failed",
+            usageOf(usage),
+          );
         }
       }
     },

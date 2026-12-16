@@ -162,10 +162,11 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
-/** The function a client exposes for an endpoint; the arguments are optional when the endpoint takes none. */
-export type Caller<E> = keyof CallArgs<E> extends never
-  ? (args?: CallArgs<E>, options?: CallOptions) => Promise<CallResult<E>>
-  : (args: CallArgs<E>, options?: CallOptions) => Promise<CallResult<E>>;
+/** The function a client exposes for an endpoint; the arguments are optional when none are required. */
+export type Caller<E> =
+  Empty extends CallArgs<E>
+    ? (args?: CallArgs<E>, options?: CallOptions) => Promise<CallResult<E>>
+    : (args: CallArgs<E>, options?: CallOptions) => Promise<CallResult<E>>;
 
 /** Path parameter names in order (`["workspaceId", "channelId"]`). */
 export function pathParamNames(path: string): string[] {

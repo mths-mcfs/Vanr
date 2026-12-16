@@ -111,13 +111,15 @@ export interface CompactResult {
 /** Computes the token budget available for conversation history given model, system prompt, tools, and output cap. */
 export async function computeHistoryBudget(input: {
   model: string;
+  /** Optional context window override (e.g. from a custom credential's model spec); falls back to static catalog. */
+  contextWindow?: number;
   maxOutputTokens: number;
   system: string;
   tools: readonly ToolSpec[];
   tokenCounter?: TokenCounter;
 }): Promise<number> {
   const count = input.tokenCounter ?? estimateTokens;
-  const windowTokens = contextWindowOf(input.model);
+  const windowTokens = input.contextWindow ?? contextWindowOf(input.model);
   const usable = Math.floor(windowTokens * CONTEXT_UTILIZATION);
   const overhead =
     (await count(input.system)) + (input.tools.length > 0 ? await count(JSON.stringify(input.tools)) : 0);

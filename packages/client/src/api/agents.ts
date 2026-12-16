@@ -108,7 +108,14 @@ export const agents = {
     limit?: number;
   }>(),
 
-  listModels: e("GET", "/api/v1/models", s.object({ models: s.array(C.Model), defaultModel: s.string })),
+  listModels: e(
+    "GET",
+    "/api/v1/models",
+    s.object({ models: s.array(C.Model), defaultModel: s.string }),
+  ).query<{
+    workspaceId?: string;
+    credentialId?: string;
+  }>(),
   listCredentials: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/credentials",
@@ -117,7 +124,9 @@ export const agents = {
   createCredential: e("POST", "/api/v1/workspaces/:workspaceId/credentials", C.Credential).body<{
     label: string;
     provider: T.Credential["provider"];
-    apiKey: string;
+    apiKey?: string;
+    baseUrl?: string;
+    customModels?: T.CustomModelSpec[];
     /** The provider-side account and project the key is scoped to, when the provider has them. */
     providerAccount?: string;
     providerProject?: string;
@@ -126,7 +135,11 @@ export const agents = {
     "POST",
     "/api/v1/workspaces/:workspaceId/credentials/:credentialId/rotate",
     C.Credential,
-  ).body<{ apiKey: string }>(),
+  ).body<{
+    apiKey?: string;
+    baseUrl?: string;
+    customModels?: T.CustomModelSpec[];
+  }>(),
   deleteCredential: e("DELETE", "/api/v1/workspaces/:workspaceId/credentials/:credentialId", NOTHING).query<{
     /** Also deletes what was stored with the key instead of only revoking it. */
     purge?: boolean;
