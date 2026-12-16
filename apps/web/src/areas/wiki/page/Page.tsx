@@ -53,7 +53,7 @@ import type { CommentHighlights } from "../editor/comments-plugin.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
-import { createWikiFileUploader } from "../editor/upload.ts";
+import { createWikiFileUploader, type WikiUploadAccess } from "../editor/upload.ts";
 import {
   consumeNewlyCreated,
   linkResolver,
@@ -158,6 +158,17 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const toast = useToast();
   const { api } = useVanrClient();
   const uploadInlineFile = useMemo(() => createWikiFileUploader(api), [api]);
+  const resolveUploadAccess = useCallback(
+    async (signal?: AbortSignal): Promise<WikiUploadAccess> => {
+      const fresh = await api.getWikiPage(
+        { workspaceId, pageId: slug },
+        signal !== undefined ? { signal } : undefined,
+      );
+      if (!fresh.editable) throw new Error("upload.readOnly");
+      return fresh.access;
+    },
+    [api, slug, workspaceId],
+  );
   const { role, userId } = useRole(workspaceId);
   const refresh = useWikiRefresh(workspaceId);
   const page = useApiQuery("getWikiPage", { workspaceId, pageId: slug }, { refetchOnMount: "always" });
@@ -351,6 +362,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
+        // Synchronously revoke write/upload permission before React flushes setReadOnly(true).
+        editor.current?.revokeWrite();
         setConflict(null);
         setDeleting(false);
         setConfirmingDirectEdits(false);
@@ -1427,6 +1440,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     pageId={slug}
                     access={p.access}
                     onUploadFile={uploadInlineFile}
+                    onResolveAccess={resolveUploadAccess}
                     renderChange={(change, edited) => (
                       <ProposedChangeCard
                         workspaceId={workspaceId}

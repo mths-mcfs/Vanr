@@ -312,6 +312,9 @@ export default {
   "upload.tooLarge": "Os arquivos precisam ter até 50 MB.",
   "upload.invalidImage": "Escolha uma imagem PNG, JPEG, WebP, GIF ou AVIF.",
   "upload.failed": "Não foi possível enviar o arquivo.",
+  "upload.failedFiles": "Não foi possível enviar {files}: {reason}",
+  "upload.scopeChanged": "O acesso da página mudou durante o envio. Não enviados: {files}.",
+  "upload.accessCheckFailed": "Não foi possível confirmar o acesso da página, então nada foi enviado.",
   "upload.dismiss": "Fechar",
   "upload.privateTitle": "Enviar para o Drive do espaço?",
   "upload.privateBody":

@@ -303,6 +303,9 @@ export default {
   "upload.tooLarge": "Files must be 50 MB or smaller.",
   "upload.invalidImage": "Pick a PNG, JPEG, WebP, GIF, or AVIF image.",
   "upload.failed": "The file could not be uploaded.",
+  "upload.failedFiles": "Could not upload {files}: {reason}",
+  "upload.scopeChanged": "Page access changed while uploading. Not uploaded: {files}.",
+  "upload.accessCheckFailed": "Could not verify page access, so nothing was uploaded.",
   "upload.dismiss": "Dismiss",
   "upload.privateTitle": "Upload to workspace Drive?",
   "upload.privateBody":

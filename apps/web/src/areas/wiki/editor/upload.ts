@@ -1,12 +1,19 @@
 // Inline image and attachment upload helpers for the wiki editor: ACL scope resolution,
-// client-side validation, canonical fileId blob URLs, ProseMirror insertion (preserving
-// schema v2 and Markdown round-trip), and the drop/paste plugin.
+// client-side validation, canonical fileId blob URLs, tracked ProseMirror insertion anchors
+// (surviving remote Yjs edits without corrupting selections or Markdown round-trip), and the
+// drop/paste plugin.
 
-import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
+import { type EditorState, Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { type Api, endpoints } from "@vanr/client";
 import type { FileDetail, WikiAccess } from "@vanr/contract";
+import {
+  absolutePositionToRelativePosition,
+  relativePositionToAbsolutePosition,
+  ySyncPluginKey,
+} from "y-prosemirror";
+import * as Y from "yjs";
 
 /** Matches the server's multipart upload cap (`POST /files/files`). */
 export const MAX_INLINE_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -68,7 +75,7 @@ export type UploadedInlineAsset = {
 export type UploadDropRequest = {
   files: readonly File[];
   mode: UploadMode;
-  pos?: number;
+  anchorId?: string;
 };
 
 /** Resolves upload ACL scope from `page.access`: channel pages inherit `channelId`, private pages require confirmation. */
@@ -80,6 +87,12 @@ export function resolveUploadScope(access: WikiUploadAccess): UploadAclScope {
     return { kind: "private", requiresPrivateConfirm: true };
   }
   return { kind: "workspace", requiresPrivateConfirm: false };
+}
+
+/** Canonical comparable key for a page's upload ACL scope. */
+export function uploadAccessKey(access: WikiUploadAccess): string {
+  const scope = resolveUploadScope(access);
+  return scope.kind === "channel" ? `channel:${scope.channelId}` : scope.kind;
 }
 
 /** Builds the canonical stable blob URL by `fileId`, matching `CoverPicker.tsx` and the Drive blob route. */
@@ -152,9 +165,10 @@ export function sanitizeInlineLabel(name: string, fallback: string): string {
 }
 
 /**
- * Classifies a completed Drive upload using the server-sniffed `detectedType` (never trusting
- * client-declared MIME alone when the server sniffed bytes). Returns `null` when `/image`
- * uploaded a non-image payload.
+ * Classifies a completed Drive upload strictly from the server-sniffed `detectedType`.
+ * Never falls back to browser MIME when `detectedType` is `null` or unsupported: `/image`
+ * rejects non-image or unrecognized bytes (`null`), while `auto`/drop/paste downgrades them
+ * to a safe attachment link instead of persisting a broken `![...]` image tag.
  */
 export function resolveUploadedAsset(
   workspaceId: string,
@@ -166,10 +180,7 @@ export function resolveUploadedAsset(
     uploaded.content.kind === "file" && typeof uploaded.content.detectedType === "string"
       ? uploaded.content.detectedType.trim().toLowerCase()
       : null;
-  const serverSaysImage =
-    detectedMime !== null && detectedMime !== ""
-      ? INLINE_IMAGE_MIME_TYPES.has(detectedMime)
-      : isSupportedImageFile(originalFile);
+  const serverSaysImage = detectedMime !== null && INLINE_IMAGE_MIME_TYPES.has(detectedMime);
 
   if (mode === "image" && !serverSaysImage) return null;
 
@@ -224,16 +235,112 @@ export function isFileDragEvent(dataTransfer: DataTransfer | null): boolean {
   return false;
 }
 
+type TrackedUploadAnchor = {
+  pos: number;
+  yRel: Y.RelativePosition | null;
+};
+
+type UploadAnchorMeta =
+  | { type: "register"; id: string; anchor: TrackedUploadAnchor }
+  | { type: "release"; id: string }
+  | { type: "clear" };
+
+const uploadPluginKey = new PluginKey<ReadonlyMap<string, TrackedUploadAnchor>>("wiki-inline-upload");
+
+let anchorSequence = 0;
+
+function normalizeAnchorPos(state: EditorState, rawPos: number): number {
+  const clamped = Math.max(0, Math.min(state.doc.content.size, rawPos));
+  const $pos = state.doc.resolve(clamped);
+  if ($pos.depth === 0) return TextSelection.near($pos, 1).from;
+  return clamped;
+}
+
+function captureYRelativePosition(state: EditorState, pos: number): Y.RelativePosition | null {
+  const sync = ySyncPluginKey.getState(state);
+  if (!sync?.binding) return null;
+  try {
+    return absolutePositionToRelativePosition(pos, sync.type, sync.binding.mapping) as Y.RelativePosition;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether any Yjs ancestor type of a decoded relative position was deleted from the document fragment. */
+function isYRelativePositionAlive(doc: Y.Doc, root: Y.XmlFragment, relPos: Y.RelativePosition): boolean {
+  const decoded = Y.createAbsolutePositionFromRelativePosition(relPos, doc);
+  if (decoded === null) return false;
+  let current: Y.AbstractType<unknown> | null = decoded.type;
+  while (current !== null && current !== root) {
+    if (current._item === null || current._item.deleted) return false;
+    current = current.parent as Y.AbstractType<unknown> | null;
+  }
+  return current === root;
+}
+
+/**
+ * Registers a tracked ProseMirror/Yjs insertion anchor that maps across local and remote Yjs
+ * transactions (and disappears if its surrounding span/block is deleted). Uses a meta-only
+ * transaction (`docChanged === false`), producing zero Yjs updates.
+ */
+export function registerUploadAnchor(view: EditorView, pos: number, existingId?: string): string {
+  const id = existingId ?? `wiki-upload-anchor-${++anchorSequence}`;
+  const normalized = normalizeAnchorPos(view.state, pos);
+  const yRel = captureYRelativePosition(view.state, normalized);
+  view.dispatch(
+    view.state.tr.setMeta(uploadPluginKey, {
+      type: "register",
+      id,
+      anchor: { pos: normalized, yRel },
+    } satisfies UploadAnchorMeta),
+  );
+  return id;
+}
+
+/** Resolves a tracked insertion anchor's current position, or `null` if removed/invalidated. */
+export function resolveUploadAnchor(state: EditorState, id: string): number | null {
+  const entry = uploadPluginKey.getState(state)?.get(id);
+  if (entry === undefined) return null;
+  if (entry.yRel !== null) {
+    const sync = ySyncPluginKey.getState(state);
+    if (!sync?.binding) return null;
+    if (!isYRelativePositionAlive(sync.doc, sync.type, entry.yRel)) return null;
+    const abs = relativePositionToAbsolutePosition(sync.doc, sync.type, entry.yRel, sync.binding.mapping);
+    if (abs === null || abs < 0 || abs > state.doc.content.size) return null;
+    return abs;
+  }
+  return entry.pos;
+}
+
+/** Releases a tracked insertion anchor with a meta-only transaction (zero Yjs updates). */
+export function releaseUploadAnchor(view: EditorView, id: string): void {
+  if (uploadPluginKey.getState(view.state)?.has(id) !== true) return;
+  view.dispatch(view.state.tr.setMeta(uploadPluginKey, { type: "release", id } satisfies UploadAnchorMeta));
+}
+
+/** Clears all tracked insertion anchors with a meta-only transaction (zero Yjs updates). */
+export function clearUploadAnchors(view: EditorView): void {
+  if ((uploadPluginKey.getState(view.state)?.size ?? 0) === 0) return;
+  view.dispatch(view.state.tr.setMeta(uploadPluginKey, { type: "clear" } satisfies UploadAnchorMeta));
+}
+
+export type InsertUploadTarget = {
+  /** Tracked anchor registered via `registerUploadAnchor`; returns `false` if deleted/invalidated. */
+  anchorId?: string;
+  /** Explicit fallback position (never replaces a selection). */
+  pos?: number;
+};
+
 /**
  * Inserts uploaded images (standard CommonMark `image` node) and attachments (standard CommonMark
- * `link` mark) into ProseMirror without mutating schema v2 or breaking Markdown round-trip.
- * When the target position is inside a code block or toggle summary that disallows images/links,
- * inserts a new paragraph immediately after the enclosing block.
+ * `link` mark) at a point without ever replacing a later selection, mutating schema v2, or
+ * breaking Markdown round-trip. When the target position sits inside a code block or toggle
+ * summary that disallows images/links, inserts a new paragraph right after the enclosing block.
  */
 export function insertUploadedAssets(
   view: EditorView,
   assets: readonly UploadedInlineAsset[],
-  preferredPos?: number,
+  target?: InsertUploadTarget | number,
 ): boolean {
   if (!view.editable || assets.length === 0) return false;
   const { schema } = view.state;
@@ -242,9 +349,39 @@ export function insertUploadedAssets(
   const linkMarkType = schema.marks.link;
   if (imageType === undefined || paragraphType === undefined || linkMarkType === undefined) return false;
 
+  const opts: InsertUploadTarget = typeof target === "number" ? { pos: target } : (target ?? {});
+  let insertPos: number;
+  if (opts.anchorId !== undefined) {
+    const resolved = resolveUploadAnchor(view.state, opts.anchorId);
+    if (resolved === null) return false;
+    insertPos = normalizeAnchorPos(view.state, resolved);
+  } else if (opts.pos !== undefined && Number.isFinite(opts.pos)) {
+    insertPos = normalizeAnchorPos(view.state, opts.pos);
+  } else {
+    insertPos = normalizeAnchorPos(view.state, view.state.selection.from);
+  }
+
+  const $pos = view.state.doc.resolve(insertPos);
+  const canInsertInline =
+    $pos.parent.isTextblock &&
+    $pos.parent.type.spec.code !== true &&
+    assets.every((asset) =>
+      asset.kind === "image"
+        ? $pos.parent.canReplaceWith($pos.index(), $pos.index(), imageType)
+        : $pos.parent.type.allowsMarkType(linkMarkType),
+    );
+
+  // Separate consecutive uploaded assets (such as sequential inserts in a multi-file batch) with
+  // a single space only when immediately preceded by an inline image or link inside the paragraph.
+  const prevNode = canInsertInline ? $pos.nodeBefore : null;
+  const needsLeadingSpace =
+    prevNode !== null &&
+    (prevNode.type.name === "image" ||
+      (prevNode.isText && prevNode.marks.some((mark) => mark.type === linkMarkType)));
+
   const nodes = assets.flatMap((asset, index) => {
     const out = [];
-    if (index > 0) out.push(schema.text(" "));
+    if (index > 0 || (index === 0 && needsLeadingSpace)) out.push(schema.text(" "));
     if (asset.kind === "image") {
       out.push(imageType.create({ src: asset.url, alt: asset.label, title: "" }));
     } else {
@@ -254,54 +391,43 @@ export function insertUploadedAssets(
   });
   if (nodes.length === 0) return false;
 
-  const docSize = view.state.doc.content.size;
-  const hasPreferred = preferredPos !== undefined && Number.isFinite(preferredPos);
-  let from = hasPreferred ? Math.max(0, Math.min(docSize, preferredPos)) : view.state.selection.from;
-  let to = hasPreferred ? from : view.state.selection.to;
-  if (hasPreferred && view.state.doc.resolve(from).depth === 0) {
-    from = TextSelection.near(view.state.doc.resolve(from), 1).from;
-    to = from;
-  }
-  const $from = view.state.doc.resolve(from);
-
-  const canInsertInline =
-    $from.parent.isTextblock &&
-    $from.parent.type.spec.code !== true &&
-    assets.every((asset) =>
-      asset.kind === "image"
-        ? $from.parent.canReplaceWith($from.index(), $from.index(), imageType)
-        : $from.parent.type.allowsMarkType(linkMarkType),
-    );
-
+  const selectionWasAtInsertPoint = view.state.selection.empty && view.state.selection.from === insertPos;
   const tr = view.state.tr;
+  let nextAnchorPos: number;
   if (canInsertInline) {
-    tr.replaceWith(from, to, nodes);
-    const afterPos = tr.mapping.map(to, 1);
-    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(afterPos, tr.doc.content.size)), -1));
-    tr.setStoredMarks([]);
+    tr.insert(insertPos, nodes);
+    nextAnchorPos = Math.min(tr.mapping.map(insertPos, 1), tr.doc.content.size);
+    if (selectionWasAtInsertPoint) {
+      tr.setSelection(TextSelection.near(tr.doc.resolve(nextAnchorPos), -1));
+      tr.setStoredMarks([]);
+    }
   } else {
-    // Insert a paragraph right after the nearest ancestor block whose parent accepts a paragraph.
-    let insertAt = tr.doc.content.size;
-    for (let depth = $from.depth; depth >= 1; depth--) {
-      const parent = $from.node(depth - 1);
-      const indexAfter = $from.index(depth - 1) + 1;
+    let blockInsertAt = tr.doc.content.size;
+    for (let depth = $pos.depth; depth >= 1; depth--) {
+      const parent = $pos.node(depth - 1);
+      const indexAfter = $pos.index(depth - 1) + 1;
       if (parent.canReplaceWith(indexAfter, indexAfter, paragraphType)) {
-        insertAt = $from.after(depth);
+        blockInsertAt = $pos.after(depth);
         break;
       }
     }
     const para = paragraphType.create(null, nodes);
-    tr.insert(insertAt, para);
-    const caret = Math.min(insertAt + para.nodeSize - 1, tr.doc.content.size);
-    tr.setSelection(TextSelection.near(tr.doc.resolve(caret), -1));
-    tr.setStoredMarks([]);
+    tr.insert(blockInsertAt, para);
+    nextAnchorPos = Math.min(blockInsertAt + para.nodeSize - 1, tr.doc.content.size);
+    if (selectionWasAtInsertPoint) {
+      tr.setSelection(TextSelection.near(tr.doc.resolve(nextAnchorPos), -1));
+      tr.setStoredMarks([]);
+    }
   }
 
   view.dispatch(tr);
+  // Advance the tracked anchor (including its Y.RelativePosition) right after the inserted asset
+  // so subsequent files in a multi-file batch land immediately after it.
+  if (opts.anchorId !== undefined) {
+    registerUploadAnchor(view, nextAnchorPos, opts.anchorId);
+  }
   return true;
 }
-
-const uploadPluginKey = new PluginKey("wiki-inline-upload");
 
 export type UploadPluginCallbacks = {
   canUpload: () => boolean;
@@ -310,14 +436,53 @@ export type UploadPluginCallbacks = {
 };
 
 /**
- * ProseMirror plugin that intercepts file drop and file paste only when real files are present,
- * leaving native ProseMirror/BlockProvider block dragging and plain text/Markdown/HTML paste untouched.
+ * ProseMirror plugin that tracks pending upload insertion anchors across local/remote transactions
+ * and intercepts file drop and file paste only when real files are present, leaving native
+ * ProseMirror/BlockProvider block dragging and plain text/Markdown/HTML paste untouched.
  */
 export const inlineUploadPlugin = (callbacks: UploadPluginCallbacks) =>
   $prose(
     () =>
-      new Plugin({
+      new Plugin<ReadonlyMap<string, TrackedUploadAnchor>>({
         key: uploadPluginKey,
+        state: {
+          init: () => new Map<string, TrackedUploadAnchor>(),
+          apply(tr, prev) {
+            let next: Map<string, TrackedUploadAnchor> | null = null;
+            if (tr.docChanged && prev.size > 0) {
+              next = new Map<string, TrackedUploadAnchor>();
+              const maxPos = tr.doc.content.size;
+              for (const [id, entry] of prev) {
+                if (entry.yRel !== null) {
+                  // Yjs relative positions resolve directly against the live Y.Doc on insertion.
+                  next.set(id, entry);
+                  continue;
+                }
+                const mapped = tr.mapping.mapResult(entry.pos, 1);
+                if (mapped.deletedAcross) continue;
+                next.set(id, { pos: Math.max(0, Math.min(maxPos, mapped.pos)), yRel: null });
+              }
+            }
+            const meta = tr.getMeta(uploadPluginKey) as UploadAnchorMeta | undefined;
+            if (meta !== undefined) {
+              if (meta.type === "clear") return new Map<string, TrackedUploadAnchor>();
+              if (meta.type === "register") {
+                next ??= new Map(prev);
+                next.set(meta.id, {
+                  pos: Math.max(0, Math.min(tr.doc.content.size, meta.anchor.pos)),
+                  yRel: meta.anchor.yRel,
+                });
+              } else if (meta.type === "release") {
+                const source = next ?? prev;
+                if (source.has(meta.id)) {
+                  next ??= new Map(prev);
+                  next.delete(meta.id);
+                }
+              }
+            }
+            return next ?? prev;
+          },
+        },
         props: {
           handleDrop(view, event, _slice, moved) {
             callbacks.onDragActive?.(false);
@@ -328,11 +493,11 @@ export const inlineUploadPlugin = (callbacks: UploadPluginCallbacks) =>
             event.preventDefault();
             if (!view.editable || !callbacks.canUpload()) return true;
             const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
-            callbacks.onFiles({
-              files,
-              mode: "auto",
-              ...(coords !== null && { pos: coords.pos }),
-            });
+            const anchorId = registerUploadAnchor(
+              view,
+              coords !== null ? coords.pos : view.state.selection.from,
+            );
+            callbacks.onFiles({ files, mode: "auto", anchorId });
             return true;
           },
           handlePaste(view, event) {
@@ -340,7 +505,8 @@ export const inlineUploadPlugin = (callbacks: UploadPluginCallbacks) =>
             if (files.length === 0) return false;
             event.preventDefault();
             if (!view.editable || !callbacks.canUpload()) return true;
-            callbacks.onFiles({ files, mode: "auto" });
+            const anchorId = registerUploadAnchor(view, view.state.selection.from);
+            callbacks.onFiles({ files, mode: "auto", anchorId });
             return true;
           },
           handleDOMEvents: {
@@ -371,11 +537,11 @@ export const inlineUploadPlugin = (callbacks: UploadPluginCallbacks) =>
               event.preventDefault();
               if (!view.editable || !callbacks.canUpload()) return true;
               const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
-              callbacks.onFiles({
-                files,
-                mode: "auto",
-                ...(coords !== null && { pos: coords.pos }),
-              });
+              const anchorId = registerUploadAnchor(
+                view,
+                coords !== null ? coords.pos : view.state.selection.from,
+              );
+              callbacks.onFiles({ files, mode: "auto", anchorId });
               return true;
             },
           },

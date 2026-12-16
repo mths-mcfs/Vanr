@@ -632,17 +632,44 @@ describe("a wiki page", () => {
     );
     await waitFor(() => expect(editor.querySelector('img[src*="/blob?format=inline"]')).not.toBeNull());
 
-    // Simulate a 4409 lock from the collab server: further uploads must be blocked with zero API calls.
+    // Simulate a 4409 lock from the collab server AND immediately trigger paste/input in the SAME
+    // synchronous turn before React flushes setReadOnly(true) (A4): zero API calls.
     const callsBeforeLock = server.calls.filter((call) => call.method === "uploadFile").length;
     await act(async () => {
       FakeCollabSocket.instances.at(-1)?.serverClose(4409, "reconnect-read-only");
+      fireEvent.paste(editor, {
+        clipboardData: { files: [new File(["png"], "same-turn-lock.png", { type: "image/png" })], items: [] },
+      });
+      fireEvent.change(screen.getByTestId("wiki-upload-image"), {
+        target: { files: [new File(["png"], "after-lock.png", { type: "image/png" })] },
+      });
     });
     await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("false"));
-    fireEvent.change(screen.getByTestId("wiki-upload-image"), {
-      target: { files: [new File(["png"], "after-lock.png", { type: "image/png" })] },
-    });
     expect(server.calls.filter((call) => call.method === "uploadFile")).toHaveLength(callsBeforeLock);
     app.unmount();
+
+    // A1: cached page says channel, but server changed page access to private before upload triggers.
+    FakeCollabSocket.instances = [];
+    const staleServer = newServer();
+    const stalePage = staleServer.wiki.pages[0];
+    if (stalePage !== undefined) stalePage.access = { kind: "channel", channelId: "chn_print" };
+    const staleApp = await renderApp({ path: EDIT, signedInAs: "usr_ana", server: staleServer, wikiSocket });
+    await title();
+    const staleEditor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+    await waitFor(() => expect(staleEditor.getAttribute("contenteditable")).toBe("true"));
+    // Mutate server-side access to private without triggering client refetch yet.
+    if (stalePage !== undefined) {
+      stalePage.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
+    }
+    fireEvent.paste(staleEditor, {
+      clipboardData: { files: [new File(["png"], "revalidated.png", { type: "image/png" })], items: [] },
+    });
+    const revalDialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+    expect(staleServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await staleApp.user.click(within(revalDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(staleServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    staleApp.unmount();
 
     // Private page: upload must show ConfirmDialog before any uploadFile API call.
     FakeCollabSocket.instances = [];

@@ -62,6 +62,21 @@ function makeYDoc(body: string): Y.Doc {
   return doc;
 }
 
+function makeSyncedYDocs(body: string): { mine: Y.Doc; theirs: Y.Doc } {
+  const mine = makeYDoc(body);
+  const theirs = new Y.Doc();
+  Y.applyUpdate(theirs, Y.encodeStateAsUpdate(mine));
+  for (const [from, to] of [
+    [mine, theirs],
+    [theirs, mine],
+  ] as const) {
+    from.on("update", (update: Uint8Array, origin: unknown) => {
+      if (origin !== "wire") Y.applyUpdate(to, update, "wire");
+    });
+  }
+  return { mine, theirs };
+}
+
 function fakeFileDetail(
   id: string,
   name: string,
@@ -114,6 +129,7 @@ type MountOptions = {
   pageId?: string;
   access?: WikiUploadAccess;
   onUploadFile?: WikiFileUploader;
+  onResolveAccess?: (signal?: AbortSignal) => Promise<WikiUploadAccess>;
   doc?: Y.Doc;
 };
 
@@ -138,6 +154,7 @@ async function mountEditor(opts: MountOptions = {}) {
           pageId={merged.pageId ?? "page-a"}
           access={merged.access}
           onUploadFile={merged.onUploadFile}
+          onResolveAccess={merged.onResolveAccess}
         />
       </LocaleProvider>
     );
@@ -223,6 +240,17 @@ describe("wiki editor upload helpers", () => {
     const pngDetail = fakeFileDetail("fil_2", "chart.png", "image/png");
     expect(resolveUploadedAsset("ws_1", pngDetail, png, "auto")?.kind).toBe("image");
     expect(resolveUploadedAsset("ws_1", pngDetail, png, "attachment")?.kind).toBe("attachment");
+
+    // S3/A6: server detectedType === null must NOT fall back to browser image/png.
+    const brokenPng = new File([new Uint8Array([0, 1, 2, 3])], "broken.png", { type: "image/png" });
+    const nullDetail = fakeFileDetail("fil_3", "broken.png", null);
+    expect(resolveUploadedAsset("ws_1", nullDetail, brokenPng, "image")).toBeNull();
+    expect(resolveUploadedAsset("ws_1", nullDetail, brokenPng, "auto")).toEqual({
+      kind: "attachment",
+      fileId: "fil_3",
+      url: "/api/v1/workspaces/ws_1/files/fil_3/blob?format=inline",
+      label: "broken.png",
+    });
   });
 
   test("normalizes unnamed pasted files and sanitizes Markdown labels", () => {
@@ -651,6 +679,404 @@ describe("wiki editor inline upload flows", () => {
       expect(calls).toHaveLength(0);
       expect(within(ed.container).queryByRole("alert")).toBeNull();
       expect(within(ed.container).queryByRole("status")).toBeNull();
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S1: paste captures original position and never replaces a later selection across synced Y.Docs", async () => {
+    const { mine, theirs } = makeSyncedYDocs("Alpha.\n\nKeep this text.\n");
+    let resolveUpload: ((detail: FileDetail) => void) | null = null;
+    const ed = await mountEditor({
+      body: "Alpha.\n\nKeep this text.\n",
+      doc: mine,
+      onUploadFile: () =>
+        new Promise<FileDetail>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    });
+    try {
+      // Place caret at end of "Alpha." (pos 7) and paste an image.
+      await act(async () => {
+        ed.ref.current?.selectRange(7, 7);
+      });
+      await act(async () => {
+        fireEvent.paste(ed.textbox, {
+          clipboardData: { files: [new File(["png"], "snap.png", { type: "image/png" })], items: [] },
+        });
+      });
+      await within(ed.container).findByRole("status");
+
+      // While the upload is in flight, select "Keep this text." in paragraph 2.
+      await act(async () => {
+        ed.ref.current?.selectRange(9, 24);
+      });
+      expect(ed.ref.current?.readSelection()?.text).toBe("Keep this text.");
+
+      // Resolve upload: image inserts at original pos 7; "Keep this text." survives untouched on both peers.
+      await act(async () => {
+        resolveUpload?.(fakeFileDetail("fil_s1", "snap.png", "image/png"));
+        await Promise.resolve();
+      });
+
+      const mineMd = markdownOf(mine);
+      const theirsMd = markdownOf(theirs);
+      expect(mineMd).toBe(
+        "Alpha.![snap.png](/api/v1/workspaces/ws_1/files/fil_s1/blob?format=inline)\n\nKeep this text.\n",
+      );
+      expect(theirsMd).toBe(mineMd);
+      expect(serialize(parse(mineMd))).toBe(mineMd);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S2: remote Y.Doc edit before anchor remaps insertion without splitting words, and deleted anchor skips insertion", async () => {
+    const { mine, theirs } = makeSyncedYDocs("Start here.\n");
+    let resolveUpload: ((detail: FileDetail) => void) | null = null;
+    const ed = await mountEditor({
+      body: "Start here.\n",
+      doc: mine,
+      onUploadFile: () =>
+        new Promise<FileDetail>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    });
+    try {
+      // Paste at end of "Start here." (pos 12).
+      await act(async () => {
+        ed.ref.current?.selectRange(12, 12);
+      });
+      await act(async () => {
+        fireEvent.paste(ed.textbox, {
+          clipboardData: { files: [new File(["png"], "a.png", { type: "image/png" })], items: [] },
+        });
+      });
+      await within(ed.container).findByRole("status");
+
+      // Remote peer prepends "REMOTE: " before "Start here." while upload is in flight.
+      await act(async () => {
+        const block = textOf(theirs).get(0);
+        const xmlText = block instanceof Y.XmlElement ? block.get(0) : undefined;
+        if (!(xmlText instanceof Y.XmlText)) throw new Error("expected XmlText");
+        xmlText.insert(0, "REMOTE: ");
+      });
+      expect(markdownOf(mine)).toBe("REMOTE: Start here.\n");
+
+      // Resolve upload: must land after "Start here." (NOT splitting "Start"!) and round-trip idempotently.
+      await act(async () => {
+        resolveUpload?.(fakeFileDetail("fil_s2", "a.png", "image/png"));
+        await Promise.resolve();
+      });
+
+      const mineMd = markdownOf(mine);
+      const theirsMd = markdownOf(theirs);
+      expect(mineMd).toBe(
+        "REMOTE: Start here.![a.png](/api/v1/workspaces/ws_1/files/fil_s2/blob?format=inline)\n",
+      );
+      expect(mineMd).not.toContain("Sta![");
+      expect(theirsMd).toBe(mineMd);
+      expect(serialize(parse(mineMd))).toBe(mineMd);
+    } finally {
+      ed.unmount();
+    }
+
+    // Deleted anchor case: remote peer removes the entire paragraph containing the anchor.
+    const pair2 = makeSyncedYDocs("Remove me.\n\nKeep me.\n");
+    let resolveDeleted: ((detail: FileDetail) => void) | null = null;
+    const ed2 = await mountEditor({
+      body: "Remove me.\n\nKeep me.\n",
+      doc: pair2.mine,
+      onUploadFile: () =>
+        new Promise<FileDetail>((resolve) => {
+          resolveDeleted = resolve;
+        }),
+    });
+    try {
+      await act(async () => {
+        ed2.ref.current?.selectRange(5, 5);
+      });
+      await act(async () => {
+        fireEvent.paste(ed2.textbox, {
+          clipboardData: { files: [new File(["png"], "gone.png", { type: "image/png" })], items: [] },
+        });
+      });
+      await within(ed2.container).findByRole("status");
+
+      // Remote peer deletes paragraph 0 ("Remove me.").
+      await act(async () => {
+        textOf(pair2.theirs).delete(0, 1);
+      });
+      expect(markdownOf(pair2.mine)).toBe("Keep me.\n");
+
+      await act(async () => {
+        resolveDeleted?.(fakeFileDetail("fil_s2_del", "gone.png", "image/png"));
+        await Promise.resolve();
+      });
+      expect(markdownOf(pair2.mine)).toBe("Keep me.\n");
+      expect(markdownOf(pair2.theirs)).toBe("Keep me.\n");
+    } finally {
+      ed2.unmount();
+    }
+  });
+
+  test("S3/A6: detectedType null rejects /image upload and downgrades auto paste/drop to an attachment link", async () => {
+    const ed = await mountEditor({
+      body: "Doc.\n",
+      onUploadFile: async (req) => fakeFileDetail("fil_null", req.fileName, null),
+    });
+    try {
+      const broken = new File([new Uint8Array([0, 1, 2, 3])], "broken.png", { type: "image/png" });
+      await act(async () => {
+        fireEvent.change(within(ed.container).getByTestId("wiki-upload-image"), {
+          target: { files: [broken] },
+        });
+      });
+      const alert = await within(ed.container).findByRole("alert");
+      expect(alert.textContent).toContain("broken.png");
+      expect(ed.markdown()).toBe("Doc.\n");
+
+      // Paste/drop (auto mode) inserts a safe attachment link instead of broken ![broken.png](...).
+      await act(async () => {
+        fireEvent.paste(ed.textbox, { clipboardData: { files: [broken], items: [] } });
+      });
+      await waitFor(() =>
+        expect(ed.markdown()).toContain(
+          "[broken.png](/api/v1/workspaces/ws_1/files/fil_null/blob?format=inline)",
+        ),
+      );
+      expect(ed.markdown()).not.toContain("![broken.png]");
+      expect(serialize(parse(ed.markdown()))).toBe(ed.markdown());
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("S4: partial batch failure preserves succeeded uploads and names failed files in the alert", async () => {
+    const ed = await mountEditor({
+      body: "Batch:\n",
+      onUploadFile: async (req) => {
+        if (req.fileName === "b.pdf") {
+          throw new ApiError({ status: 500, code: "internal", message: "Storage error" });
+        }
+        return fakeFileDetail(
+          req.fileName === "a.png" ? "fil_a" : "fil_c",
+          req.fileName,
+          req.fileName === "a.png" ? "image/png" : "text/plain",
+        );
+      },
+    });
+    try {
+      await act(async () => {
+        ed.ref.current?.selectRange(7, 7);
+      });
+      const files = [
+        new File(["png"], "a.png", { type: "image/png" }),
+        new File(["pdf"], "b.pdf", { type: "application/pdf" }),
+        new File(["txt"], "c.txt", { type: "text/plain" }),
+      ];
+      await act(async () => {
+        fireEvent.drop(ed.textbox, { dataTransfer: { files, types: ["Files"] } });
+      });
+
+      const alert = await within(ed.container).findByRole("alert");
+      expect(alert.textContent).toContain("b.pdf");
+      expect(ed.markdown()).toContain("![a.png](/api/v1/workspaces/ws_1/files/fil_a/blob?format=inline)");
+      expect(ed.markdown()).toContain("[c.txt](/api/v1/workspaces/ws_1/files/fil_c/blob?format=inline)");
+      expect(ed.markdown()).not.toContain("b.pdf");
+      expect(serialize(parse(ed.markdown()))).toBe(ed.markdown());
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A1: revalidates cached access before upload; redirects to private dialog or aborts on check failure", async () => {
+    const calls: WikiUploadRequest[] = [];
+    let freshAccess: WikiUploadAccess = {
+      kind: "private",
+      people: [{ id: "usr_ana", name: "Ana" }],
+      agents: [],
+    };
+    let failAccessCheck = false;
+
+    const ed = await mountEditor({
+      body: "Stale cache.\n",
+      // Cached prop still says channel, but server switched the page to private!
+      access: { kind: "channel", channelId: "chn_old", channelName: "Old" },
+      onResolveAccess: async () => {
+        if (failAccessCheck) throw new ApiError({ status: 403, code: "forbidden", message: "Forbidden" });
+        return freshAccess;
+      },
+      onUploadFile: async (req) => {
+        calls.push(req);
+        return fakeFileDetail("fil_fresh", req.fileName, "image/png", req.channelId ?? null);
+      },
+    });
+    try {
+      const file = new File(["png"], "secret.png", { type: "image/png" });
+      await act(async () => {
+        fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
+      });
+
+      // Must NOT silently upload to chn_old; must open private ConfirmDialog first!
+      const dialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+      expect(calls).toHaveLength(0);
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(calls).toHaveLength(0);
+
+      // If access check fails, abort with zero uploads and show alert.
+      failAccessCheck = true;
+      await act(async () => {
+        fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
+      });
+      await within(ed.container).findByRole("alert");
+      expect(calls).toHaveLength(0);
+
+      // If server returns a new channelId, upload uses the fresh channelId.
+      failAccessCheck = false;
+      freshAccess = { kind: "channel", channelId: "chn_new", channelName: "New" };
+      await act(async () => {
+        fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
+      });
+      await waitFor(() => expect(calls).toHaveLength(1));
+      expect(calls[0]?.channelId).toBe("chn_new");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A2: stops remaining files in a multi-file batch when page access changes mid-batch", async () => {
+    const calls: WikiUploadRequest[] = [];
+    let serverAccess: WikiUploadAccess = { kind: "channel", channelId: "chn_print", channelName: "Print" };
+
+    const ed = await mountEditor({
+      body: "Multi.\n",
+      access: serverAccess,
+      onResolveAccess: async () => serverAccess,
+      onUploadFile: async (req) => {
+        calls.push(req);
+        // Right after file 1 uploads, page becomes private on the server.
+        serverAccess = { kind: "private", people: [{ id: "usr_ana", name: "Ana" }], agents: [] };
+        return fakeFileDetail("fil_first", req.fileName, "image/png", req.channelId ?? null);
+      },
+    });
+    try {
+      const files = [
+        new File(["png"], "first.png", { type: "image/png" }),
+        new File(["pdf"], "second.pdf", { type: "application/pdf" }),
+      ];
+      await act(async () => {
+        fireEvent.drop(ed.textbox, { dataTransfer: { files, types: ["Files"] } });
+      });
+
+      const alert = await within(ed.container).findByRole("alert");
+      expect(alert.textContent).toContain("second.pdf");
+      // Only file 1 was posted; file 2 was blocked before POSTing to the stale channel.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.fileName).toBe("first.png");
+      expect(calls[0]?.channelId).toBe("chn_print");
+      expect(ed.markdown()).toContain("![first.png]");
+      expect(ed.markdown()).not.toContain("second.pdf");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A3: closes and discards private confirmation dialog if page access changes from private to channel", async () => {
+    const calls: WikiUploadRequest[] = [];
+    const ed = await mountEditor({
+      body: "Private doc.\n",
+      access: { kind: "private", people: [{ id: "usr_ana", name: "Ana" }], agents: [] },
+      onUploadFile: async (req) => {
+        calls.push(req);
+        return fakeFileDetail("fil_no", req.fileName, "image/png", req.channelId ?? null);
+      },
+    });
+    try {
+      const file = new File(["png"], "note.png", { type: "image/png" });
+      await act(async () => {
+        fireEvent.drop(ed.textbox, { dataTransfer: { files: [file], types: ["Files"] } });
+      });
+      await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
+
+      // Access changes from private -> channel while dialog is open.
+      await ed.rerenderWith({
+        access: { kind: "channel", channelId: "chn_print", channelName: "Print" },
+      });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(calls).toHaveLength(0);
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A4: synchronous revokeWrite blocks uploads and Yjs writes in the same turn before React re-renders", async () => {
+    const calls: WikiUploadRequest[] = [];
+    const doc = makeYDoc("Live text.\n");
+    const updates: Uint8Array[] = [];
+    doc.on("update", (u: Uint8Array) => updates.push(u));
+
+    const ed = await mountEditor({
+      body: "Live text.\n",
+      doc,
+      editable: true,
+      onUploadFile: async (req) => {
+        calls.push(req);
+        return fakeFileDetail("fil_raced", req.fileName, "image/png");
+      },
+    });
+    try {
+      const file = new File(["png"], "raced.png", { type: "image/png" });
+      // Invoke revokeWrite() and fire paste/drop/change in the SAME synchronous turn (no rerender yet).
+      await act(async () => {
+        ed.ref.current?.revokeWrite();
+        fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
+        fireEvent.drop(ed.textbox, { dataTransfer: { files: [file], types: ["Files"] } });
+        fireEvent.change(within(ed.container).getByTestId("wiki-upload-image"), {
+          target: { files: [file] },
+        });
+      });
+      expect(calls).toHaveLength(0);
+      expect(updates).toEqual([]);
+      expect(ed.markdown()).toBe("Live text.\n");
+    } finally {
+      ed.unmount();
+    }
+  });
+
+  test("A5: mounting progress/error on immediate paste after becoming editable never throws insertBefore", async () => {
+    let resolveUpload: ((detail: FileDetail) => void) | null = null;
+    const ed = await mountEditor({
+      body: "Ready.\n",
+      editable: false,
+      onUploadFile: () =>
+        new Promise<FileDetail>((resolve) => {
+          resolveUpload = resolve;
+        }),
+    });
+    try {
+      // Transition read-only -> editable and immediately paste a file so progress mounts beside BlockProvider.
+      await ed.rerenderWith({ editable: true });
+      await act(async () => {
+        fireEvent.paste(ed.textbox, {
+          clipboardData: { files: [new File(["png"], "fast.png", { type: "image/png" })], items: [] },
+        });
+      });
+
+      const status = await within(ed.container).findByRole("status");
+      expect(status.textContent).toContain("Uploading fast.png");
+      // Upload bar is outside the Milkdown BlockProvider container (.wiki-editor).
+      const milkdownContainer = ed.container.querySelector(".wiki-editor");
+      expect(milkdownContainer?.contains(status)).toBe(false);
+
+      await act(async () => {
+        resolveUpload?.(fakeFileDetail("fil_a5", "fast.png", "image/png"));
+        await Promise.resolve();
+      });
+      expect(ed.markdown()).toContain("![fast.png](/api/v1/workspaces/ws_1/files/fil_a5/blob?format=inline)");
     } finally {
       ed.unmount();
     }
