@@ -1,6 +1,6 @@
 // Cover picker popover for a wiki page: built-in theme presets and Drive image upload (passing channelId
 // for channel-scoped pages and warning explicitly before uploading on private pages).
-import { endpoints } from "@vanr/client";
+import { endpoints, isApiError } from "@vanr/client";
 import { useVanrClient } from "@vanr/client/react";
 import type { WikiAccess, WikiCover } from "@vanr/contract";
 import { Button, Callout, Icon, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
@@ -11,6 +11,15 @@ import { useMessages } from "../../../i18n/react.tsx";
 
 export const COVER_PRESETS = ["sage", "ocean", "amber", "rose", "violet", "ink", "sunset", "forest"] as const;
 export type CoverPreset = (typeof COVER_PRESETS)[number];
+
+const ALLOWED_COVER_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const MAX_COVER_BYTES = 50 * 1024 * 1024;
 
 export function coverFileUrl(workspaceId: string, fileId: string): string {
   const path = endpoints.getFileBlob.path
@@ -63,6 +72,12 @@ export function CoverPicker({
           ...(channelId !== undefined && { channelId }),
         },
       });
+      const detectedMime =
+        uploaded.content.kind === "file" ? (uploaded.content.detectedType ?? "").toLowerCase() : "";
+      if (!detectedMime.startsWith("image/") || detectedMime === "image/svg+xml") {
+        setUploadError(new Error(t("cover.invalidType")));
+        return;
+      }
       await onSelect({ kind: "file", fileId: uploaded.id });
       setOpen(false);
     } catch (error) {
@@ -111,6 +126,17 @@ export function CoverPicker({
             const file = event.target.files?.[0];
             event.target.value = "";
             if (file === undefined) return;
+            if (!ALLOWED_COVER_TYPES.has(file.type.toLowerCase())) {
+              setPendingFile(null);
+              setUploadError(new Error(t("cover.invalidType")));
+              return;
+            }
+            if (file.size > MAX_COVER_BYTES) {
+              setPendingFile(null);
+              setUploadError(new Error(t("cover.tooLarge")));
+              return;
+            }
+            setUploadError(null);
             if (access?.kind === "private") setPendingFile(file);
             else void sendUpload(file);
           }}
@@ -144,7 +170,9 @@ export function CoverPicker({
         )}
         {uploadError !== null && (
           <Callout tone="danger" role="alert">
-            {describe(uploadError)}
+            {uploadError instanceof Error && !isApiError(uploadError)
+              ? uploadError.message
+              : describe(uploadError)}
           </Callout>
         )}
         <div className="wiki-cover-picker__actions">

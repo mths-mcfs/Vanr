@@ -74,7 +74,7 @@ import {
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { EmptyTemplates } from "./EmptyTemplates.tsx";
-import { docStatusOf, GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
+import { docKindOf, docStatusOf, GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
 import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
@@ -169,6 +169,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const autoFocusedRef = useRef(false);
   const pendingStarterRef = useRef<string | null>(null);
   const editableRef = useRef(false);
+  const canApplyTemplateRef = useRef(false);
+  const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
+  const ownVersionRef = useRef(0);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
   const mayWrite = useRef(true);
@@ -491,21 +494,47 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [at],
   );
+  const tryApplyStarter = useCallback(
+    (markdown: string): boolean => {
+      if (!canApplyTemplateRef.current || !editableRef.current) {
+        pendingStarterRef.current = null;
+        return false;
+      }
+      const handle = editor.current;
+      if (handle === null) return false;
+      const publishedBody = latestBody.current ?? "";
+      const isEmptyDoc = handle.isEmpty();
+      const differsFromPublished = handle.liveDiffers(publishedBody);
+      if (publishedBody.trim() !== "" || !isEmptyDoc || differsFromPublished) {
+        pendingStarterRef.current = null;
+        if (differsFromPublished) setSyncedDirty(true);
+        setFailure(new Error(t("templates.notEmpty")));
+        return false;
+      }
+      const applied = handle.setMarkdown(markdown, { onlyIfEmpty: true });
+      pendingStarterRef.current = null;
+      if (!applied) {
+        setFailure(new Error(t("templates.notEmpty")));
+        return false;
+      }
+      setFailure(null);
+      return true;
+    },
+    [t],
+  );
   const onEditorReady = useCallback(
     (readyKind: EditorSource["kind"]) => {
       seekAnchor(readyKind);
       if (readyKind === "live") {
-        if (pendingStarterRef.current !== null && editableRef.current) {
-          const markdown = pendingStarterRef.current;
-          pendingStarterRef.current = null;
-          editor.current?.setMarkdown(markdown);
-        }
         if (latestBody.current !== undefined) {
           setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
         }
+        if (pendingStarterRef.current !== null) {
+          tryApplyStarter(pendingStarterRef.current);
+        }
       }
     },
-    [seekAnchor],
+    [seekAnchor, tryApplyStarter],
   );
   // A new `?at=` on the same page (back, forward, a link) is sought in the editor already open.
   const kind = source?.kind;
@@ -518,19 +547,24 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     if (!syncedDirty || body === undefined || source?.kind !== "live" || editor.current === null) return;
     if (!editor.current.liveDiffers(body)) setSyncedDirty(false);
   }, [body, source, syncedDirty]);
-  const liveEditableNow =
+  const canEditNotionMetaNow =
     p?.editable === true &&
     live.status !== "denied" &&
     !live.readOnly &&
     !restricting &&
-    editing &&
-    source?.kind === "live";
+    (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
+  const canApplyTemplateNow = canEditNotionMetaNow && editing;
+  const liveEditableNow = canApplyTemplateNow && source?.kind === "live";
   editableRef.current = liveEditableNow;
+  canApplyTemplateRef.current = canApplyTemplateNow;
   useEffect(() => {
+    if (!canApplyTemplateNow) {
+      pendingStarterRef.current = null;
+      return;
+    }
     if (!liveEditableNow || pendingStarterRef.current === null) return;
-    const markdown = pendingStarterRef.current;
-    if (editor.current?.setMarkdown(markdown) === true) pendingStarterRef.current = null;
-  }, [liveEditableNow]);
+    tryApplyStarter(pendingStarterRef.current);
+  }, [canApplyTemplateNow, liveEditableNow, tryApplyStarter]);
   const canFocusNewTitle =
     p?.editable === true && live.status !== "denied" && !live.readOnly && !restricting && editing;
   useEffect(() => {
@@ -583,8 +617,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // controls rest too, but the writes already waiting their turn still go: they are finished first.
   const mayEdit = p.editable && live.status !== "denied" && !live.readOnly;
   const canWrite = mayEdit && !restricting;
-  const canEditMeta = canWrite && (docStatusOf(p) === "draft" || governs);
+  const canEditMeta = canWrite && (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
   const editable = canWrite && editing && source?.kind === "live";
+  if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
   const toggleWide = () => {
     setWide((current) => {
       const next = !current;
@@ -597,8 +632,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     });
   };
   const applyStarter = (markdown: string) => {
-    if (editable && editor.current?.setMarkdown(markdown) === true) {
-      pendingStarterRef.current = null;
+    if (!canEditMeta || !editing) return;
+    if (editable && editor.current !== null) {
+      tryApplyStarter(markdown);
       return;
     }
     pendingStarterRef.current = markdown;
@@ -676,16 +712,35 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       live.clearTouched();
     });
 
-  const rename = (next: string) =>
-    run("rename", async () => {
-      const saved = await api.renameWikiPage({ workspaceId, pageId: slug, body: { title: next } });
-      setTitle(null);
-      const rewritten = saved.relinked?.rewritten.length ?? 0;
-      const skipped = saved.relinked?.skipped.length ?? 0;
-      if (rewritten > 0) toast.push({ tone: "success", title: t("page.relinked", { count: rewritten }) });
-      if (skipped > 0)
-        toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
+  const rename = (next: string) => {
+    let resolveRename: (result: number | "failed") => void = () => {};
+    const inflight = new Promise<number | "failed">((resolve) => {
+      resolveRename = resolve;
     });
+    renameInFlightRef.current = inflight;
+    return run("rename", async () => {
+      try {
+        const saved = await api.renameWikiPage({ workspaceId, pageId: slug, body: { title: next } });
+        if (saved.version > ownVersionRef.current) ownVersionRef.current = saved.version;
+        resolveRename(saved.version);
+        setTitle(null);
+        const rewritten = saved.relinked?.rewritten.length ?? 0;
+        const skipped = saved.relinked?.skipped.length ?? 0;
+        if (rewritten > 0) toast.push({ tone: "success", title: t("page.relinked", { count: rewritten }) });
+        if (skipped > 0)
+          toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
+      } catch (error) {
+        resolveRename("failed");
+        throw error;
+      } finally {
+        if (renameInFlightRef.current === inflight) renameInFlightRef.current = null;
+      }
+    }).finally(() => {
+      // If queued rename was dropped because write access disappeared, unblock any waiter cleanly.
+      resolveRename("failed");
+      if (renameInFlightRef.current === inflight) renameInFlightRef.current = null;
+    });
+  };
 
   /**
    * Right before a write after which the server keeps only the published text (a promotion, archiving, a policy's
@@ -1180,7 +1235,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 />
               )
             )}
-            {canWrite && editing && p.body.trim() === "" && !dirty && (
+            {canEditMeta && editing && p.body.trim() === "" && !dirty && (
               <EmptyTemplates
                 page={p}
                 pages={pages}
@@ -1188,10 +1243,17 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 onApplyStarter={applyStarter}
                 onApplyWorkspace={async (templateId) => {
                   await run("template", async () => {
+                    const inflight = renameInFlightRef.current;
+                    let parentVersion = Math.max(p.version, ownVersionRef.current);
+                    if (inflight !== null) {
+                      const renamed = await inflight;
+                      if (renamed === "failed") return;
+                      parentVersion = Math.max(parentVersion, renamed);
+                    }
                     await api.applyWikiTemplate({
                       workspaceId,
                       pageId: slug,
-                      body: { templateId, parentVersion: p.version },
+                      body: { templateId, parentVersion },
                     });
                   });
                 }}

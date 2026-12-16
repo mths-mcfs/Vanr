@@ -161,6 +161,85 @@ describe("the wiki index", () => {
     expect(app.server.wiki.pages.find((page) => page.slug === "retry-me")?.folder).toBe("Guides");
   });
 
+  test("?new= strips .md before creating and opens the same page in read mode on a second click", async () => {
+    const server = newServer();
+    const first = await renderApp({
+      path: `${PATH}?new=Guides%2FOnboarding.md`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(first.address()).toBe(`${PATH}/onboarding?mode=edit`));
+    const created = server.wiki.pages.find((page) => page.slug === "onboarding");
+    expect(created?.title).toBe("Onboarding");
+    expect(created?.folder).toBe("Guides");
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+    first.unmount();
+
+    const second = await renderApp({
+      path: `${PATH}?new=Guides%2FOnboarding.md`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(second.address()).toBe(`${PATH}/onboarding`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+  });
+
+  test("?new= waits for listWikiPages, opens existing pages in read mode, and retries without creating when list fails", async () => {
+    const server = newServer();
+    const held = server.hold("listWikiPages");
+    const existing = await renderApp({
+      path: `${PATH}?new=Press%20checklist`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    held.release();
+    await waitFor(() => expect(existing.address()).toBe(`${PATH}/press-checklist`));
+    expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    existing.unmount();
+
+    const failing = newServer();
+    failing.force("listWikiPages", { kind: "error", status: 500, code: "internal" }, 5);
+    const app = await renderApp({
+      path: `${PATH}?new=Guides%2FAfter%20retry`,
+      signedInAs: "usr_ana",
+      server: failing,
+    });
+    expect(await screen.findByText("The wiki could not be loaded")).toBeDefined();
+    expect(failing.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    failing.unforce("listWikiPages");
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/after-retry?mode=edit`));
+    expect(failing.wiki.pages.find((page) => page.slug === "after-retry")?.folder).toBe("Guides");
+  });
+
+  test("Back and Forward while ?new= creation is in flight never sends a second POST", async () => {
+    const server = newServer();
+    const held = server.hold("createWikiPage");
+    const first = await renderApp({
+      path: `${PATH}?new=Guides%2FDedup`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1),
+    );
+    await waitFor(() => expect(first.address()).toBe(PATH));
+    first.unmount();
+
+    const second = await renderApp({
+      path: `${PATH}?new=Guides%2FDedup`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(second.address()).toBe(PATH));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+    held.release();
+    await waitFor(() => expect(second.address()).toBe(`${PATH}/dedup?mode=edit`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+  });
+
   test("the import is in the more menu, and asks for the files", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();

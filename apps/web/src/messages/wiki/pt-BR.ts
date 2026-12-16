@@ -103,6 +103,8 @@ export default {
   "cover.picker": "Capa da página",
   "cover.presets": "Capas do tema",
   "cover.upload": "Enviar imagem",
+  "cover.invalidType": "Escolha uma imagem PNG, JPEG, WebP, GIF ou AVIF.",
+  "cover.tooLarge": "A imagem de capa precisa ter até 50 MB.",
   "cover.privateWarningTitle": "Enviar imagem para o Drive do espaço?",
   "cover.privateWarning":
     "Esta página é privada, mas capas enviadas ficam salvas no Drive e podem ser vistas por membros do espaço de trabalho.",
@@ -120,6 +122,7 @@ export default {
   "template.unmark": "Remover dos templates",
   "templates.heading": "Começar com um template",
   "templates.workspace": "Templates do espaço",
+  "templates.notEmpty": "Esta página já tem conteúdo, então o template não foi aplicado.",
   "templates.starter.meeting": "Ata de reunião",
   "templates.starter.rfc": "RFC / Spec",
   "templates.starter.runbook": "Runbook",

@@ -99,6 +99,8 @@ export default {
   "cover.picker": "Page cover",
   "cover.presets": "Theme covers",
   "cover.upload": "Upload image",
+  "cover.invalidType": "Pick a PNG, JPEG, WebP, GIF, or AVIF image.",
+  "cover.tooLarge": "Cover images must be 50 MB or smaller.",
   "cover.privateWarningTitle": "Upload image to workspace Drive?",
   "cover.privateWarning":
     "This page is private, but uploaded cover images are stored in the workspace Drive and visible to workspace members.",
@@ -116,6 +118,7 @@ export default {
   "template.unmark": "Remove from templates",
   "templates.heading": "Start with a template",
   "templates.workspace": "Workspace templates",
+  "templates.notEmpty": "This page already has content, so the template was not applied.",
   "templates.starter.meeting": "Meeting notes",
   "templates.starter.rfc": "RFC / Spec",
   "templates.starter.runbook": "Runbook",

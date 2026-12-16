@@ -20,6 +20,7 @@ export type FakePage = {
   id?: string;
   slug: string;
   docKind?: T.WikiDocKind;
+  docStatus?: T.WikiDocStatus;
   title: string;
   folder: string;
   tags: string[];
@@ -294,6 +295,7 @@ export class FakeWiki {
       props: page.props,
       restricted: (page.access ?? null) !== null,
       ...(page.docKind !== undefined && { docKind: page.docKind }),
+      ...(page.docStatus !== undefined && { docStatus: page.docStatus }),
       slug: page.slug,
       sortOrder: page.sortOrder ?? null,
       sourceType: null,
