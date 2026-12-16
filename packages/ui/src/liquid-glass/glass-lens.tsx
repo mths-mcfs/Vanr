@@ -32,7 +32,7 @@
 
 import { useEffect, useRef } from "react";
 
-import { drawAround } from "./dom-snapshot.ts";
+import { drawAround, invalidateDomSnapshotCache } from "./dom-snapshot.ts";
 import {
   clamp,
   type GlassView,
@@ -330,8 +330,10 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       fade?.cancel();
       fade = null;
       if (target) place(target);
+      const hadGlassAttr = "glassMoving" in root.dataset || "glassTraveling" in root.dataset;
       delete root.dataset.glassMoving;
       delete root.dataset.glassTraveling;
+      if (hadGlassAttr) invalidateDomSnapshotCache();
       view.dirty = true;
       setTimeout(() => {
         const el = root.querySelector("[data-glass-highlight]")?.parentElement;
@@ -379,8 +381,15 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
         wasTraveling = traveling;
         // Glass apart from the selection stays clear, on its way out too.
         const open = pressed || traveling || apart;
-        if (!open || leaving) delete root.dataset.glassTraveling;
-        else if ("glassMoving" in root.dataset) root.dataset.glassTraveling = "";
+        if (!open || leaving) {
+          if ("glassTraveling" in root.dataset) {
+            delete root.dataset.glassTraveling;
+            invalidateDomSnapshotCache();
+          }
+        } else if ("glassMoving" in root.dataset && !("glassTraveling" in root.dataset)) {
+          root.dataset.glassTraveling = "";
+          invalidateDomSnapshotCache();
+        }
         const e = stepSpring(press, open ? 1 : 0, SPRINGS.press, dt);
         const g = stepSpring(bud, leaving ? 0 : 1, SPRINGS.press, dt);
         if (leaving && bud.x < 0.02) {
@@ -491,6 +500,7 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
         if (!active || "glassMoving" in root.dataset) return;
         root.dataset.glassMoving = "";
         root.dataset.glassTraveling = "";
+        invalidateDomSnapshotCache();
       },
       lost: () => {
         clearTimeout(holdTimer);
@@ -691,6 +701,10 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
     const io = new IntersectionObserver(([entry]) => {
       if (!entry) return;
       view.visible = entry.isIntersecting;
+      if (view.visible && active) {
+        view.repaint = true;
+        engine.wake();
+      }
     });
     io.observe(root);
     const ro = new ResizeObserver(() => {
@@ -717,8 +731,11 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       fade?.cancel();
       root.style.touchAction = touchAction;
       syncRef.current = null;
-      delete root.dataset.glassMoving;
-      delete root.dataset.glassTraveling;
+      if ("glassMoving" in root.dataset || "glassTraveling" in root.dataset) {
+        delete root.dataset.glassMoving;
+        delete root.dataset.glassTraveling;
+        invalidateDomSnapshotCache();
+      }
     };
   }, [effectiveDisabled, orientation]);
 
@@ -732,6 +749,7 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       <canvas
         ref={canvasRef}
         aria-hidden
+        data-glass-clean=""
         style={{
           position: "absolute",
           zIndex: 30,
