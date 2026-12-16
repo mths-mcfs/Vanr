@@ -1160,15 +1160,17 @@ async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {
 export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): Promise<WikiPage> {
   // An inbound link from a page the reader doesn't read stays out (not even its title shows).
   const viewer: WikiViewer = me ? viewerOf(me) : { workspaceId: row.workspaceId };
-  const [history, reads, inbound, draft, access, accessEditable, projection] = await Promise.all([
-    historyOf(db, row.id),
-    db.select().from(wikiPageViews).where(eq(wikiPageViews.pageId, row.id)),
-    inboundFor(db, row, viewer),
-    draftOf(db, row.id),
-    accessView(db, row.access),
-    canManageAccess(db, row, me),
-    projectForReader(db, viewer, [row]),
-  ]);
+  const [history, reads, inbound, draft, access, accessEditable, agentEditsEditable, projection] =
+    await Promise.all([
+      historyOf(db, row.id),
+      db.select().from(wikiPageViews).where(eq(wikiPageViews.pageId, row.id)),
+      inboundFor(db, row, viewer),
+      draftOf(db, row.id),
+      accessView(db, row.access),
+      canManageAccess(db, row, me),
+      canManageAgentEdits(db, row, me),
+      projectForReader(db, viewer, [row]),
+    ]);
   const back: { slug: string; title: string }[] = [];
   for (const l of inbound)
     if (!back.some((b) => b.slug === l.slug)) back.push({ slug: l.slug, title: l.title });
@@ -1195,6 +1197,7 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
     history,
     editable: canEditPage(row, me),
     accessEditable,
+    agentEditsEditable,
     draft,
     access,
   };
@@ -2287,6 +2290,46 @@ export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember 
   // doesn't hide or open it alone.
   if (isGovernedStatus(row)) return (await governsPageWith(db, row, me.userId, me.role, false)).ok;
   return createdBy(await firstAuthor(db, row.id), me.userId);
+}
+
+/**
+ * Whether the reader may change how agents edit this page (`agentEdits`): an admin, the governor of the
+ * page's sector (and its pinned official sector if different), or the creator of a plain draft with no
+ * active official version. A read for `agentEditsEditable`; `patchMeta` checks it again on the locked row
+ * (`requireAgentEditsManager`).
+ */
+export async function canManageAgentEdits(
+  db: Db | Tx,
+  row: WikiRow,
+  me: WorkspaceMember | null,
+): Promise<boolean> {
+  if (!me || row.deletedAt) return false;
+  if (can(me.role, "configure")) return true;
+  if (row.locked) return false;
+  if ((await governsPageWith(db, row, me.userId, me.role, false)).ok) return true;
+  if (isGovernedStatus(row)) return false;
+  return createdBy(await firstAuthor(db, row.id), me.userId);
+}
+
+/**
+ * Guard for changing `agentEdits` inside a write transaction, evaluated on the original locked page row
+ * before any `sectorId` change in the same PATCH.
+ */
+export async function requireAgentEditsManager(tx: Tx, page: WikiRow, userId: string): Promise<void> {
+  const role = await roleIn(tx, page.workspaceId, userId);
+  if (!role) throw forbidden("You are not a member of this workspace any more");
+  await requireReader(tx, page, { type: "person", id: userId });
+  if (can(role, "configure")) return;
+  if (page.locked) throw pageLocked();
+  const check = await governsPageWith(tx, page, userId, role, true);
+  if (check.ok) return;
+  if (isGovernedStatus(page)) throw governorOnly(check.sectorId);
+  if (!createdBy(await firstAuthor(tx, page.id), userId))
+    throw new HttpError(
+      403,
+      "wiki.agent_edits.owner",
+      "Only who created the page, the sector's lead or an admin can change how agents edit it",
+    );
 }
 
 /** Guard of the access change, with the role read in `tx`: an admin, or who created the unlocked page. */

@@ -249,4 +249,12 @@ describe("responsive promotion and bases drawer styles", () => {
     expect(actionBtn).toContain("white-space: normal");
     expect(actionBtn).toContain("max-width: 100%");
   });
+
+  test("session cap row scopes narrow-viewport label wrapping without affecting other rows", () => {
+    const work = readFileSync(join(import.meta.dir, "work.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(ruleBody(work, ".work-issue__cap")).toContain("flex-wrap: wrap");
+    expect(ruleBody(work, ".work-issue__cap .vr-row__title")).toContain("white-space: normal");
+    expect(ruleBody(work, ".work-issue__cap .vr-row__title")).toContain("overflow: visible");
+    expect(ruleBody(work, ".work-issue__cap .vr-row__value input.vr-control")).toContain("width: 7.5rem");
+  });
 });

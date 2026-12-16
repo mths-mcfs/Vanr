@@ -84,6 +84,10 @@ export default {
 
   "page.agentsPropose": "Agents propose changes instead",
   "page.agentsEdit": "Let agents edit directly",
+  "page.agentsEditConfirmTitle": "Let agents edit {title} directly?",
+  "page.agentsEditConfirmBody":
+    "Agents will be able to change this page directly without opening a proposal for review.",
+  "page.agentsEditConfirm": "Allow direct edits",
   "page.favorite": "Add to favorites",
   "page.unfavorite": "Remove from favorites",
   "page.widthWide": "Wide page",
@@ -532,6 +536,8 @@ export default {
   "error.wiki.access.channel": "Pick a channel you read.",
   "error.wiki.access.principal": "Someone picked is not in this workspace any more.",
   "error.wiki.access.owner": "Only who created the page or an admin can change who reads it.",
+  "error.wiki.agent_edits.owner":
+    "Only who created the page, the sector's lead or an admin can change how agents edit it.",
   "error.wiki.busy": "The wiki is busy saving this page. Try again in a moment.",
   "error.wiki.checks.too_soon": "The wiki was checked less than a minute ago.",
   "error.wiki.comment.too_many": "This page has too many comments. Delete some first.",
