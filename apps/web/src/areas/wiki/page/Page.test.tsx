@@ -1172,6 +1172,218 @@ describe("a wiki page", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
+  test("agentEdits menu item is hidden when not editable and loosening to direct requires confirmation", async () => {
+    // Plain member (Íris) on Ana's page: agentEditsEditable is false, so the menu item is hidden.
+    const irisApp = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
+    await heading();
+    const irisMenu = await actions(irisApp);
+    expect(
+      within(irisMenu).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+    ).toBe(true);
+    expect(within(irisMenu).queryByRole("menuitem", { name: "Let agents edit directly" }) === null).toBe(
+      true,
+    );
+    irisApp.unmount();
+
+    // Admin (Ana): tightening direct -> propose runs directly with no confirmation dialog.
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    await heading();
+    const menu = await actions(app);
+    await app.user.click(within(menu).getByRole("menuitem", { name: "Agents propose changes instead" }));
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose"));
+    const metaCallsAfterTighten = app.server.calls.filter((c) => c.method === "updateWikiPageMeta").length;
+
+    // Loosening propose -> direct opens ConfirmDialog; cancelling sends no PATCH.
+    const menu2 = await actions(app);
+    await app.user.click(within(menu2).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+    expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose");
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten,
+    );
+
+    // Confirming sends the PATCH and switches agentEdits back to direct.
+    const menu3 = await actions(app);
+    await app.user.click(within(menu3).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const confirmDialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(confirmDialog).getByRole("button", { name: "Allow direct edits" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("direct"));
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten + 1,
+    );
+  });
+
+  test("live 4409 (read-only lock) hides agentEdits from the page actions menu", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      server.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_iris_draft",
+        slug: "iris-draft",
+        title: "Iris draft",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        agentEdits: "propose",
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Iris draft",
+            body: "Draft text",
+            author: { type: "person", id: "usr_iris" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const app = await renderApp({
+        path: `${WIKI}/iris-draft`,
+        signedInAs: "usr_iris",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading("Iris draft");
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      expect(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      ).toBeDefined();
+      await app.user.keyboard("{Escape}");
+
+      FakeCollabSocket.nextScope = "readonly";
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only"));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true));
+      const menuAfterLock = await actions(app);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Let agents edit directly" }) === null,
+      ).toBe(true);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+      ).toBe(true);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("live 4414 (outdated schema) closes open agentEdits confirmation dialog without firing PATCH", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      if (server.wiki.pages[0] !== undefined) server.wiki.pages[0].agentEdits = "propose";
+      const app = await renderApp({
+        path: PAGE,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading();
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      await app.user.click(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      );
+      expect(
+        await screen.findByRole("alertdialog", { name: "Let agents edit Press checklist directly?" }),
+      ).toBeDefined();
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4414, "outdated-schema"));
+      await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+      expect(server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(0);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("archiving and returning to draft closes open agentEdits confirmation dialog and never reopens it", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_iris_archive",
+      slug: "iris-archive",
+      title: "Iris archive",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      docStatus: "draft",
+      agentEdits: "propose",
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Iris archive",
+          body: "Draft body",
+          author: { type: "person", id: "usr_iris" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    const app = await renderApp({
+      path: `${WIKI}/iris-archive`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await heading("Iris archive");
+    await app.user.click(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    );
+    expect(
+      await screen.findByRole("alertdialog", { name: "Let agents edit Iris archive directly?" }),
+    ).toBeDefined();
+
+    const isPageQuery = (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "getWikiPage";
+    const target = server.wiki.pages.find((each) => each.slug === "iris-archive");
+    if (target !== undefined) target.docStatus = "archived";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+
+    if (target !== undefined) target.docStatus = "draft";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() =>
+      expect(
+        app.runtime.queryClient
+          .getQueryCache()
+          .findAll({ predicate: isPageQuery })
+          .every((query) => query.state.fetchStatus === "idle"),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    // Menu item is available again after returning to draft, without auto-reopening the old dialog.
+    expect(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    ).toBeDefined();
+  });
+
   test("a page that fails to load says so and tries again", async () => {
     const server = newServer();
     server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
@@ -1180,6 +1392,219 @@ describe("a wiki page", () => {
     server.unforce("getWikiPage");
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await heading()).toBeDefined();
+  });
+
+  test("creating a subpage from [[ on a restricted page inherits parentId and parent access", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_secret_parent",
+      slug: "secret-parent",
+      title: "Secret parent",
+      folder: "Private",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Secret parent",
+          body: "[[New Secret Child",
+          author: { type: "person", id: "usr_ana" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Child Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/secret-parent?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Secret parent" });
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Secret parent" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Secret parent" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Child Spe"));
+
+      // Focus the editor and move the caret to the end of `[[Child Spe`, then finish typing `c`.
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Child Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Child Spec”" });
+      fireEvent.mouseDown(option);
+
+      await waitFor(() =>
+        expect(
+          server.calls.some(
+            (call) =>
+              call.method === "createWikiPage" &&
+              call.params.title === "Child Spec" &&
+              call.params.parentId === "pg_secret_parent" &&
+              call.params.inheritParentAccess === true,
+          ),
+        ).toBe(true),
+      );
+      const child = server.wiki.pages.find((page) => page.title === "Child Spec");
+      expect(child?.parentId).toBe("pg_secret_parent");
+      expect(child?.access).toEqual({ kind: "private", userIds: ["usr_ana"], agentIds: [] });
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("A1: collab close 4409 synchronously blocks menu subpage creation and Yjs writes in the same tick", async () => {
+    const server = newServer();
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Locked Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Locked Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Locked Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      const option = await screen.findByRole("option", { name: "Create subpage “Locked Spec”" });
+
+      const ws = FakeCollabSocket.instances[0];
+      expect(ws).toBeDefined();
+      const sentAfterLock: Uint8Array[] = [];
+      if (ws !== undefined) {
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          sentAfterLock.push(bytes);
+          origSend(data);
+        };
+      }
+
+      // Fire 4409 and click the still-mounted option in the EXACT same synchronous tick before React re-renders.
+      act(() => {
+        ws?.serverClose(4409, "page_locked");
+        fireEvent.mouseDown(option);
+        fireEvent.keyDown(editorEl, { key: "Enter" });
+      });
+
+      await waitFor(() => expect(screen.queryByRole("option", { name: /Locked Spec/ })).toBeNull());
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+      expect(sentAfterLock).toEqual([]);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("A5: missing parent page id blocks quick subpage creation instead of creating an open root page", async () => {
+    const server = newServer();
+    const baseDetail = (
+      server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }
+    ).detail.bind(server.wiki);
+    (server.wiki as unknown as { detail: (...args: unknown[]) => Record<string, unknown> }).detail = (
+      ...args: unknown[]
+    ) => {
+      const result = { ...baseDetail(...args) };
+      delete result.id;
+      return result;
+    };
+
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "[[Orphan Spe" }]);
+    try {
+      await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await screen.findByRole("heading", { level: 1, name: "Press checklist" });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Text of Press checklist" }).getAttribute("contenteditable"),
+        ).toBe("true"),
+      );
+      const editorEl = screen.getByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editorEl.textContent).toContain("[[Orphan Spe"));
+
+      editorEl.focus();
+      const textNode = editorEl.querySelector("p")?.firstChild;
+      if (textNode) {
+        textNode.textContent = "[[Orphan Spec";
+        const range = document.createRange();
+        range.setStart(textNode, textNode.textContent.length);
+        range.collapse(true);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+      fireEvent.input(editorEl, { data: "c", inputType: "insertText" });
+      fireEvent.keyUp(editorEl, { key: "c" });
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(screen.queryByRole("option", { name: /Create subpage/ })).toBeNull();
+      expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
   });
 
   describe("automatic table of contents (PageToc)", () => {

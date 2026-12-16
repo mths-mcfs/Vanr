@@ -76,6 +76,43 @@ describe("an issue's agent", () => {
     );
     expect(await screen.findByRole("button", { name: /^Delegation limit\s*Set$/ })).toBeDefined();
   });
+
+  test("session cap is hidden without view_usage or when un-delegated and unset, and visible when delegated or set for admins", async () => {
+    // Plain member (Íris) never sees Session cap, even inside Delegation & AI on a delegated issue with a cap set.
+    const memberServer = newServer();
+    if (memberServer.work.issues[1] !== undefined) memberServer.work.issues[1].sessionCapUsd = 5;
+    const memberApp = await renderApp({ path: issuePage("2"), signedInAs: "usr_iris", server: memberServer });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+    await memberApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(await screen.findByRole("region", { name: "Agent" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+    memberApp.unmount();
+
+    // Admin (Ana) on un-delegated issue #1 with sessionCapUsd === null: hidden inside Delegation & AI.
+    const unsetApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await unsetApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(await screen.findByRole("region", { name: "Agent" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+    unsetApp.unmount();
+
+    // Admin (Ana) on delegated issue #2 (even with sessionCapUsd === null): visible inside Delegation & AI.
+    const delegatedApp = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana" });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+    await delegatedApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(await screen.findByRole("textbox", { name: "Cap per session (US$)" })).toBeDefined();
+    delegatedApp.unmount();
+
+    // Admin (Ana) on un-delegated issue #1 when sessionCapUsd is already set: visible inside Delegation & AI.
+    const presetServer = newServer();
+    if (presetServer.work.issues[0] !== undefined) presetServer.work.issues[0].sessionCapUsd = 12;
+    const presetApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server: presetServer });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await presetApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(
+      ((await screen.findByRole("textbox", { name: "Cap per session (US$)" })) as HTMLInputElement).value,
+    ).toBe("12");
+  });
 });
 
 describe("related issues and criteria", () => {

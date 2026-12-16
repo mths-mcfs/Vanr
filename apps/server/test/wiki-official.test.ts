@@ -2483,4 +2483,136 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     });
     expect([override.status, override.body.outcome]).toEqual([200, "promoted"]);
   });
+
+  test("agentEdits ACL: atomic mixed sectorId+agentEdits PATCH, governor rules, and active official protection", async () => {
+    const { workspaceId, ana, beto, caio } = await team();
+    const sales = await sector(workspaceId, "Sales", [
+      { who: beto, role: "lead" },
+      { who: caio, role: "member" },
+    ]);
+    const ops = await sector(workspaceId, "Ops", [
+      { who: beto, role: "member" },
+      { who: caio, role: "lead" },
+    ]);
+
+    // 1. Atomic mixed PATCH: Beto leads Sales, NOT the page's original sector (null / Ops).
+    // Sending { sectorId: sales, agentEdits: "propose" } on Ana's draft must fail 403 atomically
+    // before applying sectorId so neither sectorId nor agentEdits nor version changes.
+    const adminDraft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Admin draft",
+      body: "Initial",
+      sectorId: null,
+    });
+    const PAdmin = `${W(workspaceId)}/pages/${adminDraft.body.slug}`;
+    expect((await call(ana, "GET", PAdmin)).body.agentEditsEditable).toBe(true);
+    expect((await call(beto, "GET", PAdmin)).body.agentEditsEditable).toBe(false);
+    const mixed = await call(beto, "PATCH", `${PAdmin}/meta`, {
+      parentVersion: 1,
+      sectorId: sales,
+      agentEdits: "propose",
+    });
+    expect([mixed.status, mixed.body.error.code]).toEqual([403, "wiki.agent_edits.owner"]);
+    const afterMixed = await rowOf(workspaceId, adminDraft.body.slug);
+    expect([afterMixed.sectorId, afterMixed.agentEdits, afterMixed.version]).toEqual([null, "direct", 1]);
+
+    // Same atomic mixed PATCH when moving from Ops (where Beto is a plain member) to Sales (where Beto is lead).
+    const opsDraft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Ops draft",
+      body: "Ops",
+      sectorId: ops,
+    });
+    const POps = `${W(workspaceId)}/pages/${opsDraft.body.slug}`;
+    expect((await call(caio, "GET", POps)).body.agentEditsEditable).toBe(true);
+    expect((await call(beto, "GET", POps)).body.agentEditsEditable).toBe(false);
+    const mixedOps = await call(beto, "PATCH", `${POps}/meta`, {
+      parentVersion: 1,
+      sectorId: sales,
+      agentEdits: "propose",
+    });
+    expect([mixedOps.status, mixedOps.body.error.code]).toEqual([403, "wiki.agent_edits.owner"]);
+    const afterMixedOps = await rowOf(workspaceId, opsDraft.body.slug);
+    expect([afterMixedOps.sectorId, afterMixedOps.agentEdits, afterMixedOps.version]).toEqual([
+      ops,
+      "direct",
+      1,
+    ]);
+
+    // Sector governor (Caio leads Ops) CAN change agentEdits on Ops draft created by Ana.
+    const caioSet = await call(caio, "PATCH", `${POps}/meta`, { parentVersion: 1, agentEdits: "propose" });
+    expect([caioSet.status, caioSet.body.agentEdits]).toEqual([200, "propose"]);
+
+    // 2. Creator's own plain draft vs official vs in-review (draft with officialVersion !== null) vs archived.
+    const mine = await call(beto, "POST", `${W(workspaceId)}/pages`, {
+      title: "Beto handbook",
+      body: "v1",
+      sectorId: ops,
+    });
+    const PMine = `${W(workspaceId)}/pages/${mine.body.slug}`;
+    // Plain draft: creator (Beto), sector lead (Caio), and admin (Ana) all have agentEditsEditable = true.
+    expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    expect((await call(caio, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    expect((await call(ana, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    const betoOwn = await call(beto, "PATCH", `${PMine}/meta`, { parentVersion: 1, agentEdits: "propose" });
+    expect([betoOwn.status, betoOwn.body.agentEdits]).toEqual([200, "propose"]);
+
+    // Promote to official: creator Beto (plain member of Ops) loses agentEditsEditable; sector lead Caio & admin Ana keep it.
+    const promo = await call(caio, "POST", `${PMine}/promote`, { parentVersion: 1 });
+    expect(promo.status).toBe(200);
+    expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
+    expect((await call(caio, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    expect((await call(ana, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    const betoOnOfficial = await call(beto, "PATCH", `${PMine}/meta`, {
+      parentVersion: 2,
+      agentEdits: "direct",
+    });
+    expect([betoOnOfficial.status, betoOnOfficial.body.error.code]).toEqual([403, "wiki.official.governor"]);
+
+    // Edit official page so tip becomes draft with officialVersion = 2 (in review / diverged).
+    const diverged = await call(beto, "PUT", PMine, { parentVersion: 2, body: "v3 in review" });
+    expect([diverged.status, diverged.body.docStatus, diverged.body.officialVersion]).toEqual([
+      200,
+      "draft",
+      2,
+    ]);
+    expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
+    const betoInReview = await call(beto, "PATCH", `${PMine}/meta`, {
+      parentVersion: 3,
+      agentEdits: "direct",
+    });
+    expect([betoInReview.status, betoInReview.body.error.code]).toEqual([403, "wiki.official.governor"]);
+
+    // Move diverged tip to Sales (by admin Ana): pinned official sector is Ops, tip sector is Sales.
+    // Neither Beto (leads only Sales) nor Caio (leads only Ops) governs both sectors; only Ana does.
+    const moved = await call(ana, "PATCH", `${PMine}/meta`, { parentVersion: 3, sectorId: sales });
+    expect([moved.status, moved.body.version, moved.body.officialVersion]).toEqual([200, 4, 2]);
+    expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
+    expect((await call(caio, "GET", PMine)).body.agentEditsEditable).toBe(false);
+    expect((await call(ana, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    expect(
+      (await call(beto, "PATCH", `${PMine}/meta`, { parentVersion: 4, agentEdits: "direct" })).status,
+    ).toBe(403);
+    expect(
+      (await call(caio, "PATCH", `${PMine}/meta`, { parentVersion: 4, agentEdits: "direct" })).status,
+    ).toBe(403);
+
+    // Archive the page: still governed; creator Beto cannot change agentEdits on archived page unless governor.
+    const archived = await call(ana, "PATCH", `${PMine}/meta`, {
+      parentVersion: 4,
+      docStatus: "archived",
+      sectorId: ops,
+    });
+    expect([archived.status, archived.body.docStatus]).toEqual([200, "archived"]);
+    expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
+    expect((await call(caio, "GET", PMine)).body.agentEditsEditable).toBe(true);
+    const betoArchived = await call(beto, "PATCH", `${PMine}/meta`, {
+      parentVersion: 5,
+      agentEdits: "direct",
+    });
+    expect([betoArchived.status, betoArchived.body.error.code]).toEqual([403, "wiki.official.governor"]);
+    const caioArchived = await call(caio, "PATCH", `${PMine}/meta`, {
+      parentVersion: 5,
+      agentEdits: "direct",
+    });
+    expect([caioArchived.status, caioArchived.body.agentEdits]).toEqual([200, "direct"]);
+  });
 });

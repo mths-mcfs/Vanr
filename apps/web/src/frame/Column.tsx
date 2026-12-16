@@ -26,7 +26,14 @@ import type { RouteId } from "../routes.ts";
 import { useCurrentParam, useCurrentRouteId } from "./hooks.ts";
 import { Personalize } from "./Personalize.tsx";
 import { runBadge } from "./RunControls.tsx";
-import { type AreaRoute, canOpenSettingsSection, type PlaceId, placeOf, settingsFor } from "./sections.ts";
+import {
+  type AreaRoute,
+  canOpenSettingsSection,
+  canSeeSkillsInNav,
+  type PlaceId,
+  placeOf,
+  visibleSettingsFor,
+} from "./sections.ts";
 
 export type ColumnProps = {
   workspace: WorkspaceSummary;
@@ -529,7 +536,7 @@ function SettingsColumn({
       <Head>{t("rail.settings")}</Head>
       <Group>
         <Items>
-          {settingsFor(workspace.role).map((name) => (
+          {visibleSettingsFor(workspace.role).map((name) => (
             <li key={name}>
               <AppLink
                 className="col__item"
@@ -541,9 +548,11 @@ function SettingsColumn({
               </AppLink>
             </li>
           ))}
-          <Item route="skills" workspaceId={workspaceId}>
-            {t("route.skills")}
-          </Item>
+          {canSeeSkillsInNav(workspace.role) && (
+            <Item route="skills" workspaceId={workspaceId}>
+              {t("route.skills")}
+            </Item>
+          )}
         </Items>
       </Group>
       <Group label={t("settings.you")}>

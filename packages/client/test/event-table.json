@@ -153,6 +153,7 @@
     "thread.started",
     "turn.completed",
     "turn.failed",
-    "work_tag.list_updated"
+    "work_tag.list_updated",
+    "work_template.list_updated"
   ]
 }

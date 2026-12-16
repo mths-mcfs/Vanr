@@ -26,6 +26,10 @@ export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
   withIssue: (handler: (scope: Scope, issue: Issue, params: Params) => FilesReply) => Op;
   /** Checks whether the caller may mutate the issue (403 for private project viewers). */
   canEdit?: (scope: Scope, issue: Issue) => FilesReply | null;
+  /** Role of the caller on a project ("none" when missing or invisible), for project-scoped issue views. */
+  projectRole?: (scope: Scope, projectId: string) => "none" | "viewer" | "editor" | "manager";
+  /** Emits an audience-scoped `project.updated` event when a shared project view changes. */
+  emitProjectUpdated?: (workspaceId: string, projectId: string) => void;
 };
 
 type FakeSession = T.IssueSession & { workspaceId: string };
@@ -36,6 +40,7 @@ const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 const fail = (status: number, code: string, message: string) => reply(status, { error: { code, message } });
 const missing = () => fail(404, "not_found", "Issue not found");
 const OPEN: T.IssueSessionState[] = ["pending", "active", "awaiting_input"];
+const EMPTY_FILTER: T.IssueFilter = { match: "all", rules: [] };
 export const isClosed = (stage: T.IssueStage) => stage === "done" || stage === "canceled";
 
 export class FakeIssueExtras {
@@ -466,29 +471,64 @@ export class FakeIssueExtras {
           if (issue.workspaceId === scope.workspaceId) delete issue.fields[field.id];
         return fieldsOf(scope.workspaceId);
       }),
-      listIssueViews: kit.within((scope) =>
-        reply(200, {
+      listIssueViews: kit.within((scope, params) => {
+        const projectId = typeof params.projectId === "string" ? params.projectId : undefined;
+        if (projectId !== undefined && projectId !== "none") {
+          const role = kit.projectRole?.(scope, projectId) ?? "none";
+          if (role === "none") return fail(404, "not_found", "Project not found");
+        }
+        return reply(200, {
           views: this.views
             .filter(
               (view) =>
                 view.workspaceId === scope.workspaceId && (view.shared || view.createdBy === scope.user.id),
             )
+            .filter((view) => {
+              const vp = view.projectId ?? null;
+              if (projectId === "none") return vp === null;
+              if (projectId !== undefined) return vp === projectId;
+              if (vp === null) return true;
+              return (kit.projectRole?.(scope, vp) ?? "none") !== "none";
+            })
+            .slice(0, 200)
             .map(viewOut),
-        }),
-      ),
+        });
+      }),
       createIssueView: kit.within((scope, params) => {
+        const name = String(params.name ?? "").trim();
+        if (name === "" || name.length > 60) return fail(400, "invalid_request", "A view needs a name");
+        const projectId =
+          "projectId" in params && typeof params.projectId === "string" ? params.projectId : null;
+        if (projectId !== null) {
+          const role = kit.projectRole?.(scope, projectId) ?? "none";
+          if (role === "none") return fail(404, "not_found", "Project not found");
+          if (role === "viewer") {
+            return fail(403, "forbidden", "You don't have permission for this project action");
+          }
+        }
         const at = kit.now();
         const view: FakeView = {
           id: kit.id("iview"),
           workspaceId: scope.workspaceId,
+          projectId,
           createdAt: at,
           createdBy: scope.user.id,
-          filter: params.filter as T.IssueFilter,
-          name: String(params.name ?? "").trim(),
+          filter: (params.filter as T.IssueFilter | undefined) ?? EMPTY_FILTER,
+          viewType:
+            "viewType" in params
+              ? ((params.viewType as T.ProjectViewType | null | undefined) ?? null)
+              : "list",
+          groupBy: "groupBy" in params && typeof params.groupBy === "string" ? params.groupBy : null,
+          sortBy: Array.isArray(params.sortBy) ? (params.sortBy as T.IssueViewSort[]) : null,
+          columns: Array.isArray(params.columns) ? (params.columns as string[]) : null,
+          name,
           shared: params.shared === true,
           updatedAt: at,
         };
         this.views.unshift(view);
+        if (projectId !== null && view.shared) {
+          kit.emitProjectUpdated?.(scope.workspaceId, projectId);
+        }
         return reply(201, viewOut(view));
       }),
       updateIssueView: kit.within((scope, params) => {
@@ -499,11 +539,52 @@ export class FakeIssueExtras {
             (each.shared || each.createdBy === scope.user.id),
         );
         if (view === undefined) return fail(404, "not_found", "View not found");
-        if (view.createdBy !== scope.user.id) return fail(403, "forbidden", "Only its author changes a view");
+        const currentProjId = view.projectId ?? null;
+        if (currentProjId !== null) {
+          const role = kit.projectRole?.(scope, currentProjId) ?? "none";
+          if (role === "none") return fail(404, "not_found", "View not found");
+          if (view.createdBy === scope.user.id) {
+            if (role === "viewer") {
+              return fail(403, "forbidden", "You don't have permission for this project action");
+            }
+          } else if (role !== "manager") {
+            return fail(403, "forbidden", "Only its author or a project manager changes a view");
+          }
+        } else if (view.createdBy !== scope.user.id) {
+          return fail(403, "forbidden", "Only its author changes a view");
+        }
+        const nextProjId =
+          "projectId" in params
+            ? typeof params.projectId === "string"
+              ? params.projectId
+              : null
+            : currentProjId;
+        if (nextProjId !== currentProjId && nextProjId !== null) {
+          const role = kit.projectRole?.(scope, nextProjId) ?? "none";
+          if (role === "none") return fail(404, "not_found", "Project not found");
+          if (role === "viewer") {
+            return fail(403, "forbidden", "You don't have permission for this project action");
+          }
+        }
+        const wasShared = view.shared;
         if (typeof params.name === "string") view.name = params.name.trim();
         if (params.filter !== undefined) view.filter = params.filter as T.IssueFilter;
+        if ("projectId" in params) view.projectId = nextProjId;
+        if ("viewType" in params)
+          view.viewType = (params.viewType as T.ProjectViewType | null | undefined) ?? null;
+        if ("groupBy" in params) view.groupBy = typeof params.groupBy === "string" ? params.groupBy : null;
+        if ("sortBy" in params)
+          view.sortBy = Array.isArray(params.sortBy) ? (params.sortBy as T.IssueViewSort[]) : null;
+        if ("columns" in params)
+          view.columns = Array.isArray(params.columns) ? (params.columns as string[]) : null;
         if (typeof params.shared === "boolean") view.shared = params.shared;
         view.updatedAt = kit.now();
+        if (wasShared || view.shared) {
+          if (currentProjId !== null) kit.emitProjectUpdated?.(scope.workspaceId, currentProjId);
+          if (nextProjId !== null && nextProjId !== currentProjId) {
+            kit.emitProjectUpdated?.(scope.workspaceId, nextProjId);
+          }
+        }
         return reply(200, viewOut(view));
       }),
       deleteIssueView: kit.within((scope, params) => {
@@ -514,10 +595,25 @@ export class FakeIssueExtras {
             (each.shared || each.createdBy === scope.user.id),
         );
         if (view === undefined) return fail(404, "not_found", "View not found");
+        const currentProjId = view.projectId ?? null;
         const admin = scope.role === "admin" || scope.role === "owner";
-        if (view.createdBy !== scope.user.id && !(view.shared && admin))
+        if (currentProjId !== null) {
+          const role = kit.projectRole?.(scope, currentProjId) ?? "none";
+          if (role === "none") return fail(404, "not_found", "View not found");
+          if (view.createdBy === scope.user.id) {
+            if (role === "viewer") {
+              return fail(403, "forbidden", "You don't have permission for this project action");
+            }
+          } else if (!(view.shared && role === "manager")) {
+            return fail(403, "forbidden", "Only its author or a project manager removes a view");
+          }
+        } else if (view.createdBy !== scope.user.id && !(view.shared && admin)) {
           return fail(403, "forbidden", "Only its author or an admin removes a view");
+        }
         this.views = this.views.filter((each) => each.id !== view.id);
+        if (currentProjId !== null && view.shared) {
+          kit.emitProjectUpdated?.(scope.workspaceId, currentProjId);
+        }
         return reply(204, null);
       }),
     };

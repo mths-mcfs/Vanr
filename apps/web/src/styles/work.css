@@ -498,6 +498,39 @@
     min-width: 7rem;
   }
 
+  /* Session cap row: keep the label readable and never clipped on narrow (390px) viewports. */
+  .work-issue__cap {
+    flex-wrap: wrap;
+    row-gap: var(--vr-space-1);
+  }
+
+  .work-issue__cap .vr-row__title {
+    flex: 1 1 auto;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .work-issue__cap .vr-row__detail {
+    flex: 1 0 100%;
+    order: 3;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .work-issue__cap.vr-row .vr-row__value {
+    flex: 0 1 7.5rem;
+    min-width: 0;
+    margin-inline-start: auto;
+  }
+
+  .work-issue__cap .vr-row__value input.vr-control {
+    width: 7.5rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   /* A row whose words are a sentence: it wraps instead of being cut. */
   .work-issue__note .vr-row__title {
     overflow: visible;

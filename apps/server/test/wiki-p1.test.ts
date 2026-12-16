@@ -410,6 +410,72 @@ describe("per-page access", () => {
     );
   });
 
+  test("agentEdits ACL: creator, admin, locked page, and 404 on restricted page", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const anas = await ana.api.wiki.createWikiPage(workspaceId, { title: "Management Guide", body: "rule" });
+    expect((await ana.api.wiki.getWikiPage(workspaceId, anas.slug)).agentEditsEditable).toBe(true);
+    expect((await beto.api.wiki.getWikiPage(workspaceId, anas.slug)).agentEditsEditable).toBe(false);
+    // Plain member cannot change agentEdits (or probe with same value) on a page created by management.
+    for (const mode of ["propose", "direct"] as const) {
+      const err = await apiError(
+        beto.api.wiki.updateWikiPageMeta(workspaceId, anas.slug, { parentVersion: 1, agentEdits: mode }),
+      );
+      expect([err.status, err.code]).toEqual([403, "wiki.agent_edits.owner"]);
+    }
+    expect((await rowOf(workspaceId, anas.slug)).agentEdits).toBe("direct");
+
+    // Plain member CAN change agentEdits on their own plain draft (and one created by an agent for them).
+    const betos = await beto.api.wiki.createWikiPage(workspaceId, { title: "Beto Notes", body: "draft" });
+    expect((await beto.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(true);
+    const tightened = await beto.api.wiki.updateWikiPageMeta(workspaceId, betos.slug, {
+      parentVersion: 1,
+      agentEdits: "propose",
+    });
+    expect(tightened.agentEdits).toBe("propose");
+    const forBeto = await createPage(server.deps, {
+      workspaceId,
+      title: "Draft by Lia",
+      body: "x",
+      author: { type: "agent", id: "agt_lia", actingFor: beto.user.id },
+    });
+    expect((await beto.api.wiki.getWikiPage(workspaceId, forBeto.slug)).agentEditsEditable).toBe(true);
+    expect(
+      (
+        await beto.api.wiki.updateWikiPageMeta(workspaceId, forBeto.slug, {
+          parentVersion: 1,
+          agentEdits: "propose",
+        })
+      ).agentEdits,
+    ).toBe("propose");
+
+    // Locked page: creator gets wiki.page_locked and agentEditsEditable is false; admin still changes it.
+    await ana.api.wiki.lockWikiPage(workspaceId, betos.slug, true);
+    expect((await beto.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(false);
+    expect((await ana.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(true);
+    const locked = await apiError(
+      beto.api.wiki.updateWikiPageMeta(workspaceId, betos.slug, { parentVersion: 1, agentEdits: "direct" }),
+    );
+    expect([locked.status, locked.code]).toEqual([403, "wiki.page_locked"]);
+    expect(
+      (
+        await ana.api.wiki.updateWikiPageMeta(workspaceId, betos.slug, {
+          parentVersion: 1,
+          agentEdits: "direct",
+        })
+      ).agentEdits,
+    ).toBe("direct");
+
+    // Restricted/unreadable page answers 404 (never leaks existence with 403).
+    const restricted = await ana.api.wiki.setWikiPageAccess(workspaceId, anas.slug, restrictPrivate);
+    const hidden = await apiError(
+      beto.api.wiki.updateWikiPageMeta(workspaceId, restricted.slug, {
+        parentVersion: 1,
+        agentEdits: "propose",
+      }),
+    );
+    expect(hidden.status).toBe(404);
+  });
+
   test("a person taken off the workspace stays on the list but reads nothing; an id of another workspace is 404", async () => {
     const { workspaceId, ana, beto } = await team();
     const other = await team();

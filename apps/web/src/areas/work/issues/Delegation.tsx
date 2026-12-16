@@ -10,7 +10,7 @@ import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { cleanDelegation, DELEGATION_FIELD_MAX, DELEGATION_KEYS } from "./rules.ts";
-import { type Actors, isClosed, Part, useOutcome, usePrincipal } from "./shared.tsx";
+import { type Actors, isClosed, Part, useOutcome, usePrincipal, useSeesUsage } from "./shared.tsx";
 
 /** The highest session cap the server takes, in dollars. */
 export const SESSION_CAP_MAX = 1000;
@@ -146,8 +146,10 @@ export function AgentPart({
     ],
     onError: (error) => outcome.failed(error),
   });
+  const seesUsage = useSeesUsage(workspaceId);
   const delegate = issue.delegate;
   const handable = delegate === null && principal !== null && !isClosed(issue.status);
+  const showSessionCap = seesUsage && (delegate !== null || issue.sessionCapUsd !== null);
   return (
     <Part label={t("issue.agent")}>
       <Group>
@@ -184,12 +186,14 @@ export function AgentPart({
             onClick={() => setLimiting(true)}
           />
         )}
-        <SessionCap
-          key={issue.sessionCapUsd ?? "none"}
-          value={issue.sessionCapUsd}
-          busy={busy}
-          onSave={(sessionCapUsd) => onPatch({ sessionCapUsd })}
-        />
+        {showSessionCap && (
+          <SessionCap
+            key={issue.sessionCapUsd ?? "none"}
+            value={issue.sessionCapUsd}
+            busy={busy}
+            onSave={(sessionCapUsd) => onPatch({ sessionCapUsd })}
+          />
+        )}
       </Group>
       <Sessions workspaceId={workspaceId} issue={issue} actors={actors} />
       {limiting && (
@@ -199,30 +203,40 @@ export function AgentPart({
   );
 }
 
-/** The cap per session as a row: empty takes it away; saved when the field is left or on Enter. */
-function SessionCap({
-  value,
-  busy,
-  onSave,
-}: {
-  value: number | null;
-  busy: boolean;
-  onSave: (cap: number | null) => void;
-}) {
-  const t = useMessages("work");
-  const [text, setText] = useState(value === null ? "" : String(value));
+export function parseSessionCap(text: string): { value: number | null; valid: boolean } {
   const parsed = text.trim() === "" ? null : Number(text.replace(",", "."));
   const valid = parsed === null || (Number.isFinite(parsed) && parsed > 0 && parsed <= SESSION_CAP_MAX);
+  return { value: valid ? parsed : null, valid };
+}
+
+/** The cap per session as a row: empty takes it away; saves on blur/Enter or binds to controlled form text. */
+export function SessionCap({
+  value,
+  text: controlledText,
+  busy,
+  onSave,
+  onTextChange,
+}: {
+  value: number | null;
+  text?: string;
+  busy: boolean;
+  onSave?: (cap: number | null) => void;
+  onTextChange?: (next: string) => void;
+}) {
+  const t = useMessages("work");
+  const [localText, setLocalText] = useState(value === null ? "" : String(value));
+  const text = controlledText ?? localText;
+  const parsed = parseSessionCap(text);
   const commit = () => {
-    if (valid && parsed !== value) onSave(parsed);
+    if (onSave !== undefined && parsed.valid && parsed.value !== value) onSave(parsed.value);
   };
   return (
     <Row
       kind="property"
-      className="work-issue__edit"
+      className="work-issue__edit work-issue__cap"
       title={t("issue.sessionCap")}
       detail={
-        valid ? undefined : (
+        parsed.valid ? undefined : (
           <span className="work-error" role="alert">
             {t("issue.sessionCapInvalid", { max: SESSION_CAP_MAX })}
           </span>
@@ -232,15 +246,19 @@ function SessionCap({
         <Input
           size="sm"
           aria-label={t("issue.sessionCap")}
-          aria-invalid={!valid || undefined}
+          aria-invalid={!parsed.valid || undefined}
           inputMode="decimal"
           placeholder={t("issue.sessionCapNone")}
           value={text}
           disabled={busy}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (controlledText === undefined) setLocalText(next);
+            onTextChange?.(next);
+          }}
           onBlur={commit}
           onKeyDown={(event) => {
-            if (event.key === "Enter") commit();
+            if (event.key === "Enter" && onSave !== undefined) commit();
           }}
         />
       }

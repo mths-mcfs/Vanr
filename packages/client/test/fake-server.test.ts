@@ -493,4 +493,1033 @@ describe("fake server", () => {
     });
     expect(wsLegacyFallback.delegate).toEqual({ type: "agent", id: "agt_1" });
   });
+
+  test("PR-5 parity: projectId uploads, comment attachment ACL & unlinking, pageRefs, and ACL-safe links", async () => {
+    const { api, workspaceId, server } = setup();
+    server.state.wikiPages.push(
+      {
+        id: "kp_pub",
+        workspaceId,
+        slug: "guide",
+        title: "Guide",
+        deletedAt: null,
+        access: null,
+      },
+      {
+        id: "kp_priv",
+        workspaceId,
+        slug: "exec-only",
+        title: "Exec Only",
+        deletedAt: null,
+        access: { kind: "private", userIds: ["user_ada"] },
+      },
+    );
+    server.state.bases.push(
+      { id: "db_pub", workspaceId, title: "Public Base", pageId: null, sourceFileId: null },
+      { id: "db_priv", workspaceId, title: "Private Base", pageId: "kp_priv", sourceFileId: null },
+    );
+    server.state.baseRows.push(
+      { id: "row_pub", workspaceId, databaseId: "db_pub", tableId: "tbl_pub", title: "Alpha" },
+      { id: "row_priv", workspaceId, databaseId: "db_priv", tableId: "tbl_priv", title: "Secret" },
+    );
+
+    // Upload private project file via multipart & resumable upload
+    const privUpload = await api.uploadFile({
+      workspaceId,
+      body: {
+        file: { blob: new Blob(["secret"], { type: "text/plain" }), fileName: "board.txt" },
+        projectId: "prj_board",
+      },
+    });
+    expect(privUpload.projectId).toBe("prj_board");
+    const pubUpload = await api.uploadFile({
+      workspaceId,
+      body: {
+        file: { blob: new Blob(["public"], { type: "text/plain" }), fileName: "readme.txt" },
+      },
+    });
+    expect(pubUpload.projectId).toBeNull();
+
+    const sess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "chunk.txt", size: 5, projectId: "prj_board" },
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: sess.id,
+      query: { offset: 0 },
+      body: new Blob(["12345"]),
+    });
+    const completed = await api.completeFileUpload({ workspaceId, uploadId: sess.id });
+    expect(completed.projectId).toBe("prj_board");
+
+    // Task comment with public + private attachments and public + private pageRefs
+    const task = await api.createIssue({
+      workspaceId,
+      body: { title: "Review docs", projectId: "prj_firmware" },
+    });
+    const comment = await api.createIssueComment({
+      workspaceId,
+      issueId: task.id,
+      body: {
+        text: "See docs",
+        attachedFileIds: [pubUpload.id, privUpload.id],
+        pageRefs: [
+          { pageId: "kp_pub", title: "spoof" },
+          { pageId: "kp_priv", title: "spoof" },
+        ],
+      },
+    });
+    expect(comment.attachments).toEqual([pubUpload.id, privUpload.id]);
+    expect(comment.pageRefs).toEqual([
+      { pageId: "kp_pub", slug: "guide", title: "Guide" },
+      { pageId: "kp_priv", slug: "exec-only", title: "Exec Only" },
+    ]);
+
+    // Links CRUD + URL validation + dedupe
+    const badUrl = await api
+      .createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: "javascript:alert(1)" },
+      })
+      .catch((e) => e);
+    expect(badUrl).toMatchObject({ status: 400, code: "invalid_url" });
+    const lWikiPub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_pub" },
+    });
+    const lWikiPriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_priv" },
+    });
+    const lBasePub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base", targetId: "db_pub" },
+    });
+    const lBasePriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base", targetId: "db_priv" },
+    });
+    const lRowPub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_pub", targetMeta: { databaseId: "db_pub" } },
+    });
+    const lRowPriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_priv", targetMeta: { databaseId: "db_priv" } },
+    });
+    const lUrl = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "url", url: "https://vanr.dev", label: "Vanr" },
+    });
+    expect((await api.listIssueLinks({ workspaceId, issueId: task.id })).length).toBe(7);
+
+    // Sam cannot see private files, private pageRefs, or private links, and cannot upload to prj_board
+    server.signIn("user_sam");
+    expect((await api.listFiles({ workspaceId })).map((f) => f.id)).toEqual([pubUpload.id]);
+    expect(await api.getFile({ workspaceId, fileId: privUpload.id }).catch((e) => e)).toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect(
+      await api
+        .uploadFile({
+          workspaceId,
+          body: {
+            file: { blob: new Blob(["x"]), fileName: "x.txt" },
+            projectId: "prj_board",
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    const samActivity = await api.getIssueActivity({ workspaceId, issueId: task.id });
+    expect(samActivity[0]?.attachments).toEqual([pubUpload.id]);
+    expect(samActivity[0]?.pageRefs).toEqual([{ pageId: "kp_pub", slug: "guide", title: "Guide" }]);
+    expect(
+      await api
+        .removeCommentAttachment({
+          workspaceId,
+          issueId: task.id,
+          activityId: comment.id,
+          fileId: privUpload.id,
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    const samLinks = await api.listIssueLinks({ workspaceId, issueId: task.id });
+    expect(samLinks.map((l) => l.id)).toEqual([lWikiPub.id, lBasePub.id, lRowPub.id, lUrl.id]);
+    expect(lWikiPriv.id && lBasePriv.id && lRowPriv.id).toBeTruthy();
+
+    // Ada unlinks pubUpload from comment: removed from comment, file stays in Drive; deletes link
+    server.signIn("user_ada");
+    const unlinked = await api.removeCommentAttachment({
+      workspaceId,
+      issueId: task.id,
+      activityId: comment.id,
+      fileId: pubUpload.id,
+    });
+    expect(unlinked.attachments).toEqual([privUpload.id]);
+    expect((await api.getFile({ workspaceId, fileId: pubUpload.id })).id).toBe(pubUpload.id);
+    await api.deleteIssueLink({ workspaceId, issueId: task.id, linkId: lUrl.id });
+    expect((await api.listIssueLinks({ workspaceId, issueId: task.id })).some((l) => l.id === lUrl.id)).toBe(
+      false,
+    );
+  });
+
+  test("supports createFile, getFileUpload, resumable version uploads with 409 conflict & idempotent complete, and viewer capability flags (S2/S5)", async () => {
+    const server = createFakeServer();
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    // createFile (structured document) on private project
+    const doc = await api.createFile({
+      workspaceId,
+      body: {
+        title: "Board Memo",
+        projectId: "prj_board",
+        content: { kind: "document", markdown: "# Board Memo" },
+      },
+    });
+    expect(doc.kind).toBe("document");
+    expect(doc.projectId).toBe("prj_board");
+    expect(doc.version).toBe(1);
+    expect(doc.editable).toBe(true);
+    expect(doc.deletable).toBe(true);
+    expect(doc.content).toEqual({ kind: "document", markdown: "# Board Memo" });
+
+    // Resumable upload v1 with getFileUpload
+    const v1Sess = await api.createFileUpload({
+      workspaceId,
+      body: {
+        fileName: "spec.bin",
+        size: 4,
+        contentType: "application/octet-stream",
+        projectId: "prj_board",
+      },
+    });
+    expect((await api.getFileUpload({ workspaceId, uploadId: v1Sess.id })).offset).toBe(0);
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: v1Sess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2, 3, 4])]),
+    });
+    expect((await api.getFileUpload({ workspaceId, uploadId: v1Sess.id })).offset).toBe(4);
+    const v1 = await api.completeFileUpload({ workspaceId, uploadId: v1Sess.id });
+    expect(v1.version).toBe(1);
+    expect(v1.projectId).toBe("prj_board");
+    const filesCountAfterV1 = server.state.files.length;
+
+    // Kind mismatch on document target and mismatched projectId are rejected
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "bad.bin", size: 2, fileId: doc.id, parentVersion: 1 },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "file.kind_mismatch" });
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "bad.bin", size: 2, fileId: v1.id, projectId: "prj_firmware", parentVersion: 1 },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Two concurrent resumable v2 uploads targeting v1.id with parentVersion: 1
+    const v2Sess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "spec-v2.bin", size: 5, fileId: v1.id, parentVersion: 1 },
+    });
+    const staleSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "spec-stale.bin", size: 3, fileId: v1.id, parentVersion: 1 },
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: v2Sess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2, 3, 4, 5])]),
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: staleSess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([9, 8, 7])]),
+    });
+
+    const v2 = await api.completeFileUpload({ workspaceId, uploadId: v2Sess.id });
+    expect(v2.id).toBe(v1.id);
+    expect(v2.version).toBe(2);
+    expect(v2.viewVersion).toBe(2);
+    expect(v2.projectId).toBe("prj_board");
+    expect(server.state.files.length).toBe(filesCountAfterV1);
+
+    // Repeating completeFileUpload returns the exact same file & version 2 idempotently
+    const v2Replay = await api.completeFileUpload({ workspaceId, uploadId: v2Sess.id });
+    expect(v2Replay.id).toBe(v1.id);
+    expect(v2Replay.version).toBe(2);
+    expect(v2Replay.viewVersion).toBe(2);
+    expect(server.state.files.length).toBe(filesCountAfterV1);
+
+    // Completing staleSess with parentVersion 1 fails with 409 file.version_conflict
+    expect(
+      await api.completeFileUpload({ workspaceId, uploadId: staleSess.id }).catch((e) => e),
+    ).toMatchObject({ status: 409, code: "file.version_conflict" });
+
+    // Viewer on prj_board sees editable=false and deletable=false on list and detail
+    await api.addProjectMember({
+      workspaceId,
+      projectId: "prj_board",
+      body: { userId: "user_sam", role: "viewer" },
+    });
+    server.signIn("user_sam");
+    const samFiles = await api.listFiles({ workspaceId });
+    expect(samFiles.find((f) => f.id === doc.id)?.deletable).toBe(false);
+    expect(samFiles.find((f) => f.id === v1.id)?.deletable).toBe(false);
+    const samDetail = await api.getFile({ workspaceId, fileId: v1.id });
+    expect(samDetail.editable).toBe(false);
+    expect(samDetail.deletable).toBe(false);
+    expect(
+      await api
+        .createFile({
+          workspaceId,
+          body: {
+            title: "Blocked",
+            projectId: "prj_board",
+            content: { kind: "document", markdown: "nope" },
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 403, code: "forbidden" });
+  });
+
+  test("enforces pre-dedupe comment array caps (10 files, 20 pageRefs) and 100-link cap with duplicate 200 and orphan pruning (S6)", async () => {
+    const server = createFakeServer();
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    const uploaded = await api.uploadFile({
+      workspaceId,
+      body: { file: { blob: new Blob(["ok"]), fileName: "ok.txt" } },
+    });
+    server.state.wikiPages.push(
+      { id: "kp_a", workspaceId, slug: "a", title: "Page A", deletedAt: null, access: null },
+      {
+        id: "kp_priv_s6",
+        workspaceId,
+        slug: "priv-s6",
+        title: "Private S6",
+        deletedAt: null,
+        access: { kind: "private", userIds: ["user_ada"] },
+      },
+    );
+    server.state.bases.push({
+      id: "db_s6",
+      workspaceId,
+      title: "Temp Base",
+      pageId: null,
+      sourceFileId: null,
+    });
+    server.state.baseRows.push({
+      id: "row_s6",
+      workspaceId,
+      databaseId: "db_s6",
+      tableId: "tbl_s6",
+      title: "Temp Row",
+    });
+
+    const task = await api.createIssue({
+      workspaceId,
+      body: { title: "Limits test", projectId: "prj_firmware" },
+    });
+
+    // 11 attachedFileIds (even all duplicates of 1 valid file!) rejected BEFORE dedupe with 400
+    expect(
+      await api
+        .createIssueComment({
+          workspaceId,
+          issueId: task.id,
+          body: { text: "Too many files", attachedFileIds: Array.from({ length: 11 }, () => uploaded.id) },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // 21 pageRefs (even all duplicates of 1 valid page!) rejected BEFORE dedupe with 400
+    expect(
+      await api
+        .createIssueComment({
+          workspaceId,
+          issueId: task.id,
+          body: {
+            text: "Too many pages",
+            pageRefs: Array.from({ length: 21 }, () => ({ pageId: "kp_a", title: "Page A" })),
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Fill 100 links: 1 base_row + 1 private wiki page + 98 URLs
+    await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_s6", targetMeta: { databaseId: "db_s6" } },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_priv_s6" },
+    });
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: `https://vanr.dev/item/${i}` },
+      });
+    }
+
+    // At 100 links: duplicate returns HTTP 200; new URL returns 409 issue.too_many_links
+    const dupRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/item/0" }),
+    });
+    expect(dupRes.status).toBe(200);
+
+    expect(
+      await api
+        .createIssueLink({
+          workspaceId,
+          issueId: task.id,
+          body: { targetKind: "url", url: "https://vanr.dev/item/101" },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Permanently deleting db_s6 frees 1 slot -> new URL succeeds with 201 (while private wiki page stays preserved!)
+    server.state.bases = server.state.bases.filter((b) => b.id !== "db_s6");
+    server.state.baseRows = server.state.baseRows.filter((r) => r.databaseId !== "db_s6");
+    const afterPruneRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/item/101" }),
+    });
+    expect(afterPruneRes.status).toBe(201);
+    // Back at 100 links (private page NOT pruned), so 102nd fails with 409
+    expect(
+      await api
+        .createIssueLink({
+          workspaceId,
+          issueId: task.id,
+          body: { targetKind: "url", url: "https://vanr.dev/item/102" },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.too_many_links" });
+  });
+
+  test("rejects blank or oversized projectId on createFile and createFileUpload (S8) and enforces persisted upload expiry (S9)", async () => {
+    let nowMs = Date.parse("2026-11-02T09:00:00.000Z");
+    const server = createFakeServer({ now: () => new Date(nowMs) });
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    // S8: blank or >64-char projectId rejected with 400 invalid_request before converting to null
+    for (const badProjectId of ["", "   ", "p".repeat(65)]) {
+      expect(
+        await api
+          .createFile({
+            workspaceId,
+            body: {
+              title: "Blank Project",
+              projectId: badProjectId,
+              content: { kind: "document", markdown: "x" },
+            },
+          })
+          .catch((e) => e),
+      ).toMatchObject({ status: 400, code: "invalid_request" });
+      expect(
+        await api
+          .createFileUpload({
+            workspaceId,
+            body: { fileName: "blank.bin", size: 4, projectId: badProjectId },
+          })
+          .catch((e) => e),
+      ).toMatchObject({ status: 400, code: "invalid_request" });
+    }
+
+    const existing = await api.uploadFile({
+      workspaceId,
+      body: { file: { blob: new Blob(["init"]), fileName: "init.bin" } },
+    });
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "v2.bin", size: 4, fileId: existing.id, projectId: "   " },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S9: expiresAt persists across GET (never renewed on GET) and expires after 25h without parts (404 on GET & complete)
+    const zeroSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "expire-me.bin", size: 0 },
+    });
+    const initialExpires = zeroSess.expiresAt;
+    expect(Date.parse(initialExpires)).toBe(nowMs + 24 * 60 * 60_000);
+
+    // Advance 2h: GET returns the exact persisted expiresAt (does NOT renew)
+    nowMs += 2 * 60 * 60_000;
+    const afterGet = await api.getFileUpload({ workspaceId, uploadId: zeroSess.id });
+    expect(afterGet.expiresAt).toBe(initialExpires);
+
+    // Advance another 23h (25h total without parts): GET, PUT and complete all return 404
+    nowMs += 23 * 60 * 60_000;
+    expect(await api.getFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e)).toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: zeroSess.id,
+          query: { offset: 0 },
+          body: new Blob([]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+    expect(
+      await api.completeFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    // Accepting a part renews expiresAt so completing >24h after creation (but <24h after the part) succeeds
+    const renewedSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "renew.bin", size: 4 },
+    });
+    nowMs += 12 * 60 * 60_000;
+    const afterPart1 = await api.replaceFileUpload({
+      workspaceId,
+      uploadId: renewedSess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2])]),
+    });
+    const renewedExpires = afterPart1.expiresAt;
+    expect(Date.parse(renewedExpires)).toBe(nowMs + 24 * 60 * 60_000);
+
+    // Advance 20h (32h after creation, 20h after part 1): GET keeps renewedExpires, part 2 + complete succeed
+    nowMs += 20 * 60 * 60_000;
+    expect((await api.getFileUpload({ workspaceId, uploadId: renewedSess.id })).expiresAt).toBe(
+      renewedExpires,
+    );
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: renewedSess.id,
+      query: { offset: 2 },
+      body: new Blob([new Uint8Array([3, 4])]),
+    });
+    const completed = await api.completeFileUpload({ workspaceId, uploadId: renewedSess.id });
+    expect(completed.version).toBe(1);
+
+    // Rejected parts (0 bytes -> 400 upload.empty_part; >remaining -> 413 upload.part_too_large) must NOT renew expiresAt
+    const emptyPartSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "empty-part.bin", size: 4 },
+    });
+    const oversizePartSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "oversize-part.bin", size: 4 },
+    });
+    const emptyInitialExpires = emptyPartSess.expiresAt;
+    const oversizeInitialExpires = oversizePartSess.expiresAt;
+
+    nowMs += 23 * 60 * 60_000;
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: emptyPartSess.id,
+          query: { offset: 0 },
+          body: new Blob([]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "upload.empty_part" });
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: oversizePartSess.id,
+          query: { offset: 0 },
+          body: new Blob([new Uint8Array([1, 2, 3, 4, 5])]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 413, code: "upload.part_too_large" });
+
+    // Both sessions still have original offset=0 and original expiresAt at hour 23
+    expect(await api.getFileUpload({ workspaceId, uploadId: emptyPartSess.id })).toMatchObject({
+      offset: 0,
+      expiresAt: emptyInitialExpires,
+    });
+    expect(await api.getFileUpload({ workspaceId, uploadId: oversizePartSess.id })).toMatchObject({
+      offset: 0,
+      expiresAt: oversizeInitialExpires,
+    });
+
+    // At hour 25 (2h later), both sessions have expired and return 404 on GET and complete
+    nowMs += 2 * 60 * 60_000;
+    for (const id of [emptyPartSess.id, oversizePartSess.id]) {
+      expect(await api.getFileUpload({ workspaceId, uploadId: id }).catch((e) => e)).toMatchObject({
+        status: 404,
+        code: "not_found",
+      });
+      expect(await api.completeFileUpload({ workspaceId, uploadId: id }).catch((e) => e)).toMatchObject({
+        status: 404,
+        code: "not_found",
+      });
+    }
+  });
+
+  test("my-work, atomic bulk updates, templates, and project-scoped issue views work against the fake server", async () => {
+    const { api, workspaceId, server } = setup();
+
+    // Seeded templates include both a project template and a task template.
+    const seededTemplates = await api.listWorkTemplates({ workspaceId });
+    expect(seededTemplates.map((t) => t.kind).sort()).toEqual(["project", "task"]);
+
+    // Apply project template -> creates project + custom statuses + starter tasks + subtasks + checklists.
+    const projectTpl = seededTemplates.find((t) => t.kind === "project");
+    const taskTpl = seededTemplates.find((t) => t.kind === "task");
+    if (!projectTpl || !taskTpl) throw new Error("Expected seeded project and task templates");
+
+    const appliedProject = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: projectTpl.id,
+      body: { name: "Q1 Release", visibility: "workspace" },
+    });
+    expect(appliedProject.projectId).toBeTruthy();
+    const createdProj = await api.getProject({
+      workspaceId,
+      projectId: appliedProject.projectId as string,
+    });
+    expect(createdProj.name).toBe("Q1 Release");
+    expect(createdProj.statuses?.map((s) => s.name)).toEqual([
+      "Planning",
+      "Building",
+      "Review",
+      "Launched",
+      "Dropped",
+    ]);
+    const projIssues = await api.listIssues({
+      workspaceId,
+      query: { projectId: createdProj.id },
+    });
+    const scopeTask = projIssues.find((i) => i.title === "Confirm launch scope");
+    expect(scopeTask?.subIssues).toHaveLength(2);
+    expect(await api.listIssueChecklists({ workspaceId, issueId: scopeTask?.id ?? "" })).toHaveLength(1);
+
+    // Apply task template into the new project.
+    const appliedTask = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: taskTpl.id,
+      body: { projectId: createdProj.id, name: "Fix sensor drift" },
+    });
+    expect(appliedTask.issueId).toBeTruthy();
+    const appliedChecklists = await api.listIssueChecklists({
+      workspaceId,
+      issueId: appliedTask.issueId as string,
+    });
+    expect(appliedChecklists[0]?.items.map((x) => x.title)).toEqual([
+      "Confirm root cause",
+      "Verify fix on staging",
+    ]);
+
+    // My Work buckets (overdue, today, upcoming, noDate) + ACL exclusion.
+    const tOver = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Past due",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-01",
+      },
+    });
+    const tToday = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Due today",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-03",
+      },
+    });
+    const tUpcoming = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Next week",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-10",
+      },
+    });
+    const tNoDate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Backlog",
+        projectId: "prj_board",
+        assignee: { type: "person", id: "user_ada" },
+      },
+    });
+    const myWork = await api.getMyWork({ workspaceId, query: { today: "2026-11-03" } });
+    expect(myWork.overdue.map((i) => i.id)).toEqual([tOver.id]);
+    expect(myWork.today.map((i) => i.id)).toEqual([tToday.id]);
+    expect(myWork.upcoming.map((i) => i.id)).toEqual([tUpcoming.id]);
+    expect(myWork.noDate.map((i) => i.id)).toEqual([tNoDate.id]);
+
+    // Bulk update succeeds atomically, and rolls back completely when one ID is invisible to Sam.
+    const bulkRes = await api.bulkUpdateIssues({
+      workspaceId,
+      body: {
+        issueIds: [tOver.id, tToday.id],
+        priority: "urgent",
+        labelsAdd: ["sprint-1"],
+      },
+    });
+    expect(bulkRes.updatedIds).toEqual([tOver.id, tToday.id]);
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    server.signIn("user_sam");
+    const bulkHiddenErr = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [tOver.id, tNoDate.id], priority: "low" },
+      })
+      .catch((e) => e);
+    expect(bulkHiddenErr).toMatchObject({ status: 404, code: "not_found" });
+    // tOver stayed urgent (atomic rollback).
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    // Project-scoped layout-only saved views (no filter predicates required) + ACL.
+    server.signIn("user_ada");
+    const privView = await api.createIssueView({
+      workspaceId,
+      body: {
+        name: "Board by priority",
+        projectId: "prj_board",
+        viewType: "board",
+        groupBy: "priority",
+        sortBy: [{ key: "dueDate", dir: "asc" }],
+        columns: ["title", "priority", "dueDate"],
+        shared: true,
+      },
+    });
+    expect(privView.projectId).toBe("prj_board");
+    expect(privView.filter).toEqual({ match: "all", rules: [] });
+    expect(privView.viewType).toBe("board");
+
+    server.signIn("user_sam");
+    expect(await api.listIssueViews({ workspaceId })).toEqual([]);
+    expect(
+      await api.listIssueViews({ workspaceId, query: { projectId: "prj_board" } }).catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    // S8: bulk auto-delegation sets delegate + assignee atomically and rolls back completely on error.
+    server.signIn("user_ada");
+    const createdInProg = createdProj.statuses?.find((s) => s.stage === "in_progress");
+    if (!createdInProg) throw new Error("Expected in_progress status");
+    await api.updateProjectStatus({
+      workspaceId,
+      projectId: createdProj.id,
+      statusId: createdInProg.id,
+      body: { agentId: "agt_fake_auto" },
+    });
+    const autoA = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk A", projectId: createdProj.id },
+    });
+    const autoB = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk B", projectId: createdProj.id },
+    });
+    const autoFail = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [autoA.id, "iss_missing_id"], columnId: createdInProg.id },
+      })
+      .catch((e) => e);
+    expect(autoFail).toMatchObject({ status: 404, code: "not_found" });
+    const autoAAfterFail = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    expect(autoAAfterFail.delegate).toBeNull();
+    expect(autoAAfterFail.assignee).toBeNull();
+
+    await api.bulkUpdateIssues({
+      workspaceId,
+      body: { issueIds: [autoA.id, autoB.id], columnId: createdInProg.id },
+    });
+    const autoAAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    const autoBAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoB.number) });
+    expect(autoAAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoAAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+    expect(autoBAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoBAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+
+    // S9 + S6: invalid template PATCH (including malformed inner task fields) rejects with 400 and
+    // preserves the original template intact so subsequent listWorkTemplates decodes cleanly.
+    const originalTaskName = taskTpl.name;
+    const badTplPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: {} },
+      })
+      .catch((e) => e);
+    expect(badTplPatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const rawEmptyTaskRes = await server.fetch(
+      `/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Unexpected", payload: { task: {} } }),
+      },
+    );
+    expect(rawEmptyTaskRes.status).toBe(400);
+
+    const patchWithKind = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          kind: "task",
+          name: "Unexpected",
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.updateWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(patchWithKind).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createWithExtraKey = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Extra key tpl",
+          extra: true,
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.createWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(createWithExtraKey).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createLongProjectId = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Long project id",
+          projectId: "p".repeat(65),
+          payload: { task: { title: "OK" } },
+        },
+      })
+      .catch((e) => e);
+    expect(createLongProjectId).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const blankTitlePatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitlePatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const badChecklistPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          name: "Unexpected",
+          payload: { task: { title: "Valid", checklists: [{ title: "  ", items: ["step"] }] } },
+        },
+      })
+      .catch((e) => e);
+    expect(badChecklistPatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const blankTitleCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitleCreate).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const templatesAfterBadPatch = await api.listWorkTemplates({ workspaceId });
+    expect(templatesAfterBadPatch.find((t) => t.id === taskTpl.id)?.name).toBe(originalTaskName);
+
+    const badStageTpl = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "project",
+          name: "Incomplete stages",
+          payload: { statuses: [{ name: "Done only", stage: "done" }] },
+        },
+      })
+      .catch((e) => e);
+    expect(badStageTpl).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S10: GET /calendar dueItems interval overlap, closed/archived exclusion, fields, and private ACL.
+    const calLeftOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Left overlap",
+        projectId: "prj_firmware",
+        priority: "high",
+        startDate: "2026-11-05",
+        dueDate: "2026-11-12",
+      },
+    });
+    const calRightOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Right overlap",
+        projectId: "prj_firmware",
+        priority: "medium",
+        startDate: "2026-11-14",
+        dueDate: "2026-11-20",
+      },
+    });
+    const calSpanning = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Full span",
+        projectId: "prj_firmware",
+        priority: "urgent",
+        startDate: "2026-11-01",
+        dueDate: "2026-11-25",
+      },
+    });
+    const calPrivate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Private due",
+        projectId: "prj_board",
+        priority: "low",
+        startDate: "2026-11-11",
+        dueDate: "2026-11-13",
+      },
+    });
+    const firmwareDone = (await api.getProject({ workspaceId, projectId: "prj_firmware" })).statuses?.find(
+      (s) => s.stage === "done",
+    );
+    const calClosed = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Closed due",
+        projectId: "prj_firmware",
+        columnId: firmwareDone?.id,
+        dueDate: "2026-11-12",
+      },
+    });
+    const calArchived = await api.createIssue({
+      workspaceId,
+      body: { title: "Archived due", projectId: "prj_firmware", dueDate: "2026-11-12" },
+    });
+    await api.updateIssue({ workspaceId, issueId: calArchived.id, body: { archived: true } });
+
+    const adaCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    const adaDueIds = adaCal.dueItems.map((d) => d.issueId);
+    expect(adaDueIds).toContain(calLeftOverlap.id);
+    expect(adaDueIds).toContain(calRightOverlap.id);
+    expect(adaDueIds).toContain(calSpanning.id);
+    expect(adaDueIds).toContain(calPrivate.id);
+    expect(adaDueIds).not.toContain(calClosed.id);
+    expect(adaDueIds).not.toContain(calArchived.id);
+    expect(adaDueIds).not.toContain(tOver.id);
+    expect(adaCal.dueItems.find((d) => d.issueId === calLeftOverlap.id)).toMatchObject({
+      startDate: "2026-11-05",
+      date: "2026-11-12",
+      projectId: "prj_firmware",
+      priority: "high",
+    });
+
+    server.signIn("user_sam");
+    const samCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    expect(samCal.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+    expect(samCal.dueItems.map((d) => d.issueId)).not.toContain(calPrivate.id);
+
+    // S13: GET /calendar requires ISO datetimes with timezone offset and enforces to > from within 400 days.
+    const calOffsetOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00-03:00", to: "2026-11-15T23:59:59-03:00" },
+    });
+    expect(calOffsetOk.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+
+    const calLongFractionOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2025-12-31T21:00:00.1234567890Z", to: "2026-01-01T00:00:00Z" },
+    });
+    expect(Array.isArray(calLongFractionOk.dueItems)).toBe(true);
+
+    const calMissingOffset = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00", to: "2026-11-15T23:59:59Z" },
+      })
+      .catch((e) => e);
+    expect(calMissingOffset).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const calDateOnly = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10", to: "2026-11-15" },
+      })
+      .catch((e) => e);
+    expect(calDateOnly).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const calInverted = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-10-15T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calInverted).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calEqual = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-11-10T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calEqual).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calTooWide = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-01-01T00:00:00Z", to: "2027-03-01T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calTooWide).toMatchObject({ status: 400, code: "calendar.range" });
+  });
 });

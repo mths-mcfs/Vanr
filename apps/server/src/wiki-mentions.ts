@@ -72,7 +72,7 @@ function visibleAgentsSql(workspaceId: string, userId: string): SQL {
  * - if embedded in a wiki page (`pageId`), that page is active and passes `readablePagesSql(viewer)`
  * - if backed by a Drive file (`sourceFileId`), that file is active and passes `visibleFilesSql`
  */
-function visibleDatabasesSql(viewer: { workspaceId: string; userId: string }): SQL {
+export function visibleDatabasesSql(viewer: { workspaceId: string; userId: string }): SQL {
   return and(
     eq(dbDatabases.workspaceId, viewer.workspaceId),
     sql`(${dbDatabases.pageId} is null or exists (

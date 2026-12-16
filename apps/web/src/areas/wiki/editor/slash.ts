@@ -31,6 +31,7 @@ import {
   BetweenVerticalStart,
   ChevronRight,
   Code,
+  Database,
   FileText,
   Heading1,
   Heading2,
@@ -67,6 +68,7 @@ export type SlashId =
   | "toggle"
   | "code"
   | "diagram"
+  | "base"
   | "table"
   | "divider"
   | "rowBelow"
@@ -349,6 +351,13 @@ const TEXT_ITEMS: readonly SlashItem[] = [
     icon: Workflow,
     keywords: ["diagram", "mermaid", "flowchart", "chart", "diagrama", "fluxograma", "grafico"],
     run: (ctx) => call(ctx, createCodeBlockCommand.key, "mermaid"),
+  },
+  {
+    id: "base",
+    category: "media",
+    icon: Database,
+    keywords: ["base", "database", "view", "embed", "visao", "incorporar", "banco", "dados"],
+    run: (ctx) => call(ctx, createCodeBlockCommand.key, "base"),
   },
 ];
 
