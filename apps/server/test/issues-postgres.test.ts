@@ -18,7 +18,7 @@ import { changeMemory, createMemory, memoryVersionsOf, restoreMemory } from "../
 import type { AppDeps } from "../src/context";
 import { isUniqueViolation } from "../src/db-errors";
 import { HttpError } from "../src/http";
-import { addColumn, columnsOf, createIssue, setCriterion, updateIssue } from "../src/issues";
+import { addColumn, columnsOf, createIssue, deleteColumn, setCriterion, updateIssue } from "../src/issues";
 import { log } from "../src/logger";
 import { applyConsolidation, normalizeItems } from "../src/memory-consolidation";
 import { approveReview, queueMemoryReview } from "../src/memory-reviews";
@@ -1391,6 +1391,168 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       } finally {
         release3b.open();
         await Promise.allSettled(pending3b);
+      }
+    });
+  }, 60_000);
+
+  test("non-column bulk edits and global board column deletion serialize cleanly without deadlocks or orphaned columns", async () => {
+    await withServer("bulk_del_glob", async (server, admin, { workspaceId, userId }) => {
+      const { db } = server.deps;
+      const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
+      const by = { type: "person" as const, id: userId };
+
+      const baseCols = await columnsOf(db, workspaceId);
+      const defaultTodo = baseCols.find((c) => c.stage === "todo");
+      if (!defaultTodo) throw new Error("missing global todo column");
+
+      const afterAddA = await addColumn(db, workspaceId, { name: "Global Queue A", stage: "todo" });
+      const extraA = afterAddA.find((c) => c.name === "Global Queue A");
+      if (!extraA) throw new Error("missing extra global column A");
+
+      const g1 = await createIssue(server.deps, {
+        workspaceId,
+        columnId: extraA.id,
+        title: "Global task 1",
+        author: by,
+        viewer: me,
+      });
+      const g2 = await createIssue(server.deps, {
+        workspaceId,
+        columnId: extraA.id,
+        title: "Global task 2",
+        author: by,
+        viewer: me,
+      });
+      const [idLow, idHigh] = [g1.id, g2.id].sort();
+      if (!idLow || !idHigh) throw new Error("missing global issue ids");
+
+      // Force board_position order to be strictly opposite to ascending id order.
+      await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow));
+      await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh));
+
+      // Direction A (S11): deleteColumn pre-locks global issues asc id FOR NO KEY UPDATE first;
+      // concurrent non-column bulk edit (which skips lockBoard) waits on the same ordered issue lock.
+      const heldA = gate();
+      const releaseA = gate();
+      const pendingA: Promise<unknown>[] = [];
+      try {
+        const deletingA = deleteColumn(
+          instrumented(db, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                heldA.open();
+                await releaseA.opened;
+              },
+            },
+          }),
+          workspaceId,
+          extraA.id,
+          defaultTodo.id,
+        );
+        pendingA.push(deletingA);
+        await heldA.opened;
+
+        const bulkAPids = new Set<number>();
+        let bulkADone = false;
+        const bulkingA = bulkUpdateIssues(withDb(server.deps, { pids: bulkAPids }), me, {
+          issueIds: [g1.id, g2.id],
+          priority: "urgent",
+          dueDate: "2026-12-05",
+        }).finally(() => {
+          bulkADone = true;
+        });
+        pendingA.push(bulkingA);
+        await waitForLockOrDone(admin, bulkAPids, () => bulkADone, "non-column global bulkUpdateIssues");
+        releaseA.open();
+
+        const [remainingA, bulkResA] = await Promise.all([deletingA, bulkingA]);
+        expect(bulkResA.updatedIds.sort()).toEqual([g1.id, g2.id].sort());
+        expect(remainingA.some((c) => c.id === extraA.id)).toBe(false);
+        const finalRowsA = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.columnId, defaultTodo.id)));
+        const byIdA = new Map(finalRowsA.map((r) => [r.id, r]));
+        expect(byIdA.get(g1.id)).toMatchObject({
+          columnId: defaultTodo.id,
+          priority: "urgent",
+          dueDate: "2026-12-05",
+        });
+        expect(byIdA.get(g2.id)).toMatchObject({
+          columnId: defaultTodo.id,
+          priority: "urgent",
+          dueDate: "2026-12-05",
+        });
+      } finally {
+        releaseA.open();
+        await Promise.allSettled(pendingA);
+      }
+
+      // Direction B (S11): non-column bulk holds global issues asc id FOR NO KEY UPDATE first;
+      // concurrent deleteColumn waits on the same ordered issue lock and remaps cleanly afterward.
+      const afterAddB = await addColumn(db, workspaceId, { name: "Global Queue B", stage: "todo" });
+      const extraB = afterAddB.find((c) => c.name === "Global Queue B");
+      if (!extraB) throw new Error("missing extra global column B");
+      await bulkUpdateIssues(server.deps, me, { issueIds: [g1.id, g2.id], columnId: extraB.id });
+      await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow));
+      await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh));
+
+      const heldB = gate();
+      const releaseB = gate();
+      const pendingB: Promise<unknown>[] = [];
+      try {
+        const bulkingB = bulkUpdateIssues(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                heldB.open();
+                await releaseB.opened;
+              },
+            },
+          }),
+          me,
+          { issueIds: [g1.id, g2.id], priority: "low" },
+        );
+        pendingB.push(bulkingB);
+        await heldB.opened;
+
+        const delBPids = new Set<number>();
+        let delBDone = false;
+        const deletingB = deleteColumn(
+          instrumented(db, { pids: delBPids }),
+          workspaceId,
+          extraB.id,
+          defaultTodo.id,
+        ).finally(() => {
+          delBDone = true;
+        });
+        pendingB.push(deletingB);
+        await waitForLockOrDone(admin, delBPids, () => delBDone, "deleteColumn vs non-column global bulk");
+        releaseB.open();
+
+        const [bulkResB, remainingB] = await Promise.all([bulkingB, deletingB]);
+        expect(bulkResB.updatedIds.sort()).toEqual([g1.id, g2.id].sort());
+        expect(remainingB.some((c) => c.id === extraB.id)).toBe(false);
+        const liveColsB = new Set(remainingB.map((c) => c.id));
+        const finalRowsB = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.columnId, defaultTodo.id)));
+        const byIdB = new Map(finalRowsB.map((r) => [r.id, r]));
+        expect(byIdB.get(g1.id)).toMatchObject({ columnId: defaultTodo.id, priority: "low" });
+        expect(byIdB.get(g2.id)).toMatchObject({ columnId: defaultTodo.id, priority: "low" });
+        for (const r of [byIdB.get(g1.id), byIdB.get(g2.id)]) {
+          expect(r && liveColsB.has(r.columnId)).toBe(true);
+        }
+      } finally {
+        releaseB.open();
+        await Promise.allSettled(pendingB);
       }
     });
   }, 60_000);

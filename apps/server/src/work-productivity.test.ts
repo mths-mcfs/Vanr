@@ -35,6 +35,7 @@ const {
   issueSessions,
   issueViews,
   issues,
+  messageDispatches,
   messages,
   projects,
   sectorMembers,
@@ -856,10 +857,31 @@ describe("POST /issues/bulk", () => {
         .from(issueSessions)
         .where(inArray(issueSessions.issueId, [tA.id, tB.id]));
       const firstSess = sessions.find((s) => s.issueId === firstId);
-      const secondSess = sessions.find((s) => s.issueId === secondId);
+      let secondSess = sessions.find((s) => s.issueId === secondId);
       expect(firstSess).toMatchObject({ state: "error", reason: "interrupted", messageId: null });
-      expect(secondSess?.messageId).toBeTruthy();
-      expect(secondSess?.state).not.toBe("pending");
+      const secondMessageId = must(secondSess?.messageId ?? undefined, "second session messageId");
+
+      // S12: verify the second message was dispatched to the agent and wait with a bounded deadline for
+      // background `admitIssueWork` to transition the second session to `active` or `complete` (never `error`).
+      const dispatches = await origDb
+        .select()
+        .from(messageDispatches)
+        .where(and(eq(messageDispatches.messageId, secondMessageId), eq(messageDispatches.agentId, agentId)));
+      expect(dispatches.length).toBeGreaterThan(0);
+
+      const deadline = Date.now() + 5_000;
+      while (secondSess && secondSess.state === "pending" && Date.now() < deadline) {
+        await Bun.sleep(25);
+        const [fresh] = await origDb.select().from(issueSessions).where(eq(issueSessions.id, secondSess.id));
+        secondSess = fresh;
+      }
+      expect(secondSess?.state).not.toBe("error");
+      expect(secondSess?.state === "active" || secondSess?.state === "complete").toBe(true);
+      const [firstAfterWait] = await origDb
+        .select()
+        .from(issueSessions)
+        .where(eq(issueSessions.id, must(firstSess?.id, "first session id")));
+      expect(firstAfterWait).toMatchObject({ state: "error", reason: "interrupted", messageId: null });
     },
     SERVER_TEST_MS,
   );

@@ -316,6 +316,14 @@ export function deleteColumn(
         throw new HttpError(400, "issue.column_move_to", "Pick another column");
       if (cols.filter((x) => x.stage === col.stage).length === 1)
         throw new HttpError(409, "issue.column_last_of_stage", "Each stage keeps at least one column");
+      // Pre-lock every remapped issue in ascending `id` order (`FOR NO KEY UPDATE`) before running the
+      // board-position-ordered remap UPDATE so concurrent non-column bulk edits cannot deadlock (S11).
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.workspaceId, workspaceId), eq(issues.columnId, col.id)))
+        .orderBy(asc(issues.id))
+        .for("no key update");
       const atIso = new Date().toISOString();
       const completedExpr = completedAtRemapSql(col.stage, target.stage, atIso);
       await tx.execute(sql`

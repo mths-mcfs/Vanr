@@ -1,6 +1,8 @@
 // The work area's pure rules: a description's list lines as criteria, a card's place between two others,
 // and the formatted text people write.
 import { describe, expect, test } from "bun:test";
+import { createClient } from "@vanr/client";
+import { FakeServer, newJar } from "../../../dev/fake-server.ts";
 import { positionBetween, splitCriteria } from "./issues/shared.tsx";
 import { blocksOf, safeHref } from "./RichText.tsx";
 import { addDays, describeRule, type RuleWords, startOfDay } from "./time.ts";
@@ -93,5 +95,62 @@ describe("days across a change of clocks", () => {
       if (zone === undefined) delete process.env.TZ;
       else process.env.TZ = zone;
     }
+  });
+});
+
+describe("web fake-work template payload validation (S9)", () => {
+  test("rejects malformed inner task payload fields before mutating state or emitting work_template.list_updated", async () => {
+    const server = new FakeServer({ seed: "team", now: () => new Date(Date.UTC(2026, 10, 14, 12)) });
+    const jar = newJar();
+    jar.session = server.sessionFor("usr_ana");
+    const fetchFn = server.fetch(jar);
+    const { api } = createClient({ baseUrl: "http://fake.vanr", fetch: fetchFn });
+    const workspaceId = "workspace_birchwood";
+
+    const emitted: string[] = [];
+    const origEmit = server.emit.bind(server);
+    server.emit = (wsId, event, channelId) => {
+      emitted.push(event.type);
+      origEmit(wsId, event, channelId);
+    };
+
+    const before = await api.listWorkTemplates({ workspaceId });
+    const taskTpl = before.find((t) => t.kind === "task");
+    if (!taskTpl) throw new Error("Expected a seeded task template in web fake");
+    const originalName = taskTpl.name;
+
+    // 1. Raw malformed PATCH with empty `task: {}` returns 400, emits nothing, and keeps original name.
+    const rawRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Unexpected", payload: { task: {} } }),
+    });
+    expect(rawRes.status).toBe(400);
+
+    // 2. Typed PATCH with whitespace-only `task.title` returns 400 and emits nothing.
+    const blankPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankPatch).toMatchObject({ status: 400, code: "bad_request" });
+
+    // 3. Invalid POST with whitespace-only `task.title` returns 400 and emits nothing.
+    const blankCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankCreate).toMatchObject({ status: 400, code: "bad_request" });
+
+    expect(emitted).toEqual([]);
+
+    // Subsequent listWorkTemplates decodes cleanly through @vanr/client schemas with the original name intact.
+    const after = await api.listWorkTemplates({ workspaceId });
+    expect(after.find((t) => t.id === taskTpl.id)?.name).toBe(originalName);
+    expect(after).toHaveLength(before.length);
   });
 });

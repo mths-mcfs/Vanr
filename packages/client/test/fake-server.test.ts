@@ -681,7 +681,8 @@ describe("fake server", () => {
     expect(autoBAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
     expect(autoBAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
 
-    // S9 + S6: invalid template PATCH rejects with 400 and preserves the original template name untouched.
+    // S9 + S6: invalid template PATCH (including malformed inner task fields) rejects with 400 and
+    // preserves the original template intact so subsequent listWorkTemplates decodes cleanly.
     const originalTaskName = taskTpl.name;
     const badTplPatch = await api
       .updateWorkTemplate({
@@ -691,6 +692,46 @@ describe("fake server", () => {
       })
       .catch((e) => e);
     expect(badTplPatch).toMatchObject({ status: 400, code: "bad_request" });
+
+    const rawEmptyTaskRes = await server.fetch(
+      `/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Unexpected", payload: { task: {} } }),
+      },
+    );
+    expect(rawEmptyTaskRes.status).toBe(400);
+
+    const blankTitlePatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitlePatch).toMatchObject({ status: 400, code: "bad_request" });
+
+    const badChecklistPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          name: "Unexpected",
+          payload: { task: { title: "Valid", checklists: [{ title: "  ", items: ["step"] }] } },
+        },
+      })
+      .catch((e) => e);
+    expect(badChecklistPatch).toMatchObject({ status: 400, code: "bad_request" });
+
+    const blankTitleCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitleCreate).toMatchObject({ status: 400, code: "bad_request" });
+
     const templatesAfterBadPatch = await api.listWorkTemplates({ workspaceId });
     expect(templatesAfterBadPatch.find((t) => t.id === taskTpl.id)?.name).toBe(originalTaskName);
 
@@ -791,5 +832,52 @@ describe("fake server", () => {
     });
     expect(samCal.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
     expect(samCal.dueItems.map((d) => d.issueId)).not.toContain(calPrivate.id);
+
+    // S13: GET /calendar requires ISO datetimes with timezone offset and enforces to > from within 400 days.
+    const calOffsetOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00-03:00", to: "2026-11-15T23:59:59-03:00" },
+    });
+    expect(calOffsetOk.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+
+    const calMissingOffset = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00", to: "2026-11-15T23:59:59Z" },
+      })
+      .catch((e) => e);
+    expect(calMissingOffset).toMatchObject({ status: 400, code: "bad_request" });
+
+    const calDateOnly = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10", to: "2026-11-15" },
+      })
+      .catch((e) => e);
+    expect(calDateOnly).toMatchObject({ status: 400, code: "bad_request" });
+
+    const calInverted = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-10-15T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calInverted).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calEqual = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-11-10T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calEqual).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calTooWide = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-01-01T00:00:00Z", to: "2027-03-01T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calTooWide).toMatchObject({ status: 400, code: "calendar.range" });
   });
 });
