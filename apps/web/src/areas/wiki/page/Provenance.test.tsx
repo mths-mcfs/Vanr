@@ -7,6 +7,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import type { WikiProvenanceBlock, WikiProvenanceBlockType } from "@vanr/contract";
 import { deriveWikiProvenance, provenanceBlockHash } from "@vanr/engine/wiki/provenance";
 import { renderApp } from "../../../../test/app.tsx";
+import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 import { alignProvenanceBlocks, collectDocBlocks } from "../editor/provenance.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
@@ -66,6 +67,73 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
       expect(editor.querySelector('[data-provenance-label="Humano"]')).not.toBeNull();
       expect(editor.querySelector('[data-provenance-label="Agente"]')).not.toBeNull();
     });
+  });
+
+  test("toggling provenance via PageStatusStrip syncs aria-pressed and emits zero Yjs updates across strip and history actions", async () => {
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "Clean the rollers and check ink." }]);
+    try {
+      const app = await renderApp({
+        path: `${WIKI}/press-checklist`,
+        signedInAs: "usr_ana",
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v2)"));
+      const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editor.textContent).toContain("Clean the rollers"));
+
+      const sock = FakeCollabSocket.instances[0];
+      expect(sock).toBeDefined();
+      let syncUpdatesSent = 0;
+      if (sock !== undefined) {
+        const origSend = sock.send.bind(sock);
+        sock.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          // After initial sync, any Hocuspocus Sync(0)+Update(2) frame indicates a Yjs write.
+          let pos = 0;
+          let nameLen = 0;
+          let shift = 0;
+          while (pos < bytes.length) {
+            const byte = bytes[pos++] ?? 0;
+            nameLen |= (byte & 0x7f) << shift;
+            if ((byte & 0x80) === 0) break;
+            shift += 7;
+          }
+          const msgType = bytes[pos + nameLen];
+          const syncType = bytes[pos + nameLen + 1];
+          if (msgType === 0 && syncType === 2) syncUpdatesSent += 1;
+          origSend(data);
+        };
+      }
+
+      const strip = screen.getByRole("toolbar", { name: "Page status" });
+      const stripToggle = within(strip).getByRole("button", { name: "Authorship" });
+      expect(stripToggle.getAttribute("aria-pressed")).toBe("false");
+
+      await app.user.click(stripToggle);
+      expect(stripToggle.getAttribute("aria-pressed")).toBe("true");
+      const bar = await screen.findByRole("region", { name: "Block authorship" });
+      await waitFor(() => expect(within(bar).getByText("Human: 1 block")).toBeDefined());
+
+      // Open governance via status pill, verify switch in About matches, then toggle off via strip.
+      await app.user.click(within(strip).getByRole("button", { name: "Draft" }));
+      const aboutSwitch = await screen.findByRole("switch", { name: "Authorship" });
+      expect(aboutSwitch.getAttribute("aria-checked")).toBe("true");
+      await app.user.click(stripToggle);
+      expect(stripToggle.getAttribute("aria-pressed")).toBe("false");
+      expect(aboutSwitch.getAttribute("aria-checked")).toBe("false");
+
+      // Open History and switch revisions; none of these read-only actions may emit Yjs updates.
+      await app.user.click(screen.getByRole("button", { name: /Version history/ }));
+      const history = await screen.findByRole("dialog", { name: "History of Press checklist" });
+      await app.user.click(within(history).getByRole("button", { name: /Version 1/ }));
+      await within(history).findByText("The first version, as it was written:");
+      expect(syncUpdatesSent).toBe(0);
+    } finally {
+      FakeCollabSocket.seed = null;
+    }
   });
 
   test("aligns gutter blocks by content anchor across setext headings and inserted local paragraphs without shifting", () => {

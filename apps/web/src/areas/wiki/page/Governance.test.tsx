@@ -1191,3 +1191,74 @@ describe("official version pinning, simulated Wiki CI and history exception card
     expect(ask.queryByText(/at once/) === null).toBe(true);
   });
 });
+
+describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () => {
+  const watcher = (over: Partial<KnowledgeWatcher> = {}): KnowledgeWatcher => ({
+    id: "kw_strip",
+    name: "Discount ceiling",
+    databaseId: "db_1",
+    pageId: "kp_press",
+    sectorId: null,
+    query: { agg: "count" },
+    assertion: { op: "lte", value: 10 },
+    status: "active",
+    fireCount: 0,
+    lastCheckedAt: null,
+    lastFiredAt: null,
+    createdAt: "2026-11-14T12:00:00.000Z",
+    updatedAt: "2026-11-14T12:00:00.000Z",
+    createdBy: { type: "person", id: "usr_ana" },
+    ...over,
+  });
+
+  test("shows calm status pills for Draft, Official, In review and Archived and opens About governance on click", async () => {
+    const cases = [
+      { meta: { docStatus: "draft", officialVersion: null }, label: "Draft", state: "draft" },
+      { meta: { docStatus: "official", officialVersion: 2 }, label: "Official", state: "official" },
+      { meta: { docStatus: "draft", officialVersion: 1 }, label: "In review · v1", state: "in_review" },
+      { meta: { docStatus: "archived", officialVersion: null }, label: "Archived", state: "archived" },
+    ] as const;
+
+    for (const item of cases) {
+      const server = newServer();
+      governed(server, { meta: item.meta });
+      const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+      const strip = await screen.findByRole("toolbar", { name: "Page status" });
+      const pill = within(strip).getByRole("button", { name: item.label });
+      expect(pill.getAttribute("data-status")).toBe(item.state);
+      // Pages with no active watchers stay uncluttered.
+      expect(within(strip).queryByRole("button", { name: /premise/i })).toBeNull();
+      await app.user.click(pill);
+      expect(await screen.findByRole("region", { name: "Where this page stands" })).toBeDefined();
+      await app.user.keyboard("{Escape}");
+      await waitFor(() => expect(document.activeElement === pill).toBe(true));
+      app.unmount();
+    }
+  });
+
+  test("shows subtle watcher indicator only when active or challenged and opens Watchers panel on click", async () => {
+    const activeServer = newServer();
+    governed(activeServer, { watchers: [watcher({ id: "kw_1", fireCount: 0 })] });
+    const activeApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: activeServer });
+    const activeStrip = await screen.findByRole("toolbar", { name: "Page status" });
+    const activeBtn = await within(activeStrip).findByRole("button", { name: "1 watched premise" });
+    expect(activeBtn.getAttribute("data-watchers")).toBe("active");
+    await activeApp.user.click(activeBtn);
+    expect(await screen.findByRole("dialog", { name: "Premises watched" })).toBeDefined();
+    activeApp.unmount();
+
+    const challengedServer = newServer();
+    governed(challengedServer, {
+      watchers: [watcher({ id: "kw_2", fireCount: 2, lastFiredAt: "2026-11-14T12:00:00.000Z" })],
+    });
+    const challengedApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: challengedServer });
+    const challengedStrip = await screen.findByRole("toolbar", { name: "Page status" });
+    const challengedBtn = await within(challengedStrip).findByRole("button", {
+      name: "1 challenged premise",
+    });
+    expect(challengedBtn.getAttribute("data-watchers")).toBe("challenged");
+    await challengedApp.user.click(challengedBtn);
+    expect(await screen.findByRole("dialog", { name: "Premises watched" })).toBeDefined();
+    challengedApp.unmount();
+  });
+});

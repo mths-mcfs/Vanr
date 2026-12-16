@@ -414,6 +414,14 @@ export default {
   "history.firstVersion": "The first version, as it was written:",
   "history.versionBody": "Version {version}, full text:",
   "history.officialBadge": "Official",
+  "history.currentBadge": "Current",
+  "history.noTextChanges": "No text changes between these versions.",
+  "history.readOnly": "Read-only: restoring versions is disabled.",
+  "history.simplifiedDiff": "Large comparison: simplified line view.",
+  "history.showMoreLines": {
+    one: "Show {count} remaining line",
+    other: "Show {count} remaining lines",
+  },
   "history.promotionTitle": "Made official",
   "history.exceptionTitle": "Made official with an exception",
   "history.promotionBy": "By {who}, {when}",
@@ -449,6 +457,20 @@ export default {
   "provenance.blockLive": "{kind}: {who} · live draft · {when}",
   "provenance.liveNote": "Includes live draft edits",
   "provenance.failed": "Authorship could not be loaded.",
+
+  "statusStrip.label": "Page status",
+  "statusStrip.status.draft": "Draft",
+  "statusStrip.status.official": "Official",
+  "statusStrip.status.inReview": "In review · v{version}",
+  "statusStrip.status.archived": "Archived",
+  "statusStrip.watchersActive": {
+    one: "{count} watched premise",
+    other: "{count} watched premises",
+  },
+  "statusStrip.watchersChallenged": {
+    one: "{count} challenged premise",
+    other: "{count} challenged premises",
+  },
 
   "whiteboard.open": "Whiteboards",
   "whiteboard.title": "Whiteboards",

@@ -88,6 +88,7 @@ import {
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
 import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
+import { PageStatusStrip } from "./PageStatusStrip.tsx";
 import {
   extractTocHeadingsFromMarkdown,
   PageToc,
@@ -1334,25 +1335,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   {t("draft.readOnlyBody")}
                 </p>
               )}
-              {showProvenance && (
-                <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
-                  {provenanceQuery.isPending ? (
-                    <span>{common("state.loading")}</span>
-                  ) : provenanceQuery.isError ? (
-                    <span>{t("provenance.failed")}</span>
-                  ) : provenanceCounts !== null ? (
-                    <>
-                      <span className="wiki-provenance__count wiki-provenance__count--person">
-                        {t("provenance.humanCount", { count: provenanceCounts.human })}
-                      </span>
-                      <span className="wiki-provenance__count wiki-provenance__count--agent">
-                        {t("provenance.agentCount", { count: provenanceCounts.agent })}
-                      </span>
-                      {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
-                    </>
-                  ) : null}
-                </section>
-              )}
               <PageHeader
                 workspaceId={workspaceId}
                 page={p}
@@ -1394,6 +1376,19 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               ) : (
                 <h1 className="wiki-doc__title">{p.title}</h1>
               )}
+              <PageStatusStrip
+                workspaceId={workspaceId}
+                page={p}
+                denied={denied}
+                showProvenance={showProvenance}
+                provenancePending={provenanceQuery.isPending}
+                provenanceError={provenanceQuery.isError}
+                provenanceCounts={provenanceCounts}
+                provenanceHasLiveEdits={provenanceData?.hasLiveEdits === true}
+                onToggleProvenance={() => setShowProvenance((current) => !current)}
+                onOpenGovernance={(opener) => openAboutFrom("page", opener)}
+                onOpenWatchers={(opener) => openAboutFrom("watchers", opener)}
+              />
               {source !== null && source.kind === "static" && p.body.trim() === "" ? (
                 <p className="wiki-doc__empty">{t("page.empty")}</p>
               ) : (
