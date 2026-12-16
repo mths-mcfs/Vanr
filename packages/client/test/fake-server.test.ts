@@ -493,4 +493,436 @@ describe("fake server", () => {
     });
     expect(wsLegacyFallback.delegate).toEqual({ type: "agent", id: "agt_1" });
   });
+
+  test("my-work, atomic bulk updates, templates, and project-scoped issue views work against the fake server", async () => {
+    const { api, workspaceId, server } = setup();
+
+    // Seeded templates include both a project template and a task template.
+    const seededTemplates = await api.listWorkTemplates({ workspaceId });
+    expect(seededTemplates.map((t) => t.kind).sort()).toEqual(["project", "task"]);
+
+    // Apply project template -> creates project + custom statuses + starter tasks + subtasks + checklists.
+    const projectTpl = seededTemplates.find((t) => t.kind === "project");
+    const taskTpl = seededTemplates.find((t) => t.kind === "task");
+    if (!projectTpl || !taskTpl) throw new Error("Expected seeded project and task templates");
+
+    const appliedProject = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: projectTpl.id,
+      body: { name: "Q1 Release", visibility: "workspace" },
+    });
+    expect(appliedProject.projectId).toBeTruthy();
+    const createdProj = await api.getProject({
+      workspaceId,
+      projectId: appliedProject.projectId as string,
+    });
+    expect(createdProj.name).toBe("Q1 Release");
+    expect(createdProj.statuses?.map((s) => s.name)).toEqual([
+      "Planning",
+      "Building",
+      "Review",
+      "Launched",
+      "Dropped",
+    ]);
+    const projIssues = await api.listIssues({
+      workspaceId,
+      query: { projectId: createdProj.id },
+    });
+    const scopeTask = projIssues.find((i) => i.title === "Confirm launch scope");
+    expect(scopeTask?.subIssues).toHaveLength(2);
+    expect(await api.listIssueChecklists({ workspaceId, issueId: scopeTask?.id ?? "" })).toHaveLength(1);
+
+    // Apply task template into the new project.
+    const appliedTask = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: taskTpl.id,
+      body: { projectId: createdProj.id, name: "Fix sensor drift" },
+    });
+    expect(appliedTask.issueId).toBeTruthy();
+    const appliedChecklists = await api.listIssueChecklists({
+      workspaceId,
+      issueId: appliedTask.issueId as string,
+    });
+    expect(appliedChecklists[0]?.items.map((x) => x.title)).toEqual([
+      "Confirm root cause",
+      "Verify fix on staging",
+    ]);
+
+    // My Work buckets (overdue, today, upcoming, noDate) + ACL exclusion.
+    const tOver = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Past due",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-01",
+      },
+    });
+    const tToday = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Due today",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-03",
+      },
+    });
+    const tUpcoming = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Next week",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-10",
+      },
+    });
+    const tNoDate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Backlog",
+        projectId: "prj_board",
+        assignee: { type: "person", id: "user_ada" },
+      },
+    });
+    const myWork = await api.getMyWork({ workspaceId, query: { today: "2026-11-03" } });
+    expect(myWork.overdue.map((i) => i.id)).toEqual([tOver.id]);
+    expect(myWork.today.map((i) => i.id)).toEqual([tToday.id]);
+    expect(myWork.upcoming.map((i) => i.id)).toEqual([tUpcoming.id]);
+    expect(myWork.noDate.map((i) => i.id)).toEqual([tNoDate.id]);
+
+    // Bulk update succeeds atomically, and rolls back completely when one ID is invisible to Sam.
+    const bulkRes = await api.bulkUpdateIssues({
+      workspaceId,
+      body: {
+        issueIds: [tOver.id, tToday.id],
+        priority: "urgent",
+        labelsAdd: ["sprint-1"],
+      },
+    });
+    expect(bulkRes.updatedIds).toEqual([tOver.id, tToday.id]);
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    server.signIn("user_sam");
+    const bulkHiddenErr = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [tOver.id, tNoDate.id], priority: "low" },
+      })
+      .catch((e) => e);
+    expect(bulkHiddenErr).toMatchObject({ status: 404, code: "not_found" });
+    // tOver stayed urgent (atomic rollback).
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    // Project-scoped layout-only saved views (no filter predicates required) + ACL.
+    server.signIn("user_ada");
+    const privView = await api.createIssueView({
+      workspaceId,
+      body: {
+        name: "Board by priority",
+        projectId: "prj_board",
+        viewType: "board",
+        groupBy: "priority",
+        sortBy: [{ key: "dueDate", dir: "asc" }],
+        columns: ["title", "priority", "dueDate"],
+        shared: true,
+      },
+    });
+    expect(privView.projectId).toBe("prj_board");
+    expect(privView.filter).toEqual({ match: "all", rules: [] });
+    expect(privView.viewType).toBe("board");
+
+    server.signIn("user_sam");
+    expect(await api.listIssueViews({ workspaceId })).toEqual([]);
+    expect(
+      await api.listIssueViews({ workspaceId, query: { projectId: "prj_board" } }).catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    // S8: bulk auto-delegation sets delegate + assignee atomically and rolls back completely on error.
+    server.signIn("user_ada");
+    const createdInProg = createdProj.statuses?.find((s) => s.stage === "in_progress");
+    if (!createdInProg) throw new Error("Expected in_progress status");
+    await api.updateProjectStatus({
+      workspaceId,
+      projectId: createdProj.id,
+      statusId: createdInProg.id,
+      body: { agentId: "agt_fake_auto" },
+    });
+    const autoA = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk A", projectId: createdProj.id },
+    });
+    const autoB = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk B", projectId: createdProj.id },
+    });
+    const autoFail = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [autoA.id, "iss_missing_id"], columnId: createdInProg.id },
+      })
+      .catch((e) => e);
+    expect(autoFail).toMatchObject({ status: 404, code: "not_found" });
+    const autoAAfterFail = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    expect(autoAAfterFail.delegate).toBeNull();
+    expect(autoAAfterFail.assignee).toBeNull();
+
+    await api.bulkUpdateIssues({
+      workspaceId,
+      body: { issueIds: [autoA.id, autoB.id], columnId: createdInProg.id },
+    });
+    const autoAAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    const autoBAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoB.number) });
+    expect(autoAAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoAAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+    expect(autoBAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoBAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+
+    // S9 + S6: invalid template PATCH (including malformed inner task fields) rejects with 400 and
+    // preserves the original template intact so subsequent listWorkTemplates decodes cleanly.
+    const originalTaskName = taskTpl.name;
+    const badTplPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: {} },
+      })
+      .catch((e) => e);
+    expect(badTplPatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const rawEmptyTaskRes = await server.fetch(
+      `/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Unexpected", payload: { task: {} } }),
+      },
+    );
+    expect(rawEmptyTaskRes.status).toBe(400);
+
+    const patchWithKind = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          kind: "task",
+          name: "Unexpected",
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.updateWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(patchWithKind).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createWithExtraKey = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Extra key tpl",
+          extra: true,
+          payload: { task: { title: "OK" } },
+        } as unknown as Parameters<typeof api.createWorkTemplate>[0]["body"],
+      })
+      .catch((e) => e);
+    expect(createWithExtraKey).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const createLongProjectId = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "task",
+          name: "Long project id",
+          projectId: "p".repeat(65),
+          payload: { task: { title: "OK" } },
+        },
+      })
+      .catch((e) => e);
+    expect(createLongProjectId).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const blankTitlePatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitlePatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const badChecklistPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: {
+          name: "Unexpected",
+          payload: { task: { title: "Valid", checklists: [{ title: "  ", items: ["step"] }] } },
+        },
+      })
+      .catch((e) => e);
+    expect(badChecklistPatch).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const blankTitleCreate = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: { kind: "task", name: "Blank task tpl", payload: { task: { title: "   " } } },
+      })
+      .catch((e) => e);
+    expect(blankTitleCreate).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const templatesAfterBadPatch = await api.listWorkTemplates({ workspaceId });
+    expect(templatesAfterBadPatch.find((t) => t.id === taskTpl.id)?.name).toBe(originalTaskName);
+
+    const badStageTpl = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "project",
+          name: "Incomplete stages",
+          payload: { statuses: [{ name: "Done only", stage: "done" }] },
+        },
+      })
+      .catch((e) => e);
+    expect(badStageTpl).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S10: GET /calendar dueItems interval overlap, closed/archived exclusion, fields, and private ACL.
+    const calLeftOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Left overlap",
+        projectId: "prj_firmware",
+        priority: "high",
+        startDate: "2026-11-05",
+        dueDate: "2026-11-12",
+      },
+    });
+    const calRightOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Right overlap",
+        projectId: "prj_firmware",
+        priority: "medium",
+        startDate: "2026-11-14",
+        dueDate: "2026-11-20",
+      },
+    });
+    const calSpanning = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Full span",
+        projectId: "prj_firmware",
+        priority: "urgent",
+        startDate: "2026-11-01",
+        dueDate: "2026-11-25",
+      },
+    });
+    const calPrivate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Private due",
+        projectId: "prj_board",
+        priority: "low",
+        startDate: "2026-11-11",
+        dueDate: "2026-11-13",
+      },
+    });
+    const firmwareDone = (await api.getProject({ workspaceId, projectId: "prj_firmware" })).statuses?.find(
+      (s) => s.stage === "done",
+    );
+    const calClosed = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Closed due",
+        projectId: "prj_firmware",
+        columnId: firmwareDone?.id,
+        dueDate: "2026-11-12",
+      },
+    });
+    const calArchived = await api.createIssue({
+      workspaceId,
+      body: { title: "Archived due", projectId: "prj_firmware", dueDate: "2026-11-12" },
+    });
+    await api.updateIssue({ workspaceId, issueId: calArchived.id, body: { archived: true } });
+
+    const adaCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    const adaDueIds = adaCal.dueItems.map((d) => d.issueId);
+    expect(adaDueIds).toContain(calLeftOverlap.id);
+    expect(adaDueIds).toContain(calRightOverlap.id);
+    expect(adaDueIds).toContain(calSpanning.id);
+    expect(adaDueIds).toContain(calPrivate.id);
+    expect(adaDueIds).not.toContain(calClosed.id);
+    expect(adaDueIds).not.toContain(calArchived.id);
+    expect(adaDueIds).not.toContain(tOver.id);
+    expect(adaCal.dueItems.find((d) => d.issueId === calLeftOverlap.id)).toMatchObject({
+      startDate: "2026-11-05",
+      date: "2026-11-12",
+      projectId: "prj_firmware",
+      priority: "high",
+    });
+
+    server.signIn("user_sam");
+    const samCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    expect(samCal.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+    expect(samCal.dueItems.map((d) => d.issueId)).not.toContain(calPrivate.id);
+
+    // S13: GET /calendar requires ISO datetimes with timezone offset and enforces to > from within 400 days.
+    const calOffsetOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00-03:00", to: "2026-11-15T23:59:59-03:00" },
+    });
+    expect(calOffsetOk.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+
+    const calLongFractionOk = await api.getCalendar({
+      workspaceId,
+      query: { from: "2025-12-31T21:00:00.1234567890Z", to: "2026-01-01T00:00:00Z" },
+    });
+    expect(Array.isArray(calLongFractionOk.dueItems)).toBe(true);
+
+    const calMissingOffset = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00", to: "2026-11-15T23:59:59Z" },
+      })
+      .catch((e) => e);
+    expect(calMissingOffset).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const calDateOnly = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10", to: "2026-11-15" },
+      })
+      .catch((e) => e);
+    expect(calDateOnly).toMatchObject({ status: 400, code: "invalid_request" });
+
+    const calInverted = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-10-15T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calInverted).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calEqual = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-11-10T00:00:00Z", to: "2026-11-10T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calEqual).toMatchObject({ status: 400, code: "calendar.range" });
+
+    const calTooWide = await api
+      .getCalendar({
+        workspaceId,
+        query: { from: "2026-01-01T00:00:00Z", to: "2027-03-01T00:00:00Z" },
+      })
+      .catch((e) => e);
+    expect(calTooWide).toMatchObject({ status: 400, code: "calendar.range" });
+  });
 });

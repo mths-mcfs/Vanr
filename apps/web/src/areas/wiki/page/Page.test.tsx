@@ -1172,6 +1172,218 @@ describe("a wiki page", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
+  test("agentEdits menu item is hidden when not editable and loosening to direct requires confirmation", async () => {
+    // Plain member (Íris) on Ana's page: agentEditsEditable is false, so the menu item is hidden.
+    const irisApp = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
+    await heading();
+    const irisMenu = await actions(irisApp);
+    expect(
+      within(irisMenu).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+    ).toBe(true);
+    expect(within(irisMenu).queryByRole("menuitem", { name: "Let agents edit directly" }) === null).toBe(
+      true,
+    );
+    irisApp.unmount();
+
+    // Admin (Ana): tightening direct -> propose runs directly with no confirmation dialog.
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    await heading();
+    const menu = await actions(app);
+    await app.user.click(within(menu).getByRole("menuitem", { name: "Agents propose changes instead" }));
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose"));
+    const metaCallsAfterTighten = app.server.calls.filter((c) => c.method === "updateWikiPageMeta").length;
+
+    // Loosening propose -> direct opens ConfirmDialog; cancelling sends no PATCH.
+    const menu2 = await actions(app);
+    await app.user.click(within(menu2).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+    expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose");
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten,
+    );
+
+    // Confirming sends the PATCH and switches agentEdits back to direct.
+    const menu3 = await actions(app);
+    await app.user.click(within(menu3).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const confirmDialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(confirmDialog).getByRole("button", { name: "Allow direct edits" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("direct"));
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten + 1,
+    );
+  });
+
+  test("live 4409 (read-only lock) hides agentEdits from the page actions menu", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      server.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_iris_draft",
+        slug: "iris-draft",
+        title: "Iris draft",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        agentEdits: "propose",
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Iris draft",
+            body: "Draft text",
+            author: { type: "person", id: "usr_iris" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const app = await renderApp({
+        path: `${WIKI}/iris-draft`,
+        signedInAs: "usr_iris",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading("Iris draft");
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      expect(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      ).toBeDefined();
+      await app.user.keyboard("{Escape}");
+
+      FakeCollabSocket.nextScope = "readonly";
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only"));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true));
+      const menuAfterLock = await actions(app);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Let agents edit directly" }) === null,
+      ).toBe(true);
+      expect(
+        within(menuAfterLock).queryByRole("menuitem", { name: "Agents propose changes instead" }) === null,
+      ).toBe(true);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("live 4414 (outdated schema) closes open agentEdits confirmation dialog without firing PATCH", async () => {
+    try {
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = true;
+      const server = newServer();
+      if (server.wiki.pages[0] !== undefined) server.wiki.pages[0].agentEdits = "propose";
+      const app = await renderApp({
+        path: PAGE,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      await heading();
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status").textContent).not.toBe("Connecting…"));
+      await app.user.click(
+        within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+      );
+      expect(
+        await screen.findByRole("alertdialog", { name: "Let agents edit Press checklist directly?" }),
+      ).toBeDefined();
+      await act(async () => FakeCollabSocket.instances[0]?.serverClose(4414, "outdated-schema"));
+      await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+      expect(server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(0);
+    } finally {
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+      FakeCollabSocket.failHandshake = false;
+    }
+  });
+
+  test("archiving and returning to draft closes open agentEdits confirmation dialog and never reopens it", async () => {
+    const server = newServer();
+    server.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_iris_archive",
+      slug: "iris-archive",
+      title: "Iris archive",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      docStatus: "draft",
+      agentEdits: "propose",
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Iris archive",
+          body: "Draft body",
+          author: { type: "person", id: "usr_iris" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    const app = await renderApp({
+      path: `${WIKI}/iris-archive`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await heading("Iris archive");
+    await app.user.click(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    );
+    expect(
+      await screen.findByRole("alertdialog", { name: "Let agents edit Iris archive directly?" }),
+    ).toBeDefined();
+
+    const isPageQuery = (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "getWikiPage";
+    const target = server.wiki.pages.find((each) => each.slug === "iris-archive");
+    if (target !== undefined) target.docStatus = "archived";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+
+    if (target !== undefined) target.docStatus = "draft";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isPageQuery });
+    });
+    await waitFor(() =>
+      expect(
+        app.runtime.queryClient
+          .getQueryCache()
+          .findAll({ predicate: isPageQuery })
+          .every((query) => query.state.fetchStatus === "idle"),
+      ).toBe(true),
+    );
+    expect(screen.queryByRole("alertdialog") === null).toBe(true);
+    // Menu item is available again after returning to draft, without auto-reopening the old dialog.
+    expect(
+      within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
+    ).toBeDefined();
+  });
+
   test("a page that fails to load says so and tries again", async () => {
     const server = newServer();
     server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
@@ -1268,5 +1480,266 @@ describe("a wiki page", () => {
       FakeCollabSocket.nextScope = "read-write";
       FakeCollabSocket.autoOpen = true;
     }
+  });
+
+  describe("automatic table of contents (PageToc)", () => {
+    const withViewport = (narrow: boolean) => {
+      const original = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: narrow && query === "(max-width: 1199px)",
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as typeof window.matchMedia;
+      return () => {
+        window.matchMedia = original;
+      };
+    };
+
+    test("renders headings, navigates on click (including duplicate names), collapses/expands, and hides when the About panel opens", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body = "## Overview\n\nIntro.\n\n### Notes\n\nFirst notes.\n\n### Notes\n\nSecond notes.\n";
+      }
+      const hit: number[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        hit.push([...document.querySelectorAll(".wiki-prose h2, .wiki-prose h3")].indexOf(this));
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Overview", "Notes", "Notes"]);
+        expect(buttons[0]?.getAttribute("aria-current")).toBe("location");
+
+        // Clicking the 2nd "Notes" scrolls to the 2nd Notes heading (index 2) and updates aria-current.
+        await app.user.click(buttons[2] as HTMLElement);
+        expect(hit).toEqual([2]);
+        expect(buttons[2]?.getAttribute("aria-current")).toBe("location");
+        expect(buttons[0]?.hasAttribute("aria-current")).toBe(false);
+
+        // Collapse and expand the TOC discreetly.
+        await app.user.click(screen.getByRole("button", { name: "Hide table of contents" }));
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        await app.user.click(screen.getByRole("button", { name: "Show table of contents" }));
+        expect(screen.getByRole("navigation", { name: "Table of contents" })).toBeDefined();
+
+        // Opening any About drawer automatically hides PageToc so it never overlaps text or the panel.
+        await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
+        await screen.findByRole("dialog", { name: "History of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        expect(document.querySelector(".wiki-toc")).toBeNull();
+
+        // Closing the About drawer brings PageToc back.
+        await app.user.click(screen.getByRole("button", { name: "Close" }));
+        expect(await screen.findByRole("navigation", { name: "Table of contents" })).toBeDefined();
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("does not render when the page has fewer than 2 headings or on narrow viewports", async () => {
+      const restoreWide = withViewport(false);
+      try {
+        const server = newServer();
+        const last = server.wiki.pages[0]?.versions.at(-1);
+        if (last !== undefined) last.body = "## Only one heading\n\nBody text.";
+        const app1 = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+        app1.unmount();
+      } finally {
+        restoreWide();
+      }
+
+      // With >= 2 headings on a narrow viewport (e.g. 820x900), PageToc stays hidden.
+      const restoreNarrow = withViewport(true);
+      try {
+        const server2 = newServer();
+        await renderApp({ path: PAGE, server: server2, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
+      } finally {
+        restoreNarrow();
+      }
+    });
+
+    test("tracks active section via IntersectionObserver and disconnects cleanly on unmount", async () => {
+      const restoreViewport = withViewport(false);
+      const observed: Element[] = [];
+      let disconnected = 0;
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {
+          disconnected += 1;
+        }
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      try {
+        const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        await waitFor(() => expect(observed.length).toBeGreaterThanOrEqual(2));
+
+        const afterHeading = observed.find((el) => el.textContent?.trim() === "After");
+        expect(afterHeading).toBeDefined();
+        await act(async () => {
+          callback?.(
+            [
+              {
+                target: afterHeading as Element,
+                isIntersecting: true,
+              } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "After" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        app.unmount();
+        expect(disconnected).toBeGreaterThan(0);
+      } finally {
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
+
+    test("S3/A5: PageToc indexes and scrolls H1–H4 headings without being shifted by H5–H6 headings of the same name", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "##### Details\n\nDeep note.\n\n## Details\n\nSection two.\n\n### Details\n\nSection three.\n";
+      }
+      const scrolledTags: string[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Details"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+        restoreViewport();
+      }
+    });
+
+    test("S4/A6: headings containing wiki links appear with visible labels, scroll accurately, and update aria-current via IntersectionObserver", async () => {
+      const restoreViewport = withViewport(false);
+      const server = newServer();
+      const last = server.wiki.pages[0]?.versions.at(-1);
+      if (last !== undefined) {
+        last.body =
+          "## [[Details]]\n\nFirst section.\n\n### Open [[press-checklist|more]] info\n\nSecond section.\n";
+      }
+
+      const observed: Element[] = [];
+      let callback: IntersectionObserverCallback | null = null;
+      const OriginalIO = globalThis.IntersectionObserver;
+      globalThis.IntersectionObserver = class FakeIntersectionObserver {
+        constructor(cb: IntersectionObserverCallback) {
+          callback = cb;
+        }
+        observe(el: Element) {
+          observed.push(el);
+        }
+        unobserve() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [0, 1];
+      } as unknown as typeof IntersectionObserver;
+
+      const scrolledTags: string[] = [];
+      const originalScroll = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolledTags.push(this.tagName);
+      };
+
+      try {
+        const app = await renderApp({ path: PAGE, server, signedInAs: "usr_ana" });
+        await screen.findByRole("textbox", { name: "Text of Press checklist" });
+        const toc = await screen.findByRole("navigation", { name: "Table of contents" });
+        const buttons = within(toc).getAllByRole("button");
+        expect(buttons.map((b) => b.textContent)).toEqual(["Details", "Open more info"]);
+
+        await app.user.click(buttons[0] as HTMLElement);
+        await app.user.click(buttons[1] as HTMLElement);
+        expect(scrolledTags).toEqual(["H2", "H3"]);
+
+        await waitFor(() => expect(observed).toHaveLength(2));
+        const h2 = observed.find((el) => el.tagName === "H2");
+        const h3 = observed.find((el) => el.tagName === "H3");
+        expect(h2).toBeDefined();
+        expect(h3).toBeDefined();
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: true } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: false } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Details" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+
+        await act(async () => {
+          callback?.(
+            [
+              { target: h2 as Element, isIntersecting: false } as IntersectionObserverEntry,
+              { target: h3 as Element, isIntersecting: true } as IntersectionObserverEntry,
+            ],
+            {} as IntersectionObserver,
+          );
+        });
+        expect(within(toc).getByRole("button", { name: "Open more info" }).getAttribute("aria-current")).toBe(
+          "location",
+        );
+      } finally {
+        HTMLElement.prototype.scrollIntoView = originalScroll;
+        globalThis.IntersectionObserver = OriginalIO;
+        restoreViewport();
+      }
+    });
   });
 });

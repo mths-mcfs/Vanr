@@ -2,7 +2,8 @@
 // people, replying to and resolving a comment, accepting an agent's proposed change, and where a
 // picked passage anchors in the published text.
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { anchorAt } from "@vanr/engine/wiki/anchor";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import { trimPicked } from "../editor/Editor.tsx";
@@ -566,5 +567,160 @@ describe("access, comments and proposals", () => {
       prefix: "x",
       suffix: "y",
     });
+  });
+
+  test("clicking an inline comment highlight on the 2nd occurrence opens ?about=notes focused on that thread, and resolving removes the highlight", async () => {
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    const repeatedBody =
+      "# Before a run\n\nCheck the valve on the left.\n\n# After\n\nInspect the valve on the right.";
+    const lastVersion = checklist.versions.at(-1);
+    if (lastVersion !== undefined) lastVersion.body = repeatedBody;
+    const secondValve = repeatedBody.lastIndexOf("valve");
+    checklist.comments = [
+      {
+        id: "ann_valve_2",
+        agentId: null,
+        anchor: anchorAt(repeatedBody, secondValve, "valve".length),
+        anchorState: "ok",
+        author: { type: "person", id: "usr_jonas" },
+        body: "Double-check the right valve.",
+        createdAt: "2026-11-14T10:00:00.000Z",
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+      {
+        id: "ann_ambiguous",
+        agentId: null,
+        anchor: { quote: "valve", prefix: "", suffix: "" },
+        anchorState: "ok",
+        author: { type: "person", id: "usr_iris" },
+        body: "Uncertain anchor stays in panel only.",
+        createdAt: "2026-11-14T10:05:00.000Z",
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana", server });
+    const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+    await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+    // Only the 2nd occurrence ("Inspect the valve on the right.") is highlighted; ambiguous anchor has none.
+    const mark = editor.querySelector<HTMLElement>('[data-annotation-id="ann_valve_2"]');
+    expect(mark?.textContent).toBe("valve");
+    expect(mark?.closest("p")?.textContent).toContain("Inspect the valve on the right.");
+
+    // Clicking the inline highlight opens ?about=notes and selects/focuses the matching thread.
+    fireEvent.click(mark as HTMLElement);
+    await waitFor(() => expect(app.address()).toBe(NOTES));
+    const panel = await side();
+    await waitFor(() => {
+      const thread = panel.querySelector<HTMLElement>('li[data-annotation-id="ann_valve_2"]');
+      expect(thread?.getAttribute("data-selected")).toBe("true");
+      expect(document.activeElement).toBe(thread);
+    });
+    // Both threads stay listed in the panel (including the ambiguous one without an inline highlight).
+    expect(within(panel).getByText("Uncertain anchor stays in panel only.")).toBeDefined();
+    expect(editor.querySelector('[data-annotation-id="ann_valve_2"]')?.getAttribute("data-active")).toBe(
+      "true",
+    );
+
+    // Clicking the quote button in the panel scrolls the inline highlight into view.
+    const scrolled: string[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this.getAttribute("data-annotation-id") ?? this.textContent ?? "");
+    };
+    try {
+      const thread = panel.querySelector<HTMLElement>('li[data-annotation-id="ann_valve_2"]') as HTMLElement;
+      await app.user.click(within(thread).getByRole("button", { name: "valve" }));
+      expect(scrolled).toContain("ann_valve_2");
+
+      // Resolving the comment removes the inline highlight while keeping the thread in the panel.
+      await app.user.click(within(thread).getByRole("button", { name: "Resolve" }));
+      await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
+      expect(within(panel).getByText("Double-check the right valve.")).toBeDefined();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  test("S5: below 40rem overlay mode, clicking an anchored comment quote closes the overlay before scrolling the passage into view", async () => {
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist === undefined) throw new Error("no page");
+    const lastVersion = checklist.versions.at(-1);
+    const body = lastVersion?.body ?? "";
+    const rollersAt = body.indexOf("Clean the rollers");
+    checklist.comments = [
+      {
+        id: "ann_narrow_1",
+        agentId: null,
+        anchor: anchorAt(body, rollersAt, "Clean the rollers".length),
+        anchorState: "ok",
+        author: { type: "person", id: "usr_jonas" },
+        body: "Check roller tension.",
+        createdAt: "2026-11-14T10:00:00.000Z",
+        handledAt: null,
+        handledBy: null,
+        parentId: null,
+        status: "open",
+      },
+    ];
+
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(max-width: 39.999rem)" || query === "(max-width: 1199px)",
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+
+    const scrolled: { id: string; inertAtScroll: boolean; dialogOpenAtScroll: boolean }[] = [];
+    const originalScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      const id = this.getAttribute("data-annotation-id");
+      if (id !== null) {
+        scrolled.push({
+          id,
+          inertAtScroll: document.querySelector(".wiki-page__main")?.hasAttribute("inert") === true,
+          dialogOpenAtScroll: screen.queryByRole("dialog", { name: "Comments and proposals" }) !== null,
+        });
+      }
+    };
+
+    try {
+      const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
+      const panel = await side();
+      await waitFor(() =>
+        expect(document.querySelector(".wiki-page__main")?.hasAttribute("inert")).toBe(true),
+      );
+      const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
+      await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
+
+      const thread = panel.querySelector<HTMLElement>('li[data-annotation-id="ann_narrow_1"]') as HTMLElement;
+      await app.user.click(within(thread).getByRole("button", { name: "Clean the rollers" }));
+
+      await waitFor(() => expect(app.address()).toBe(PAGE));
+      await waitFor(() => expect(scrolled).toHaveLength(1));
+      expect(scrolled[0]).toEqual({
+        id: "ann_narrow_1",
+        inertAtScroll: false,
+        dialogOpenAtScroll: false,
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScroll;
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });

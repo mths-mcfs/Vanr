@@ -197,6 +197,8 @@ const OTHER_FAMILIES: Record<string, string> = {
   threads: "threads",
   wiki: "the wiki",
   "work-tags": "structured tags for workspace and project tasks; no agent state",
+  "work-templates":
+    "reusable project and task templates; applying creates human projects and tasks with no agent state",
 };
 
 /** A write outside the agent families that still names an agent or something an agent owns. */

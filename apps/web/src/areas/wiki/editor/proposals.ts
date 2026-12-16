@@ -21,7 +21,7 @@ type Shown = { placed: Placed; marks: DecorationSet; edited: readonly string[] }
 
 export const proposedKey = new PluginKey<Shown>("wiki-proposed");
 
-type Markdown = {
+export type Markdown = {
   type: string;
   value?: string;
   children?: Markdown[];
@@ -216,7 +216,47 @@ function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) 
 }
 
 /** The block a position is in; between two, the one before it. */
-const blockBefore = ($at: ResolvedPos) => ($at.depth === 0 ? $at.index(0) - 1 : $at.index(0));
+export const blockBefore = ($at: ResolvedPos) => ($at.depth === 0 ? $at.index(0) - 1 : $at.index(0));
+
+export type MarkdownDocMap = {
+  published: Node;
+  rangeOf: (start: number, end: number) => { from: number; to: number; first: number; last: number } | null;
+};
+
+/**
+ * Parses published Markdown into a ProseMirror document paired with a pure offset-to-position mapper
+ * so inline annotations (proposals and anchored comments) map Markdown ranges without mutating the doc.
+ */
+export function mapPublishedMarkdown(
+  parse: (markdown: string) => Node,
+  read: (markdown: string) => Markdown,
+  said: (entity: string) => string,
+  body: string,
+): MarkdownDocMap {
+  const published = parse(body);
+  const entities = new Map([...new Set(body.match(/&#?\w+;/g))].map((each) => [each, said(each)]));
+  const page = pieceOf(read(body), { body, entities, limit: body.length }, 0, -1, published);
+  if (page.children.length === 0) return { published, rangeOf: () => null };
+  const size = published.content.size;
+  const at = (position: number) => published.resolve(Math.min(Math.max(position, 0), size));
+  return {
+    published,
+    rangeOf(start, end) {
+      if (start < 0 || end <= start || end > body.length) return null;
+      let to = at(lastOf(page, start, end)).pos;
+      let from = Math.min(at(firstOf(page, start, end)).pos, to);
+      // Both ends as deep as the deeper one: an item's only paragraph, and not the rest of its list.
+      while (at(to).depth < at(from).depth && at(to).nodeBefore?.isLeaf === false) to--;
+      while (at(from).depth < at(to).depth && at(from).nodeAfter?.isLeaf === false) from++;
+      const only = at(from).nodeAfter;
+      if (only?.isTextblock && from + only.nodeSize === to) [from, to] = [from + 1, to - 1];
+      if (from >= to) return null;
+      const first = at(from).index(0);
+      const last = Math.max(blockBefore(at(to)), first);
+      return { from, to, first, last };
+    },
+  };
+}
 
 /**
  * The part of the published document each change replaces, from where the Markdown it names is: the same
@@ -279,7 +319,7 @@ const MOST_PAIRS = 200_000;
  * on an edited one when none of its blocks has an equal and they are still together. Else it is a block of
  * it that is still there, for the card alone. Null when none is: what it became is never guessed.
  */
-function finder(published: Node, live: Node) {
+export function finder(published: Node, live: Node) {
   if (published.eq(live))
     return (_first: number, _last: number, target: number) => ({ at: target, sure: true });
   // A start and an end no block is equal to, so a block is at its index plus one.
@@ -349,7 +389,7 @@ function finder(published: Node, live: Node) {
   };
 }
 
-const startOf = (doc: Node, index: number) => {
+export const startOf = (doc: Node, index: number) => {
   let at = 0;
   for (let before = 0; before < index; before++) at += doc.child(before).nodeSize;
   return at;

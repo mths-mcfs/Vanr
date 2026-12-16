@@ -186,7 +186,7 @@ describe("the issues' other states", () => {
 });
 
 describe("a new issue", () => {
-  test("its list lines become criteria, and it lands on top of its column", async () => {
+  test("human creation keeps Markdown list lines in the description without creating AI criteria, and lands on top of its column", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
@@ -194,14 +194,14 @@ describe("a new issue", () => {
     expect(within(dialog).queryByText(/of 300 characters/) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Fix the guillotine");
     await app.user.click(within(dialog).getByRole("textbox", { name: "Description" }));
-    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done\n- ");
-    expect(within(dialog).getByText(/2 acceptance criteria/)).toBeDefined();
+    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done");
+    expect(within(dialog).queryByText(/acceptance criteria/) === null).toBe(true);
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
     const created = app.server.work.issues.find((issue) => issue.number === 4);
-    expect([created?.description, created?.criteria.map((c) => c.text), created?.priority]).toEqual([
-      "The blade drifts.",
-      ["Blade aligned", "Test cut done"],
+    expect([created?.description, created?.criteria, created?.priority]).toEqual([
+      "The blade drifts.\n- Blade aligned\n- [ ] Test cut done",
+      [],
       "none",
     ]);
     await waitFor(() => expect(rowNumbers(group("To do"))).toEqual([4, 1]));
@@ -229,14 +229,82 @@ describe("a new issue", () => {
     await app.user.keyboard("{Escape}");
     expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Oil the press");
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
     expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }), "7.5");
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
-    expect(app.server.work.issues.find((issue) => issue.number === 4)?.delegate).toEqual({
+    const created = app.server.work.issues.find((issue) => issue.number === 4);
+    expect(created?.delegate).toEqual({
       type: "agent",
       id: "agt_scout",
     });
+    expect(created?.sessionCapUsd).toBe(7.5);
+  });
+
+  test("new issue hides session cap from a member even when handing to the agent", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+  });
+
+  test("new issue clears invalid or prior session cap when hidden by agent reachability or toggle", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Calibrate cutter");
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+
+    // 1. Typing an invalid cap ("0") disables Create issue; toggling delegation off & on resets clean.
+    const cap1 = within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }) as HTMLInputElement;
+    await app.user.type(cap1, "0");
+    expect(within(dialog).getByRole("alert")).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    const cap2 = within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }) as HTMLInputElement;
+    expect(cap2.value).toBe("");
+    expect(within(dialog).queryByRole("alert") === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    // 2. Typing "0" then principal disappears (reachable=false) and returns (reachable=true):
+    // field remounts empty, no error, button is enabled, and submit omits sessionCapUsd.
+    await app.user.type(cap2, "0");
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
+    const isAgentsQuery = (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "listAgents";
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isAgentsQuery });
+    });
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true),
+    );
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    if (scout !== undefined) scout.reachable = true;
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isAgentsQuery });
+    });
+    const cap3 = (await within(dialog).findByRole("textbox", {
+      name: "Cap per session (US$)",
+    })) as HTMLInputElement;
+    expect(cap3.value).toBe("");
+    expect(within(dialog).queryByRole("alert") === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    expect(await screen.findByText("#4 created")).toBeDefined();
+    const createCall = server.calls.find((call) => call.method === "createIssue");
+    expect(createCall?.params.sessionCapUsd).toBeUndefined();
+    expect(server.work.issues.find((issue) => issue.number === 4)?.sessionCapUsd).toBeNull();
   });
 
   test("the agent is not offered to someone who may not set it to work", async () => {

@@ -3,14 +3,15 @@
 // workspace and an admin may also take it down.
 import type { IssueFieldInput, IssueFieldPatch, IssueViewInput, IssueViewPatch } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppEnv, Ctx, WorkspaceMember } from "../context";
-import { forbidden, HttpError, notFound, param, readJson } from "../http";
+import type { AppEnv, Ctx } from "../context";
+import { forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import {
+  EMPTY_ISSUE_FILTER,
   FIELD_KINDS,
   fieldsOf,
   filterSchema,
@@ -19,11 +20,25 @@ import {
   MAX_RETIRED_OPTIONS,
   toField,
   toView,
+  VIEW_TYPES,
+  viewColumnsSchema,
+  viewFieldKeySchema,
+  viewSortSchema,
 } from "../issue-fields";
 import { visibleIssuesSql } from "../issues";
+import { publishProject } from "../projects";
+import {
+  type ProjectAccess,
+  type ProjectRow,
+  projectAccess,
+  requireProjectAccess,
+  visibleProjectsSql,
+} from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { issueFields, issueViews, issues } = schema;
+const { issueFields, issueViews, issues, projects } = schema;
+const id64 = z.string().min(1).max(64);
+const listViewsQuery = z.object({ projectId: id64.optional() });
 
 const optionsSchema = z
   .array(
@@ -37,17 +52,6 @@ const withIds = (list: z.infer<typeof optionsSchema>) =>
 
 async function fieldsReply(c: Ctx, workspaceId: string) {
   return c.json({ fields: (await fieldsOf(c.get("deps").db, workspaceId)).map(toField) });
-}
-
-async function viewOf(c: Ctx, me: WorkspaceMember) {
-  const [row] = await c
-    .get("deps")
-    .db.select()
-    .from(issueViews)
-    .where(and(eq(issueViews.id, param(c, "viewId")), eq(issueViews.workspaceId, me.workspaceId)));
-  // Someone else's personal view doesn't exist for whoever asks.
-  if (!row || (!row.shared && row.createdBy !== me.userId)) throw notFound("View not found");
-  return row;
 }
 
 export function registerIssueFields(app: Hono<AppEnv>) {
@@ -184,84 +188,201 @@ export function registerIssueFields(app: Hono<AppEnv>) {
 
   app.get(`${WORKSPACE}/issue-views`, async (c) => {
     const me = requireMember(c);
-    const rows = await c
-      .get("deps")
-      .db.select()
+    const { db } = c.get("deps");
+    const { projectId } = readQuery(c, listViewsQuery);
+    let projectFilter: ReturnType<typeof sql> | ReturnType<typeof eq> | ReturnType<typeof isNull>;
+    if (projectId === "none") {
+      projectFilter = isNull(issueViews.projectId);
+    } else if (projectId !== undefined) {
+      await requireProjectAccess(db, me, projectId, "view");
+      projectFilter = eq(issueViews.projectId, projectId);
+    } else {
+      projectFilter = sql`(${issueViews.projectId} is null or ${issueViews.projectId} in (
+        select ${projects.id} from ${projects} where ${visibleProjectsSql(me)}
+      ))`;
+    }
+    const rows = await db
+      .select()
       .from(issueViews)
       .where(
         and(
           eq(issueViews.workspaceId, me.workspaceId),
           or(eq(issueViews.shared, true), eq(issueViews.createdBy, me.userId)),
+          projectFilter,
         ),
       )
-      .orderBy(desc(issueViews.createdAt))
+      .orderBy(desc(issueViews.createdAt), asc(issueViews.id))
       .limit(200);
     return c.json({ views: rows.map(toView) });
   });
 
   app.post(`${WORKSPACE}/issue-views`, async (c) => {
     const me = requireMember(c);
+    const deps = c.get("deps");
     const input = await readJson(
       c,
       z
         .object({
           name: z.string().trim().min(1).max(60),
-          filter: filterSchema,
+          filter: filterSchema.optional(),
+          projectId: id64.nullable().optional(),
+          viewType: z.enum(VIEW_TYPES).nullable().optional(),
+          groupBy: viewFieldKeySchema.nullable().optional(),
+          sortBy: viewSortSchema.nullable().optional(),
+          columns: viewColumnsSchema.nullable().optional(),
           shared: z.boolean().optional(),
         })
         .strict() satisfies z.ZodType<IssueViewInput>,
     );
-    const [row] = await c
-      .get("deps")
-      .db.insert(issueViews)
-      .values({
-        id: newId("iview"),
-        workspaceId: me.workspaceId,
-        name: input.name,
-        filter: input.filter,
-        shared: input.shared ?? false,
-        createdBy: me.userId,
-      })
-      .returning();
-    if (!row) throw new Error("view insert failed");
+    const projectId = input.projectId ?? null;
+    const at = deps.now();
+    let project: ProjectRow | null = null;
+    const row = await deps.db.transaction(async (tx) => {
+      if (projectId !== null) {
+        project = (await requireProjectAccess(tx as unknown as Db, me, projectId, "edit_task")).project;
+      }
+      const [inserted] = await tx
+        .insert(issueViews)
+        .values({
+          id: newId("iview"),
+          workspaceId: me.workspaceId,
+          projectId,
+          name: input.name,
+          filter: input.filter ?? EMPTY_ISSUE_FILTER,
+          viewType: input.viewType !== undefined ? input.viewType : "list",
+          groupBy: input.groupBy ?? null,
+          sortBy: input.sortBy ?? null,
+          columns: input.columns ?? null,
+          shared: input.shared ?? false,
+          createdBy: me.userId,
+          createdAt: at,
+          updatedAt: at,
+        })
+        .returning();
+      if (!inserted) throw new Error("view insert failed");
+      return inserted;
+    });
+    if (project && row.shared) {
+      await publishProject(deps, me.workspaceId, project, "project.updated");
+    }
     return c.json(toView(row), 201);
   });
 
   app.patch(`${WORKSPACE}/issue-views/:viewId`, async (c) => {
     const me = requireMember(c);
-    const row = await viewOf(c, me);
-    if (row.createdBy !== me.userId) throw forbidden("Only who saved the view changes it");
+    const deps = c.get("deps");
+    const viewId = param(c, "viewId");
     const input = await readJson(
       c,
       z
         .object({
           name: z.string().trim().min(1).max(60).optional(),
           filter: filterSchema.optional(),
+          projectId: id64.nullable().optional(),
+          viewType: z.enum(VIEW_TYPES).nullable().optional(),
+          groupBy: viewFieldKeySchema.nullable().optional(),
+          sortBy: viewSortSchema.nullable().optional(),
+          columns: viewColumnsSchema.nullable().optional(),
           shared: z.boolean().optional(),
         })
         .strict() satisfies z.ZodType<IssueViewPatch>,
     );
-    const { db, now } = c.get("deps");
-    const [updated] = await db
-      .update(issueViews)
-      .set({
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.filter !== undefined ? { filter: input.filter } : {}),
-        ...(input.shared !== undefined ? { shared: input.shared } : {}),
-        updatedAt: now(),
-      })
-      .where(eq(issueViews.id, row.id))
-      .returning();
-    if (!updated) throw notFound("View not found");
+    const at = deps.now();
+    const { updated, notifyProjects } = await deps.db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      const [row] = await tx
+        .select()
+        .from(issueViews)
+        .where(and(eq(issueViews.id, viewId), eq(issueViews.workspaceId, me.workspaceId)))
+        .for("no key update");
+      // Someone else's personal view doesn't exist for whoever asks.
+      if (!row || (!row.shared && row.createdBy !== me.userId)) throw notFound("View not found");
+
+      let currentProj: ProjectAccess | null = null;
+      if (row.projectId !== null) {
+        currentProj = await projectAccess(txDb, me, row.projectId);
+        if (!currentProj?.canView) throw notFound("View not found");
+        if (row.createdBy === me.userId) {
+          if (!currentProj.canEditTask) {
+            throw forbidden("You don't have permission for this project action");
+          }
+        } else if (!currentProj.canManageProject) {
+          throw forbidden("Only who saved the view or a project manager changes it");
+        }
+      } else if (row.createdBy !== me.userId) {
+        throw forbidden("Only who saved the view changes it");
+      }
+
+      let targetProj: ProjectAccess | null = currentProj;
+      if (input.projectId !== undefined && input.projectId !== row.projectId) {
+        targetProj =
+          input.projectId !== null
+            ? await requireProjectAccess(txDb, me, input.projectId, "edit_task")
+            : null;
+      }
+
+      const [next] = await tx
+        .update(issueViews)
+        .set({
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.filter !== undefined ? { filter: input.filter } : {}),
+          ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+          ...(input.viewType !== undefined ? { viewType: input.viewType } : {}),
+          ...(input.groupBy !== undefined ? { groupBy: input.groupBy } : {}),
+          ...(input.sortBy !== undefined ? { sortBy: input.sortBy } : {}),
+          ...(input.columns !== undefined ? { columns: input.columns } : {}),
+          ...(input.shared !== undefined ? { shared: input.shared } : {}),
+          updatedAt: at,
+        })
+        .where(eq(issueViews.id, row.id))
+        .returning();
+      if (!next) throw notFound("View not found");
+
+      const toNotify: ProjectRow[] = [];
+      if (row.shared || next.shared) {
+        if (currentProj) toNotify.push(currentProj.project);
+        if (targetProj && targetProj.project.id !== currentProj?.project.id) {
+          toNotify.push(targetProj.project);
+        }
+      }
+      return { updated: next, notifyProjects: toNotify };
+    });
+    for (const proj of notifyProjects) {
+      await publishProject(deps, me.workspaceId, proj, "project.updated");
+    }
     return c.json(toView(updated));
   });
 
   app.delete(`${WORKSPACE}/issue-views/:viewId`, async (c) => {
     const me = requireMember(c);
-    const row = await viewOf(c, me);
-    if (row.createdBy !== me.userId && !(row.shared && can(me.role, "configure")))
-      throw forbidden("Only who saved the view removes it");
-    await c.get("deps").db.delete(issueViews).where(eq(issueViews.id, row.id));
+    const deps = c.get("deps");
+    const viewId = param(c, "viewId");
+    let notifyProject: ProjectRow | null = null;
+    await deps.db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      const [row] = await tx
+        .select()
+        .from(issueViews)
+        .where(and(eq(issueViews.id, viewId), eq(issueViews.workspaceId, me.workspaceId)))
+        .for("update");
+      if (!row || (!row.shared && row.createdBy !== me.userId)) throw notFound("View not found");
+      if (row.projectId !== null) {
+        const acc = await projectAccess(txDb, me, row.projectId);
+        if (!acc?.canView) throw notFound("View not found");
+        if (row.createdBy === me.userId) {
+          if (!acc.canEditTask) throw forbidden("You don't have permission for this project action");
+        } else if (!(row.shared && acc.canManageProject)) {
+          throw forbidden("Only who saved the view or a project manager removes it");
+        }
+        if (row.shared) notifyProject = acc.project;
+      } else if (row.createdBy !== me.userId && !(row.shared && can(me.role, "configure"))) {
+        throw forbidden("Only who saved the view removes it");
+      }
+      await tx.delete(issueViews).where(eq(issueViews.id, row.id));
+    });
+    if (notifyProject) {
+      await publishProject(deps, me.workspaceId, notifyProject, "project.updated");
+    }
     return c.body(null, 204);
   });
 }

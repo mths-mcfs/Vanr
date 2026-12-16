@@ -25,7 +25,7 @@ import { LOCALES } from "../i18n/locales.ts";
 import { useLocale, useMessages } from "../i18n/react.tsx";
 import { useSignOut } from "../session/react.tsx";
 import { useCurrentRouteId } from "./hooks.ts";
-import { PLACES, type Place, placeOf, SETTINGS_PLACE, settingsFor } from "./sections.ts";
+import { PLACES, type Place, placeOf, SETTINGS_PLACE, visibleSettingsFor } from "./sections.ts";
 import { type NavCount, navCountState } from "./waiting.ts";
 
 type MenuProps = {
@@ -199,7 +199,7 @@ export function Rail({ me, workspace, principal, decisions, unread, focusContent
   const t = useMessages("shell");
   const open = placeOf(useCurrentRouteId());
   const workspaceId = workspace.id;
-  const firstSection = settingsFor(workspace.role)[0] ?? "profile";
+  const firstSection = visibleSettingsFor(workspace.role)[0] ?? "profile";
   const nameOf = (place: Place) =>
     place.id === "scout" ? (principal?.name ?? t("rail.scout")) : t(`rail.${place.id}`);
   const labelOf = (place: Place) => {
