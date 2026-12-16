@@ -89,14 +89,15 @@ export interface CliBins {
 
 type Run = CliRun;
 
-const makeDefaultRun =
+export const createCliRun =
   (baseEnv: Record<string, string | undefined>, extraBlocked?: readonly string[]): Run =>
   (cmd, args, opts) => {
     const r = spawnSync(cmd, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: opts?.timeoutMs ?? 8000,
-      env: opts?.env ?? cliEnv({ blocked: extraBlocked }, baseEnv),
+      // Always filter explicit opts.env through cliEnv so global and preset blocked env vars can never bypass hygiene.
+      env: cliEnv({ blocked: extraBlocked }, opts?.env ?? baseEnv),
     });
     return {
       status: r.status,
@@ -105,6 +106,8 @@ const makeDefaultRun =
       ...(r.error ? { error: r.error } : {}),
     };
   };
+
+const makeDefaultRun = createCliRun;
 
 const word = (v: unknown) => (typeof v === "string" && /^[\w.-]{1,40}$/.test(v) ? v : null);
 

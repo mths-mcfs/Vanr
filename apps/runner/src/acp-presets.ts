@@ -1,7 +1,7 @@
 // Declarative registry of ACP harness presets for the runner.
 // Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
 // blocked/reserved environment variables, and clean login/configuration detection.
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
 import { DOMAIN_RE, type RunnerTool } from "@vanr/engine/runner-protocol";
@@ -453,19 +453,24 @@ function parseAuthStatusOutput(r: {
   return { recognized: false, login: "none" };
 }
 
-function cleanGhEnv(
-  env: Record<string, string | undefined>,
-  home: string,
-  blocked: readonly string[],
-): Record<string, string> {
-  const skip = new Set(blocked);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (v !== undefined && !skip.has(k)) out[k] = v;
-  }
-  out.HOME = home;
-  out.GH_CONFIG_DIR = join(home, ".config", "gh");
-  return out;
+const BARE_VERSION_RE = /^v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?$/;
+
+/**
+ * Confirms product identity via `--version` (matching `productRe`), or via `--help` only when
+ * `--version` prints a bare version number without another product name.
+ */
+function verifyProductVersion(run: CliRun, bin: string, productRe: RegExp): string | null {
+  const versionRun = run(bin, ["--version"]);
+  if (versionRun.error || versionRun.status !== 0) return null;
+  const version = firstLine(versionRun.stdout);
+  if (!version) return null;
+  const versionRaw = `${versionRun.stdout}\n${versionRun.stderr ?? ""}`;
+  if (productRe.test(versionRaw)) return version;
+  if (!BARE_VERSION_RE.test(version)) return null;
+  const help = run(bin, ["--help"], { timeoutMs: 4000 });
+  const helpText = `${help.stdout}\n${help.stderr ?? ""}`;
+  if (help.error || !productRe.test(helpText)) return null;
+  return version;
 }
 
 const clinePreset: AcpPreset = {
@@ -495,17 +500,24 @@ const clinePreset: AcpPreset = {
   acpArgs: () => ["--acp"],
   domains: () => [...CLI_DOMAINS.cline],
   detect: ({ bin, run, home, env, now }) => {
-    const version = versionOf(run, bin);
+    const version = verifyProductVersion(run, bin, /cline/i);
     if (!version) return null;
     if (env.CLINE_API_KEY?.trim() || env.CLINE_API_KEY_FILE?.trim()) {
       return { version, login: "api_key", plan: null };
     }
     const token = findClineAuthFile({ home, clineDir: env.CLINE_DIR, now });
-    if (token?.kind === "subscription") return { version, login: "subscription", plan: null };
     if (token?.kind === "api_key") return { version, login: "api_key", plan: null };
 
     const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
-    return { version, login: parseAuthStatusOutput(status).login, plan: null };
+    const parsed = parseAuthStatusOutput(status);
+    if (token?.kind === "subscription") {
+      if (parsed.recognized && parsed.login !== "subscription") {
+        return { version, login: parsed.login, plan: null };
+      }
+      return { version, login: "subscription", plan: null };
+    }
+    // Without a mountable local OAuth file, turns cannot authenticate; never report "subscription".
+    return { version, login: parsed.login === "api_key" ? "api_key" : "none", plan: null };
   },
 };
 
@@ -515,7 +527,17 @@ const copilotPreset: AcpPreset = {
   tool: "copilot",
   authMode: "subscription",
   defaultBin: "copilot",
-  blockedEnv: ["COPILOT_GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+  blockedEnv: [
+    "COPILOT_GITHUB_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_WIRE_API",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+  ],
   reservedEnv: ["COPILOT_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"],
   resolveBin: (ctx) => {
     const explicit = ctx.bins?.copilot?.trim();
@@ -524,32 +546,34 @@ const copilotPreset: AcpPreset = {
   },
   acpArgs: () => ["--acp"],
   domains: () => [...CLI_DOMAINS.copilot],
-  detect: ({ bin, run, home, env, which, now }) => {
-    const version = versionOf(run, bin);
+  detect: ({ bin, run, home, env, now }) => {
+    const version = verifyProductVersion(run, bin, /copilot/i);
     if (!version) return null;
+    if (
+      env.COPILOT_PROVIDER_API_KEY?.trim() ||
+      env.COPILOT_PROVIDER_BASE_URL?.trim() ||
+      env.COPILOT_PROVIDER_BEARER_TOKEN?.trim()
+    ) {
+      return { version, login: "api_key", plan: null };
+    }
     const auth = findCopilotAuthFiles({ home, copilotHome: env.COPILOT_HOME, now });
-    if (auth?.kind === "subscription") return { version, login: "subscription", plan: null };
     if (auth?.kind === "api_key") return { version, login: "api_key", plan: null };
+    if (auth?.kind === "subscription") {
+      const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
+      const parsed = parseAuthStatusOutput(status);
+      if (parsed.recognized && parsed.login !== "subscription") {
+        return { version, login: parsed.login, plan: null };
+      }
+      return { version, login: "subscription", plan: null };
+    }
     if (env.COPILOT_GITHUB_TOKEN?.trim() || env.GITHUB_COPILOT_TOKEN?.trim()) {
       return { version, login: "api_key", plan: null };
     }
 
+    // Without mountable local auth files, turns fail closed with not_logged_in; never report "subscription".
     const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
     const parsed = parseAuthStatusOutput(status);
-    if (parsed.recognized) return { version, login: parsed.login, plan: null };
-
-    if (existsSync(join(home, ".config", "gh", "hosts.yml"))) {
-      const ghBin = resolveExecutable("gh", env, which);
-      if (ghBin) {
-        const ghStatus = run(ghBin, ["auth", "status"], {
-          timeoutMs: 4000,
-          env: cleanGhEnv(env, home, copilotPreset.blockedEnv),
-        });
-        const ghParsed = parseAuthStatusOutput(ghStatus);
-        if (ghParsed.recognized) return { version, login: ghParsed.login, plan: null };
-      }
-    }
-    return { version, login: "none", plan: null };
+    return { version, login: parsed.login === "api_key" ? "api_key" : "none", plan: null };
   },
 };
 
@@ -570,7 +594,7 @@ const hermesPreset: AcpPreset = {
   acpArgs: () => ["acp"],
   domains: () => [...CLI_DOMAINS.hermes],
   detect: ({ bin, run, home, env }) => {
-    const version = versionOf(run, bin);
+    const version = verifyProductVersion(run, bin, /hermes/i);
     if (!version) return null;
     const cfg = findHermesConfigFiles({ home, hermesHome: env.HERMES_HOME });
     return { version, login: cfg ? "configured" : "none", plan: null };

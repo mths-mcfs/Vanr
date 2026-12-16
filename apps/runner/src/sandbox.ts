@@ -797,6 +797,7 @@ export interface ClineAuthFileMatch extends AuthFileMatch {
 }
 
 const CLINE_AUTH_REL_PATHS = [
+  "data/settings/providers.json",
   "data/secrets.json",
   "secrets.json",
   "auth.json",
@@ -990,6 +991,89 @@ function classifyClineAuthObject(
   return null;
 }
 
+function objectHasClineApiKey(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const method = nonEmptyField(value, CLINE_METHOD_KEYS)?.toLowerCase();
+  if (method === "api_key" || method === "api-key" || method === "api" || method === "key") return true;
+  for (const [k, v] of Object.entries(value)) {
+    if (CLINE_API_KEY_NAME_RE.test(k) && typeof v === "string" && v.trim().length > 0) return true;
+    if (isRecord(v) && objectHasClineApiKey(v)) return true;
+  }
+  return false;
+}
+
+function classifyClineProvidersObject(
+  obj: Record<string, unknown>,
+  real: string,
+  relPath: string,
+  now: number,
+): ClineAuthFileMatch | null {
+  const filename = basename(relPath);
+  const providers = obj.providers;
+  if (!isRecord(providers)) return null;
+
+  let hasApiKey = false;
+  for (const val of Object.values(providers)) {
+    if (objectHasClineApiKey(val)) hasApiKey = true;
+  }
+
+  const clineProvider = providers.cline;
+  if (isRecord(clineProvider) && isRecord(clineProvider.settings)) {
+    const auth = clineProvider.settings.auth;
+    if (typeof auth === "string" && auth.trim().length > 0) {
+      const trimmed = auth.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (isRecord(parsed)) {
+            const inner = sanitizeClineOAuthObject(parsed, now);
+            if (inner.hasApiKey) hasApiKey = true;
+            if (inner.sanitized) {
+              return {
+                kind: "subscription",
+                path: real,
+                filename,
+                relPath,
+                sanitizedContent: JSON.stringify({
+                  providers: { cline: { settings: { auth: JSON.stringify(inner.sanitized) } } },
+                }),
+              };
+            }
+          }
+        } catch {
+          // ignore malformed JSON auth payload
+        }
+      } else if (RAW_TOKEN_RE.test(trimmed)) {
+        return {
+          kind: "subscription",
+          path: real,
+          filename,
+          relPath,
+          sanitizedContent: JSON.stringify({
+            providers: { cline: { settings: { auth: trimmed } } },
+          }),
+        };
+      }
+    } else if (isRecord(auth)) {
+      const inner = sanitizeClineOAuthObject(auth, now);
+      if (inner.hasApiKey) hasApiKey = true;
+      if (inner.sanitized) {
+        return {
+          kind: "subscription",
+          path: real,
+          filename,
+          relPath,
+          sanitizedContent: JSON.stringify({
+            providers: { cline: { settings: { auth: inner.sanitized } } },
+          }),
+        };
+      }
+    }
+  }
+
+  return hasApiKey ? { kind: "api_key", path: real, filename, relPath } : null;
+}
+
 function classifyClineAuthFile(path: string, relPath: string, now: number): ClineAuthFileMatch | null {
   let real: string;
   try {
@@ -1014,6 +1098,9 @@ function classifyClineAuthFile(path: string, relPath: string, now: number): Clin
       return null;
     }
     if (!isRecord(parsed)) return null;
+    if (relPath === "data/settings/providers.json" || isRecord(parsed.providers)) {
+      return classifyClineProvidersObject(parsed, real, relPath, now);
+    }
     return classifyClineAuthObject(parsed, real, relPath, now);
   }
   if (relPath === "auth" && RAW_TOKEN_RE.test(text)) {
@@ -1090,13 +1177,18 @@ function classifyCopilotJsonFile(
       users.some(
         (u) =>
           isRecord(u) &&
-          nonEmptyField(u, ["login", "user", "username", "host", "oauth_token", "token"]) !== null,
+          nonEmptyField(u, [
+            "login",
+            "user",
+            "username",
+            "oauth_token",
+            "oauthToken",
+            "access_token",
+            "accessToken",
+            "token",
+          ]) !== null,
       )
     ) {
-      return "subscription";
-    }
-    const lastUser = obj.last_logged_in_user ?? obj.lastLoggedInUser;
-    if (isRecord(lastUser) && nonEmptyField(lastUser, ["login", "user", "username"]) !== null) {
       return "subscription";
     }
   }

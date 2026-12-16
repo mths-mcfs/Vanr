@@ -23,7 +23,7 @@ import {
 } from "@vanr/engine/runner-protocol";
 import { Access, RunnerError } from "./access";
 import { detectAcpExecutors, getAcpPreset } from "./acp-presets";
-import { CliWatch, cliEnv, reservedSecretName } from "./cli";
+import { CliWatch, cliEnv, createCliRun, reservedSecretName } from "./cli";
 import { RunnerClient } from "./client";
 import { type RunnerConfig, readConfig, writeConfig } from "./config";
 import { Harnesses, type HarnessTurnArgs } from "./harness";
@@ -57,7 +57,7 @@ const argv = process.argv.slice(2);
 const log = (entry) => appendFileSync(cfg.log, JSON.stringify(entry) + "\\n");
 
 const leakedEnv = Object.keys(process.env).filter((k) =>
-  /^(ANTHROPIC_|OPENAI_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|OPENROUTER_API_KEY|CLINE_API_KEY|CLINE_API_KEY_FILE|COPILOT_GITHUB_TOKEN|GITHUB_COPILOT_TOKEN|GH_TOKEN|GITHUB_TOKEN|VANR_MCP_)/.test(k),
+  /^(ANTHROPIC_|OPENAI_|CODEX_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|OPENROUTER_API_KEY|CLINE_API_KEY|CLINE_API_KEY_FILE|COPILOT_GITHUB_TOKEN|GITHUB_COPILOT_TOKEN|COPILOT_PROVIDER_|GH_TOKEN|GITHUB_TOKEN|VANR_MCP_)/.test(k),
 );
 
 if (argv[0] === "--version") {
@@ -68,6 +68,12 @@ if (argv[0] === "--version") {
   }
   process.stdout.write((cfg.version ?? "1.0.0") + "\\n");
   process.exit(0);
+}
+
+if (argv[0] === "--help") {
+  log({ event: "help", argv, leakedEnv });
+  if (cfg.helpText !== undefined) process.stdout.write(cfg.helpText + "\\n");
+  process.exit(cfg.helpExit ?? 0);
 }
 
 if (argv[0] === "auth" && argv[1] === "status") {
@@ -87,6 +93,9 @@ const xdgState = process.env.XDG_STATE_HOME ?? null;
 const clineSecretsPath = clineDir ? join(clineDir, "data", "secrets.json") : null;
 const clineSecretsPresent = clineSecretsPath ? existsSync(clineSecretsPath) : false;
 const clineSecretsText = clineSecretsPresent ? readFileSync(clineSecretsPath, "utf8") : null;
+const clineProvidersPath = clineDir ? join(clineDir, "data", "settings", "providers.json") : null;
+const clineProvidersPresent = clineProvidersPath ? existsSync(clineProvidersPath) : false;
+const clineProvidersText = clineProvidersPresent ? readFileSync(clineProvidersPath, "utf8") : null;
 const clineCacheFile = clineDir ? join(clineDir, "turn-cache.txt") : null;
 const clinePrevCachePresent = clineCacheFile ? existsSync(clineCacheFile) : false;
 if (cfg.writeTurnCache && clineCacheFile) writeFileSync(clineCacheFile, "cached-cline-turn");
@@ -123,6 +132,8 @@ log({
   xdgState,
   clineSecretsPresent,
   clineSecretsText,
+  clineProvidersPresent,
+  clineProvidersText,
   clinePrevCachePresent,
   copilotHostsPresent,
   copilotHostsText,
@@ -294,6 +305,8 @@ function createFakeBin(
   cfg: {
     version?: string;
     versionExit?: number;
+    helpText?: string;
+    helpExit?: number;
     authStatus?: { stdout?: string; stderr?: string; exit?: number };
     writeTurnCache?: boolean;
     writeHermesRuntime?: boolean;
@@ -380,6 +393,11 @@ beforeAll(() => {
     "CLINE_DIR",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_WIRE_API",
     "COPILOT_HOME",
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -402,8 +420,18 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_TOKEN scoped to copilot preset only", () => {
-  for (const key of ["CLINE_API_KEY", "CLINE_API_KEY_FILE", "COPILOT_GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"]) {
+test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while keeping GH_TOKEN/GITHUB_TOKEN scoped to copilot preset only", () => {
+  for (const key of [
+    "CLINE_API_KEY",
+    "CLINE_API_KEY_FILE",
+    "COPILOT_GITHUB_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_WIRE_API",
+  ]) {
     expect(protocolBlockedEnv(key)).toBe(true);
     expect(protocolReservedSecretName(key)).toBe(true);
     expect(reservedSecretName(key)).toBe(true);
@@ -427,6 +455,8 @@ test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_
         GH_TOKEN: "test-token",
         CLINE_API_KEY: "test-key",
         COPILOT_GITHUB_TOKEN: "test-token",
+        COPILOT_PROVIDER_API_KEY: "test-key",
+        COPILOT_PROVIDER_BASE_URL: "https://byok.example",
         CLINE_DIR: "/evil",
         COPILOT_HOME: "/evil",
         HERMES_HOME: "/evil",
@@ -438,6 +468,11 @@ test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_
       CLINE_API_KEY_FILE: "/tmp/keyfile",
       COPILOT_GITHUB_TOKEN: "test-token",
       GITHUB_COPILOT_TOKEN: "test-token",
+      COPILOT_PROVIDER_API_KEY: "test-key",
+      COPILOT_PROVIDER_BASE_URL: "https://byok.example",
+      COPILOT_PROVIDER_BEARER_TOKEN: "test-token",
+      COPILOT_PROVIDER_TYPE: "openai",
+      COPILOT_PROVIDER_WIRE_API: "responses",
       LANG: "en_US.UTF-8",
     },
   );
@@ -449,11 +484,16 @@ test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_
     GH_TOKEN: "test-token",
   });
 
-  // Copilot preset strips GH_TOKEN and GITHUB_TOKEN too, from both host env and secrets.
+  // Copilot preset strips GH_TOKEN, GITHUB_TOKEN, and COPILOT_PROVIDER_* from both host env and secrets.
   const copilotPreset = getAcpPreset("copilot");
   expect(copilotPreset?.blockedEnv).toEqual([
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_COPILOT_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_WIRE_API",
     "GH_TOKEN",
     "GITHUB_TOKEN",
   ]);
@@ -465,6 +505,8 @@ test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_
         GH_TOKEN: "test-token",
         COPILOT_GITHUB_TOKEN: "test-token",
         GITHUB_COPILOT_TOKEN: "test-token",
+        COPILOT_PROVIDER_API_KEY: "test-key",
+        COPILOT_PROVIDER_BASE_URL: "https://byok.example",
       },
       blocked: copilotPreset?.blockedEnv,
     },
@@ -474,9 +516,30 @@ test("protocol blocks Cline/Copilot keys globally while keeping GH_TOKEN/GITHUB_
       GH_TOKEN: "test-token",
       COPILOT_GITHUB_TOKEN: "test-token",
       GITHUB_COPILOT_TOKEN: "test-token",
+      COPILOT_PROVIDER_API_KEY: "test-key",
+      COPILOT_PROVIDER_BASE_URL: "https://byok.example",
     },
   );
   expect(copilotEnv).toEqual({ PATH: "/usr/bin", SAFE_SECRET: "ok" });
+
+  // S5: explicit opts.env passed to createCliRun still passes through global + preset blockedEnv filters.
+  const probeBin = createFakeBin("cline", { version: "cline 3.2.0" });
+  const runner = createCliRun({ PATH: process.env.PATH }, copilotPreset?.blockedEnv);
+  const res = runner(probeBin.binPath, ["--version"], {
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin",
+      CLINE_API_KEY: "test-key",
+      CLINE_API_KEY_FILE: "/tmp/keyfile",
+      COPILOT_PROVIDER_API_KEY: "test-key",
+      COPILOT_PROVIDER_BASE_URL: "https://byok.example",
+      GH_TOKEN: "test-token",
+      GITHUB_TOKEN: "test-token",
+    },
+  });
+  expect(res.status).toBe(0);
+  const probeLog = readLog(probeBin.logPath);
+  expect(probeLog).toHaveLength(1);
+  expect(probeLog[0]?.leakedEnv).toEqual([]);
 });
 
 test("Cline preset: detects subscription vs none vs api_key, strips API keys on detect, and rejects invalid binary", () => {
@@ -546,7 +609,23 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   expect(watchApiFile.states().cline?.login).toBe("api_key");
   expect(() => watchApiFile.requireReady("cline")).toThrow(/API key/);
 
-  // 5. Cline OAuth account in secrets.json -> login: "subscription".
+  // 5. S2: auth status reporting logged in WITHOUT a local file -> login: "none" (parity with turn).
+  const loggedInStatus = createFakeBin("cline", {
+    version: "cline 3.2.0",
+    authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
+  });
+  const watchNoFile = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedInStatus.binPath },
+    installed: ["cline"],
+    home: emptyHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchNoFile.states()).toEqual({
+    cline: { version: "cline 3.2.0", login: "none", plan: null },
+  });
+  expect(() => watchNoFile.requireReady("cline")).toThrow(RunnerError);
+
+  // 6. Cline OAuth account in secrets.json -> login: "subscription" (and auth status "Not logged in" contradicts it).
   const subHome = join(dir, "cline-sub-home");
   mkdirSync(join(subHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -554,7 +633,7 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
     JSON.stringify({ clineAccountId: "test-oauth", openRouterApiKey: "test-val" }),
   );
   const watchSub = new CliWatch({
-    bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedOut.binPath },
+    bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedInStatus.binPath },
     installed: ["cline"],
     home: subHome,
     env: { PATH: process.env.PATH },
@@ -563,7 +642,189 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
     cline: { version: "cline 3.2.0", login: "subscription", plan: null },
   });
   expect(watchSub.requireReady("cline").login).toBe("subscription");
-});
+
+  const watchContradicted = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedOut.binPath },
+    installed: ["cline"],
+    home: subHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchContradicted.states().cline?.login).toBe("none");
+
+  // 7. S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
+  const spoofedCline = createFakeBin("cline", {
+    version: "OtherTool 1.2.3",
+    authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
+  });
+  const watchSpoofed = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", cline: spoofedCline.binPath },
+    installed: ["cline"],
+    home: subHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchSpoofed.states()).toEqual({});
+  expect(readLog(spoofedCline.logPath).some((e) => e.event === "auth_status")).toBe(false);
+
+  // Bare semver requires --help confirmation.
+  const bareGoodCline = createFakeBin("cline", {
+    version: "3.2.0",
+    helpText: "Usage: cline [options]",
+    authStatus: { stdout: "Logged in\n", exit: 0 },
+  });
+  expect(
+    new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", cline: bareGoodCline.binPath },
+      installed: ["cline"],
+      home: subHome,
+      env: { PATH: process.env.PATH },
+    }).states().cline,
+  ).toEqual({ version: "3.2.0", login: "subscription", plan: null });
+
+  const bareBadCline = createFakeBin("cline", {
+    version: "3.2.0",
+    helpText: "Usage: othertool [options]",
+    authStatus: { stdout: "Logged in\n", exit: 0 },
+  });
+  expect(
+    new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", cline: bareBadCline.binPath },
+      installed: ["cline"],
+      home: subHome,
+      env: { PATH: process.env.PATH },
+    }).states(),
+  ).toEqual({});
+  expect(readLog(bareBadCline.logPath).some((e) => e.event === "auth_status")).toBe(false);
+}, 15_000);
+
+test("S1: Cline data/settings/providers.json OAuth detection, sanitization, and Harnesses.turn round-trip", async () => {
+  const { binPath, logPath } = createFakeBin("cline", {
+    version: "cline 3.2.0",
+    model: "cline-providers",
+    toolCall: { name: "remember", arguments: { note: "hello-cline-providers" } },
+  });
+
+  const runnerHome = join(dir, "harness-cline-providers-home");
+  const personHome = join(dir, "person-cline-providers-home");
+  const settingsDir = join(personHome, ".cline", "data", "settings");
+  mkdirSync(settingsDir, { recursive: true });
+  const providersPath = join(settingsDir, "providers.json");
+  writeFileSync(
+    providersPath,
+    JSON.stringify({
+      providers: {
+        cline: {
+          settings: {
+            auth: {
+              accessToken: "test-oauth",
+              refreshToken: "test-refresh",
+              accountId: "acct_1",
+            },
+            apiKey: "test-api-val-nested",
+          },
+        },
+        openrouter: {
+          settings: {
+            apiKey: "test-api-val",
+          },
+        },
+      },
+    }),
+  );
+
+  const found = findClineAuthFile({ home: personHome });
+  expect(found?.kind).toBe("subscription");
+  expect(found?.relPath).toBe("data/settings/providers.json");
+  expect(found?.sanitizedContent).toBeDefined();
+  expect(JSON.parse(found?.sanitizedContent ?? "{}")).toEqual({
+    providers: {
+      cline: {
+        settings: {
+          auth: {
+            accessToken: "test-oauth",
+            refreshToken: "test-refresh",
+            accountId: "acct_1",
+          },
+        },
+      },
+    },
+  });
+  expect(found?.sanitizedContent).not.toContain("test-api-val");
+  expect(found?.sanitizedContent).not.toContain("openrouter");
+
+  // providers.json with only an API-key provider classifies as api_key (never subscription).
+  const apiProvidersHome = join(dir, "person-cline-providers-api-only");
+  mkdirSync(join(apiProvidersHome, ".cline", "data", "settings"), { recursive: true });
+  writeFileSync(
+    join(apiProvidersHome, ".cline", "data", "settings", "providers.json"),
+    JSON.stringify({
+      providers: {
+        openrouter: { settings: { apiKey: "test-api-val" } },
+      },
+    }),
+  );
+  expect(findClineAuthFile({ home: apiProvidersHome })?.kind).toBe("api_key");
+
+  const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
+  const baseStateDir = agentCliStateDir(policy, agent, "cline");
+  const access = new Access(() => ({
+    access: {
+      folders: [],
+      tools: { claude: false, codex: false, commands: false, browser: false, cline: true },
+    },
+    workDir: join(dir, "ws-cline-providers"),
+    paused: false,
+  }));
+  const bins = { claude: "/bin/false", codex: "/bin/false", cline: binPath };
+  const cli = new CliWatch({
+    bins,
+    installed: ["cline"],
+    home: personHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(cli.states().cline?.login).toBe("subscription");
+
+  const { sandbox, wraps } = recordingSandbox();
+  const harnesses = new Harnesses({
+    home: runnerHome,
+    access,
+    bins,
+    cli,
+    bridge,
+    mcpCommand: testMcpCommand(),
+    sandbox,
+    policy,
+  });
+
+  const io = makeIo();
+  const result = await harnesses.turn(agent, turnArgs("cline"), io);
+  expect(io.calls).toEqual([{ name: "remember", input: { note: "hello-cline-providers" } }]);
+  expect(result.text).toBe('Done: stored {"note":"hello-cline-providers"}');
+
+  expect(wraps).toHaveLength(1);
+  const wrap = wraps[0] as WrapInput;
+  const turnDir = wrap.fs.allowWrite.find((p) => p.startsWith(`${baseStateDir}/turn-`));
+  expect(turnDir).toBeDefined();
+  expect(wrap.fs.denyWrite).toContain(join(turnDir as string, "cline", "data", "settings", "providers.json"));
+  expect(existsSync(turnDir as string)).toBe(false);
+
+  const started = readLog(logPath).find((e) => e.event === "acp_started");
+  expect(started?.clineProvidersPresent).toBe(true);
+  expect(JSON.parse(String(started?.clineProvidersText))).toEqual({
+    providers: {
+      cline: {
+        settings: {
+          auth: {
+            accessToken: "test-oauth",
+            refreshToken: "test-refresh",
+            accountId: "acct_1",
+          },
+        },
+      },
+    },
+  });
+  expect(String(started?.clineProvidersText)).not.toContain("test-api-val");
+  expect(String(started?.clineProvidersText)).not.toContain("openrouter");
+}, 15_000);
 
 test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent & sequential login switching, and MCP round-trip", async () => {
   const { binPath, logPath } = createFakeBin("cline", {
@@ -711,7 +972,7 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   const perms = readLog(logPath).find((e) => e.event === "permissions");
   expect(perms?.nativeOutcome).toEqual({ outcome: "selected", optionId: "reject" });
   expect(perms?.mcpOutcome).toEqual({ outcome: "selected", optionId: "allow" });
-});
+}, 15_000);
 
 test("Copilot preset: detects subscription vs none vs api_key, strips tokens on detect, and rejects invalid binary", () => {
   expect(getAcpPreset("copilot")?.acpArgs({})).toEqual(["--acp"]);
@@ -757,7 +1018,41 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   expect(watchEnvToken.states().copilot?.login).toBe("api_key");
   expect(() => watchEnvToken.requireReady("copilot")).toThrow(/API key/);
 
-  // 4. Local ~/.copilot/hosts.json -> login: "subscription", and ~/.config/github-copilot/apps.json also works.
+  // 4. S2: auth status / gh hosts.yml without valid ~/.copilot files -> login: "none" (parity with turn).
+  const loggedInCopilot = createFakeBin("copilot", {
+    version: "copilot 1.4.0",
+    authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
+  });
+  const ghOnlyHome = join(dir, "copilot-gh-only-home");
+  mkdirSync(join(ghOnlyHome, ".config", "gh"), { recursive: true });
+  writeFileSync(join(ghOnlyHome, ".config", "gh", "hosts.yml"), "github.com:\n  user: octocat\n");
+  const watchGhOnly = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedInCopilot.binPath },
+    installed: ["copilot"],
+    home: ghOnlyHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchGhOnly.states()).toEqual({
+    copilot: { version: "copilot 1.4.0", login: "none", plan: null },
+  });
+
+  // S2: config.json with last_logged_in_user and empty logged_in_users: [] -> NOT subscription ("none").
+  const loggedOutConfigHome = join(dir, "copilot-last-user-only-home");
+  mkdirSync(join(loggedOutConfigHome, ".copilot"), { recursive: true });
+  writeFileSync(
+    join(loggedOutConfigHome, ".copilot", "config.json"),
+    JSON.stringify({ last_logged_in_user: { login: "octocat" }, logged_in_users: [] }),
+  );
+  expect(findCopilotAuthFiles({ home: loggedOutConfigHome })).toBeNull();
+  const watchLoggedOutConfig = new CliWatch({
+    bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedInCopilot.binPath },
+    installed: ["copilot"],
+    home: loggedOutConfigHome,
+    env: { PATH: process.env.PATH },
+  });
+  expect(watchLoggedOutConfig.states().copilot?.login).toBe("none");
+
+  // 5. Local ~/.copilot/hosts.json -> login: "subscription", and ~/.config/github-copilot/apps.json also works.
   const subHome = join(dir, "copilot-sub-home");
   mkdirSync(join(subHome, ".copilot"), { recursive: true });
   writeFileSync(
@@ -765,7 +1060,7 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     JSON.stringify({ "github.com": { user: "dev", oauth_token: "test-oauth" } }),
   );
   const watchSub = new CliWatch({
-    bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedOut.binPath },
+    bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedInCopilot.binPath },
     installed: ["copilot"],
     home: subHome,
     env: {
@@ -780,6 +1075,37 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     copilot: { version: "copilot 1.4.0", login: "subscription", plan: null },
   });
   expect(watchSub.requireReady("copilot").login).toBe("subscription");
+
+  // S3: COPILOT_PROVIDER_BASE_URL / COPILOT_PROVIDER_API_KEY / COPILOT_PROVIDER_BEARER_TOKEN in host env -> api_key even with hosts.json.
+  for (const override of [
+    { COPILOT_PROVIDER_BASE_URL: "https://byok.example" },
+    { COPILOT_PROVIDER_API_KEY: "test-key" },
+    { COPILOT_PROVIDER_BEARER_TOKEN: "test-token" },
+  ]) {
+    const watchByok = new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedInCopilot.binPath },
+      installed: ["copilot"],
+      home: subHome,
+      env: { PATH: process.env.PATH, ...override },
+    });
+    expect(watchByok.states().copilot?.login).toBe("api_key");
+    expect(() => watchByok.requireReady("copilot")).toThrow(/API key/);
+  }
+
+  // S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
+  const spoofedCopilot = createFakeBin("copilot", {
+    version: "OtherTool 1.2.3",
+    authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
+  });
+  expect(
+    new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", copilot: spoofedCopilot.binPath },
+      installed: ["copilot"],
+      home: subHome,
+      env: { PATH: process.env.PATH },
+    }).states(),
+  ).toEqual({});
+  expect(readLog(spoofedCopilot.logPath).some((e) => e.event === "auth_status")).toBe(false);
 
   const xdgCopilotHome = join(dir, "copilot-xdg-home");
   mkdirSync(join(xdgCopilotHome, ".config", "github-copilot"), { recursive: true });
@@ -796,7 +1122,7 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     JSON.stringify({ logged_in_users: [{ host: "https://github.com", login: "dev" }] }),
   );
   expect(findCopilotAuthFiles({ home: configOnlyHome })?.kind).toBe("subscription");
-});
+}, 15_000);
 
 test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env stripping, concurrent & sequential turns, and MCP round-trip", async () => {
   const { binPath, logPath } = createFakeBin("copilot", {
@@ -862,9 +1188,14 @@ test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env
     policy,
   });
 
-  // Inject all 4 GitHub/Copilot token vars into process.env: none may reach the copilot ACP child.
+  // Inject all GitHub/Copilot token & BYOK provider vars into process.env: none may reach the copilot ACP child.
   process.env.COPILOT_GITHUB_TOKEN = "test-token";
   process.env.GITHUB_COPILOT_TOKEN = "test-token";
+  process.env.COPILOT_PROVIDER_API_KEY = "test-key";
+  process.env.COPILOT_PROVIDER_BASE_URL = "https://byok.example";
+  process.env.COPILOT_PROVIDER_BEARER_TOKEN = "test-token";
+  process.env.COPILOT_PROVIDER_TYPE = "openai";
+  process.env.COPILOT_PROVIDER_WIRE_API = "responses";
   process.env.GH_TOKEN = "test-token";
   process.env.GITHUB_TOKEN = "test-token";
 
@@ -922,7 +1253,7 @@ test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env
   const perms = readLog(logPath).find((e) => e.event === "permissions");
   expect(perms?.nativeOutcome).toEqual({ outcome: "selected", optionId: "reject" });
   expect(perms?.mcpOutcome).toEqual({ outcome: "selected", optionId: "allow" });
-});
+}, 15_000);
 
 test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only per-turn HERMES_HOME isolation, and MCP round-trip", async () => {
   expect(getAcpPreset("hermes")?.acpArgs({})).toEqual(["acp"]);
@@ -935,7 +1266,7 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     toolCall: { name: "remember", arguments: { note: "hello-hermes" } },
   });
 
-  // 1. Failing --version returns null.
+  // 1. Failing --version or spoofed product name ("OtherTool 1.2.3") returns null.
   const broken = createFakeBin("hermes", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", hermes: broken.binPath },
@@ -944,6 +1275,19 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     env: { PATH: process.env.PATH },
   });
   expect(watchBroken.states()).toEqual({});
+
+  const spoofedHermes = createFakeBin("hermes", { version: "OtherTool 1.2.3" });
+  const spoofedHermesHome = join(dir, "hermes-spoofed-home");
+  mkdirSync(join(spoofedHermesHome, ".hermes"), { recursive: true });
+  writeFileSync(join(spoofedHermesHome, ".hermes", "config.yaml"), "model: nous/hermes-4\n");
+  expect(
+    new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", hermes: spoofedHermes.binPath },
+      installed: ["hermes"],
+      home: spoofedHermesHome,
+      env: { PATH: process.env.PATH },
+    }).states(),
+  ).toEqual({});
 
   // 2. Missing or comment-only ~/.hermes/config.yaml -> login: "none".
   const emptyHome = join(dir, "hermes-empty-home");
@@ -1052,7 +1396,7 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
   const perms = readLog(logPath).find((e) => e.event === "permissions");
   expect(perms?.nativeOutcome).toEqual({ outcome: "selected", optionId: "reject" });
   expect(perms?.mcpOutcome).toEqual({ outcome: "selected", optionId: "allow" });
-});
+}, 15_000);
 
 test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, and hello.executors filtering", async () => {
   const cliHome = join(dir, "cli-pr7-home");
@@ -1163,10 +1507,27 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
   expect(readLog(copilotBin.logPath).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(hermesBin.logPath).some((e) => e.event === "acp_started")).toBe(false);
 
-  // RunnerClient hello.executors omits any of the 3 whose binary fails detect (--version exits non-zero).
-  const badCline = createFakeBin("cline", { versionExit: 1 });
-  const badCopilot = createFakeBin("copilot", { versionExit: 1 });
+  // RunnerClient hello.executors omits any of the 3 whose binary fails identity check ("OtherTool 1.2.3") or --version.
+  const badCline = createFakeBin("cline", {
+    version: "OtherTool 1.2.3",
+    authStatus: { stdout: "Logged in\n", exit: 0 },
+  });
+  const badCopilot = createFakeBin("copilot", {
+    version: "OtherTool 1.2.3",
+    authStatus: { stdout: "Logged in\n", exit: 0 },
+  });
+  const badHermes = createFakeBin("hermes", { version: "OtherTool 1.2.3" });
   const validHermes = createFakeBin("hermes", { version: "hermes 0.8.0" });
+
+  // Verify badHermes is also omitted when passed as hermes bin (S4 across all 3).
+  expect(
+    new CliWatch({
+      bins: { claude: "/bin/false", codex: "/bin/false", hermes: badHermes.binPath },
+      installed: ["hermes"],
+      home: personHome,
+      env: { PATH: process.env.PATH },
+    }).states(),
+  ).toEqual({});
 
   const hellos: Extract<RunnerFrame, { type: "hello" }>[] = [];
   const realHelloSeen = Promise.withResolvers<void>();
@@ -1259,6 +1620,8 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
     expect(realHello?.executors).toContain("hermes");
     expect(realHello?.cli.cline).toBeUndefined();
     expect(realHello?.cli.copilot).toBeUndefined();
+    expect(readLog(badCline.logPath).some((e) => e.event === "auth_status")).toBe(false);
+    expect(readLog(badCopilot.logPath).some((e) => e.event === "auth_status")).toBe(false);
     expect(realHello?.cli.hermes).toEqual({
       version: "hermes 0.8.0",
       login: "configured",

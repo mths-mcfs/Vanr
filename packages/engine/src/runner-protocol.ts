@@ -254,7 +254,7 @@ const BLOCKED_ENV_EXACT = [
   "COPILOT_GITHUB_TOKEN",
   "GITHUB_COPILOT_TOKEN",
 ];
-const BLOCKED_ENV_PREFIX = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_"];
+const BLOCKED_ENV_PREFIX = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_", "COPILOT_PROVIDER_"];
 /** Names a variable secret may not have: the ones above and those that hijack the process. */
 const RESERVED_EXACT = [
   ...BLOCKED_ENV_EXACT,
