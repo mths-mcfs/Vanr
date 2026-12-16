@@ -23,6 +23,19 @@ const fail = (status: number, code: string, message: string) => reply(status, { 
 const forbidden = () => fail(403, "forbidden", "Forbidden");
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 const MINUTE_MS = 60_000;
+const RUNNER_TOOLS = new Set<keyof T.RunnerAccess["tools"]>([
+  "browser",
+  "claude",
+  "codex",
+  "commands",
+  "antigravity",
+  "acp",
+  "opencode",
+  "cursor",
+  "cline",
+  "copilot",
+  "hermes",
+]);
 
 export class FakeRunners {
   runners: FakeRunner[] = [];
@@ -267,8 +280,9 @@ export class FakeRunners {
       }),
       reduceRunnerAccess: withRunner((_scope, runner, params) => {
         const tool = text(params.disableTool);
-        if (tool === "browser" || tool === "claude" || tool === "codex" || tool === "commands") {
-          runner.access = { ...runner.access, tools: { ...runner.access.tools, [tool]: false } };
+        if (tool !== undefined && RUNNER_TOOLS.has(tool as keyof T.RunnerAccess["tools"])) {
+          const key = tool as keyof T.RunnerAccess["tools"];
+          runner.access = { ...runner.access, tools: { ...runner.access.tools, [key]: false } };
         }
         return reply(200, runner.access);
       }),

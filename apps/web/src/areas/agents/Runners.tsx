@@ -5,7 +5,7 @@
 // tool off, moves the work elsewhere, takes it out of use (revokes it) or removes it. Presence and
 // changes arrive as runner events.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Runner } from "@vanr/contract";
+import type { HarnessExecutor, Runner, RunnerCli } from "@vanr/contract";
 import {
   Button,
   ConfirmDialog,
@@ -33,7 +33,50 @@ import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
 export const RUNNER_NAME_MAX = 80;
-const TOOLS = ["commands", "claude", "codex", "browser"] as const;
+const BASE_TOOLS = ["commands", "claude", "codex", "browser"] as const;
+const ACP_TOOLS = ["antigravity", "acp", "opencode", "cursor", "cline", "copilot", "hermes"] as const;
+type RunnerTool = (typeof BASE_TOOLS)[number] | (typeof ACP_TOOLS)[number];
+
+const TOOL_EXECUTOR: Partial<Record<RunnerTool, HarnessExecutor>> = {
+  claude: "claude_code",
+  codex: "codex",
+  antigravity: "antigravity",
+  acp: "acp",
+  opencode: "opencode",
+  cursor: "cursor",
+  cline: "cline",
+  copilot: "copilot",
+  hermes: "hermes",
+};
+
+/**
+ * The tools shown on a runner's page: the four base tools always, plus any ACP/CLI harness that is
+ * reported in `runner.cli`, explicitly enabled in `runner.access.tools`, or present in `runner.executors`.
+ */
+function visibleToolsOf(runner: Runner): RunnerTool[] {
+  const acp = ACP_TOOLS.filter(
+    (tool) =>
+      runner.cli?.[tool] !== undefined ||
+      runner.access.tools[tool] === true ||
+      runner.executors?.includes(tool) === true,
+  );
+  return [...BASE_TOOLS, ...acp];
+}
+
+/** Localized version and login status for a reported CLI harness, or undefined when unreported. */
+function useCliDetail(): (cli: RunnerCli | undefined) => string | undefined {
+  const t = useMessages("agents");
+  return (cli) => {
+    if (cli === undefined) return undefined;
+    const plan = cli.plan?.trim() ?? "";
+    const status =
+      cli.login === "subscription" && plan !== ""
+        ? t("runner.cli.login.subscriptionPlan", { plan })
+        : t(`runner.cli.login.${cli.login}`);
+    const version = cli.version.trim();
+    return version === "" ? status : t("runner.cli.detail", { version, status });
+  };
+}
 
 /** A runner's state in plain words: "Online", "Last seen 2 days ago". */
 function useRunnerState(): (runner: Runner) => string {
@@ -154,6 +197,7 @@ function RunnerDetails({
   const go = useGo();
   const outcome = useOutcome();
   const stateOf = useRunnerState();
+  const detailOf = useCliDetail();
   const agents = useApiQuery("listAgents", { workspaceId });
   const [name, setName] = useState(runner.name);
   const [renaming, setRenaming] = useState(false);
@@ -216,25 +260,31 @@ function RunnerDetails({
       </Group>
 
       <Group label={t("runner.tools")}>
-        {TOOLS.map((tool) => (
-          <SwitchRow
-            key={tool}
-            title={t(`runner.tool.${tool}`)}
-            checked={runner.access.tools[tool]}
-            // Turned off here, a tool comes back only from the machine itself.
-            disabled={!manage || !inUse || !runner.access.tools[tool] || reduce.isPending}
-            onCheckedChange={(on) => {
-              if (on) return;
-              reduce.mutate(
-                { ...args, body: { disableTool: tool } },
-                {
-                  onSuccess: () => outcome.done(t("runner.toolOff", { tool: t(`runner.tool.${tool}`) })),
-                  onError: outcome.failed,
-                },
-              );
-            }}
-          />
-        ))}
+        {visibleToolsOf(runner).map((tool) => {
+          const enabled = Boolean(runner.access.tools[tool]);
+          const executor = TOOL_EXECUTOR[tool];
+          const detail = executor === undefined ? undefined : detailOf(runner.cli?.[executor]);
+          return (
+            <SwitchRow
+              key={tool}
+              title={t(`runner.tool.${tool}`)}
+              {...(detail !== undefined && { detail })}
+              checked={enabled}
+              // Turned off here, a tool comes back only from the machine itself.
+              disabled={!manage || !inUse || !enabled || reduce.isPending}
+              onCheckedChange={(on) => {
+                if (on) return;
+                reduce.mutate(
+                  { ...args, body: { disableTool: tool } },
+                  {
+                    onSuccess: () => outcome.done(t("runner.toolOff", { tool: t(`runner.tool.${tool}`) })),
+                    onError: outcome.failed,
+                  },
+                );
+              }}
+            />
+          );
+        })}
       </Group>
       <p className="runner-note">{t("runner.toolsHelp")}</p>
 

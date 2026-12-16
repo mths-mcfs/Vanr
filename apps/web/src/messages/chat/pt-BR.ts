@@ -90,6 +90,7 @@ export default {
   "template.harness.not_logged_in": "{harness} não entrou em nenhum plano no runner.",
   "template.harness.plan_limit": "{harness} chegou ao limite de uso do plano. Tente mais tarde.",
   "template.harness.no_environment": "{harness} precisa antes de um runner pareado.",
+  "template.harness.runner_old": "{harness} precisa de uma versão mais nova do runner.",
   "template.run.assignmentBudgetExhausted": "Parei porque este assignment ficou sem orçamento.",
   "template.run.channelBudgetExhausted": "Parei porque este canal gastou o orçamento do mês.",
   "template.run.sessionBudgetExhausted": "Parei porque o teto de gasto por sessão desta tarefa acabou.",

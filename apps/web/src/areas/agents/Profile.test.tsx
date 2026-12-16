@@ -310,6 +310,10 @@ describe("the model", () => {
   test.each([
     ["claude_code", null, "Claude Code"],
     ["claude_code", "opus", "Claude Code · Opus"],
+    ["antigravity", null, "Antigravity"],
+    ["acp", null, "ACP Agent"],
+    ["copilot", null, "GitHub Copilot"],
+    ["hermes", null, "Hermes"],
     ["model", null, "GPT-6.2 Sol"],
     ["model", "opus", "GPT-6.2 Sol"],
   ] as const)(
@@ -333,6 +337,36 @@ describe("the model", () => {
       expect((await screen.findByRole("link", { name: /^Model/ })).textContent).toBe(`Model${value}`);
     },
   );
+
+  test("an agent on an ACP harness shows its localized name and runner_old reason in en and pt-BR", async () => {
+    const setupServer = () => {
+      const server = newServer();
+      const tally = server.agents.find((agent) => agent.id === "agt_tally");
+      if (tally !== undefined) {
+        tally.harness = { ...tally.harness, kind: "antigravity", model: "", modelLabel: null };
+      }
+      server.agentWork.harnessReasons.set("agt_tally", "runner_old");
+      return server;
+    };
+
+    const enApp = await renderApp({
+      path: path("agt_tally", "model"),
+      signedInAs: "usr_jonas",
+      server: setupServer(),
+    });
+    expect(await screen.findByText(/It answers through Antigravity on a runner/)).toBeDefined();
+    expect(screen.getByText("Antigravity requires a newer runner version.")).toBeDefined();
+    enApp.unmount();
+
+    await renderApp({
+      path: path("agt_tally", "model"),
+      signedInAs: "usr_jonas",
+      languages: ["pt-BR"],
+      server: setupServer(),
+    });
+    expect(await screen.findByText(/Ele responde pelo Antigravity num runner/)).toBeDefined();
+    expect(screen.getByText("Antigravity precisa de uma versão mais nova do runner.")).toBeDefined();
+  });
 });
 
 describe("the agent's skills", () => {

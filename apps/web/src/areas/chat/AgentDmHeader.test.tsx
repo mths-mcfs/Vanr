@@ -148,6 +148,56 @@ describe("a direct message with an agent", () => {
     await waitFor(() => expect(server.calls.some((call) => call.method === "listRuns")).toBe(true));
     expect(screen.queryByRole("button", { name: "View run" }) === null).toBe(true);
   });
+
+  test("shows localized ACP harness name in the DM header and runner_old chat notice in en and pt-BR", async () => {
+    const setupServer = () => {
+      const server = serverWithDm();
+      const scout = server.agents.find((agent) => agent.id === "agt_scout");
+      if (scout !== undefined) {
+        scout.harness = { ...scout.harness, kind: "acp", model: "", modelLabel: null };
+      }
+      const [sample] = server.state.messages;
+      if (sample === undefined) throw new Error("nothing seeded");
+      server.state.messages.push({
+        ...sample,
+        id: "msg_runner_old",
+        channelId: "dm_scout",
+        author: { type: "agent", id: "agt_scout" },
+        body: "Antigravity requires a newer runner version (runner_old).",
+        meta: {
+          bodyTemplate: "harness.runner_old",
+          templateVars: { harness: "Antigravity", code: "runner_old" },
+          harnessUnavailable: {
+            harness: "antigravity",
+            code: "runner_old",
+            runnerId: "rnr_studio",
+            agentId: "agt_scout",
+          },
+        },
+      });
+      return server;
+    };
+
+    const enApp = await open(path, setupServer());
+    const enMain = await screen.findByRole("main");
+    const enFacts = within(enMain).getByRole("list", { name: "About this agent" });
+    expect(await within(enFacts).findByText("Runs on ACP Agent")).toBeDefined();
+    expect(await within(enMain).findByText("Antigravity requires a newer runner version.")).toBeDefined();
+    enApp.unmount();
+
+    await renderApp({
+      path: `/workspace/${WS}${path}`,
+      server: setupServer(),
+      signedInAs: "usr_ana",
+      languages: ["pt-BR"],
+    });
+    const ptMain = await screen.findByRole("main");
+    const ptFacts = within(ptMain).getByRole("list", { name: "Sobre este agente" });
+    expect(await within(ptFacts).findByText("Roda em Agente ACP")).toBeDefined();
+    expect(
+      await within(ptMain).findByText("Antigravity precisa de uma versão mais nova do runner."),
+    ).toBeDefined();
+  });
 });
 
 test("a direct message with a person and a channel offer no messages to begin with", async () => {
