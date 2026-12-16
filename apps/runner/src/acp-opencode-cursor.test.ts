@@ -18,10 +18,14 @@ import {
   type HarnessEvent,
   blockedEnv as protocolBlockedEnv,
   reservedSecretName as protocolReservedSecretName,
+  type RunnerFrame,
+  runnerFrame,
+  serverFrame,
 } from "@vanr/engine/runner-protocol";
 import { Access, RunnerError } from "./access";
 import { classifyOpencodeAuthList, detectAcpExecutors, getAcpPreset } from "./acp-presets";
 import { CliWatch, cliEnv, reservedSecretName } from "./cli";
+import { RunnerClient } from "./client";
 import { type RunnerConfig, readConfig, writeConfig } from "./config";
 import { Harnesses, type HarnessTurnArgs } from "./harness";
 import { main } from "./main";
@@ -1054,3 +1058,132 @@ test("CLI vanr tools enable/disable opencode & cursor and sandbox off refuses tu
   expect(readLog(oc.logPath).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(cu.logPath).some((e) => e.event === "acp_started")).toBe(false);
 });
+
+test("RunnerClient hello omits spoofed cursor-agent/bad/agent from executors and cli, while announcing valid logged-out cursor-agent", async () => {
+  const spoofed = createFakeBin("agent", {
+    subDir: "hello-s3/cursor-agent/bad",
+    version: "acme-monitor 4.2.0",
+    helpText: "Acme System Monitor Agent",
+    statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
+  });
+  const validLoggedOut = createFakeBin("cursor-agent", {
+    version: "2026.12.15-99da7c2",
+    helpText: "Usage: agent [options]\nStart the Cursor Agent",
+    statusReply: { stdout: "Not logged in\n", exit: 0 },
+  });
+
+  const captureHello = async (opts: {
+    name: string;
+    pathEnv?: string;
+    cursorBin?: string;
+  }): Promise<Extract<RunnerFrame, { type: "hello" }>> => {
+    const hellos: Extract<RunnerFrame, { type: "hello" }>[] = [];
+    const realHelloSeen = Promise.withResolvers<void>();
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const path = new URL(req.url).pathname;
+        if (path === "/api/v1/runners/session")
+          return Response.json({ session: `rst_${"c".repeat(24)}`, credential: "rrt_rotated_0002" });
+        if (path === "/api/v1/runners/connect" && srv.upgrade(req)) return undefined;
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const parsed = runnerFrame.parse(JSON.parse(String(raw)));
+          if (parsed.type === "hello") {
+            hellos.push(parsed);
+            ws.send(
+              JSON.stringify(
+                serverFrame.parse({
+                  type: "welcome",
+                  runnerId: `rnr_${opts.name}`,
+                  name: opts.name,
+                  heartbeatMs: 25_000,
+                  storeKey: Buffer.alloc(32, 5).toString("base64"),
+                  agents: [{ ...agent, name: "Lia" }],
+                }),
+              ),
+            );
+            if (parsed.hostname !== "unknown") realHelloSeen.resolve();
+          }
+        },
+      },
+    });
+
+    const runnerHome = join(dir, `client-hello-${opts.name}`);
+    writeConfig(runnerHome, {
+      server: `http://127.0.0.1:${server.port}`,
+      runnerId: `rnr_${opts.name}`,
+      name: opts.name,
+      token: "rrt_initial_0002",
+      workspaceId: "workspace_1",
+      workspaceName: "Workspace",
+      workDir: join(dir, `work-${opts.name}`),
+      access: {
+        folders: [],
+        tools: { claude: false, codex: false, commands: false, browser: false, cursor: true },
+      },
+      paused: false,
+      maxConcurrentJobs: 3,
+      jobMaxSeconds: 3600,
+      sandbox: false,
+      autoUpdate: false,
+    });
+
+    const prevPath = process.env.PATH;
+    const prevCursorKey = process.env.CURSOR_API_KEY;
+    const prevCursorKeyFile = process.env.CURSOR_API_KEY_FILE;
+    const prevGrokKey = process.env.GROK_BUILD_API_KEY;
+    delete process.env.CURSOR_API_KEY;
+    delete process.env.CURSOR_API_KEY_FILE;
+    delete process.env.GROK_BUILD_API_KEY;
+    if (opts.pathEnv !== undefined) process.env.PATH = opts.pathEnv;
+
+    const client = new RunnerClient({
+      home: runnerHome,
+      bins: {
+        claude: "/bin/false",
+        codex: "/bin/false",
+        antigravity: "/bin/false",
+        opencode: "/bin/false",
+        ...(opts.cursorBin ? { cursor: opts.cursorBin } : {}),
+      },
+      browser: null,
+      mcpCommand: testMcpCommand(),
+      sandbox: sandboxOff(),
+      backoffBaseMs: 10,
+    });
+
+    try {
+      client.start();
+      await realHelloSeen.promise;
+      await client.ready();
+      const realHello = hellos.find((h) => h.hostname !== "unknown");
+      if (!realHello) throw new Error("expected real hello frame");
+      return realHello;
+    } finally {
+      await client.stop();
+      server.stop(true);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevCursorKey === undefined) delete process.env.CURSOR_API_KEY;
+      else process.env.CURSOR_API_KEY = prevCursorKey;
+      if (prevCursorKeyFile === undefined) delete process.env.CURSOR_API_KEY_FILE;
+      else process.env.CURSOR_API_KEY_FILE = prevCursorKeyFile;
+      if (prevGrokKey === undefined) delete process.env.GROK_BUILD_API_KEY;
+      else process.env.GROK_BUILD_API_KEY = prevGrokKey;
+    }
+  };
+
+  // 1. Spoofed `cursor-agent/bad/agent` on PATH fails Cursor identity check -> omitted from hello.executors & cli.
+  const spoofedHello = await captureHello({ name: "spoofed_cursor", pathEnv: spoofed.binDir });
+  expect(spoofedHello.executors).not.toContain("cursor");
+  expect(spoofedHello.cli.cursor).toBeUndefined();
+
+  // 2. Valid `cursor-agent` (even when logged out -> login: "none") is announced in hello.executors & cli.cursor.
+  const validHello = await captureHello({ name: "valid_cursor", cursorBin: validLoggedOut.binPath });
+  expect(validHello.executors).toContain("cursor");
+  expect(validHello.cli.cursor).toEqual({ version: "2026.12.15-99da7c2", login: "none", plan: null });
+}, 20_000);

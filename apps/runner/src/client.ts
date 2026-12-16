@@ -374,6 +374,20 @@ export class RunnerClient {
     ];
   }
 
+  /**
+   * Executors announced in `hello.executors`: keeps explicit test overrides, and otherwise omits ACP
+   * executors whose binary failed product-identity detection (`cli[executor]` is absent).
+   */
+  private announcedExecutors(cli: CliStates, known: boolean): HarnessExecutor[] {
+    if (this.executors) return this.executors;
+    const candidates = this.currentExecutors();
+    if (!known) return candidates;
+    return candidates.filter((executor) => {
+      if (executor === "claude_code" || executor === "codex") return true;
+      return cli[executor] !== undefined;
+    });
+  }
+
   private async openSandbox(): Promise<void> {
     this.sandbox =
       this.opts.sandbox ?? (await openSandbox({ disabled: !this.config.sandbox, log: (l) => this.log(l) }));
@@ -587,7 +601,7 @@ export class RunnerClient {
         paused: this.config.paused,
         access: this.config.access,
         browser: !!this.browser,
-        executors: this.currentExecutors(),
+        executors: this.announcedExecutors(cli, known),
         cli,
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
