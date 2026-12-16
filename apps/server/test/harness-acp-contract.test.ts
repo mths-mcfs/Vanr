@@ -373,6 +373,120 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
 
 describe("ACP feature gate, login semantics, routing, access reduction, assignments, and Principal Agent lock", () => {
   test(
+    "rolling-deploy compat: GET and PUT /runtime omit ACP options for legacy runners while still returning runner_old on explicit ACP requests",
+    async () => {
+      const ana = await signedIn(server, "Ana", nextEmail("ana-legacy-rt"));
+      const { workspaceId } = await seedWorkspace(server, ana, "LegacyRuntime");
+      const principal = await principalIn(server, workspaceId);
+      const runtimePath = `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`;
+
+      // Without any runner: only legacy options appear, and explicit ACP switch reports no_environment.
+      const noRunnerGet = await api(ana.browser, "GET", runtimePath);
+      expect(noRunnerGet.status).toBe(200);
+      expect((noRunnerGet.body.options as { kind: string }[]).map((o) => o.kind)).toEqual([
+        "model",
+        "claude_code",
+        "codex",
+      ]);
+      const noRunnerAcp = await api(ana.browser, "PUT", runtimePath, {
+        harness: "antigravity",
+        agreeToPlanTerms: true,
+      });
+      expect(noRunnerAcp.status).toBe(409);
+      expect(noRunnerAcp.body.error.code).toBe("harness.unavailable");
+      expect(noRunnerAcp.body.error.params.reason).toBe("no_environment");
+
+      const legacyRunner = await connectFakeRunner(ana.browser, workspaceId, {
+        name: "Protocol 2 Legacy",
+        executors: ["claude_code", "codex"],
+        access: { folders: [], tools: { browser: false, claude: true, codex: true, commands: true } },
+        cli: {
+          claude_code: { version: "2.0.0", login: "subscription", plan: "pro" },
+          codex: { version: "0.162.0", login: "subscription", plan: "chatgpt" },
+        },
+      });
+      try {
+        await server.deps.db
+          .update(schema.agents)
+          .set({ environmentId: legacyRunner.runnerId })
+          .where(eq(schema.agents.id, principal.id));
+
+        const legacyGet = await api(ana.browser, "GET", runtimePath);
+        expect(legacyGet.status).toBe(200);
+        expect((legacyGet.body.options as { kind: string }[]).map((o) => o.kind)).toEqual([
+          "model",
+          "claude_code",
+          "codex",
+        ]);
+        expect(
+          (legacyGet.body.runners as { runnerId: string; options: { kind: string }[] }[])
+            .find((r) => r.runnerId === legacyRunner.runnerId)
+            ?.options.map((o) => o.kind),
+        ).toEqual(["claude_code", "codex"]);
+
+        const legacyPut = await api(ana.browser, "PUT", runtimePath, {
+          harness: "model",
+          model: principal.model,
+        });
+        expect(legacyPut.status).toBe(200);
+        expect((legacyPut.body.options as { kind: string }[]).map((o) => o.kind)).toEqual([
+          "model",
+          "claude_code",
+          "codex",
+        ]);
+        expect(
+          (legacyPut.body.runners as { runnerId: string; options: { kind: string }[] }[])
+            .find((r) => r.runnerId === legacyRunner.runnerId)
+            ?.options.map((o) => o.kind),
+        ).toEqual(["claude_code", "codex"]);
+
+        for (const harness of ["antigravity", "acp"] as const) {
+          const denied = await api(ana.browser, "PUT", runtimePath, {
+            harness,
+            agreeToPlanTerms: true,
+          });
+          expect(denied.status).toBe(409);
+          expect(denied.body.error.code).toBe("harness.unavailable");
+          expect(denied.body.error.params.reason).toBe("runner_old");
+        }
+
+        // Once an ACP-capable runner connects, GET /runtime exposes all ACP options for it while keeping the legacy runner filtered.
+        const acpRunner = await connectFakeRunner(ana.browser, workspaceId, {
+          name: "ACP Ready",
+          executors: [...HARNESS_EXECUTORS],
+          access: { folders: [], tools: ALL_TOOLS_ON },
+          cli: ALL_CLI_READY,
+          features: [ACP_HARNESS_FEATURE],
+        });
+        try {
+          await server.deps.db
+            .update(schema.agents)
+            .set({ environmentId: acpRunner.runnerId })
+            .where(eq(schema.agents.id, principal.id));
+          const acpGet = await api(ana.browser, "GET", runtimePath);
+          expect(acpGet.status).toBe(200);
+          expect((acpGet.body.options as { kind: string }[]).map((o) => o.kind)).toEqual([
+            "model",
+            ...HARNESS_EXECUTORS,
+          ]);
+          const runnersList = acpGet.body.runners as { runnerId: string; options: { kind: string }[] }[];
+          expect(
+            runnersList.find((r) => r.runnerId === legacyRunner.runnerId)?.options.map((o) => o.kind),
+          ).toEqual(["claude_code", "codex"]);
+          expect(
+            runnersList.find((r) => r.runnerId === acpRunner.runnerId)?.options.map((o) => o.kind),
+          ).toEqual([...HARNESS_EXECUTORS]);
+        } finally {
+          await acpRunner.close();
+        }
+      } finally {
+        await legacyRunner.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "connected runner without harness.acp.1 returns runner_old across executorProblem, harnessView, and runHarnessFor",
     async () => {
       const ana = await signedIn(server, "Ana", nextEmail("ana-old"));

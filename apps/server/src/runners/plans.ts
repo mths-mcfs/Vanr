@@ -219,6 +219,34 @@ function executorOption(
   };
 }
 
+const LEGACY_EXECUTORS: readonly Executor[] = ["claude_code", "codex"];
+
+const isAcpExecutor = (kind: string): boolean =>
+  kind !== "model" && kind !== "claude_code" && kind !== "codex";
+
+function visibleExecutorsFor(
+  runner: RunnerRow | null,
+  hasFeature: ((feature: string) => boolean) | undefined,
+  savedHarness?: AgentRow["harnessKind"],
+): readonly Executor[] {
+  const hasAcp =
+    (runner !== null &&
+      (hasFeature?.(ACP_HARNESS_FEATURE) === true || runner.executors.some(isAcpExecutor))) ||
+    (savedHarness !== undefined && isAcpExecutor(savedHarness));
+  return hasAcp ? HARNESS_EXECUTORS : LEGACY_EXECUTORS;
+}
+
+export async function executorOptionFor(
+  deps: AppDeps,
+  agent: Pick<AgentRow, "environmentId">,
+  executor: Executor,
+  viewerId: string,
+): Promise<HarnessOption> {
+  const environment = await liveRunner(deps.db, agent.environmentId);
+  const hasFeature = environment ? (feature: string) => deps.runners.has(environment.id, feature) : undefined;
+  return executorOption(executor, environment, viewerId, hasFeature);
+}
+
 /** The agent's harness as seen by whoever opens the screen (the options depend on who may use the plan). */
 export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: string): Promise<AgentHarness> {
   const environment = await liveRunner(deps.db, agent.environmentId);
@@ -269,21 +297,25 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
   const environmentHas = environment
     ? (feature: string) => deps.runners.has(environment.id, feature)
     : undefined;
+  const environmentExecutors = visibleExecutorsFor(environment, environmentHas, agent.harnessKind);
   return {
     harness: agent.harnessKind,
     resolvedModel: agent.harnessKind === "model" ? agent.model : (agent.harnessModel ?? ""),
     fallback: agent.harnessFallback,
     options: [
       model,
-      ...HARNESS_EXECUTORS.map((executor) => executorOption(executor, environment, viewerId, environmentHas)),
+      ...environmentExecutors.map((executor) =>
+        executorOption(executor, environment, viewerId, environmentHas),
+      ),
     ],
     runners: mine.map((m) => {
       const hasFeature = (feature: string) => deps.runners.has(m.id, feature);
+      const runnerExecutors = visibleExecutorsFor(m, hasFeature);
       return {
         runnerId: m.id,
         name: m.name,
         online: deps.runners.isOnline(m.id),
-        options: HARNESS_EXECUTORS.map((executor) => executorOption(executor, m, viewerId, hasFeature)),
+        options: runnerExecutors.map((executor) => executorOption(executor, m, viewerId, hasFeature)),
       };
     }),
     environment: agent.environmentId,
