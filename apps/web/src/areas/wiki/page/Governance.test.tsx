@@ -1271,7 +1271,7 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     );
     app.unmount();
 
-    // A 403 on watchers refetch must also hide any previously cached watcher pill.
+    // A 403 on watchers refetch must synchronously block same-act clicks and hide the cached pill.
     const errServer = newServer();
     governed(errServer, { watchers: [watcher({ id: "kw_2", fireCount: 0 })] });
     const origFetch = errServer.fetch.bind(errServer);
@@ -1287,17 +1287,61 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     };
     const errApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: errServer });
     const errStrip = await screen.findByRole("toolbar", { name: "Page status" });
-    expect(await within(errStrip).findByRole("button", { name: "1 watched premise" })).toBeDefined();
+    const cachedPill = await within(errStrip).findByRole("button", { name: "1 watched premise" });
     failWatchers = true;
     await act(async () => {
       await errApp.runtime.queryClient.invalidateQueries({
         predicate: (query) => query.queryKey.includes("listWikiWatchers"),
       });
+      // Same-act click before React re-renders must see the live error state and NOT open Watchers.
+      fireEvent.click(cachedPill);
     });
+    expect(screen.queryByRole("dialog", { name: "Premises watched" }) === null).toBe(true);
     await waitFor(() =>
       expect(within(errStrip).queryByRole("button", { name: /watched premise/i }) === null).toBe(true),
     );
     errApp.unmount();
+
+    // Clicking during an in-flight refetch that resolves to 404 must hide stale cached rules in Watchers.
+    const raceServer = newServer();
+    governed(raceServer, { watchers: [watcher({ id: "kw_3", name: "Discount ceiling", fireCount: 0 })] });
+    const raceOrigFetch = raceServer.fetch.bind(raceServer);
+    let failNext = false;
+    let releaseRace: (() => void) | null = null;
+    raceServer.fetch = (jar) => {
+      const inner = raceOrigFetch(jar);
+      return async (url, init) => {
+        if (failNext && String(url).includes("/wiki/watchers")) {
+          await new Promise<void>((resolve) => {
+            releaseRace = resolve;
+          });
+          return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+        }
+        return inner(url, init);
+      };
+    };
+    const raceApp = await renderApp({ path: PAGE, signedInAs: "usr_ana", server: raceServer });
+    const raceStrip = await screen.findByRole("toolbar", { name: "Page status" });
+    const racePill = await within(raceStrip).findByRole("button", { name: "1 watched premise" });
+    failNext = true;
+    const refetchPromise = raceApp.runtime.queryClient.invalidateQueries({
+      predicate: (query) => query.queryKey.includes("listWikiWatchers"),
+    });
+    // Click while the refetch is still in flight, then let the 404 arrive.
+    await raceApp.user.click(racePill);
+    const raceDialog = within(await screen.findByRole("dialog", { name: "Premises watched" }));
+    await waitFor(() => expect(releaseRace !== null).toBe(true));
+    await act(async () => {
+      releaseRace?.();
+      await refetchPromise;
+    });
+    await waitFor(() =>
+      expect(raceDialog.queryByRole("listitem", { name: "Discount ceiling" }) === null).toBe(true),
+    );
+    expect(raceDialog.queryByRole("button", { name: "Watch a premise" }) === null).toBe(true);
+    expect(raceDialog.getByText("The watched premises could not be loaded")).toBeDefined();
+    expect(within(raceStrip).queryByRole("button", { name: /watched premise/i }) === null).toBe(true);
+    raceApp.unmount();
   });
 
   test("A7: regular member cannot restore an official policy even before the collab read-only handshake finishes", async () => {

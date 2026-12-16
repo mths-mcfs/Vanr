@@ -23,6 +23,7 @@ export const MAX_INLINE_LINE_CHARS = 2_000;
 export const MAX_INLINE_MARKS_PER_LINE = 64;
 export const MAX_INLINE_PARTS_PER_LINE = 128;
 export const MAX_INLINE_HIGHLIGHTED_LINES = 400;
+export const MAX_TOTAL_INLINE_MARKS = 1_000;
 const MAX_WORD_DIFF_CELLS = 10_000;
 const LINEAR_LOOKAHEAD = 32;
 
@@ -134,27 +135,28 @@ function stripParts(line: WikiDiffLine): WikiDiffLine {
 function sanitizeLineParts(line: WikiDiffLine): {
   line: WikiDiffLine;
   degraded: boolean;
-  hasMarks: boolean;
+  markCount: number;
 } {
   const parts = line.parts;
-  if (parts === undefined) return { line, degraded: false, hasMarks: false };
+  if (parts === undefined) return { line, degraded: false, markCount: 0 };
   if (line.text.length > MAX_INLINE_LINE_CHARS || parts.length > MAX_INLINE_PARTS_PER_LINE) {
-    return { line: stripParts(line), degraded: true, hasMarks: false };
+    return { line: stripParts(line), degraded: true, markCount: 0 };
   }
   let marks = 0;
   for (let i = 0; i < parts.length; i += 1) {
     if (parts[i]?.kind !== "same") {
       marks += 1;
       if (marks > MAX_INLINE_MARKS_PER_LINE) {
-        return { line: stripParts(line), degraded: true, hasMarks: false };
+        return { line: stripParts(line), degraded: true, markCount: 0 };
       }
     }
   }
-  return { line, degraded: false, hasMarks: marks > 0 };
+  return { line, degraded: false, markCount: marks };
 }
 
 /**
  * Slices the visible diff window BEFORE enriching or sanitizing inline word highlights.
+ * Enforces both per-line and global inline `<mark>` budgets across the visible window.
  * Uses iterative loops only (no array spread) so 150k+ line diffs never overflow the stack.
  */
 export function prepareVisibleDiffRows(
@@ -164,6 +166,8 @@ export function prepareVisibleDiffRows(
   const sliceEnd = Math.min(rows.length, visibleLimit);
   const out: DiffRow[] = [];
   let highlightedLines = 0;
+  let totalMarks = 0;
+  let budgetExhausted = false;
   let simplified = false;
 
   for (let i = 0; i < sliceEnd; ) {
@@ -176,14 +180,25 @@ export function prepareVisibleDiffRows(
     }
 
     if (row.parts !== undefined) {
-      if (highlightedLines >= MAX_INLINE_HIGHLIGHTED_LINES) {
+      if (highlightedLines >= MAX_INLINE_HIGHLIGHTED_LINES || budgetExhausted) {
         simplified = true;
         out.push(stripParts(row));
       } else {
         const checked = sanitizeLineParts(row);
-        if (checked.degraded) simplified = true;
-        else if (checked.hasMarks) highlightedLines += 1;
-        out.push(checked.line);
+        if (checked.degraded) {
+          simplified = true;
+          out.push(stripParts(row));
+        } else if (totalMarks + checked.markCount > MAX_TOTAL_INLINE_MARKS) {
+          budgetExhausted = true;
+          simplified = true;
+          out.push(stripParts(row));
+        } else {
+          if (checked.markCount > 0) {
+            highlightedLines += 1;
+            totalMarks += checked.markCount;
+          }
+          out.push(checked.line);
+        }
       }
       i += 1;
       continue;
@@ -208,10 +223,20 @@ export function prepareVisibleDiffRows(
     const delLen = delEnd - delStart;
     const addLen = addEnd - addStart;
 
-    if (delLen > 0 && delLen === addLen && highlightedLines + delLen * 2 <= MAX_INLINE_HIGHLIGHTED_LINES) {
+    if (
+      delLen > 0 &&
+      delLen === addLen &&
+      highlightedLines + delLen * 2 <= MAX_INLINE_HIGHLIGHTED_LINES &&
+      !budgetExhausted
+    ) {
       for (let k = 0; k < delLen; k += 1) {
         const delLine = rows[delStart + k] as WikiDiffLine;
         const addLine = rows[addStart + k] as WikiDiffLine;
+        if (budgetExhausted) {
+          simplified = true;
+          out.push(delLine, addLine);
+          continue;
+        }
         const words = computeSafeWordDiff(delLine.text, addLine.text);
         if (words === null) {
           simplified = true;
@@ -220,12 +245,18 @@ export function prepareVisibleDiffRows(
         }
         const checkedDel = sanitizeLineParts({ ...delLine, parts: words.delParts });
         const checkedAdd = sanitizeLineParts({ ...addLine, parts: words.addParts });
+        const pairMarks = checkedDel.markCount + checkedAdd.markCount;
         if (checkedDel.degraded || checkedAdd.degraded) {
           simplified = true;
           out.push(delLine, addLine);
+        } else if (totalMarks + pairMarks > MAX_TOTAL_INLINE_MARKS) {
+          budgetExhausted = true;
+          simplified = true;
+          out.push(delLine, addLine);
         } else {
-          if (checkedDel.hasMarks) highlightedLines += 1;
-          if (checkedAdd.hasMarks) highlightedLines += 1;
+          if (checkedDel.markCount > 0) highlightedLines += 1;
+          if (checkedAdd.markCount > 0) highlightedLines += 1;
+          totalMarks += pairMarks;
           out.push(checkedDel.line, checkedAdd.line);
         }
       }
@@ -438,6 +469,9 @@ export function HistoryView({
   const pageKeyRef = useRef(pageKey);
   const pickedRef = useRef(picked);
   const restoringRef = useRef(false);
+  const appliedInitialRef = useRef<string | null>(
+    hasInitial && initialVersion !== undefined ? `${pageKey}:${initialVersion}` : null,
+  );
   const canRestore = page.editable && picked !== page.version;
   const canRestoreRef = useRef(canRestore);
   const isLiveReadOnlyRef = useRef(isLiveReadOnly);
@@ -456,18 +490,29 @@ export function HistoryView({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and errors when switching pages.
   useEffect(() => {
+    appliedInitialRef.current =
+      hasInitial && initialVersion !== undefined ? `${pageKey}:${initialVersion}` : null;
     setPicked(defaultPicked);
     setAgainst(hasInitial ? "full" : "previous");
     setRestoreFailure(null);
     restoringRef.current = false;
   }, [pageKey]);
 
+  // Apply `initialVersion` only when entering or when `(pageKey, initialVersion)` changes,
+  // never overriding a manual revision selection when `versions` refreshes (e.g. after a restore).
   useEffect(() => {
-    if (initialVersion !== undefined && versions.some((version) => version.version === initialVersion)) {
+    if (initialVersion === undefined) {
+      appliedInitialRef.current = null;
+      return;
+    }
+    const targetKey = `${pageKey}:${initialVersion}`;
+    if (appliedInitialRef.current === targetKey) return;
+    if (versions.some((version) => version.version === initialVersion)) {
+      appliedInitialRef.current = targetKey;
       setPicked(initialVersion);
       setAgainst("full");
     }
-  }, [initialVersion, versions]);
+  }, [pageKey, initialVersion, versions]);
 
   useEffect(() => {
     setRestoreFailure((current) =>

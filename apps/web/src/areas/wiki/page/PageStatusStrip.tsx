@@ -1,7 +1,8 @@
 // Discrete metadata strip under the document title: governance status pill,
 // subtle watchers / Knowledge CI indicator (hidden when none are active or access is revoked),
 // and an authorship provenance toggle that emits zero Yjs updates.
-import { useApiQuery } from "@vanr/client/react";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
 import { Archive, BadgeCheck, Clock, FileText, ShieldCheck, Users } from "lucide-react";
@@ -46,12 +47,15 @@ export function PageStatusStrip({
 }: PageStatusStripProps) {
   const t = useMessages("wiki");
   const common = useMessages("common");
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
+  const watchersArgs = { workspaceId, query: { pageId: page.slug } };
+  const watchersKey = queryKey(client, "listWikiWatchers", watchersArgs);
   const watchersEnabled = !denied && isAccessRevoked?.() !== true;
-  const watchers = useApiQuery(
-    "listWikiWatchers",
-    { workspaceId, query: { pageId: page.slug } },
-    { enabled: watchersEnabled, retry: false },
-  );
+  const watchers = useApiQuery("listWikiWatchers", watchersArgs, {
+    enabled: watchersEnabled,
+    retry: false,
+  });
 
   const docStatus = docStatusOf(page);
   const officialVersion = officialVersionOf(page);
@@ -99,7 +103,16 @@ export function PageStatusStrip({
             data-tone="neutral"
             data-watchers="active"
             onClick={(event) => {
-              if (!watchersEnabled || watchers.isError || isAccessRevoked?.() === true) return;
+              const current = queryClient.getQueryState(watchersKey);
+              if (
+                !watchersEnabled ||
+                watchers.isError ||
+                isAccessRevoked?.() === true ||
+                current?.status === "error" ||
+                current?.error != null
+              ) {
+                return;
+              }
               onOpenWatchers(event.currentTarget);
             }}
           >

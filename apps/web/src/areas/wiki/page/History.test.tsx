@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { WikiDiff } from "@vanr/contract";
+import { diffText } from "@vanr/engine/wiki/diff";
 import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import {
@@ -11,6 +12,7 @@ import {
   MAX_INLINE_HIGHLIGHTED_LINES,
   MAX_INLINE_LINE_CHARS,
   MAX_RENDERED_DIFF_LINES,
+  MAX_TOTAL_INLINE_MARKS,
   prepareVisibleDiffRows,
 } from "./History.tsx";
 
@@ -173,6 +175,51 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(lines.querySelectorAll("li").length).toBe(serverLines.length);
   });
 
+  test("S5/A8: enforces global MAX_TOTAL_INLINE_MARKS across 700 dense lines from diffText", async () => {
+    const before = Array.from({ length: 700 }, (_, i) => `${"aa b ".repeat(63)}${i}`).join("\n");
+    const after = Array.from({ length: 700 }, (_, i) => `${"aa c ".repeat(63)}${i}`).join("\n");
+    const computed = diffText(before, after);
+
+    // Direct check on prepareVisibleDiffRows: total inline marks never exceed MAX_TOTAL_INLINE_MARKS.
+    const prepared = prepareVisibleDiffRows(computed.rows, MAX_RENDERED_DIFF_LINES);
+    const preparedMarks = prepared.rows.reduce((sum, row) => {
+      if (row.kind === "gap" || row.parts === undefined) return sum;
+      return sum + row.parts.filter((part) => part.kind !== "same").length;
+    }, 0);
+    expect(prepared.rows).toHaveLength(MAX_RENDERED_DIFF_LINES);
+    expect(prepared.simplified).toBe(true);
+    expect(preparedMarks).toBeGreaterThan(0);
+    expect(preparedMarks).toBeLessThanOrEqual(MAX_TOTAL_INLINE_MARKS);
+
+    // End-to-end HistoryView check: rendered DOM stays bounded at <= MAX_TOTAL_INLINE_MARKS (not 25,200).
+    const server = newServer();
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const inner = origFetch(jar);
+      return async (url, init) => {
+        if (String(url).includes("/wiki/pages/press-checklist/diff")) {
+          const base = await (await inner(url, init)).json();
+          return Response.json({
+            ...base,
+            lines: computed.rows,
+            stats: { added: computed.added, removed: computed.removed },
+          });
+        }
+        return inner(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana", server });
+    const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
+    const lines = await within(dialog).findByRole("list", { name: "Changed lines" });
+    expect(lines.querySelectorAll("li").length).toBe(MAX_RENDERED_DIFF_LINES);
+    const renderedMarks = lines.querySelectorAll("mark").length;
+    expect(renderedMarks).toBeGreaterThan(0);
+    expect(renderedMarks).toBeLessThanOrEqual(MAX_TOTAL_INLINE_MARKS);
+    expect(within(dialog).getByText("Large comparison: simplified line view.")).toBeDefined();
+    app.unmount();
+  });
+
   test("guards restore against synchronous double clicks", async () => {
     const server = newServer();
     const held = server.hold("restoreWikiPageVersion");
@@ -293,6 +340,54 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
         .getAttribute("aria-pressed"),
     ).toBe("true");
     await waitFor(() => expect(within(dialog).getByRole("button", { name: /Version 3/ })).toBeDefined());
+  });
+
+  test("A6: opening via Official: v1 (?about=history&version=1) does not reset v2 comparison when v3 arrives", async () => {
+    const server = newServer();
+    const page = server.wiki.pages.find((each) => each.slug === "press-checklist");
+    if (page === undefined) throw new Error("missing press-checklist");
+    page.docStatus = "draft";
+    page.officialVersion = 1;
+
+    const app = await renderApp({
+      path: `${PAGE}?about=history&version=1`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
+    // Initially opens on v1 full text (via initialVersion=1).
+    expect(await within(dialog).findByText("Version 1, full text:")).toBeDefined();
+    expect(
+      within(dialog)
+        .getByRole("button", { name: /Version 1/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(within(dialog).getByRole("radio", { name: "Full text" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+
+    // Hold restore of v1, then manually switch to v2 and "The version before".
+    const heldRestore = server.hold("restoreWikiPageVersion");
+    await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
+    await app.user.click(within(dialog).getByRole("button", { name: /Version 2/ }));
+    await app.user.click(within(dialog).getByRole("radio", { name: "The version before" }));
+    expect(await within(dialog).findByText(/Version 1 → 2/)).toBeDefined();
+
+    // Release restore: v3 arrives and page.history changes, but v2 diff must stay intact.
+    await act(async () => heldRestore.release());
+    expect(await screen.findByText("Version 1 is back as version 3.")).toBeDefined();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: /Version 3/ })).toBeDefined());
+    expect(
+      within(dialog)
+        .getByRole("button", { name: /Version 2/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      within(dialog).getByRole("radio", { name: "The version before" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(within(dialog).getByText(/Version 1 → 2/)).toBeDefined();
+    expect(within(dialog).queryByText("Version 1, full text:") === null).toBe(true);
+    app.unmount();
   });
 
   test("ignores stale diff and restore responses after switching revision or page", async () => {
