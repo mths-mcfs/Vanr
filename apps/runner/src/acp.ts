@@ -88,6 +88,8 @@ export interface AcpTurnInput {
   model?: string;
   /** Optional runner-controlled environment variables (e.g. isolated CLI state folder). */
   env?: Record<string, string>;
+  /** Optional preset-scoped environment variable names stripped from the ACP child process. */
+  blockedEnv?: readonly string[];
   /** MCP bridge configuration injected into `session/new.mcpServers`. */
   mcp: AcpMcpConfig;
   /** Sandbox filesystem and network policy; always wrapped with `requireSandbox: true`. */
@@ -521,10 +523,14 @@ function classifyRpcError(err: AcpRpcError): RunnerError {
   return classifyAcpError(text, authFailed);
 }
 
-function acpEnv(cwd: string, internal?: Record<string, string>): Record<string, string> {
+function acpEnv(
+  cwd: string,
+  internal?: Record<string, string>,
+  extraBlocked?: readonly string[],
+): Record<string, string> {
   const tmp = join(cwd, ".tmp");
   ensureDir(tmp);
-  const env = cliEnv({ internal: { TMPDIR: tmp, ...internal } });
+  const env = cliEnv({ blocked: extraBlocked, internal: { TMPDIR: tmp, ...internal } });
   for (const key of SESSION_ENV) delete env[key];
   if (!internal || !(MCP_TOKEN_ENV in internal)) delete env[MCP_TOKEN_ENV];
   if (!internal || !(MCP_SOCKET_ENV in internal)) delete env[MCP_SOCKET_ENV];
@@ -572,7 +578,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
 
   let child: ChildProcess;
   try {
-    const env = acpEnv(input.cwd, input.env);
+    const env = acpEnv(input.cwd, input.env, input.blockedEnv);
     child = spawn("/bin/sh", ["-c", wrapped.command], {
       cwd: input.cwd,
       env,

@@ -310,6 +310,9 @@ export class RunnerClient {
       ...(opts.bins?.acp ? { acp: opts.bins.acp } : {}),
       ...(opts.bins?.opencode ? { opencode: opts.bins.opencode } : {}),
       ...(opts.bins?.cursor ? { cursor: opts.bins.cursor } : {}),
+      ...(opts.bins?.cline ? { cline: opts.bins.cline } : {}),
+      ...(opts.bins?.copilot ? { copilot: opts.bins.copilot } : {}),
+      ...(opts.bins?.hermes ? { hermes: opts.bins.hermes } : {}),
     };
     this.executors = opts.executors ?? null;
     const chrome = opts.browser === undefined ? findChrome() : null;

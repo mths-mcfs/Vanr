@@ -42,12 +42,21 @@ export const reservedSecretName = (name: string) =>
  * secrets (no reserved name) and the runner's own variables (`internal`, e.g. the MCP bridge).
  */
 export function cliEnv(
-  add: { secrets?: Record<string, string>; internal?: Record<string, string> } = {},
+  add: {
+    secrets?: Record<string, string>;
+    internal?: Record<string, string>;
+    blocked?: readonly string[];
+  } = {},
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string> {
+  const extra = add.blocked?.length ? new Set(add.blocked) : null;
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(base)) if (v !== undefined && !blockedEnv(k)) out[k] = v;
-  for (const [k, v] of Object.entries(add.secrets ?? {})) if (!reservedSecretName(k)) out[k] = v;
+  for (const [k, v] of Object.entries(base)) {
+    if (v !== undefined && !blockedEnv(k) && !extra?.has(k)) out[k] = v;
+  }
+  for (const [k, v] of Object.entries(add.secrets ?? {})) {
+    if (!reservedSecretName(k) && !extra?.has(k)) out[k] = v;
+  }
   Object.assign(out, add.internal ?? {});
   return out;
 }
@@ -80,14 +89,15 @@ export interface CliBins {
 
 type Run = CliRun;
 
-const makeDefaultRun =
-  (baseEnv: Record<string, string | undefined>): Run =>
+export const createCliRun =
+  (baseEnv: Record<string, string | undefined>, extraBlocked?: readonly string[]): Run =>
   (cmd, args, opts) => {
     const r = spawnSync(cmd, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: opts?.timeoutMs ?? 8000,
-      env: opts?.env ?? cliEnv({}, baseEnv),
+      // Always filter explicit opts.env through cliEnv so global and preset blocked env vars can never bypass hygiene.
+      env: cliEnv({ blocked: extraBlocked }, opts?.env ?? baseEnv),
     });
     return {
       status: r.status,
@@ -96,6 +106,8 @@ const makeDefaultRun =
       ...(r.error ? { error: r.error } : {}),
     };
   };
+
+const makeDefaultRun = createCliRun;
 
 const word = (v: unknown) => (typeof v === "string" && /^[\w.-]{1,40}$/.test(v) ? v : null);
 
@@ -203,7 +215,8 @@ export class CliWatch {
         which: this.opts.which,
       });
       if (!bin) continue;
-      const s = preset.detect({ bin, run, acp, home, env, which: this.opts.which, now });
+      const presetRun = this.opts.run ?? makeDefaultRun(env, preset.blockedEnv);
+      const s = preset.detect({ bin, run: presetRun, acp, home, env, which: this.opts.which, now });
       if (s) out[preset.executor] = s;
     }
     return out;

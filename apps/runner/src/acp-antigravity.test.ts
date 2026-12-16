@@ -378,10 +378,18 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("ACP preset registry exposes antigravity, acp, opencode, and cursor and strips Gemini/Google API keys", () => {
-  expect(ACP_PRESETS.map((p) => p.executor)).toEqual(["antigravity", "acp", "opencode", "cursor"]);
+test("ACP preset registry exposes all 7 ACP executors and strips Gemini/Google API keys", () => {
+  expect(ACP_PRESETS.map((p) => p.executor)).toEqual([
+    "antigravity",
+    "acp",
+    "opencode",
+    "cursor",
+    "cline",
+    "copilot",
+    "hermes",
+  ]);
   expect(getAcpPreset("antigravity")?.acpArgs({})).toEqual(["acp", "--stdio", "--disable-telemetry"]);
-  expect(getAcpPreset("cline")).toBeNull();
+  expect(getAcpPreset("unknown_exec")).toBeNull();
 
   const env = cliEnv(
     {
@@ -788,10 +796,10 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
   expect(readLog(agyLog).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(acpLog)).toEqual([]);
 
-  // 4. PR-7 executors remain unsupported in PR-6.
+  // 4. Disabled PR-7 executors are registered and fail closed with not_allowed.
   for (const executor of ["cline", "copilot", "hermes"] as const) {
     await expect(hSandboxOff.turn(agent, turnArgs(executor), makeIo())).rejects.toMatchObject({
-      code: "unsupported",
+      code: "not_allowed",
     });
   }
 });
@@ -898,8 +906,8 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
     expect(await main(["acp", "show"])).toBe(0);
     expect(stdout).toEqual(["Not configured."]);
 
-    // Unregistered PR-7 tools cannot be enabled via CLI yet.
-    expect(await main(["tools", "enable", "cline"])).toBe(1);
+    // Unknown tool names cannot be enabled via CLI.
+    expect(await main(["tools", "enable", "unknown-tool"])).toBe(1);
   } finally {
     logSpy.mockRestore();
     errSpy.mockRestore();
@@ -996,6 +1004,9 @@ test("RunnerClient hello announces ACP_HARNESS_FEATURE, detects antigravity + ac
       antigravity: agyBin,
       opencode: "/bin/false",
       cursor: "/bin/false",
+      cline: "/bin/false",
+      copilot: "/bin/false",
+      hermes: "/bin/false",
     },
     browser: null,
     mcpCommand: testMcpCommand(),
