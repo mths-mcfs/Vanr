@@ -22,6 +22,7 @@ import { FolderKanban, Lock, Settings, SlidersHorizontal } from "lucide-react";
 import {
   type ComponentType,
   createContext,
+  lazy,
   Suspense,
   useCallback,
   useContext,
@@ -155,8 +156,13 @@ export function useProjectShell(): ProjectViewProps {
   return value;
 }
 
+const ProjectTimelineView = lazy(() =>
+  import("./ProjectTimelineView.tsx").then((module) => ({ default: module.ProjectTimelineView })),
+);
+
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
   { id: "list", component: ProjectListView },
+  { id: "timeline", component: ProjectTimelineView },
 ];
 
 function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
