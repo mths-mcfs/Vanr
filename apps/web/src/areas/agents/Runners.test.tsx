@@ -162,4 +162,177 @@ describe("a runner's page", () => {
     await renderApp({ path: page("rnr_gone"), signedInAs: "usr_iris" });
     expect(await screen.findByText("No such runner")).toBeDefined();
   });
+
+  test("legacy runner without optional ACP fields stays clean with only the four base tools", async () => {
+    const server = newServer();
+    const studio = server.runnerWork.runners.find((runner) => runner.id === "rnr_studio");
+    if (studio !== undefined) {
+      studio.access = {
+        folders: [],
+        tools: { browser: true, claude: true, codex: false, commands: true, copilot: false },
+      };
+      studio.cli = {};
+      studio.executors = ["claude_code"];
+    }
+    await renderApp({ path: page("rnr_studio"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
+    const tools = screen.getByRole("list", { name: "What it may run" });
+    const switches = within(tools).getAllByRole("switch");
+    expect(switches).toHaveLength(4);
+    for (const label of [
+      "Antigravity",
+      "ACP Agent",
+      "OpenCode",
+      "Cursor",
+      "Cline",
+      "GitHub Copilot",
+      "Hermes",
+    ]) {
+      expect(within(tools).queryByRole("switch", { name: label })).toBeNull();
+    }
+  });
+
+  test("reports all seven ACP/CLI harnesses with version and login status in en and pt-BR", async () => {
+    const setupServer = () => {
+      const server = newServer();
+      const studio = server.runnerWork.runners.find((runner) => runner.id === "rnr_studio");
+      if (studio !== undefined) {
+        studio.access = {
+          folders: [],
+          tools: {
+            browser: true,
+            claude: true,
+            codex: true,
+            commands: true,
+            antigravity: true,
+            acp: true,
+            opencode: true,
+            cursor: true,
+            cline: false,
+            copilot: true,
+            hermes: true,
+          },
+        };
+        studio.executors = ["claude_code", "antigravity", "acp", "opencode", "cursor", "copilot", "hermes"];
+        studio.cli = {
+          claude_code: { version: "2.1.4", login: "subscription", plan: "max" },
+          antigravity: { version: "1.3.0", login: "subscription", plan: "pro" },
+          acp: { version: "0.9.0", login: "configured", plan: null },
+          opencode: { version: "0.5.1", login: "subscription", plan: null },
+          cursor: { version: "1.1.0", login: "api_key", plan: null },
+          cline: { version: "3.2.0", login: "none", plan: null },
+          copilot: { version: "0.4.0", login: "unknown", plan: null },
+          hermes: { version: "", login: "configured", plan: null },
+        };
+      }
+      return server;
+    };
+
+    const enApp = await renderApp({ path: page("rnr_studio"), signedInAs: "usr_ana", server: setupServer() });
+    await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
+    const enTools = screen.getByRole("list", { name: "What it may run" });
+    expect(within(enTools).getAllByRole("switch")).toHaveLength(11);
+    expect(within(enTools).getByRole("switch", { name: "Claude Code" }).closest("li")?.textContent).toContain(
+      "2.1.4 · Subscription (max)",
+    );
+    expect(within(enTools).getByRole("switch", { name: "Antigravity" }).closest("li")?.textContent).toContain(
+      "1.3.0 · Subscription (pro)",
+    );
+    expect(within(enTools).getByRole("switch", { name: "ACP Agent" }).closest("li")?.textContent).toContain(
+      "0.9.0 · Configured",
+    );
+    expect(within(enTools).getByRole("switch", { name: "OpenCode" }).closest("li")?.textContent).toContain(
+      "0.5.1 · Subscription",
+    );
+    expect(within(enTools).getByRole("switch", { name: "Cursor" }).closest("li")?.textContent).toContain(
+      "1.1.0 · API key",
+    );
+    const clineSwitch = within(enTools).getByRole("switch", { name: "Cline" });
+    expect(clineSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(clineSwitch.hasAttribute("disabled")).toBe(true);
+    expect(clineSwitch.closest("li")?.textContent).toContain("3.2.0 · Not signed in");
+    expect(
+      within(enTools).getByRole("switch", { name: "GitHub Copilot" }).closest("li")?.textContent,
+    ).toContain("0.4.0 · Status unknown");
+    expect(within(enTools).getByRole("switch", { name: "Hermes" }).closest("li")?.textContent).toContain(
+      "Configured",
+    );
+    enApp.unmount();
+
+    await renderApp({
+      path: page("rnr_studio"),
+      signedInAs: "usr_ana",
+      languages: ["pt-BR"],
+      server: setupServer(),
+    });
+    await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
+    const ptTools = screen.getByRole("list", { name: "O que pode rodar" });
+    expect(within(ptTools).getAllByRole("switch")).toHaveLength(11);
+    expect(within(ptTools).getByRole("switch", { name: "Antigravity" }).closest("li")?.textContent).toContain(
+      "1.3.0 · Assinatura (pro)",
+    );
+    expect(within(ptTools).getByRole("switch", { name: "Agente ACP" }).closest("li")?.textContent).toContain(
+      "0.9.0 · Configurado",
+    );
+    expect(within(ptTools).getByRole("switch", { name: "OpenCode" }).closest("li")?.textContent).toContain(
+      "0.5.1 · Assinatura",
+    );
+    expect(within(ptTools).getByRole("switch", { name: "Cursor" }).closest("li")?.textContent).toContain(
+      "1.1.0 · Chave de API",
+    );
+    expect(within(ptTools).getByRole("switch", { name: "Cline" }).closest("li")?.textContent).toContain(
+      "3.2.0 · Não conectado",
+    );
+    expect(
+      within(ptTools).getByRole("switch", { name: "GitHub Copilot" }).closest("li")?.textContent,
+    ).toContain("0.4.0 · Status desconhecido");
+    expect(within(ptTools).getByRole("switch", { name: "Hermes" }).closest("li")?.textContent).toContain(
+      "Configurado",
+    );
+  });
+
+  test("disabling an ACP harness persists across reload and leaves it off", async () => {
+    const server = newServer();
+    const studio = server.runnerWork.runners.find((runner) => runner.id === "rnr_studio");
+    if (studio !== undefined) {
+      studio.access = {
+        folders: [],
+        tools: { browser: true, claude: true, codex: false, commands: true, acp: true, antigravity: true },
+      };
+      studio.executors = ["claude_code", "acp", "antigravity"];
+      studio.cli = {
+        acp: { version: "0.9.0", login: "configured", plan: null },
+        antigravity: { version: "1.3.0", login: "subscription", plan: null },
+      };
+    }
+
+    const app = await renderApp({ path: page("rnr_studio"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
+    const tools = screen.getByRole("list", { name: "What it may run" });
+    const acpSwitch = within(tools).getByRole("switch", { name: "ACP Agent" });
+    expect(acpSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await app.user.click(acpSwitch);
+    expect(await screen.findByText("ACP Agent is off on this runner")).toBeDefined();
+    expect(server.runnerWork.runners[0]?.access.tools.acp).toBe(false);
+    await waitFor(() => {
+      const updated = within(screen.getByRole("list", { name: "What it may run" })).getByRole("switch", {
+        name: "ACP Agent",
+      });
+      expect(updated.getAttribute("aria-checked")).toBe("false");
+      expect(updated.hasAttribute("disabled")).toBe(true);
+    });
+
+    // Reload the runner page and confirm the disabled state persisted.
+    app.unmount();
+    await renderApp({ path: page("rnr_studio"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
+    const reloadedTools = screen.getByRole("list", { name: "What it may run" });
+    const reloadedAcp = within(reloadedTools).getByRole("switch", { name: "ACP Agent" });
+    expect(reloadedAcp.getAttribute("aria-checked")).toBe("false");
+    expect(reloadedAcp.hasAttribute("disabled")).toBe(true);
+    expect(
+      within(reloadedTools).getByRole("switch", { name: "Antigravity" }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
 });

@@ -192,6 +192,8 @@ export class FakeAgents {
   readonly privateDrafts = new Map<string, number>();
   /** The agents no key answers: their harness offers no model. */
   readonly withoutKey = new Set<string>();
+  /** Optional unavailable reason override per agent (for tests simulating e.g. `runner_old`). */
+  readonly harnessReasons = new Map<string, T.HarnessUnavailableReason>();
 
   constructor(private readonly host: Host) {}
 
@@ -204,6 +206,7 @@ export class FakeAgents {
     this.privateRuns = new Set();
     this.privateDrafts.clear();
     this.withoutKey.clear();
+    this.harnessReasons.clear();
   }
 
   hasActiveCredential(workspaceId: string, credentialId: string): boolean {
@@ -400,13 +403,17 @@ export class FakeAgents {
   }
 
   private harness(agent: FakeAgentRow): T.AgentHarness {
-    const remote = (kind: "claude_code" | "codex"): T.HarnessOption => ({
+    const remote = (kind: T.HarnessExecutor): T.HarnessOption => ({
       kind,
       available: false,
-      reason: "no_environment",
+      reason: this.harnessReasons.get(agent.id) ?? "no_environment",
       defaultModel: "",
       models: [],
     });
+    const extraExecutors: T.HarnessExecutor[] =
+      agent.harness.kind !== "model" && agent.harness.kind !== "claude_code" && agent.harness.kind !== "codex"
+        ? [agent.harness.kind]
+        : [];
     const cred = this.effectiveCredential(agent);
     let models: { label: string; value: string }[];
     let defaultModel = "claude-haiku-5-5";
@@ -444,6 +451,7 @@ export class FakeAgents {
         },
         remote("claude_code"),
         remote("codex"),
+        ...extraExecutors.map(remote),
       ],
       runners: [],
     };
@@ -950,7 +958,11 @@ export class FakeAgents {
         }
         if (manager && model !== undefined) {
           agent.model = model;
-          agent.harness = { ...agent.harness, ...named(model, this.effectiveCredential(agent)) };
+          agent.harness = {
+            ...agent.harness,
+            ...(harness !== undefined && { kind: harness }),
+            ...named(model, this.effectiveCredential(agent)),
+          };
         }
         if (typeof params.fallback === "boolean") this.extra(agent).fallback = params.fallback;
         return reply(200, this.harness(agent));
