@@ -417,20 +417,19 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
       }[] = [];
 
       if (target.kind === "root") {
-        // Only detach to root when leaving a visible parent or folder; never strip an invisible parent.
         if (draggedVisibleParentId === null && dragged.folder === "") return;
         nextParentId = null;
         nextFolder = "";
         moveBody = {
-          ...(draggedVisibleParentId !== null && { parentId: null }),
+          parentId: null,
           ...(dragged.folder !== "" && { folder: "" }),
         };
       } else if (target.kind === "folder") {
         if (draggedVisibleParentId === null && dragged.folder === target.path) return;
-        nextParentId = draggedVisibleParentId !== null ? null : undefined;
+        nextParentId = null;
         nextFolder = target.path;
         moveBody = {
-          ...(draggedVisibleParentId !== null && { parentId: null }),
+          parentId: null,
           folder: target.path,
         };
       } else if (target.position === "inside") {
@@ -489,28 +488,6 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         siblingPages.push({ page: sibling, sortOrder: update.sortOrder });
       }
 
-      type PlannedWrite = {
-        readonly page: WikiPageSummary;
-        readonly body: WikiMoveInput;
-        readonly prevBody: WikiMoveInput;
-      };
-      const writes: PlannedWrite[] = [
-        {
-          page: dragged,
-          body: moveBody,
-          prevBody: {
-            ...(moveBody.parentId !== undefined && { parentId: dragged.parentId ?? null }),
-            ...(moveBody.folder !== undefined && { folder: dragged.folder }),
-            ...(moveBody.sortOrder !== undefined && { sortOrder: dragged.sortOrder ?? null }),
-          },
-        },
-        ...siblingPages.map(({ page, sortOrder }) => ({
-          page,
-          body: { sortOrder },
-          prevBody: { sortOrder: page.sortOrder ?? null },
-        })),
-      ];
-
       setActionError(null);
       await queries.cancelQueries({ queryKey: pagesKey });
       const previous = queries.getQueriesData<WikiPageSummary[]>({ queryKey: pagesKey });
@@ -541,34 +518,57 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         ensureExpanded([folderNodeId(target.path)]);
       }
 
-      const results = await Promise.allSettled(
-        writes.map((write) =>
-          client.api.moveWikiPage({
-            workspaceId,
-            pageId: write.page.slug,
-            body: write.body,
-          }),
-        ),
-      );
+      const revertSiblings = async (toRevert: readonly { page: WikiPageSummary }[]) => {
+        if (toRevert.length === 0) return;
+        await Promise.allSettled(
+          toRevert.map(({ page }) =>
+            client.api.moveWikiPage({
+              workspaceId,
+              pageId: page.slug,
+              body: { sortOrder: page.sortOrder ?? null },
+            }),
+          ),
+        );
+      };
 
-      const firstFailure = results.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected",
-      );
-      if (firstFailure !== undefined) {
-        const succeeded = writes.filter((_, index) => results[index]?.status === "fulfilled");
-        if (succeeded.length > 0) {
-          await Promise.allSettled(
-            succeeded.map((write) =>
-              client.api.moveWikiPage({
-                workspaceId,
-                pageId: write.page.slug,
-                body: write.prevBody,
-              }),
-            ),
+      // Write sibling sortOrders first (touching only `sortOrder`, never `parentId`). Only send the
+      // primary page's move if every sibling write succeeds so a partial failure never mutates or
+      // detaches the dragged page's hidden parent.
+      if (siblingPages.length > 0) {
+        const siblingResults = await Promise.allSettled(
+          siblingPages.map(({ page, sortOrder }) =>
+            client.api.moveWikiPage({
+              workspaceId,
+              pageId: page.slug,
+              body: { sortOrder },
+            }),
+          ),
+        );
+        const siblingFailure = siblingResults.find(
+          (result): result is PromiseRejectedResult => result.status === "rejected",
+        );
+        if (siblingFailure !== undefined) {
+          const succeededSiblings = siblingPages.filter(
+            (_, index) => siblingResults[index]?.status === "fulfilled",
           );
+          await revertSiblings(succeededSiblings);
+          for (const [key, data] of previous) queries.setQueryData(key, data);
+          setActionError(siblingFailure.reason);
+          void queries.invalidateQueries({ queryKey: pagesKey });
+          return;
         }
+      }
+
+      try {
+        await client.api.moveWikiPage({
+          workspaceId,
+          pageId: dragged.slug,
+          body: moveBody,
+        });
+      } catch (primaryError) {
+        await revertSiblings(siblingPages);
         for (const [key, data] of previous) queries.setQueryData(key, data);
-        setActionError(firstFailure.reason);
+        setActionError(primaryError);
         void queries.invalidateQueries({ queryKey: pagesKey });
         return;
       }
@@ -643,13 +643,30 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   const topPad = firstItem !== undefined ? Math.max(0, firstItem.start - appliedMargin) : totalSize;
   const bottomPad = lastItem !== undefined ? Math.max(0, totalSize - (lastItem.end - appliedMargin)) : 0;
 
-  // Keep the actively dragged row mounted even if scrolled past the virtual window mid-drag.
-  const draggingOffWindowRow = useMemo(() => {
-    if (draggingId === null) return null;
-    const mounted = new Set(virtualItems.map((item) => flatRows[item.index]?.id));
-    if (mounted.has(draggingId)) return null;
-    return flatRows.find((row) => row.id === draggingId) ?? null;
-  }, [draggingId, flatRows, virtualItems]);
+  // Keep the actively dragged row in the exact same keyed array of rendered entries (never moving
+  // it to a sibling React slot or `vr-visually-hidden`) so scrolling outside the virtual window
+  // preserves DOM node identity, full row width, and drag preview dimensions.
+  const renderedEntries = useMemo(() => {
+    const entries: { readonly row: FlatTreeRow<WikiPageSummary>; readonly offWindowTop?: number }[] = [];
+    let draggedMounted = draggingId === null;
+    for (const item of virtualItems) {
+      const row = flatRows[item.index];
+      if (row === undefined) continue;
+      if (row.id === draggingId) draggedMounted = true;
+      entries.push({ row });
+    }
+    if (!draggedMounted && draggingId !== null) {
+      const draggedIndex = flatRows.findIndex((row) => row.id === draggingId);
+      const draggedRow = draggedIndex >= 0 ? flatRows[draggedIndex] : undefined;
+      if (draggedRow !== undefined) {
+        const entry = { row: draggedRow, offWindowTop: draggedIndex * ROW_HEIGHT };
+        const firstIdx = firstItem?.index ?? 0;
+        if (draggedIndex < firstIdx) entries.unshift(entry);
+        else entries.push(entry);
+      }
+    }
+    return entries;
+  }, [draggingId, firstItem?.index, flatRows, virtualItems]);
 
   const favHeadingId = useId();
   const pagesHeadingId = useId();
@@ -657,7 +674,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   // Keep the column quiet when listWikiPages fails: the screen beside it shows the error and retry.
   if (list.isError && list.data === undefined) return null;
 
-  const renderFlatRow = (row: FlatTreeRow<WikiPageSummary>, offWindow = false) =>
+  const renderFlatRow = (row: FlatTreeRow<WikiPageSummary>, offWindowTop?: number) =>
     row.kind === "folder" ? (
       <FolderNodeRow
         key={row.id}
@@ -684,7 +701,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         creating={creating}
         draggingId={draggingId}
         dropTarget={dropTarget}
-        offWindow={offWindow}
+        offWindowTop={offWindowTop}
         onToggle={toggleExpand}
         onCreateSubpage={(parent, event) => void createPage({ parent }, event)}
       />
@@ -832,15 +849,11 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
                 }}
               >
                 {draggingId !== null && <RootDropZone active={dropTarget?.kind === "root"} />}
-                <ul ref={listRef} className="wiki-side__list">
+                <ul ref={listRef} className="wiki-side__list wiki-side__list--virtual">
                   {topPad > 0 && (
                     <li key="__top" aria-hidden="true" style={{ height: topPad, pointerEvents: "none" }} />
                   )}
-                  {virtualItems.map((item) => {
-                    const row = flatRows[item.index];
-                    return row === undefined ? null : renderFlatRow(row);
-                  })}
-                  {draggingOffWindowRow !== null && renderFlatRow(draggingOffWindowRow, true)}
+                  {renderedEntries.map((entry) => renderFlatRow(entry.row, entry.offWindowTop))}
                   {bottomPad > 0 && (
                     <li
                       key="__bottom"
@@ -953,7 +966,7 @@ const PageNodeRow = memo(function PageNodeRow({
   creating,
   draggingId,
   dropTarget,
-  offWindow,
+  offWindowTop,
   onToggle,
   onCreateSubpage,
 }: {
@@ -968,7 +981,7 @@ const PageNodeRow = memo(function PageNodeRow({
   creating: boolean;
   draggingId: string | null;
   dropTarget: DropTarget | null;
-  offWindow: boolean;
+  offWindowTop: number | undefined;
   onToggle: (nodeId: string) => void;
   onCreateSubpage: (parent: WikiPageSummary, event: ReactMouseEvent<HTMLButtonElement>) => void;
 }) {
@@ -976,6 +989,7 @@ const PageNodeRow = memo(function PageNodeRow({
   const { page } = node;
   const isCurrent = activeSlug === page.slug;
   const canMutateRow = canWrite && (!page.locked || isAdmin);
+  const offWindow = offWindowTop !== undefined;
 
   const {
     ref: dragRef,
@@ -1004,7 +1018,20 @@ const PageNodeRow = memo(function PageNodeRow({
       : undefined;
 
   return (
-    <li className={offWindow ? "vr-visually-hidden" : "wiki-side__item"}>
+    <li
+      className="wiki-side__item"
+      style={
+        offWindowTop === undefined
+          ? undefined
+          : {
+              position: "absolute",
+              top: offWindowTop,
+              insetInline: 0,
+              width: "100%",
+              pointerEvents: "none",
+            }
+      }
+    >
       <div
         ref={rowRef}
         className={`wiki-side__row wiki-side__row--d${Math.min(depth, MAX_DEPTH)}`}

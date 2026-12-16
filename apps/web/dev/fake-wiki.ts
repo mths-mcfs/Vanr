@@ -436,28 +436,73 @@ export class FakeWiki {
           );
           if (parent === undefined) return notFound();
         }
-        const rawAccess = params.access as T.WikiAccessInput | undefined;
-        let access: FakePage["access"] = null;
-        if (rawAccess !== undefined) {
-          access =
-            rawAccess === null
-              ? null
-              : rawAccess.kind === "channel"
-                ? { kind: "channel", channelId: rawAccess.channelId }
-                : {
-                    kind: "private",
-                    userIds: [...new Set([...rawAccess.userIds, scope.user.id])],
-                    agentIds: [...rawAccess.agentIds],
-                  };
-        } else if (params.inheritParentAccess === true && parent?.access != null) {
-          access =
-            parent.access.kind === "channel"
-              ? { kind: "channel", channelId: parent.access.channelId }
+        const cloneAccess = (value: FakePage["access"]): FakePage["access"] => {
+          if (value == null) return null;
+          return value.kind === "channel"
+            ? { kind: "channel", channelId: value.channelId }
+            : { kind: "private", userIds: [...value.userIds], agentIds: [...value.agentIds] };
+        };
+        const parseRawAccess = (raw: T.WikiAccessInput): FakePage["access"] =>
+          raw === null
+            ? null
+            : raw.kind === "channel"
+              ? { kind: "channel", channelId: raw.channelId }
               : {
                   kind: "private",
-                  userIds: [...parent.access.userIds],
-                  agentIds: [...parent.access.agentIds],
+                  userIds: [...new Set([...raw.userIds, scope.user.id])],
+                  agentIds: [...raw.agentIds],
                 };
+        const rawAccess = params.access as T.WikiAccessInput | undefined;
+        const inheritParent = params.inheritParentAccess === true && parent !== undefined;
+        const parentAccess = cloneAccess(parent?.access ?? null);
+        let access: FakePage["access"] = null;
+        let resolvedBody = text(params.body);
+        let resolvedIcon = typeof params.icon === "string" ? params.icon.trim() || null : undefined;
+        let resolvedCover =
+          params.cover !== null && typeof params.cover === "object"
+            ? (params.cover as T.WikiCover)
+            : params.cover === null
+              ? null
+              : undefined;
+
+        if (typeof params.fromTemplateId === "string") {
+          const tmpl = this.live(scope.workspaceId).find(
+            (other) => (other.id ?? `pg_${other.slug}`) === params.fromTemplateId,
+          );
+          if (tmpl === undefined) return notFound();
+          if (tmpl.isTemplate !== true) {
+            return fail(400, "wiki.template.invalid", "The selected page is not a template");
+          }
+          const tmplAccess = cloneAccess(tmpl.access ?? null);
+          if (rawAccess !== undefined) {
+            const requested = parseRawAccess(rawAccess);
+            if (!audienceWithin(requested, tmplAccess)) {
+              return fail(
+                403,
+                "wiki.template.access",
+                "A page created from a restricted template cannot have a wider audience than the template",
+              );
+            }
+            access = requested;
+          } else if (inheritParent) {
+            if (!audienceWithin(parentAccess, tmplAccess)) {
+              return fail(
+                403,
+                "wiki.template.access",
+                "A page created from a restricted template cannot have a wider audience than the template",
+              );
+            }
+            access = parentAccess;
+          } else {
+            access = tmplAccess;
+          }
+          if (resolvedBody === undefined) resolvedBody = tmpl.versions.at(-1)?.body ?? "";
+          if (resolvedIcon === undefined) resolvedIcon = tmpl.icon ?? null;
+          if (resolvedCover === undefined) resolvedCover = tmpl.cover ?? null;
+        } else if (rawAccess !== undefined) {
+          access = parseRawAccess(rawAccess);
+        } else if (inheritParent) {
+          access = parentAccess;
         }
         const page: FakePage = {
           workspaceId: scope.workspaceId,
@@ -472,9 +517,8 @@ export class FakeWiki {
           access,
           parentId,
           sortOrder: typeof params.sortOrder === "number" ? params.sortOrder : null,
-          icon: typeof params.icon === "string" ? params.icon.trim() || null : null,
-          cover:
-            params.cover !== null && typeof params.cover === "object" ? (params.cover as T.WikiCover) : null,
+          icon: resolvedIcon ?? null,
+          cover: resolvedCover ?? null,
           isTemplate: params.isTemplate === true,
           deletedAt: null,
           deletedBy: null,
@@ -482,7 +526,7 @@ export class FakeWiki {
             {
               version: 1,
               title,
-              body: text(params.body) ?? "",
+              body: resolvedBody ?? "",
               author: { type: "person", id: scope.user.id },
               at: this.host.now().toISOString(),
               note: null,

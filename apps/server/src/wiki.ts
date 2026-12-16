@@ -1303,6 +1303,7 @@ export async function createPageFromRoute(
       await requireVisibleCover(tx, me.workspaceId, who, input.cover);
     }
 
+    const inheritParent = input.inheritParentAccess === true && Boolean(input.parentId);
     let resolvedAccess: WikiAccess | null = null;
     let resolvedBody = input.body;
     let resolvedIcon = checkedIcon;
@@ -1325,9 +1326,7 @@ export async function createPageFromRoute(
       if (!tmpl.isTemplate)
         throw new HttpError(400, "wiki.template.invalid", "The selected page is not a template");
 
-      if (input.access === undefined) {
-        resolvedAccess = tmpl.access;
-      } else {
+      if (input.access !== undefined) {
         const requested = await parseAccess(tx, me, input.access);
         if (!audienceWithin(requested, tmpl.access))
           throw new HttpError(
@@ -1336,6 +1335,16 @@ export async function createPageFromRoute(
             "A page created from a restricted template cannot have a wider audience than the template",
           );
         resolvedAccess = requested;
+      } else if (inheritParent) {
+        if (!audienceWithin(parentAccess, tmpl.access))
+          throw new HttpError(
+            403,
+            "wiki.template.access",
+            "A page created from a restricted template cannot have a wider audience than the template",
+          );
+        resolvedAccess = parentAccess;
+      } else {
+        resolvedAccess = tmpl.access;
       }
 
       if (resolvedBody === undefined) {
@@ -1348,7 +1357,7 @@ export async function createPageFromRoute(
       }
     } else if (input.access !== undefined) {
       resolvedAccess = await parseAccess(tx, me, input.access);
-    } else if (input.inheritParentAccess === true && input.parentId) {
+    } else if (inheritParent) {
       resolvedAccess = parentAccess;
     }
 

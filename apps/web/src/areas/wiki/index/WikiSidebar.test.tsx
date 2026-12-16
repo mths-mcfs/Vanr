@@ -554,4 +554,211 @@ describe("WikiSidebar drag and drop", () => {
       .map((link) => link.textContent);
     expect(titles).toEqual(["Alpha", "Beta", "Gamma"]);
   });
+
+  test("keeps actively dragged row mounted in the same keyed list at full width when scrolling past the virtual window (S4)", async () => {
+    const server = newServer();
+    server.wiki.pages = Array.from({ length: 1000 }, (_, index) =>
+      makePage({
+        id: `pg_bulk_${String(index).padStart(4, "0")}`,
+        slug: `bulk-page-${String(index).padStart(4, "0")}`,
+        title: `Bulk page ${String(index).padStart(4, "0")}`,
+        sortOrder: (index + 1) * 1000,
+      }),
+    );
+
+    await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await within(pagesRegion).findByRole("link", { name: "Bulk page 0000" });
+
+    const scroller = pagesRegion.closest<HTMLElement>(".frame__column");
+    expect(scroller).not.toBeNull();
+    const row0 = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_bulk_0000"]');
+    const li0 = row0?.closest("li") ?? null;
+    expect(row0).not.toBeNull();
+    expect(li0).not.toBeNull();
+
+    const grip0 = within(pagesRegion).getByRole("button", { name: "Move Bulk page 0000" });
+    const pointer = { button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
+    const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
+    document.elementsFromPoint = () => [];
+
+    // Start dragging Bulk page 0000.
+    await act(async () => void fireEvent.pointerDown(grip0, at(10, 10)));
+    await act(async () => void fireEvent.pointerMove(document, at(30, 30)));
+    await act(() => Bun.sleep(20));
+
+    // Scroll far past Bulk page 0000 so index 0 leaves the virtual window and index ~100 enters.
+    if (scroller !== null) {
+      scroller.scrollTop = 3100;
+      await act(async () => void fireEvent.scroll(scroller));
+      await act(() => Bun.sleep(20));
+    }
+
+    const targetRow = await waitFor(() => {
+      const el = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_bulk_0100"]');
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+
+    // The dragged row kept the exact same DOM node inside the same keyed list at full width (not vr-visually-hidden).
+    const row0After = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_bulk_0000"]');
+    expect(row0After).toBe(row0);
+    expect(row0After?.closest("li")).toBe(li0);
+    expect(li0?.className).toBe("wiki-side__item");
+    expect(li0?.classList.contains("vr-visually-hidden")).toBe(false);
+    expect(li0?.style.width).toBe("100%");
+    expect(li0?.style.top).toBe("0px");
+    expect(row0After?.textContent).toContain("Bulk page 0000");
+
+    // Dropping on the distant visible row succeeds and nests Bulk page 0000 under Bulk page 0100.
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this === targetRow) return new DOMRect(0, 20, 240, 40);
+      return origRect.call(this);
+    };
+    document.elementsFromPoint = () => [targetRow];
+    await act(async () => void fireEvent.pointerMove(document, at(50, 40)));
+    await act(() => Bun.sleep(20));
+    await act(async () => void fireEvent.pointerUp(document, at(50, 40)));
+    await act(() => Bun.sleep(20));
+
+    await waitFor(() =>
+      expect(server.wiki.pages.find((page) => page.slug === "bulk-page-0000")?.parentId).toBe("pg_bulk_0100"),
+    );
+  });
+
+  test("dropping a hidden-parent page onto another folder or the root drop zone consistently sends parentId: null (A2)", async () => {
+    const server = newServer();
+    server.wiki.pages = [
+      makePage({
+        id: "pg_hidden_parent",
+        slug: "hidden-parent",
+        title: "Hidden parent",
+        access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      }),
+      makePage({
+        id: "pg_moved",
+        slug: "moved-page",
+        title: "Moved page",
+        folder: "Old",
+        parentId: "pg_hidden_parent",
+      }),
+      makePage({
+        id: "pg_target_in_new",
+        slug: "new-anchor",
+        title: "New anchor",
+        folder: "New",
+      }),
+    ];
+
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
+    const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
+    await app.user.click(await within(pagesRegion).findByRole("button", { name: "Expand Old" }));
+
+    // 1. Drag from folder Old onto folder New drop zone -> sends { parentId: null, folder: "New" }.
+    const movedGrip = await within(pagesRegion).findByRole("button", { name: "Move Moved page" });
+    const newFolderRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-folder="New"]');
+    expect(newFolderRow).not.toBeNull();
+    await dragGripTo(movedGrip, newFolderRow as HTMLElement, { x: 50, y: 40 });
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(1),
+    );
+    expect(server.calls.filter((call) => call.method === "moveWikiPage")[0]?.params).toMatchObject({
+      pageId: "moved-page",
+      parentId: null,
+      folder: "New",
+    });
+
+    // Re-attach hidden parent on server while page is in New, then drag to root drop zone -> sends { parentId: null, folder: "" }.
+    const movedOnServer = server.wiki.pages.find((page) => page.slug === "moved-page");
+    if (movedOnServer !== undefined) movedOnServer.parentId = "pg_hidden_parent";
+    const movedGripInNew = await within(pagesRegion).findByRole("button", { name: "Move Moved page" });
+    await dragGripTo(
+      movedGripInNew,
+      () => pagesRegion.querySelector<HTMLElement>('[data-wiki-drop="root"]'),
+      { x: 50, y: 20 },
+    );
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(2),
+    );
+    expect(server.calls.filter((call) => call.method === "moveWikiPage")[1]?.params).toMatchObject({
+      pageId: "moved-page",
+      parentId: null,
+      folder: "",
+    });
+  });
+
+  test("writes sibling sortOrders before moving the dragged page so a sibling error never calls moveWikiPage on a hidden-parent page (A3)", async () => {
+    const server = newServer();
+    server.wiki.pages = [
+      makePage({
+        id: "pg_hidden_parent",
+        slug: "hidden-parent",
+        title: "Hidden parent",
+        access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+      }),
+      makePage({
+        id: "pg_alpha",
+        slug: "alpha",
+        title: "Alpha",
+        folder: "Old",
+        parentId: "pg_hidden_parent",
+        sortOrder: null,
+      }),
+      makePage({
+        id: "pg_beta",
+        slug: "beta",
+        title: "Beta",
+        folder: "New",
+        sortOrder: null,
+      }),
+      makePage({
+        id: "pg_gamma",
+        slug: "gamma",
+        title: "Gamma",
+        folder: "New",
+        sortOrder: null,
+      }),
+    ];
+
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = origFetch(jar);
+      return async (url, init) => {
+        if (typeof url === "string" && url.includes("/wiki/pages/beta/move")) {
+          return Response.json(
+            { error: { code: "wiki.page_locked", message: "This page is locked" } },
+            { status: 403 },
+          );
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
+    const slot = await wikiSlot();
+    const pagesRegion = await within(slot).findByRole("region", { name: "Pages" });
+    await app.user.click(await within(pagesRegion).findByRole("button", { name: "Expand Old" }));
+    await app.user.click(await within(pagesRegion).findByRole("button", { name: "Expand New" }));
+
+    const alphaGrip = await within(pagesRegion).findByRole("button", { name: "Move Alpha" });
+    const betaRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_beta"]');
+    expect(betaRow).not.toBeNull();
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this === betaRow) return new DOMRect(0, 20, 200, 40);
+      return origRect.call(this);
+    };
+
+    // Drag Alpha (in Old, with hidden parent) after Beta (in New): Beta's sortOrder write fails first.
+    await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
+    const alert = await within(slot).findByRole("alert");
+    expect(alert.textContent).toContain("This page is locked");
+
+    // Alpha never received a moveWikiPage call, so its hidden parent and folder stayed untouched.
+    expect(
+      server.calls.filter((call) => call.method === "moveWikiPage" && call.params.pageId === "alpha"),
+    ).toHaveLength(0);
+    const alphaOnServer = server.wiki.pages.find((page) => page.slug === "alpha");
+    expect(alphaOnServer?.parentId).toBe("pg_hidden_parent");
+    expect(alphaOnServer?.folder).toBe("Old");
+  });
 });

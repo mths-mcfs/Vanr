@@ -2050,6 +2050,10 @@
     list-style: none;
   }
 
+  .wiki-side__list--virtual {
+    position: relative;
+  }
+
   .wiki-side__item {
     position: relative;
     min-width: 0;

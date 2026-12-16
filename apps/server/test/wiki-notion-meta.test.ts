@@ -848,5 +848,65 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect((await beto.api.getWikiPage({ workspaceId, pageId: defaultChild.slug })).title).toBe(
       "Public Subpage",
     );
+
+    // A1 with templates: open workspace template + private parent + inheritParentAccess -> private child.
+    const openTemplate = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Open Template", body: "Template text", isTemplate: true },
+    });
+    const privateFromOpenTmpl = await ana.api.createWikiPage({
+      workspaceId,
+      body: {
+        title: "Private From Open Template",
+        parentId: privateParent.id,
+        fromTemplateId: openTemplate.id,
+        inheritParentAccess: true,
+      },
+    });
+    expect(privateFromOpenTmpl.restricted).toBe(true);
+    expect(privateFromOpenTmpl.access?.kind).toBe("private");
+    expect(privateFromOpenTmpl.body).toBe("Template text");
+    expect(
+      (await clientError(beto.api.getWikiPage({ workspaceId, pageId: privateFromOpenTmpl.slug }))).status,
+    ).toBe(404);
+
+    // Without inheritParentAccess, open template keeps its default workspace-wide access.
+    const openFromOpenTmpl = await ana.api.createWikiPage({
+      workspaceId,
+      body: {
+        title: "Open From Open Template",
+        parentId: privateParent.id,
+        fromTemplateId: openTemplate.id,
+      },
+    });
+    expect(openFromOpenTmpl.restricted).toBe(false);
+    expect(openFromOpenTmpl.access).toBeNull();
+
+    // Restricted template + open parent + inheritParentAccess -> rejected by audienceWithin (403).
+    const restrictedTemplate = await ana.api.createWikiPage({
+      workspaceId,
+      body: {
+        title: "Secret Template",
+        body: "Restricted text",
+        isTemplate: true,
+        access: { kind: "private", userIds: [ana.user.id], agentIds: [] },
+      },
+    });
+    const openParent = await ana.api.createWikiPage({
+      workspaceId,
+      body: { title: "Open Parent", body: "Visible to all" },
+    });
+    const widenErr = await clientError(
+      ana.api.createWikiPage({
+        workspaceId,
+        body: {
+          title: "Attempted Widen",
+          parentId: openParent.id,
+          fromTemplateId: restrictedTemplate.id,
+          inheritParentAccess: true,
+        },
+      }),
+    );
+    expect([widenErr.status, widenErr.rawCode]).toEqual([403, "wiki.template.access"]);
   });
 });
