@@ -10,7 +10,7 @@ import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { pageBySlug, savePage } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
-import { COLLAB_PATH, MAX_UPDATE, upgradeLegacyDraftMarkdown } from "../src/wiki-collab";
+import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
 import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
@@ -795,11 +795,12 @@ describe("the live session without a test in the origin", () => {
 
     const d1 = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${dirtyPage.slug}`);
     await d1.synced;
+    expect(readSchemaVersion(d1.doc)).toBe(2);
     const dirtyPm = md.fromYDoc(d1.doc);
     const dirtyJson = JSON.stringify(dirtyPm.toJSON());
     expect(dirtyJson).toContain('"type":"highlight"');
     expect(dirtyJson).toContain('"type":"toggle"');
-    expect(dirtyJson).toContain('"type":"wiki_mention"');
+    expect(await d1.md(body)).toContain("\\@(vanr:person:usr_1)");
     expect(await d1.md(body)).toContain("Unpublished draft note.");
     const upgradedDirtyRow = await docRow(dirtyPage.slug, workspaceId);
     expect(upgradedDirtyRow?.dirty).toBe(true);
@@ -853,7 +854,7 @@ describe("the live session without a test in the origin", () => {
     await unloaded(server);
 
     // Helper building a legacy v1 state (no wiki_meta) where `==x=42==` was stored as plain text.
-    const buildV1EqState = (extraDraft?: string) => {
+    const buildV1EqState = () => {
       const ydoc = new Y.Doc();
       const frag = ydoc.getXmlFragment(YFRAGMENT);
       const p1 = new Y.XmlElement("paragraph");
@@ -863,13 +864,7 @@ describe("the live session without a test in the origin", () => {
       p1.insert(1, [code, new Y.XmlText(".")]);
       const p2 = new Y.XmlElement("paragraph");
       p2.insert(0, [new Y.XmlText("Trailing.")]);
-      const blocks = [p1, p2];
-      if (extraDraft) {
-        const p3 = new Y.XmlElement("paragraph");
-        p3.insert(0, [new Y.XmlText(extraDraft)]);
-        blocks.push(p3);
-      }
-      frag.push(blocks);
+      frag.push([p1, p2]);
       const b64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
       ydoc.destroy();
       return b64;
@@ -898,36 +893,64 @@ describe("the live session without a test in the origin", () => {
     eqCleanClient.close();
     await unloaded(server);
 
-    // (c) Dirty v1 draft with `==x=42==` + code span + `Draft.`: upgrades once and publishes without `\==`.
-    const dirtyEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 dirty eq", body: eqBody });
+    // (c) Dirty v1 draft (`dirty: true`) with plain-text `==x=42==` and `@(vanr:...)`: loads preserving
+    // the escaped draft text and edits without error, stamps schemaVersion=2, reconnects without
+    // re-converting, and publishes normally via publishWikiPageDraft.
+    const dirtyBase = "Status ==x=42== for @(vanr:person:usr_1) today.\n\nTrailing.\n";
+    const dirtyV1Doc = new Y.Doc();
+    const dp1 = new Y.XmlElement("paragraph");
+    dp1.insert(0, [new Y.XmlText("Status ==x=42== for @(vanr:person:usr_1) today.")]);
+    const dp2 = new Y.XmlElement("paragraph");
+    dp2.insert(0, [new Y.XmlText("Trailing.")]);
+    const dp3 = new Y.XmlElement("paragraph");
+    dp3.insert(0, [new Y.XmlText("Draft note.")]);
+    dirtyV1Doc.getXmlFragment(YFRAGMENT).push([dp1, dp2, dp3]);
+    const dirtyV1State = Buffer.from(Y.encodeStateAsUpdate(dirtyV1Doc)).toString("base64");
+    dirtyV1Doc.destroy();
+
+    const dirtyEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 dirty eq", body: dirtyBase });
     const dirtyEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyEq.slug);
     const betoActor = { type: "person" as const, id: beto.user.id };
     const editedAt = new Date("2026-10-21T12:00:00Z");
     await server.deps.db.insert(schema.wikiPageDocs).values({
       pageId: dirtyEqRow.id,
-      state: buildV1EqState("Draft."),
+      state: dirtyV1State,
       parentVersion: dirtyEqRow.version,
       dirty: true,
       editors: [betoActor],
       editedAt,
       updatedAt: editedAt,
     });
-    const eqDirtyClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${dirtyEq.slug}`);
+    const dirtyEqName = `wiki/${workspaceId}/${dirtyEq.slug}`;
+    const eqDirtyClient = connect(server, ana.browser, workspaceId, dirtyEqName);
     await eqDirtyClient.synced;
     expect(readSchemaVersion(eqDirtyClient.doc)).toBe(2);
-    expect(JSON.stringify(md.fromYDoc(eqDirtyClient.doc).toJSON())).toContain('"type":"highlight"');
-    const publishedDirtyEq = await ana.api.wiki.publishWikiPageDraft(workspaceId, dirtyEq.slug);
-    expect(publishedDirtyEq.body).toBe(`${eqBody}\nDraft.\n`);
-    expect(publishedDirtyEq.body).not.toContain("\\==");
+    const expectedDirtyMd =
+      "Status \\==x=42== for \\@(vanr:person:usr_1) today.\n\nTrailing.\n\nDraft note.\n";
+    expect(await eqDirtyClient.md(dirtyBase)).toBe(expectedDirtyMd);
+    const dirtyUpgradedRow = await docRow(dirtyEq.slug, workspaceId);
+    expect(dirtyUpgradedRow?.dirty).toBe(true);
+    expect(dirtyUpgradedRow?.editors).toEqual([betoActor]);
     eqDirtyClient.close();
+    await unloaded(server);
+
+    // Reconnecting after unload keeps the exact upgraded bytes without re-converting and publishes normally.
+    const stateAfterDirtyUpgrade = (await docRow(dirtyEq.slug, workspaceId))?.state;
+    const eqDirtyReconnect = connect(server, beto.browser, workspaceId, dirtyEqName);
+    await eqDirtyReconnect.synced;
+    expect(readSchemaVersion(eqDirtyReconnect.doc)).toBe(2);
+    expect(await eqDirtyReconnect.md(dirtyBase)).toBe(expectedDirtyMd);
+    expect((await docRow(dirtyEq.slug, workspaceId))?.state).toBe(stateAfterDirtyUpgrade);
+    const publishedDirtyEq = await ana.api.wiki.publishWikiPageDraft(workspaceId, dirtyEq.slug);
+    expect(publishedDirtyEq.body).toBe(expectedDirtyMd);
+    eqDirtyReconnect.close();
     await unloaded(server);
   });
 
-  test("rejects same-value wiki_meta rewrites (A6) and preserves v1 escapes in O(N) (A8, A9)", async () => {
+  test("rejects same-value wiki_meta rewrites and deletes while preserving authorship (A6)", async () => {
     const { workspaceId, ana, beto } = await team();
-    const md = await wikiMarkdown();
 
-    // A6: same-value `schemaVersion = 2` rewrite gets SyncStatus false + 4413, keeping Ana sole author.
+    // A6: same-value `schemaVersion = 2` rewrite and deletion both get SyncStatus false + 4413, keeping Ana sole author.
     const metaPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meta lock", body: "Start.\n" });
     const metaName = `wiki/${workspaceId}/${metaPage.slug}`;
     const a = connect(server, ana.browser, workspaceId, metaName);
@@ -939,105 +962,19 @@ describe("the live session without a test in the origin", () => {
     await until(() => b.closeCodes.includes(4413));
     expect(b.syncStatus).toContain(false);
     b.close();
+
+    const bDelete = connect(server, beto.browser, workspaceId, metaName);
+    await bDelete.synced;
+    bDelete.doc.getMap(YMETA).delete("schemaVersion");
+    await until(() => bDelete.closeCodes.includes(4413));
+    expect(bDelete.syncStatus).toContain(false);
+    bDelete.close();
+
     a.close();
     await unloaded(server);
     const v2 = await ana.api.wiki.getWikiPage(workspaceId, metaPage.slug);
     expect(v2.body).toContain("Ana edit.");
     expect(v2.history[0]).toMatchObject({ note: "session", author: { type: "person", id: ana.user.id } });
-
-    // A8: dirty v1 draft upgrades preserve intact blocks, restore tokens on edited lines, and never alter code.
-    const at = new Date("2026-10-22T12:00:00Z");
-    const editors = [{ type: "person" as const, id: beto.user.id }];
-    const seedAndOpen = async (
-      title: string,
-      body: string,
-      draftBlocks: (string | { code: string; lang: string })[],
-    ) => {
-      const ydoc = new Y.Doc();
-      for (const blk of draftBlocks) {
-        const el =
-          typeof blk === "string"
-            ? new Y.XmlElement("paragraph")
-            : (() => {
-                const cb = new Y.XmlElement("code_block");
-                cb.setAttribute("language", blk.lang);
-                return cb;
-              })();
-        el.insert(0, [new Y.XmlText(typeof blk === "string" ? blk : blk.code)]);
-        ydoc.getXmlFragment(YFRAGMENT).push([el]);
-      }
-      const state = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
-      ydoc.destroy();
-      const page = await ana.api.wiki.createWikiPage(workspaceId, { title, body });
-      const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, page.slug);
-      const val = { pageId: row.id, state, parentVersion: row.version, dirty: true, editors };
-      await server.deps.db.insert(schema.wikiPageDocs).values({ ...val, editedAt: at, updatedAt: at });
-      const c = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${page.slug}`);
-      await c.synced;
-      const pmJson = JSON.stringify(md.fromYDoc(c.doc).toJSON());
-      const pub = await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
-      c.close();
-      await unloaded(server);
-      return { pmJson, body: pub.body };
-    };
-    const eqBase = "Real ==x=42==\n\nExample \\==y=43==\n";
-    const delEq = await seedAndOpen("A8 del eq", eqBase, ["Example ==y=43=="]);
-    expect(delEq.pmJson).not.toContain('"type":"highlight"');
-    expect(delEq.body).toBe("Example \\==y=43==\n");
-    const insDraft = ["New ==n=1==", "Real ==x=42==", "Example ==y=43=="];
-    const insEq = await seedAndOpen("A8 ins eq", eqBase, insDraft);
-    expect(insEq.pmJson).toContain('"type":"highlight"');
-    expect(insEq.body).toBe("New \\==n=1==\n\nReal ==x=42==\n\nExample \\==y=43==\n");
-    const [mLit, mReal] = ["Literal \\@(vanr:issue:iss_7)", "Real @(vanr:issue:iss_7)"];
-    const delM = await seedAndOpen("A8 del mention", `${mLit}\n\n${mReal}\n`, [mReal]);
-    expect(delM.pmJson).toContain('"type":"wiki_mention"');
-    expect(delM.body).toBe(`${mReal}\n`);
-
-    // A8 (Round 5): editing a word on a line preserves its highlight + mention; converting to code block never inserts `\`.
-    const editedLine = await seedAndOpen(
-      "A8 edited line",
-      "Status ==x=42== for @(vanr:issue:iss_7) today.\n",
-      ["Status ==x=42== for @(vanr:issue:iss_7) tomorrow."],
-    );
-    expect(editedLine.pmJson).toContain('"type":"highlight"');
-    expect(editedLine.pmJson).toContain('"type":"wiki_mention"');
-    expect(editedLine.body).toBe("Status ==x=42== for @(vanr:issue:iss_7) tomorrow.\n");
-
-    const codeFence = await seedAndOpen("A8 para to code block", `Example \\==y=43==\n\n${mReal}\n`, [
-      { code: "Example ==y=43==", lang: "txt" },
-      mReal,
-    ]);
-    expect(codeFence.pmJson).toContain('"type":"code_block"');
-    expect(codeFence.pmJson).toContain('"type":"wiki_mention"');
-    expect(codeFence.body).toBe(`\`\`\`txt\nExample ==y=43==\n\`\`\`\n\n${mReal}\n`);
-
-    expect(upgradeLegacyDraftMarkdown(`${mLit}\n`, `${mReal}\n\n${mLit}\n`)).toBe(`${mLit}\n`);
-    expect(
-      upgradeLegacyDraftMarkdown(
-        "Lit \\==foo and \\==a=1== and \\==b=2== and `\\==c=3==` tomorrow.\n",
-        "Lit \\==foo and ==a=1== and \\==b=2== and `\\==c=3==` today.\n",
-      ),
-    ).toBe("Lit \\==foo and ==a=1== and \\==b=2== and `\\==c=3==` tomorrow.\n");
-    expect(upgradeLegacyDraftMarkdown("\\==x=42\\==**bold** tomorrow.\n", "==x=42==**bold** today.\n")).toBe(
-      "==x=42==**bold** tomorrow.\n",
-    );
-    expect(upgradeLegacyDraftMarkdown("Example \\==y=43==\n", "```txt\nExample ==y=43==\n```\n")).toBe(
-      "Example \\==y=43==\n",
-    );
-    expect(
-      upgradeLegacyDraftMarkdown(
-        "Middle\n\nStatus \\==x=42== tomorrow.\n",
-        "Real ==x=42==\n\nMiddle\n\nStatus \\==x=42== today.\n",
-      ),
-    ).toBe("Middle\n\nStatus \\==x=42== tomorrow.\n");
-
-    // A9: monotonic codeRanges cursor scales linearly O(N) on 16,000 repeated code + highlight tokens.
-    const bigBase = `${"`x` ==x=42== ".repeat(16_000)}\n`;
-    const t0 = performance.now();
-    expect(upgradeLegacyDraftMarkdown("Draft.\n", bigBase)).toBe("Draft.\n");
-    expect(upgradeLegacyDraftMarkdown("Keep \\==a=1==\n", bigBase)).toBe("Keep \\==a=1==\n");
-    expect(performance.now() - t0).toBeLessThan(150);
-    expect(upgradeLegacyDraftMarkdown(`${"`x` \\==x=42== ".repeat(16_000)}\n`, bigBase)).toBe(bigBase);
   });
 });
 
