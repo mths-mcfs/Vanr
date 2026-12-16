@@ -222,6 +222,17 @@ describe("invalidation table", () => {
         "w",
       ).map((k) => [k.method, k.args]),
     ).toEqual([["listWorkTemplates", { workspaceId: "w" }]]);
+    expect(
+      keysForEvent(
+        { type: "issue_column.list_updated", payload: { columns: [] }, scope: { kind: "workspace" } },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toEqual([
+      ["listIssueColumns", { workspaceId: "w" }],
+      ["listIssues", { workspaceId: "w" }],
+      ["getMyWork", { workspaceId: "w" }],
+      ["getCalendar", { workspaceId: "w" }],
+    ]);
     const createdKeys = keysForEvent(
       { type: "issue.created", payload: { issueId: "iss_1", number: 1 }, scope: { kind: "workspace" } },
       "w",

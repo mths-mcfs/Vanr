@@ -640,5 +640,156 @@ describe("fake server", () => {
     expect(
       await api.listIssueViews({ workspaceId, query: { projectId: "prj_board" } }).catch((e) => e),
     ).toMatchObject({ status: 404, code: "not_found" });
+
+    // S8: bulk auto-delegation sets delegate + assignee atomically and rolls back completely on error.
+    server.signIn("user_ada");
+    const createdInProg = createdProj.statuses?.find((s) => s.stage === "in_progress");
+    if (!createdInProg) throw new Error("Expected in_progress status");
+    await api.updateProjectStatus({
+      workspaceId,
+      projectId: createdProj.id,
+      statusId: createdInProg.id,
+      body: { agentId: "agt_fake_auto" },
+    });
+    const autoA = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk A", projectId: createdProj.id },
+    });
+    const autoB = await api.createIssue({
+      workspaceId,
+      body: { title: "Auto bulk B", projectId: createdProj.id },
+    });
+    const autoFail = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [autoA.id, "iss_missing_id"], columnId: createdInProg.id },
+      })
+      .catch((e) => e);
+    expect(autoFail).toMatchObject({ status: 404, code: "not_found" });
+    const autoAAfterFail = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    expect(autoAAfterFail.delegate).toBeNull();
+    expect(autoAAfterFail.assignee).toBeNull();
+
+    await api.bulkUpdateIssues({
+      workspaceId,
+      body: { issueIds: [autoA.id, autoB.id], columnId: createdInProg.id },
+    });
+    const autoAAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoA.number) });
+    const autoBAfterOk = await api.getIssueBySeq({ workspaceId, issueSeq: String(autoB.number) });
+    expect(autoAAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoAAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+    expect(autoBAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
+    expect(autoBAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
+
+    // S9 + S6: invalid template PATCH rejects with 400 and preserves the original template name untouched.
+    const originalTaskName = taskTpl.name;
+    const badTplPatch = await api
+      .updateWorkTemplate({
+        workspaceId,
+        templateId: taskTpl.id,
+        body: { name: "Unexpected", payload: {} },
+      })
+      .catch((e) => e);
+    expect(badTplPatch).toMatchObject({ status: 400, code: "bad_request" });
+    const templatesAfterBadPatch = await api.listWorkTemplates({ workspaceId });
+    expect(templatesAfterBadPatch.find((t) => t.id === taskTpl.id)?.name).toBe(originalTaskName);
+
+    const badStageTpl = await api
+      .createWorkTemplate({
+        workspaceId,
+        body: {
+          kind: "project",
+          name: "Incomplete stages",
+          payload: { statuses: [{ name: "Done only", stage: "done" }] },
+        },
+      })
+      .catch((e) => e);
+    expect(badStageTpl).toMatchObject({ status: 400, code: "bad_request" });
+
+    // S10: GET /calendar dueItems interval overlap, closed/archived exclusion, fields, and private ACL.
+    const calLeftOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Left overlap",
+        projectId: "prj_firmware",
+        priority: "high",
+        startDate: "2026-11-05",
+        dueDate: "2026-11-12",
+      },
+    });
+    const calRightOverlap = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Right overlap",
+        projectId: "prj_firmware",
+        priority: "medium",
+        startDate: "2026-11-14",
+        dueDate: "2026-11-20",
+      },
+    });
+    const calSpanning = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Full span",
+        projectId: "prj_firmware",
+        priority: "urgent",
+        startDate: "2026-11-01",
+        dueDate: "2026-11-25",
+      },
+    });
+    const calPrivate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Private due",
+        projectId: "prj_board",
+        priority: "low",
+        startDate: "2026-11-11",
+        dueDate: "2026-11-13",
+      },
+    });
+    const firmwareDone = (await api.getProject({ workspaceId, projectId: "prj_firmware" })).statuses?.find(
+      (s) => s.stage === "done",
+    );
+    const calClosed = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Closed due",
+        projectId: "prj_firmware",
+        columnId: firmwareDone?.id,
+        dueDate: "2026-11-12",
+      },
+    });
+    const calArchived = await api.createIssue({
+      workspaceId,
+      body: { title: "Archived due", projectId: "prj_firmware", dueDate: "2026-11-12" },
+    });
+    await api.updateIssue({ workspaceId, issueId: calArchived.id, body: { archived: true } });
+
+    const adaCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    const adaDueIds = adaCal.dueItems.map((d) => d.issueId);
+    expect(adaDueIds).toContain(calLeftOverlap.id);
+    expect(adaDueIds).toContain(calRightOverlap.id);
+    expect(adaDueIds).toContain(calSpanning.id);
+    expect(adaDueIds).toContain(calPrivate.id);
+    expect(adaDueIds).not.toContain(calClosed.id);
+    expect(adaDueIds).not.toContain(calArchived.id);
+    expect(adaDueIds).not.toContain(tOver.id);
+    expect(adaCal.dueItems.find((d) => d.issueId === calLeftOverlap.id)).toMatchObject({
+      startDate: "2026-11-05",
+      date: "2026-11-12",
+      projectId: "prj_firmware",
+      priority: "high",
+    });
+
+    server.signIn("user_sam");
+    const samCal = await api.getCalendar({
+      workspaceId,
+      query: { from: "2026-11-10T00:00:00.000Z", to: "2026-11-15T23:59:59.999Z" },
+    });
+    expect(samCal.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
+    expect(samCal.dueItems.map((d) => d.issueId)).not.toContain(calPrivate.id);
   });
 });

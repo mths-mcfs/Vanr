@@ -3034,6 +3034,8 @@ export class FakeWork {
           nextStartDate: string | null;
           nextDueDate: string | null;
           nextLabels?: string[];
+          autoAgentId: string | null;
+          keepOpen: boolean;
           clearDelegate: boolean;
         }[] = [];
 
@@ -3105,21 +3107,44 @@ export class FakeWork {
             nextProjectId !== null
               ? this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === nextProjectId)
               : undefined;
-          const clearDelegate =
-            projectChanged && targetProj !== undefined && !this.projectAllowsAgent(targetProj);
+          const targetAllowsAgents = targetProj === undefined || this.projectAllowsAgent(targetProj);
+          const targetCol = targetCols.find((c) => c.id === nextColumnId);
+          const nextStage = this.stageOf(nextColumnId);
+          const nextArchived =
+            typeof params.archived === "boolean" ? params.archived : (issue.archivedAt ?? null) !== null;
+          const autoAgentId =
+            !nextArchived &&
+            targetAllowsAgents &&
+            nextColumnId !== issue.columnId &&
+            targetCol?.agentId &&
+            !isClosed(nextStage)
+              ? targetCol.agentId
+              : null;
+          if (autoAgentId !== null) {
+            if (nextProjectId !== null) {
+              const delErr = checkProjectAction(scope, nextProjectId, "delegate");
+              if ("status" in delErr) return delErr;
+            }
+            const refused = extras.startRefusal(this.kit, scope, nextStage, autoAgentId);
+            if (refused !== null) return refused;
+          }
+          const clearDelegate = projectChanged && !targetAllowsAgents;
           planned.push({
             issue,
             nextProjectId,
             nextColumnId,
-            nextStage: this.stageOf(nextColumnId),
+            nextStage,
             prevStage,
             nextStartDate,
             nextDueDate,
             nextLabels,
+            autoAgentId,
+            keepOpen: autoAgentId !== null && issue.delegate?.id === autoAgentId,
             clearDelegate,
           });
         }
 
+        const by = me(scope);
         const at = this.host.now().toISOString();
         for (const item of planned) {
           const { issue } = item;
@@ -3147,7 +3172,15 @@ export class FakeWork {
             issue.assignee =
               requestedAssigneeId === null ? null : { type: "person", id: requestedAssigneeId };
           }
-          if (item.clearDelegate) {
+          if (item.autoAgentId !== null) {
+            issue.delegate = { type: "agent", id: item.autoAgentId };
+            if (issue.assignee === null && requestedAssigneeId === undefined) {
+              issue.assignee = by;
+            }
+            if (!item.keepOpen || !extras.hasOpen(issue.id, item.autoAgentId)) {
+              extras.start(this.kit, scope, issue, item.autoAgentId, "column", issue.delegation);
+            }
+          } else if (item.clearDelegate) {
             issue.delegate = null;
             extras.endSessions(issue.id, null, at);
           }
@@ -3209,6 +3242,17 @@ export class FakeWork {
         if (kind === "project" && payload.task !== undefined) {
           return fail(400, "bad_request", "A project template uses tasks instead of task");
         }
+        if (kind === "project" && payload.statuses && payload.statuses.length > 0) {
+          const covered = new Set(payload.statuses.map((st) => st.stage));
+          const missingStages = STAGES.filter((st) => !covered.has(st));
+          if (missingStages.length > 0) {
+            return fail(
+              400,
+              "bad_request",
+              `Custom project statuses must include at least one status per stage (missing: ${missingStages.join(", ")})`,
+            );
+          }
+        }
         const projectId = "projectId" in params ? (text(params.projectId) ?? null) : null;
         if (projectId !== null) {
           const proj = checkProjectAction(scope, projectId, "edit_task");
@@ -3260,19 +3304,42 @@ export class FakeWork {
         } else if (!configures(scope)) {
           return fail(403, "forbidden", "Only an admin can edit a workspace template");
         }
+        // Validate the entire patch before mutating the stored template (S9).
+        let nextName: string | undefined;
         if (typeof params.name === "string") {
-          const name = params.name.trim();
-          if (!name || name.length > 120) return fail(400, "invalid_request", "A template needs a name");
-          tpl.name = name;
+          const trimmed = params.name.trim();
+          if (!trimmed || trimmed.length > 120)
+            return fail(400, "invalid_request", "A template needs a name");
+          nextName = trimmed;
         }
-        if ("description" in params) tpl.description = text(params.description) ?? null;
+        let nextPayload: T.WorkTemplatePayload | undefined;
         if (params.payload !== undefined) {
           const payload = params.payload as T.WorkTemplatePayload;
           if (tpl.kind === "task" && !payload.task) {
             return fail(400, "bad_request", "A task template requires a task definition");
           }
-          tpl.payload = payload;
+          if (tpl.kind === "task" && (payload.tasks !== undefined || payload.statuses !== undefined)) {
+            return fail(400, "bad_request", "A task template cannot define project tasks or statuses");
+          }
+          if (tpl.kind === "project" && payload.task !== undefined) {
+            return fail(400, "bad_request", "A project template uses tasks instead of task");
+          }
+          if (tpl.kind === "project" && payload.statuses && payload.statuses.length > 0) {
+            const covered = new Set(payload.statuses.map((st) => st.stage));
+            const missingStages = STAGES.filter((st) => !covered.has(st));
+            if (missingStages.length > 0) {
+              return fail(
+                400,
+                "bad_request",
+                `Custom project statuses must include at least one status per stage (missing: ${missingStages.join(", ")})`,
+              );
+            }
+          }
+          nextPayload = payload;
         }
+        if (nextName !== undefined) tpl.name = nextName;
+        if ("description" in params) tpl.description = text(params.description) ?? null;
+        if (nextPayload !== undefined) tpl.payload = nextPayload;
         tpl.updatedAt = this.host.now().toISOString();
         if (project) {
           this.emitProjectAudience(
@@ -3433,7 +3500,12 @@ export class FakeWork {
           }
           const rawStatuses =
             tpl.payload.statuses && tpl.payload.statuses.length > 0
-              ? [...tpl.payload.statuses].sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage))
+              ? [
+                  ...tpl.payload.statuses,
+                  ...DEFAULT_PROJECT_STATUSES.filter(
+                    (def) => !tpl.payload.statuses?.some((st) => st.stage === def.stage),
+                  ),
+                ].sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage))
               : DEFAULT_PROJECT_STATUSES;
           const statuses: FakeColumn[] = rawStatuses.map((st, position) => ({
             id: this.host.id("col"),

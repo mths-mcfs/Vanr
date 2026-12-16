@@ -20,13 +20,27 @@ import type {
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
-import { swapPrincipal } from "../test/principal";
+import { reinstatePrincipal, swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
+import { HttpError } from "./http";
 import type { RunningServer } from "./server";
+import { bulkUpdateIssues } from "./work-queries";
 
-const { sectors, sectorMembers, issueSessions, issueViews, issues, projects } = schema;
+const {
+  boardColumns,
+  channelMemberships,
+  channels,
+  issueSessions,
+  issueViews,
+  issues,
+  messages,
+  projects,
+  sectorMembers,
+  sectors,
+  workTemplates,
+} = schema;
 
 let server: RunningServer;
 let owner: Person;
@@ -480,8 +494,9 @@ describe("POST /issues/bulk", () => {
         delegate: { type: "agent", id: agentId },
       });
       const at = server.deps.now();
+      const seededSessionId = newId("ises");
       await server.deps.db.insert(issueSessions).values({
-        id: newId("ises"),
+        id: seededSessionId,
         workspaceId,
         issueId: delegated.id,
         agentId,
@@ -509,7 +524,15 @@ describe("POST /issues/bulk", () => {
         .select()
         .from(issueSessions)
         .where(eq(issueSessions.issueId, delegated.id));
-      expect(sessionsAfter.every((s) => s.state === "canceled")).toBe(true);
+      // S5: verify the seeded active session was canceled with `undelegated` and no open sessions remain
+      // (a `create` session started by POST /issues may already have finished as `complete`).
+      const seededAfter = sessionsAfter.find((s) => s.id === seededSessionId);
+      expect(seededAfter).toMatchObject({ state: "canceled", reason: "undelegated" });
+      expect(
+        sessionsAfter.filter(
+          (s) => s.state === "pending" || s.state === "active" || s.state === "awaiting_input",
+        ),
+      ).toHaveLength(0);
     },
     SERVER_TEST_MS,
   );
@@ -558,6 +581,285 @@ describe("POST /issues/bulk", () => {
         .from(issueSessions)
         .where(eq(issueSessions.issueId, good.id));
       expect(sessions).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S1: bulk move into an agent column failing inside tx (issue.date_range) leaves zero DMs, memberships, or sessions",
+    async () => {
+      const freshAgent = await swapPrincipal(server.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "S1 Rollback Agent",
+        handle: "s1-rollback-bot",
+        model: "claude-haiku-5-5",
+        ownerUserId: owner.user.id,
+        appearance: { color: "teal", eyes: "dot", adornment: "none" },
+      });
+      try {
+        const s1Proj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+          await api(owner, "/projects", jsonInit("POST", { name: "S1 Bulk DM", visibility: "workspace" })),
+        );
+        const todoCol = statusOf(s1Proj.statuses, "todo");
+        const inProgCol = statusOf(s1Proj.statuses, "in_progress");
+        expect(
+          (
+            await api(
+              owner,
+              `/projects/${s1Proj.project.id}/statuses/${inProgCol.id}`,
+              jsonInit("PATCH", { agentId: freshAgent.id }),
+            )
+          ).status,
+        ).toBe(200);
+
+        const t1 = await readJson<Issue>(
+          await api(owner, "/issues", jsonInit("POST", { title: "S1 task 1", projectId: s1Proj.project.id })),
+        );
+        const t2 = await readJson<Issue>(
+          await api(owner, "/issues", jsonInit("POST", { title: "S1 task 2", projectId: s1Proj.project.id })),
+        );
+        const [firstId, secondId] = [t1.id, t2.id].sort();
+        if (!firstId || !secondId) throw new Error("Expected two task IDs");
+
+        // Mutate the second task's startDate right as the bulk transaction begins (after read-only planning
+        // passed for both tasks) so the first task opens a DM inside tx and the second triggers rollback.
+        let injected = false;
+        const origDb = server.deps.db;
+        const racingDb = new Proxy(origDb, {
+          get(target, prop, receiver) {
+            if (prop === "transaction") {
+              return async (fn: Parameters<typeof origDb.transaction>[0]) => {
+                if (!injected) {
+                  injected = true;
+                  await origDb.update(issues).set({ startDate: "2026-12-31" }).where(eq(issues.id, secondId));
+                }
+                return target.transaction(fn);
+              };
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        });
+
+        const err = await bulkUpdateIssues(
+          { ...server.deps, db: racingDb },
+          { workspaceId, userId: owner.user.id, role: "owner", handle: "owner" },
+          { issueIds: [t1.id, t2.id], columnId: inProgCol.id, dueDate: "2026-11-01" },
+        ).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(HttpError);
+        expect(err).toMatchObject({ status: 400, code: "issue.date_range" });
+
+        const dms = await origDb
+          .select()
+          .from(channels)
+          .where(and(eq(channels.workspaceId, workspaceId), eq(channels.kind, "dm")));
+        expect(dms.some((ch) => ch.dmKey?.includes(`agent:${freshAgent.id}`))).toBe(false);
+        const agentMemberships = await origDb
+          .select()
+          .from(channelMemberships)
+          .where(
+            and(eq(channelMemberships.memberType, "agent"), eq(channelMemberships.memberId, freshAgent.id)),
+          );
+        expect(agentMemberships).toEqual([]);
+        const sessions = await origDb
+          .select()
+          .from(issueSessions)
+          .where(inArray(issueSessions.issueId, [t1.id, t2.id]));
+        expect(sessions).toEqual([]);
+        const rows = await origDb
+          .select()
+          .from(issues)
+          .where(inArray(issues.id, [t1.id, t2.id]));
+        expect(rows.every((r) => r.columnId === todoCol.id)).toBe(true);
+      } finally {
+        await reinstatePrincipal(server.deps.db, agentId);
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S2: failed bulk move to global board and failed task template apply never lazily seed global board_columns",
+    async () => {
+      const { workspaceId: emptyWs } = await seedWorkspace(server, owner, "Empty Global Board");
+      const emptyOutsider = await memberOf(
+        server,
+        emptyWs,
+        "Empty Outsider",
+        "empty-outsider@pr6.test",
+        "member",
+      );
+      const emptyApi = (p: Person, path: string, init?: RequestInit) =>
+        p.browser.fetch(`/api/v1/workspaces/${emptyWs}${path}`, init);
+      const countGlobalCols = async () =>
+        (
+          await server.deps.db
+            .select({ id: boardColumns.id })
+            .from(boardColumns)
+            .where(and(eq(boardColumns.workspaceId, emptyWs), isNull(boardColumns.projectId)))
+        ).length;
+
+      expect(await countGlobalCols()).toBe(0);
+
+      const proj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+        await emptyApi(owner, "/projects", jsonInit("POST", { name: "Private Src", visibility: "private" })),
+      );
+      const task = await readJson<Issue>(
+        await emptyApi(
+          owner,
+          "/issues",
+          jsonInit("POST", { title: "Project task", projectId: proj.project.id }),
+        ),
+      );
+
+      // 1. Bulk move to global board with nonexistent columnId -> 404 and global board_columns stays 0.
+      const bulkMissing = await emptyApi(
+        owner,
+        "/issues/bulk",
+        jsonInit("POST", { issueIds: [task.id], projectId: null, columnId: "col_missing_global" }),
+      );
+      expect(bulkMissing.status).toBe(404);
+      expect(await countGlobalCols()).toBe(0);
+
+      // 2. Task template apply failing on source ACL (bia cannot see private project template) -> 404, 0 columns.
+      const { template: privTpl } = await readJson<{ template: WorkTemplate }>(
+        await emptyApi(
+          owner,
+          "/work-templates",
+          jsonInit("POST", {
+            kind: "task",
+            name: "Private task tpl",
+            projectId: proj.project.id,
+            payload: { task: { title: "From private template" } },
+          }),
+        ),
+      );
+      const applyAclFail = await emptyApi(
+        emptyOutsider,
+        `/work-templates/${privTpl.id}/apply`,
+        jsonInit("POST", { projectId: null }),
+      );
+      expect(applyAclFail.status).toBe(404);
+      expect(await countGlobalCols()).toBe(0);
+
+      // 3. Task template apply failing on nonexistent global columnId -> 404, 0 columns.
+      const applyBadCol = await emptyApi(
+        owner,
+        `/work-templates/${privTpl.id}/apply`,
+        jsonInit("POST", { projectId: null, columnId: "col_missing_global" }),
+      );
+      expect(applyBadCol.status).toBe(404);
+      expect(await countGlobalCols()).toBe(0);
+
+      // 4. Valid apply to global board seeds the 5 default columns inside the transaction and succeeds.
+      const applyOk = await emptyApi(
+        owner,
+        `/work-templates/${privTpl.id}/apply`,
+        jsonInit("POST", { projectId: null }),
+      );
+      expect(applyOk.status).toBe(201);
+      expect(await countGlobalCols()).toBe(5);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S4: post-commit deliverSession failure on the first item keeps 200, marks it error, and delivers the sibling",
+    async () => {
+      const s4Proj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+        await api(
+          owner,
+          "/projects",
+          jsonInit("POST", { name: "S4 Delivery Isolation", visibility: "workspace" }),
+        ),
+      );
+      const inProg = statusOf(s4Proj.statuses, "in_progress");
+      expect(
+        (
+          await api(
+            owner,
+            `/projects/${s4Proj.project.id}/statuses/${inProg.id}`,
+            jsonInit("PATCH", { agentId }),
+          )
+        ).status,
+      ).toBe(200);
+
+      const tA = await readJson<Issue>(
+        await api(owner, "/issues", jsonInit("POST", { title: "S4 first", projectId: s4Proj.project.id })),
+      );
+      const tB = await readJson<Issue>(
+        await api(owner, "/issues", jsonInit("POST", { title: "S4 second", projectId: s4Proj.project.id })),
+      );
+      const [firstId, secondId] = [tA.id, tB.id].sort();
+
+      // Fail ONLY the first `messages` insert for `issue-work:*` during post-commit delivery.
+      let failedFirst = false;
+      const origDb = server.deps.db;
+      const flakyDb = new Proxy(origDb, {
+        get(target, prop, receiver) {
+          if (prop === "insert") {
+            return (table: unknown) => {
+              const builder = target.insert(table as never);
+              if (table !== messages || failedFirst) return builder;
+              return new Proxy(builder, {
+                get(bTarget, bProp, bReceiver) {
+                  if (bProp === "values") {
+                    return (vals: Record<string, unknown>) => {
+                      if (
+                        !failedFirst &&
+                        typeof vals?.clientId === "string" &&
+                        vals.clientId.startsWith("issue-work:")
+                      ) {
+                        failedFirst = true;
+                        throw new Error("simulated message insert failure");
+                      }
+                      return bTarget.values(vals as never);
+                    };
+                  }
+                  const bVal = Reflect.get(bTarget, bProp, bReceiver);
+                  return typeof bVal === "function" ? bVal.bind(bTarget) : bVal;
+                },
+              });
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      let res: Response;
+      server.deps.db = flakyDb;
+      try {
+        res = await api(
+          owner,
+          "/issues/bulk",
+          jsonInit("POST", { issueIds: [tA.id, tB.id], columnId: inProg.id }),
+        );
+      } finally {
+        server.deps.db = origDb;
+      }
+
+      expect(failedFirst).toBe(true);
+      expect(res.status).toBe(200);
+      const body = await readJson<BulkUpdateIssuesResult>(res);
+      expect(body.updatedIds).toEqual([tA.id, tB.id]);
+
+      const movedRows = await origDb
+        .select()
+        .from(issues)
+        .where(inArray(issues.id, [tA.id, tB.id]));
+      expect(movedRows.every((r) => r.columnId === inProg.id && r.delegate?.id === agentId)).toBe(true);
+
+      const sessions = await origDb
+        .select()
+        .from(issueSessions)
+        .where(inArray(issueSessions.issueId, [tA.id, tB.id]));
+      const firstSess = sessions.find((s) => s.issueId === firstId);
+      const secondSess = sessions.find((s) => s.issueId === secondId);
+      expect(firstSess).toMatchObject({ state: "error", reason: "interrupted", messageId: null });
+      expect(secondSess?.messageId).toBeTruthy();
+      expect(secondSess?.state).not.toBe("pending");
     },
     SERVER_TEST_MS,
   );
@@ -1062,6 +1364,92 @@ describe("Project-scoped issue_views", () => {
         .where(and(eq(issueViews.workspaceId, workspaceId), eq(issueViews.projectId, privProj.project.id)));
       expect((await api(ana, `/issue-views/${wsView.id}`, { method: "DELETE" })).status).toBe(204);
       expect((await api(bia, `/issue-views/${globalView.id}`, { method: "DELETE" })).status).toBe(204);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("S6: project template stage coverage", () => {
+  test(
+    "rejects custom project statuses missing protected stages on create/update and defensively completes partial DB rows on apply",
+    async () => {
+      // 1. POST with only a `done` status is rejected with 400 (all 5 stages protected by projects.ts required).
+      const badCreate = await api(
+        owner,
+        "/work-templates",
+        jsonInit("POST", {
+          kind: "project",
+          name: "Incomplete Stages",
+          payload: { statuses: [{ name: "Live", stage: "done" }] },
+        }),
+      );
+      expect(badCreate.status).toBe(400);
+
+      // 2. PATCH updating a valid project template to incomplete statuses is rejected and preserves payload.
+      const { template: validTpl } = await readJson<{ template: WorkTemplate }>(
+        await api(
+          owner,
+          "/work-templates",
+          jsonInit("POST", {
+            kind: "project",
+            name: "Valid Project Tpl",
+            payload: { defaultView: "list" },
+          }),
+        ),
+      );
+      const badPatch = await api(
+        owner,
+        `/work-templates/${validTpl.id}`,
+        jsonInit("PATCH", {
+          name: "Should Not Rename",
+          payload: { statuses: [{ name: "Only Done", stage: "done" }] },
+        }),
+      );
+      expect(badPatch.status).toBe(400);
+      const listAfter = (await readJson<{ templates: WorkTemplate[] }>(await api(owner, "/work-templates")))
+        .templates;
+      expect(listAfter.find((t) => t.id === validTpl.id)?.name).toBe("Valid Project Tpl");
+
+      // 3. Defensive fallback on apply: a partial DB row missing open stages still creates all 5 protected
+      // stages so new tasks without an explicit columnId land in `todo` with `completedAt === null`.
+      const legacyId = newId("wtpl");
+      const now = server.deps.now();
+      await server.deps.db.insert(workTemplates).values({
+        id: legacyId,
+        workspaceId,
+        projectId: null,
+        kind: "project",
+        name: "Legacy Partial Statuses",
+        description: null,
+        payload: { statuses: [{ name: "Shipped", stage: "done", color: "moss" }] },
+        createdBy: owner.user.id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const applyRes = await api(
+        owner,
+        `/work-templates/${legacyId}/apply`,
+        jsonInit("POST", { name: "Completed Stages Project", visibility: "workspace" }),
+      );
+      expect(applyRes.status).toBe(201);
+      const applied = await readJson<WorkTemplateApplyResult>(applyRes);
+      const detail = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+        await api(owner, `/projects/${applied.projectId}`),
+      );
+      expect(detail.statuses.map((s) => s.stage)).toEqual([
+        "todo",
+        "in_progress",
+        "reviewing",
+        "done",
+        "canceled",
+      ]);
+      expect(detail.statuses.find((s) => s.stage === "done")?.name).toBe("Shipped");
+
+      const createdTask = await readJson<Issue>(
+        await api(owner, "/issues", jsonInit("POST", { title: "Fresh task", projectId: applied.projectId })),
+      );
+      expect(createdTask.status).toBe("todo");
+      expect(createdTask.completedAt).toBeNull();
     },
     SERVER_TEST_MS,
   );

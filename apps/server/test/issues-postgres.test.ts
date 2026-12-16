@@ -1236,6 +1236,162 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         release2.open();
         await Promise.allSettled(pending2);
       }
+
+      // Interleaving 3 (S3): non-column bulk edits (priority/dueDate, which skip `lockBoard`) running
+      // concurrently with `deleteProjectStatus(..., moveTo)` when `board_position` order is the reverse of
+      // ascending `id` order. Both transactions pre-lock `issues` in ascending `id` order so neither deadlocks.
+      const { project: p3, statuses: st3 } = await createProject(server.deps, me, {
+        name: "Bulk non-column status race 3",
+        visibility: "workspace",
+      });
+      const defaultTodo3 = st3.find((s) => s.stage === "todo");
+      if (!defaultTodo3) throw new Error("missing default todo status");
+      const { status: extra3a } = await createProjectStatus(server.deps, me, p3.id, {
+        name: "Queue A",
+        stage: "todo",
+      });
+      const t3a = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p3.id,
+        columnId: extra3a.id,
+        title: "Task 3a",
+        author: by,
+        viewer: me,
+      });
+      const t3b = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p3.id,
+        columnId: extra3a.id,
+        title: "Task 3b",
+        author: by,
+        viewer: me,
+      });
+      // Force board_position order to be strictly opposite to ascending id order.
+      const [idLow3a, idHigh3a] = [t3a.id, t3b.id].sort();
+      if (!idLow3a || !idHigh3a) throw new Error("missing issue ids");
+      await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow3a));
+      await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh3a));
+
+      const held3a = gate();
+      const release3a = gate();
+      const pending3a: Promise<unknown>[] = [];
+      try {
+        const deleting3a = deleteProjectStatus(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                held3a.open();
+                await release3a.opened;
+              },
+            },
+          }),
+          me,
+          p3.id,
+          extra3a.id,
+          defaultTodo3.id,
+        );
+        pending3a.push(deleting3a);
+        await held3a.opened;
+
+        const bulk3aPids = new Set<number>();
+        let bulk3aDone = false;
+        const bulking3a = bulkUpdateIssues(withDb(server.deps, { pids: bulk3aPids }), me, {
+          issueIds: [t3a.id, t3b.id],
+          priority: "urgent",
+          dueDate: "2026-12-01",
+        }).finally(() => {
+          bulk3aDone = true;
+        });
+        pending3a.push(bulking3a);
+        await waitForLockOrDone(admin, bulk3aPids, () => bulk3aDone, "non-column bulkUpdateIssues");
+        release3a.open();
+
+        const [remaining3a, bulkRes3a] = await Promise.all([deleting3a, bulking3a]);
+        expect(bulkRes3a.updatedIds.sort()).toEqual([t3a.id, t3b.id].sort());
+        expect(remaining3a.some((s) => s.id === extra3a.id)).toBe(false);
+        const finalRows3a = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.projectId, p3.id)));
+        expect(finalRows3a).toHaveLength(2);
+        for (const r of finalRows3a) {
+          expect(r.columnId).toBe(defaultTodo3.id);
+          expect(r.priority).toBe("urgent");
+          expect(r.dueDate).toBe("2026-12-01");
+        }
+      } finally {
+        release3a.open();
+        await Promise.allSettled(pending3a);
+      }
+
+      // Reverse order (3b): non-column bulk holds `issues asc id FOR NO KEY UPDATE` first,
+      // `deleteProjectStatus` waits on the same ordered issue lock and remaps cleanly afterward.
+      const { status: extra3b } = await createProjectStatus(server.deps, me, p3.id, {
+        name: "Queue B",
+        stage: "todo",
+      });
+      await bulkUpdateIssues(server.deps, me, { issueIds: [t3a.id, t3b.id], columnId: extra3b.id });
+      await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow3a));
+      await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh3a));
+
+      const held3b = gate();
+      const release3b = gate();
+      const pending3b: Promise<unknown>[] = [];
+      try {
+        const bulking3b = bulkUpdateIssues(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                held3b.open();
+                await release3b.opened;
+              },
+            },
+          }),
+          me,
+          { issueIds: [t3a.id, t3b.id], priority: "low" },
+        );
+        pending3b.push(bulking3b);
+        await held3b.opened;
+
+        const del3bPids = new Set<number>();
+        let del3bDone = false;
+        const deleting3b = deleteProjectStatus(
+          withDb(server.deps, { pids: del3bPids }),
+          me,
+          p3.id,
+          extra3b.id,
+          defaultTodo3.id,
+        ).finally(() => {
+          del3bDone = true;
+        });
+        pending3b.push(deleting3b);
+        await waitForLockOrDone(admin, del3bPids, () => del3bDone, "deleteProjectStatus vs non-column bulk");
+        release3b.open();
+
+        const [bulkRes3b, remaining3b] = await Promise.all([bulking3b, deleting3b]);
+        expect(bulkRes3b.updatedIds.sort()).toEqual([t3a.id, t3b.id].sort());
+        expect(remaining3b.some((s) => s.id === extra3b.id)).toBe(false);
+        const liveColIds3b = new Set(remaining3b.map((s) => s.id));
+        const finalRows3b = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.projectId, p3.id)));
+        expect(finalRows3b).toHaveLength(2);
+        for (const r of finalRows3b) {
+          expect(r.columnId).toBe(defaultTodo3.id);
+          expect(r.priority).toBe("low");
+          expect(liveColIds3b.has(r.columnId)).toBe(true);
+        }
+      } finally {
+        release3b.open();
+        await Promise.allSettled(pending3b);
+      }
     });
   }, 60_000);
 });

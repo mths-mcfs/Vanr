@@ -266,7 +266,14 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listMyIssueSessions"),
     ],
   },
-  "issue_column.list_updated": { keys: (_p, ctx) => [ws(ctx)("listIssueColumns")] },
+  "issue_column.list_updated": {
+    keys: (_p, ctx) => [
+      ws(ctx)("listIssueColumns"),
+      ws(ctx)("listIssues"),
+      ws(ctx)("getMyWork"),
+      ws(ctx)("getCalendar"),
+    ],
+  },
   "project.updated": {
     keys: (p, ctx) => [
       ws(ctx)("listProjects"),

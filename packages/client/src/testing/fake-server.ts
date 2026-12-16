@@ -115,6 +115,43 @@ function localDateOf(at: Date, tz: string): string {
   }
 }
 
+function validateTemplatePayload(kind: T.WorkTemplateKind, payload: T.WorkTemplatePayload): void {
+  if (kind === "task") {
+    if (!payload.task) {
+      throw new Fail(400, "bad_request", "A task template requires a task definition");
+    }
+    if (payload.tasks !== undefined || payload.statuses !== undefined) {
+      throw new Fail(400, "bad_request", "A task template cannot define project tasks or statuses");
+    }
+    return;
+  }
+  if (payload.task !== undefined) {
+    throw new Fail(400, "bad_request", "A project template uses tasks instead of task");
+  }
+  if (payload.statuses && payload.statuses.length > 0) {
+    const covered = new Set(payload.statuses.map((st) => st.stage));
+    const missing = PROJECT_STAGES.filter((st) => !covered.has(st));
+    if (missing.length > 0) {
+      throw new Fail(
+        400,
+        "bad_request",
+        `Custom project statuses must include at least one status per stage (missing: ${missing.join(", ")})`,
+      );
+    }
+  }
+}
+
+function resolveProjectTemplateStatuses(
+  statuses?: T.WorkTemplatePayload["statuses"],
+): readonly { name: string; stage: T.IssueStage; color?: T.ProjectTone | null }[] {
+  if (!statuses || statuses.length === 0) return DEFAULT_PROJECT_STATUSES;
+  const covered = new Set(statuses.map((st) => st.stage));
+  const missing = DEFAULT_PROJECT_STATUSES.filter((def) => !covered.has(def.stage));
+  return [...statuses, ...missing].sort(
+    (a, b) => PROJECT_STAGES.indexOf(a.stage) - PROJECT_STAGES.indexOf(b.stage),
+  );
+}
+
 function isIsoDate(value: string): boolean {
   if (!ISO_DATE_RE.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
@@ -1621,8 +1658,21 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         );
         nextBoardPosition = inDest.length > 0 ? Math.min(...inDest.map((x) => x.boardPosition)) - 1024 : 0;
       }
-      const at = now().toISOString();
+      const targetCol = targetCols.find((c) => c.id === nextColumnId);
       const nextStage = stageOf(issue.workspaceId, nextColumnId);
+      const nextArchived =
+        input.archived === undefined ? (issue.archivedAt ?? null) !== null : input.archived;
+      const columnAgent =
+        askedDelegate === undefined &&
+        !nextArchived &&
+        !targetForbidsAgent &&
+        nextColumnId !== prevColumnId &&
+        targetCol?.agentId &&
+        nextStage !== "done" &&
+        nextStage !== "canceled"
+          ? ({ type: "agent", id: targetCol.agentId } as const)
+          : undefined;
+      const at = now().toISOString();
       if (input.title !== undefined) issue.title = input.title.trim();
       if (input.description !== undefined) issue.description = input.description;
       issue.projectId = nextProjectId;
@@ -1644,6 +1694,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       }
       if (askedDelegate !== undefined) {
         issue.delegate = askedDelegate;
+      } else if (columnAgent !== undefined) {
+        issue.delegate = columnAgent;
+        if (issue.assignee === null && input.assignee === undefined) {
+          issue.assignee = { type: "person", id: m.userId };
+        }
       } else if (targetForbidsAgent) {
         issue.delegate = null;
       }
@@ -1989,6 +2044,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         nextStartDate: string | null;
         nextDueDate: string | null;
         nextLabels?: string[];
+        autoAgentId: string | null;
         clearDelegate: boolean;
       }[] = [];
 
@@ -2059,16 +2115,31 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           nextProjectId !== null
             ? state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === nextProjectId)
             : undefined;
-        const clearDelegate = projectChanged && targetProj !== undefined && !projectAllowsAgent(targetProj);
+        const targetAllowsAgents = targetProj === undefined || projectAllowsAgent(targetProj);
+        const targetCol = targetCols.find((c) => c.id === nextColumnId);
+        const nextStage = stageOf(m.workspaceId, nextColumnId);
+        const nextArchived =
+          input.archived === undefined ? (issue.archivedAt ?? null) !== null : input.archived;
+        const autoAgentId =
+          !nextArchived &&
+          targetAllowsAgents &&
+          nextColumnId !== issue.columnId &&
+          targetCol?.agentId &&
+          nextStage !== "done" &&
+          nextStage !== "canceled"
+            ? targetCol.agentId
+            : null;
+        const clearDelegate = projectChanged && !targetAllowsAgents;
         planned.push({
           issue,
           nextProjectId,
           nextColumnId,
-          nextStage: stageOf(m.workspaceId, nextColumnId),
+          nextStage,
           prevStage,
           nextStartDate,
           nextDueDate,
           nextLabels,
+          autoAgentId,
           clearDelegate,
         });
       }
@@ -2098,7 +2169,14 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (input.assigneeId !== undefined) {
           issue.assignee = input.assigneeId === null ? null : { type: "person", id: input.assigneeId };
         }
-        if (item.clearDelegate) issue.delegate = null;
+        if (item.autoAgentId !== null) {
+          issue.delegate = { type: "agent", id: item.autoAgentId };
+          if (issue.assignee === null && input.assigneeId === undefined) {
+            issue.assignee = { type: "person", id: m.userId };
+          }
+        } else if (item.clearDelegate) {
+          issue.delegate = null;
+        }
         issue.startDate = item.nextStartDate;
         issue.dueDate = item.nextDueDate;
         if (item.nextLabels !== undefined) issue.labels = item.nextLabels;
@@ -2159,15 +2237,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       const name = input.name.trim();
       if (!name || name.length > 120) throw new Fail(400, "invalid_request", "A template needs a name");
       const payload = input.payload as T.WorkTemplatePayload;
-      if (input.kind === "task" && !payload.task) {
-        throw new Fail(400, "bad_request", "A task template requires a task definition");
-      }
-      if (input.kind === "task" && (payload.tasks !== undefined || payload.statuses !== undefined)) {
-        throw new Fail(400, "bad_request", "A task template cannot define project tasks or statuses");
-      }
-      if (input.kind === "project" && payload.task !== undefined) {
-        throw new Fail(400, "bad_request", "A project template uses tasks instead of task");
-      }
+      validateTemplatePayload(input.kind, payload);
       const projectId = input.projectId ?? null;
       if (projectId !== null) requireProjectAction(m, projectId, "edit_task");
       const at = now().toISOString();
@@ -2211,25 +2281,23 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         }),
         req.body,
       );
+      // Validate the entire patch before mutating the stored template (S9).
+      let nextName: string | undefined;
       if (input.name !== undefined) {
-        const name = input.name.trim();
-        if (!name || name.length > 120) throw new Fail(400, "invalid_request", "A template needs a name");
-        tpl.name = name;
+        const trimmed = input.name.trim();
+        if (!trimmed || trimmed.length > 120)
+          throw new Fail(400, "invalid_request", "A template needs a name");
+        nextName = trimmed;
       }
-      if (input.description !== undefined) tpl.description = input.description;
+      let nextPayload: T.WorkTemplatePayload | undefined;
       if (input.payload !== undefined) {
         const payload = input.payload as T.WorkTemplatePayload;
-        if (tpl.kind === "task" && !payload.task) {
-          throw new Fail(400, "bad_request", "A task template requires a task definition");
-        }
-        if (tpl.kind === "task" && (payload.tasks !== undefined || payload.statuses !== undefined)) {
-          throw new Fail(400, "bad_request", "A task template cannot define project tasks or statuses");
-        }
-        if (tpl.kind === "project" && payload.task !== undefined) {
-          throw new Fail(400, "bad_request", "A project template uses tasks instead of task");
-        }
-        tpl.payload = payload;
+        validateTemplatePayload(tpl.kind, payload);
+        nextPayload = payload;
       }
+      if (nextName !== undefined) tpl.name = nextName;
+      if (input.description !== undefined) tpl.description = input.description;
+      if (nextPayload !== undefined) tpl.payload = nextPayload;
       tpl.updatedAt = now().toISOString();
       const { workspaceId: _w, ...template } = tpl;
       return { template };
@@ -2431,12 +2499,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
             createdAt: at,
           });
         }
-        const rawStatuses =
-          tpl.payload.statuses && tpl.payload.statuses.length > 0
-            ? [...tpl.payload.statuses].sort(
-                (a, b) => PROJECT_STAGES.indexOf(a.stage) - PROJECT_STAGES.indexOf(b.stage),
-              )
-            : DEFAULT_PROJECT_STATUSES;
+        const rawStatuses = resolveProjectTemplateStatuses(tpl.payload.statuses);
         const statuses = rawStatuses.map((st, position) => ({
           id: newId("col_"),
           workspaceId: m.workspaceId,
@@ -2620,6 +2683,48 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       }
       state.issueViews = state.issueViews.filter((v) => v !== view);
       return null;
+    },
+    getCalendar: (req) => {
+      const m = membership(req.params.workspaceId);
+      const rawFrom = req.query.get("from");
+      const rawTo = req.query.get("to");
+      if (!rawFrom || !rawTo) throw new Fail(400, "invalid_request", "Provide from and to query parameters");
+      const fromTs = Date.parse(rawFrom);
+      const toTs = Date.parse(rawTo);
+      if (Number.isNaN(fromTs) || Number.isNaN(toTs)) {
+        throw new Fail(400, "invalid_request", "Invalid calendar date range");
+      }
+      const fromDate = rawFrom.slice(0, 10);
+      const toDate = rawTo.slice(0, 10);
+      const dueItems: T.CalendarDueItem[] = state.issues
+        .filter((issue) => {
+          if (!seesIssue(m, issue)) return false;
+          if ((issue.archivedAt ?? null) !== null) return false;
+          const stage = stageOf(issue.workspaceId, issue.columnId);
+          if (stage === "done" || stage === "canceled") return false;
+          if (issue.dueDate === null) return false;
+          return issue.dueDate >= fromDate && (issue.startDate ?? issue.dueDate) <= toDate;
+        })
+        .map((issue) => ({
+          issueId: issue.id,
+          number: issue.number,
+          title: issue.title,
+          date: issue.dueDate ?? "",
+          startDate: issue.startDate ?? null,
+          projectId: issue.projectId ?? null,
+          priority: issue.priority,
+          assignee: issue.assignee,
+          delegate: issue.delegate,
+        }));
+      return {
+        events: [],
+        proposals: [],
+        routines: [],
+        eventRoutines: [],
+        dueItems,
+        sessions: [],
+        busy: [],
+      } satisfies T.CalendarRange;
     },
   };
 

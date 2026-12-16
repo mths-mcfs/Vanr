@@ -389,7 +389,7 @@ export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: L
 }
 
 /** A session no run took ends in error (interrupted): nothing will serve its request. */
-async function endUntaken(deps: AppDeps, row: SessionRow) {
+export async function endUntaken(deps: AppDeps, row: SessionRow) {
   const at = deps.now();
   const ended = await deps.db
     .update(issueSessions)

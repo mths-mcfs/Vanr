@@ -14,6 +14,8 @@
 import {
   type ActorRef,
   can,
+  type IssueStage,
+  type ProjectTone,
   type ProjectVisibility,
   type WorkTemplate,
   type WorkTemplateApplyInput,
@@ -29,14 +31,14 @@ import { and, asc, eq, isNull, max, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "./http";
 import {
-  columnsForBoard,
-  columnsOf,
+  columnsForBoardTx,
   createIssueTx,
   lockBoard,
   lockColumns,
   lockParents,
   lockProjectsShare,
   ProjectLockRetryError,
+  readColumnsForBoard,
   STAGES,
 } from "./issues";
 import { createChecklistItemTx, createChecklistTx } from "./project-extras";
@@ -65,6 +67,20 @@ export function toWorkTemplate(row: TemplateRow): WorkTemplate {
   };
 }
 
+/**
+ * Resolves the status rows to seed for a project template, preserving custom statuses in stage order and
+ * defensively filling any stage protected by `projects.ts` (`todo`, `in_progress`, `reviewing`, `done`,
+ * `canceled`) from `DEFAULT_PROJECT_STATUSES` (S6).
+ */
+export function resolveProjectTemplateStatuses(
+  statuses?: WorkTemplatePayload["statuses"],
+): readonly { name: string; stage: IssueStage; color?: ProjectTone | null }[] {
+  if (!statuses || statuses.length === 0) return DEFAULT_PROJECT_STATUSES;
+  const covered = new Set(statuses.map((s) => s.stage));
+  const missing = DEFAULT_PROJECT_STATUSES.filter((def) => !covered.has(def.stage));
+  return [...statuses, ...missing].sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage));
+}
+
 export function validateTemplatePayload(kind: WorkTemplateKind, payload: WorkTemplatePayload): void {
   if (kind === "task") {
     if (!payload.task) {
@@ -87,6 +103,15 @@ export function validateTemplatePayload(kind: WorkTemplateKind, payload: WorkTem
   }
   if (payload.task !== undefined) {
     throw badRequest("A project template uses tasks instead of task");
+  }
+  if (payload.statuses && payload.statuses.length > 0) {
+    const covered = new Set(payload.statuses.map((s) => s.stage));
+    const missingStages = STAGES.filter((stage) => !covered.has(stage));
+    if (missingStages.length > 0) {
+      throw badRequest(
+        `Custom project statuses must include at least one status per stage (missing: ${missingStages.join(", ")})`,
+      );
+    }
   }
   const tasks = payload.tasks ?? [];
   if (tasks.length > MAX_TEMPLATE_TASKS) {
@@ -275,9 +300,6 @@ export async function applyWorkTemplate(
 
     const probedDestProjectId =
       probe.kind === "task" ? (input.projectId !== undefined ? input.projectId : probe.projectId) : null;
-    if (probe.kind === "task" && probedDestProjectId === null) {
-      await columnsOf(deps.db, me.workspaceId);
-    }
 
     const lockProjectIds = [
       ...new Set([
@@ -364,10 +386,7 @@ export async function applyWorkTemplate(
             });
           }
 
-          const templateStatuses =
-            tpl.payload.statuses && tpl.payload.statuses.length > 0
-              ? [...tpl.payload.statuses].sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage))
-              : DEFAULT_PROJECT_STATUSES;
+          const templateStatuses = resolveProjectTemplateStatuses(tpl.payload.statuses);
           const statusRows = (
             await tx
               .insert(boardColumns)
@@ -489,12 +508,22 @@ export async function applyWorkTemplate(
           await requireProjectAccess(txDb, me, destProjectId, "create_task");
         }
 
+        const rootTitle = input.name?.trim() || taskDef.title;
+        if (!rootTitle || rootTitle.length > 300) {
+          throw badRequest("Task title must be 1 to 300 characters");
+        }
+
         const hasSubtasks = (taskDef.subtasks?.length ?? 0) > 0;
         await lockBoard(tx, me.workspaceId);
         await lockColumns(tx, me.workspaceId);
         if (hasSubtasks) await lockParents(tx, me.workspaceId);
 
-        const cols = await columnsForBoard(tx, me.workspaceId, destProjectId);
+        // Read strictly without seeding when an explicit columnId was requested; otherwise seed workspace
+        // default columns inside `tx` under `lockColumns` after all ACL and input validations pass (S2).
+        const cols =
+          input.columnId !== undefined && input.columnId !== null
+            ? await readColumnsForBoard(tx, me.workspaceId, destProjectId)
+            : await columnsForBoardTx(tx, me.workspaceId, destProjectId);
         const defaultCol = cols.find((c) => c.stage === "todo") ?? cols[0];
         let targetCol = defaultCol;
         if (input.columnId !== undefined && input.columnId !== null) {
@@ -505,11 +534,6 @@ export async function applyWorkTemplate(
           targetCol = cols.find((c) => c.name.trim().toLowerCase() === needle) ?? defaultCol;
         }
         if (!targetCol) throw notFound("Column not found");
-
-        const rootTitle = input.name?.trim() || taskDef.title;
-        if (!rootTitle || rootTitle.length > 300) {
-          throw badRequest("Task title must be 1 to 300 characters");
-        }
 
         const afterCommits: (() => Promise<void>)[] = [];
         const rootCreated = await createIssueTx(

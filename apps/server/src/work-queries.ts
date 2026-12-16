@@ -21,20 +21,20 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentInWorkspace } from "./agents";
 import { localDate, timezoneOf } from "./calendar";
+import { type ChannelRow, channelInWorkspace, openDmTx } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { badRequest, conflict, HttpError, notFound } from "./http";
 import {
   deliverSession,
+  endUntaken,
   type Locked,
   openLocked,
-  planSession,
   requireInScope,
   type SessionPlan,
 } from "./issue-sessions";
 import {
   assertParentScope,
   ColumnAgentChangedError,
-  columnsForBoard,
   type IssueChange,
   type IssueRow,
   lockBoard,
@@ -43,9 +43,11 @@ import {
   lockProjectsShare,
   ProjectLockRetryError,
   peopleOf,
+  readColumnsForBoard,
   toIssues,
   updateIssueTx,
 } from "./issues";
+import { log } from "./logger";
 import { requireCanTalk } from "./runners/plans";
 import {
   assertTaskAccess,
@@ -144,8 +146,9 @@ export async function getMyWork(
 }
 
 interface PlannedBulkSession {
-  agentId: string;
-  plan: SessionPlan;
+  agent: Awaited<ReturnType<typeof agentInWorkspace>>;
+  keepOpen: boolean;
+  probedIssue: IssueRow;
 }
 
 export async function bulkUpdateIssues(
@@ -203,12 +206,13 @@ export async function bulkUpdateIssues(
 
     const plannedByIssue = new Map<string, PlannedBulkSession>();
     if (touchesColumns) {
-      const colsCache = new Map<string, Awaited<ReturnType<typeof columnsForBoard>>>();
+      const colsCache = new Map<string, Awaited<ReturnType<typeof readColumnsForBoard>>>();
       const getCols = async (projectId: string | null) => {
         const key = projectId ?? "__workspace__";
         const cached = colsCache.get(key);
         if (cached) return cached;
-        const loaded = await columnsForBoard(deps.db, me.workspaceId, projectId);
+        // Strictly read-only: never lazily seed workspace default columns during pre-tx probing (S2).
+        const loaded = await readColumnsForBoard(deps.db, me.workspaceId, projectId);
         colsCache.set(key, loaded);
         return loaded;
       };
@@ -216,7 +220,6 @@ export async function bulkUpdateIssues(
       const pendingPlans: {
         row: IssueRow;
         targetProjectId: string | null;
-        targetColId: string;
         agentId: string;
         keepOpen: boolean;
       }[] = [];
@@ -250,6 +253,16 @@ export async function bulkUpdateIssues(
           throw new HttpError(400, "issue.date_range", "Start date must be on or before due date");
         }
         const targetCols = await getCols(targetProjectId);
+        // Moving to an uninitialized workspace board without an explicit columnId will seed the 5 default
+        // columns (all with agentId: null) inside the transaction under `lockColumns` (S2).
+        if (
+          input.columnId === undefined &&
+          projectChanged &&
+          targetProjectId === null &&
+          targetCols.length === 0
+        ) {
+          continue;
+        }
         let targetCol = input.columnId ? targetCols.find((c) => c.id === input.columnId) : undefined;
         if (input.columnId === undefined) {
           if (projectChanged) {
@@ -283,7 +296,6 @@ export async function bulkUpdateIssues(
           pendingPlans.push({
             row,
             targetProjectId,
-            targetColId: targetCol.id,
             agentId: targetCol.agentId,
             keepOpen: currentDelegate?.id === targetCol.agentId,
           });
@@ -310,22 +322,12 @@ export async function bulkUpdateIssues(
             me.userId,
             agent.id,
           );
-        }
-        for (const item of pendingPlans) {
-          const agent = agentCache.get(item.agentId);
-          if (!agent) throw notFound("Agent not found");
-          const plan = await planSession(
-            deps,
-            {
-              issue: { ...item.row, projectId: item.targetProjectId },
-              agent,
-              trigger: "column",
-              by: me,
-              keepOpen: item.keepOpen,
-            },
-            item.targetColId,
-          );
-          plannedByIssue.set(item.row.id, { agentId: agent.id, plan });
+          // Pre-tx planning stays strictly read-only: DM creation happens inside the batch transaction (S1).
+          plannedByIssue.set(item.row.id, {
+            agent,
+            keepOpen: item.keepOpen,
+            probedIssue: { ...item.row, projectId: item.targetProjectId },
+          });
         }
       }
     }
@@ -375,6 +377,7 @@ export async function bulkUpdateIssues(
 
         const afterCommits: (() => Promise<void>)[] = [];
         const openedSessions: { plan: SessionPlan; locked: Locked }[] = [];
+        const dmChannels = new Map<string, ChannelRow>();
 
         for (const current of lockedRows) {
           const planned = plannedByIssue.get(current.id);
@@ -392,7 +395,7 @@ export async function bulkUpdateIssues(
             change.labels = mergeBulkLabels(current.labels, input.labelsAdd, input.labelsRemove);
           }
           if (planned) {
-            change.delegate = { type: "agent", id: planned.agentId };
+            change.delegate = { type: "agent", id: planned.agent.id };
             if (!peopleOf(current).assignee && change.assignee === undefined) {
               change.assignee = by;
             }
@@ -404,18 +407,37 @@ export async function bulkUpdateIssues(
             boardLocked: touchesColumns,
             columnsLocked: touchesColumns,
             parentsLocked: touchesParents,
-            ...(touchesColumns ? { expectedColumnAgentId: planned?.agentId ?? null } : {}),
+            ...(touchesColumns ? { expectedColumnAgentId: planned?.agent.id ?? null } : {}),
             ...(planned
               ? {
                   within: async (innerTx, saved, before) => {
-                    const locked = await openLocked(
-                      innerTx as unknown as Db,
-                      deps,
-                      planned.plan,
-                      saved,
-                      before,
-                    );
-                    openedSessions.push({ plan: planned.plan, locked });
+                    // Create or look up the DM inside the batch transaction so any rollback leaves zero
+                    // orphaned channels or memberships behind (S1).
+                    let channel = dmChannels.get(planned.agent.id);
+                    if (!channel) {
+                      const dmId = await openDmTx(innerTx, {
+                        workspaceId: me.workspaceId,
+                        userId: me.userId,
+                        other: { type: "agent", id: planned.agent.id },
+                      });
+                      const found = await channelInWorkspace(innerTx, me.workspaceId, dmId);
+                      if (!found) throw notFound("Channel not found");
+                      channel = found;
+                      dmChannels.set(planned.agent.id, channel);
+                    }
+                    const plan: SessionPlan = {
+                      input: {
+                        issue: planned.probedIssue,
+                        agent: planned.agent,
+                        trigger: "column",
+                        by: me,
+                        keepOpen: planned.keepOpen,
+                      },
+                      channel,
+                      channelId: channel.id,
+                    };
+                    const locked = await openLocked(innerTx as unknown as Db, deps, plan, saved, before);
+                    openedSessions.push({ plan, locked });
                   },
                 }
               : {}),
@@ -426,11 +448,34 @@ export async function bulkUpdateIssues(
         return { afterCommits, openedSessions };
       });
 
+      // The batch transaction already committed: isolate each post-commit effect and session delivery so
+      // a transient failure on one item cannot abort sibling deliveries or turn a committed batch into 500 (S4).
       for (const fn of committed.afterCommits) {
-        await fn();
+        try {
+          await fn();
+        } catch (err) {
+          log.error("issue.bulk_after_commit_failed", { workspaceId: me.workspaceId, err });
+        }
       }
       for (const { plan, locked } of committed.openedSessions) {
-        await deliverSession(deps, plan, locked);
+        try {
+          await deliverSession(deps, plan, locked);
+        } catch (err) {
+          log.error("issue.bulk_session_delivery_failed", {
+            workspaceId: me.workspaceId,
+            issueId: locked.saved.id,
+            sessionId: locked.opened.id,
+            err,
+          });
+          await endUntaken(deps, locked.opened).catch((endErr) =>
+            log.error("issue.bulk_session_end_failed", {
+              workspaceId: me.workspaceId,
+              issueId: locked.saved.id,
+              sessionId: locked.opened.id,
+              err: endErr,
+            }),
+          );
+        }
       }
       return { updatedIds: uniqueIds };
     } catch (err) {

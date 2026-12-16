@@ -117,6 +117,51 @@ export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<Colum
   return list();
 }
 
+/** Strictly read-only lookup of a board's columns (never lazily seeds workspace default columns). */
+export async function readColumnsForBoard(
+  db: Db | Tx,
+  workspaceId: string,
+  projectId: string | null,
+): Promise<ColumnRow[]> {
+  return db
+    .select()
+    .from(boardColumns)
+    .where(
+      and(
+        eq(boardColumns.workspaceId, workspaceId),
+        projectId === null ? isNull(boardColumns.projectId) : eq(boardColumns.projectId, projectId),
+      ),
+    )
+    .orderBy(asc(boardColumns.position));
+}
+
+/**
+ * Columns for one board inside an active transaction that already holds `lockColumns(tx, workspaceId)`:
+ * seeds workspace default columns inside `tx` itself so any rollback leaves zero columns behind (S2).
+ */
+export async function columnsForBoardTx(
+  tx: Tx,
+  workspaceId: string,
+  projectId: string | null,
+): Promise<ColumnRow[]> {
+  const existing = await readColumnsForBoard(tx, workspaceId, projectId);
+  if (projectId !== null || existing.length > 0) return existing;
+  const seeded = await tx
+    .insert(boardColumns)
+    .values(
+      STAGES.map((stage, position) => ({
+        id: newId("col"),
+        workspaceId,
+        projectId: null,
+        name: "",
+        stage,
+        position,
+      })),
+    )
+    .returning();
+  return seeded.sort((a, b) => a.position - b.position);
+}
+
 /** Columns belonging to one board: workspace default columns when `projectId` is null, else that project's. */
 export async function columnsForBoard(
   db: Db | Tx,
@@ -124,11 +169,7 @@ export async function columnsForBoard(
   projectId: string | null,
 ): Promise<ColumnRow[]> {
   if (!projectId) return columnsOf(db, workspaceId);
-  return db
-    .select()
-    .from(boardColumns)
-    .where(and(eq(boardColumns.workspaceId, workspaceId), eq(boardColumns.projectId, projectId)))
-    .orderBy(asc(boardColumns.position));
+  return readColumnsForBoard(db, workspaceId, projectId);
 }
 
 /** Renumbers the positions and keeps the columns grouped in the order of the stages. */
@@ -380,7 +421,7 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
   if (rows.length === 0) return [];
   const { db } = deps;
   const { workspaceId } = viewer;
-  const cols = new Map((await columnsOf(db, workspaceId)).map((c) => [c.id, c]));
+  const cols = new Map((await readColumnsForBoard(db, workspaceId, null)).map((c) => [c.id, c]));
   const ids = rows.map((r) => r.id);
   const seen = and(eq(issues.workspaceId, workspaceId), visibleIssuesSql(viewer));
   const brief = { id: issues.id, number: issues.number, title: issues.title, columnId: issues.columnId };
@@ -1202,7 +1243,9 @@ export async function createIssueTx(
     await checkDelegatedSector(tx, input.workspaceId, input.delegatedSectorId, viewer);
   }
 
-  const cols = await columnsForBoard(tx, input.workspaceId, projectId);
+  const cols = input.columnId
+    ? await readColumnsForBoard(tx, input.workspaceId, projectId)
+    : await columnsForBoardTx(tx, input.workspaceId, projectId);
   const column = input.columnId
     ? cols.find((c) => c.id === input.columnId)
     : (cols.find((c) => c.stage === "todo") ?? cols[0]);
@@ -1733,7 +1776,7 @@ export async function updateIssueTx(
     if (!found) throw notFound("Column not found");
     toCol = found;
   } else if (projectChanged) {
-    const targetCols = await columnsForBoard(tx, current.workspaceId, nextProjectId);
+    const targetCols = await columnsForBoardTx(tx, current.workspaceId, nextProjectId);
     toCol =
       targetCols.find((c) => c.stage === (fromCol?.stage ?? "todo")) ??
       targetCols.find((c) => c.stage === "todo") ??
