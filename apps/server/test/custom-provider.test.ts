@@ -6,6 +6,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
+import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import { and, desc, eq } from "drizzle-orm";
 import { guardedCustomFetch } from "../src/models";
 import { computeHistoryBudget } from "../src/runtime/compaction";
@@ -32,7 +33,8 @@ interface RecordedRequest {
 }
 
 const sent: RecordedRequest[] = [];
-let responders: (() => Response)[] = [];
+// biome-ignore lint/suspicious/noExplicitAny: mock OpenAI gateway inspects parsed request payload
+let responders: ((body?: any) => Response | Promise<Response>)[] = [];
 
 const sse = (events: unknown[]) =>
   new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
@@ -93,12 +95,9 @@ beforeAll(async () => {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
-      sent.push({
-        path: url.pathname,
-        authorization: req.headers.get("authorization"),
-        body: await req.json(),
-      });
-      return responders.shift()?.() ?? sse(completionsText("OK"));
+      const body = await req.json();
+      sent.push({ path: url.pathname, authorization: req.headers.get("authorization"), body });
+      return (await responders.shift()?.(body)) ?? sse(completionsText("OK"));
     },
   });
   selfhostServer = await startTestServer({
@@ -812,6 +811,59 @@ describe("custom OpenAI-compatible provider", () => {
       responders = [() => sse(completionsText("OK without advisor"))];
       const haikuRun = await wsA.post("@principal check stale advisor");
       expect([haikuRun?.status, haikuRun?.errorCode]).toEqual(["done", null]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "fits tools and max_tokens within contextWindow for long prompts on 8192 and short prompts on 1024",
+    async () => {
+      const { client, workspaceId, post, configurePrincipal } = await setupWorkspace(
+        selfhostServer,
+        "Window",
+      );
+      const cred = await client.createCredential({
+        workspaceId,
+        body: {
+          label: "Strict Gateway",
+          provider: "custom",
+          baseUrl: `${ollamaApi.url.origin}/v1`,
+          customModels: [
+            { id: "small-8k", contextWindow: 8192 },
+            { id: "tiny-1k", contextWindow: 1024 },
+          ],
+        },
+      });
+      // biome-ignore lint/suspicious/noExplicitAny: inspects OpenAI wire body to enforce contextWindow
+      const strictGateway = (limit: number) => async (body: any) => {
+        const text = (body.messages ?? [])
+          .map((m: { content?: unknown }) =>
+            typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
+          )
+          .join("\n");
+        const promptTok = await estimateTokens(text);
+        const toolTok = body.tools?.length ? await estimateTokens(JSON.stringify(body.tools)) : 0;
+        if (promptTok + toolTok + (body.max_tokens ?? 0) > limit) {
+          return Response.json({ error: { message: `exceeded ${limit}` } }, { status: 400 });
+        }
+        return sse(completionsText("OK", promptTok + toolTok, 20));
+      };
+
+      await configurePrincipal({ model: "tiny-1k", credentialId: cred.id });
+      sent.length = 0;
+      responders = [strictGateway(1024)];
+      const tinyRun = await post("@principal What is two plus two?");
+      expect([tinyRun?.status, tinyRun?.errorCode]).toEqual(["done", null]);
+      expect(sent[0]?.body.max_tokens).toBeGreaterThanOrEqual(16);
+      expect(sent[0]?.body.max_tokens).toBeLessThanOrEqual(512);
+
+      await configurePrincipal({ model: "small-8k", credentialId: cred.id });
+      responders = [strictGateway(8192)];
+      const longRun = await post(
+        `@principal Summarize this report. ${"This is a sample sentence. ".repeat(700)}`,
+      );
+      expect([longRun?.status, longRun?.errorCode]).toEqual(["done", null]);
+      expect(sent.at(-1)?.body.max_tokens).toBeGreaterThanOrEqual(512);
     },
     SERVER_TEST_MS,
   );

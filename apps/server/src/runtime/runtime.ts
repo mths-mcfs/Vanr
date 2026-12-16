@@ -228,31 +228,36 @@ const MAX_TOKENS = 16_000;
 const turnMaxTokensFor = (w: number) =>
   w <= MAX_TOKENS * 2 ? Math.min(MAX_TOKENS, Math.max(512, Math.floor(w * 0.25))) : MAX_TOKENS;
 
-async function fitToolsToWindow(
+const openAiTool = (s: ToolSpec) => ({
+  type: "function",
+  function: { name: s.name, description: s.description, parameters: s.inputSchema },
+});
+
+async function fitSpecsToBudget(
   specs: readonly ToolSpec[],
-  windowTokens: number,
-  maxOutputTokens: number,
-  system: string,
+  budget: number,
   pinned: readonly string[],
-): Promise<ToolSpec[]> {
-  if (!specs.length) return [];
-  const usable = Math.floor(windowTokens * 0.85);
-  const minHistory = Math.min(2048, Math.max(512, Math.floor(usable * 0.25)));
-  const budget = Math.max(0, usable - maxOutputTokens - (await estimateTokens(system)) - minHistory);
-  if (!budget) return [];
-  if ((await estimateTokens(JSON.stringify(specs))) <= budget) return [...specs];
+): Promise<{ specs: ToolSpec[]; tokens: number }> {
+  if (!specs.length || budget <= 0) return { specs: [], tokens: 0 };
+  const allTokens = await estimateTokens(JSON.stringify(specs.map(openAiTool)));
+  if (allTokens <= budget) return { specs: [...specs], tokens: allTokens };
   const rank = new Map(pinned.map((name, i) => [name, i]));
   const ordered = [...specs].sort((a, b) => (rank.get(a.name) ?? Infinity) - (rank.get(b.name) ?? Infinity));
   const kept: ToolSpec[] = [];
   for (let used = 2, i = 0; i < ordered.length; i++) {
     const spec = ordered[i] as ToolSpec;
-    const cost = (await estimateTokens(JSON.stringify(spec))) + 1;
+    const cost = (await estimateTokens(JSON.stringify(openAiTool(spec)))) + 1;
     if (used + cost <= budget) {
       kept.push(spec);
       used += cost;
     }
   }
-  return kept;
+  let tokens = kept.length ? await estimateTokens(JSON.stringify(kept.map(openAiTool))) : 0;
+  while (kept.length && tokens > budget) {
+    kept.pop();
+    tokens = kept.length ? await estimateTokens(JSON.stringify(kept.map(openAiTool))) : 0;
+  }
+  return { specs: kept, tokens };
 }
 const HEARTBEAT_MS = 15_000;
 /** The server gives up on a one-shot completion (`complete`, `completeForSector`) after 15 min. */
@@ -3183,17 +3188,24 @@ export class AgentRuntime implements RuntimePort {
       const pinned = await pinnedTools(db, live.agent.id, this.deps.now(), {
         isPrimary: live.agent.isPrimary,
       });
+      const systemTokens = await estimateTokens(system);
       const budgetTurn = async (p: ModelProvider | null) => {
         const w = p?.contextWindowOf?.(live.agent.model) ?? contextWindowOf(live.agent.model);
         const turnMaxTokens = turnMaxTokensFor(w);
         const useClaude = p?.kind === "anthropic" || p?.kind === "fake";
+        const usable = Math.floor(w * 0.85);
+        const toolBudget = Math.max(
+          0,
+          usable - turnMaxTokens - systemTokens - Math.min(2048, Math.max(512, Math.floor(usable * 0.25))),
+        );
         const turnSpecs =
           useClaude && this.deps.config.toolSearch === "auto"
             ? await withLoading(baseSpecs, pinned)
             : p?.kind === "custom"
-              ? await fitToolsToWindow(baseSpecs, w, turnMaxTokens, system, pinned)
+              ? (await fitSpecsToBudget(baseSpecs, toolBudget, pinned)).specs
               : baseSpecs;
         return {
+          effectiveWindow: w,
           turnMaxTokens,
           specs: turnSpecs,
           historyBudget: await computeHistoryBudget({
@@ -3205,7 +3217,7 @@ export class AgentRuntime implements RuntimePort {
           }),
         };
       };
-      let { turnMaxTokens, specs, historyBudget } = await budgetTurn(provider);
+      let { effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurn(provider);
       // Track tool access scopes and requester-scoped provenance observed across this run so subsequent
       // private assistant text turns, tool calls, and pause frames inherit both live tool grants and
       // requester-restricted archive audience even when compacted into a later span without the original tool_result.
@@ -3659,6 +3671,16 @@ export class AgentRuntime implements RuntimePort {
           await persistCompactionArchive(compacted);
         }
         const history = compacted.messages;
+        let callSpecs = specs;
+        let callMaxTokens = turnMaxTokens;
+        if (!remote && provider?.kind === "custom") {
+          const safety = Math.max(16, Math.ceil(effectiveWindow * 0.02));
+          const remaining = effectiveWindow - (systemTokens + compacted.tokensAfter + safety);
+          const desiredOut = Math.min(turnMaxTokens, Math.max(16, remaining));
+          const fitted = await fitSpecsToBudget(specs, Math.max(0, remaining - desiredOut), pinned);
+          callSpecs = fitted.specs;
+          callMaxTokens = Math.min(turnMaxTokens, Math.max(16, remaining - fitted.tokens));
+        }
         this.emit(live, { type: "run.thinking", turn });
         turnText = "";
         typing = false;
@@ -3680,8 +3702,8 @@ export class AgentRuntime implements RuntimePort {
               channelId: live.channel.id,
               scopes: await this.scopesOf(live),
               promptBytes:
-                utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(specs)),
-              maxTokens: turnMaxTokens,
+                utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(callSpecs)),
+              maxTokens: callMaxTokens,
               advisor,
             });
         if (held && !held.ok) {
@@ -3700,8 +3722,8 @@ export class AgentRuntime implements RuntimePort {
             model: live.agent.model,
             system,
             messages: history,
-            tools: specs,
-            maxTokens: turnMaxTokens,
+            tools: callSpecs,
+            maxTokens: callMaxTokens,
             signal: live.controller.signal,
             ...(advisor ? { advisor } : {}),
           })) {
@@ -3729,7 +3751,7 @@ export class AgentRuntime implements RuntimePort {
             provider = await modelProvider();
             testModel = provider.kind === "fake";
             advisor = advisorFor(provider);
-            ({ turnMaxTokens, specs, historyBudget } = await budgetTurn(provider));
+            ({ effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurn(provider));
             turn--;
             continue;
           }
