@@ -10,7 +10,7 @@ import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { pageBySlug, savePage } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
-import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
+import { COLLAB_PATH, MAX_UPDATE, upgradeLegacyDraftMarkdown } from "../src/wiki-collab";
 import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
@@ -921,6 +921,75 @@ describe("the live session without a test in the origin", () => {
     expect(publishedDirtyEq.body).not.toContain("\\==");
     eqDirtyClient.close();
     await unloaded(server);
+  });
+
+  test("rejects same-value wiki_meta rewrites (A6) and preserves v1 escapes in O(N) (A8, A9)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const md = await wikiMarkdown();
+
+    // A6: same-value `schemaVersion = 2` rewrite gets SyncStatus false + 4413, keeping Ana sole author.
+    const metaPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meta lock", body: "Start.\n" });
+    const metaName = `wiki/${workspaceId}/${metaPage.slug}`;
+    const a = connect(server, ana.browser, workspaceId, metaName);
+    const b = connect(server, beto.browser, workspaceId, metaName);
+    await Promise.all([a.synced, b.synced]);
+    await a.edit((cur) => `${cur}\nAna edit.\n`);
+    await until(async () => (await b.md()).includes("Ana edit."));
+    b.doc.getMap(YMETA).set("schemaVersion", 2);
+    await until(() => b.closeCodes.includes(4413));
+    expect(b.syncStatus).toContain(false);
+    b.close();
+    a.close();
+    await unloaded(server);
+    const v2 = await ana.api.wiki.getWikiPage(workspaceId, metaPage.slug);
+    expect(v2.body).toContain("Ana edit.");
+    expect(v2.history[0]).toMatchObject({ note: "session", author: { type: "person", id: ana.user.id } });
+
+    // A8: deleting or inserting paragraphs in a dirty v1 draft never shifts escapes onto neighboring blocks.
+    const at = new Date("2026-10-22T12:00:00Z");
+    const editors = [{ type: "person" as const, id: beto.user.id }];
+    const seedAndOpen = async (title: string, body: string, draftParas: string[]) => {
+      const ydoc = new Y.Doc();
+      for (const text of draftParas) {
+        const p = new Y.XmlElement("paragraph");
+        p.insert(0, [new Y.XmlText(text)]);
+        ydoc.getXmlFragment(YFRAGMENT).push([p]);
+      }
+      const state = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      const page = await ana.api.wiki.createWikiPage(workspaceId, { title, body });
+      const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, page.slug);
+      const val = { pageId: row.id, state, parentVersion: row.version, dirty: true, editors };
+      await server.deps.db.insert(schema.wikiPageDocs).values({ ...val, editedAt: at, updatedAt: at });
+      const c = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${page.slug}`);
+      await c.synced;
+      const pmJson = JSON.stringify(md.fromYDoc(c.doc).toJSON());
+      const pub = await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
+      c.close();
+      await unloaded(server);
+      return { pmJson, body: pub.body };
+    };
+    const eqBase = "Real ==x=42==\n\nExample \\==y=43==\n";
+    const delEq = await seedAndOpen("A8 del eq", eqBase, ["Example ==y=43=="]);
+    expect(delEq.pmJson).not.toContain('"type":"highlight"');
+    expect(delEq.body).toBe("Example \\==y=43==\n");
+    const insDraft = ["New ==n=1==", "Real ==x=42==", "Example ==y=43=="];
+    const insEq = await seedAndOpen("A8 ins eq", eqBase, insDraft);
+    expect(insEq.pmJson).toContain('"type":"highlight"');
+    expect(insEq.body).toBe("New \\==n=1==\n\nReal ==x=42==\n\nExample \\==y=43==\n");
+    const [mLit, mReal] = ["Literal \\@(vanr:issue:iss_7)", "Real @(vanr:issue:iss_7)"];
+    const delM = await seedAndOpen("A8 del mention", `${mLit}\n\n${mReal}\n`, [mReal]);
+    expect(delM.pmJson).toContain('"type":"wiki_mention"');
+    expect(delM.body).toBe(`${mReal}\n`);
+    expect(upgradeLegacyDraftMarkdown(`${mLit}\n`, `${mReal}\n\n${mLit}\n`)).toBe(`${mLit}\n`);
+
+    // A9: monotonic codeRanges cursor scales linearly O(N) on 16,000 repeated code + highlight tokens.
+    const bigBase = `${"`x` ==x=42== ".repeat(16_000)}\n`;
+    const t0 = performance.now();
+    expect(upgradeLegacyDraftMarkdown("Draft.\n", bigBase)).toBe("Draft.\n");
+    expect(upgradeLegacyDraftMarkdown("Keep \\==a=1==\n", bigBase)).toBe("Keep \\==a=1==\n");
+    expect(performance.now() - t0).toBeLessThan(150);
+    expect(upgradeLegacyDraftMarkdown(`${"`x` \\==x=42== ".repeat(16_000)}\n`, bigBase)).toBe(bigBase);
   });
 });
 

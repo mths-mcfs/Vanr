@@ -702,113 +702,6 @@ export function createWikiCollab(
     );
   }
 
-  function isBackslashEscaped(text: string, pos: number): boolean {
-    let slashes = 0;
-    for (let i = pos - 1; i >= 0 && text.charCodeAt(i) === 92; i--) slashes++;
-    return (slashes & 1) === 1;
-  }
-
-  /**
-   * Restores v2 syntax (`@(vanr:<kind>:<id>)` and `==...==`) that v2's serializer escaped solely
-   * because a legacy v1 draft stored those tokens as plain text. Operates per occurrence outside
-   * code spans/fences so deliberate escapes (`\@(vanr:...)`, `\==`) and code examples stay intact.
-   */
-  function upgradeLegacyDraftMarkdown(draftMd: string, baseBody: string): string {
-    const baseCode = codeRanges(baseBody);
-    const inRanges = (ranges: readonly [number, number][], pos: number): boolean => {
-      for (const [a, b] of ranges) {
-        if (pos < a) return false;
-        if (pos < b) return true;
-      }
-      return false;
-    };
-
-    // Collect ordered occurrence flags (`true` = unescaped in baseBody, `false` = escaped) outside code.
-    const mentionQueues = new Map<string, boolean[]>();
-    for (let i = baseBody.indexOf("@(vanr:"); i >= 0; i = baseBody.indexOf("@(vanr:", i + 1)) {
-      if (inRanges(baseCode, i)) continue;
-      const m = matchWikiMentionAt(baseBody, i);
-      if (!m) continue;
-      const q = mentionQueues.get(m.raw) ?? [];
-      q.push(!isBackslashEscaped(baseBody, i));
-      mentionQueues.set(m.raw, q);
-      i = m.end - 1;
-    }
-
-    const eqQueue: boolean[] = [];
-    let eqHasEscaped = false;
-    for (let i = baseBody.indexOf("=="); i >= 0; i = baseBody.indexOf("==", i + 2)) {
-      if (inRanges(baseCode, i)) continue;
-      const prevEq = i > 0 && baseBody.charCodeAt(i - 1) === 61 && !isBackslashEscaped(baseBody, i - 1);
-      const nextEq = baseBody.charCodeAt(i + 2) === 61;
-      if (prevEq || nextEq) {
-        while (baseBody.charCodeAt(i) === 61) i++;
-        i -= 2;
-        continue;
-      }
-      const unescaped = !isBackslashEscaped(baseBody, i);
-      if (!unescaped) eqHasEscaped = true;
-      eqQueue.push(unescaped);
-    }
-
-    if (mentionQueues.size === 0 && eqQueue.length === 0) return draftMd;
-
-    const draftCode = codeRanges(draftMd);
-    const mentionPos = new Map<string, number>();
-    let eqPos = 0;
-    const dropBackslashAt = new Set<number>();
-
-    let i = 0;
-    let rangeIdx = 0;
-    while (i < draftMd.length) {
-      while (rangeIdx < draftCode.length && (draftCode[rangeIdx]?.[1] ?? 0) <= i) rangeIdx++;
-      const range = draftCode[rangeIdx];
-      if (range && i >= range[0] && i < range[1]) {
-        i = range[1];
-        continue;
-      }
-      if (draftMd.startsWith("@(vanr:", i)) {
-        const m = matchWikiMentionAt(draftMd, i);
-        if (m) {
-          const q = mentionQueues.get(m.raw);
-          if (q) {
-            const idx = mentionPos.get(m.raw) ?? 0;
-            mentionPos.set(m.raw, idx + 1);
-            if (isBackslashEscaped(draftMd, i) && q[idx] === true) {
-              dropBackslashAt.add(i - 1);
-            }
-          }
-          i = m.end;
-          continue;
-        }
-      }
-      if (draftMd.charCodeAt(i) === 61 && draftMd.charCodeAt(i + 1) === 61) {
-        const prevEq = i > 0 && draftMd.charCodeAt(i - 1) === 61 && !isBackslashEscaped(draftMd, i - 1);
-        const nextEq = draftMd.charCodeAt(i + 2) === 61;
-        if (prevEq || nextEq) {
-          while (draftMd.charCodeAt(i) === 61) i++;
-          continue;
-        }
-        const wasUnescaped = eqHasEscaped ? eqQueue[eqPos++] : eqQueue.length > 0;
-        if (isBackslashEscaped(draftMd, i) && wasUnescaped === true) {
-          dropBackslashAt.add(i - 1);
-        }
-        i += 2;
-        continue;
-      }
-      i++;
-    }
-
-    if (dropBackslashAt.size === 0) return draftMd;
-    let out = "";
-    let last = 0;
-    for (const pos of [...dropBackslashAt].sort((a, b) => a - b)) {
-      out += draftMd.slice(last, pos);
-      last = pos + 1;
-    }
-    return out + draftMd.slice(last);
-  }
-
   /**
    * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
    * types and oversized history, and upgrades legacy v1 states (lacking `wiki_meta.schemaVersion >= 2`)
@@ -1462,19 +1355,28 @@ export function createWikiCollab(
     const probe = new Y.Doc();
     try {
       Y.applyUpdate(probe, Y.encodeStateAsUpdate(document));
+      let metaTouched = false;
+      probe.on("afterTransaction", (tr: Y.Transaction) => {
+        const meta = probe.share.get(YMETA);
+        if (meta && tr.changed.has(meta)) metaTouched = true;
+      });
       Y.applyUpdate(probe, update);
+      if (metaTouched) return "too_large";
       // A new item integrated under a deleted parent disappears without becoming pending. Reject it
       // before Hocuspocus can confirm it, excluding deletions the update itself intentionally carries.
       const decoded = Y.decodeUpdate(update);
+      const meta = probe.share.get(YMETA);
       for (const item of decoded.structs) {
-        if (!(item instanceof Y.Item) || item.content instanceof Y.ContentDeleted) continue;
+        if (!(item instanceof Y.Item)) continue;
         const clock = Math.max(item.id.clock, Y.getState(document.store, item.id.client));
         if (clock >= item.id.clock + item.length || clock >= Y.getState(probe.store, item.id.client))
           continue;
         const id = Y.createID(item.id.client, clock);
-        if (Y.getItem(probe.store, id).deleted && !Y.isDeleted(decoded.ds, id)) return "out_of_sync";
-        // Clients may not mutate the server-owned `wiki_meta` map.
-        if ((item.parent as unknown) === YMETA) return "too_large";
+        const integrated = Y.getItem(probe.store, id);
+        // Clients may not mutate the server-owned `wiki_meta` map (even with the same value).
+        if ((meta && integrated.parent === meta) || (item.parent as unknown) === YMETA) return "too_large";
+        if (item.content instanceof Y.ContentDeleted) continue;
+        if (integrated.deleted && !Y.isDeleted(decoded.ds, id)) return "out_of_sync";
       }
       if (
         foreignContent(probe) ||
@@ -1864,4 +1766,113 @@ export function createWikiCollab(
     return checked;
   };
   return { live, socket, upgrade };
+}
+
+function isBackslashEscaped(text: string, pos: number): boolean {
+  let slashes = 0;
+  for (let i = pos - 1; i >= 0 && text.charCodeAt(i) === 92; i--) slashes++;
+  return (slashes & 1) === 1;
+}
+
+type LineSlice = { start: number; end: number; raw: string; key: string };
+
+/** Splits non-blank lines and normalizes `\==` / `\@(vanr:...)` outside `codeRanges` via a monotonic cursor. */
+function splitNormalizedLines(text: string): LineSlice[] {
+  const ranges = codeRanges(text);
+  const lines: LineSlice[] = [];
+  let rangeIdx = 0;
+  for (let pos = 0; pos <= text.length; ) {
+    const nl = text.indexOf("\n", pos);
+    const rawEnd = nl < 0 ? text.length : nl;
+    const end = rawEnd > pos && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    const raw = text.slice(pos, end);
+    if (raw.trim()) {
+      const parts: string[] = [];
+      let last = pos;
+      const drop = (at: number) => {
+        if (at > pos && isBackslashEscaped(text, at)) {
+          parts.push(text.slice(last, at - 1));
+          last = at;
+        }
+      };
+      for (let i = pos; i < end; ) {
+        while (rangeIdx < ranges.length && (ranges[rangeIdx]?.[1] ?? 0) <= i) rangeIdx++;
+        const r = ranges[rangeIdx];
+        if (r && i >= r[0] && i < r[1]) {
+          i = r[1] < end ? r[1] : end;
+          continue;
+        }
+        if (text.charCodeAt(i) === 64 && text.startsWith("@(vanr:", i)) {
+          const m = matchWikiMentionAt(text, i);
+          if (m && m.end <= end) {
+            drop(i);
+            i = m.end;
+            continue;
+          }
+        } else if (text.charCodeAt(i) === 61 && i + 1 < end && text.charCodeAt(i + 1) === 61) {
+          const prevEq = i > pos && text.charCodeAt(i - 1) === 61 && !isBackslashEscaped(text, i - 1);
+          if (prevEq || (i + 2 < end && text.charCodeAt(i + 2) === 61)) {
+            while (i < end && text.charCodeAt(i) === 61) i++;
+            continue;
+          }
+          drop(i);
+          i += 2;
+          continue;
+        }
+        i++;
+      }
+      lines.push({
+        start: pos,
+        end,
+        raw,
+        key: parts.length ? parts.concat(text.slice(last, end)).join("") : raw,
+      });
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return lines;
+}
+
+/**
+ * Restores v2 syntax (`@(vanr:<kind>:<id>)` and `==...==`) that v2's serializer escaped solely
+ * because a legacy v1 draft stored those tokens as plain text. Aligns unchanged lines against
+ * `baseBody` verbatim (prefix/suffix + monotonic pool, O(N)) and scans `codeRanges` monotonically.
+ */
+export function upgradeLegacyDraftMarkdown(draftMd: string, baseBody: string): string {
+  if (!draftMd.includes("\\==") && !draftMd.includes("\\@(vanr:")) return draftMd;
+  const [baseLines, draftLines] = [splitNormalizedLines(baseBody), splitNormalizedLines(draftMd)];
+  if (!baseLines.length || !draftLines.length) return draftMd;
+  const matched: (number | null)[] = new Array(draftLines.length).fill(null);
+  let [b0, b1, d0, d1] = [0, baseLines.length, 0, draftLines.length];
+  while (b0 < b1 && d0 < d1 && baseLines[b0]?.key === draftLines[d0]?.key) matched[d0++] = b0++;
+  while (b0 < b1 && d0 < d1 && baseLines[b1 - 1]?.key === draftLines[d1 - 1]?.key) matched[--d1] = --b1;
+  if (b0 < b1 && d0 < d1) {
+    const pool = new Map<string, { list: number[]; pos: number }>();
+    for (let i = b0; i < b1; i++) {
+      const k = (baseLines[i] as LineSlice).key;
+      const e = pool.get(k);
+      if (e) e.list.push(i);
+      else pool.set(k, { list: [i], pos: 0 });
+    }
+    let last = b0 - 1;
+    for (let j = d0; j < d1; j++) {
+      const e = pool.get((draftLines[j] as LineSlice).key);
+      if (!e) continue;
+      while (e.pos < e.list.length && (e.list[e.pos] as number) <= last) e.pos++;
+      if (e.pos < e.list.length) matched[j] = e.list[e.pos++] as number;
+      if (matched[j] != null) last = matched[j] as number;
+    }
+  }
+  const parts: string[] = [];
+  let pos = 0;
+  for (let j = 0; j < draftLines.length; j++) {
+    const bi = matched[j];
+    const dl = draftLines[j] as LineSlice;
+    const bl = bi == null ? undefined : baseLines[bi];
+    if (!bl || bl.raw === dl.raw) continue;
+    parts.push(draftMd.slice(pos, dl.start), bl.raw);
+    pos = dl.end;
+  }
+  return parts.length ? parts.concat(draftMd.slice(pos)).join("") : draftMd;
 }
