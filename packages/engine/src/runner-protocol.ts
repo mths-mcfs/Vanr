@@ -243,6 +243,12 @@ const BLOCKED_ENV_EXACT = [
   "CODEX_API_KEY",
   "AZURE_OPENAI_API_KEY",
   "AZURE_OPENAI_ENDPOINT",
+  "CURSOR_API_KEY",
+  "CURSOR_API_KEY_FILE",
+  "CURSOR_API_ENDPOINT",
+  "GROK_BUILD_API_KEY",
+  "OPENCODE_API_KEY",
+  "OPENROUTER_API_KEY",
 ];
 const BLOCKED_ENV_PREFIX = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_"];
 /** Names a variable secret may not have: the ones above and those that hijack the process. */

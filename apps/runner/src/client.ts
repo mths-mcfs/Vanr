@@ -308,6 +308,8 @@ export class RunnerClient {
       codex: opts.bins?.codex ?? which("codex") ?? "codex",
       ...(opts.bins?.antigravity ? { antigravity: opts.bins.antigravity } : {}),
       ...(opts.bins?.acp ? { acp: opts.bins.acp } : {}),
+      ...(opts.bins?.opencode ? { opencode: opts.bins.opencode } : {}),
+      ...(opts.bins?.cursor ? { cursor: opts.bins.cursor } : {}),
     };
     this.executors = opts.executors ?? null;
     const chrome = opts.browser === undefined ? findChrome() : null;

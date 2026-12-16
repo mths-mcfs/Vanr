@@ -180,25 +180,38 @@ export class NetworkModes {
 }
 
 /** Domains the CLI itself uses to think (the plan login and the API). */
-export const CLI_DOMAINS: Record<"claude_code" | "codex" | "antigravity", string[]> = {
-  claude_code: [
-    "api.anthropic.com",
-    "*.anthropic.com",
-    "claude.ai",
-    "*.claude.ai",
-    "claude.com",
-    "*.claude.com",
-  ],
-  codex: ["chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com"],
-  antigravity: [
-    "*.googleapis.com",
-    "googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "cloudcode-pa.googleapis.com",
-    "accounts.google.com",
-    "oauth2.googleapis.com",
-  ],
-};
+export const CLI_DOMAINS: Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string[]> =
+  {
+    claude_code: [
+      "api.anthropic.com",
+      "*.anthropic.com",
+      "claude.ai",
+      "*.claude.ai",
+      "claude.com",
+      "*.claude.com",
+    ],
+    codex: ["chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com"],
+    antigravity: [
+      "*.googleapis.com",
+      "googleapis.com",
+      "daily-cloudcode-pa.googleapis.com",
+      "cloudcode-pa.googleapis.com",
+      "accounts.google.com",
+      "oauth2.googleapis.com",
+    ],
+    opencode: [
+      "api.anthropic.com",
+      "api.openai.com",
+      "chatgpt.com",
+      "generativelanguage.googleapis.com",
+      "cloudcode-pa.googleapis.com",
+      "opencode.ai",
+      "*.opencode.ai",
+      "models.dev",
+      "api.githubcopilot.com",
+    ],
+    cursor: ["cursor.sh", "*.cursor.sh", "api2.cursor.sh", "cursor.com", "*.cursor.com"],
+  };
 
 /** Known Unix sockets outside the home: the user bus, Docker, X11, key agents. */
 const SOCKET_DIRS = (uid: number) => [
@@ -238,16 +251,20 @@ export interface PolicyContext {
   uid: number;
   /** The runner's PATH (its folders inside the home come back for reading, minus the sensitive ones). */
   path: string;
-  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`); else under the home. */
-  cliDirs?: Partial<Record<"claude_code" | "codex" | "antigravity", string>>;
+  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `XDG_DATA_HOME`, `CURSOR_CONFIG_DIR`/`XDG_CONFIG_HOME`); else under the home. */
+  cliDirs?: Partial<Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string>>;
 }
 
 export const defaultPolicyContext = (runnerHome: string): PolicyContext => {
-  const cliDirs: Partial<Record<"claude_code" | "codex" | "antigravity", string>> = {};
+  const cliDirs: Partial<Record<"claude_code" | "codex" | "antigravity" | "opencode" | "cursor", string>> =
+    {};
   if (process.env.CLAUDE_CONFIG_DIR) cliDirs.claude_code = resolve(process.env.CLAUDE_CONFIG_DIR);
   if (process.env.CODEX_HOME) cliDirs.codex = resolve(process.env.CODEX_HOME);
   if (process.env.ANTIGRAVITY_APP_DATA_DIR)
     cliDirs.antigravity = resolve(process.env.ANTIGRAVITY_APP_DATA_DIR);
+  if (process.env.XDG_DATA_HOME) cliDirs.opencode = join(resolve(process.env.XDG_DATA_HOME), "opencode");
+  if (process.env.CURSOR_CONFIG_DIR) cliDirs.cursor = resolve(process.env.CURSOR_CONFIG_DIR);
+  else if (process.env.XDG_CONFIG_HOME) cliDirs.cursor = join(resolve(process.env.XDG_CONFIG_HOME), "cursor");
   return {
     home: homedir(),
     runnerHome,
@@ -423,7 +440,7 @@ function nonEmptyField(obj: Record<string, unknown>, keys: readonly string[]): s
 }
 
 function isExpiredToken(obj: Record<string, unknown>, now: number): boolean {
-  for (const key of ["expiry_date", "expires_at", "expiresAt"]) {
+  for (const key of ["expiry_date", "expires_at", "expiresAt", "expires"]) {
     const raw = obj[key];
     if (typeof raw === "number" && Number.isFinite(raw)) {
       const ms = raw < 1e12 ? raw * 1000 : raw;
@@ -523,6 +540,184 @@ export function findAntigravityTokenFile(input: {
 
 export const noAntigravityLoginFile = () =>
   "Antigravity has no OAuth token file in this environment; sign in with your account so agent sessions can read it in isolation.";
+
+export interface AuthFileMatch {
+  kind: "subscription" | "api_key";
+  path: string;
+  filename: string;
+}
+
+/** Candidate personal OpenCode folders denied for reading in the sandbox. */
+export function personalOpencodeDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  return [
+    ...new Set([
+      ...(ctx.cliDirs?.opencode ? [resolve(ctx.cliDirs.opencode)] : []),
+      join(ctx.home, ".local", "share", "opencode"),
+      join(ctx.home, ".config", "opencode"),
+      join(ctx.home, ".local", "state", "opencode"),
+    ]),
+  ];
+}
+
+/** Candidate personal Cursor folders denied for reading in the sandbox. */
+export function personalCursorDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  return [
+    ...new Set([
+      ...(ctx.cliDirs?.cursor ? [resolve(ctx.cliDirs.cursor)] : []),
+      join(ctx.home, ".config", "cursor"),
+      join(ctx.home, ".cursor"),
+    ]),
+  ];
+}
+
+function readJsonAuthObject(path: string): { real: string; obj: Record<string, unknown> } | null {
+  let real: string;
+  try {
+    real = realpathSync(path);
+    const st = statSync(real);
+    if (!st.isFile() || st.size === 0 || st.size > ANTIGRAVITY_TOKEN_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(real, "utf8").trim());
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  return { real, obj: parsed as Record<string, unknown> };
+}
+
+function classifyOpencodeAuthFile(path: string, now: number): AuthFileMatch | null {
+  const loaded = readJsonAuthObject(path);
+  if (!loaded) return null;
+  let hasOAuth = false;
+  let hasApiKey = false;
+  for (const val of Object.values(loaded.obj)) {
+    if (typeof val !== "object" || val === null || Array.isArray(val)) continue;
+    const entry = val as Record<string, unknown>;
+    const method = nonEmptyField(entry, [
+      "method",
+      "authMethod",
+      "auth_method",
+      "authType",
+      "auth_type",
+      "type",
+    ])?.toLowerCase();
+    if (method === "oauth" || method === "subscription") {
+      const hasToken =
+        nonEmptyField(entry, [
+          "access",
+          "access_token",
+          "accessToken",
+          "refresh",
+          "refresh_token",
+          "refreshToken",
+          "token",
+        ]) !== null;
+      if (!hasToken) continue;
+      const hasRefresh = nonEmptyField(entry, ["refresh", "refresh_token", "refreshToken"]) !== null;
+      if (!hasRefresh && isExpiredToken(entry, now)) continue;
+      hasOAuth = true;
+    } else if (
+      method === "api" ||
+      method === "api_key" ||
+      method === "api-key" ||
+      method === "key" ||
+      method === "wellknown" ||
+      method === "well-known" ||
+      nonEmptyField(entry, ["key", "api_key", "apiKey"]) !== null
+    ) {
+      hasApiKey = true;
+    }
+  }
+  if (hasOAuth) return { kind: "subscription", path: loaded.real, filename: "auth.json" };
+  if (hasApiKey) return { kind: "api_key", path: loaded.real, filename: "auth.json" };
+  return null;
+}
+
+/** Finds an OpenCode OAuth (or API-key) `auth.json` in the configured or default personal data folder. */
+export function findOpencodeAuthFile(input: {
+  home: string;
+  dataDir?: string | null;
+  now?: number;
+}): AuthFileMatch | null {
+  const dirs = input.dataDir ? [resolve(input.dataDir)] : [join(input.home, ".local", "share", "opencode")];
+  const now = input.now ?? Date.now();
+  let apiKeyMatch: AuthFileMatch | null = null;
+  for (const dir of dirs) {
+    const match = classifyOpencodeAuthFile(join(dir, "auth.json"), now);
+    if (match?.kind === "subscription") return match;
+    if (match?.kind === "api_key" && !apiKeyMatch) apiKeyMatch = match;
+  }
+  return apiKeyMatch;
+}
+
+export const noOpencodeLoginFile = () =>
+  "OpenCode has no OAuth auth.json file in this environment; sign in with your subscription account so agent sessions can read it in isolation.";
+
+function classifyCursorAuthFile(path: string, now: number): AuthFileMatch | null {
+  const loaded = readJsonAuthObject(path);
+  if (!loaded) return null;
+  const { obj, real } = loaded;
+  const method = nonEmptyField(obj, [
+    "authMethod",
+    "auth_method",
+    "authType",
+    "auth_type",
+    "method",
+    "type",
+  ])?.toLowerCase();
+  if (method === "api_key" || method === "api-key" || method === "api") {
+    return { kind: "api_key", path: real, filename: "auth.json" };
+  }
+  const hasOAuth =
+    nonEmptyField(obj, [
+      "accessToken",
+      "access_token",
+      "refreshToken",
+      "refresh_token",
+      "authToken",
+      "auth_token",
+      "oauthToken",
+      "oauth_token",
+      "token",
+      "idToken",
+      "id_token",
+    ]) !== null;
+  if (hasOAuth) {
+    const hasRefresh = nonEmptyField(obj, ["refreshToken", "refresh_token"]) !== null;
+    if (!hasRefresh && isExpiredToken(obj, now)) return null;
+    return { kind: "subscription", path: real, filename: "auth.json" };
+  }
+  if (nonEmptyField(obj, ["apiKey", "api_key"]) !== null) {
+    return { kind: "api_key", path: real, filename: "auth.json" };
+  }
+  return null;
+}
+
+/** Finds a Cursor OAuth (or API-key) `auth.json` in the configured or default personal config folders. */
+export function findCursorAuthFile(input: {
+  home: string;
+  configDir?: string | null;
+  now?: number;
+}): AuthFileMatch | null {
+  const dirs = input.configDir
+    ? [resolve(input.configDir)]
+    : [join(input.home, ".config", "cursor"), join(input.home, ".cursor")];
+  const now = input.now ?? Date.now();
+  let apiKeyMatch: AuthFileMatch | null = null;
+  for (const dir of dirs) {
+    const match = classifyCursorAuthFile(join(dir, "auth.json"), now);
+    if (match?.kind === "subscription") return match;
+    if (match?.kind === "api_key" && !apiKeyMatch) apiKeyMatch = match;
+  }
+  return apiKeyMatch;
+}
+
+export const noCursorLoginFile = () =>
+  "Cursor has no OAuth auth.json file in this environment; sign in with your subscription account so agent sessions can read it in isolation.";
 
 /** Live sessions per login link: the link goes away with the last one. */
 const loginUsers = new Map<string, number>();
@@ -641,7 +836,7 @@ export function agentCli(
 /** Live sessions per isolated ACP token link: reused across concurrent turns and removed on last release. */
 const activeTokenLinks = new Map<string, number>();
 
-function stageTokenFile(source: string, dest: string): void {
+function stageTokenFile(source: string, dest: string, label: string): void {
   const existing = activeTokenLinks.get(dest) ?? 0;
   if (existing > 0 && existsSync(dest)) {
     activeTokenLinks.set(dest, existing + 1);
@@ -662,7 +857,7 @@ function stageTokenFile(source: string, dest: string): void {
     const code = err instanceof Error && "code" in err ? String(err.code) : "error";
     throw new RunnerError(
       "not_logged_in",
-      `The Antigravity OAuth token could not be isolated for agent sessions (${code})`,
+      `The ${label} OAuth token could not be isolated for agent sessions (${code})`,
     );
   } finally {
     // POSIX rename(2) is a no-op when tmp and dest hard-link the same inode; always remove tmp.
@@ -703,8 +898,8 @@ export interface AgentAcpState {
 
 /**
  * Isolated per-agent state for an ACP harness inside the mandatory OS sandbox.
- * Personal CLI folders never mount; for Antigravity, only the validated OAuth token file is staged read-only
- * into the agent's own state directory and unlinked when the turn ends.
+ * Personal CLI folders never mount; for subscription presets (Antigravity, OpenCode, Cursor), only the
+ * validated OAuth auth file is staged read-only into the agent's own state directory and unlinked on last release.
  */
 export function agentAcpState(
   executor: Exclude<HarnessExecutor, "claude_code" | "codex">,
@@ -730,7 +925,7 @@ export function agentAcpState(
     const dataDir = join(stateDir, "data");
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const tokenDest = join(dataDir, token.filename);
-    stageTokenFile(token.path, tokenDest);
+    stageTokenFile(token.path, tokenDest, "Antigravity");
     let released = false;
     return {
       stateDir,
@@ -740,6 +935,96 @@ export function agentAcpState(
       denyWrite: [tokenDest],
       innerWrite: [stateDir],
       env: { ANTIGRAVITY_APP_DATA_DIR: dataDir },
+      release: () => {
+        if (released) return;
+        released = true;
+        releaseTokenFile(tokenDest);
+      },
+    };
+  }
+  if (executor === "opencode") {
+    const token = findOpencodeAuthFile({
+      home: ctx.home,
+      dataDir: ctx.cliDirs?.opencode,
+    });
+    if (!token || token.kind !== "subscription") {
+      throw new RunnerError(
+        "not_logged_in",
+        token?.kind === "api_key"
+          ? "OpenCode in this environment uses an API key, not a plan; log in with your subscription"
+          : noOpencodeLoginFile(),
+      );
+    }
+    const stateDir = agentCliStateDir(ctx, agent, "opencode");
+    const dataDir = join(stateDir, "data");
+    const opencodeDataDir = join(dataDir, "opencode");
+    const configDir = join(stateDir, "config");
+    const cacheDir = join(stateDir, "cache");
+    const stateHomeDir = join(stateDir, "state");
+    for (const d of [opencodeDataDir, configDir, cacheDir, stateHomeDir]) {
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+    }
+    const tokenDest = join(opencodeDataDir, token.filename);
+    stageTokenFile(token.path, tokenDest, "OpenCode");
+    let released = false;
+    return {
+      stateDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite: [tokenDest],
+      innerWrite: [stateDir],
+      env: {
+        XDG_DATA_HOME: dataDir,
+        XDG_CONFIG_HOME: configDir,
+        XDG_CACHE_HOME: cacheDir,
+        XDG_STATE_HOME: stateHomeDir,
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        releaseTokenFile(tokenDest);
+      },
+    };
+  }
+  if (executor === "cursor") {
+    const token = findCursorAuthFile({
+      home: ctx.home,
+      configDir: ctx.cliDirs?.cursor,
+    });
+    if (!token || token.kind !== "subscription") {
+      throw new RunnerError(
+        "not_logged_in",
+        token?.kind === "api_key"
+          ? "Cursor in this environment uses an API key, not a plan; log in with your subscription"
+          : noCursorLoginFile(),
+      );
+    }
+    const stateDir = agentCliStateDir(ctx, agent, "cursor");
+    const configDir = join(stateDir, "config");
+    const cursorConfigDir = join(configDir, "cursor");
+    const cacheDir = join(stateDir, "cache");
+    const dataDir = join(stateDir, "data");
+    const stateHomeDir = join(stateDir, "state");
+    for (const d of [cursorConfigDir, cacheDir, dataDir, stateHomeDir]) {
+      mkdirSync(d, { recursive: true, mode: 0o700 });
+    }
+    const tokenDest = join(cursorConfigDir, token.filename);
+    stageTokenFile(token.path, tokenDest, "Cursor");
+    let released = false;
+    return {
+      stateDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite: [tokenDest],
+      innerWrite: [stateDir],
+      env: {
+        XDG_CONFIG_HOME: configDir,
+        XDG_CACHE_HOME: cacheDir,
+        XDG_DATA_HOME: dataDir,
+        XDG_STATE_HOME: stateHomeDir,
+      },
       release: () => {
         if (released) return;
         released = true;
@@ -798,6 +1083,8 @@ export function fsPolicy(
     personalCliDir("claude_code", ctx),
     personalCliDir("codex", ctx),
     ...personalAntigravityDirs(ctx),
+    ...personalOpencodeDirs(ctx),
+    ...personalCursorDirs(ctx),
   ];
   return {
     denyRead: existing([

@@ -378,10 +378,10 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("ACP preset registry exposes only antigravity and acp in PR-5b and strips Gemini/Google API keys", () => {
-  expect(ACP_PRESETS.map((p) => p.executor)).toEqual(["antigravity", "acp"]);
+test("ACP preset registry exposes antigravity, acp, opencode, and cursor and strips Gemini/Google API keys", () => {
+  expect(ACP_PRESETS.map((p) => p.executor)).toEqual(["antigravity", "acp", "opencode", "cursor"]);
   expect(getAcpPreset("antigravity")?.acpArgs({})).toEqual(["acp", "--stdio", "--disable-telemetry"]);
-  expect(getAcpPreset("opencode")).toBeNull();
+  expect(getAcpPreset("cline")).toBeNull();
 
   const env = cliEnv(
     {
@@ -788,8 +788,8 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
   expect(readLog(agyLog).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(acpLog)).toEqual([]);
 
-  // 4. PR-6/7 executors remain unsupported in PR-5b.
-  for (const executor of ["opencode", "cursor", "cline", "copilot", "hermes"] as const) {
+  // 4. PR-7 executors remain unsupported in PR-6.
+  for (const executor of ["cline", "copilot", "hermes"] as const) {
     await expect(hSandboxOff.turn(agent, turnArgs(executor), makeIo())).rejects.toMatchObject({
       code: "unsupported",
     });
@@ -898,8 +898,8 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
     expect(await main(["acp", "show"])).toBe(0);
     expect(stdout).toEqual(["Not configured."]);
 
-    // Unregistered PR-6/7 tools cannot be enabled via CLI in PR-5b.
-    expect(await main(["tools", "enable", "opencode"])).toBe(1);
+    // Unregistered PR-7 tools cannot be enabled via CLI yet.
+    expect(await main(["tools", "enable", "cline"])).toBe(1);
   } finally {
     logSpy.mockRestore();
     errSpy.mockRestore();
@@ -920,7 +920,10 @@ test("RunnerClient hello announces ACP_HARNESS_FEATURE, detects antigravity + ac
   process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
 
   const acpCfg: AcpConfig = { command: acpBin, args: ["--stdio"], domains: ["api.pi.dev"] };
-  expect(detectAcpExecutors({ bins: { antigravity: agyBin }, acp: acpCfg })).toEqual(["antigravity", "acp"]);
+  expect(detectAcpExecutors({ bins: { antigravity: agyBin }, acp: acpCfg, which: () => null })).toEqual([
+    "antigravity",
+    "acp",
+  ]);
 
   const hellos: Extract<RunnerFrame, { type: "hello" }>[] = [];
   const cliChanged: Extract<RunnerFrame, { type: "cli.changed" }>[] = [];
@@ -987,7 +990,13 @@ test("RunnerClient hello announces ACP_HARNESS_FEATURE, detects antigravity + ac
 
   const client = new RunnerClient({
     home: runnerHome,
-    bins: { antigravity: agyBin },
+    bins: {
+      claude: "/bin/false",
+      codex: "/bin/false",
+      antigravity: agyBin,
+      opencode: "/bin/false",
+      cursor: "/bin/false",
+    },
     browser: null,
     mcpCommand: testMcpCommand(),
     sandbox: sandboxOff(),
