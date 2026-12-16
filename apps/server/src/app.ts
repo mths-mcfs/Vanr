@@ -43,6 +43,7 @@ import { registerSkills } from "./routes/skills";
 import { registerThreads } from "./routes/threads";
 import { registerWaitlist } from "./routes/waitlist";
 import { registerWiki } from "./routes/wiki";
+import { registerWorkProductivity } from "./routes/work-productivity";
 import { registerWorkspaces } from "./routes/workspaces";
 import { type FirstUserPlace, type SignupQueueLimits, signupGate } from "./signup-queue";
 import { createStatic } from "./static";
@@ -181,6 +182,7 @@ export function createApp(
   registerIssueFields(app);
   registerProjects(app);
   registerProjectExtras(app);
+  registerWorkProductivity(app);
   registerCalendar(app);
   registerDebates(app);
   registerRoutines(app);
