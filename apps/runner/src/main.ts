@@ -3,12 +3,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isMainThread } from "node:worker_threads";
+import type { RunnerTool } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
-import { rejectedFolder } from "./access";
+import { isRunnerTool, isToolEnabled, rejectedFolder, setTool } from "./access";
+import { registeredAcpTools } from "./acp-presets";
 import { RunnerClient } from "./client";
 import { CODE_MODE_CHILD_FLAG } from "./code-mode";
-import { configPath, RUNNER_VERSION, readConfig, runnerHome, writeConfig } from "./config";
+import { acpConfigSchema, configPath, RUNNER_VERSION, readConfig, runnerHome, writeConfig } from "./config";
 import { runMcpStdio } from "./mcp";
 import { PairingError, pair } from "./pair";
 import { openSandbox } from "./sandbox";
@@ -19,13 +21,22 @@ const BIN = PRODUCT.runnerName;
 /** `agents.json`, written by the runner from the server's `welcome` and `agents` frames. */
 const knownAgents = z.array(z.object({ id: z.string(), handle: z.string() }));
 
+const MANAGEABLE_TOOLS: readonly RunnerTool[] = [
+  "claude",
+  "codex",
+  ...registeredAcpTools(),
+  "commands",
+  "browser",
+];
+
 const HELP = `${BIN} ${RUNNER_VERSION}
 
   ${BIN} pair --server <url> [--name <name>] [--dir <folder>] [--no-exec] [--new]
   ${BIN} start
   ${BIN} status
   ${BIN} folders list | allow <path> [--agent <handle>] | remove <path> [--agent <handle>]
-  ${BIN} tools list | enable <claude|codex|commands|browser> | disable <tool>
+  ${BIN} tools list | enable <${MANAGEABLE_TOOLS.join("|")}> | disable <tool>
+  ${BIN} acp show | set <command> [--arg <arg>...] [--domain <domain>...] | clear
   ${BIN} pause | resume
   ${BIN} sandbox [status | on | off]
   ${BIN} update [--rollback]
@@ -226,16 +237,98 @@ export async function main(argv: string[]): Promise<number> {
       return 1;
     }
     case "tools": {
-      const cfg = need(readConfig(home), "Not paired.");
+      const cfg = readConfig(home);
+      if (!cfg) {
+        console.error("Not paired.");
+        return 1;
+      }
       const [sub = "list", tool] = args;
       if (sub === "list") {
-        for (const [k, v] of Object.entries(cfg.access.tools)) console.log(`${k}: ${v ? "on" : "off"}`);
+        for (const k of MANAGEABLE_TOOLS) {
+          console.log(`${k}: ${isToolEnabled(cfg.access.tools, k) ? "on" : "off"}`);
+        }
         return 0;
       }
-      if ((sub === "enable" || sub === "disable") && tool && tool in cfg.access.tools) {
-        const tools = { ...cfg.access.tools, [tool]: sub === "enable" };
-        writeConfig(home, { ...cfg, access: { ...cfg.access, tools } });
-        console.log(`${tool}: ${sub === "enable" ? "on" : "off"}`);
+      if (sub === "enable" && tool && MANAGEABLE_TOOLS.includes(tool as RunnerTool)) {
+        writeConfig(home, { ...cfg, access: setTool(cfg.access, tool as RunnerTool, true) });
+        console.log(`${tool}: on`);
+        return 0;
+      }
+      if (sub === "disable" && tool && isRunnerTool(tool)) {
+        writeConfig(home, { ...cfg, access: setTool(cfg.access, tool, false) });
+        console.log(`${tool}: off`);
+        return 0;
+      }
+      console.error(HELP);
+      return 1;
+    }
+    case "acp": {
+      const cfg = readConfig(home);
+      if (!cfg) {
+        console.error("Not paired.");
+        return 1;
+      }
+      const [sub = "show", ...rest] = args;
+      if (sub === "show") {
+        console.log(cfg.acp ? JSON.stringify(cfg.acp, null, 2) : "Not configured.");
+        return 0;
+      }
+      if (sub === "clear") {
+        const { acp: _acp, ...next } = cfg;
+        writeConfig(home, next);
+        console.log("ACP cleared.");
+        return 0;
+      }
+      if (sub === "set") {
+        let command = "";
+        const acpArgs: string[] = [];
+        const acpDomains: string[] = [];
+        for (let i = 0; i < rest.length; i++) {
+          const token = rest[i] as string;
+          if (token === "--arg") {
+            if (i + 1 >= rest.length) {
+              console.error("Missing value for --arg.");
+              return 1;
+            }
+            acpArgs.push(rest[++i] as string);
+          } else if (token.startsWith("--arg=")) {
+            acpArgs.push(token.slice("--arg=".length));
+          } else if (token === "--domain") {
+            if (i + 1 >= rest.length) {
+              console.error("Missing value for --domain.");
+              return 1;
+            }
+            acpDomains.push(rest[++i] as string);
+          } else if (token.startsWith("--domain=")) {
+            acpDomains.push(token.slice("--domain=".length));
+          } else if (token.startsWith("-")) {
+            console.error(`Unknown option: ${token}`);
+            return 1;
+          } else if (!command) {
+            command = token;
+          } else {
+            console.error(`Unexpected argument: ${token}`);
+            return 1;
+          }
+        }
+        if (!command.trim()) {
+          console.error("Missing command.");
+          return 1;
+        }
+        const normalizedDomains = [...new Set(acpDomains.map((d) => d.trim().toLowerCase()))];
+        const parsed = acpConfigSchema.safeParse({
+          command,
+          args: acpArgs,
+          domains: normalizedDomains,
+        });
+        if (!parsed.success) {
+          console.error(`Invalid ACP configuration: ${parsed.error.issues[0]?.message ?? "invalid"}`);
+          return 1;
+        }
+        writeConfig(home, { ...cfg, acp: parsed.data });
+        console.log(
+          `ACP configured: ${parsed.data.command}${parsed.data.args.length ? ` ${parsed.data.args.join(" ")}` : ""}`,
+        );
         return 0;
       }
       console.error(HELP);

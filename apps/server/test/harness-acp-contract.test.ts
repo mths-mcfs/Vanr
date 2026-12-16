@@ -323,7 +323,7 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
     ).toBe(true);
   });
 
-  test("runner Harnesses.turn rejects ACP executors with unsupported before calling CLI checks", async () => {
+  test("runner Harnesses.turn rejects disabled registered ACP executors with not_allowed and unimplemented executors with unsupported", async () => {
     const dir = mkdtempSync(join(tmpdir(), "acp-guard-"));
     tempDirs.push(dir);
     const bridge = new McpBridge(join(dir, "home"));
@@ -344,7 +344,16 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
         sandbox: sandboxOff(),
         policy: defaultPolicyContext(join(dir, "home")),
       });
-      for (const executor of ["antigravity", "acp", "hermes"] as const) {
+      const expected = [
+        ["antigravity", "not_allowed"],
+        ["acp", "not_allowed"],
+        ["opencode", "unsupported"],
+        ["cursor", "unsupported"],
+        ["cline", "unsupported"],
+        ["copilot", "unsupported"],
+        ["hermes", "unsupported"],
+      ] as const;
+      for (const [executor, code] of expected) {
         const err = await harnesses
           .turn(
             { id: "agt_0000000012345678", handle: "lia" },
@@ -363,7 +372,7 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
           )
           .catch((e) => e);
         expect(err).toBeInstanceOf(RunnerError);
-        expect((err as RunnerError).code).toBe("unsupported");
+        expect((err as RunnerError).code).toBe(code);
       }
     } finally {
       bridge.close();

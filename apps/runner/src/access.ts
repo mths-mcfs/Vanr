@@ -13,7 +13,13 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
-import type { AgentRef, RunnerErrorCode, RunnerTool, SectorScope } from "@vanr/engine/runner-protocol";
+import {
+  type AgentRef,
+  RUNNER_TOOLS,
+  type RunnerErrorCode,
+  type RunnerTool,
+  type SectorScope,
+} from "@vanr/engine/runner-protocol";
 
 export class RunnerError extends Error {
   constructor(
@@ -380,6 +386,42 @@ export function real(path: string): string {
   return join(realExisting(cur), ...rest);
 }
 
+export function isRunnerTool(name: string): name is RunnerTool {
+  return (RUNNER_TOOLS as readonly string[]).includes(name);
+}
+
+/** Fail-closed tool check: absent optional tools default to false. */
+export function isToolEnabled(tools: RunnerAccess["tools"], tool: RunnerTool): boolean {
+  return tools[tool] === true;
+}
+
+export function setTool(access: RunnerAccess, tool: RunnerTool, enabled: boolean): RunnerAccess {
+  return {
+    ...access,
+    tools: {
+      ...access.tools,
+      [tool]: enabled,
+    },
+  };
+}
+
+export function reduceRunnerAccess(
+  access: RunnerAccess,
+  input: { removeFolder: { path: string; agentId?: string } } | { disableTool: RunnerTool },
+): RunnerAccess {
+  const next = structuredClone(access);
+  if ("disableTool" in input) return setTool(next, input.disableTool, false);
+  const { path, agentId } = input.removeFolder;
+  next.folders = next.folders.flatMap((f) => {
+    if (f.path !== path) return [f];
+    if (!agentId) return [];
+    const agents = f.agents.filter((a) => a !== agentId);
+    // A folder for everyone (empty list) does not become "for no one": without the agent, the folder goes.
+    return f.agents.length === 0 || agents.length === 0 ? [] : [{ ...f, agents }];
+  });
+  return next;
+}
+
 export class Access {
   constructor(private readonly get: () => { access: RunnerAccess; workDir: string; paused: boolean }) {}
 
@@ -434,7 +476,7 @@ export class Access {
 
   requireTool(tool: RunnerTool): void {
     if (this.get().paused) throw new RunnerError("paused", "This environment is paused");
-    if (!this.access.tools[tool])
+    if (!isToolEnabled(this.access.tools, tool))
       throw new RunnerError(
         tool === "commands" ? "exec_disabled" : "not_allowed",
         `The ${tool} tool is turned off in this environment`,
