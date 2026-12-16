@@ -168,7 +168,7 @@ describe("ProjectShell", () => {
         const parsed = new URL(url, "http://vanr.test");
         if (parsed.pathname.endsWith("/issues") && response.ok) {
           const payload = (await response.json()) as { issues: (typeof second)[] };
-          const template = payload.issues.find((each) => each.number === 2);
+          const template = payload.issues.find((each) => each.number === 2) ?? payload.issues[0];
           if (template !== undefined) {
             const filler = Array.from({ length: 1_000 }, (_, index) => ({
               ...template,

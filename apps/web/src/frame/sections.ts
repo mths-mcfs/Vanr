@@ -167,7 +167,27 @@ const SETTINGS_ORDER: readonly SettingsSection[] = [
   "mcp",
 ];
 
-/** The workspace's settings sections a role may open, in the column's order. */
-export function settingsFor(role: Role): SettingsSection[] {
-  return SETTINGS_ORDER.filter((section) => canOpenSettingsSection(role, section));
+/**
+ * Operational sections omitted from sidebar and command palette navigation for plain members, while their
+ * direct routes stay open through `canOpenSettingsSection` (for personal MCP tokens and paired runners).
+ */
+const MEMBER_HIDDEN_SETTINGS: ReadonlySet<SettingsSection> = new Set(["runners", "mcp"]);
+
+/** Whether `role` sees Skills in the Settings sidebar and Command Palette (direct `/skills` stays open). */
+export function canSeeSkillsInNav(role: Role): boolean {
+  return can(role, "configure");
+}
+
+/** Command palette area routes visible to `role`. */
+export function visibleAreaRoutesFor(role: Role): readonly AreaRoute[] {
+  return canSeeSkillsInNav(role) ? AREA_ROUTES : AREA_ROUTES.filter((route) => route !== "skills");
+}
+
+/** The workspace's settings sections shown in navigation for `role`, in the column's order. */
+export function visibleSettingsFor(role: Role): SettingsSection[] {
+  return SETTINGS_ORDER.filter(
+    (section) =>
+      canOpenSettingsSection(role, section) &&
+      (can(role, "configure") || !MEMBER_HIDDEN_SETTINGS.has(section)),
+  );
 }

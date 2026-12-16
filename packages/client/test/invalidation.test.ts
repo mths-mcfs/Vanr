@@ -203,12 +203,18 @@ describe("invalidation table", () => {
         ["listWorkTemplates", { workspaceId: "w" }],
         ["listIssueViews", { workspaceId: "w" }],
         ["listIssues", { workspaceId: "w" }],
+        ["getIssueActivity", { workspaceId: "w" }],
         ["getMyWork", { workspaceId: "w" }],
         ["getCalendar", { workspaceId: "w" }],
         ["listIssueChecklists", { workspaceId: "w" }],
+        ["listIssueLinks", { workspaceId: "w" }],
         ["listIssueSessions", { workspaceId: "w" }],
         ["listMyIssueSessions", { workspaceId: "w" }],
         ["getIssueBySeq", { workspaceId: "w" }],
+        ["listFiles", { workspaceId: "w" }],
+        ["getFile", { workspaceId: "w" }],
+        ["listNotifications", { workspaceId: "w" }],
+        ["listNotificationCounts", { workspaceId: "w" }],
       ]);
     }
     expect(
@@ -248,6 +254,7 @@ describe("invalidation table", () => {
     expect(updatedKeys).toContainEqual(["getMyWork", { workspaceId: "w" }]);
     expect(updatedKeys).toContainEqual(["getCalendar", { workspaceId: "w" }]);
     expect(updatedKeys).toContainEqual(["listIssueChecklists", { workspaceId: "w", issueId: "iss_1" }]);
+    expect(updatedKeys).toContainEqual(["listIssueLinks", { workspaceId: "w", issueId: "iss_1" }]);
     const sectorKeys = keysForEvent(
       { type: "sector.updated", payload: { sectorId: "sec_1" }, scope: { kind: "workspace" } },
       "w",
@@ -257,11 +264,107 @@ describe("invalidation table", () => {
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listWorkTemplates");
     expect(sectorKeys).toContain("listIssueViews");
+    expect(sectorKeys).toContain("listIssues");
+    expect(sectorKeys).toContain("getIssueBySeq");
+    expect(sectorKeys).toContain("getIssueActivity");
     expect(sectorKeys).toContain("getMyWork");
     expect(sectorKeys).toContain("getCalendar");
     expect(sectorKeys).toContain("listIssueChecklists");
+    expect(sectorKeys).toContain("listIssueLinks");
     expect(sectorKeys).toContain("listIssueSessions");
     expect(sectorKeys).toContain("listMyIssueSessions");
+    expect(sectorKeys).toContain("listFiles");
+    expect(sectorKeys).toContain("getFile");
+    expect(sectorKeys).toContain("listNotifications");
+    expect(sectorKeys).toContain("listNotificationCounts");
+  });
+
+  test("S4: base, file, project and sector events refetch active observers with staleTime Infinity only in the affected workspace", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+    const hits: Record<string, number> = {};
+    const mount = (label: string, key: readonly unknown[]) => {
+      hits[label] = 0;
+      const obs = new QueryObserver(qc, {
+        queryKey: key,
+        queryFn: async () => {
+          hits[label] = (hits[label] ?? 0) + 1;
+          return { n: hits[label] };
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      const off = obs.subscribe(() => {});
+      return { obs, off };
+    };
+
+    const watchers = [
+      mount("w:links", queryKey(client, "listIssueLinks", { workspaceId: "w", issueId: "iss_1" })),
+      mount("w2:links", queryKey(client, "listIssueLinks", { workspaceId: "w2", issueId: "iss_1" })),
+      mount("w:activity", queryKey(client, "getIssueActivity", { workspaceId: "w", issueId: "iss_1" })),
+      mount("w2:activity", queryKey(client, "getIssueActivity", { workspaceId: "w2", issueId: "iss_1" })),
+      mount("w:files", queryKey(client, "listFiles", { workspaceId: "w" })),
+      mount("w2:files", queryKey(client, "listFiles", { workspaceId: "w2" })),
+      mount("w:notifs", queryKey(client, "listNotifications", { workspaceId: "w" })),
+      mount("w2:notifs", queryKey(client, "listNotifications", { workspaceId: "w2" })),
+      mount("w:counts", queryKey(client, "listNotificationCounts", { workspaceId: "w" })),
+      mount("w2:counts", queryKey(client, "listNotificationCounts", { workspaceId: "w2" })),
+    ];
+
+    try {
+      await Promise.all(watchers.map((w) => w.obs.refetch()));
+      const reset = () => {
+        for (const k of Object.keys(hits)) hits[k] = 0;
+      };
+
+      // Base events refetch listIssueLinks in workspace "w" only.
+      for (const event of [
+        { type: "base.rows", payload: { baseId: "db_1", tableId: "t_1" }, scope: { kind: "workspace" } },
+        { type: "base.updated", payload: { baseId: "db_1" }, scope: { kind: "workspace" } },
+        { type: "base.deleted", payload: { baseId: "db_1" }, scope: { kind: "workspace" } },
+      ] as const) {
+        reset();
+        await invalidateForEvent(qc, event, "w", client);
+        expect(hits["w:links"], event.type).toBe(1);
+        expect(hits["w2:links"], event.type).toBe(0);
+      }
+
+      // File events (create/restore, update, delete) refetch getIssueActivity and listIssueLinks in "w" only.
+      for (const event of [
+        { type: "file.created", payload: { fileId: "f_1", channelId: null }, scope: { kind: "workspace" } },
+        { type: "file.updated", payload: { fileId: "f_1", channelId: null }, scope: { kind: "workspace" } },
+        { type: "file.deleted", payload: { fileId: "f_1", channelId: null }, scope: { kind: "workspace" } },
+      ] as const) {
+        reset();
+        await invalidateForEvent(qc, event, "w", client);
+        expect(hits["w:activity"], event.type).toBe(1);
+        expect(hits["w:links"], event.type).toBe(1);
+        expect(hits["w2:activity"], event.type).toBe(0);
+        expect(hits["w2:links"], event.type).toBe(0);
+      }
+
+      // Project and sector events refetch activity, files, notifications, counts, and links in "w" only.
+      for (const event of [
+        { type: "project.updated", payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
+        { type: "project.deleted", payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
+        { type: "sector.updated", payload: { sectorId: "sec_1" }, scope: { kind: "workspace" } },
+      ] as const) {
+        reset();
+        await invalidateForEvent(qc, event, "w", client);
+        expect(hits["w:activity"], event.type).toBe(1);
+        expect(hits["w:files"], event.type).toBe(1);
+        expect(hits["w:notifs"], event.type).toBe(1);
+        expect(hits["w:counts"], event.type).toBe(1);
+        expect(hits["w:links"], event.type).toBe(1);
+        expect(hits["w2:activity"], event.type).toBe(0);
+        expect(hits["w2:files"], event.type).toBe(0);
+        expect(hits["w2:notifs"], event.type).toBe(0);
+        expect(hits["w2:counts"], event.type).toBe(0);
+        expect(hits["w2:links"], event.type).toBe(0);
+      }
+    } finally {
+      for (const w of watchers) w.off();
+      qc.clear();
+    }
   });
 });
 

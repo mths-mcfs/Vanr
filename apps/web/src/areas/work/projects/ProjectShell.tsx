@@ -1,21 +1,19 @@
 // One project's screen: owns the project's shared query-string state (view, search, grouping,
-// sorting, archived toggle and side-peek task) and exposes mount slots for header actions,
-// toolbar and views loaded on demand.
+// sorting, archived toggle and side-peek task), filter + saved view state, fail-closed project
+// permissions, and mount slots for header actions, toolbar and views loaded on demand.
+import { hashKey, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiQuery } from "@vanr/client/react";
+import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
   can,
   type Issue,
-  type IssueStage,
+  type IssueFilter,
   type Project,
   type ProjectStatus,
-  type ProjectTone,
   type ProjectViewType,
 } from "@vanr/contract";
 import {
   Button,
-  Callout,
-  EmptyState,
   Group,
   Icon,
   IdentityRow,
@@ -46,22 +44,25 @@ import {
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
-import { useLocale, useMessages } from "../../../i18n/react.tsx";
+import { useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
 import { useLiveSession } from "../../../session/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
+import { completeFilter, EMPTY_FILTER, matches, ruleCount } from "../issues/filter.ts";
 import {
   ISSUES_REFRESH_MS,
   isClosed,
   SEARCH_MAX,
   useActors,
-  useColumnName,
   useConfigures,
   useMyId,
 } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { ProjectListView } from "./ProjectListView.tsx";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog.tsx";
+import { ProjectToolbar } from "./ProjectToolbar.tsx";
 import { StatusManagerDialog } from "./StatusManagerDialog.tsx";
+import type { AssignablePerson } from "./TaskInlineCells.tsx";
 import { TaskPeek } from "./TaskPeek.tsx";
 import { TemplatesDialog, type TemplatesDialogMode } from "./TemplatesDialog.tsx";
 
@@ -75,14 +76,18 @@ export const PROJECT_VIEWS = [
 export const PROJECT_GROUP_BY = ["status", "assignee", "priority", "dueDate", "none"] as const;
 export type ProjectGroupBy = (typeof PROJECT_GROUP_BY)[number];
 
-export const PROJECT_SORT_BY = ["manual", "priority", "dueDate", "updated", "number", "title"] as const;
+export const PROJECT_SORT_BY = ["manual", "priority", "dueDate", "updatedAt", "title"] as const;
 export type ProjectSortBy = (typeof PROJECT_SORT_BY)[number];
 
 const ProjectSearch = z.object({
   view: z.enum(PROJECT_VIEWS).optional().catch(undefined),
   q: z.string().max(SEARCH_MAX).optional().catch(undefined),
   groupBy: z.enum(PROJECT_GROUP_BY).optional().catch(undefined),
-  sortBy: z.enum(PROJECT_SORT_BY).optional().catch(undefined),
+  sortBy: z
+    .enum(["manual", "priority", "dueDate", "updatedAt", "updated", "title"])
+    .transform((value): ProjectSortBy => (value === "updated" ? "updatedAt" : value))
+    .optional()
+    .catch(undefined),
   showArchived: z.enum(["1", "true"]).optional().catch(undefined),
   task: z
     .string()
@@ -111,14 +116,27 @@ export type ProjectViewProps = {
   readonly project: Project;
   readonly statuses: readonly ProjectStatus[];
   readonly issues: readonly Issue[];
+  readonly allProjectIssues: readonly Issue[];
   readonly issuesLoading: boolean;
   readonly issuesError: unknown;
+  readonly issuesSyncSeq: number;
+  readonly issuesVariantSyncSeq: number;
+  readonly issuesStaleFetching: boolean;
   readonly issuesTruncation: ProjectTasksTruncation;
   readonly onRetryIssues: () => void;
   readonly state: ProjectQueryState;
   readonly onUpdateState: (patch: Partial<ProjectQueryState>) => void;
   readonly onOpenTask: (issueNumber: number) => void;
   readonly onCloseTask: () => void;
+  readonly canEdit: boolean;
+  readonly canManage: boolean;
+  readonly filter: IssueFilter;
+  readonly onFilterChange: (filter: IssueFilter) => void;
+  readonly activeViewId: string | null;
+  readonly onActiveViewChange: (viewId: string | null) => void;
+  readonly assignablePeople: readonly AssignablePerson[];
+  readonly assignablePeopleReady: boolean;
+  readonly hasActiveFilter: boolean;
 };
 
 export type ProjectViewEntry = {
@@ -128,7 +146,13 @@ export type ProjectViewEntry = {
 
 export type ProjectShellSlots = {
   /** Header actions mounted beside the project identity. */
-  readonly headerActions?: ComponentType<{ workspaceId: string; project: Project }>;
+  readonly headerActions?: ComponentType<{
+    workspaceId: string;
+    project: Project;
+    leavingPrivate?: boolean;
+    onLeavingPrivateChange?: (leaving: boolean) => void;
+    writeLocked?: boolean;
+  }>;
   /** Toolbar mounted between the view switcher and the active view. */
   readonly toolbar?: ComponentType<ProjectViewProps>;
   /** Mounted project views, in tab order. Only mounted views appear in the view switcher. */
@@ -147,21 +171,19 @@ export function useProjectShell(): ProjectViewProps {
   return value;
 }
 
-const STAGE_TONE: Record<IssueStage, ProjectTone> = {
-  todo: "ink",
-  in_progress: "cobalt",
-  reviewing: "amber",
-  done: "moss",
-  canceled: "clay",
-};
-
-function statusTone(status: Pick<ProjectStatus, "color" | "stage">): ProjectTone {
-  return status.color ?? STAGE_TONE[status.stage];
-}
-
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
-  { id: "list", component: ProjectOverviewList },
+  { id: "list", component: ProjectListView },
 ];
+
+function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
+  const needle = rawQuery.trim().toLowerCase();
+  if (needle === "") return true;
+  const numericNeedle = needle.startsWith("#") ? needle.slice(1) : needle;
+  if (issue.title.toLowerCase().includes(needle)) return true;
+  if (numericNeedle !== "" && String(issue.number).includes(numericNeedle)) return true;
+  if (issue.labels.some((label) => label.toLowerCase().includes(needle))) return true;
+  return false;
+}
 
 export function ProjectShellScreen() {
   const { workspaceId, projectId } = useRouteParams("project");
@@ -185,6 +207,17 @@ function MissingProject({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+const REVOKED_PROJECTS = new WeakMap<object, Map<string, number>>();
+
+function revokedProjectsFor(queryClient: object): Map<string, number> {
+  let map = REVOKED_PROJECTS.get(queryClient);
+  if (map === undefined) {
+    map = new Map<string, number>();
+    REVOKED_PROJECTS.set(queryClient, map);
+  }
+  return map;
+}
+
 export function ProjectShell({
   workspaceId,
   projectId,
@@ -197,31 +230,155 @@ export function ProjectShell({
   const t = useMessages("work");
   const shell = useMessages("shell");
   const go = useGo();
+  const session = useLiveSession();
+  const isAdmin = useConfigures(workspaceId);
+  const myId = useMyId();
+  const actors = useActors(workspaceId);
   const address = useSearch(ProjectSearch, EMPTY_SEARCH);
+  const [filter, setFilter] = useState<IssueFilter>(EMPTY_FILTER);
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [leavingPrivate, setLeavingPrivate] = useState(false);
+
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
+
   const project = useApiQuery("getProject", { workspaceId, projectId });
   useInvalidateOn("issue.created", { method: "getProject", args: { workspaceId, projectId } });
   useInvalidateOn("issue.updated", { method: "getProject", args: { workspaceId, projectId } });
+
+  // S3: track 403/404 revocation on the QueryClient (surviving unmount/remount across navigation)
+  // keyed to the cached `dataUpdatedAt`, so navigating away and returning during a subsequent 5xx
+  // never resurrects revoked cached project data, while transient 5xx on a valid loaded project
+  // keeps the tree mounted in read-only mode so open drafts survive Retry.
+  const currentScopeKey = `${workspaceId}/${projectId}`;
+  const revokedMap = revokedProjectsFor(queryClient);
+
   const missing =
     project.isError &&
     isApiError(project.error) &&
     (project.error.status === 404 || project.error.status === 403);
-  const ready = !project.isError && project.data !== undefined;
+  if (missing) {
+    revokedMap.set(currentScopeKey, project.dataUpdatedAt);
+  } else {
+    const revokedAt = revokedMap.get(currentScopeKey);
+    if (
+      revokedAt !== undefined &&
+      project.isSuccess &&
+      !project.isError &&
+      !project.isFetching &&
+      project.data !== undefined &&
+      project.dataUpdatedAt > revokedAt
+    ) {
+      revokedMap.delete(currentScopeKey);
+    }
+  }
+  const revoked = missing || revokedMap.has(currentScopeKey);
+
+  const transientProjectError =
+    project.isError && !missing && !revoked && project.data !== undefined ? project.error : null;
+  const ready =
+    !missing &&
+    !revoked &&
+    project.data !== undefined &&
+    (!project.isError || transientProjectError !== null);
   useDocumentTitle(ready ? project.data.name : shell("route.project"));
+
+  useEffect(() => {
+    if (project.data?.visibility !== "private") setLeavingPrivate(false);
+  }, [project.data?.visibility]);
 
   const sectors = useApiQuery(
     "listSectors",
     { workspaceId, query: { archived: "1" } },
     { enabled: ready && project.data.sectorId !== null },
   );
-  const q = address.q?.trim() ?? "";
-  const issuesQuery = useApiQuery(
-    "listIssues",
-    { workspaceId, ...(q !== "" && { query: { q } }) },
-    {
-      enabled: ready,
-      refetchInterval: ISSUES_REFRESH_MS,
-      placeholderData: (previous) => previous,
-    },
+
+  const showArchived = address.showArchived !== undefined;
+  const issuesArgs = useMemo(
+    () => ({
+      workspaceId,
+      query: {
+        projectId,
+        ...(showArchived && { includeArchived: true }),
+      },
+    }),
+    [projectId, showArchived, workspaceId],
+  );
+  const issuesQuery = useApiQuery("listIssues", issuesArgs, {
+    enabled: ready,
+    refetchInterval: ISSUES_REFRESH_MS,
+    placeholderData: (previous) => previous,
+  });
+
+  // S2: monotonic counter incremented ONLY when a real (non-manual) listIssues fetch resolves cleanly,
+  // tracked globally and per listIssues query variant (normal vs includeArchived).
+  const globalSyncSeqRef = useRef(0);
+  const variantSyncMapRef = useRef(new Map<string, number>());
+  const [issuesSyncSeq, setIssuesSyncSeq] = useState(0);
+  const normalIssuesHash = useMemo(
+    () => hashKey(queryKey(client, "listIssues", { workspaceId, query: { projectId } })),
+    [client, projectId, workspaceId],
+  );
+  const archivedIssuesHash = useMemo(
+    () =>
+      hashKey(
+        queryKey(client, "listIssues", {
+          workspaceId,
+          query: { projectId, includeArchived: true },
+        }),
+      ),
+    [client, projectId, workspaceId],
+  );
+  const currentIssuesHash = showArchived ? archivedIssuesHash : normalIssuesHash;
+  useEffect(() => {
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      const hash = event.query.queryHash;
+      if (hash !== normalIssuesHash && hash !== archivedIssuesHash) return;
+      if (event.action.type === "success" && event.action.manual !== true) {
+        globalSyncSeqRef.current += 1;
+        variantSyncMapRef.current.set(hash, globalSyncSeqRef.current);
+        setIssuesSyncSeq(globalSyncSeqRef.current);
+      }
+    });
+  }, [archivedIssuesHash, normalIssuesHash, queryClient]);
+  const issuesVariantSyncSeq = variantSyncMapRef.current.get(currentIssuesHash) ?? 0;
+  const issuesStaleFetching =
+    issuesQuery.isFetching && (issuesQuery.isStale || issuesQuery.isPlaceholderData);
+
+  const allProjectIssues = useMemo(
+    () =>
+      (issuesQuery.data ?? []).filter(
+        (issue) => issue.projectId === projectId && (showArchived || (issue.archivedAt ?? null) === null),
+      ),
+    [issuesQuery.data, projectId, showArchived],
+  );
+
+  // D6 & S2: never query project members on workspace/sector projects or while leaving private.
+  // For admins on an empty private project, defer fetching until tasks exist or settings open.
+  const privateMembersEnabled =
+    ready &&
+    project.data.visibility === "private" &&
+    !leavingPrivate &&
+    (!isAdmin || allProjectIssues.length > 0);
+  const privateMembersQuery = useApiQuery(
+    "listProjectMembers",
+    { workspaceId, projectId },
+    { enabled: privateMembersEnabled },
+  );
+
+  // S9: mirror work-access.ts — sector leads can manage shared views on non-private sector-linked projects.
+  const isProjectCreator = ready && project.data.createdBy !== null && project.data.createdBy === myId;
+  const sectorMembersEnabled =
+    ready &&
+    !isAdmin &&
+    !isProjectCreator &&
+    project.data.visibility !== "private" &&
+    project.data.sectorId !== null;
+  const sectorMembersQuery = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: project.data?.sectorId ?? "" },
+    { enabled: sectorMembersEnabled },
   );
 
   const mountedViews = slots?.views ?? DEFAULT_PROJECT_VIEWS;
@@ -238,16 +395,18 @@ export function ProjectShell({
     return fallbackView;
   }, [address.view, fallbackView, mountedViews]);
 
+  const q = address.q?.trim() ?? "";
+
   const state = useMemo<ProjectQueryState>(
     () => ({
       view: activeView,
       q,
       groupBy: address.groupBy ?? "status",
       sortBy: address.sortBy ?? "manual",
-      showArchived: address.showArchived !== undefined,
+      showArchived,
       task: address.task,
     }),
-    [activeView, address.groupBy, address.showArchived, address.sortBy, address.task, q],
+    [activeView, address.groupBy, address.sortBy, address.task, q, showArchived],
   );
 
   const updateState = useCallback(
@@ -273,13 +432,12 @@ export function ProjectShell({
   );
   const closeTask = useCallback(() => updateState({ task: undefined }), [updateState]);
 
-  const projectIssues = useMemo(
-    () =>
-      (issuesQuery.data ?? []).filter(
-        (issue) =>
-          issue.projectId === projectId && (state.showArchived || (issue.archivedAt ?? null) === null),
-      ),
-    [issuesQuery.data, projectId, state.showArchived],
+  const completedFilter = useMemo(() => completeFilter(filter), [filter]);
+  const hasActiveFilter = q !== "" || ruleCount(completedFilter) > 0;
+
+  const filteredIssues = useMemo(
+    () => allProjectIssues.filter((issue) => matchesQuickSearch(issue, q) && matches(issue, completedFilter)),
+    [allProjectIssues, completedFilter, q],
   );
 
   const statuses = useMemo(
@@ -291,6 +449,91 @@ export function ProjectShell({
     [project.isError, project.isFetching],
   );
 
+  const meReady =
+    session.me !== null &&
+    session.me !== undefined &&
+    session.isSuccess &&
+    !session.failed &&
+    !session.isFetching;
+  const projectFresh = project.isSuccess && !project.isError && !project.isFetching;
+  const privateMembersFresh =
+    !privateMembersEnabled ||
+    (privateMembersQuery.isSuccess && !privateMembersQuery.isError && !privateMembersQuery.isFetching);
+  const isSectorLead =
+    sectorMembersEnabled &&
+    sectorMembersQuery.isSuccess &&
+    !sectorMembersQuery.isError &&
+    !sectorMembersQuery.isFetching &&
+    sectorMembersQuery.data.some((member) => member.userId === myId && member.role === "lead");
+
+  const { assignablePeople, assignablePeopleReady } = useMemo(() => {
+    if (!ready || project.data.visibility !== "private") {
+      return { assignablePeople: actors.people, assignablePeopleReady: true };
+    }
+    if (
+      !privateMembersQuery.isSuccess ||
+      privateMembersQuery.isError ||
+      privateMembersQuery.isFetching ||
+      privateMembersQuery.data === undefined
+    ) {
+      return { assignablePeople: [] as AssignablePerson[], assignablePeopleReady: false };
+    }
+    const byId = new Map(actors.people.map((person) => [person.id, person]));
+    const people = privateMembersQuery.data
+      .map((member) => {
+        const known = byId.get(member.userId);
+        return {
+          id: member.userId,
+          name: member.name ?? known?.name ?? member.userId,
+          handle: member.handle ?? known?.handle ?? "",
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return { assignablePeople: people, assignablePeopleReady: true };
+  }, [
+    actors.people,
+    privateMembersQuery.data,
+    privateMembersQuery.isError,
+    privateMembersQuery.isFetching,
+    privateMembersQuery.isSuccess,
+    project.data?.visibility,
+    ready,
+  ]);
+
+  // S3 fail closed: separate cached reads from write authorization. Require getMe, getProject, and
+  // (when enabled) listProjectMembers to be resolved cleanly without error or in-flight revalidation,
+  // checked BEFORE the admin shortcut.
+  const { canEdit, canManage } = useMemo(() => {
+    if (!ready || !meReady || !projectFresh) return { canEdit: false, canManage: false };
+    if (project.data.visibility === "private") {
+      if (leavingPrivate || !privateMembersFresh) {
+        return { canEdit: false, canManage: false };
+      }
+      if (isAdmin) return { canEdit: true, canManage: true };
+      const role = privateMembersQuery.data?.find((member) => member.userId === myId)?.role ?? null;
+      return {
+        canEdit: role === "editor" || role === "manager",
+        canManage: role === "manager",
+      };
+    }
+    return {
+      canEdit: true,
+      canManage: isAdmin || isProjectCreator || isSectorLead,
+    };
+  }, [
+    isAdmin,
+    isProjectCreator,
+    isSectorLead,
+    leavingPrivate,
+    meReady,
+    myId,
+    privateMembersFresh,
+    privateMembersQuery.data,
+    project.data?.visibility,
+    projectFresh,
+    ready,
+  ]);
+
   if (project.isPending) {
     return (
       <>
@@ -300,16 +543,24 @@ export function ProjectShell({
     );
   }
   if (missing) return <MissingProject workspaceId={workspaceId} />;
-  if (project.isError) {
+  if (revoked || (project.isError && transientProjectError === null)) {
     return (
       <>
         <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
         <ScreenError
           title={t("project.failed")}
-          error={project.error}
+          error={project.isError ? project.error : new Error("Project access revoked")}
           onRetry={() => void project.refetch()}
           namespace="work"
         />
+      </>
+    );
+  }
+  if (project.data === undefined) {
+    return (
+      <>
+        <h1 className="vr-visually-hidden">{shell("route.project")}</h1>
+        <ScreenLoading />
       </>
     );
   }
@@ -319,18 +570,20 @@ export function ProjectShell({
     data.sectorId === null
       ? null
       : (sectors.data?.find((each) => each.id === data.sectorId && !isArchived(each)) ?? null);
-  const openCount = data.openIssueCount ?? projectIssues.filter((issue) => !isClosed(issue.status)).length;
+  const openCount =
+    data.openIssueCount ??
+    allProjectIssues.filter((issue) => (issue.archivedAt ?? null) === null && !isClosed(issue.status)).length;
   const totalFetchedIssues = issuesQuery.data?.length ?? 0;
   const issuesTruncation: ProjectTasksTruncation =
     issuesQuery.isPending || issuesQuery.isError
       ? null
       : totalFetchedIssues >= WORKSPACE_ISSUE_LIMIT
         ? "limit"
-        : state.q === "" && (data.openIssueCount ?? 0) > 0 && projectIssues.length === 0
+        : state.q === "" && (data.openIssueCount ?? 0) > 0 && allProjectIssues.length === 0
           ? "incomplete"
           : null;
   const HeaderActions = slots?.headerActions ?? DefaultProjectHeaderActions;
-  const Toolbar = slots?.toolbar;
+  const Toolbar = slots?.toolbar ?? ProjectToolbar;
   const ActiveView = mountedViews.find((entry) => entry.id === activeView)?.component;
   const peeking = state.task !== undefined;
 
@@ -338,22 +591,45 @@ export function ProjectShell({
     workspaceId,
     project: data,
     statuses,
-    issues: projectIssues,
+    issues: filteredIssues,
+    allProjectIssues,
     issuesLoading: issuesQuery.isPending,
     issuesError: issuesQuery.isError ? issuesQuery.error : null,
+    issuesSyncSeq,
+    issuesVariantSyncSeq,
+    issuesStaleFetching,
     issuesTruncation,
     onRetryIssues: () => void issuesQuery.refetch(),
     state,
     onUpdateState: updateState,
     onOpenTask: openTask,
     onCloseTask: closeTask,
+    canEdit,
+    canManage,
+    filter,
+    onFilterChange: setFilter,
+    activeViewId,
+    onActiveViewChange: setActiveViewId,
+    assignablePeople,
+    assignablePeopleReady,
+    hasActiveFilter,
   };
 
   return (
     <ProjectShellContext.Provider value={viewProps}>
       <ProjectFreshnessContext.Provider value={freshness}>
         <Screen
-          width={activeView === "board" || activeView === "timeline" ? "full" : peeking ? "wide" : "default"}
+          width={
+            activeView === "board" || activeView === "timeline"
+              ? "full"
+              : activeView === "list"
+                ? peeking
+                  ? "full"
+                  : "wide"
+                : peeking
+                  ? "wide"
+                  : "default"
+          }
           className="project-screen"
         >
           <Group className="project-head">
@@ -363,7 +639,20 @@ export function ProjectShell({
               nameAs="h1"
               {...(data.description !== null &&
                 data.description.trim() !== "" && { description: data.description })}
-              trailing={<HeaderActions workspaceId={workspaceId} project={data} />}
+              trailing={
+                <HeaderActions
+                  workspaceId={workspaceId}
+                  project={data}
+                  leavingPrivate={leavingPrivate}
+                  onLeavingPrivateChange={setLeavingPrivate}
+                  writeLocked={
+                    !ready ||
+                    !meReady ||
+                    !projectFresh ||
+                    (data.visibility === "private" && (leavingPrivate || !privateMembersFresh))
+                  }
+                />
+              }
             />
             <div className="project-head__meta">
               {sector !== null && (
@@ -408,7 +697,15 @@ export function ProjectShell({
             </div>
           )}
 
-          {Toolbar !== undefined && <Toolbar {...viewProps} />}
+          {transientProjectError !== null && (
+            <PartError
+              title={t("project.failed")}
+              error={transientProjectError}
+              onRetry={() => void project.refetch()}
+            />
+          )}
+
+          <Toolbar {...viewProps} />
 
           <div className={peeking ? "work-split is-peeking" : "work-split"}>
             <div className="work-split__main">
@@ -435,9 +732,15 @@ export function ProjectShell({
 export function DefaultProjectHeaderActions({
   workspaceId,
   project,
+  leavingPrivate: controlledLeaving,
+  onLeavingPrivateChange,
+  writeLocked = false,
 }: {
   workspaceId: string;
   project: Project;
+  leavingPrivate?: boolean;
+  onLeavingPrivateChange?: (leaving: boolean) => void;
+  writeLocked?: boolean;
 }) {
   const t = useMessages("work");
   const shellContext = useContext(ProjectShellContext);
@@ -458,13 +761,19 @@ export function DefaultProjectHeaderActions({
   const [templateDialog, setTemplateDialog] = useState<
     "apply-task" | "save-project" | "apply-project" | null
   >(null);
-  const [leavingPrivate, setLeavingPrivate] = useState(false);
+  const [localLeavingPrivate, setLocalLeavingPrivate] = useState(false);
   const templatesTrigger = useRef<HTMLButtonElement>(null);
   const statusesTrigger = useRef<HTMLButtonElement>(null);
   const settingsTrigger = useRef<HTMLButtonElement>(null);
 
+  const leavingPrivate = controlledLeaving ?? localLeavingPrivate;
+  const setLeavingPrivate = (next: boolean) => {
+    setLocalLeavingPrivate(next);
+    onLeavingPrivateChange?.(next);
+  };
+
   useEffect(() => {
-    if (project.visibility !== "private") setLeavingPrivate(false);
+    if (project.visibility !== "private") setLocalLeavingPrivate(false);
   }, [project.visibility]);
 
   // D6 & S2: never query project members on workspace/sector projects or while leaving private.
@@ -567,6 +876,8 @@ export function DefaultProjectHeaderActions({
           ? { kind: "save-project", project, statuses }
           : { kind: "apply-project", initialSectorId: project.sectorId, project };
 
+  const actionsDisabled = writeLocked || !canManage;
+
   return (
     <div className="project-head__actions">
       <Menu>
@@ -596,14 +907,17 @@ export function DefaultProjectHeaderActions({
           </MenuItem>
         </MenuContent>
       </Menu>
-      {canManage && (
+      {(canManage || dialog !== null) && (
         <>
           <Button
             ref={statusesTrigger}
             variant="secondary"
             size="sm"
+            disabled={actionsDisabled}
             icon={<Icon icon={SlidersHorizontal} size="sm" />}
-            onClick={() => setDialog("statuses")}
+            onClick={() => {
+              if (!actionsDisabled) setDialog("statuses");
+            }}
           >
             {t("project.statuses.action")}
           </Button>
@@ -611,8 +925,11 @@ export function DefaultProjectHeaderActions({
             ref={settingsTrigger}
             variant="secondary"
             size="sm"
+            disabled={actionsDisabled}
             icon={<Icon icon={Settings} size="sm" />}
-            onClick={() => setDialog("settings")}
+            onClick={() => {
+              if (!actionsDisabled) setDialog("settings");
+            }}
           >
             {t("project.settings.action")}
           </Button>
@@ -633,6 +950,7 @@ export function DefaultProjectHeaderActions({
           workspaceId={workspaceId}
           projectId={project.id}
           {...(project.statuses !== undefined && { initialStatuses: project.statuses })}
+          readOnly={actionsDisabled}
           onClose={() => setDialog(null)}
           returnFocus={() => statusesTrigger.current?.focus()}
         />
@@ -641,6 +959,7 @@ export function DefaultProjectHeaderActions({
         <ProjectSettingsDialog
           workspaceId={workspaceId}
           project={project}
+          readOnly={actionsDisabled}
           onClose={() => {
             setLeavingPrivate(false);
             setDialog(null);
@@ -650,153 +969,5 @@ export function DefaultProjectHeaderActions({
         />
       )}
     </div>
-  );
-}
-
-/** Read-only overview of the project's statuses and tasks. */
-function ProjectOverviewList({
-  workspaceId,
-  statuses,
-  issues,
-  issuesLoading,
-  issuesError,
-  issuesTruncation,
-  onRetryIssues,
-  onOpenTask,
-}: ProjectViewProps) {
-  const t = useMessages("work");
-  const { locale } = useLocale();
-  const actors = useActors(workspaceId);
-  const columnName = useColumnName();
-
-  const grouped = useMemo(() => {
-    const byStatus = new Map<string, Issue[]>();
-    const known = new Set(statuses.map((status) => status.id));
-    for (const issue of issues) {
-      const targetId = known.has(issue.columnId)
-        ? issue.columnId
-        : (statuses.find((status) => status.stage === issue.status)?.id ?? statuses[0]?.id);
-      if (targetId === undefined) continue;
-      const list = byStatus.get(targetId);
-      if (list === undefined) byStatus.set(targetId, [issue]);
-      else list.push(issue);
-    }
-    for (const list of byStatus.values()) {
-      list.sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number);
-    }
-    return statuses.map((status) => ({
-      status,
-      items: byStatus.get(status.id) ?? [],
-    }));
-  }, [issues, statuses]);
-
-  const formatDue = (dueDate: string | null) =>
-    dueDate === null
-      ? null
-      : new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(
-          new Date(`${dueDate.slice(0, 10)}T12:00:00`),
-        );
-
-  return (
-    <div className="project-overview">
-      {statuses.length > 0 && (
-        <ul className="project-statuses" aria-label={t("project.statuses.label")}>
-          {grouped.map(({ status, items }) => (
-            <li key={status.id} className="project-status">
-              <span className="project-tone-dot" data-tone={statusTone(status)} aria-hidden="true" />
-              <span>{columnName(status)}</span>
-              <span className="project-status__count">{items.length}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {issuesTruncation !== null && (
-        <Callout tone="warning" title={t("project.tasks.truncated.title")}>
-          {issuesTruncation === "limit"
-            ? t("project.tasks.truncated.body", { limit: WORKSPACE_ISSUE_LIMIT })
-            : t("project.tasks.incomplete.body")}
-        </Callout>
-      )}
-
-      {issuesLoading ? (
-        <PartLoading />
-      ) : issuesError !== null && issues.length === 0 ? (
-        <PartError title={t("project.tasks.failed")} error={issuesError} onRetry={onRetryIssues} />
-      ) : issues.length === 0 ? (
-        issuesTruncation !== null ? null : (
-          <EmptyState title={t("project.tasks.empty.title")} description={t("project.tasks.empty.body")} />
-        )
-      ) : statuses.length === 0 ? (
-        <Group list>
-          {issues.map((issue) => (
-            <ProjectTaskRow
-              key={issue.id}
-              issue={issue}
-              assignee={issue.assignee === null ? t("nobody") : actors.name(issue.assignee)}
-              due={formatDue(issue.dueDate)}
-              onOpen={() => onOpenTask(issue.number)}
-            />
-          ))}
-        </Group>
-      ) : (
-        grouped
-          .filter((group) => group.items.length > 0)
-          .map(({ status, items }) => (
-            <Group
-              key={status.id}
-              label={
-                <span className="project-status-group__label">
-                  <span className="project-tone-dot" data-tone={statusTone(status)} aria-hidden="true" />
-                  <span>{columnName(status)}</span>
-                </span>
-              }
-              list
-            >
-              {items.map((issue) => (
-                <ProjectTaskRow
-                  key={issue.id}
-                  issue={issue}
-                  assignee={issue.assignee === null ? t("nobody") : actors.name(issue.assignee)}
-                  due={formatDue(issue.dueDate)}
-                  onOpen={() => onOpenTask(issue.number)}
-                />
-              ))}
-            </Group>
-          ))
-      )}
-    </div>
-  );
-}
-
-function ProjectTaskRow({
-  issue,
-  assignee,
-  due,
-  onOpen,
-}: {
-  issue: Issue;
-  assignee: string;
-  due: string | null;
-  onOpen: () => void;
-}) {
-  const t = useMessages("work");
-  return (
-    <Row
-      title={
-        <>
-          <span className="work-row__number">#{issue.number}</span> {issue.title}
-        </>
-      }
-      detail={assignee}
-      value={
-        due !== null
-          ? t("list.due", { date: due })
-          : issue.priority === "none"
-            ? ""
-            : t(`priority.${issue.priority}`)
-      }
-      onClick={onOpen}
-    />
   );
 }

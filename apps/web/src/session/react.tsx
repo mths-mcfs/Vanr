@@ -29,10 +29,7 @@ export function useSession(): {
   };
 }
 
-/**
- * Live session state for write/admin guards that must fail closed while `getMe` is revalidating or errored.
- * Separate from `useSession()` so screens like sign-in/invitation flows do not re-render on `isFetching`.
- */
+/** Opt-in session hook that also subscribes to background revalidation (`isFetching` / `isSuccess`). */
 export function useLiveSession(): {
   me: Me | null | undefined;
   isLoading: boolean;

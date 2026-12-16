@@ -59,6 +59,7 @@ import {
   pageLocked,
   pinnedOfficialMeta,
   rejectNul,
+  requireAgentEditsManager,
   requirePageGovernor,
   requireReader,
   requireVisibleCover,
@@ -234,6 +235,10 @@ export async function patchMeta(
     // Before the version: who lost the page gets a 404, never the version it is at now.
     await requireWriter(tx, page.workspaceId, who);
     await requireReader(tx, page, who);
+    // Check `agentEdits` ACL on the original locked row BEFORE any `sectorId` change or version bump.
+    if (input.agentEdits !== undefined) {
+      await requireAgentEditsManager(tx, page, me.userId);
+    }
     if (page.version !== input.parentVersion)
       throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
         currentVersion: page.version,

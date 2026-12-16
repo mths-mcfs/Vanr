@@ -7,12 +7,14 @@ import { z } from "zod";
 import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import {
+  accessibleSourceSql,
   countsFor,
   filterSql,
   listNotifications,
   publishNotification,
   publishNotifications,
   reclassify,
+  seesNotificationIssue,
   toNotification,
 } from "../notifications";
 import { saveSettings, settingsFor, settingsSchema } from "../notify-settings";
@@ -64,7 +66,7 @@ async function mine(deps: AppDeps, me: WorkspaceMember, id: string) {
         eq(notifications.userId, me.userId),
       ),
     );
-  if (!row) throw notFound("Notification not found");
+  if (!row || !(await seesNotificationIssue(deps.db, row))) throw notFound("Notification not found");
   return row;
 }
 
@@ -216,6 +218,7 @@ export function registerNotifications(app: Hono<AppEnv>) {
           isNull(notifications.readAt),
           isNull(notifications.doneAt),
           sql`(${notifications.mutedUntil} is null or ${notifications.mutedUntil} <= ${at.toISOString()}::timestamptz)`,
+          accessibleSourceSql(me.workspaceId, me.userId),
           filterSql(filter ?? "all"),
         ),
       )

@@ -8,7 +8,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import { can, type WikiAnchor, type WikiPropDef } from "@vanr/contract";
+import { can, type WikiAnchor, type WikiMentionRef, type WikiPropDef } from "@vanr/contract";
 import {
   AgentSigil,
   Avatar,
@@ -44,7 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
+import { useGo, useGoToAddress, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -53,6 +53,7 @@ import type { CommentHighlights } from "../editor/comments-plugin.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
+import { createWikiFileUploader, type WikiUploadAccess } from "../editor/upload.ts";
 import {
   consumeNewlyCreated,
   linkResolver,
@@ -73,6 +74,7 @@ import {
   useProposed,
   useReview,
 } from "./Annotations.tsx";
+import { BacklinksFooter } from "./BacklinksFooter.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { EmptyTemplates } from "./EmptyTemplates.tsx";
 import {
@@ -154,8 +156,21 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const when = useRelativeTime();
   const name = useActorName(workspaceId);
   const go = useGo();
+  const goToAddress = useGoToAddress();
   const toast = useToast();
   const { api } = useVanrClient();
+  const uploadInlineFile = useMemo(() => createWikiFileUploader(api), [api]);
+  const resolveUploadAccess = useCallback(
+    async (signal?: AbortSignal): Promise<WikiUploadAccess> => {
+      const fresh = await api.getWikiPage(
+        { workspaceId, pageId: slug },
+        signal !== undefined ? { signal } : undefined,
+      );
+      if (!fresh.editable) throw new Error("upload.readOnly");
+      return fresh.access;
+    },
+    [api, slug, workspaceId],
+  );
   const { role, userId } = useRole(workspaceId);
   const refresh = useWikiRefresh(workspaceId);
   const page = useApiQuery("getWikiPage", { workspaceId, pageId: slug }, { refetchOnMount: "always" });
@@ -170,6 +185,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [title, setTitle] = useState<string | null>(null);
   const [openWhiteboardId, setOpenWhiteboardId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [confirmingDirectEdits, setConfirmingDirectEdits] = useState(false);
   // Who reads the page is being saved: restricting moves it to a new address and closes this live document.
   const [restricting, setRestricting] = useState(false);
   const restrictingNow = useRef(false);
@@ -193,6 +209,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const liveEditorReadyRef = useRef(false);
   const liveSyncedRef = useRef(false);
   const editableRef = useRef(false);
+  const editorEditableRef = useRef(false);
   const canApplyTemplateRef = useRef(false);
   const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
   const ownVersionRef = useRef(0);
@@ -348,8 +365,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
+        // A1/A4: revoke editability and uploads synchronously in the same tick as 4409/4403 before React flushes effects.
+        mayWrite.current = false;
+        editableRef.current = false;
+        editorEditableRef.current = false;
+        editor.current?.lockEditing();
         setConflict(null);
         setDeleting(false);
+        setConfirmingDirectEdits(false);
         // Who reads the page is the creator's or an admin's: a lock or a lost read takes it away. The
         // close this person's own restriction causes leaves their save to finish.
         if (!restrictingNow.current && addressNow.current.about === "access") openAbout("page");
@@ -498,6 +521,48 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     (target: string) => void go("wiki", { workspaceId }, { search: { new: target } }),
     [go, workspaceId],
   );
+  const searchMentions = useCallback(
+    async (q: string) => {
+      const result = await api.searchWikiMentions({ workspaceId, query: { q, limit: 20 } });
+      return result.items;
+    },
+    [api, workspaceId],
+  );
+  const resolveMentions = useCallback(
+    async (refs: readonly WikiMentionRef[]) => {
+      const result = await api.resolveWikiMentions({ workspaceId, body: { refs: [...refs] } });
+      return result.mentions;
+    },
+    [api, workspaceId],
+  );
+  const createSubpage = useCallback(
+    async (subpageTitle: string): Promise<{ slug: string; title: string } | null> => {
+      const current = page.data;
+      const parentId = current?.id?.trim() ?? "";
+      // A5 & A1: require a verified parent id and active write access; never create an open root page.
+      if (current === undefined || parentId === "" || !mayWrite.current || !editorEditableRef.current) {
+        return null;
+      }
+      try {
+        const created = await api.createWikiPage({
+          workspaceId,
+          body: {
+            title: subpageTitle,
+            parentId,
+            inheritParentAccess: true,
+            ...(current.folder !== "" && { folder: current.folder }),
+          },
+        });
+        void refresh();
+        return { slug: created.slug, title: created.title };
+      } catch (error) {
+        setFailure(error);
+        return null;
+      }
+    },
+    [api, page.data, refresh, workspaceId],
+  );
+  const canEditNow = useCallback(() => mayWrite.current && editorEditableRef.current, []);
   const hooks = useMemo(
     () => ({
       resolve,
@@ -683,6 +748,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     if (input.value === "Untitled") input.select();
   }, [canFocusNewTitle, p, slug, workspaceId]);
 
+  // A read the live document revoked counts at once, even before (or if never) the page reads again.
+  const denied = live.status === "denied";
+  const outdated = live.status === "outdated";
+  // Offline, the live document still takes edits: they wait in it and sync on reconnect.
+  // One rule for every write control: the page says this person may edit it, and the live document has
+  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
+  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
+  const mayEdit = p?.editable === true && !denied && !outdated && !live.readOnly;
+  const canWrite = mayEdit && !restricting;
+  const canChangeAgentEdits = canWrite && p?.agentEditsEditable === true;
+  useEffect(() => {
+    if (!canChangeAgentEdits || p?.agentEdits !== "propose") setConfirmingDirectEdits(false);
+  }, [canChangeAgentEdits, p?.agentEdits]);
+
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
       return (
@@ -711,20 +790,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // The trash is for who wrote the first version, or an admin: the server's rule (an agent's version
   // made for someone doesn't count).
   const createdIt = firstAuthor?.type === "person" && firstAuthor.id === userId;
-  // A read the live document revoked counts at once, even before (or if never) the page reads again.
-  const denied = live.status === "denied";
-  const outdated = live.status === "outdated";
   const pageGoverned = hasActiveOfficial(p) || docStatusOf(p) === "archived";
   const mayDelete =
     !denied && (admin || (!p.locked && !live.readOnly && (pageGoverned ? governs : createdIt)));
-  // Offline, the live document still takes edits: they wait in it and sync on reconnect.
-  // One rule for every write control: the page says this person may edit it, and the live document has
-  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
-  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
-  const mayEdit = p.editable && !denied && !outdated && !live.readOnly;
-  const canWrite = mayEdit && !restricting;
   const canEditMeta = canWrite && (docKindOf(p) !== "policy" || !pageGoverned || governs);
   const editable = canWrite && editing && source?.kind === "live";
+  editorEditableRef.current = editable;
   if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
   const toggleWide = () => {
     setWide((current) => {
@@ -1230,12 +1301,16 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     {p.isTemplate === true ? t("template.unmark") : t("template.mark")}
                   </MenuItem>
                 )}
-                {canWrite && (
+                {canChangeAgentEdits && (
                   <MenuItem
                     icon={<Icon icon={UserRoundCheck} />}
-                    onSelect={() =>
-                      void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
-                    }
+                    onSelect={() => {
+                      if (p.agentEdits === "propose") {
+                        setConfirmingDirectEdits(true);
+                      } else {
+                        void writeMeta({ agentEdits: "propose" });
+                      }
+                    }}
                   >
                     {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
                   </MenuItem>
@@ -1402,14 +1477,25 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     // A new published text, while the live document is away, is a new read-only document.
                     key={source.kind}
                     ref={editor}
+                    workspaceId={workspaceId}
                     source={source}
                     editable={editable}
                     label={t("page.editor", { title: p.title })}
                     pages={pages}
                     hooks={hooks}
+                    searchMentions={searchMentions}
+                    resolveMentions={resolveMentions}
+                    openAddress={(next) => void goToAddress(next)}
+                    onCreateSubpage={createSubpage}
+                    allowCreateSubpage={Boolean(p.id?.trim())}
+                    canEditNow={canEditNow}
                     proposed={proposed}
                     commentHighlights={commentHighlights}
                     provenance={provenanceOverlay}
+                    pageId={slug}
+                    access={p.access}
+                    onUploadFile={uploadInlineFile}
+                    onResolveAccess={resolveUploadAccess}
                     renderChange={(change, edited) => (
                       <ProposedChangeCard
                         workspaceId={workspaceId}
@@ -1450,6 +1536,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   }}
                 />
               )}
+              <BacklinksFooter
+                workspaceId={workspaceId}
+                slug={p.slug}
+                inboundLinks={p.inboundLinks}
+                pages={pages}
+              />
             </article>
           </Screen>
           {showToc && (
@@ -1581,6 +1673,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           onClose={() => setOpenWhiteboardId(null)}
         />
       )}
+      <ConfirmDialog
+        open={confirmingDirectEdits && canChangeAgentEdits && p.agentEdits === "propose"}
+        onOpenChange={setConfirmingDirectEdits}
+        title={t("page.agentsEditConfirmTitle", { title: p.title })}
+        description={t("page.agentsEditConfirmBody")}
+        confirmLabel={t("page.agentsEditConfirm")}
+        cancelLabel={common("action.cancel")}
+        confirming={busy.has("meta")}
+        onConfirm={() => {
+          void writeMeta({ agentEdits: "direct" }).finally(() => {
+            setConfirmingDirectEdits(false);
+          });
+        }}
+      />
       <ConfirmDialog
         // A confirmation open when the right to delete goes away closes with it.
         open={deleting && mayDelete}
