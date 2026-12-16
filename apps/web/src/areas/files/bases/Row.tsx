@@ -5,6 +5,7 @@
 // Unsaved title or text is flushed before opening as a page, and guarded on every other exit.
 import { useQueryClient } from "@tanstack/react-query";
 import { type ShouldBlockFn, useBlocker } from "@tanstack/react-router";
+import { isApiError } from "@vanr/client";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Base, BaseTable } from "@vanr/contract";
 import {
@@ -36,6 +37,7 @@ import { type SaveRowResult, useSaveRow } from "./data.ts";
 import type { CellContext } from "./model.ts";
 
 const BODY_MAX = 500_000;
+const isLost = (error: unknown) => isApiError(error) && (error.status === 403 || error.status === 404);
 
 function UnsavedChangesDialog({
   open,
@@ -166,13 +168,23 @@ function RowEditor({
   const titleEditSeq = useRef(0);
   const bodyEditSeq = useRef(0);
   const draftVersionRef = useRef<number | null>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<SaveRowResult> | null>(null);
   const inFlightCountRef = useRef(0);
   const savingBodyRef = useRef(false);
   const openingFullPageRef = useRef(false);
   const resolvingLeaveRef = useRef(false);
-  const flushLockRef = useRef(false);
+  const flushPromiseRef = useRef<Promise<boolean> | null>(null);
+  const navIntentRef = useRef(0);
   const bypassNextNavRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!titleTyped.current) {
@@ -203,10 +215,11 @@ function RowEditor({
         return false;
       }
       if (!hasPendingEdits()) return false;
-      if (full) return next.pathname !== current.pathname;
-      if (next.pathname !== current.pathname) return true;
-      const nextSearch = next.search as Record<string, unknown>;
-      return nextSearch.row !== rowId;
+      const leaves = full
+        ? next.pathname !== current.pathname
+        : next.pathname !== current.pathname || (next.search as Record<string, unknown>).row !== rowId;
+      if (leaves) navIntentRef.current += 1;
+      return leaves;
     },
     [full, hasPendingEdits, rowId],
   );
@@ -250,7 +263,7 @@ function RowEditor({
   ): Promise<SaveRowResult> => {
     const currentSaved = savedRef.current;
     if (currentSaved === undefined) {
-      return { ok: false, error: new Error(t("row.failed")), conflict: false };
+      return { ok: false, error: new Error(t("row.failed")) };
     }
     const isDraftWrite = tracked.titleSeq !== undefined || tracked.bodySeq !== undefined;
     const baseVersion =
@@ -259,7 +272,7 @@ function RowEditor({
       baseVersion === currentSaved.version ? currentSaved : { ...currentSaved, version: baseVersion };
 
     if (isDraftWrite) inFlightCountRef.current += 1;
-    const run = save(baseRow, patch);
+    const run = save(baseRow, patch, undefined, isDraftWrite ? { pinVersion: true } : undefined);
     if (isDraftWrite) inFlightRef.current = run;
     let result: SaveRowResult;
     try {
@@ -315,34 +328,48 @@ function RowEditor({
     return result;
   };
 
-  const flush = async (): Promise<boolean> => {
-    if (flushLockRef.current) return false;
-    flushLockRef.current = true;
-    try {
-      while (inFlightRef.current !== null) {
-        const pending = inFlightRef.current;
-        const settled = await pending;
-        if (!settled.ok) return false;
-      }
-      while (savedRef.current !== undefined) {
-        const titleDirty = titleRef.current !== savedTitleRef.current;
-        const bodyDirty = bodyRef.current !== savedBodyRef.current;
-        if (!titleDirty && !bodyDirty) return true;
-        const capturedTitleSeq = titleDirty ? titleEditSeq.current : undefined;
-        const capturedBodySeq = bodyDirty ? bodyEditSeq.current : undefined;
-        const patch: Parameters<typeof save>[1] = {
-          ...(titleDirty && { props: { [table.titlePropId]: titleRef.current } }),
-          ...(bodyDirty && { body: bodyRef.current }),
-        };
-        const result = await commit(patch, {
-          ...(capturedTitleSeq !== undefined && { titleSeq: capturedTitleSeq }),
-          ...(capturedBodySeq !== undefined && { bodySeq: capturedBodySeq }),
-        });
-        if (!result.ok) return false;
-      }
-      return true;
-    } finally {
-      flushLockRef.current = false;
+  const runFlush = async (): Promise<boolean> => {
+    while (inFlightRef.current !== null) {
+      const pending = inFlightRef.current;
+      const settled = await pending;
+      if (!settled.ok) return false;
+    }
+    while (mountedRef.current && savedRef.current !== undefined) {
+      const titleDirty = titleRef.current !== savedTitleRef.current;
+      const bodyDirty = bodyRef.current !== savedBodyRef.current;
+      if (!titleDirty && !bodyDirty) return true;
+      const capturedTitleSeq = titleDirty ? titleEditSeq.current : undefined;
+      const capturedBodySeq = bodyDirty ? bodyEditSeq.current : undefined;
+      const patch: Parameters<typeof save>[1] = {
+        ...(titleDirty && { props: { [table.titlePropId]: titleRef.current } }),
+        ...(bodyDirty && { body: bodyRef.current }),
+      };
+      const result = await commit(patch, {
+        ...(capturedTitleSeq !== undefined && { titleSeq: capturedTitleSeq }),
+        ...(capturedBodySeq !== undefined && { bodySeq: capturedBodySeq }),
+      });
+      if (!result.ok) return false;
+    }
+    return true;
+  };
+
+  const flush = (): Promise<boolean> => {
+    if (flushPromiseRef.current !== null) return flushPromiseRef.current;
+    const run = runFlush();
+    flushPromiseRef.current = run;
+    void run.finally(() => {
+      if (flushPromiseRef.current === run) flushPromiseRef.current = null;
+    });
+    return run;
+  };
+
+  const commitTitle = () => {
+    const currentTitle = titleRef.current;
+    if (currentTitle !== savedTitleRef.current) {
+      void commit({ props: { [table.titlePropId]: currentTitle } }, { titleSeq: titleEditSeq.current });
+    } else if (inFlightCountRef.current === 0) {
+      titleTyped.current = false;
+      if (!bodyTyped.current) draftVersionRef.current = null;
     }
   };
 
@@ -361,6 +388,7 @@ function RowEditor({
 
   const openFullPage = async () => {
     if (openingFullPageRef.current) return;
+    const intent = ++navIntentRef.current;
     if (!hasPendingEdits()) {
       void go("baseRow", { workspaceId, baseId: base.id, rowId });
       return;
@@ -369,7 +397,7 @@ function RowEditor({
     setOpeningFullPage(true);
     try {
       const ok = await flush();
-      if (!ok) return;
+      if (!ok || !mountedRef.current || navIntentRef.current !== intent) return;
       bypassNextNavRef.current = true;
       try {
         await go("baseRow", { workspaceId, baseId: base.id, rowId });
@@ -384,11 +412,13 @@ function RowEditor({
 
   const keepEditing = () => {
     if (resolvingLeaveRef.current) return;
+    navIntentRef.current += 1;
     if (blocker.status === "blocked") blocker.reset();
   };
 
   const discardAndLeave = () => {
     if (resolvingLeaveRef.current) return;
+    navIntentRef.current += 1;
     titleTyped.current = false;
     bodyTyped.current = false;
     draftVersionRef.current = null;
@@ -402,10 +432,12 @@ function RowEditor({
 
   const saveAndContinue = async () => {
     if (resolvingLeaveRef.current || blocker.status !== "blocked") return;
+    const intent = ++navIntentRef.current;
     resolvingLeaveRef.current = true;
     setResolvingLeave(true);
     try {
       const ok = await flush();
+      if (navIntentRef.current !== intent) return;
       if (ok) blocker.proceed();
       else blocker.reset();
     } finally {
@@ -418,16 +450,26 @@ function RowEditor({
     openingFullPage,
     onOpenFullPage: () => void openFullPage(),
   });
+  const guardDialog = (
+    <UnsavedChangesDialog
+      open={blocker.status === "blocked"}
+      saving={resolvingLeave}
+      onKeepEditing={keepEditing}
+      onDiscard={discardAndLeave}
+      onSaveAndContinue={() => void saveAndContinue()}
+    />
+  );
 
-  if (row.isPending) {
+  if (row.isPending && saved === undefined) {
     return (
       <>
         {header}
         <ScreenLoading />
+        {guardDialog}
       </>
     );
   }
-  if (row.isError || saved === undefined) {
+  if (saved === undefined || (row.isError && isLost(row.error))) {
     return (
       <>
         {header}
@@ -437,9 +479,11 @@ function RowEditor({
           onRetry={() => void row.refetch()}
           namespace="files"
         />
+        {guardDialog}
       </>
     );
   }
+  const visibleError = saveError ?? (row.isError ? row.error : null);
   const fileTitles = new Map((files.data ?? []).map((file) => [file.id, file.title]));
   const context: CellContext = {
     names,
@@ -461,7 +505,7 @@ function RowEditor({
   return (
     <>
       {header}
-      <div className="bases__row">
+      <div ref={editorRef} className="bases__row">
         <Group>
           <IdentityRow
             tile={<Tile tone="ink" icon={Table2} />}
@@ -481,20 +525,19 @@ function RowEditor({
                   titleRef.current = next;
                   setTitle(next);
                 }}
-                onBlur={() => {
-                  const currentTitle = titleRef.current;
-                  if (currentTitle !== savedTitleRef.current) {
-                    void commit(
-                      { props: { [table.titlePropId]: currentTitle } },
-                      { titleSeq: titleEditSeq.current },
-                    );
-                  } else if (inFlightCountRef.current === 0) {
-                    titleTyped.current = false;
-                    if (!bodyTyped.current) draftVersionRef.current = null;
-                  }
+                onBlur={(event) => {
+                  const nextTarget = event.relatedTarget;
+                  const staysInEditorField =
+                    nextTarget instanceof HTMLElement &&
+                    editorRef.current?.contains(nextTarget) === true &&
+                    nextTarget.closest(".bases__field, .bases__body") !== null;
+                  if (staysInEditorField) commitTitle();
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
+                  if (event.key === "Enter") {
+                    commitTitle();
+                    event.currentTarget.blur();
+                  }
                 }}
               />
             }
@@ -523,9 +566,9 @@ function RowEditor({
               />
             ))}
         </Group>
-        {saveError !== null && (
+        {visibleError !== null && (
           <Callout tone="danger" role="alert" title={t("base.saveFailed")} className="bases__row-alert">
-            {describe(saveError)}
+            {describe(visibleError)}
           </Callout>
         )}
         <Group label={t("row.body")}>
@@ -570,13 +613,7 @@ function RowEditor({
           confirming={remove.isPending}
           onConfirm={() => remove.mutate({ workspaceId, baseId: base.id, rowId })}
         />
-        <UnsavedChangesDialog
-          open={blocker.status === "blocked"}
-          saving={resolvingLeave}
-          onKeepEditing={keepEditing}
-          onDiscard={discardAndLeave}
-          onSaveAndContinue={() => void saveAndContinue()}
-        />
+        {guardDialog}
       </div>
     </>
   );
@@ -680,7 +717,7 @@ export function RowScreen() {
   const row = useApiQuery("getBaseRow", { workspaceId, baseId, rowId });
   const [confirming, setConfirming] = useState(false);
   useDocumentTitle(base.data?.title ?? t("bases.title"));
-  if (base.isPending) {
+  if (base.isPending && base.data === undefined) {
     return (
       <>
         <h1 className="vr-visually-hidden">{t("row.panel")}</h1>
@@ -688,7 +725,7 @@ export function RowScreen() {
       </>
     );
   }
-  if (base.isError) {
+  if (base.data === undefined || (base.isError && isLost(base.error))) {
     return (
       <>
         <h1 className="vr-visually-hidden">{t("row.panel")}</h1>

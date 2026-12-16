@@ -4,6 +4,7 @@
 // properties saves the table's schema.
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
+import { isApiError } from "@vanr/client";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   Base as BaseData,
@@ -108,13 +109,15 @@ const BaseAddress = z.object({ view: z.string().min(1).optional(), row: z.string
 type BaseAddress = z.infer<typeof BaseAddress>;
 const EMPTY: BaseAddress = {};
 
+const isLost = (error: unknown) => isApiError(error) && (error.status === 403 || error.status === 404);
+
 export function BaseScreen() {
   const t = useMessages("files");
   const { workspaceId, baseId } = useRouteParams("base");
   const address = useSearch(BaseAddress, EMPTY);
   const base = useApiQuery("getBase", { workspaceId, baseId });
   useDocumentTitle(base.data?.title ?? t("bases.title"));
-  if (base.isPending) {
+  if (base.isPending && base.data === undefined) {
     return (
       <>
         <h1 className="vr-visually-hidden">{t("bases.title")}</h1>
@@ -122,7 +125,7 @@ export function BaseScreen() {
       </>
     );
   }
-  if (base.isError) {
+  if (base.data === undefined || (base.isError && isLost(base.error))) {
     return (
       <>
         <h1 className="vr-visually-hidden">{t("bases.title")}</h1>
