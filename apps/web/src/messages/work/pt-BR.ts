@@ -1248,6 +1248,8 @@ export default {
   "project.settings.saved": "Configurações do projeto salvas",
   "project.settings.privateNotice":
     "Mudar para privado torna você o gerente inicial e remove o acesso dos demais membros. Administradores e donos do espaço de trabalho mantêm gestão plena do projeto, e você poderá adicionar colegas logo depois de salvar.",
+  "project.settings.sectorRequired":
+    "A visibilidade por setor exige um setor vinculado. Escolha um setor ou selecione outra visibilidade antes de salvar.",
   "project.settings.archiveTitle": "Arquivar projeto",
   "project.settings.archiveBody":
     "Projetos arquivados saem da barra lateral, mantendo suas tarefas intactas.",

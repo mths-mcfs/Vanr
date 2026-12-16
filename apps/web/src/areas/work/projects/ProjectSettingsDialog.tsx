@@ -131,10 +131,8 @@ export function ProjectSettingsDialog({
   const description = draft.description ?? saved.description ?? "";
   const sectorId = "sectorId" in draft ? (draft.sectorId ?? null) : saved.sectorId;
   const color = draft.color ?? saved.color;
-  const rawVisibility = draft.visibility ?? saved.visibility;
-  // Keep sectorId and visibility coherent even if a remote update clears sectorId.
-  const visibility: ProjectVisibility =
-    rawVisibility === "sector" && sectorId === null ? "workspace" : rawVisibility;
+  const visibility: ProjectVisibility = draft.visibility ?? saved.visibility;
+  const visibilityRequiresSector = visibility === "sector" && sectorId === null;
   const defaultView = draft.defaultView ?? saved.defaultView;
 
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
@@ -269,7 +267,7 @@ export function ProjectSettingsDialog({
     visibility !== saved.visibility ||
     defaultView !== saved.defaultView;
 
-  const canSave = trimmedName !== "" && dirty && !busy;
+  const canSave = trimmedName !== "" && dirty && !busy && !visibilityRequiresSector;
   const transitioningToPrivate = saved.visibility !== "private" && visibility === "private";
   const archived = saved.archivedAt !== null;
 
@@ -278,7 +276,7 @@ export function ProjectSettingsDialog({
     setDraft((current) => {
       const next: Partial<MetadataForm> = { ...current, sectorId: nextSectorId };
       if (nextSectorId === null && (current.visibility ?? saved.visibility) === "sector") {
-        next.visibility = "workspace";
+        next.visibility = saved.visibility === "private" ? "private" : "workspace";
       }
       return next;
     });
@@ -456,6 +454,12 @@ export function ProjectSettingsDialog({
                   }
                 />
               </Group>
+
+              {visibilityRequiresSector && (
+                <Callout tone="warning" role="alert">
+                  {t("project.settings.sectorRequired")}
+                </Callout>
+              )}
 
               {transitioningToPrivate && <Callout tone="info">{t("project.settings.privateNotice")}</Callout>}
 

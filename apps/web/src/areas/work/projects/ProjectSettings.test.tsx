@@ -407,6 +407,63 @@ describe("ProjectSettingsDialog", () => {
     expect(server.work.projects.find((p) => p.id === "prj_roadmap")?.name).toBe("Q4 roadmap renamed");
   });
 
+  test("blocks saving instead of widening to workspace when remote project.updated clears the sector while Sector visibility is drafted (S8)", async () => {
+    const server = newServer();
+    const target = server.work.projects.find((p) => p.id === "prj_roadmap");
+    if (target !== undefined) target.sectorId = "sec_eng";
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const nameInput = within(dialog).getByRole("textbox", { name: /Name/ }) as HTMLInputElement;
+    const visibilitySelect = within(dialog).getByRole("combobox", { name: "Visibility" });
+    const saveButton = within(dialog).getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
+
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Q4 roadmap sector draft");
+    await app.user.click(visibilitySelect);
+    await app.user.click(await screen.findByRole("option", { name: "Sector" }));
+    expect(visibilitySelect.textContent).toBe("Sector");
+    expect(saveButton.disabled).toBe(false);
+
+    // Remotely clear only sectorId while keeping visibility private.
+    await act(async () => {
+      const live = server.work.projects.find((p) => p.id === "prj_roadmap");
+      if (live !== undefined) live.sectorId = null;
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+
+    // Visibility must NOT widen silently to Workspace; save must be blocked with a clear warning.
+    await waitFor(() =>
+      expect(within(dialog).getByText(/Sector visibility requires an assigned sector/)).toBeDefined(),
+    );
+    expect(visibilitySelect.textContent).toBe("Sector");
+    expect(saveButton.disabled).toBe(true);
+
+    const updateCallsBefore = server.calls.filter((call) => call.method === "updateProject").length;
+    await app.user.click(saveButton);
+    expect(server.calls.filter((call) => call.method === "updateProject").length).toBe(updateCallsBefore);
+    expect(server.work.projects.find((p) => p.id === "prj_roadmap")?.visibility).toBe("private");
+
+    // Choosing Private explicitly unblocks saving without widening access.
+    await app.user.click(visibilitySelect);
+    await app.user.click(await screen.findByRole("option", { name: "Private" }));
+    expect(saveButton.disabled).toBe(false);
+    await app.user.click(saveButton);
+
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "updateProject").length).toBe(
+        updateCallsBefore + 1,
+      ),
+    );
+    const lastUpdate = server.calls.filter((call) => call.method === "updateProject").at(-1);
+    expect(lastUpdate?.params.name).toBe("Q4 roadmap sector draft");
+    expect(lastUpdate?.params.visibility).toBeUndefined();
+    expect(server.work.projects.find((p) => p.id === "prj_roadmap")?.visibility).toBe("private");
+  });
+
   test("suspends member queries and actions while leaving private even when getProject is delayed, and re-enables on error (S2)", async () => {
     const server = newServer();
     server.work.projectMembers.push({
