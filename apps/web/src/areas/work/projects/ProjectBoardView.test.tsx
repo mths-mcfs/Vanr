@@ -670,6 +670,50 @@ describe("ProjectBoardView", () => {
       Object.assign(document, { elementsFromPoint, getAnimations });
     }
   });
+
+  test("cancels queued moves when switching from Board to List during a 503 sync outage", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueBoard(server);
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=board`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project board" });
+
+    const held = server.hold("updateIssue");
+
+    // Enqueue move 1 (#1 -> top of In progress) and queued move 2 (Move down).
+    await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
+    await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
+
+    await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "Move down" }));
+
+    // Switch to List (unmounting Board), force 503 on listIssues revalidation, and wait for sync lock.
+    await app.user.click(screen.getByRole("tab", { name: "List" }));
+    await screen.findByRole("list", { name: "To do" });
+    server.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+    await screen.findByText("The project's tasks could not be loaded");
+
+    // Release move 1 -> queued move 2 MUST NOT dispatch after Board unmount.
+    await act(async () => held.release());
+    await act(() => Bun.sleep(40));
+    expect(
+      server.calls.filter((call) => call.method === "updateIssue" && call.params.issueId === first.id),
+    ).toHaveLength(1);
+    const inProgress = server.work.issues
+      .filter((issue) => issue.columnId === "col_prj_catalogue_progress")
+      .sort((a, b) => a.boardPosition - b.boardPosition)
+      .map((issue) => issue.number);
+    expect(inProgress).toEqual([1, 5]);
+  });
 });
 
 describe("Global Board (/issues?view=board)", () => {

@@ -293,8 +293,19 @@ export function ProjectBoardView({
   const allowWithin = effectiveCanEdit && within;
 
   // Always reflect live edit/sync/project guards when queued moves wake up to dispatch.
+  const mountedRef = useRef(true);
   const liveGuardRef = useRef({ effectiveCanEdit, projectId: project.id });
   liveGuardRef.current = { effectiveCanEdit, projectId: project.id };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const [id, gen] of issueQueueGenRef.current) {
+        issueQueueGenRef.current.set(id, gen + 1);
+      }
+    };
+  }, []);
 
   const resolveIssue = useCallback(
     (issue: Issue): Issue => {
@@ -520,33 +531,39 @@ export function ProjectBoardView({
         .catch(() => {})
         .then(async () => {
           const currentGen = issueQueueGenRef.current.get(issue.id) ?? 0;
-          if (currentGen !== myGen) {
+          if (!mountedRef.current || currentGen !== myGen) {
+            if (mountedRef.current) {
+              setOptimisticMoves((current) => {
+                if (current.get(issue.id)?.token !== token) return current;
+                const next = new Map(current);
+                next.delete(issue.id);
+                return next;
+              });
+            }
+            return;
+          }
+          // Re-check live permission & sync state immediately before dispatching.
+          if (!liveGuardRef.current.effectiveCanEdit || liveGuardRef.current.projectId !== enqueueProjectId) {
+            issueQueueGenRef.current.set(issue.id, currentGen + 1);
+            if (mountedRef.current) {
+              setOptimisticMoves((current) => {
+                if (!current.has(issue.id)) return current;
+                const next = new Map(current);
+                next.delete(issue.id);
+                return next;
+              });
+            }
+            return;
+          }
+          await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body });
+          if (mountedRef.current) {
             setOptimisticMoves((current) => {
               if (current.get(issue.id)?.token !== token) return current;
               const next = new Map(current);
               next.delete(issue.id);
               return next;
             });
-            return;
           }
-          // Re-check live permission & sync state immediately before dispatching.
-          if (!liveGuardRef.current.effectiveCanEdit || liveGuardRef.current.projectId !== enqueueProjectId) {
-            issueQueueGenRef.current.set(issue.id, currentGen + 1);
-            setOptimisticMoves((current) => {
-              if (!current.has(issue.id)) return current;
-              const next = new Map(current);
-              next.delete(issue.id);
-              return next;
-            });
-            return;
-          }
-          await updateIssue.mutateAsync({ workspaceId, issueId: issue.id, body });
-          setOptimisticMoves((current) => {
-            if (current.get(issue.id)?.token !== token) return current;
-            const next = new Map(current);
-            next.delete(issue.id);
-            return next;
-          });
         })
         .catch((error) => {
           // Abort any dependent queued moves for this issue and roll back optimistic state immediately.
