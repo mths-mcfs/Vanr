@@ -2216,6 +2216,7 @@ export function createGlassEngine(): GlassEngine | null {
       left: number;
       top: number;
       probe: boolean;
+      glance: Uint8ClampedArray | null;
     } | null;
     w: number;
     h: number;
@@ -3961,15 +3962,7 @@ export function createGlassEngine(): GlassEngine | null {
     /** That picture shows something new: the rim goes over to it from this frame on (MIRROR.fade). */
     let begun = false;
     let stagedPendingMix = false;
-    let promotePendingMix: {
-      over: number;
-      even: boolean;
-      dx: number;
-      dy: number;
-      left: number;
-      top: number;
-      probe: boolean;
-    } | null = null;
+    let promotePendingMix: Mirrored["pendingMix"] = null;
     let pendingProbe: GlanceProbeInfo | null = null;
     /** The surroundings this view has, and how much of the new picture is in them on this frame (-1 = all of it, as ever). */
     let seen: Mirrored | undefined;
@@ -4060,7 +4053,14 @@ export function createGlassEngine(): GlassEngine | null {
         const dy = (-(m.top - a.top) * AROUND_SCALE) / ah;
         const gd = over > 0 ? glanceDiffOf() : null;
         const mx = over > 0 && same ? mixerOf() : null;
-        if (over > 0 && same && !mx && mixer?.state === "compiling") {
+        const glanced = over > 0 && !gd ? glanceOf(around.canvas) : null;
+        if (
+          over > 0 &&
+          same &&
+          !mx &&
+          mixer?.state === "compiling" &&
+          (!glanced || !a.glance || unlike(glanced, a.glance))
+        ) {
           // MIX is still compiling asynchronously: stage the capture into `next` without overwriting `pic`.
           dropProbe(a);
           a.pendingMix = {
@@ -4071,9 +4071,9 @@ export function createGlassEngine(): GlassEngine | null {
             left: m.left,
             top: m.top,
             probe: gd !== null || glanceDiff?.state === "compiling",
+            glance: glanced,
           };
           stagedPendingMix = true;
-          a.glance = null;
           turning.add(v);
         } else if (over > 0 && gd) {
           a.pendingMix = null;
@@ -4093,38 +4093,22 @@ export function createGlassEngine(): GlassEngine | null {
             a.since = 0;
           }
           a.glance = null;
-        } else if (over > 0 && glanceDiff?.state === "compiling") {
-          a.pendingMix = null;
-          dropProbe(a);
-          if (same && mx) {
-            if (a.since > 0) {
-              // Keep an active fade on its original deadline while refreshing `next`.
-              a.dx += dx;
-              a.dy += dy;
-            } else {
-              // Only GLANCE_DIFF is still compiling: start the smooth MIX fade without a GPU probe.
-              begun = true;
-              a.since = now;
-              a.over = over;
-              a.even = !!f.live;
-              a.dx = dx;
-              a.dy = dy;
-            }
-          } else if (!same) {
-            a.since = 0;
-          }
-          a.glance = null;
         } else {
           a.pendingMix = null;
-          const glanced = over > 0 ? glanceOf(around.canvas) : null;
-          if (same && glanced && a.glance && unlike(glanced, a.glance) && mx) {
+          dropProbe(a);
+          if (same && mx && glanced && a.glance && unlike(glanced, a.glance)) {
             begun = true;
             a.since = now;
             a.over = over;
             a.even = !!f.live;
             a.dx = dx;
             a.dy = dy;
-          } else if (!same) a.since = 0;
+          } else if (same && a.since > 0) {
+            a.dx += dx;
+            a.dy += dy;
+          } else if (!same) {
+            a.since = 0;
+          }
           a.glance = glanced;
         }
         a.w = aw;
@@ -4149,6 +4133,7 @@ export function createGlassEngine(): GlassEngine | null {
           a.dy = promotePendingMix.dy;
           a.left = promotePendingMix.left;
           a.top = promotePendingMix.top;
+          a.glance = glanceDiffOf() ? null : promotePendingMix.glance;
           fresh = false;
         } else if (mixer?.state === "compiling") {
           turning.add(v);
@@ -4158,6 +4143,7 @@ export function createGlassEngine(): GlassEngine | null {
           if (a.next.tex) [a.pic, a.next] = [a.next, a.pic];
           a.left = pm.left;
           a.top = pm.top;
+          a.glance = glanceDiffOf() ? null : pm.glance;
           a.since = 0;
           fresh = false;
         }

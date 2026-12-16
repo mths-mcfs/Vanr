@@ -303,8 +303,19 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
   let deletedPrograms = 0;
   const bindAttribCalls: { program: string; index: number; name: string }[] = [];
   let activeTexUnit = 0;
+  const boundTexByUnit: number[] = [];
+  let fboColorTexId = 0;
   const texSubImageUnits: number[] = [];
   const mixShares: number[] = [];
+  const mixCalls: {
+    dx: number;
+    dy: number;
+    share: number;
+    wasTex: number;
+    nextTex: number;
+    picTex: number;
+  }[] = [];
+  const canvasFill = new WeakMap<object, [number, number, number, number]>();
   let failCreateProgram = false;
 
   const GL_CONSTS = {
@@ -435,7 +446,9 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     activeTexture: (unit: number) => {
       activeTexUnit = unit - GL_CONSTS.TEXTURE0;
     },
-    bindTexture: () => {},
+    bindTexture: (_target: number, tex: { id?: number } | null) => {
+      boundTexByUnit[activeTexUnit] = tex?.id ?? 0;
+    },
     texParameteri: () => {},
     texImage2D: () => {},
     texStorage2D: (_t: number, _l: number, _fmt: number, w: number, h: number) => {
@@ -454,7 +467,9 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     bindFramebuffer: (_t: number, f: object | null) => {
       activeFbo = f ? (fboNames.get(f) ?? "fbo") : null;
     },
-    framebufferTexture2D: () => {},
+    framebufferTexture2D: (_t: number, _att: number, _tt: number, tex: { id?: number } | null) => {
+      fboColorTexId = tex?.id ?? 0;
+    },
     checkFramebufferStatus: () => GL_CONSTS.FRAMEBUFFER_COMPLETE,
     invalidateFramebuffer: () => {},
     deleteFramebuffer: () => {},
@@ -470,7 +485,17 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     uniform3f: () => {},
     uniform4f: (loc: { name: string } | null, a: number, b: number, c: number, d: number) => {
       if (loc?.name === "uFrostPass") currentFrostPass = [a, b, c, d];
-      if (loc?.name === "uMix") mixShares.push(c);
+      if (loc?.name === "uMix") {
+        mixShares.push(c);
+        mixCalls.push({
+          dx: a,
+          dy: b,
+          share: c,
+          wasTex: boundTexByUnit[4] ?? 0,
+          nextTex: boundTexByUnit[5] ?? 0,
+          picTex: fboColorTexId,
+        });
+      }
     },
     pixelStorei: () => {},
     viewport: (x: number, y: number, w: number, h: number) => {
@@ -554,20 +579,32 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     },
   };
 
-  const makeMock2dCtx = (viewName?: string, trackGlance = false, canvas?: HTMLCanvasElement) =>
-    ({
+  const makeMock2dCtx = (viewName?: string, trackGlance = false, canvas?: HTMLCanvasElement) => {
+    const ctx = {
       canvas,
       globalCompositeOperation: "source-over",
       imageSmoothingEnabled: true,
       imageSmoothingQuality: "low",
       fillStyle: "",
       setTransform: () => {},
-      fillRect: () => {},
+      fillRect: () => {
+        if (!canvas || typeof ctx.fillStyle !== "string") return;
+        const rgba = parseAbsoluteRgba(ctx.fillStyle);
+        if (rgba) {
+          canvasFill.set(canvas, [
+            Math.round(rgba[0] * 255),
+            Math.round(rgba[1] * 255),
+            Math.round(rgba[2] * 255),
+            Math.round(rgba[3] * 255),
+          ]);
+        }
+      },
       clearRect: (x: number, y: number, w: number, h: number) => {
+        if (canvas) canvasFill.delete(canvas);
         if (viewName) events.push({ kind: "clearRect", view: viewName, args: [x, y, w, h] });
       },
       drawImage: (
-        _src: unknown,
+        src: unknown,
         sx: number,
         sy: number,
         sw: number,
@@ -577,6 +614,11 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
         dw?: number,
         dh?: number,
       ) => {
+        if (canvas && src && typeof src === "object") {
+          const filled = canvasFill.get(src);
+          if (filled) canvasFill.set(canvas, filled);
+          else canvasFill.delete(canvas);
+        }
         if (viewName && dx !== undefined && dy !== undefined && dw !== undefined && dh !== undefined) {
           events.push({
             kind: "drawImage",
@@ -591,10 +633,22 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
       getImageData: (_x: number, _y: number, w: number, h: number) => {
         if (trackGlance) glanceGetImageDataCalls++;
         const data = new Uint8ClampedArray(w * h * 4);
-        data.fill(glanceImageByte);
+        const filled = canvas ? canvasFill.get(canvas) : undefined;
+        if (filled) {
+          for (let i = 0; i < data.length; i += 4) {
+            data[i] = filled[0];
+            data[i + 1] = filled[1];
+            data[i + 2] = filled[2];
+            data[i + 3] = filled[3];
+          }
+        } else {
+          data.fill(glanceImageByte);
+        }
         return { data };
       },
-    }) as unknown as CanvasRenderingContext2D;
+    };
+    return ctx as unknown as CanvasRenderingContext2D;
+  };
 
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   const origRaf = window.requestAnimationFrame;
@@ -653,7 +707,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     createdCanvases++;
     // The 5th 2D canvas created during createGlassEngine is the CPU glance canvas (after strip, back, front, around, probeCanvas is 6th).
     const trackGlance = createdCanvases === 5;
-    return makeMock2dCtx(undefined, trackGlance);
+    return makeMock2dCtx(undefined, trackGlance, this);
   } as typeof HTMLCanvasElement.prototype.getContext;
 
   const engine = opts.useSingleton ? getGlassEngine() : createGlassEngine();
@@ -770,6 +824,7 @@ function setupMockGlEngine(opts: MockEngineOptions = {}) {
     },
     texSubImageUnits,
     mixShares,
+    mixCalls,
   };
 }
 
@@ -1787,12 +1842,13 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
       h.setCompletion(false, "glanceDiff");
       h.stepFrame(16);
 
-      // Main lens linked (1 LINK_STATUS check); MIX and GLANCE_DIFF kicked off without sync LINK_STATUS checks or CPU glance fallback.
+      // Main lens linked (1 LINK_STATUS check); MIX and GLANCE_DIFF kicked off without sync LINK_STATUS checks.
+      // Frame 1 takes one CPU glance fingerprint while GLANCE_DIFF compiles; once ready on Frame 2, GPU glanceProbe takes over.
       expect(h.linkStatusChecks).toBe(1);
-      expect(h.glanceGetImageDataCalls).toBe(0);
+      expect(h.glanceGetImageDataCalls).toBe(1);
       expect(h.events.filter((e) => e.kind === "drawn" && e.view === "reflected-async").length).toBe(1);
 
-      // Once MIX and GLANCE_DIFF finish compiling, Frame 2 uses coalesced GPU glanceProbe cleanly.
+      // Once MIX and GLANCE_DIFF finish compiling, Frame 2 uses coalesced GPU glanceProbe cleanly with no further CPU glance calls.
       h.setCompletion(true, "mix");
       h.setCompletion(true, "glanceDiff");
       h.queuedBatchDiffs.push([25]);
@@ -1801,6 +1857,7 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
       h.stepFrame(500);
 
       expect(h.linkStatusChecks).toBe(3);
+      expect(h.glanceGetImageDataCalls).toBe(1);
       expect(h.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff").length).toBe(1);
       expect(h.events.filter((e) => e.kind === "readPixels").length).toBe(1);
     } finally {
@@ -2130,7 +2187,7 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
         reflection: { paint: () => {}, height: 50 },
       });
 
-    // Sub-case A: GLANCE_DIFF stays compiling while MIX is ready -> starts smooth MIX fade without overwriting TEXTURE2 directly.
+    // Sub-case A: GLANCE_DIFF stays compiling while MIX is ready -> S4 (red -> cyan fade) + S5 (identical cyan recapture with lens shift preserves deadline).
     const hA = setupMockGlEngine({
       initialGlW: 512,
       initialGlH: 256,
@@ -2139,50 +2196,84 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
       initialCompletion: false,
     });
     try {
-      const v = hA.makeView("s4-glance-pending", reflectedLens);
+      let aroundColor = "#ff0000";
+      let lensLeft = 0;
+      let lensTop = 0;
+      const v = hA.makeView("s4-glance-pending", () =>
+        makeLens({
+          left: lensLeft,
+          top: lensTop,
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: {
+            paint: (ctx, reach) => {
+              ctx.fillStyle = aroundColor;
+              ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+            },
+            height: 50,
+          },
+        }),
+      );
       hA.engine.add(v);
       hA.setCompletion(true, "lens");
       hA.setCompletion(true, "mix");
       hA.setCompletion(false, "glanceDiff");
 
-      // Frame 1: initial capture uploads to TEXTURE2 (pic).
+      // Frame 1: initial red capture uploads to TEXTURE2 (pic) and saves CPU glance fingerprint.
       hA.stepFrame(16);
       expect(hA.texSubImageUnits).toContain(2);
 
-      // Frame 2 (+500 ms): new capture while MIX is ready and GLANCE_DIFF is still compiling -> uploads to TEXTURE5 (next) and starts MIX at share = 0.
+      // Frame 2 (+450 ms): switch to cyan while MIX is ready and GLANCE_DIFF is still compiling -> uploads to TEXTURE5 (next) and starts MIX at share = 0.
+      aroundColor = "#00ffff";
       hA.events.length = 0;
       hA.texSubImageUnits.length = 0;
       hA.mixShares.length = 0;
+      hA.mixCalls.length = 0;
       v.dirty = true;
       hA.engine.wake();
-      hA.stepFrame(500);
+      hA.stepFrame(450);
 
       expect(hA.texSubImageUnits).not.toContain(2);
       expect(hA.texSubImageUnits).toContain(5);
       expect(hA.mixShares).toEqual([0]);
       expect(hA.events.filter((e) => e.kind === "draw" && e.program === "glanceDiff")).toEqual([]);
       expect(hA.pendingRafCount).toBe(1);
+      const initialWasTex = hA.mixCalls[0]!.wasTex;
 
-      // Frame 3 (+16 ms): continues smooth transition (0 < share < 0.05).
+      // Frame 3 (+20 ms): continues smooth transition (0 < share < 0.05).
       hA.mixShares.length = 0;
-      hA.stepFrame(16);
+      hA.stepFrame(20);
       expect(hA.mixShares.length).toBe(1);
       expect(hA.mixShares[0]!).toBeGreaterThan(0);
       expect(hA.mixShares[0]!).toBeLessThan(0.05);
 
-      // S5: recapture at +400 ms into the 600 ms fade while GLANCE_DIFF is still compiling must NOT reset a.since to 0.
+      // S5: identical cyan recapture at +380 ms (400 ms into the 600 ms fade) with 4 px lens shift preserves deadline and accumulates dx/dy.
+      lensLeft = 4;
+      lensTop = 4;
       hA.texSubImageUnits.length = 0;
       hA.mixShares.length = 0;
+      hA.mixCalls.length = 0;
       v.dirty = true;
       hA.engine.wake();
-      hA.stepFrame(400);
+      hA.stepFrame(380);
       expect(hA.texSubImageUnits).not.toContain(2);
       expect(hA.texSubImageUnits).toContain(5);
       expect(hA.mixShares.length).toBe(1);
-      expect(hA.mixShares[0]!).toBeGreaterThan(0.7);
-      expect(hA.mixShares[0]!).toBeLessThan(1);
+      expect(hA.mixShares[0]!).toBeCloseTo(0.75, 5);
+      expect(hA.mixCalls[0]!.wasTex).toBe(initialWasTex);
+      expect(hA.mixCalls[0]!.dx).toBeGreaterThan(0);
+      expect(hA.mixCalls[0]!.dy).toBeLessThan(0);
 
-      // +200 ms later (616 ms total since fade start): fade settles on its original 600 ms deadline (0 further mix draws, idles).
+      // +200 ms later (600 ms total since fade start): fade settles on its original 600 ms deadline (0 further mix draws, idles).
       hA.setCompletion(true, "glanceDiff");
       hA.mixShares.length = 0;
       hA.stepFrame(200);
@@ -2190,6 +2281,181 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
       expect(hA.pendingRafCount).toBe(0);
     } finally {
       hA.cleanup();
+    }
+
+    // Sub-case A2 (S6): red -> cyan (+450 ms) -> BACK to red (+400 ms) while only GLANCE_DIFF is compiling ->
+    // smoothly redirects from the blended `pic` ([pic, was] swapped, uMix.z = 0) over a fresh 600 ms fade.
+    const hS6 = setupMockGlEngine({
+      initialGlW: 512,
+      initialGlH: 256,
+      dpr: 1,
+      parallelCompile: true,
+      initialCompletion: false,
+    });
+    try {
+      let aroundColor = "#ff0000";
+      const v = hS6.makeView("s6-redirect-glance-pending", () =>
+        makeLens({
+          width: 100,
+          height: 50,
+          refraction: {
+            paint: () => {},
+            refract: 8,
+            magnify: 0,
+            dispersion: 0,
+            blurCenter: 0,
+            blurEdge: 0,
+            frost: 0,
+          },
+          reflection: {
+            paint: (ctx, reach) => {
+              ctx.fillStyle = aroundColor;
+              ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+            },
+            height: 50,
+          },
+        }),
+      );
+      hS6.engine.add(v);
+      hS6.setCompletion(true, "lens");
+      hS6.setCompletion(true, "mix");
+      hS6.setCompletion(false, "glanceDiff");
+
+      // Capture 0: red.
+      hS6.stepFrame(16);
+
+      // Capture 1 (+450 ms): switch to cyan -> starts smooth 600 ms fade.
+      aroundColor = "#00ffff";
+      hS6.mixCalls.length = 0;
+      v.dirty = true;
+      hS6.engine.wake();
+      hS6.stepFrame(450);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBe(0);
+
+      // Advance 380 ms into fade (19 x 20 ms steps) so `pic` holds the ~70% cyan blend.
+      for (let i = 0; i < 19; i++) hS6.stepFrame(20);
+      const preRedirectMix = hS6.mixCalls[hS6.mixCalls.length - 1]!;
+      expect(preRedirectMix.share).toBeGreaterThan(0.7);
+      expect(preRedirectMix.share).toBeLessThan(0.75);
+
+      // Capture 2 (+20 ms = 400 ms into fade): switch BACK to red while GLANCE_DIFF is still compiling ->
+      // swaps blended `pic` into `was`, uploads red into `next`, and starts redirect at share = 0 (zero jump).
+      aroundColor = "#ff0000";
+      hS6.texSubImageUnits.length = 0;
+      hS6.mixCalls.length = 0;
+      v.dirty = true;
+      hS6.engine.wake();
+      hS6.stepFrame(20);
+      expect(hS6.texSubImageUnits).not.toContain(2);
+      expect(hS6.texSubImageUnits).toContain(5);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBe(0);
+      expect(hS6.mixCalls[0]!.wasTex).toBe(preRedirectMix.picTex);
+      expect(hS6.mixCalls[0]!.wasTex).not.toBe(preRedirectMix.wasTex);
+      expect(hS6.pendingRafCount).toBe(1);
+
+      // Release GLANCE_DIFF right after recapture -> redirect completes smoothly over the full 600 ms.
+      hS6.setCompletion(true, "glanceDiff");
+      hS6.mixCalls.length = 0;
+      hS6.stepFrame(200);
+      expect(hS6.mixCalls.length).toBe(1);
+      expect(hS6.mixCalls[0]!.share).toBeCloseTo(0.25, 5);
+      expect(hS6.pendingRafCount).toBe(1);
+
+      hS6.mixCalls.length = 0;
+      hS6.stepFrame(400);
+      expect(hS6.mixCalls).toEqual([]);
+      expect(hS6.pendingRafCount).toBe(0);
+    } finally {
+      hS6.cleanup();
+    }
+
+    // Sub-case A3: BOTH MIX and GLANCE_DIFF compiling initially -> MIX finishes first while GLANCE_DIFF stays compiling ->
+    // subsequent identical recapture preserves deadline and back-to-red recapture redirects cleanly with zero jump.
+    for (const recaptureBackToRed of [false, true]) {
+      const hBoth = setupMockGlEngine({
+        initialGlW: 512,
+        initialGlH: 256,
+        dpr: 1,
+        parallelCompile: true,
+        initialCompletion: false,
+      });
+      try {
+        let aroundColor = "#ff0000";
+        const v = hBoth.makeView(`s6-both-pending-${recaptureBackToRed ? "redirect" : "same"}`, () =>
+          makeLens({
+            width: 100,
+            height: 50,
+            refraction: {
+              paint: () => {},
+              refract: 8,
+              magnify: 0,
+              dispersion: 0,
+              blurCenter: 0,
+              blurEdge: 0,
+              frost: 0,
+            },
+            reflection: {
+              paint: (ctx, reach) => {
+                ctx.fillStyle = aroundColor;
+                ctx.fillRect(-reach, -reach, 100 + 2 * reach, 50 + 2 * reach);
+              },
+              height: 50,
+            },
+          }),
+        );
+        hBoth.engine.add(v);
+        hBoth.setCompletion(true, "lens");
+        hBoth.setCompletion(false, "mix");
+        hBoth.setCompletion(false, "glanceDiff");
+
+        // Capture 0: red.
+        hBoth.stepFrame(16);
+
+        // Capture 1 (+450 ms): switch to cyan while BOTH MIX and GLANCE_DIFF are compiling -> stages into TEXTURE5.
+        aroundColor = "#00ffff";
+        hBoth.texSubImageUnits.length = 0;
+        hBoth.mixCalls.length = 0;
+        v.dirty = true;
+        hBoth.engine.wake();
+        hBoth.stepFrame(450);
+        expect(hBoth.texSubImageUnits).not.toContain(2);
+        expect(hBoth.texSubImageUnits).toContain(5);
+        expect(hBoth.mixCalls).toEqual([]);
+
+        // +20 ms: MIX completes while GLANCE_DIFF stays compiling -> promotes smooth fade at share = 0.
+        hBoth.setCompletion(true, "mix");
+        hBoth.stepFrame(20);
+        expect(hBoth.mixCalls.length).toBe(1);
+        expect(hBoth.mixCalls[0]!.share).toBe(0);
+
+        // Advance 380 ms into fade (19 x 20 ms steps).
+        for (let i = 0; i < 19; i++) hBoth.stepFrame(20);
+        const preRecapture = hBoth.mixCalls[hBoth.mixCalls.length - 1]!;
+
+        // +20 ms (400 ms into fade, GLANCE_DIFF still compiling): dirty recapture.
+        if (recaptureBackToRed) aroundColor = "#ff0000";
+        hBoth.mixCalls.length = 0;
+        v.dirty = true;
+        hBoth.engine.wake();
+        hBoth.stepFrame(20);
+        expect(hBoth.mixCalls.length).toBe(1);
+        if (recaptureBackToRed) {
+          expect(hBoth.mixCalls[0]!.share).toBe(0);
+          expect(hBoth.mixCalls[0]!.wasTex).toBe(preRecapture.picTex);
+          expect(hBoth.pendingRafCount).toBe(1);
+        } else {
+          expect(hBoth.mixCalls[0]!.share).toBeCloseTo(0.75, 5);
+          expect(hBoth.mixCalls[0]!.wasTex).toBe(preRecapture.wasTex);
+          hBoth.mixCalls.length = 0;
+          hBoth.stepFrame(200);
+          expect(hBoth.mixCalls).toEqual([]);
+          expect(hBoth.pendingRafCount).toBe(0);
+        }
+      } finally {
+        hBoth.cleanup();
+      }
     }
 
     // Sub-case B: MIX stays compiling while GLANCE_DIFF is ready -> stages capture into TEXTURE5, keeps pic intact, and starts smooth MIX once ready.
