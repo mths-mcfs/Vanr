@@ -42,13 +42,7 @@ export function Column(props: ColumnProps) {
       {place === "work" && (
         <PlainColumn place="work" workspaceId={workspaceId} routes={["issues", "assignments", "calendar"]} />
       )}
-      {place === "knowledge" && (
-        <PlainColumn
-          place="knowledge"
-          workspaceId={workspaceId}
-          routes={["wiki", "files", "bases", "search"]}
-        />
-      )}
+      {place === "knowledge" && <KnowledgeColumn workspaceId={workspaceId} />}
       {place === "settings" && (
         <SettingsColumn workspace={props.workspace} principal={props.principal} routeId={routeId} />
       )}
@@ -116,15 +110,16 @@ function Item({
 // One promise per slot for the life of the page, so `use` sees a stable value.
 const slots = new Map<SidebarSlot, Promise<ComponentType | undefined>>();
 
-/** A list the chat area fills; until it has built one, a plain statement. */
-function ChatSlot({ slot, reserved }: { slot: SidebarSlot; reserved: string }) {
+/** A list an area fills in the sidebar; until it has built one, an optional quiet note. */
+function AreaSlot({ slot, reserved }: { slot: SidebarSlot; reserved?: string }) {
   let pending = slots.get(slot);
   if (pending === undefined) {
     pending = loadSidebarSlot(slot);
     slots.set(slot, pending);
   }
   const List = use(pending);
-  return List === undefined ? <p className="col__quiet">{reserved}</p> : <List />;
+  if (List === undefined) return reserved === undefined ? null : <p className="col__quiet">{reserved}</p>;
+  return <List />;
 }
 
 function ScoutColumn({ workspace, principal, runs, openRunPanel, openRun, panelId }: ColumnProps) {
@@ -177,7 +172,7 @@ function ScoutColumn({ workspace, principal, runs, openRunPanel, openRun, panelI
       )}
       <Group label={t("scout.conversations")}>
         <Suspense fallback={null}>
-          <ChatSlot slot="sidebarThreads" reserved={t("threads.reserved")} />
+          <AreaSlot slot="sidebarThreads" reserved={t("threads.reserved")} />
         </Suspense>
       </Group>
     </>
@@ -266,7 +261,7 @@ function ConversationsColumn({ workspaceId }: { workspaceId: string }) {
       <Head>{t("rail.conversations")}</Head>
       <section className="col__group" aria-label={t("channels.title")}>
         <Suspense fallback={null}>
-          <ChatSlot slot="sidebarChannels" reserved={t("channels.reserved")} />
+          <AreaSlot slot="sidebarChannels" reserved={t("channels.reserved")} />
         </Suspense>
       </section>
       <Group>
@@ -288,7 +283,7 @@ function PlainColumn({
   workspaceId,
   routes,
 }: {
-  place: "work" | "knowledge";
+  place: "work";
   workspaceId: string;
   routes: readonly AreaRoute[];
 }) {
@@ -305,6 +300,30 @@ function PlainColumn({
           ))}
         </Items>
       </Group>
+    </>
+  );
+}
+
+function KnowledgeColumn({ workspaceId }: { workspaceId: string }) {
+  const t = useMessages("shell");
+  const routes: readonly AreaRoute[] = ["wiki", "files", "bases", "search"];
+  return (
+    <>
+      <Head>{t("rail.knowledge")}</Head>
+      <Group>
+        <Items>
+          {routes.map((route) => (
+            <Item key={route} route={route} workspaceId={workspaceId}>
+              {t(`route.${route}`)}
+            </Item>
+          ))}
+        </Items>
+      </Group>
+      <section className="col__group wiki-side__slot" aria-label={t("route.wiki")}>
+        <Suspense fallback={null}>
+          <AreaSlot slot="sidebarWiki" />
+        </Suspense>
+      </section>
     </>
   );
 }

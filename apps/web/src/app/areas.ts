@@ -41,12 +41,22 @@ export async function loadScreen(id: RouteId): Promise<ComponentType | undefined
   return screens[id];
 }
 
-/** What the chat area fills in the sidebar. */
-export type SidebarSlot = "sidebarChannels" | "sidebarThreads";
+/**
+ * Sidebar slots filled by areas. Chat provides its channels and threads; wiki loads its page tree
+ * through its lightweight `sidebar-slot.ts` entry so the editor bundle stays out of the Knowledge
+ * column on Drive, Bases and Search.
+ */
+export type SidebarSlot = "sidebarChannels" | "sidebarThreads" | "sidebarWiki";
 
-/** A list the chat area built for the sidebar, or undefined while chat has not built it. */
+const SIDEBAR_SLOTS: { readonly [S in SidebarSlot]: () => Promise<ComponentType | undefined> } = {
+  sidebarChannels: async () => (await MODULES.chat()).sidebarChannels,
+  sidebarThreads: async () => (await MODULES.chat()).sidebarThreads,
+  sidebarWiki: async () => (await import("../areas/wiki/sidebar-slot.ts")).WikiSidebar,
+};
+
+/** A list an area built for the sidebar, or undefined while it has not built it. */
 export async function loadSidebarSlot(slot: SidebarSlot): Promise<ComponentType | undefined> {
-  return (await MODULES.chat())[slot];
+  return SIDEBAR_SLOTS[slot]();
 }
 
 /** The content an area built for a settings section, or undefined when it has none yet. */

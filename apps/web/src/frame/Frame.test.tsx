@@ -77,9 +77,9 @@ describe("navigation", () => {
       await visit(app, path);
       await waitFor(() => expect(within(column()).getByRole("heading", { level: 2 }).textContent).toBe(head));
       expect(
-        within(column())
-          .getAllByRole("link")
-          .map((link) => link.getAttribute("href")?.replace(HOME, "")),
+        [...column().querySelectorAll<HTMLAnchorElement>("a.col__item")].map((link) =>
+          link.getAttribute("href")?.replace(HOME, ""),
+        ),
       ).toEqual(links);
     }
     await visit(app, "/threads");
@@ -115,9 +115,9 @@ describe("navigation", () => {
     /** How many of the docked column's destinations each `<nav>` inside the content links to. */
     const repeated = async () => {
       const docked = await waitFor(() => {
-        const hrefs = within(column())
-          .getAllByRole("link")
-          .map((link) => link.getAttribute("href"));
+        const hrefs = [...column().querySelectorAll<HTMLAnchorElement>("a.col__item")].map((link) =>
+          link.getAttribute("href"),
+        );
         expect(hrefs.length).toBeGreaterThan(0);
         return new Set(hrefs);
       });

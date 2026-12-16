@@ -17,6 +17,8 @@ export const STORAGE_KEYS = {
   filesView: "vanr.files.view",
   /** Files: the upload session of each file being sent, so a reload can go on from where it stopped. */
   uploads: "vanr.files.uploads",
+  /** Wiki sidebar: expanded node ids per workspace (`vanr.wiki.tree.expanded.<workspaceId>`). */
+  wikiTreeExpanded: "vanr.wiki.tree.expanded",
 } as const;
 
 /** A store that keeps values for the life of the page: the fallback when the browser's is blocked. */
