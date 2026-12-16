@@ -88,6 +88,10 @@ export default {
 
   "page.agentsPropose": "Agentes propõem as mudanças",
   "page.agentsEdit": "Deixar os agentes editarem direto",
+  "page.agentsEditConfirmTitle": "Deixar os agentes editarem {title} direto?",
+  "page.agentsEditConfirmBody":
+    "Os agentes passarão a editar esta página diretamente, sem abrir proposta para revisão.",
+  "page.agentsEditConfirm": "Permitir edição direta",
   "page.favorite": "Adicionar aos favoritos",
   "page.unfavorite": "Remover dos favoritos",
   "page.widthWide": "Página larga",
@@ -487,6 +491,8 @@ export default {
   "error.wiki.access.channel": "Escolha um canal que você lê.",
   "error.wiki.access.principal": "Alguém escolhido não está mais neste espaço de trabalho.",
   "error.wiki.access.owner": "Só quem criou a página ou um admin pode mudar quem a lê.",
+  "error.wiki.agent_edits.owner":
+    "Só quem criou a página, quem lidera o setor ou um admin pode mudar como os agentes a editam.",
   "error.wiki.busy": "A wiki está ocupada salvando esta página. Tente de novo em instantes.",
   "error.wiki.checks.too_soon": "A wiki foi verificada há menos de um minuto.",
   "error.wiki.comment.too_many": "Esta página tem comentários demais. Apague alguns antes.",

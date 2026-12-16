@@ -1172,6 +1172,50 @@ describe("a wiki page", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
+  test("agentEdits menu item is hidden when not editable and loosening to direct requires confirmation", async () => {
+    // Plain member (Íris) on Ana's page: agentEditsEditable is false, so the menu item is hidden.
+    const irisApp = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
+    await heading();
+    const irisMenu = await actions(irisApp);
+    expect(within(irisMenu).queryByRole("menuitem", { name: "Agents propose changes instead" })).toBeNull();
+    expect(within(irisMenu).queryByRole("menuitem", { name: "Let agents edit directly" })).toBeNull();
+    irisApp.unmount();
+
+    // Admin (Ana): tightening direct -> propose runs directly with no confirmation dialog.
+    const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
+    await heading();
+    const menu = await actions(app);
+    await app.user.click(within(menu).getByRole("menuitem", { name: "Agents propose changes instead" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose"));
+    const metaCallsAfterTighten = app.server.calls.filter((c) => c.method === "updateWikiPageMeta").length;
+
+    // Loosening propose -> direct opens ConfirmDialog; cancelling sends no PATCH.
+    const menu2 = await actions(app);
+    await app.user.click(within(menu2).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose");
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten,
+    );
+
+    // Confirming sends the PATCH and switches agentEdits back to direct.
+    const menu3 = await actions(app);
+    await app.user.click(within(menu3).getByRole("menuitem", { name: "Let agents edit directly" }));
+    const confirmDialog = await screen.findByRole("alertdialog", {
+      name: "Let agents edit Press checklist directly?",
+    });
+    await app.user.click(within(confirmDialog).getByRole("button", { name: "Allow direct edits" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("direct"));
+    expect(app.server.calls.filter((c) => c.method === "updateWikiPageMeta")).toHaveLength(
+      metaCallsAfterTighten + 1,
+    );
+  });
+
   test("a page that fails to load says so and tries again", async () => {
     const server = newServer();
     server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);

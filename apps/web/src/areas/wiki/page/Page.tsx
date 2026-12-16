@@ -162,6 +162,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [title, setTitle] = useState<string | null>(null);
   const [openWhiteboardId, setOpenWhiteboardId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [confirmingDirectEdits, setConfirmingDirectEdits] = useState(false);
   // Who reads the page is being saved: restricting moves it to a new address and closes this live document.
   const [restricting, setRestricting] = useState(false);
   const restrictingNow = useRef(false);
@@ -328,6 +329,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       if (event.type === "rights") {
         setConflict(null);
         setDeleting(false);
+        setConfirmingDirectEdits(false);
         // Who reads the page is the creator's or an admin's: a lock or a lost read takes it away. The
         // close this person's own restriction causes leaves their save to finish.
         if (!restrictingNow.current && addressNow.current.about === "access") openAbout("page");
@@ -1152,12 +1154,16 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     {p.isTemplate === true ? t("template.unmark") : t("template.mark")}
                   </MenuItem>
                 )}
-                {canWrite && (
+                {p.agentEditsEditable && !denied && (
                   <MenuItem
                     icon={<Icon icon={UserRoundCheck} />}
-                    onSelect={() =>
-                      void writeMeta({ agentEdits: p.agentEdits === "propose" ? "direct" : "propose" })
-                    }
+                    onSelect={() => {
+                      if (p.agentEdits === "propose") {
+                        setConfirmingDirectEdits(true);
+                      } else {
+                        void writeMeta({ agentEdits: "propose" });
+                      }
+                    }}
                   >
                     {p.agentEdits === "propose" ? t("page.agentsEdit") : t("page.agentsPropose")}
                   </MenuItem>
@@ -1484,6 +1490,20 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           onClose={() => setOpenWhiteboardId(null)}
         />
       )}
+      <ConfirmDialog
+        open={confirmingDirectEdits && p.agentEditsEditable && !denied && p.agentEdits === "propose"}
+        onOpenChange={setConfirmingDirectEdits}
+        title={t("page.agentsEditConfirmTitle", { title: p.title })}
+        description={t("page.agentsEditConfirmBody")}
+        confirmLabel={t("page.agentsEditConfirm")}
+        cancelLabel={common("action.cancel")}
+        confirming={busy.has("meta")}
+        onConfirm={() => {
+          void writeMeta({ agentEdits: "direct" }).finally(() => {
+            setConfirmingDirectEdits(false);
+          });
+        }}
+      />
       <ConfirmDialog
         // A confirmation open when the right to delete goes away closes with it.
         open={deleting && mayDelete}
