@@ -398,6 +398,26 @@ export default {
   "link.label": "Ligar a uma página",
   "link.create": "Nova página “{title}”",
 
+  "mention.label": "Mencionar ou vincular",
+  "mention.searching": "Buscando…",
+  "mention.empty": "Nenhum resultado.",
+  "mention.createSubpage": "Criar subpágina “{title}”",
+  "mention.restricted": "Item restrito",
+  "mention.loading": "Carregando…",
+  "mention.kind.page": "Páginas",
+  "mention.kind.person": "Pessoas",
+  "mention.kind.agent": "Agentes",
+  "mention.kind.sector": "Setores",
+  "mention.kind.base": "Bases",
+  "mention.kind.row": "Linhas",
+  "mention.kind.issue": "Issues",
+
+  "preview.label": "Prévia da página",
+  "preview.empty": "Sem resumo ainda.",
+
+  "backlinks.region": "Backlinks",
+  "backlinks.heading": { one: "{count} backlink", other: "{count} backlinks" },
+
   "props.label": "Propriedades",
   "props.folder": "Pasta",
   "props.tags": "Tags",

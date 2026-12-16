@@ -8,7 +8,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import { can, type WikiAnchor, type WikiPropDef } from "@vanr/contract";
+import { can, type WikiAnchor, type WikiMentionRef, type WikiPropDef } from "@vanr/contract";
 import {
   AgentSigil,
   Avatar,
@@ -44,7 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
+import { useGo, useGoToAddress, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -73,6 +73,7 @@ import {
   useProposed,
   useReview,
 } from "./Annotations.tsx";
+import { BacklinksFooter } from "./BacklinksFooter.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
 import { EmptyTemplates } from "./EmptyTemplates.tsx";
 import {
@@ -154,6 +155,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const when = useRelativeTime();
   const name = useActorName(workspaceId);
   const go = useGo();
+  const goToAddress = useGoToAddress();
   const toast = useToast();
   const { api } = useVanrClient();
   const { role, userId } = useRole(workspaceId);
@@ -194,6 +196,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const liveEditorReadyRef = useRef(false);
   const liveSyncedRef = useRef(false);
   const editableRef = useRef(false);
+  const editorEditableRef = useRef(false);
   const canApplyTemplateRef = useRef(false);
   const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
   const ownVersionRef = useRef(0);
@@ -349,6 +352,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
+        // A1: revoke editability synchronously in the same tick as 4409/4403 before React flushes effects.
+        mayWrite.current = false;
+        editableRef.current = false;
+        editorEditableRef.current = false;
+        editor.current?.lockEditing();
         setConflict(null);
         setDeleting(false);
         setConfirmingDirectEdits(false);
@@ -500,6 +508,48 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     (target: string) => void go("wiki", { workspaceId }, { search: { new: target } }),
     [go, workspaceId],
   );
+  const searchMentions = useCallback(
+    async (q: string) => {
+      const result = await api.searchWikiMentions({ workspaceId, query: { q, limit: 20 } });
+      return result.items;
+    },
+    [api, workspaceId],
+  );
+  const resolveMentions = useCallback(
+    async (refs: readonly WikiMentionRef[]) => {
+      const result = await api.resolveWikiMentions({ workspaceId, body: { refs: [...refs] } });
+      return result.mentions;
+    },
+    [api, workspaceId],
+  );
+  const createSubpage = useCallback(
+    async (subpageTitle: string): Promise<{ slug: string; title: string } | null> => {
+      const current = page.data;
+      const parentId = current?.id?.trim() ?? "";
+      // A5 & A1: require a verified parent id and active write access; never create an open root page.
+      if (current === undefined || parentId === "" || !mayWrite.current || !editorEditableRef.current) {
+        return null;
+      }
+      try {
+        const created = await api.createWikiPage({
+          workspaceId,
+          body: {
+            title: subpageTitle,
+            parentId,
+            inheritParentAccess: true,
+            ...(current.folder !== "" && { folder: current.folder }),
+          },
+        });
+        void refresh();
+        return { slug: created.slug, title: created.title };
+      } catch (error) {
+        setFailure(error);
+        return null;
+      }
+    },
+    [api, page.data, refresh, workspaceId],
+  );
+  const canEditNow = useCallback(() => mayWrite.current && editorEditableRef.current, []);
   const hooks = useMemo(
     () => ({
       resolve,
@@ -732,6 +782,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     !denied && (admin || (!p.locked && !live.readOnly && (pageGoverned ? governs : createdIt)));
   const canEditMeta = canWrite && (docKindOf(p) !== "policy" || !pageGoverned || governs);
   const editable = canWrite && editing && source?.kind === "live";
+  editorEditableRef.current = editable;
   if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
   const toggleWide = () => {
     setWide((current) => {
@@ -1419,6 +1470,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     label={t("page.editor", { title: p.title })}
                     pages={pages}
                     hooks={hooks}
+                    searchMentions={searchMentions}
+                    resolveMentions={resolveMentions}
+                    openAddress={(next) => void goToAddress(next)}
+                    onCreateSubpage={createSubpage}
+                    allowCreateSubpage={Boolean(p.id?.trim())}
+                    canEditNow={canEditNow}
                     proposed={proposed}
                     commentHighlights={commentHighlights}
                     provenance={provenanceOverlay}
@@ -1462,6 +1519,12 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   }}
                 />
               )}
+              <BacklinksFooter
+                workspaceId={workspaceId}
+                slug={p.slug}
+                inboundLinks={p.inboundLinks}
+                pages={pages}
+              />
             </article>
           </Screen>
           {showToc && (

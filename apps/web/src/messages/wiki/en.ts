@@ -389,6 +389,26 @@ export default {
   "link.label": "Link to a page",
   "link.create": "New page “{title}”",
 
+  "mention.label": "Mention or link",
+  "mention.searching": "Searching…",
+  "mention.empty": "No matches.",
+  "mention.createSubpage": "Create subpage “{title}”",
+  "mention.restricted": "Restricted item",
+  "mention.loading": "Loading…",
+  "mention.kind.page": "Pages",
+  "mention.kind.person": "People",
+  "mention.kind.agent": "Agents",
+  "mention.kind.sector": "Sectors",
+  "mention.kind.base": "Bases",
+  "mention.kind.row": "Rows",
+  "mention.kind.issue": "Issues",
+
+  "preview.label": "Page preview",
+  "preview.empty": "No summary yet.",
+
+  "backlinks.region": "Backlinks",
+  "backlinks.heading": { one: "{count} backlink", other: "{count} backlinks" },
+
   "props.label": "Properties",
   "props.folder": "Folder",
   "props.tags": "Tags",
