@@ -595,6 +595,84 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       ["blockquote", 1, 1],
       ["list", 2, 2],
     ]);
+
+    // Schema v2: toggle blocks, highlight marks (combined with bold), and opaque wiki_mention hashes match Milkdown 1-to-1.
+    const v2Doc = [
+      "Before ==**bold** highlight== and @(vanr:person:usr_ana).",
+      "",
+      "<details><summary>Release Steps</summary>",
+      "",
+      "- [x] Ship ==feature== with @(vanr:agent:agt_1)",
+      "- [ ] Update [[Guide|the guide]]",
+      "",
+      "</details>",
+      "",
+      "> [!note] Callout",
+      "> Still a raw atom.",
+      "",
+      "After [link](https://example.com) and \\@(vanr:person:usr_esc).",
+    ].join("\n");
+    const v2Blocks = assertMatchesMilkdown(v2Doc);
+    expect(v2Blocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
+      ["paragraph", 1, 1],
+      ["toggle", 3, 8],
+      ["blockquote", 10, 11],
+      ["paragraph", 13, 13],
+    ]);
+
+    // Changing a mention ID or toggle summary changes the block textHash (F10 + F12).
+    const swappedMention = assertMatchesMilkdown(v2Doc.replace("usr_ana", "usr_jo"));
+    expect(swappedMention[0]?.textHash).not.toBe(v2Blocks[0]?.textHash);
+    const renamedSummary = assertMatchesMilkdown(v2Doc.replace("Release Steps", "Deploy Steps"));
+    expect(renamedSummary[1]?.textHash).not.toBe(v2Blocks[1]?.textHash);
+
+    // Round 2 parity checks: A1 non-canonical nested details, A5 depth cap, S3 atom marks, S4/S7 highlights, S8 Turkish İ.
+    for (const sample of [
+      [
+        "<details><summary>A</summary>",
+        "",
+        "<details open><summary>B</summary>",
+        "",
+        "Body",
+        "",
+        "</details>",
+        "",
+        "After inside",
+        "",
+        "</details>",
+      ].join("\n"),
+      "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>",
+      "==[[A]]==\n\n==@(vanr:person:usr_1)==\n\n[@(vanr:person:usr_1)](https://example.org)\n\n==a $math$ b==",
+      "**==bold==**s\n\n==**bold**==s\n\npré==-pago==\n\n==https://example.com==\n\n==https://example.com==.",
+      `${"<details><summary>A</summary>\n\n".repeat(20)}X\n\n${"</details>\n\n".repeat(20)}`,
+      // Round 3 parity checks: S4 literal '=' adjacent to '==', S7 styled autolinks, S11 multi-line opaque blockquote, S12 #tag/block-id boundaries.
+      "==x=42==\n\nx==\\=42==\n\n==x==\\===42==\n\n==x\\===42\n\nx\\===42==\n\n==x==\\=42",
+      "==**https://example.com**==\n\n==*https://example.com*==\n\n==_https://example.com_==\n\n==~~https://example.com~~==\n\n==**_https://example.com_**==",
+      "> **Review\n> @(vanr:person:usr_1)** today.\n\n> > **Review\n> > @(vanr:person:usr_1)** today.",
+      "==**#bug**==\n\n==`#bug`==\n\n==`code`#bug==\n\n==foo#bug==\n\n==*foo*#bug==\n\n==[#bug](https://example.com)==\n\n==[x](https://example.com)#bug==\n\n==**foo ^b1**==",
+    ]) {
+      assertMatchesMilkdown(sample);
+    }
+
+    // S12: human `==**#bug**==` followed by agent `#bug` keeps distinct hashes and authorship.
+    const prov = deriveWikiProvenance([
+      {
+        version: 1,
+        body: "==**#bug**==",
+        author: { type: "person", id: "u1" },
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        version: 2,
+        body: "==**#bug**==\n\n#bug",
+        author: { type: "agent", id: "a1" },
+        createdAt: "2026-01-02T00:00:00Z",
+      },
+    ]);
+    expect(prov.blocks).toHaveLength(2);
+    expect(prov.blocks[0]?.author).toEqual({ type: "person", id: "u1" });
+    expect(prov.blocks[1]?.author).toEqual({ type: "agent", id: "a1" });
+    expect(prov.blocks[0]?.textHash).not.toBe(prov.blocks[1]?.textHash);
   });
 
   test("stays linear on adversarial emphasis and link reference definition inputs", () => {
@@ -622,6 +700,15 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     const refMs = performance.now() - tRef;
     expect(refBlocks).toHaveLength(8000);
     expect(refMs).toBeLessThan(50);
+
+    // A7: alternating images and links scale linearly instead of scanning all prior atoms per link.
+    splitMarkdownBlocks("![i](p) [a](b) ".repeat(256));
+    const linkAtomInput = "![i](p) [a](b) ".repeat(16000);
+    const tLink = performance.now();
+    const linkBlocks = splitMarkdownBlocks(linkAtomInput);
+    const linkMs = performance.now() - tLink;
+    expect(linkBlocks).toHaveLength(1);
+    expect(linkMs).toBeLessThan(250);
   });
 
   test("preserves Object.prototype entity names without throwing and handles deeply nested blockquotes without stack overflow", () => {

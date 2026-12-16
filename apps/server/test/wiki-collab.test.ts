@@ -8,14 +8,14 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
-import { pageBySlug, savePage } from "../src/wiki";
+import { MAX_BODY, pageBySlug, savePage } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
 import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
-import { YFRAGMENT } from "../src/wiki-md";
+import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 import { type Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
-import { connect, unloaded, until } from "./wiki-live";
+import { connect, rawSocket, unloaded, until } from "./wiki-live";
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -644,6 +644,494 @@ describe("the live session without a test in the origin", () => {
     expect(published.body).not.toContain("90%");
     a.close();
   });
+
+  test("rejects outdated schemaVersion with 4414 and legacy unversioned tabs with 4403 before syncing (F1/S5)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const richBody = [
+      "Hello @(vanr:person:usr_1) with ==**bold** highlight==.",
+      "",
+      "<details><summary>Checklist</summary>",
+      "",
+      "- [x] Verified",
+      "",
+      "</details>",
+      "",
+    ].join("\n");
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Schema gated",
+      body: richBody,
+    });
+    const name = `wiki/${workspaceId}/${page.slug}`;
+
+    // Up-to-date v2 client opens the rich document cleanly with zero Yjs writes.
+    const current = connect(server, ana.browser, workspaceId, name);
+    await current.synced;
+    expect(await current.md(richBody)).toBe(richBody);
+
+    // Explicit outdated schemaVersion=1 gets 4414; legacy v1 tabs omitting schemaVersion get 4403
+    // (a terminal code the v1 web client already stops retrying on without looping).
+    for (const [version, expectedCode] of [
+      [1, 4414],
+      [null, 4403],
+    ] as const) {
+      const outdated = connect(server, beto.browser, workspaceId, name, { schemaVersion: version });
+      await until(() => outdated.closeCodes.length > 0);
+      expect(outdated.closeCodes[0]).toBe(expectedCode);
+      expect(outdated.doc.getXmlFragment(YFRAGMENT).length).toBe(0);
+      outdated.close();
+
+      // Raw socket also closes with the expected code without delivering any Hocuspocus message.
+      const raw = await rawSocket(server, beto.browser, workspaceId, version);
+      expect(await raw.closed).toBe(expectedCode);
+      expect(raw.received).toEqual([]);
+    }
+
+    // The v2 document on the server remains completely intact and clean.
+    expect(await current.md(richBody)).toBe(richBody);
+    expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
+    current.close();
+  });
+
+  test("upgrades legacy v1 persisted wiki_page_docs.state once on load without attributing edits to the reader (S2)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const body = [
+      "Before ==hello world== and @(vanr:person:usr_1).",
+      "",
+      "<details><summary>Summary</summary>",
+      "",
+      "Body text.",
+      "",
+      "</details>",
+      "",
+      "After.",
+      "",
+    ].join("\n");
+
+    // Helper building a v1-style Y.Doc (wiki_raw for `==...==`, raw HTML `<details>`, plain text mention).
+    const buildV1State = (extraParagraph?: string) => {
+      const ydoc = new Y.Doc();
+      const frag = ydoc.getXmlFragment(YFRAGMENT);
+      const p1 = new Y.XmlElement("paragraph");
+      const rawMark = new Y.XmlElement("wiki_raw");
+      rawMark.setAttribute("raw", "==hello world==");
+      p1.insert(0, [new Y.XmlText("Before "), rawMark, new Y.XmlText(" and @(vanr:person:usr_1).")]);
+
+      const pOpen = new Y.XmlElement("paragraph");
+      const hOpen = new Y.XmlElement("html");
+      hOpen.setAttribute("value", "<details><summary>Summary</summary>");
+      pOpen.insert(0, [hOpen]);
+
+      const pBody = new Y.XmlElement("paragraph");
+      pBody.insert(0, [new Y.XmlText("Body text.")]);
+
+      const pClose = new Y.XmlElement("paragraph");
+      const hClose = new Y.XmlElement("html");
+      hClose.setAttribute("value", "</details>");
+      pClose.insert(0, [hClose]);
+
+      const pAfter = new Y.XmlElement("paragraph");
+      pAfter.insert(0, [new Y.XmlText("After.")]);
+
+      const blocks = [p1, pOpen, pBody, pClose, pAfter];
+      if (extraParagraph) {
+        const pExtra = new Y.XmlElement("paragraph");
+        pExtra.insert(0, [new Y.XmlText(extraParagraph)]);
+        blocks.push(pExtra);
+      }
+      frag.push(blocks);
+      const b64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return b64;
+    };
+
+    // 1. Clean v1 saved state (`dirty: false`): upgrades to v2 nodes once with 0 edits attributed to Ana.
+    const cleanPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy clean", body });
+    const cleanRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: cleanRow.id,
+      state: buildV1State(),
+      parentVersion: cleanRow.version,
+      dirty: false,
+      editors: [],
+      editedAt: null,
+      updatedAt: new Date(),
+    });
+
+    const c1 = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${cleanPage.slug}`);
+    await c1.synced;
+    const md = await wikiMarkdown();
+    const pm1 = md.fromYDoc(c1.doc);
+    expect(pm1.eq(md.parse(body))).toBe(true);
+    expect(await c1.md(body)).toBe(body);
+    const upgradedCleanRow = await docRow(cleanPage.slug, workspaceId);
+    expect(upgradedCleanRow?.dirty).toBe(false);
+    expect(upgradedCleanRow?.editors).toEqual([]);
+    c1.close();
+    await unloaded(server);
+
+    // Reopening the already-upgraded state keeps the exact persisted bytes without re-seeding.
+    const stateAfterFirst = (await docRow(cleanPage.slug, workspaceId))?.state;
+    const c2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${cleanPage.slug}`);
+    await c2.synced;
+    expect(md.fromYDoc(c2.doc).eq(md.parse(body))).toBe(true);
+    expect((await docRow(cleanPage.slug, workspaceId))?.state).toBe(stateAfterFirst);
+    c2.close();
+    await unloaded(server);
+
+    // 2. Dirty v1 draft (`dirty: true`, authored by Beto): preserves draft text and Beto's attribution.
+    const dirtyPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy dirty", body });
+    const dirtyRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyPage.slug);
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-20T12:00:00Z");
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: dirtyRow.id,
+      state: buildV1State("Unpublished draft note."),
+      parentVersion: dirtyRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+
+    const d1 = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${dirtyPage.slug}`);
+    await d1.synced;
+    expect(readSchemaVersion(d1.doc)).toBe(2);
+    const dirtyPm = md.fromYDoc(d1.doc);
+    const dirtyJson = JSON.stringify(dirtyPm.toJSON());
+    expect(dirtyJson).toContain('"type":"highlight"');
+    expect(dirtyJson).toContain('"type":"toggle"');
+    expect(await d1.md(body)).toContain("\\@(vanr:person:usr_1)");
+    expect(await d1.md(body)).toContain("Unpublished draft note.");
+    const upgradedDirtyRow = await docRow(dirtyPage.slug, workspaceId);
+    expect(upgradedDirtyRow?.dirty).toBe(true);
+    expect(upgradedDirtyRow?.editors).toEqual([betoActor]);
+    d1.close();
+    await unloaded(server);
+  });
+
+  test("preserves v2 CRDT history and escapes across reconnect, upgrades v1 ==x=42== cleanly, and rejects client wiki_meta writes (S2/A6)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const md = await wikiMarkdown();
+
+    // (a) v2 draft with real mention, escaped mention, and escaped mention in code span:
+    // reconnecting a tab with its local Y.Doc history must NOT duplicate content or strip backslashes.
+    const v2Body = [
+      "Mentions: @(vanr:issue:iss_7) e \\@(vanr:issue:iss_7)",
+      "",
+      "Inline code: `\\@(vanr:issue:iss_7)`",
+      "",
+    ].join("\n");
+    const v2Page = await ana.api.wiki.createWikiPage(workspaceId, { title: "V2 reconnect", body: v2Body });
+    const v2Name = `wiki/${workspaceId}/${v2Page.slug}`;
+
+    const tab1Doc = new Y.Doc();
+    const tab1 = connect(server, ana.browser, workspaceId, v2Name, { doc: tab1Doc });
+    await tab1.synced;
+    expect(readSchemaVersion(tab1Doc)).toBe(2);
+    await tab1.edit((cur) => `${cur}\nDraft note.\n`);
+    await until(async () => (await docRow(v2Page.slug, workspaceId))?.dirty === true);
+    tab1.close();
+    await unloaded(server);
+
+    // Reconnect tab1 with the SAME local Y.Doc history and join a second tab concurrently.
+    const tab1Re = connect(server, ana.browser, workspaceId, v2Name, { doc: tab1Doc });
+    const tab2 = connect(server, beto.browser, workspaceId, v2Name);
+    await Promise.all([tab1Re.synced, tab2.synced]);
+    expect(md.fromYDoc(tab1Re.doc).childCount).toBe(3);
+    expect(md.fromYDoc(tab2.doc).childCount).toBe(3);
+    const expectedV2Draft = `${v2Body}\nDraft note.\n`;
+    expect(await tab1Re.md(v2Body)).toBe(expectedV2Draft);
+    expect(await tab2.md(v2Body)).toBe(expectedV2Draft);
+
+    // Client attempting to tamper with server-owned wiki_meta must be rejected (4413).
+    tab2.doc.getMap(YMETA).set("schemaVersion", 1);
+    await until(() => tab2.closeCodes.includes(4413));
+    tab2.close();
+
+    const publishedV2 = await ana.api.wiki.publishWikiPageDraft(workspaceId, v2Page.slug);
+    expect(publishedV2.body).toBe(expectedV2Draft);
+    tab1Re.close();
+    await unloaded(server);
+
+    // Helper building a legacy v1 state (no wiki_meta) where `==x=42==` was stored as plain text.
+    const buildV1EqState = () => {
+      const ydoc = new Y.Doc();
+      const frag = ydoc.getXmlFragment(YFRAGMENT);
+      const p1 = new Y.XmlElement("paragraph");
+      p1.insert(0, [new Y.XmlText("Value ==x=42== and ")]);
+      const code = new Y.XmlText("==x=42==");
+      code.format(0, 8, { inlineCode: {} });
+      p1.insert(1, [code, new Y.XmlText(".")]);
+      const p2 = new Y.XmlElement("paragraph");
+      p2.insert(0, [new Y.XmlText("Trailing.")]);
+      frag.push([p1, p2]);
+      const b64 = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return b64;
+    };
+
+    const eqBody = "Value ==x=42== and `==x=42==`.\n\nTrailing.\n";
+
+    // (b) Clean v1 state with `==x=42==`: rebuilds cleanly from baseBody as real highlight with 0 reader edits.
+    const cleanEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 clean eq", body: eqBody });
+    const cleanEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanEq.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: cleanEqRow.id,
+      state: buildV1EqState(),
+      parentVersion: cleanEqRow.version,
+      dirty: false,
+      editors: [],
+      editedAt: null,
+      updatedAt: new Date(),
+    });
+    const eqCleanClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${cleanEq.slug}`);
+    await eqCleanClient.synced;
+    expect(readSchemaVersion(eqCleanClient.doc)).toBe(2);
+    expect(md.fromYDoc(eqCleanClient.doc).eq(md.parse(eqBody))).toBe(true);
+    expect(JSON.stringify(md.fromYDoc(eqCleanClient.doc).toJSON())).toContain('"type":"highlight"');
+    expect((await docRow(cleanEq.slug, workspaceId))?.dirty).toBe(false);
+    eqCleanClient.close();
+    await unloaded(server);
+
+    // (c) Dirty v1 draft (`dirty: true`) with plain-text `==x=42==` and `@(vanr:...)`: loads preserving
+    // the escaped draft text and edits without error, stamps schemaVersion=2, reconnects without
+    // re-converting, and publishes normally via publishWikiPageDraft.
+    const dirtyBase = "Status ==x=42== for @(vanr:person:usr_1) today.\n\nTrailing.\n";
+    const dirtyV1Doc = new Y.Doc();
+    const dp1 = new Y.XmlElement("paragraph");
+    dp1.insert(0, [new Y.XmlText("Status ==x=42== for @(vanr:person:usr_1) today.")]);
+    const dp2 = new Y.XmlElement("paragraph");
+    dp2.insert(0, [new Y.XmlText("Trailing.")]);
+    const dp3 = new Y.XmlElement("paragraph");
+    dp3.insert(0, [new Y.XmlText("Draft note.")]);
+    dirtyV1Doc.getXmlFragment(YFRAGMENT).push([dp1, dp2, dp3]);
+    const dirtyV1State = Buffer.from(Y.encodeStateAsUpdate(dirtyV1Doc)).toString("base64");
+    dirtyV1Doc.destroy();
+
+    const dirtyEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 dirty eq", body: dirtyBase });
+    const dirtyEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyEq.slug);
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-21T12:00:00Z");
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: dirtyEqRow.id,
+      state: dirtyV1State,
+      parentVersion: dirtyEqRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const dirtyEqName = `wiki/${workspaceId}/${dirtyEq.slug}`;
+    const eqDirtyClient = connect(server, ana.browser, workspaceId, dirtyEqName);
+    await eqDirtyClient.synced;
+    expect(readSchemaVersion(eqDirtyClient.doc)).toBe(2);
+    const expectedDirtyMd =
+      "Status \\==x=42== for \\@(vanr:person:usr_1) today.\n\nTrailing.\n\nDraft note.\n";
+    expect(await eqDirtyClient.md(dirtyBase)).toBe(expectedDirtyMd);
+    const dirtyUpgradedRow = await docRow(dirtyEq.slug, workspaceId);
+    expect(dirtyUpgradedRow?.dirty).toBe(true);
+    expect(dirtyUpgradedRow?.editors).toEqual([betoActor]);
+    eqDirtyClient.close();
+    await unloaded(server);
+
+    // Reconnecting after unload keeps the exact upgraded bytes without re-converting and publishes normally.
+    const stateAfterDirtyUpgrade = (await docRow(dirtyEq.slug, workspaceId))?.state;
+    const eqDirtyReconnect = connect(server, beto.browser, workspaceId, dirtyEqName);
+    await eqDirtyReconnect.synced;
+    expect(readSchemaVersion(eqDirtyReconnect.doc)).toBe(2);
+    expect(await eqDirtyReconnect.md(dirtyBase)).toBe(expectedDirtyMd);
+    expect((await docRow(dirtyEq.slug, workspaceId))?.state).toBe(stateAfterDirtyUpgrade);
+    const publishedDirtyEq = await ana.api.wiki.publishWikiPageDraft(workspaceId, dirtyEq.slug);
+    expect(publishedDirtyEq.body).toBe(expectedDirtyMd);
+    eqDirtyReconnect.close();
+    await unloaded(server);
+  });
+
+  test("rejects same-value wiki_meta rewrites and deletes while preserving authorship (A6)", async () => {
+    const { workspaceId, ana, beto } = await team();
+
+    // A6: same-value `schemaVersion = 2` rewrite and deletion both get SyncStatus false + 4413, keeping Ana sole author.
+    const metaPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meta lock", body: "Start.\n" });
+    const metaName = `wiki/${workspaceId}/${metaPage.slug}`;
+    const a = connect(server, ana.browser, workspaceId, metaName);
+    const b = connect(server, beto.browser, workspaceId, metaName);
+    await Promise.all([a.synced, b.synced]);
+    await a.edit((cur) => `${cur}\nAna edit.\n`);
+    await until(async () => (await b.md()).includes("Ana edit."));
+    b.doc.getMap(YMETA).set("schemaVersion", 2);
+    await until(() => b.closeCodes.includes(4413));
+    expect(b.syncStatus).toContain(false);
+    b.close();
+
+    const bDelete = connect(server, beto.browser, workspaceId, metaName);
+    await bDelete.synced;
+    bDelete.doc.getMap(YMETA).delete("schemaVersion");
+    await until(() => bDelete.closeCodes.includes(4413));
+    expect(bDelete.syncStatus).toContain(false);
+    bDelete.close();
+
+    a.close();
+    await unloaded(server);
+    const v2 = await ana.api.wiki.getWikiPage(workspaceId, metaPage.slug);
+    expect(v2.body).toContain("Ana edit.");
+    expect(v2.history[0]).toMatchObject({ note: "session", author: { type: "person", id: ana.user.id } });
+  });
+
+  test("allows opening and shortening a dirty v1 draft pushed past MAX_BODY by v2 escaping (S13)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-23T12:00:00Z");
+    const header = "Status ==x=42== for @(vanr:person:usr_1) today.";
+    const escapedHeader = "Status \\==x=42== for \\@(vanr:person:usr_1) today.";
+
+    const buildNearLimitV1State = (padLen: number) => {
+      const ydoc = new Y.Doc();
+      const p1 = new Y.XmlElement("paragraph");
+      p1.insert(0, [new Y.XmlText(header)]);
+      const p2 = new Y.XmlElement("paragraph");
+      p2.insert(0, [new Y.XmlText("a".repeat(padLen))]);
+      ydoc.getXmlFragment(YFRAGMENT).push([p1, p2]);
+      const state = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return state;
+    };
+
+    const padTextOf = (doc: Y.Doc) =>
+      (doc.getXmlFragment(YFRAGMENT).get(1) as Y.XmlElement).get(0) as Y.XmlText;
+
+    // 1. Dirty v1 draft at 500,000 chars whose 2 v2 escapes expand it to 500,002 chars (> MAX_BODY).
+    const overflowPadLen = MAX_BODY - header.length - 3; // header + "\n\n" + pad + "\n" = 500,000
+    const overflowV1State = buildNearLimitV1State(overflowPadLen);
+    const overflowPage = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "S13 overflow",
+      body: "Initial.\n",
+    });
+    const overflowRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, overflowPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: overflowRow.id,
+      state: overflowV1State,
+      parentVersion: overflowRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const overflowName = `wiki/${workspaceId}/${overflowPage.slug}`;
+
+    // Opens cleanly without `auth: too_large`, keeping the original v1 bytes in DB while > MAX_BODY.
+    const first = connect(server, ana.browser, workspaceId, overflowName);
+    await first.synced;
+    expect(readSchemaVersion(first.doc)).toBe(2);
+    expect((await first.md()).length).toBe(MAX_BODY + 2);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    // Publishing before shortening still fails with 400 wiki.too_large and leaves DB intact.
+    const tooLargeErr = await apiError(ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug));
+    expect(tooLargeErr).toMatchObject({ status: 400, code: "wiki.too_large" });
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    // Leaving without shortening does not overwrite DB or break reconnect.
+    first.close();
+    await unloaded(server);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    const editor = connect(server, ana.browser, workspaceId, overflowName);
+    await editor.synced;
+
+    // Growing (> prevLen), same-length editing (= prevLen), and wiki_meta writes are all rejected (4413).
+    const grow = connect(server, beto.browser, workspaceId, overflowName);
+    await grow.synced;
+    padTextOf(grow.doc).insert(padTextOf(grow.doc).length, "b");
+    await until(() => grow.closeCodes.includes(4413));
+    expect(grow.syncStatus).toContain(false);
+    grow.close();
+
+    const sameLen = connect(server, beto.browser, workspaceId, overflowName);
+    await sameLen.synced;
+    sameLen.doc.transact(() => {
+      const t = padTextOf(sameLen.doc);
+      t.delete(t.length - 1, 1);
+      t.insert(t.length, "z");
+    });
+    await until(() => sameLen.closeCodes.includes(4413));
+    expect(sameLen.syncStatus).toContain(false);
+    sameLen.close();
+
+    const metaTamper = connect(server, beto.browser, workspaceId, overflowName);
+    await metaTamper.synced;
+    metaTamper.doc.getMap(YMETA).set("schemaVersion", 2);
+    await until(() => metaTamper.closeCodes.includes(4413));
+    expect(metaTamper.syncStatus).toContain(false);
+    metaTamper.close();
+
+    // Step 1: shorten 500,002 -> 500,001 (accepted, session stays open, DB keeps v1 bytes while > MAX_BODY).
+    const acksBeforeStep1 = editor.syncStatus.length;
+    padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
+    await until(() => editor.syncStatus.length > acksBeforeStep1);
+    expect(editor.syncStatus.at(-1)).toBe(true);
+    await Bun.sleep(100);
+    await server.deps.wikiLive.settled();
+    expect(editor.closeCodes).toEqual([]);
+    expect((await editor.md()).length).toBe(MAX_BODY + 1);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+    expect(await apiError(ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug))).toMatchObject({
+      status: 400,
+      code: "wiki.too_large",
+    });
+
+    // Step 2: shorten 500,001 -> 500,000 (accepted, persists v2 bytes in DB, and publishes cleanly).
+    const acksBeforeStep2 = editor.syncStatus.length;
+    padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
+    await until(() => editor.syncStatus.length > acksBeforeStep2);
+    expect(editor.syncStatus.at(-1)).toBe(true);
+    await until(async () => (await docRow(overflowPage.slug, workspaceId))?.state !== overflowV1State);
+    const savedV2 = await docRow(overflowPage.slug, workspaceId);
+    const checkDoc = new Y.Doc();
+    Y.applyUpdate(checkDoc, new Uint8Array(Buffer.from(savedV2?.state ?? "", "base64")));
+    expect(readSchemaVersion(checkDoc)).toBe(2);
+    checkDoc.destroy();
+
+    // Once back within MAX_BODY, growing back past MAX_BODY is rejected again with 4413.
+    const growAfter = connect(server, beto.browser, workspaceId, overflowName);
+    await growAfter.synced;
+    padTextOf(growAfter.doc).insert(padTextOf(growAfter.doc).length, "c");
+    await until(() => growAfter.closeCodes.includes(4413));
+    growAfter.close();
+
+    const publishedOverflow = await ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug);
+    expect(publishedOverflow.body.length).toBe(MAX_BODY);
+    expect(publishedOverflow.body.startsWith(`${escapedHeader}\n\n`)).toBe(true);
+    editor.close();
+    await unloaded(server);
+
+    // 2. Dirty v1 draft at 499,998 chars whose 2 v2 escapes land at exactly 500,000 chars persists and publishes directly.
+    const exactPadLen = MAX_BODY - header.length - 5; // 499,998 -> 500,000 after 2 escapes
+    const exactV1State = buildNearLimitV1State(exactPadLen);
+    const exactPage = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "S13 exact limit",
+      body: "Initial.\n",
+    });
+    const exactRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, exactPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: exactRow.id,
+      state: exactV1State,
+      parentVersion: exactRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const exactClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${exactPage.slug}`);
+    await exactClient.synced;
+    expect(readSchemaVersion(exactClient.doc)).toBe(2);
+    expect((await exactClient.md()).length).toBe(MAX_BODY);
+    expect((await docRow(exactPage.slug, workspaceId))?.state).not.toBe(exactV1State);
+    const publishedExact = await ana.api.wiki.publishWikiPageDraft(workspaceId, exactPage.slug);
+    expect(publishedExact.body.length).toBe(MAX_BODY);
+    expect(publishedExact.body.startsWith(`${escapedHeader}\n\n`)).toBe(true);
+    exactClient.close();
+    await unloaded(server);
+  }, 60_000);
 });
 
 describe("live annotation notifications (#111)", () => {

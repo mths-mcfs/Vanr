@@ -34,23 +34,40 @@ type Markdown = {
 type Piece = { start: number; end: number; from: number; to: number; children: Piece[]; ends?: number[] };
 
 /** A page's Markdown, what each entity in it says, and where the part being read ends. */
-type Source = { body: string; entities: ReadonlyMap<string, string>; limit: number };
+type Source = { body: string; entities: ReadonlyMap<string, string>; limit: number; summary?: boolean };
 
 const characters = new Intl.Segmenter();
+const SUMMARY_ENTITIES = new Map<string, string>([
+  ["&lt;", "<"],
+  ["&gt;", ">"],
+  ["&amp;", "&"],
+]);
 
 /**
  * Where each UTF-16 unit of `text` ends in the Markdown from `at` on; null when that says something else.
  * Without `entities` the Markdown is read as it is written. The units of what reads as one character all end
  * where it does, so no place is inside it.
  */
-function endsOf(text: string, body: string, at: number, entities?: Source["entities"]): number[] | null {
+function endsOf(
+  text: string,
+  body: string,
+  at: number,
+  entities?: Source["entities"],
+  summary = false,
+): number[] | null {
   const ends: number[] = [];
-  const next = entities === undefined ? /./suy : /\\[!-/:-@[-`{-~]|&#?\w+;|./suy;
+  const next = summary
+    ? /&(?:lt|gt|amp);|./suy
+    : entities === undefined
+      ? /./suy
+      : /\\[!-/:-@[-`{-~]|&#?\w+;|./suy;
   next.lastIndex = at;
   while (ends.length < text.length) {
     const raw = next.exec(body)?.[0];
     if (raw === undefined) return null;
-    const said = entities?.get(raw) ?? raw.replace(/^\\(?=.)/, "");
+    const said = summary
+      ? (SUMMARY_ENTITIES.get(raw) ?? raw)
+      : (entities?.get(raw) ?? raw.replace(/^\\(?=.)/, ""));
     if (!text.startsWith(said, ends.length)) return null;
     // One that is no entity is read as it is written.
     const literal = said.length > 1 && said === raw ? next.lastIndex - raw.length + 1 : null;
@@ -70,7 +87,7 @@ function endsOf(text: string, body: string, at: number, entities?: Source["entit
  * position is the first Markdown after `cursor`, the end of the one before it, that says the same.
  */
 function pieceOf(md: Markdown, source: Source, cursor: number, from: number, node: Node | null): Piece {
-  const { body, entities } = source;
+  const { body, entities, summary = false } = source;
   const limit = md.position?.end.offset ?? source.limit;
   const raw = md.value ?? "\n";
   const text = md.type === "text";
@@ -79,9 +96,12 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   let ends: number[] | null = null;
   if (text || (md.children === undefined && md.position === undefined)) {
     for (let at = start; ends === null && at < limit; at++) {
-      if (body[at] !== raw[0] && body[at] !== "\\" && body[at] !== "&") continue;
+      if (body[at] !== raw[0] && (summary || body[at] !== "\\") && body[at] !== "&") continue;
+      // A toggle summary uses only HTML `<`/`>`/`&` decoding (no backslash unescaping or other entities).
       // A snippet of the wiki's own has its Markdown as its value.
-      ends = (text ? null : endsOf(raw, body, at)) ?? endsOf(raw, body, at, entities);
+      ends = summary
+        ? endsOf(raw, body, at, undefined, true)
+        : ((text ? null : endsOf(raw, body, at)) ?? endsOf(raw, body, at, entities));
       if (ends !== null) [start, end] = [at, ends.at(-1) ?? at];
     }
   }
@@ -92,9 +112,10 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   const opening = from + (node === null ? 0 : inner === node ? 1 + 2 * blank : 2);
   const children: Piece[] = [];
   let [at, to] = [start, opening];
+  const childSummary = summary || md.type === "wikiToggleSummary";
   for (const [index, child] of (md.children ?? []).entries()) {
     const block = inner === null || inner.isTextblock ? null : inner.maybeChild(index + blank);
-    const piece = pieceOf(child, { body, entities, limit }, at, to, block);
+    const piece = pieceOf(child, { body, entities, limit, summary: childSummary }, at, to, block);
     children.push(piece);
     [at, to] = [piece.end, piece.to];
   }

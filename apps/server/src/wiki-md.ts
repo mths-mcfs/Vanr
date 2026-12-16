@@ -6,7 +6,12 @@
 
 import { Editor, parserCtx, rootCtx, schemaCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node as PMNode, Schema } from "@milkdown/kit/prose/model";
-import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import {
+  configureWikiMarkdown,
+  WIKI_EDITOR_SCHEMA_VERSION,
+  wikiMarkdownPlugins,
+} from "@vanr/engine/wiki/milkdown";
+import { groupToggleItems } from "@vanr/engine/wiki/toggle";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
@@ -15,6 +20,24 @@ import * as Y from "yjs";
 
 /** Name of the fragment in the Y.Doc: the @milkdown/plugin-collab default. */
 export const YFRAGMENT = "prosemirror";
+/** Server-owned metadata map in the Y.Doc carrying the persisted editor schema version. */
+export const YMETA = "wiki_meta";
+
+/** Records the persisted editor schema version inside `doc` without requiring a DB migration. */
+export function stampSchemaVersion(doc: Y.Doc, version = WIKI_EDITOR_SCHEMA_VERSION): void {
+  doc.getMap(YMETA).set("schemaVersion", version);
+}
+
+/** Reads `wiki_meta.schemaVersion` without creating `wiki_meta` on legacy v1 documents. */
+export function readSchemaVersion(doc: Y.Doc): number {
+  const raw = doc.share.get(YMETA);
+  if (!raw) return 1;
+  const item = raw._map.get("schemaVersion");
+  if (!item || item.deleted) return 1;
+  const values = item.content.getContent();
+  const value = values[values.length - 1];
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : 1;
+}
 
 export interface WikiMarkdown {
   schema: Schema;
@@ -86,15 +109,29 @@ async function createEditor() {
 }
 
 type Block = { start: number; end: number; text: string };
+type AstBlock = {
+  type: string;
+  value?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+};
 const blockParser = unified().use(remarkParse).use(remarkGfm);
 
 /** Top-level blocks with their position in the text. */
 function topBlocks(md: string): Block[] {
-  const tree = blockParser.parse(md) as {
-    children: { position?: { start: { offset?: number }; end: { offset?: number } } }[];
-  };
+  const tree = blockParser.parse(md) as { children: AstBlock[] };
+  const grouped = groupToggleItems(tree.children, {
+    htmlOf: (item) => (item.type === "html" ? (item.value ?? "") : null),
+    createToggle: (open, _match, _body, close) => {
+      const start = open.position?.start;
+      const end = (close ?? open).position?.end;
+      return {
+        type: "wikiToggle",
+        ...(start && end ? { position: { start, end } } : {}),
+      };
+    },
+  });
   const out: Block[] = [];
-  for (const c of tree.children) {
+  for (const c of grouped) {
     const start = c.position?.start.offset;
     const end = c.position?.end.offset;
     if (start === undefined || end === undefined) return [];
@@ -184,6 +221,7 @@ export function wikiMarkdown(): Promise<WikiMarkdown> {
       toYDoc(md) {
         const ydoc = new Y.Doc();
         prosemirrorToYXmlFragment(toDoc(md), ydoc.getXmlFragment(YFRAGMENT));
+        stampSchemaVersion(ydoc);
         return ydoc;
       },
       fromYDoc(ydoc) {

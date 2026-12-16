@@ -353,7 +353,8 @@ export type WikiProvenanceBlockType =
   | "list"
   | "paragraph"
   | "table"
-  | "thematic_break";
+  | "thematic_break"
+  | "toggle";
 
 export interface WikiProvenanceBlock {
   author: ActorRef & { actingFor?: string };
