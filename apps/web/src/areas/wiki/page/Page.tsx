@@ -155,8 +155,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const sheet = useRef<HTMLElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
+  const panelOpenerRef = useRef<HTMLElement | null>(null);
   const menuOpenedPanelRef = useRef(false);
+  const [panelFocusRequest, setPanelFocusRequest] = useState(0);
   const [overlayPanel, setOverlayPanel] = useState(false);
+  const openAboutFrom = useCallback(
+    (nextView: AboutView, opener: HTMLElement | null) => {
+      if (opener !== null) panelOpenerRef.current = opener;
+      setPanelFocusRequest((n) => n + 1);
+      openAbout(nextView);
+    },
+    [openAbout],
+  );
   /** Where the selection's tool stands, by the passage, in the reading column. */
   const [pickedAt, setPickedAt] = useState<{ top: number; left: number } | null>(null);
   const onPick = useCallback((next: Picked | null) => {
@@ -728,7 +738,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     else {
       setFailure(null);
       setAnchor(found);
-      openAbout("notes");
+      openAboutFrom("notes", null);
     }
   };
 
@@ -780,7 +790,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           )}
           <span className="wiki-page__actions">
             {pendingProposals > 0 && (
-              <Button variant="ghost" className="wiki-page__waiting" onClick={() => openAbout("notes")}>
+              <Button
+                variant="ghost"
+                className="wiki-page__waiting"
+                onClick={(event) => openAboutFrom("notes", event.currentTarget)}
+              >
                 {t("proposals.title", { count: pendingProposals })}
               </Button>
             )}
@@ -834,7 +848,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   icon={<Icon icon={Info} />}
                   onSelect={() => {
                     menuOpenedPanelRef.current = true;
-                    openAbout("page");
+                    openAboutFrom("page", actionsButtonRef.current);
                   }}
                 >
                   {t("side.label")}
@@ -843,7 +857,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   icon={<Icon icon={History} />}
                   onSelect={() => {
                     menuOpenedPanelRef.current = true;
-                    openAbout("history");
+                    openAboutFrom("history", actionsButtonRef.current);
                   }}
                 >
                   {t("page.history")}
@@ -853,7 +867,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     icon={<Icon icon={Users} />}
                     onSelect={() => {
                       menuOpenedPanelRef.current = true;
-                      openAbout("access");
+                      openAboutFrom("access", actionsButtonRef.current);
                     }}
                   >
                     {t("access.open")}
@@ -922,7 +936,11 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 title={t("draft.conflictTitle")}
                 actions={
                   <>
-                    <Button size="sm" variant="quiet" onClick={() => openAbout("history")}>
+                    <Button
+                      size="sm"
+                      variant="quiet"
+                      onClick={(event) => openAboutFrom("history", event.currentTarget)}
+                    >
                       {t("draft.seeHistory")}
                     </Button>
                     {canWrite && live.status === "synced" && (
@@ -1055,7 +1073,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           view={view}
           title={aboutTitle(view)}
           holdOpen={restricting}
-          returnFocusTo={actionsButtonRef}
+          focusRequest={panelFocusRequest}
+          returnFocusTo={panelOpenerRef}
           onBack={() => openAbout("page")}
           onClose={() => openAbout(undefined)}
         >

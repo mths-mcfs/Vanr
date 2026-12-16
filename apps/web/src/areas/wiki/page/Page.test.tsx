@@ -299,6 +299,35 @@ describe("a wiki page", () => {
     await waitFor(() => expect(document.activeElement === trigger).toBe(true));
   });
 
+  test("switching views from external triggers while the panel is already open moves focus into the panel and returns focus to the latest trigger", async () => {
+    const app = await renderApp({ path: `${PAGE}?about=page`, signedInAs: "usr_ana" });
+    await screen.findByRole("dialog", { name: "About this page" });
+    const trigger = screen.getByRole("button", { name: "Page actions" });
+    await app.user.click(trigger);
+    await app.user.click(await screen.findByRole("menuitem", { name: "Version history" }));
+    const history = await screen.findByRole("dialog", { name: "History of Press checklist" });
+    await waitFor(() => expect(history.contains(document.activeElement)).toBe(true));
+    await app.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "History of Press checklist" }) === null).toBe(true),
+    );
+    await waitFor(() => expect(document.activeElement === trigger).toBe(true));
+    app.unmount();
+
+    const second = await renderApp({ path: `${PAGE}?about=history`, signedInAs: "usr_ana" });
+    await screen.findByRole("dialog", { name: "History of Press checklist" });
+    const proposals = await screen.findByRole("button", { name: "1 proposal to review" });
+    proposals.focus();
+    await second.user.keyboard("{Enter}");
+    const notes = await screen.findByRole("dialog", { name: "Comments and proposals" });
+    await waitFor(() => expect(notes.contains(document.activeElement)).toBe(true));
+    await second.user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Comments and proposals" }) === null).toBe(true),
+    );
+    await waitFor(() => expect(document.activeElement === proposals).toBe(true));
+  });
+
   test("below 40rem the overlay panel marks the main pane inert until closed", async () => {
     const originalMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({

@@ -42,6 +42,7 @@ export function AboutDrawer({
   view,
   title,
   holdOpen,
+  focusRequest = 0,
   returnFocusTo,
   onBack,
   onClose,
@@ -52,7 +53,9 @@ export function AboutDrawer({
   title: string;
   /** A save under way that must finish here (who reads the page): the drawer does not close meanwhile. */
   holdOpen: boolean;
-  /** Fallback focus target when the element that opened the panel (e.g. a menu item) unmounted. */
+  /** Incremented by external openers so focus moves into the panel even when `view` does not change. */
+  focusRequest?: number;
+  /** Latest external opener to restore focus to on close when focus remained inside the panel. */
   returnFocusTo?: RefObject<HTMLElement | null>;
   onBack: () => void;
   onClose: () => void;
@@ -67,11 +70,20 @@ export function AboutDrawer({
   fallbackRef.current = returnFocusTo;
   const titleId = useId();
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-focus the panel when `view` or an external `focusRequest` changes.
   useLayoutEffect(() => {
     const panel = panelRef.current;
     if (panel === null) return;
-    if (!panel.contains(document.activeElement)) {
-      openerRef.current = document.activeElement;
+    const active = document.activeElement;
+    if (
+      !panel.contains(active) &&
+      active instanceof HTMLElement &&
+      active.isConnected &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active.closest('[role="menu"]') === null
+    ) {
+      openerRef.current = active;
     }
     const focusPanel = () => {
       const target = panel.querySelector<HTMLElement>(FOCUSABLE) ?? closeRef.current ?? panel;
@@ -79,16 +91,18 @@ export function AboutDrawer({
     };
     focusPanel();
     const timer = setTimeout(() => {
-      const active = document.activeElement;
-      if (
-        panel.isConnected &&
-        (active === null || active === document.body || active === document.documentElement)
-      ) {
+      const now = document.activeElement;
+      if (panel.isConnected && (now === null || now === document.body || now === document.documentElement)) {
         focusPanel();
       }
     }, 0);
+    return () => clearTimeout(timer);
+  }, [view, focusRequest]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (panel === null) return;
     return () => {
-      clearTimeout(timer);
       const active = document.activeElement;
       if (
         !(
@@ -99,19 +113,17 @@ export function AboutDrawer({
         )
       )
         return;
+      const explicit = fallbackRef.current?.current ?? null;
+      if (fallbackRef.current) fallbackRef.current.current = null;
       const opener = openerRef.current;
-      const fallback = fallbackRef.current?.current ?? null;
       const validOpener =
         opener instanceof HTMLElement &&
         opener.isConnected &&
         opener !== document.body &&
         opener !== document.documentElement &&
         opener.closest('[role="menu"]') === null;
-      const restore = validOpener
-        ? opener
-        : fallback instanceof HTMLElement && fallback.isConnected
-          ? fallback
-          : null;
+      const restore =
+        explicit instanceof HTMLElement && explicit.isConnected ? explicit : validOpener ? opener : null;
       if (restore === null) return;
       queueMicrotask(() => {
         if (!panel.isConnected && restore.isConnected) restore.focus();
