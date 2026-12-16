@@ -309,4 +309,189 @@ describe("ProjectCalendarView", () => {
       );
     });
   });
+
+  test("does not dispatch a second PATCH while pending or when listIssues hits 503 mid-flight", async () => {
+    const server = newServer();
+    seedCatalogueTasks(server);
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=calendar`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project calendar" });
+
+    const heldPatch = server.hold("updateIssue");
+    const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
+    const taskBtn = tue.getByRole("button", { name: /#1 Reprint the spring catalogue/ });
+    const wedCell = screen.getByRole("region", { name: "Wednesday, November 11" });
+    const thuCell = screen.getByRole("region", { name: "Thursday, November 12" });
+    const dataTransfer = { setData: () => undefined, getData: () => "iss_1", effectAllowed: "" };
+
+    // First drag-to-day dispatches PATCH #1 and holds it in flight.
+    fireEvent.dragStart(taskBtn, { dataTransfer });
+    fireEvent.dragOver(wedCell, { dataTransfer });
+    fireEvent.drop(wedCell, { dataTransfer });
+
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    });
+
+    // While PATCH #1 is held, force listIssues to 503 and attempt another drag-to-day.
+    server.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+    expect(await screen.findByText("The project's tasks could not be loaded")).toBeDefined();
+
+    fireEvent.dragStart(taskBtn, { dataTransfer });
+    fireEvent.dragOver(thuCell, { dataTransfer });
+    fireEvent.drop(thuCell, { dataTransfer });
+
+    heldPatch.release();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Even after PATCH #1 settles, sync error lock keeps further reschedules blocked.
+    fireEvent.dragStart(taskBtn, { dataTransfer });
+    fireEvent.dragOver(thuCell, { dataTransfer });
+    fireEvent.drop(thuCell, { dataTransfer });
+
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+  });
+
+  test("does not dispatch a second PATCH when first PATCH returns 403 while getProject is revalidating", async () => {
+    const server = newServer();
+    seedCatalogueTasks(server);
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=calendar`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project calendar" });
+
+    const heldPatch = server.hold("updateIssue");
+    server.force("updateIssue", { kind: "error", status: 403, code: "forbidden" }, 1);
+    const heldProject = server.hold("getProject");
+
+    const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
+    await app.user.click(tue.getByRole("button", { name: "Reschedule #1" }));
+    const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
+
+    // Trigger PATCH #1 (+1d) and wait for it to be held in flight.
+    await app.user.click(popover.getByRole("button", { name: "Move #1 one day later" }));
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    });
+
+    // While PATCH #1 is in flight, shift buttons are disabled and cannot queue another PATCH.
+    expect(
+      (popover.getByRole("button", { name: "Move #1 one day earlier" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Release 403 while getProject revalidation stays held -> auth lock blocks any second PATCH.
+    heldPatch.release();
+    await waitFor(() => {
+      expect(
+        (popover.getByRole("button", { name: "Move #1 one day later" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+
+    const taskBtn = tue.getByRole("button", { name: /#1 Reprint the spring catalogue/ });
+    const wedCell = screen.getByRole("region", { name: "Wednesday, November 11" });
+    const dataTransfer = { setData: () => undefined, getData: () => "iss_1", effectAllowed: "" };
+    fireEvent.dragStart(taskBtn, { dataTransfer });
+    fireEvent.dragOver(wedCell, { dataTransfer });
+    fireEvent.drop(wedCell, { dataTransfer });
+
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    heldProject.release();
+  });
+
+  test("preserves remote changes to untouched date fields when saving from reschedule popover", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=calendar`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project calendar" });
+
+    // Open popover while task #1 is 2026-11-10..2026-11-12.
+    const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
+    await app.user.click(tue.getByRole("button", { name: "Reschedule #1" }));
+    const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
+    expect((popover.getByLabelText("Start date of #1") as HTMLInputElement).value).toBe("2026-11-10");
+    expect((popover.getByLabelText("Due date of #1") as HTMLInputElement).value).toBe("2026-11-12");
+
+    // Remotely move startDate to 2026-11-09 and refresh listIssues while popover stays open.
+    first.startDate = "2026-11-09";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listIssues"),
+      });
+    });
+    await waitFor(() => {
+      expect((popover.getByLabelText("Start date of #1") as HTMLInputElement).value).toBe("2026-11-09");
+    });
+
+    // Edit only dueDate to 2026-11-13 and save -> untouched startDate (09/11) must be preserved.
+    fireEvent.change(popover.getByLabelText("Due date of #1"), { target: { value: "2026-11-13" } });
+    await app.user.click(popover.getByRole("button", { name: "Save dates" }));
+
+    await waitFor(() => {
+      expect(first.startDate).toBe("2026-11-09");
+      expect(first.dueDate).toBe("2026-11-13");
+    });
+    const patchCall = server.calls.filter((call) => call.method === "updateIssue").at(-1);
+    expect(patchCall?.params.dueDate).toBe("2026-11-13");
+    expect("startDate" in (patchCall?.params ?? {})).toBe(false);
+  });
+
+  test("blocks shift shortcuts and drag-to-day for legacy tasks with inverted startDate > dueDate", async () => {
+    const server = newServer();
+    const { first } = seedCatalogueTasks(server);
+    first.startDate = "2026-11-14";
+    first.dueDate = "2026-11-12";
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?view=calendar`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("region", { name: "Project calendar" });
+
+    // Legacy inverted task renders on dueDate (Thu Nov 12) without draggable enabled.
+    const thu = within(screen.getByRole("region", { name: "Thursday, November 12" }));
+    const taskBtn = thu.getByRole("button", { name: /#1 Reprint the spring catalogue/ });
+    expect(taskBtn.getAttribute("draggable")).toBeNull();
+
+    // Attempting drag-to-day sends zero PATCHes.
+    const friCell = screen.getByRole("region", { name: "Friday, November 13" });
+    const dataTransfer = { setData: () => undefined, getData: () => first.id, effectAllowed: "" };
+    fireEvent.dragStart(taskBtn, { dataTransfer });
+    fireEvent.dragOver(friCell, { dataTransfer });
+    fireEvent.drop(friCell, { dataTransfer });
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+
+    // Popover disables shift buttons (-1d, +1d, +1w) and shows range validation alert; clicking +1d sends 0 PATCHes.
+    await app.user.click(thu.getByRole("button", { name: "Reschedule #1" }));
+    const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
+    const prevBtn = popover.getByRole("button", { name: "Move #1 one day earlier" }) as HTMLButtonElement;
+    const nextBtn = popover.getByRole("button", { name: "Move #1 one day later" }) as HTMLButtonElement;
+    const weekBtn = popover.getByRole("button", { name: "Move #1 one week later" }) as HTMLButtonElement;
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(true);
+    expect(weekBtn.disabled).toBe(true);
+    expect(popover.getByRole("alert").textContent).toBe("Start date must be on or before the due date.");
+
+    fireEvent.click(nextBtn);
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+  });
 });

@@ -26,7 +26,9 @@ import { PriorityMark, TITLE_MAX, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { addDays, dayKey, fromLocalInput, startOfWeek, weekDays } from "../time.ts";
 import type { ProjectViewProps } from "./ProjectShell.tsx";
-import { type PatchIssueFn, statusTone } from "./TaskInlineCells.tsx";
+import { statusTone } from "./TaskInlineCells.tsx";
+
+type CalendarPatchIssueFn = (issueId: string, body: IssuePatch) => Promise<Issue | null>;
 
 const WORKSPACE_ISSUE_LIMIT = 1_000;
 const MONTH_CELL_LIMIT = 4;
@@ -80,10 +82,17 @@ function shiftIsoDate(iso: string, deltaDays: number): string {
   return dayKey(addDays(parsed, deltaDays));
 }
 
-function moveIssueDates(issue: Pick<Issue, "startDate" | "dueDate">, deltaDays: number): IssuePatch {
+function hasInvertedDates(issue: Pick<Issue, "startDate" | "dueDate">): boolean {
+  const startIso = isoDateOf(issue.startDate);
+  const dueIso = isoDateOf(issue.dueDate);
+  return startIso !== null && dueIso !== null && startIso > dueIso;
+}
+
+function moveIssueDates(issue: Pick<Issue, "startDate" | "dueDate">, deltaDays: number): IssuePatch | null {
   const startIso = isoDateOf(issue.startDate);
   const dueIso = isoDateOf(issue.dueDate);
   if (startIso !== null && dueIso !== null) {
+    if (startIso > dueIso) return null;
     return {
       startDate: shiftIsoDate(startIso, deltaDays),
       dueDate: shiftIsoDate(dueIso, deltaDays),
@@ -91,7 +100,7 @@ function moveIssueDates(issue: Pick<Issue, "startDate" | "dueDate">, deltaDays: 
   }
   if (dueIso !== null) return { dueDate: shiftIsoDate(dueIso, deltaDays) };
   if (startIso !== null) return { startDate: shiftIsoDate(startIso, deltaDays) };
-  return {};
+  return null;
 }
 
 function isMultiDaySpan(span: CalendarTaskSpan): boolean {
@@ -159,21 +168,28 @@ export function ProjectCalendarView({
   const dragRef = useRef<DragPayload | null>(null);
 
   // S2: keep confirmed PATCH responses in a local overlay without calling setQueriesData on
-  // listIssues (which would wipe listIssues's error state) and serialize PATCHes per issueId.
+  // listIssues (which would wipe listIssues's error state) and block concurrent/locked PATCHes per issue.
   const [confirmedIssues, setConfirmedIssues] = useState<
     ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
   >(() => new Map());
   const latestSyncSeqRef = useRef(0);
   latestSyncSeqRef.current = Math.max(latestSyncSeqRef.current, issuesSyncSeq, issuesVariantSyncSeq);
-  const issuePatchQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const pendingIssueIdsRef = useRef<Set<string>>(new Set());
+  const [pendingIssueIds, setPendingIssueIds] = useState<ReadonlySet<string>>(() => new Set());
   const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
+  const [authLockSeq, setAuthLockSeq] = useState<number | null>(null);
+  const authLockedRef = useRef(false);
 
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
       prevProjectIdRef.current = project.id;
       setConfirmedIssues(new Map());
+      pendingIssueIdsRef.current.clear();
+      setPendingIssueIds(new Set());
       setSyncLockSeq(null);
+      authLockedRef.current = false;
+      setAuthLockSeq(null);
       setCreatingDayIso(null);
       setCreatingTitle("");
       setExpandedDays(new Set());
@@ -190,9 +206,25 @@ export function ProjectCalendarView({
     }
   }, [issuesError, issuesVariantSyncSeq, syncLockSeq]);
 
+  // Clear auth lock only after permission and issue queries resolve cleanly again.
+  useEffect(() => {
+    if (
+      authLockSeq !== null &&
+      canEdit &&
+      issuesError === null &&
+      !issuesStaleFetching &&
+      issuesVariantSyncSeq > authLockSeq
+    ) {
+      authLockedRef.current = false;
+      setAuthLockSeq(null);
+    }
+  }, [authLockSeq, canEdit, issuesError, issuesStaleFetching, issuesVariantSyncSeq]);
+
   const invalidatePermissionsOnAuthError = useCallback(
     (error: unknown) => {
       if (!isApiError(error) || (error.status !== 403 && error.status !== 404)) return;
+      authLockedRef.current = true;
+      setAuthLockSeq((current) => current ?? latestSyncSeqRef.current);
       void queryClient.invalidateQueries({ queryKey: queryKey(client, "getMe") });
       void queryClient.invalidateQueries({
         queryKey: prefixKey(client, {
@@ -255,28 +287,36 @@ export function ProjectCalendarView({
     },
   });
 
-  const patchIssue: PatchIssueFn = useCallback(
+  const syncLocked = issuesError !== null || syncLockSeq !== null || issuesStaleFetching;
+  const authLocked = authLockSeq !== null;
+  const effectiveCanEdit = canEdit && !syncLocked && !authLocked;
+  const canQuickAdd = effectiveCanEdit && project.archivedAt === null;
+
+  const editGateRef = useRef({
+    canEdit: false,
+    syncLocked: true,
+    authLocked: false,
+  });
+  editGateRef.current = { canEdit, syncLocked, authLocked };
+
+  const patchIssue: CalendarPatchIssueFn = useCallback(
     (issueId: string, body: IssuePatch) => {
-      const prev = issuePatchQueuesRef.current.get(issueId) ?? Promise.resolve();
-      const task = prev.catch(() => {}).then(() => updateIssue.mutateAsync({ workspaceId, issueId, body }));
-      const tail = task.then(
-        () => {},
-        () => {},
-      );
-      issuePatchQueuesRef.current.set(issueId, tail);
-      void tail.finally(() => {
-        if (issuePatchQueuesRef.current.get(issueId) === tail) {
-          issuePatchQueuesRef.current.delete(issueId);
-        }
+      const gate = editGateRef.current;
+      if (!gate.canEdit || gate.syncLocked || gate.authLocked || authLockedRef.current) {
+        return Promise.resolve(null);
+      }
+      if (pendingIssueIdsRef.current.has(issueId)) {
+        return Promise.resolve(null);
+      }
+      pendingIssueIdsRef.current.add(issueId);
+      setPendingIssueIds(new Set(pendingIssueIdsRef.current));
+      return updateIssue.mutateAsync({ workspaceId, issueId, body }).finally(() => {
+        pendingIssueIdsRef.current.delete(issueId);
+        setPendingIssueIds(new Set(pendingIssueIdsRef.current));
       });
-      return task;
     },
     [updateIssue, workspaceId],
   );
-
-  const syncLocked = issuesError !== null || syncLockSeq !== null || issuesStaleFetching;
-  const effectiveCanEdit = canEdit && !syncLocked;
-  const canQuickAdd = effectiveCanEdit && project.archivedAt === null;
 
   const resolveIssue = useCallback(
     (issue: Issue): Issue => {
@@ -378,7 +418,18 @@ export function ProjectCalendarView({
   const handleQuickCreateSubmit = (event: FormEvent, dayIso: string) => {
     event.preventDefault();
     const trimmed = creatingTitle.trim();
-    if (!canQuickAdd || trimmed === "" || creatingBusy) return;
+    const gate = editGateRef.current;
+    if (
+      !canQuickAdd ||
+      !gate.canEdit ||
+      gate.syncLocked ||
+      gate.authLocked ||
+      authLockedRef.current ||
+      trimmed === "" ||
+      creatingBusy
+    ) {
+      return;
+    }
     setCreatingBusy(true);
     void createIssue
       .mutateAsync({
@@ -407,10 +458,14 @@ export function ProjectCalendarView({
     const payload = dragRef.current;
     dragRef.current = null;
     setDragOverDay(null);
-    if (!effectiveCanEdit || payload === null) return;
+    const gate = editGateRef.current;
+    if (!gate.canEdit || gate.syncLocked || gate.authLocked || authLockedRef.current || payload === null) {
+      return;
+    }
+    if (pendingIssueIdsRef.current.has(payload.issueId)) return;
     const issue = effectiveIssueById.get(payload.issueId);
-    if (issue === undefined || (issue.archivedAt ?? null) !== null) return;
-    let body: IssuePatch;
+    if (issue === undefined || (issue.archivedAt ?? null) !== null || hasInvertedDates(issue)) return;
+    let body: IssuePatch | null;
     if (payload.fromDayIso !== null) {
       const delta = diffIsoDays(payload.fromDayIso, targetDayIso);
       if (delta === 0) return;
@@ -418,9 +473,10 @@ export function ProjectCalendarView({
     } else {
       body = { dueDate: targetDayIso };
     }
+    if (body === null) return;
     void patchIssue(issue.id, body)
-      .then(() => {
-        outcome.done(t("project.calendar.rescheduled"));
+      .then((updated) => {
+        if (updated !== null) outcome.done(t("project.calendar.rescheduled"));
       })
       .catch((error) => {
         outcome.failed(error);
@@ -619,6 +675,8 @@ export function ProjectCalendarView({
                     const archived = (issue.archivedAt ?? null) !== null;
                     const tone = taskTone(issue, statusById, statuses);
                     const canEditTask = effectiveCanEdit && !archived;
+                    const isIssuePending = pendingIssueIds.has(issue.id);
+                    const canDragTask = canEditTask && !isIssuePending && !hasInvertedDates(issue);
                     const spanBadge =
                       span === "start"
                         ? t("project.calendar.span.start")
@@ -641,9 +699,9 @@ export function ProjectCalendarView({
                           <button
                             type="button"
                             className="project-cal__task-open"
-                            draggable={canEditTask || undefined}
+                            draggable={canDragTask || undefined}
                             onDragStart={
-                              canEditTask
+                              canDragTask
                                 ? (dragEvent) => {
                                     dragEvent.dataTransfer.effectAllowed = "move";
                                     dragEvent.dataTransfer.setData("text/plain", issue.id);
@@ -652,7 +710,7 @@ export function ProjectCalendarView({
                                 : undefined
                             }
                             onDragEnd={
-                              canEditTask
+                              canDragTask
                                 ? () => {
                                     dragRef.current = null;
                                     setDragOverDay(null);
@@ -671,7 +729,12 @@ export function ProjectCalendarView({
                               <span className="project-cal__span-badge">{spanBadge}</span>
                             )}
                           </button>
-                          <TaskReschedulePopover issue={issue} canEdit={canEditTask} onPatch={patchIssue} />
+                          <TaskReschedulePopover
+                            issue={issue}
+                            canEdit={canEditTask}
+                            pending={isIssuePending}
+                            onPatch={patchIssue}
+                          />
                         </div>
                       </li>
                     );
@@ -762,6 +825,8 @@ export function ProjectCalendarView({
               const archived = (issue.archivedAt ?? null) !== null;
               const tone = taskTone(issue, statusById, statuses);
               const canEditTask = effectiveCanEdit && !archived;
+              const isIssuePending = pendingIssueIds.has(issue.id);
+              const canDragTask = canEditTask && !isIssuePending;
               return (
                 <li key={issue.id} className="project-cal__undated-item">
                   <div
@@ -773,9 +838,9 @@ export function ProjectCalendarView({
                     <button
                       type="button"
                       className="project-cal__task-open"
-                      draggable={canEditTask || undefined}
+                      draggable={canDragTask || undefined}
                       onDragStart={
-                        canEditTask
+                        canDragTask
                           ? (dragEvent) => {
                               dragEvent.dataTransfer.effectAllowed = "move";
                               dragEvent.dataTransfer.setData("text/plain", issue.id);
@@ -784,7 +849,7 @@ export function ProjectCalendarView({
                           : undefined
                       }
                       onDragEnd={
-                        canEditTask
+                        canDragTask
                           ? () => {
                               dragRef.current = null;
                               setDragOverDay(null);
@@ -799,7 +864,12 @@ export function ProjectCalendarView({
                         <span className="work-row__number">#{issue.number}</span> <span>{issue.title}</span>
                       </span>
                     </button>
-                    <TaskReschedulePopover issue={issue} canEdit={canEditTask} onPatch={patchIssue} />
+                    <TaskReschedulePopover
+                      issue={issue}
+                      canEdit={canEditTask}
+                      pending={isIssuePending}
+                      onPatch={patchIssue}
+                    />
                   </div>
                 </li>
               );
@@ -814,45 +884,59 @@ export function ProjectCalendarView({
 function TaskReschedulePopover({
   issue,
   canEdit,
+  pending,
   onPatch,
 }: {
   issue: Issue;
   canEdit: boolean;
-  onPatch: PatchIssueFn;
+  pending: boolean;
+  onPatch: CalendarPatchIssueFn;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const outcome = useOutcome();
   const [open, setOpen] = useState(false);
-  const [draftStart, setDraftStart] = useState("");
-  const [draftDue, setDraftDue] = useState("");
+  const [editedStart, setEditedStart] = useState<string | null>(null);
+  const [editedDue, setEditedDue] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const serverStart = isoDateOf(issue.startDate) ?? "";
   const serverDue = isoDateOf(issue.dueDate) ?? "";
   const hasAnyDate = serverStart !== "" || serverDue !== "";
+  const inverted = hasInvertedDates(issue);
+  const busy = saving || pending;
 
   // Preserve an already-open draft across transient revalidation locks; hide trigger when closed & read-only.
   if (!canEdit && !open) return null;
 
   const handleOpenChange = (next: boolean) => {
     if (next) {
-      if (!canEdit) return;
-      setDraftStart(serverStart);
-      setDraftDue(serverDue);
+      if (!canEdit || pending) return;
+      setEditedStart(null);
+      setEditedDue(null);
+    } else {
+      setEditedStart(null);
+      setEditedDue(null);
     }
     setOpen(next);
   };
 
-  const invalidRange = draftStart !== "" && draftDue !== "" && draftStart > draftDue;
-  const dirty = draftStart !== serverStart || draftDue !== serverDue;
+  const effectiveStart = editedStart ?? serverStart;
+  const effectiveDue = editedDue ?? serverDue;
+  const startChanged = editedStart !== null && editedStart !== serverStart;
+  const dueChanged = editedDue !== null && editedDue !== serverDue;
+  const invalidRange = effectiveStart !== "" && effectiveDue !== "" && effectiveStart > effectiveDue;
+  const dirty = startChanged || dueChanged;
 
   const commit = (body: IssuePatch) => {
-    if (!canEdit || saving) return;
+    if (!canEdit || busy) return;
     setSaving(true);
     void onPatch(issue.id, body)
-      .then(() => {
+      .then((updated) => {
+        if (updated === null) return;
         outcome.done(t("project.calendar.rescheduled"));
+        setEditedStart(null);
+        setEditedDue(null);
         setOpen(false);
       })
       .catch((error) => {
@@ -865,20 +949,23 @@ function TaskReschedulePopover({
 
   const handleSave = (event: FormEvent) => {
     event.preventDefault();
-    if (!canEdit || saving || invalidRange || !dirty) return;
-    commit({
-      startDate: draftStart === "" ? null : draftStart,
-      dueDate: draftDue === "" ? null : draftDue,
-    });
+    if (!canEdit || busy || invalidRange || !dirty) return;
+    const body: IssuePatch = {};
+    if (startChanged) body.startDate = editedStart === "" ? null : editedStart;
+    if (dueChanged) body.dueDate = editedDue === "" ? null : editedDue;
+    if (Object.keys(body).length === 0) return;
+    commit(body);
   };
 
   const handleShift = (deltaDays: number) => {
-    if (!canEdit || saving || !hasAnyDate) return;
-    commit(moveIssueDates(issue, deltaDays));
+    if (!canEdit || busy || !hasAnyDate || inverted) return;
+    const body = moveIssueDates(issue, deltaDays);
+    if (body === null) return;
+    commit(body);
   };
 
   const handleClear = () => {
-    if (!canEdit || saving) return;
+    if (!canEdit || busy) return;
     commit({ startDate: null, dueDate: null });
   };
 
@@ -891,7 +978,7 @@ function TaskReschedulePopover({
           className="project-cal__reschedule-btn"
           icon={<CalendarClock size={12} />}
           aria-label={t("project.calendar.rescheduleOf", { number: issue.number })}
-          disabled={!canEdit}
+          disabled={!canEdit || busy}
         />
       </PopoverTrigger>
       <PopoverContent
@@ -912,7 +999,7 @@ function TaskReschedulePopover({
                   type="button"
                   size="sm"
                   variant="quiet"
-                  disabled={!canEdit || saving}
+                  disabled={!canEdit || busy || inverted}
                   aria-label={t("project.calendar.shiftPrevDay", { number: issue.number })}
                   onClick={() => handleShift(-1)}
                 >
@@ -922,7 +1009,7 @@ function TaskReschedulePopover({
                   type="button"
                   size="sm"
                   variant="quiet"
-                  disabled={!canEdit || saving}
+                  disabled={!canEdit || busy || inverted}
                   aria-label={t("project.calendar.shiftNextDay", { number: issue.number })}
                   onClick={() => handleShift(1)}
                 >
@@ -932,7 +1019,7 @@ function TaskReschedulePopover({
                   type="button"
                   size="sm"
                   variant="quiet"
-                  disabled={!canEdit || saving}
+                  disabled={!canEdit || busy || inverted}
                   aria-label={t("project.calendar.shiftNextWeek", { number: issue.number })}
                   onClick={() => handleShift(7)}
                 >
@@ -949,9 +1036,12 @@ function TaskReschedulePopover({
                 type="date"
                 aria-label={t("project.list.startDateOf", { number: issue.number })}
                 aria-invalid={invalidRange}
-                value={draftStart}
-                disabled={!canEdit || saving}
-                onChange={(event) => setDraftStart(event.target.value)}
+                value={effectiveStart}
+                disabled={!canEdit || busy}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setEditedStart(next === serverStart ? null : next);
+                }}
               />
             </Field>
             <Field label={t("project.list.colDueDate")}>
@@ -960,9 +1050,12 @@ function TaskReschedulePopover({
                 type="date"
                 aria-label={t("project.list.dueDateOf", { number: issue.number })}
                 aria-invalid={invalidRange}
-                value={draftDue}
-                disabled={!canEdit || saving}
-                onChange={(event) => setDraftDue(event.target.value)}
+                value={effectiveDue}
+                disabled={!canEdit || busy}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setEditedDue(next === serverDue ? null : next);
+                }}
               />
             </Field>
           </div>
@@ -979,21 +1072,21 @@ function TaskReschedulePopover({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={!canEdit || saving}
+                disabled={!canEdit || busy}
                 onClick={handleClear}
               >
                 {t("project.calendar.clearDates")}
               </Button>
             )}
-            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setOpen(false)}>
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setOpen(false)}>
               {common("action.cancel")}
             </Button>
             <Button
               type="submit"
               size="sm"
               variant="primary"
-              disabled={!canEdit || saving || invalidRange || !dirty}
-              loading={saving}
+              disabled={!canEdit || busy || invalidRange || !dirty}
+              loading={busy}
             >
               {t("project.calendar.saveDates")}
             </Button>
