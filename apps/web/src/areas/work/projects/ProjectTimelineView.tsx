@@ -3,7 +3,7 @@
 // and colored by custom status tone, accessible reschedule popover (shift -1/+1 day + start/due
 // inputs validating startDate <= dueDate), unscheduled tray with 1-click scheduling, and
 // fail-closed write guards with 403/404 cache invalidation.
-import { useQueryClient } from "@tanstack/react-query";
+import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { Issue, IssuePatch, IssuePriority, ProjectStatus, ProjectTone } from "@vanr/contract";
@@ -34,22 +34,43 @@ type TimelineWriteState = {
   readonly pendingIssueIds: ReadonlySet<string>;
   readonly authLockedProjects: ReadonlyMap<string, number>;
   readonly syncLockedProjects: ReadonlyMap<string, number>;
+  readonly variantSeqs: ReadonlyMap<string, number>;
 };
 
 /**
- * QueryClient-scoped write lock store so per-issue in-flight PATCH locks and 403/404/503 failure
- * locks survive tab switches (unmount/remount) and search hide/show cycles.
+ * QueryClient-scoped write lock store so per-issue in-flight PATCH locks, 403/404/503 failure
+ * locks, and per-variant listIssues sync sequences share the same lifetime across tab switches,
+ * route navigation, and search hide/show cycles.
  */
 class TimelineWriteStore {
   private readonly pending = new Set<string>();
   private readonly authLocked = new Map<string, number>();
   private readonly syncLocked = new Map<string, number>();
+  private readonly trackedHashes = new Set<string>();
+  private readonly variantSeqs = new Map<string, number>();
+  private seq = 0;
   private readonly listeners = new Set<() => void>();
   private snapshot: TimelineWriteState = {
     pendingIssueIds: new Set(),
     authLockedProjects: new Map(),
     syncLockedProjects: new Map(),
+    variantSeqs: new Map(),
   };
+
+  constructor(queryClient: QueryClient) {
+    queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.action.manual !== true &&
+        this.trackedHashes.has(event.query.queryHash)
+      ) {
+        this.seq += 1;
+        this.variantSeqs.set(event.query.queryHash, this.seq);
+        this.emit();
+      }
+    });
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -65,8 +86,17 @@ class TimelineWriteStore {
       pendingIssueIds: new Set(this.pending),
       authLockedProjects: new Map(this.authLocked),
       syncLockedProjects: new Map(this.syncLocked),
+      variantSeqs: new Map(this.variantSeqs),
     };
     for (const listener of this.listeners) listener();
+  }
+
+  track(variantHash: string): void {
+    this.trackedHashes.add(variantHash);
+  }
+
+  variantSeq(variantHash: string): number {
+    return this.variantSeqs.get(variantHash) ?? 0;
   }
 
   acquire(issueId: string): boolean {
@@ -81,53 +111,53 @@ class TimelineWriteStore {
     this.emit();
   }
 
-  lockAuth(projectScopeKey: string, syncSeq: number): void {
-    const existing = this.authLocked.get(projectScopeKey);
+  lockAuth(variantHash: string, syncSeq: number): void {
+    const existing = this.authLocked.get(variantHash);
     if (existing !== undefined && existing >= syncSeq) return;
-    this.authLocked.set(projectScopeKey, syncSeq);
+    this.authLocked.set(variantHash, syncSeq);
     this.emit();
   }
 
-  isAuthLocked(projectScopeKey: string, currentSyncSeq: number): boolean {
-    const lockedAt = this.authLocked.get(projectScopeKey);
+  isAuthLocked(variantHash: string, currentSyncSeq: number): boolean {
+    const lockedAt = this.authLocked.get(variantHash);
     return lockedAt !== undefined && currentSyncSeq <= lockedAt;
   }
 
-  unlockAuthIfSynced(projectScopeKey: string, currentSyncSeq: number): void {
-    const lockedAt = this.authLocked.get(projectScopeKey);
+  unlockAuthIfSynced(variantHash: string, currentSyncSeq: number): void {
+    const lockedAt = this.authLocked.get(variantHash);
     if (lockedAt !== undefined && currentSyncSeq > lockedAt) {
-      this.authLocked.delete(projectScopeKey);
+      this.authLocked.delete(variantHash);
       this.emit();
     }
   }
 
-  lockSync(projectScopeKey: string, variantSyncSeq: number): void {
-    const existing = this.syncLocked.get(projectScopeKey);
+  lockSync(variantHash: string, variantSyncSeq: number): void {
+    const existing = this.syncLocked.get(variantHash);
     if (existing !== undefined && existing >= variantSyncSeq) return;
-    this.syncLocked.set(projectScopeKey, variantSyncSeq);
+    this.syncLocked.set(variantHash, variantSyncSeq);
     this.emit();
   }
 
-  isSyncLocked(projectScopeKey: string, currentVariantSyncSeq: number): boolean {
-    const lockedAt = this.syncLocked.get(projectScopeKey);
+  isSyncLocked(variantHash: string, currentVariantSyncSeq: number): boolean {
+    const lockedAt = this.syncLocked.get(variantHash);
     return lockedAt !== undefined && currentVariantSyncSeq <= lockedAt;
   }
 
-  unlockSyncIfSynced(projectScopeKey: string, currentVariantSyncSeq: number): void {
-    const lockedAt = this.syncLocked.get(projectScopeKey);
+  unlockSyncIfSynced(variantHash: string, currentVariantSyncSeq: number): void {
+    const lockedAt = this.syncLocked.get(variantHash);
     if (lockedAt !== undefined && currentVariantSyncSeq > lockedAt) {
-      this.syncLocked.delete(projectScopeKey);
+      this.syncLocked.delete(variantHash);
       this.emit();
     }
   }
 }
 
-const TIMELINE_WRITE_STORES = new WeakMap<object, TimelineWriteStore>();
+const TIMELINE_WRITE_STORES = new WeakMap<QueryClient, TimelineWriteStore>();
 
-function timelineWriteStoreFor(queryClient: object): TimelineWriteStore {
+function timelineWriteStoreFor(queryClient: QueryClient): TimelineWriteStore {
   let store = TIMELINE_WRITE_STORES.get(queryClient);
   if (store === undefined) {
-    store = new TimelineWriteStore();
+    store = new TimelineWriteStore(queryClient);
     TIMELINE_WRITE_STORES.set(queryClient, store);
   }
   return store;
@@ -361,13 +391,27 @@ export function ProjectTimelineView({
   const [zoom, setZoom] = useState<TimelineZoom>("week");
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date(clock.now())));
 
-  const projectScopeKey = `${workspaceId}/${project.id}`;
+  const currentVariantHash = useMemo(
+    () =>
+      hashKey(
+        queryKey(client, "listIssues", {
+          workspaceId,
+          query: {
+            projectId: project.id,
+            ...(state.showArchived && { includeArchived: true }),
+          },
+        }),
+      ),
+    [client, project.id, state.showArchived, workspaceId],
+  );
   const writeStore = useMemo(() => timelineWriteStoreFor(queryClient), [queryClient]);
+  writeStore.track(currentVariantHash);
   const writeState = useSyncExternalStore(
     writeStore.subscribe,
     writeStore.getSnapshot,
     writeStore.getSnapshot,
   );
+  const storeVariantSeq = writeState.variantSeqs.get(currentVariantHash) ?? 0;
 
   // Local confirmed overlay (same S2 contract as ProjectListView): never calls setQueriesData
   // on listIssues, preserving listIssues error states while keeping mutations responsive.
@@ -393,21 +437,23 @@ export function ProjectTimelineView({
     }
   }, [project.id]);
 
-  // Persist listIssues sync failure lock in the QueryClient store so it survives unmount/remount.
+  // Persist listIssues sync failure lock in the QueryClient store using the store's own
+  // QueryClient-scoped per-variant sync sequence so leaving and returning to the route unlocks
+  // on the very first valid sync after the failure.
   useEffect(() => {
     if (issuesError !== null) {
-      writeStore.lockSync(projectScopeKey, issuesVariantSyncSeq);
+      writeStore.lockSync(currentVariantHash, writeStore.variantSeq(currentVariantHash));
     } else {
-      writeStore.unlockSyncIfSynced(projectScopeKey, issuesVariantSyncSeq);
+      writeStore.unlockSyncIfSynced(currentVariantHash, storeVariantSeq);
     }
-  }, [issuesError, issuesVariantSyncSeq, projectScopeKey, writeStore]);
+  }, [currentVariantHash, issuesError, storeVariantSeq, writeStore]);
 
-  // Clear 403/404 auth lock only once a clean listIssues sync advances issuesSyncSeq.
+  // Clear 403/404 auth lock only once a clean listIssues sync advances the store's variant sequence.
   useEffect(() => {
     if (issuesError === null && !issuesStaleFetching) {
-      writeStore.unlockAuthIfSynced(projectScopeKey, issuesSyncSeq);
+      writeStore.unlockAuthIfSynced(currentVariantHash, storeVariantSeq);
     }
-  }, [issuesError, issuesStaleFetching, issuesSyncSeq, projectScopeKey, writeStore]);
+  }, [currentVariantHash, issuesError, issuesStaleFetching, storeVariantSeq, writeStore]);
 
   const resolveIssue = useCallback(
     (issue: Issue): Issue => {
@@ -425,28 +471,26 @@ export function ProjectTimelineView({
 
   const updateIssue = useApiMutation("updateIssue", {});
 
-  const syncLockedAt = writeState.syncLockedProjects.get(projectScopeKey);
-  const authLockedAt = writeState.authLockedProjects.get(projectScopeKey);
+  const syncLockedAt = writeState.syncLockedProjects.get(currentVariantHash);
+  const authLockedAt = writeState.authLockedProjects.get(currentVariantHash);
   const syncLocked =
     issuesError !== null ||
     issuesStaleFetching ||
-    (syncLockedAt !== undefined && issuesVariantSyncSeq <= syncLockedAt);
-  const authLocked = authLockedAt !== undefined && issuesSyncSeq <= authLockedAt;
+    (syncLockedAt !== undefined && storeVariantSeq <= syncLockedAt);
+  const authLocked = authLockedAt !== undefined && storeVariantSeq <= authLockedAt;
   const effectiveCanEdit = canEdit && !syncLocked && !authLocked;
 
   const liveGuardRef = useRef({
     canEdit,
     issuesError,
     issuesStaleFetching,
-    issuesSyncSeq,
-    issuesVariantSyncSeq,
+    currentVariantHash,
   });
   liveGuardRef.current = {
     canEdit,
     issuesError,
     issuesStaleFetching,
-    issuesSyncSeq,
-    issuesVariantSyncSeq,
+    currentVariantHash,
   };
 
   // Strict per-issue lock scoped to QueryClient + synchronous live permission/sync checks.
@@ -454,12 +498,13 @@ export function ProjectTimelineView({
   const patchIssue: PatchIssueFn = useCallback(
     async (issueId: string, body: IssuePatch) => {
       const live = liveGuardRef.current;
+      const liveVariantSeq = writeStore.variantSeq(live.currentVariantHash);
       if (
         !live.canEdit ||
         live.issuesError !== null ||
         live.issuesStaleFetching ||
-        writeStore.isSyncLocked(projectScopeKey, live.issuesVariantSyncSeq) ||
-        writeStore.isAuthLocked(projectScopeKey, live.issuesSyncSeq)
+        writeStore.isSyncLocked(live.currentVariantHash, liveVariantSeq) ||
+        writeStore.isAuthLocked(live.currentVariantHash, liveVariantSeq)
       ) {
         throw new Error("Project timeline is read-only");
       }
@@ -492,8 +537,10 @@ export function ProjectTimelineView({
         return updated;
       } catch (error) {
         if (isApiError(error)) {
+          const variantHash = liveGuardRef.current.currentVariantHash;
+          const lockSeq = writeStore.variantSeq(variantHash);
           if (error.status === 403 || error.status === 404) {
-            writeStore.lockAuth(projectScopeKey, liveGuardRef.current.issuesSyncSeq);
+            writeStore.lockAuth(variantHash, lockSeq);
             void queryClient.invalidateQueries({
               queryKey: prefixKey(client, {
                 method: "getProject",
@@ -513,7 +560,7 @@ export function ProjectTimelineView({
               queryKey: queryKey(client, "getMe"),
             });
           } else if (error.status === 503 || error.status >= 500) {
-            writeStore.lockSync(projectScopeKey, liveGuardRef.current.issuesVariantSyncSeq);
+            writeStore.lockSync(variantHash, lockSeq);
             void queryClient.invalidateQueries({
               queryKey: prefixKey(client, { method: "listIssues", args: { workspaceId } }),
             });
@@ -524,7 +571,7 @@ export function ProjectTimelineView({
         writeStore.release(issueId);
       }
     },
-    [client, project.id, projectScopeKey, queryClient, updateIssue, workspaceId, writeStore],
+    [client, project.id, queryClient, updateIssue, workspaceId, writeStore],
   );
 
   const todayDate = startOfDay(new Date(clock.now()));

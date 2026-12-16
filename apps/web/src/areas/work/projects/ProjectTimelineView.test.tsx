@@ -740,4 +740,59 @@ describe("ProjectTimelineView", () => {
     expect(fixedShiftBack.disabled).toBe(false);
     expect(fixedShiftForward.disabled).toBe(false);
   });
+
+  test("unlocks editing on the very first valid sync after 403/503 even after leaving and returning to the project route", async () => {
+    for (const status of [403, 503] as const) {
+      const server = newServer();
+      seedTimelineCatalogue(server);
+
+      const app = await renderApp({
+        path: `${HOME}/projects/prj_catalogue?view=timeline`,
+        signedInAs: "usr_ana",
+        server,
+      });
+      await screen.findByRole("region", { name: "Project timeline" });
+
+      // Advance listIssues sync count multiple times before the failure.
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await app.runtime.queryClient.invalidateQueries({
+            predicate: (query) => query.queryKey.includes("listIssues"),
+          });
+        });
+      }
+
+      // Fail updateIssue and hold listIssues revalidation while leaving to /issues.
+      server.force(
+        "updateIssue",
+        { kind: "error", status, code: status === 403 ? "forbidden" : "unavailable" },
+        1,
+      );
+      const listGate = server.hold("listIssues");
+      await app.user.click(screen.getByRole("button", { name: "Reschedule #1" }));
+      await app.user.click(await screen.findByRole("button", { name: "Move #1 1 day later" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Reschedule #1" }) === null).toBe(true),
+      );
+
+      // Leave the project route (unmounting ProjectShell), release listIssues, and return.
+      await act(async () => {
+        await app.runtime.router.navigate({ to: `${HOME}/issues` });
+      });
+      await screen.findByRole("heading", { level: 1, name: "Issues" });
+      await act(async () => listGate.release());
+
+      await act(async () => {
+        await app.runtime.router.navigate({
+          to: `${HOME}/projects/prj_catalogue`,
+          search: { view: "timeline" },
+        });
+      });
+      await screen.findByRole("region", { name: "Project timeline" });
+
+      // Editing MUST unlock immediately on the first valid sync without needing 4+ extra fetches.
+      expect(await screen.findByRole("button", { name: "Reschedule #1" })).toBeDefined();
+      app.unmount();
+    }
+  }, 15_000);
 });
