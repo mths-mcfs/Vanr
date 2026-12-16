@@ -38,6 +38,8 @@ type Host = FilesHost & {
     rowId: string,
     tableId?: string,
   ) => { id: string; databaseId: string; tableId: string; title: string } | null;
+  /** Whether a link target still exists in storage (regardless of trash/ACL) for orphan pruning. */
+  linkTargetExists?: (link: T.IssueLink & { workspaceId: string }) => boolean;
   /** Every message, for a spec drafted from a conversation. */
   messages: () => T.Message[];
 };
@@ -83,6 +85,9 @@ const fail = (status: number, code: string, message: string) => reply(status, { 
 const missing = () => fail(404, "not_found", "Issue not found");
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const COMMENT_FILES_MAX = 10;
+const COMMENT_PAGE_REFS_MAX = 20;
+const MAX_ISSUE_LINKS = 100;
 const isIsoDate = (value: string) => {
   if (!ISO_DATE_RE.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
@@ -2206,9 +2211,15 @@ export class FakeWork {
         const said = text(params.text)?.trim() ?? "";
         if (said === "" || said.length > 20_000)
           return fail(400, "invalid_request", "A comment of 1 to 20000 characters");
-        const attachments = Array.isArray(params.attachedFileIds)
-          ? [...new Set(params.attachedFileIds.map(String))]
-          : [];
+        const rawAttached = Array.isArray(params.attachedFileIds) ? params.attachedFileIds : [];
+        if (rawAttached.length > COMMENT_FILES_MAX) {
+          return fail(400, "invalid_request", `At most ${COMMENT_FILES_MAX} attachments per comment`);
+        }
+        const rawPageRefs = Array.isArray(params.pageRefs) ? params.pageRefs : [];
+        if (rawPageRefs.length > COMMENT_PAGE_REFS_MAX) {
+          return fail(400, "invalid_request", `At most ${COMMENT_PAGE_REFS_MAX} page references per comment`);
+        }
+        const attachments = [...new Set(rawAttached.map(String))];
         if (this.host.canSeeFile) {
           for (const fileId of attachments) {
             if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
@@ -2217,9 +2228,9 @@ export class FakeWork {
           }
         }
         const pageRefs: T.IssuePageRef[] = [];
-        if (Array.isArray(params.pageRefs)) {
+        if (rawPageRefs.length > 0) {
           const seen = new Set<string>();
-          for (const rawRef of params.pageRefs as T.IssuePageRef[]) {
+          for (const rawRef of rawPageRefs as T.IssuePageRef[]) {
             if (!rawRef || typeof rawRef.pageId !== "string" || seen.has(rawRef.pageId)) continue;
             seen.add(rawRef.pageId);
             const live = this.host.resolveWikiPage ? this.host.resolveWikiPage(scope, rawRef.pageId) : rawRef;
@@ -2329,6 +2340,21 @@ export class FakeWork {
         if (dup) {
           const hydrated = this.resolveLink(scope, dup);
           if (hydrated) return reply(200, { link: hydrated });
+        }
+        let existingCount = this.links.filter(
+          (l) => l.workspaceId === scope.workspaceId && l.issueId === issue.id,
+        ).length;
+        if (existingCount >= MAX_ISSUE_LINKS && this.host.linkTargetExists) {
+          const exists = this.host.linkTargetExists;
+          this.links = this.links.filter(
+            (l) => !(l.workspaceId === scope.workspaceId && l.issueId === issue.id) || exists(l),
+          );
+          existingCount = this.links.filter(
+            (l) => l.workspaceId === scope.workspaceId && l.issueId === issue.id,
+          ).length;
+        }
+        if (existingCount >= MAX_ISSUE_LINKS) {
+          return fail(409, "issue.too_many_links", `An issue can have at most ${MAX_ISSUE_LINKS} links`);
         }
         const created: T.IssueLink & { workspaceId: string } = {
           id: this.host.id("ilnk"),

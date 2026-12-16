@@ -267,11 +267,16 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listProjectMembers", { projectId: p.projectId }),
       ws(ctx)("listWorkTags"),
       ws(ctx)("listIssues"),
+      ws(ctx)("getIssueActivity"),
       ws(ctx)("listIssueChecklists"),
       ws(ctx)("listIssueLinks"),
       ws(ctx)("listIssueSessions"),
       ws(ctx)("listMyIssueSessions"),
       ws(ctx)("getIssueBySeq"),
+      ws(ctx)("listFiles"),
+      ws(ctx)("getFile"),
+      ws(ctx)("listNotifications"),
+      ws(ctx)("listNotificationCounts"),
     ],
   },
   "project.deleted": {
@@ -282,11 +287,16 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listProjectMembers", { projectId: p.projectId }),
       ws(ctx)("listWorkTags"),
       ws(ctx)("listIssues"),
+      ws(ctx)("getIssueActivity"),
       ws(ctx)("listIssueChecklists"),
       ws(ctx)("listIssueLinks"),
       ws(ctx)("listIssueSessions"),
       ws(ctx)("listMyIssueSessions"),
       ws(ctx)("getIssueBySeq"),
+      ws(ctx)("listFiles"),
+      ws(ctx)("getFile"),
+      ws(ctx)("listNotifications"),
+      ws(ctx)("listNotificationCounts"),
     ],
   },
   "work_tag.list_updated": { keys: (_p, ctx) => [ws(ctx)("listWorkTags")] },
@@ -303,13 +313,17 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "notification.hidden": { keys: (_p, ctx) => [ws(ctx)("listNotifications")] },
   "notification.counts_updated": { keys: (_p, ctx) => [ws(ctx)("listNotificationCounts")] },
 
-  "file.created": { keys: (_p, ctx) => [ws(ctx)("listFiles")] },
+  "file.created": {
+    keys: (_p, ctx) => [ws(ctx)("listFiles"), ws(ctx)("getIssueActivity"), ws(ctx)("listIssueLinks")],
+  },
   "file.updated": {
     keys: (p, ctx) => [
       ws(ctx)("listFiles"),
       ws(ctx)("getFile", { fileId: p.fileId }),
       ws(ctx)("getFileText", { fileId: p.fileId }),
       ws(ctx)("listFileVersions", { fileId: p.fileId }),
+      ws(ctx)("getIssueActivity"),
+      ws(ctx)("listIssueLinks"),
     ],
   },
   "file.deleted": {
@@ -318,11 +332,25 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getFileTrash"),
       ws(ctx)("getFile", { fileId: p.fileId }),
       ws(ctx)("listChannelMessages", { channelId: p.channelId ?? channelOf(ctx) }),
+      ws(ctx)("getIssueActivity"),
+      ws(ctx)("listIssueLinks"),
     ],
   },
   "base.created": { keys: (_p, ctx) => [ws(ctx)("listBases")] },
-  "base.updated": { keys: (p, ctx) => [ws(ctx)("listBases"), ws(ctx)("getBase", { baseId: p.baseId })] },
-  "base.deleted": { keys: (p, ctx) => [ws(ctx)("listBases"), ws(ctx)("getBase", { baseId: p.baseId })] },
+  "base.updated": {
+    keys: (p, ctx) => [
+      ws(ctx)("listBases"),
+      ws(ctx)("getBase", { baseId: p.baseId }),
+      ws(ctx)("listIssueLinks"),
+    ],
+  },
+  "base.deleted": {
+    keys: (p, ctx) => [
+      ws(ctx)("listBases"),
+      ws(ctx)("getBase", { baseId: p.baseId }),
+      ws(ctx)("listIssueLinks"),
+    ],
+  },
   "base.rows": {
     keys: (p, ctx) => [
       ws(ctx)("createBaseTableQuery", { tableId: p.tableId }),
@@ -330,6 +358,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getBaseRow"),
       ws(ctx)("getBase"),
       ws(ctx)("listBases"),
+      ws(ctx)("listIssueLinks"),
     ],
   },
   "base.recalc": {
@@ -370,14 +399,21 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listSectorGrants", { sectorId }),
         // A paused or archived sector changes what its processes may do.
         k("listProcesses"),
-        // Sector membership or status changes affect which projects, tags, checklists, links, and sessions a reader can see.
+        // Sector membership or status changes affect which projects, tasks, files, notifications, tags, checklists, links, and sessions a reader can see.
         k("listProjects"),
         k("getProject"),
         k("listWorkTags"),
+        k("listIssues"),
+        k("getIssueBySeq"),
+        k("getIssueActivity"),
         k("listIssueChecklists"),
         k("listIssueLinks"),
         k("listIssueSessions"),
         k("listMyIssueSessions"),
+        k("listFiles"),
+        k("getFile"),
+        k("listNotifications"),
+        k("listNotificationCounts"),
         // ...whether its desk conversations reply on their own, and what a bridge bound to it may reach.
         k("getDeskConversation"),
         k("getDeskSectorResources", { sectorId }),

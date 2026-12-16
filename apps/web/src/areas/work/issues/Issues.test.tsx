@@ -479,4 +479,161 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
       .map((i) => i.number);
     expect(movedNumbers).toEqual([103, 102, 101]);
   });
+
+  test("enforces pre-dedupe comment caps, 100-link cap with duplicate 200, and linked base_row dual-ACL (S6/S7)", async () => {
+    const server = newServer();
+    const workspaceId = "workspace_birchwood";
+    const asUser = (userId: string) => {
+      const jar = { session: server.sessionFor(userId) };
+      const fetch = server.fetch(jar);
+      return {
+        jar,
+        fetch,
+        api: createClient({ baseUrl: "http://vanr.test", fetch }).api,
+      };
+    };
+    const ana = asUser("usr_ana");
+    const iris = asUser("usr_iris");
+
+    const task = await ana.api.createIssue({
+      workspaceId,
+      body: { title: "S6/S7 web fake test", projectId: "prj_catalogue" },
+    });
+    const publicPage = server.wiki.pages.find((p) => p.workspaceId === workspaceId && p.deletedAt === null);
+    if (!publicPage) throw new Error("Expected seeded wiki page");
+    const publicPageId = publicPage.id ?? publicPage.slug;
+
+    // S6: pre-dedupe limits on attachedFileIds (>10) and pageRefs (>20) even with duplicate entries
+    await expect(
+      ana.api.createIssueComment({
+        workspaceId,
+        issueId: task.id,
+        body: { text: "Too many files", attachedFileIds: Array.from({ length: 11 }, () => "fil_plan") },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+    await expect(
+      ana.api.createIssueComment({
+        workspaceId,
+        issueId: task.id,
+        body: {
+          text: "Too many pageRefs",
+          pageRefs: Array.from({ length: 21 }, () => ({ pageId: publicPageId, title: publicPage.title })),
+        },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S7: create a source Base, add a row, then create a linked Base via linkedTableId
+    const srcBase = await ana.api.createBase({ workspaceId, body: { title: "Source Tracker" } });
+    const srcTable = srcBase.tables[0];
+    if (!srcTable) throw new Error("Expected source table");
+    const srcRow = await ana.api.createBaseTableRow({
+      workspaceId,
+      baseId: srcBase.id,
+      tableId: srcTable.id,
+      body: { props: { [srcTable.titlePropId]: "Launch Item" } },
+    });
+
+    const linkedBase = await ana.api.createBase({
+      workspaceId,
+      body: { title: "Linked Launch View", linkedTableId: srcTable.id },
+    });
+    expect(linkedBase.kind).toBe("linked");
+    expect(linkedBase.tableId).toBeNull();
+    expect(linkedBase.tables[0]?.id).toBe(srcTable.id);
+    const listedLinked = (await ana.api.listBases({ workspaceId })).find((b) => b.id === linkedBase.id);
+    expect(listedLinked?.kind).toBe("linked");
+    expect(listedLinked?.tableId).toBeNull();
+
+    // Link source row through the linked base view -> resolves title from source table and succeeds!
+    const linkedRowLink = await ana.api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: {
+        targetKind: "base_row",
+        targetId: srcRow.id,
+        targetMeta: { databaseId: linkedBase.id },
+      },
+    });
+    expect(linkedRowLink.label).toBe("Launch Item");
+    expect(linkedRowLink.targetMeta).toEqual({ databaseId: linkedBase.id, tableId: srcTable.id });
+
+    // Both Ana and Iris see the linked row while both bases are workspace-readable.
+    expect((await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).map((l) => l.id)).toEqual([
+      linkedRowLink.id,
+    ]);
+
+    // Seed a private wiki page readable only by Ana to test dual-base ACL.
+    server.wiki.pages.push({
+      ...publicPage,
+      id: "kp_ana_only",
+      slug: "ana-only",
+      title: "Ana Only",
+      deletedAt: null,
+      access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+    });
+
+    // Restrict the LINKED base -> Iris sees 0 links while Ana still sees it.
+    const fakeLinked = server.bases.bases.find((b) => b.id === linkedBase.id);
+    const fakeSource = server.bases.bases.find((b) => b.id === srcBase.id);
+    if (!fakeLinked || !fakeSource) throw new Error("Expected fake bases");
+    fakeLinked.pageId = "kp_ana_only";
+    expect(await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).toEqual([]);
+    expect((await ana.api.listIssueLinks({ workspaceId, issueId: task.id })).map((l) => l.id)).toEqual([
+      linkedRowLink.id,
+    ]);
+
+    // Open linked base again, restrict the SOURCE base -> Iris sees 0 links and cannot link via linkedBase!
+    fakeLinked.pageId = null;
+    fakeSource.pageId = "kp_ana_only";
+    expect(await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).toEqual([]);
+    await expect(
+      iris.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: {
+          targetKind: "base_row",
+          targetId: srcRow.id,
+          targetMeta: { databaseId: linkedBase.id },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    fakeSource.pageId = null;
+
+    // S6: 100-link cap (1 existing linkedRowLink + 99 URLs = 100)
+    for (let i = 0; i < 99; i++) {
+      await ana.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: `https://vanr.dev/web/${i}` },
+      });
+    }
+    const dupRes = await ana.fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/web/0" }),
+      },
+    );
+    expect(dupRes.status).toBe(200);
+    await expect(
+      ana.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: "https://vanr.dev/web/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Deleting the source base permanently prunes the dead base_row link so a new URL succeeds with 201.
+    await ana.api.deleteBase({ workspaceId, baseId: srcBase.id });
+    const afterDeleteRes = await ana.fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/web/after-prune" }),
+      },
+    );
+    expect(afterDeleteRes.status).toBe(201);
+  });
 });

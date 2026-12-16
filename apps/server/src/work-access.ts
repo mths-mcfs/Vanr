@@ -357,6 +357,96 @@ export function allowsProjectAction(access: ProjectAccess, action: ProjectAction
   }
 }
 
+/**
+ * Batched project write capability check (`comment`/`edit_task`): returns the subset of `projectIds`
+ * where `viewer` holds write access (excludes private `viewer` and non-members), with zero N+1 queries.
+ */
+export async function writableProjectIds(
+  db: Db,
+  viewer: WorkViewer,
+  projectIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(projectIds)];
+  if (uniqueIds.length === 0) return new Set();
+
+  const rows = await db
+    .select({
+      id: projects.id,
+      visibility: projects.visibility,
+      sectorId: projects.sectorId,
+      createdBy: projects.createdBy,
+    })
+    .from(projects)
+    .where(and(eq(projects.workspaceId, viewer.workspaceId), inArray(projects.id, uniqueIds)));
+  if (rows.length === 0) return new Set();
+
+  if (viewer.agentId) {
+    if (viewer.userId) {
+      const member = await workspaceMemberOf(db, viewer.workspaceId, viewer.userId);
+      if (!member) return new Set();
+    }
+    return new Set(rows.filter((p) => p.visibility === "workspace").map((p) => p.id));
+  }
+  if (!viewer.userId) return new Set();
+
+  const member = await workspaceMemberOf(db, viewer.workspaceId, viewer.userId);
+  if (!member) return new Set();
+  if (can(member.role, "configure")) return new Set(rows.map((p) => p.id));
+
+  const out = new Set<string>();
+  const sectorChecks: { id: string; sectorId: string }[] = [];
+  const privateIds: string[] = [];
+
+  for (const p of rows) {
+    if (p.visibility === "workspace") {
+      out.add(p.id);
+    } else if (p.visibility === "sector") {
+      if (p.sectorId === null) {
+        if (p.createdBy !== null && p.createdBy === member.userId) out.add(p.id);
+      } else {
+        sectorChecks.push({ id: p.id, sectorId: p.sectorId });
+      }
+    } else {
+      privateIds.push(p.id);
+    }
+  }
+
+  if (sectorChecks.length > 0) {
+    const sectorIds = [...new Set(sectorChecks.map((s) => s.sectorId))];
+    const secRows = await db
+      .select({ sectorId: sectorMembers.sectorId })
+      .from(sectorMembers)
+      .where(
+        and(
+          eq(sectorMembers.workspaceId, viewer.workspaceId),
+          eq(sectorMembers.userId, member.userId),
+          inArray(sectorMembers.sectorId, sectorIds),
+        ),
+      );
+    const joined = new Set(secRows.map((s) => s.sectorId));
+    for (const s of sectorChecks) {
+      if (joined.has(s.sectorId)) out.add(s.id);
+    }
+  }
+
+  if (privateIds.length > 0) {
+    const pmRows = await db
+      .select({ projectId: projectMembers.projectId })
+      .from(projectMembers)
+      .where(
+        and(
+          eq(projectMembers.workspaceId, viewer.workspaceId),
+          eq(projectMembers.userId, member.userId),
+          inArray(projectMembers.projectId, privateIds),
+          inArray(projectMembers.role, ["editor", "manager"]),
+        ),
+      );
+    for (const pm of pmRows) out.add(pm.projectId);
+  }
+
+  return out;
+}
+
 /** 404 when the project is missing or invisible; 403 when visible but `action` is denied. */
 export async function requireProjectAccess(
   db: Db,

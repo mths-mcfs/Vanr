@@ -232,9 +232,18 @@ export class FakeFiles {
     return file !== undefined && this.canSee(scope, file) ? file : undefined;
   }
 
+  private canWrite(scope: Scope, file: FakeFile): boolean {
+    return !(
+      file.projectId &&
+      this.host.checkProjectUpload &&
+      this.host.checkProjectUpload(scope, file.projectId) !== null
+    );
+  }
+
   private mayDelete(file: FakeFile, scope: Scope) {
     return (
-      (file.createdBy.type === "person" && file.createdBy.id === scope.user.id) || scope.role !== "member"
+      this.canWrite(scope, file) &&
+      ((file.createdBy.type === "person" && file.createdBy.id === scope.user.id) || scope.role !== "member")
     );
   }
 
@@ -263,7 +272,7 @@ export class FakeFiles {
     return {
       ...this.summary(file, scope),
       content: shown.content,
-      editable: file.kind === "document",
+      editable: this.canWrite(scope, file),
       viewVersion: shown.version,
     };
   }

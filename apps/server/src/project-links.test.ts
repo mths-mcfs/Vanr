@@ -20,14 +20,20 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "../test/harness";
+import { sqlText, wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { createDatabase } from "./bases/write";
+import { restoreFile, trashFile } from "./drive";
 import { drainDeliveries } from "./notify-delivery";
 import type { RunningServer } from "./server";
 
 const {
+  dbRows,
+  dbTables,
   domainEvents,
+  files,
+  issueLinks,
   issueSessions,
   knowledgePages,
   members,
@@ -1111,6 +1117,413 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
         .from(notificationDeliveries)
         .where(eq(notificationDeliveries.id, pendingDeliveryId));
       expect(delivery).toEqual({ status: "skipped", note: "issue_access" });
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
+  test(
+    "S1: prunes permanently-deleted orphan links before enforcing the 100-link cap while preserving trashed and private targets",
+    async () => {
+      const task = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", { title: "100-link cap task", projectId: wsProj.project.id }),
+        ),
+      );
+      const bulkBase = await createDatabase(server.deps, {
+        workspaceId,
+        title: "Bulk Rows Base",
+        actor: { type: "person", id: ana.user.id },
+        titlePropId: "prop_title",
+        rows: Array.from({ length: 100 }, (_, i) => ({ prop_title: `Row ${i + 1}` })),
+      });
+      const [bulkTable] = await server.deps.db
+        .select({ id: dbTables.id })
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, bulkBase.id));
+      if (!bulkTable) throw new Error("Expected bulkBase table");
+      const rows = await server.deps.db
+        .select({ id: dbRows.id, tableId: dbRows.tableId })
+        .from(dbRows)
+        .where(eq(dbRows.tableId, bulkTable.id));
+      expect(rows).toHaveLength(100);
+
+      // Link all 100 rows to the task (seed first 98 in batch, create last 2 via HTTP to keep test fast).
+      await server.deps.db.insert(issueLinks).values(
+        rows.slice(0, 98).map((r) => ({
+          id: newId("ilnk"),
+          workspaceId,
+          issueId: task.id,
+          targetKind: "base_row" as const,
+          targetId: r.id,
+          targetMeta: { databaseId: bulkBase.id, tableId: r.tableId },
+          createdBy: ana.user.id,
+        })),
+      );
+      for (const r of rows.slice(98)) {
+        const res = await api(
+          ana,
+          `/issues/${task.id}/links`,
+          jsonInit("POST", {
+            targetKind: "base_row",
+            targetId: r.id,
+            targetMeta: { databaseId: bulkBase.id, tableId: r.tableId },
+          }),
+        );
+        expect(res.status).toBe(201);
+      }
+
+      // At 100 links: duplicate still returns 200; a 101st new URL fails with 409 issue.too_many_links.
+      const dupAtCap = await api(
+        ana,
+        `/issues/${task.id}/links`,
+        jsonInit("POST", {
+          targetKind: "base_row",
+          targetId: rows[0]?.id,
+          targetMeta: { databaseId: bulkBase.id, tableId: rows[0]?.tableId },
+        }),
+      );
+      expect(dupAtCap.status).toBe(200);
+
+      const overCap = await api(
+        ana,
+        `/issues/${task.id}/links`,
+        jsonInit("POST", { targetKind: "url", url: "https://vanr.dev/too-many" }),
+      );
+      expect(overCap.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(overCap)).error.code).toBe("issue.too_many_links");
+
+      // Delete the Base permanently via API -> GET /links returns 0 -> POST of new URL prunes orphans and succeeds with 201!
+      expect((await api(ana, `/bases/${bulkBase.id}`, { method: "DELETE" })).status).toBe(204);
+      const afterDeleteList = await readJson<{ links: IssueLink[] }>(
+        await api(ana, `/issues/${task.id}/links`),
+      );
+      expect(afterDeleteList.links).toHaveLength(0);
+
+      const afterPrunePost = await api(
+        ana,
+        `/issues/${task.id}/links`,
+        jsonInit("POST", { targetKind: "url", url: "https://vanr.dev/after-delete", label: "Fresh URL" }),
+      );
+      expect(afterPrunePost.status).toBe(201);
+      const afterPruneList = await readJson<{ links: IssueLink[] }>(
+        await api(ana, `/issues/${task.id}/links`),
+      );
+      expect(afterPruneList.links).toHaveLength(1);
+      expect(afterPruneList.links[0]?.url).toBe("https://vanr.dev/after-delete");
+
+      // Preserve trashed (deletedAt IS NOT NULL) and hidden/private targets when enforcing the 100-link cap.
+      const task2 = await readJson<Issue>(
+        await api(
+          ana,
+          "/issues",
+          jsonInit("POST", { title: "Preserve trashed and private links", projectId: wsProj.project.id }),
+        ),
+      );
+      const privPageId = newId("kp");
+      const trashPageId = newId("kp");
+      await server.deps.db.insert(knowledgePages).values([
+        {
+          id: privPageId,
+          workspaceId,
+          slug: "s1-private-preserved",
+          title: "S1 Private Page",
+          body: "Hidden from Bia",
+          access: { kind: "private", principals: [`user:${ana.user.id}`] },
+          updatedBy: { type: "person", id: ana.user.id },
+        },
+        {
+          id: trashPageId,
+          workspaceId,
+          slug: "s1-trashed-preserved",
+          title: "S1 Trashed Page",
+          body: "Recoverable",
+          updatedBy: { type: "person", id: ana.user.id },
+        },
+      ]);
+
+      expect(
+        (
+          await api(
+            ana,
+            `/issues/${task2.id}/links`,
+            jsonInit("POST", { targetKind: "wiki_page", targetId: privPageId }),
+          )
+        ).status,
+      ).toBe(201);
+      expect(
+        (
+          await api(
+            ana,
+            `/issues/${task2.id}/links`,
+            jsonInit("POST", { targetKind: "wiki_page", targetId: trashPageId }),
+          )
+        ).status,
+      ).toBe(201);
+      await server.deps.db.insert(issueLinks).values(
+        Array.from({ length: 98 }, (_, i) => ({
+          id: newId("ilnk"),
+          workspaceId,
+          issueId: task2.id,
+          targetKind: "url" as const,
+          url: `https://vanr.dev/keep/${i}`,
+          createdBy: ana.user.id,
+        })),
+      );
+
+      // Move the second page to trash (soft delete, recoverable).
+      expect((await api(owner, "/wiki/pages/s1-trashed-preserved", { method: "DELETE" })).status).toBe(204);
+
+      // Bia only sees 98 links (private + trashed hidden), yet adding a 101st MUST fail with 409 and preserve both!
+      expect(
+        (await readJson<{ links: IssueLink[] }>(await api(bia, `/issues/${task2.id}/links`))).links,
+      ).toHaveLength(98);
+      const biaOver = await api(
+        bia,
+        `/issues/${task2.id}/links`,
+        jsonInit("POST", { targetKind: "url", url: "https://vanr.dev/must-not-prune" }),
+      );
+      expect(biaOver.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(biaOver)).error.code).toBe("issue.too_many_links");
+
+      const storedLinks = await server.deps.db
+        .select({ id: issueLinks.id })
+        .from(issueLinks)
+        .where(and(eq(issueLinks.workspaceId, workspaceId), eq(issueLinks.issueId, task2.id)));
+      expect(storedLinks).toHaveLength(100);
+
+      // Restoring the trashed wiki page makes its preserved link reappear cleanly for Ana.
+      await server.deps.db
+        .update(knowledgePages)
+        .set({ deletedAt: null })
+        .where(eq(knowledgePages.id, trashPageId));
+      expect(
+        (await readJson<{ links: IssueLink[] }>(await api(ana, `/issues/${task2.id}/links`))).links,
+      ).toHaveLength(100);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S2: demoting a private project file author to viewer sets editable=false and deletable=false on list and detail",
+    async () => {
+      const demoteProj = await readJson<{ project: Project }>(
+        await api(ana, "/projects", jsonInit("POST", { name: "Demote Project", visibility: "private" })),
+      );
+      expect(
+        (
+          await api(
+            ana,
+            `/projects/${demoteProj.project.id}/members`,
+            jsonInit("POST", { userId: bia.user.id, role: "editor" }),
+          )
+        ).status,
+      ).toBe(201);
+
+      const docRes = await api(
+        bia,
+        "/files",
+        jsonInit("POST", {
+          title: "Bia Doc",
+          projectId: demoteProj.project.id,
+          content: { kind: "document", markdown: "# Draft" },
+        }),
+      );
+      expect(docRes.status).toBe(200);
+      const doc = await readJson<FileDetail>(docRes);
+      expect(doc.editable).toBe(true);
+      expect(doc.deletable).toBe(true);
+
+      const binRes = await uploadMultipart(bia, "bia-upload.txt", "binary payload", {
+        projectId: demoteProj.project.id,
+      });
+      expect(binRes.status).toBe(200);
+      const bin = await readJson<FileDetail>(binRes);
+      expect(bin.editable).toBe(true);
+      expect(bin.deletable).toBe(true);
+
+      // Demote Bia from editor to viewer on the private project.
+      const demoteRes = await api(
+        ana,
+        `/projects/${demoteProj.project.id}/members/${bia.user.id}`,
+        jsonInit("PATCH", { role: "viewer" }),
+      );
+      expect(demoteRes.status).toBe(200);
+
+      // Drive list MUST report deletable: false for both files authored by Bia.
+      const biaList = await readJson<{ files: File[] }>(await api(bia, "/files"));
+      const listedDoc = biaList.files.find((f) => f.id === doc.id);
+      const listedBin = biaList.files.find((f) => f.id === bin.id);
+      expect(listedDoc?.deletable).toBe(false);
+      expect(listedBin?.deletable).toBe(false);
+
+      // Drive detail MUST report editable: false and deletable: false for both files.
+      const docDetail = await readJson<FileDetail>(await api(bia, `/files/${doc.id}`));
+      expect(docDetail.editable).toBe(false);
+      expect(docDetail.deletable).toBe(false);
+      const binDetail = await readJson<FileDetail>(await api(bia, `/files/${bin.id}`));
+      expect(binDetail.editable).toBe(false);
+      expect(binDetail.deletable).toBe(false);
+
+      // Write mutations (new version, resumable new version, delete) are all rejected with 403.
+      expect(
+        (
+          await api(
+            bia,
+            `/files/${doc.id}/versions`,
+            jsonInit("POST", { content: { kind: "document", markdown: "# Edit" }, parentVersion: 1 }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await api(
+            bia,
+            "/files/uploads",
+            jsonInit("POST", { fileName: "bia-v2.txt", size: 5, fileId: bin.id, parentVersion: 1 }),
+          )
+        ).status,
+      ).toBe(403);
+      expect((await api(bia, `/files/${doc.id}`, { method: "DELETE" })).status).toBe(403);
+
+      // Workspace owner still gets editable: true and deletable: true.
+      const ownerDetail = await readJson<FileDetail>(await api(owner, `/files/${bin.id}`));
+      expect(ownerDetail.editable).toBe(true);
+      expect(ownerDetail.deletable).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S3: trashFile and restoreFile lock projects FOR SHARE before quota/files inside the transaction and block demoted viewers",
+    async () => {
+      const lockProj = await readJson<{ project: Project }>(
+        await api(ana, "/projects", jsonInit("POST", { name: "Lock Order Project", visibility: "private" })),
+      );
+      expect(
+        (
+          await api(
+            ana,
+            `/projects/${lockProj.project.id}/members`,
+            jsonInit("POST", { userId: bia.user.id, role: "editor" }),
+          )
+        ).status,
+      ).toBe(201);
+
+      const upRes = await uploadMultipart(bia, "lock-order.txt", "lock payload", {
+        projectId: lockProj.project.id,
+      });
+      expect(upRes.status).toBe(200);
+      const uploaded = await readJson<FileDetail>(upRes);
+
+      const [fileRow] = await server.deps.db
+        .select()
+        .from(files)
+        .where(and(eq(files.id, uploaded.id), eq(files.workspaceId, workspaceId)));
+      if (!fileRow) throw new Error("Expected uploaded file row");
+
+      // Instrument tx to capture exact SQL statement order inside trashFile and restoreFile.
+      const traceDb = (log: string[]) => {
+        const realDb = server.deps.db;
+        return new Proxy(realDb, {
+          get(target, prop) {
+            if (prop !== "transaction") return Reflect.get(target, prop, target);
+            // biome-ignore lint/suspicious/noExplicitAny: matches drizzle transaction callback signature
+            return (fn: (tx: any) => Promise<unknown>) =>
+              target.transaction(async (tx) => {
+                // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle transaction methods
+                const wrapped = new Proxy(tx as any, {
+                  get(t, p) {
+                    const value = Reflect.get(t, p, t);
+                    if (p === "execute") {
+                      // biome-ignore lint/suspicious/noExplicitAny: raw drizzle sql template
+                      return (q: any) => {
+                        log.push(sqlText(q));
+                        return value.call(t, q);
+                      };
+                    }
+                    if (p === "select" || p === "update") {
+                      return (...args: unknown[]) =>
+                        wrapQuery(value.apply(t, args), async (query) => {
+                          log.push(query.toSQL().sql);
+                        });
+                    }
+                    return typeof value === "function" ? value.bind(t) : value;
+                  },
+                });
+                return fn(wrapped);
+              });
+          },
+        });
+      };
+
+      const trashSql: string[] = [];
+      const trashed = await trashFile({ ...server.deps, db: traceDb(trashSql) }, fileRow, {
+        type: "person",
+        id: bia.user.id,
+      });
+      expect(trashed.deletedAt).not.toBeNull();
+      const trashProjectLockIdx = trashSql.findIndex(
+        (s) => s.includes('"projects"') && s.toLowerCase().includes("for share"),
+      );
+      const trashFileUpdateIdx = trashSql.findIndex((s) => s.toLowerCase().includes('update "files"'));
+      expect(trashProjectLockIdx).toBeGreaterThanOrEqual(0);
+      expect(trashFileUpdateIdx).toBeGreaterThan(trashProjectLockIdx);
+
+      // Demote Bia while the file is in trash: restore MUST fail with 403 inside the transaction.
+      expect(
+        (
+          await api(
+            ana,
+            `/projects/${lockProj.project.id}/members/${bia.user.id}`,
+            jsonInit("PATCH", { role: "viewer" }),
+          )
+        ).status,
+      ).toBe(200);
+      expect((await api(bia, `/files/${uploaded.id}/restore`, jsonInit("POST", {}))).status).toBe(403);
+
+      // Re-promote Bia to editor and verify restoreFile acquires projects FOR SHARE -> pg_advisory_xact_lock -> files FOR NO KEY UPDATE.
+      expect(
+        (
+          await api(
+            ana,
+            `/projects/${lockProj.project.id}/members/${bia.user.id}`,
+            jsonInit("PATCH", { role: "editor" }),
+          )
+        ).status,
+      ).toBe(200);
+
+      const restoreSql: string[] = [];
+      const restored = await restoreFile({ ...server.deps, db: traceDb(restoreSql) }, trashed, {
+        type: "person",
+        id: bia.user.id,
+      });
+      expect(restored.deletedAt).toBeNull();
+      const restoreProjectLockIdx = restoreSql.findIndex(
+        (s) => s.includes('"projects"') && s.toLowerCase().includes("for share"),
+      );
+      const restoreQuotaLockIdx = restoreSql.findIndex((s) => s.includes("pg_advisory_xact_lock"));
+      const restoreFilesLockIdx = restoreSql.findIndex(
+        (s) => s.includes('"files"') && s.toLowerCase().includes("for no key update"),
+      );
+      expect(restoreProjectLockIdx).toBeGreaterThanOrEqual(0);
+      expect(restoreQuotaLockIdx).toBeGreaterThan(restoreProjectLockIdx);
+      expect(restoreFilesLockIdx).toBeGreaterThan(restoreQuotaLockIdx);
+
+      // Demote Bia again while file is live: DELETE MUST fail with 403.
+      expect(
+        (
+          await api(
+            ana,
+            `/projects/${lockProj.project.id}/members/${bia.user.id}`,
+            jsonInit("PATCH", { role: "viewer" }),
+          )
+        ).status,
+      ).toBe(200);
+      expect((await api(bia, `/files/${uploaded.id}`, { method: "DELETE" })).status).toBe(403);
     },
     SERVER_TEST_MS,
   );

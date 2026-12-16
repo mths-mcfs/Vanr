@@ -14,12 +14,12 @@ import {
   createFile,
   type Form,
   fileContentSchema,
+  fileDetailFor,
   fileFor,
   readFormFile,
   restoreFile,
   titleSchema,
   toFile,
-  toFileDetail,
   toTrashed,
   trashFile,
   versionOf,
@@ -27,7 +27,7 @@ import {
 } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
-import { requireProjectAccess } from "../work-access";
+import { requireProjectAccess, writableProjectIds } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { files, fileVersions, threads } = schema;
@@ -194,8 +194,16 @@ export function registerDrive(app: Hono<AppEnv>) {
           )
       : [];
     const withThumb = new Set(thumbs.map((v) => `${v.id}:${v.version}`));
+    const writableProjects = await writableProjectIds(
+      db,
+      me,
+      rows.flatMap((r) => (r.projectId ? [r.projectId] : [])),
+    );
     return c.json({
-      files: rows.map((r) => ({ ...toFile(r, me), hasThumb: withThumb.has(`${r.id}:${r.version}`) })),
+      files: rows.map((r) => ({
+        ...toFile(r, me, { canWriteProject: !r.projectId || writableProjects.has(r.projectId) }),
+        hasThumb: withThumb.has(`${r.id}:${r.version}`),
+      })),
     });
   });
 
@@ -242,7 +250,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       note: input.note,
       ...where,
     });
-    return c.json(toFileDetail(row, version, me));
+    return c.json(await fileDetailFor(deps.db, row, version, me));
   });
 
   app.post(`${WORKSPACE}/files/files`, async (c) => {
@@ -264,7 +272,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       file,
       ...where,
     });
-    return c.json(toFileDetail(row, version, me));
+    return c.json(await fileDetailFor(deps.db, row, version, me));
   });
 
   app.get(`${WORKSPACE}/files/:fileId`, async (c) => {
@@ -272,7 +280,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const { db } = c.get("deps");
     const row = await liveFile(c, me);
     const { version } = readQuery(c, versionQuery);
-    return c.json(toFileDetail(row, await versionOf(db, row, version), me));
+    return c.json(await fileDetailFor(db, row, await versionOf(db, row, version), me));
   });
 
   app.get(`${WORKSPACE}/files/:fileId/text`, async (c) => {
@@ -321,7 +329,7 @@ export function registerDrive(app: Hono<AppEnv>) {
         .strict(),
     );
     const saved = await addVersion(deps, { row, author: me$(me), ...input });
-    return c.json(toFileDetail(saved.row, saved.version, me));
+    return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
   });
 
   app.post(`${WORKSPACE}/files/:fileId/files`, async (c) => {
@@ -347,7 +355,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       note: formText(form, "note", 500),
       parentVersion,
     });
-    return c.json(toFileDetail(saved.row, saved.version, me));
+    return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
   });
 
   // The link is good while the session is (the cookie authenticates the file route).
@@ -418,7 +426,6 @@ export function registerDrive(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
-    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     if (!canDeleteFile(row, me)) throw forbidden("Only who created it or an admin can delete it");
     await trashFile(deps, row, me$(me));
     return c.body(null, 204);
@@ -432,10 +439,9 @@ export function registerDrive(app: Hono<AppEnv>) {
       .from(files)
       .where(and(eq(files.id, param(c, "fileId")), eq(files.workspaceId, me.workspaceId)));
     if (!row || !(await canSeeFile(deps.db, row, me$(me)))) throw notFound("File not found");
-    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     if (!row.deletedAt) throw conflict("file.not_deleted", "This file is not in the trash");
     if (!canDeleteFile(row, me)) throw forbidden("Only who created it or an admin can restore it");
-    const restored = await restoreFile(deps, row);
-    return c.json(toFileDetail(restored, await versionOf(deps.db, restored), me));
+    const restored = await restoreFile(deps, row, me$(me));
+    return c.json(await fileDetailFor(deps.db, restored, await versionOf(deps.db, restored), me));
   });
 }

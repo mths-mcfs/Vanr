@@ -15,11 +15,11 @@ import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import {
   addVersion,
   createFile,
+  fileDetailFor,
   fileFor,
   requireLockedProjectComment,
   sha256Of,
   titleSchema,
-  toFileDetail,
   versionOf,
 } from "../drive";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
@@ -304,7 +304,14 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
     const row = await sessionFor(deps, me, id);
     if (row.status === "done" && row.resultFileId) {
       const done = await fileFor(deps.db, me.workspaceId, row.resultFileId, me$(me));
-      return c.json(toFileDetail(done, await versionOf(deps.db, done, row.resultVersion ?? undefined), me));
+      return c.json(
+        await fileDetailFor(
+          deps.db,
+          done,
+          await versionOf(deps.db, done, row.resultVersion ?? undefined),
+          me,
+        ),
+      );
     }
     if (row.received < row.size)
       throw new HttpError(409, "upload.incomplete", "Send the rest of the file first", {
@@ -368,7 +375,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
         });
       }
       await rm(stagingPath(deps, id), { force: true });
-      return c.json(toFileDetail(saved.row, saved.version, me));
+      return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
     } catch (err) {
       // Back to open: completing can be tried again (or cancelled).
       await deps.db

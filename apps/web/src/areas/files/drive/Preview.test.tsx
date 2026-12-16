@@ -274,4 +274,67 @@ describe("a file's preview when things go wrong meanwhile", () => {
     });
     await waitFor(() => expect(within(trash).queryByText("Old flyer") === null).toBe(true));
   });
+
+  test("a private project author demoted to viewer cannot upload a new version or delete in preview (S2)", async () => {
+    const server = newServer();
+    server.work.projects.push({
+      id: "prj_priv_preview",
+      workspaceId: "workspace_birchwood",
+      sectorId: null,
+      name: "Private Preview",
+      description: null,
+      color: "cobalt",
+      icon: null,
+      visibility: "private",
+      position: 99,
+      defaultView: "list",
+      archivedAt: null,
+      createdBy: "usr_ana",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    server.work.projectMembers.push(
+      {
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_priv_preview",
+        userId: "usr_ana",
+        role: "manager",
+        createdAt: new Date().toISOString(),
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_priv_preview",
+        userId: "usr_iris",
+        role: "viewer",
+        createdAt: new Date().toISOString(),
+      },
+    );
+    server.files.files.push({
+      workspaceId: "workspace_birchwood",
+      id: "fil_priv_viewer",
+      title: "viewer-file.txt",
+      kind: "file",
+      channelId: null,
+      threadId: null,
+      projectId: "prj_priv_preview",
+      createdBy: { type: "person", id: "usr_iris" },
+      createdAt: new Date().toISOString(),
+      deletedAt: null,
+      versions: [
+        {
+          version: 1,
+          content: uploaded("viewer-file.txt", 128, "text/plain", { text: "Read-only preview." }),
+          author: { type: "person", id: "usr_iris" },
+          createdAt: new Date().toISOString(),
+          note: null,
+        },
+      ],
+    });
+
+    await renderApp({ path: `${PATH}?file=fil_priv_viewer`, signedInAs: "usr_iris", server });
+    const open = await dialog("viewer-file.txt");
+    expect(within(open).getByText("Read-only preview.")).toBeDefined();
+    expect(within(open).queryByRole("button", { name: "More for this file" })).toBeNull();
+    expect(within(open).queryByTestId("files-new-version")).toBeNull();
+  });
 });

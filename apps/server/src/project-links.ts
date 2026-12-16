@@ -286,6 +286,131 @@ async function withLockedIssueEdit<T>(
   throw conflict("version.stale", "This issue changed concurrently; try again");
 }
 
+/**
+ * Removes links on `issueId` whose targets were permanently hard-deleted from the database so dead rows
+ * never exhaust `MAX_ISSUE_LINKS`. Preserves targets that are merely hidden from the caller (private ACL)
+ * or recoverable in the trash (`deleted_at IS NOT NULL`).
+ */
+async function pruneDeadLinks(tx: Tx, ws: string, issueId: string, rows: LinkRow[]): Promise<LinkRow[]> {
+  if (rows.length === 0) return rows;
+
+  const wikiIds = [
+    ...new Set(
+      rows.filter((r) => r.targetKind === "wiki_page" && r.targetId).map((r) => r.targetId as string),
+    ),
+  ];
+  const baseIds = [
+    ...new Set(rows.filter((r) => r.targetKind === "base" && r.targetId).map((r) => r.targetId as string)),
+  ];
+  const rowLinks = rows.filter(
+    (r) => r.targetKind === "base_row" && r.targetId && typeof r.targetMeta?.databaseId === "string",
+  );
+  const rowIds = [...new Set(rowLinks.map((r) => r.targetId as string))];
+  const rowDbIds = [...new Set(rowLinks.map((r) => r.targetMeta?.databaseId as string))];
+
+  // No ACL or `deleted_at IS NULL` filters: preserve private and trashed (recoverable) targets.
+  const livePages = new Set(
+    wikiIds.length > 0
+      ? (
+          await tx
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .where(and(eq(knowledgePages.workspaceId, ws), inArray(knowledgePages.id, wikiIds)))
+        ).map((p) => p.id)
+      : [],
+  );
+
+  const allDbIds = [...new Set([...baseIds, ...rowDbIds])];
+  const liveDatabases = new Set(
+    allDbIds.length > 0
+      ? (
+          await tx
+            .select({ id: dbDatabases.id })
+            .from(dbDatabases)
+            .where(and(eq(dbDatabases.workspaceId, ws), inArray(dbDatabases.id, allDbIds)))
+        ).map((b) => b.id)
+      : [],
+  );
+
+  const liveRows = new Map(
+    rowIds.length > 0
+      ? (
+          await tx
+            .select({
+              id: dbRows.id,
+              tableId: dbRows.tableId,
+              ownerDatabaseId: dbTables.databaseId,
+            })
+            .from(dbRows)
+            .innerJoin(dbTables, and(eq(dbTables.id, dbRows.tableId), eq(dbTables.workspaceId, ws)))
+            .where(and(eq(dbRows.workspaceId, ws), inArray(dbRows.id, rowIds)))
+        ).map((r) => [r.id, r])
+      : [],
+  );
+
+  const crossDbIds: string[] = [];
+  const crossTableIds: string[] = [];
+  for (const link of rowLinks) {
+    const dbId = link.targetMeta?.databaseId;
+    const found = link.targetId ? liveRows.get(link.targetId) : undefined;
+    if (dbId && found && found.ownerDatabaseId !== dbId && liveDatabases.has(dbId)) {
+      crossDbIds.push(dbId);
+      crossTableIds.push(found.tableId);
+    }
+  }
+  const liveViews = new Set<string>();
+  if (crossDbIds.length > 0) {
+    const views = await tx
+      .select({ databaseId: dbViews.databaseId, tableId: dbViews.tableId })
+      .from(dbViews)
+      .where(
+        and(
+          eq(dbViews.workspaceId, ws),
+          inArray(dbViews.databaseId, [...new Set(crossDbIds)]),
+          inArray(dbViews.tableId, [...new Set(crossTableIds)]),
+        ),
+      );
+    for (const v of views) liveViews.add(`${v.databaseId}:${v.tableId}`);
+  }
+
+  const orphanIds: string[] = [];
+  for (const row of rows) {
+    switch (row.targetKind) {
+      case "wiki_page":
+        if (!row.targetId || !livePages.has(row.targetId)) orphanIds.push(row.id);
+        break;
+      case "base":
+        if (!row.targetId || !liveDatabases.has(row.targetId)) orphanIds.push(row.id);
+        break;
+      case "base_row": {
+        const dbId = row.targetMeta?.databaseId;
+        const found = row.targetId ? liveRows.get(row.targetId) : undefined;
+        if (
+          !found ||
+          !dbId ||
+          !liveDatabases.has(dbId) ||
+          (row.targetMeta?.tableId && row.targetMeta.tableId !== found.tableId) ||
+          (found.ownerDatabaseId !== dbId && !liveViews.has(`${dbId}:${found.tableId}`))
+        ) {
+          orphanIds.push(row.id);
+        }
+        break;
+      }
+      case "url":
+        break;
+    }
+  }
+  if (orphanIds.length === 0) return rows;
+
+  await tx
+    .delete(issueLinks)
+    .where(
+      and(eq(issueLinks.workspaceId, ws), eq(issueLinks.issueId, issueId), inArray(issueLinks.id, orphanIds)),
+    );
+  const orphanSet = new Set(orphanIds);
+  return rows.filter((r) => !orphanSet.has(r.id));
+}
+
 /** Creates an ACL-verified link on a task (deduplicating identical targets under the issue lock). */
 export async function createIssueLink(
   deps: AppDeps,
@@ -427,7 +552,11 @@ export async function createIssueLink(
       if (hydrated) return { link: hydrated, created: false };
     }
 
-    if (existingRows.length >= MAX_ISSUE_LINKS) {
+    let activeRows = existingRows;
+    if (activeRows.length >= MAX_ISSUE_LINKS) {
+      activeRows = await pruneDeadLinks(tx, ws, current.id, activeRows);
+    }
+    if (activeRows.length >= MAX_ISSUE_LINKS) {
       throw conflict("issue.too_many_links", `A task can have at most ${MAX_ISSUE_LINKS} links`);
     }
 

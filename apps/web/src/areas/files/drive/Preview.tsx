@@ -201,7 +201,7 @@ function Opened({
   const sending = uploads.items.some((item) => item.state === "sending" || item.state === "queued");
 
   const canEdit = latest && detail.editable && detail.content.kind === "document";
-  const canUpload = latest && detail.content.kind === "file";
+  const canUpload = latest && detail.editable && detail.content.kind === "file";
   const startEdit = () => {
     setConflict(false);
     setEdit({

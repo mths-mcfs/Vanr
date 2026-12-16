@@ -674,4 +674,257 @@ describe("fake server", () => {
       false,
     );
   });
+
+  test("supports createFile, getFileUpload, resumable version uploads with 409 conflict & idempotent complete, and viewer capability flags (S2/S5)", async () => {
+    const server = createFakeServer();
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    // createFile (structured document) on private project
+    const doc = await api.createFile({
+      workspaceId,
+      body: {
+        title: "Board Memo",
+        projectId: "prj_board",
+        content: { kind: "document", markdown: "# Board Memo" },
+      },
+    });
+    expect(doc.kind).toBe("document");
+    expect(doc.projectId).toBe("prj_board");
+    expect(doc.version).toBe(1);
+    expect(doc.editable).toBe(true);
+    expect(doc.deletable).toBe(true);
+    expect(doc.content).toEqual({ kind: "document", markdown: "# Board Memo" });
+
+    // Resumable upload v1 with getFileUpload
+    const v1Sess = await api.createFileUpload({
+      workspaceId,
+      body: {
+        fileName: "spec.bin",
+        size: 4,
+        contentType: "application/octet-stream",
+        projectId: "prj_board",
+      },
+    });
+    expect((await api.getFileUpload({ workspaceId, uploadId: v1Sess.id })).offset).toBe(0);
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: v1Sess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2, 3, 4])]),
+    });
+    expect((await api.getFileUpload({ workspaceId, uploadId: v1Sess.id })).offset).toBe(4);
+    const v1 = await api.completeFileUpload({ workspaceId, uploadId: v1Sess.id });
+    expect(v1.version).toBe(1);
+    expect(v1.projectId).toBe("prj_board");
+    const filesCountAfterV1 = server.state.files.length;
+
+    // Kind mismatch on document target and mismatched projectId are rejected
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "bad.bin", size: 2, fileId: doc.id, parentVersion: 1 },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "file.kind_mismatch" });
+    expect(
+      await api
+        .createFileUpload({
+          workspaceId,
+          body: { fileName: "bad.bin", size: 2, fileId: v1.id, projectId: "prj_firmware", parentVersion: 1 },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Two concurrent resumable v2 uploads targeting v1.id with parentVersion: 1
+    const v2Sess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "spec-v2.bin", size: 5, fileId: v1.id, parentVersion: 1 },
+    });
+    const staleSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "spec-stale.bin", size: 3, fileId: v1.id, parentVersion: 1 },
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: v2Sess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([1, 2, 3, 4, 5])]),
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: staleSess.id,
+      query: { offset: 0 },
+      body: new Blob([new Uint8Array([9, 8, 7])]),
+    });
+
+    const v2 = await api.completeFileUpload({ workspaceId, uploadId: v2Sess.id });
+    expect(v2.id).toBe(v1.id);
+    expect(v2.version).toBe(2);
+    expect(v2.viewVersion).toBe(2);
+    expect(v2.projectId).toBe("prj_board");
+    expect(server.state.files.length).toBe(filesCountAfterV1);
+
+    // Repeating completeFileUpload returns the exact same file & version 2 idempotently
+    const v2Replay = await api.completeFileUpload({ workspaceId, uploadId: v2Sess.id });
+    expect(v2Replay.id).toBe(v1.id);
+    expect(v2Replay.version).toBe(2);
+    expect(v2Replay.viewVersion).toBe(2);
+    expect(server.state.files.length).toBe(filesCountAfterV1);
+
+    // Completing staleSess with parentVersion 1 fails with 409 file.version_conflict
+    expect(
+      await api.completeFileUpload({ workspaceId, uploadId: staleSess.id }).catch((e) => e),
+    ).toMatchObject({ status: 409, code: "file.version_conflict" });
+
+    // Viewer on prj_board sees editable=false and deletable=false on list and detail
+    await api.addProjectMember({
+      workspaceId,
+      projectId: "prj_board",
+      body: { userId: "user_sam", role: "viewer" },
+    });
+    server.signIn("user_sam");
+    const samFiles = await api.listFiles({ workspaceId });
+    expect(samFiles.find((f) => f.id === doc.id)?.deletable).toBe(false);
+    expect(samFiles.find((f) => f.id === v1.id)?.deletable).toBe(false);
+    const samDetail = await api.getFile({ workspaceId, fileId: v1.id });
+    expect(samDetail.editable).toBe(false);
+    expect(samDetail.deletable).toBe(false);
+    expect(
+      await api
+        .createFile({
+          workspaceId,
+          body: {
+            title: "Blocked",
+            projectId: "prj_board",
+            content: { kind: "document", markdown: "nope" },
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 403, code: "forbidden" });
+  });
+
+  test("enforces pre-dedupe comment array caps (10 files, 20 pageRefs) and 100-link cap with duplicate 200 and orphan pruning (S6)", async () => {
+    const server = createFakeServer();
+    const { api } = createClient({ fetch: server.fetch });
+    const { workspaceId } = server.sample;
+
+    const uploaded = await api.uploadFile({
+      workspaceId,
+      body: { file: { blob: new Blob(["ok"]), fileName: "ok.txt" } },
+    });
+    server.state.wikiPages.push(
+      { id: "kp_a", workspaceId, slug: "a", title: "Page A", deletedAt: null, access: null },
+      {
+        id: "kp_priv_s6",
+        workspaceId,
+        slug: "priv-s6",
+        title: "Private S6",
+        deletedAt: null,
+        access: { kind: "private", userIds: ["user_ada"] },
+      },
+    );
+    server.state.bases.push({
+      id: "db_s6",
+      workspaceId,
+      title: "Temp Base",
+      pageId: null,
+      sourceFileId: null,
+    });
+    server.state.baseRows.push({
+      id: "row_s6",
+      workspaceId,
+      databaseId: "db_s6",
+      tableId: "tbl_s6",
+      title: "Temp Row",
+    });
+
+    const task = await api.createIssue({
+      workspaceId,
+      body: { title: "Limits test", projectId: "prj_firmware" },
+    });
+
+    // 11 attachedFileIds (even all duplicates of 1 valid file!) rejected BEFORE dedupe with 400
+    expect(
+      await api
+        .createIssueComment({
+          workspaceId,
+          issueId: task.id,
+          body: { text: "Too many files", attachedFileIds: Array.from({ length: 11 }, () => uploaded.id) },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // 21 pageRefs (even all duplicates of 1 valid page!) rejected BEFORE dedupe with 400
+    expect(
+      await api
+        .createIssueComment({
+          workspaceId,
+          issueId: task.id,
+          body: {
+            text: "Too many pages",
+            pageRefs: Array.from({ length: 21 }, () => ({ pageId: "kp_a", title: "Page A" })),
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Fill 100 links: 1 base_row + 1 private wiki page + 98 URLs
+    await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_s6", targetMeta: { databaseId: "db_s6" } },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_priv_s6" },
+    });
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: `https://vanr.dev/item/${i}` },
+      });
+    }
+
+    // At 100 links: duplicate returns HTTP 200; new URL returns 409 issue.too_many_links
+    const dupRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/item/0" }),
+    });
+    expect(dupRes.status).toBe(200);
+
+    expect(
+      await api
+        .createIssueLink({
+          workspaceId,
+          issueId: task.id,
+          body: { targetKind: "url", url: "https://vanr.dev/item/101" },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Permanently deleting db_s6 frees 1 slot -> new URL succeeds with 201 (while private wiki page stays preserved!)
+    server.state.bases = server.state.bases.filter((b) => b.id !== "db_s6");
+    server.state.baseRows = server.state.baseRows.filter((r) => r.databaseId !== "db_s6");
+    const afterPruneRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/item/101" }),
+    });
+    expect(afterPruneRes.status).toBe(201);
+    // Back at 100 links (private page NOT pruned), so 102nd fails with 409
+    expect(
+      await api
+        .createIssueLink({
+          workspaceId,
+          issueId: task.id,
+          body: { targetKind: "url", url: "https://vanr.dev/item/102" },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.too_many_links" });
+  });
 });
