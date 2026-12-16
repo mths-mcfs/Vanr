@@ -548,15 +548,17 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       throw new Fail(400, "issue.date_range", "startDate must be on or before dueDate");
     }
   };
+  const projectAllowsAgent = (p: FakeState["projects"][number]) =>
+    p.visibility === "workspace" || (p.visibility === "sector" && p.sectorId !== null);
   const assertParentScope = (
     parent: FakeState["issues"][number],
     projectId: string | null,
     channelId: string | null,
   ) => {
-    if (projectId !== parent.projectId) {
+    if ((projectId ?? null) !== (parent.projectId ?? null)) {
       throw new Fail(400, "issue.parent_scope", "Subtask must stay in its parent's project");
     }
-    if (parent.channelId !== null && channelId !== parent.channelId) {
+    if ((channelId ?? null) !== (parent.channelId ?? null)) {
       throw new Fail(400, "issue.parent_scope", "Subtask must stay within its parent's channel");
     }
   };
@@ -980,6 +982,15 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
           role: "manager",
           createdAt: at,
         });
+        for (const st of state.projectStatuses) {
+          if (st.workspaceId === m.workspaceId && st.projectId === p.id) st.agentId = null;
+        }
+        for (const iss of state.issues) {
+          if (iss.workspaceId === m.workspaceId && iss.projectId === p.id) {
+            if (iss.delegate !== null) iss.delegate = null;
+            if (iss.assignee?.type === "agent") iss.assignee = null;
+          }
+        }
       }
       return { project: toProject(p, m), statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
@@ -1341,6 +1352,13 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       for (const fileId of fileIds) {
         if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
       }
+      const delegate = input.delegate ?? (input.assignee?.type === "agent" ? input.assignee : null);
+      if (delegate !== null && projectId !== null) {
+        const proj = state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === projectId);
+        if (proj && !projectAllowsAgent(proj)) {
+          throw new Fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+        }
+      }
       const cols = boardColumnsOf(m.workspaceId, projectId);
       const column = input.columnId
         ? cols.find((c) => c.id === input.columnId)
@@ -1367,7 +1385,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         projectId,
         priority: input.priority ?? "none",
         assignee: input.assignee?.type === "person" ? input.assignee : null,
-        delegate: input.delegate ?? (input.assignee?.type === "agent" ? input.assignee : null),
+        delegate,
         delegatedSectorId,
         delegation: null,
         sessionCapUsd: null,
@@ -1473,6 +1491,21 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (!remapped) throw new Fail(404, "not_found", "Column not found");
         nextColumnId = remapped.id;
       }
+      const targetProj =
+        nextProjectId !== null
+          ? state.projects.find((p) => p.workspaceId === m.workspaceId && p.id === nextProjectId)
+          : undefined;
+      const targetForbidsAgent = targetProj !== undefined && !projectAllowsAgent(targetProj);
+      const askedDelegate =
+        input.delegate !== undefined
+          ? input.delegate
+          : input.assignee?.type === "agent"
+            ? input.assignee
+            : undefined;
+      if (targetForbidsAgent && askedDelegate !== undefined && askedDelegate !== null) {
+        throw new Fail(403, "forbidden", "Agents cannot be delegated tasks in a private project");
+      }
+      const prevColumnId = issue.columnId;
       let nextBoardPosition = input.boardPosition;
       if (input.after !== undefined) {
         const inCol = state.issues
@@ -1490,6 +1523,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
             ? (anchor.boardPosition + afterNext.boardPosition) / 2
             : anchor.boardPosition + 1024;
         }
+      } else if (nextBoardPosition === undefined && nextColumnId !== prevColumnId) {
+        const inDest = state.issues.filter(
+          (x) => x.workspaceId === m.workspaceId && x.columnId === nextColumnId && x.id !== issue.id,
+        );
+        nextBoardPosition = inDest.length > 0 ? Math.min(...inDest.map((x) => x.boardPosition)) - 1024 : 0;
       }
       const at = now().toISOString();
       const nextStage = stageOf(issue.workspaceId, nextColumnId);
@@ -1512,7 +1550,11 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (input.assignee !== undefined) {
         issue.assignee = input.assignee?.type === "person" ? input.assignee : null;
       }
-      if (input.delegate !== undefined) issue.delegate = input.delegate;
+      if (askedDelegate !== undefined) {
+        issue.delegate = askedDelegate;
+      } else if (targetForbidsAgent) {
+        issue.delegate = null;
+      }
       if (input.delegatedSectorId !== undefined) issue.delegatedSectorId = input.delegatedSectorId;
       issue.startDate = nextStartDate;
       issue.dueDate = nextDueDate;
@@ -1565,7 +1607,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (!cl) throw new Fail(404, "not_found", "Checklist not found");
       if (input.title !== undefined) {
         const title = input.title.trim();
-        if (!title) throw new Fail(400, "invalid_request", "A checklist needs a title");
+        if (!title || title.length > 200) throw new Fail(400, "invalid_request", "A checklist needs a title");
         cl.title = title;
       }
       if (input.position !== undefined) cl.position = input.position;
@@ -1600,7 +1642,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         req.body,
       );
       const title = input.title.trim();
-      if (!title || title.length > 500) throw new Fail(400, "invalid_request", "An item needs a title");
+      if (!title || title.length > 300) throw new Fail(400, "invalid_request", "An item needs a title");
       const assigneeId = input.assigneeId ?? null;
       if (
         assigneeId !== null &&
@@ -1656,7 +1698,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       }
       if (input.title !== undefined) {
         const title = input.title.trim();
-        if (!title) throw new Fail(400, "invalid_request", "An item needs a title");
+        if (!title || title.length > 300) throw new Fail(400, "invalid_request", "An item needs a title");
         item.title = title;
       }
       if (input.done !== undefined) item.done = input.done;

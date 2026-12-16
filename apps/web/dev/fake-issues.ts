@@ -24,6 +24,8 @@ export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   within: (handler: (scope: Scope, params: Params) => FilesReply) => Op;
   withIssue: (handler: (scope: Scope, issue: Issue, params: Params) => FilesReply) => Op;
+  /** Checks whether the caller may mutate the issue (403 for private project viewers). */
+  canEdit?: (scope: Scope, issue: Issue) => FilesReply | null;
 };
 
 type FakeSession = T.IssueSession & { workspaceId: string };
@@ -342,6 +344,8 @@ export class FakeIssueExtras {
         });
       }),
       addIssueBlocker: kit.withIssue((scope, issue, params) => {
+        const refused = kit.canEdit?.(scope, issue);
+        if (refused) return refused;
         const blocker = kit
           .issues()
           .find((each) => each.id === params["body.issueId"] && kit.sees(scope, each));
@@ -358,6 +362,8 @@ export class FakeIssueExtras {
         return show(scope, issue);
       }),
       removeIssueBlocker: kit.withIssue((scope, issue, params) => {
+        const refused = kit.canEdit?.(scope, issue);
+        if (refused) return refused;
         const blocker = kit.issues().find((each) => each.id === params.blockerId && kit.sees(scope, each));
         if (blocker === undefined) return missing();
         const before = this.blocks.length;

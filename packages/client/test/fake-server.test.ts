@@ -356,4 +356,108 @@ describe("fake server", () => {
     await api.deleteWorkTag({ workspaceId, tagId: wsTag.id });
     expect(await api.listWorkTags({ workspaceId })).toEqual([]);
   });
+
+  test("fake server parity for S6 parent channel, S10 private D4 delegation, S13 column-move position, and S14 checklist item max length", async () => {
+    const { api, workspaceId } = setup();
+    const secret = await api.createChannel({ workspaceId, body: { name: "sec-s6", visibility: "private" } });
+
+    // S6: parent with channelId: null rejects child with private channel
+    const openParent = await api.createIssue({
+      workspaceId,
+      body: { title: "Open parent", projectId: "prj_firmware" },
+    });
+    expect(
+      await api
+        .createIssue({
+          workspaceId,
+          body: {
+            title: "Mismatched channel",
+            parentId: openParent.id,
+            projectId: "prj_firmware",
+            channelId: secret.id,
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "issue.parent_scope" });
+
+    // S10: D4 rejects explicit agent delegation in private project and clears implicit delegation on move
+    expect(
+      await api
+        .createIssue({
+          workspaceId,
+          body: {
+            title: "No agent in private",
+            projectId: "prj_board",
+            delegate: { type: "agent", id: "agt_1" },
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 403, code: "forbidden" });
+    const delegated = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Delegated in workspace",
+        projectId: "prj_firmware",
+        delegate: { type: "agent", id: "agt_1" },
+      },
+    });
+    expect(delegated.delegate).toEqual({ type: "agent", id: "agt_1" });
+    expect(
+      await api
+        .updateIssue({
+          workspaceId,
+          issueId: delegated.id,
+          body: { projectId: "prj_board", delegate: { type: "agent", id: "agt_1" } },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 403, code: "forbidden" });
+    const privatized = await api.updateIssue({
+      workspaceId,
+      issueId: delegated.id,
+      body: { projectId: "prj_board" },
+    });
+    expect(privatized.delegate).toBeNull();
+
+    // S13: moving across columns without boardPosition/after places card at top so subsequent `after` keeps exact order
+    const p1 = await api.createProject({ workspaceId, body: { name: "Order A" } });
+    const p2 = await api.createProject({ workspaceId, body: { name: "Order B" } });
+    const a = await api.createIssue({ workspaceId, body: { title: "A", projectId: p1.id } });
+    const b = await api.createIssue({ workspaceId, body: { title: "B", projectId: p2.id } });
+    await api.updateIssue({ workspaceId, issueId: b.id, body: { projectId: p1.id } });
+    const c = await api.createIssue({ workspaceId, body: { title: "C", projectId: p1.id } });
+    await api.updateIssue({ workspaceId, issueId: c.id, body: { after: b.id } });
+    const ordered = await api.listIssues({ workspaceId, query: { projectId: p1.id } });
+    expect(ordered.map((x) => x.title)).toEqual(["B", "C", "A"]);
+
+    // S14: checklist item title > 300 chars rejected on both create and update
+    const cl = await api.createIssueChecklist({ workspaceId, issueId: a.id, body: { title: "Limits" } });
+    const tooLong = "x".repeat(301);
+    expect(
+      await api
+        .createIssueChecklistItem({
+          workspaceId,
+          issueId: a.id,
+          checklistId: cl.id,
+          body: { title: tooLong },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+    const okItem = await api.createIssueChecklistItem({
+      workspaceId,
+      issueId: a.id,
+      checklistId: cl.id,
+      body: { title: "Short" },
+    });
+    expect(
+      await api
+        .updateIssueChecklistItem({
+          workspaceId,
+          issueId: a.id,
+          checklistId: cl.id,
+          itemId: okItem.id,
+          body: { title: tooLong },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "invalid_request" });
+  });
 });

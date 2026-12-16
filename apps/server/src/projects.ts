@@ -30,6 +30,7 @@ import { requireCanTalk } from "./runners/plans";
 import { reindexMany, unindexMany } from "./search-index";
 import {
   allowsProjectAction,
+  canDelegateToAgent,
   openIssueStageSql,
   type ProjectAction,
   type ProjectRow,
@@ -43,8 +44,18 @@ import {
   type WorkViewer,
 } from "./work-access";
 
-const { projects, projectMembers, boardColumns, issues, files, sectors, sectorMembers, members, users } =
-  schema;
+const {
+  projects,
+  projectMembers,
+  boardColumns,
+  issues,
+  issueSessions,
+  files,
+  sectors,
+  sectorMembers,
+  members,
+  users,
+} = schema;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ColumnRow = typeof boardColumns.$inferSelect;
@@ -482,6 +493,89 @@ export async function updateProject(
           role: "manager",
           createdAt: at,
         });
+      }
+
+      // S4 (D4): when restricting visibility (to private, or workspace -> sector / sector change), enforce
+      // D4 on existing project tasks and open sessions preserving lock order: projects -> issues -> issue_sessions.
+      const restrictedForAgents =
+        (current.visibility !== "private" && nextVisibility === "private") ||
+        (current.visibility === "workspace" && nextVisibility === "sector") ||
+        (nextVisibility === "sector" && current.sectorId !== next.sectorId);
+      if (restrictedForAgents) {
+        const projectIssues = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.projectId, projectId)))
+          .orderBy(asc(issues.id))
+          .for("no key update");
+        if (!projectAllowsAgentDelegation(next)) {
+          await tx
+            .update(boardColumns)
+            .set({ agentId: null })
+            .where(and(eq(boardColumns.workspaceId, me.workspaceId), eq(boardColumns.projectId, projectId)));
+          for (const iss of projectIssues) {
+            if (iss.delegate !== null || iss.assignee?.type === "agent") {
+              await tx
+                .update(issues)
+                .set({
+                  delegate: null,
+                  delegationRev: iss.delegationRev + 1,
+                  ...(iss.assignee?.type === "agent" ? { assignee: null } : {}),
+                  updatedAt: at,
+                })
+                .where(eq(issues.id, iss.id));
+            }
+          }
+          if (projectIssues.length > 0) {
+            await tx
+              .update(issueSessions)
+              .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
+              .where(
+                and(
+                  inArray(
+                    issueSessions.issueId,
+                    projectIssues.map((iss) => iss.id),
+                  ),
+                  inArray(issueSessions.state, ["pending", "active", "awaiting_input"]),
+                ),
+              );
+          }
+        } else if (nextVisibility === "sector") {
+          for (const iss of projectIssues) {
+            const eff = iss.delegate ?? (iss.assignee?.type === "agent" ? iss.assignee : null);
+            let allowedAgentId: string | null = null;
+            if (eff !== null) {
+              const ok = await canDelegateToAgent(
+                txDb,
+                { workspaceId: me.workspaceId, projectId: next.id, channelId: iss.channelId },
+                eff.id,
+              );
+              if (ok) {
+                allowedAgentId = eff.id;
+              } else {
+                await tx
+                  .update(issues)
+                  .set({
+                    delegate: null,
+                    delegationRev: iss.delegationRev + 1,
+                    ...(iss.assignee?.type === "agent" ? { assignee: null } : {}),
+                    updatedAt: at,
+                  })
+                  .where(eq(issues.id, iss.id));
+              }
+            }
+            await tx
+              .update(issueSessions)
+              .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
+              .where(
+                and(
+                  eq(issueSessions.issueId, iss.id),
+                  inArray(issueSessions.state, ["pending", "active", "awaiting_input"]),
+                  allowedAgentId === null ? undefined : ne(issueSessions.agentId, allowedAgentId),
+                ),
+              );
+          }
+        }
       }
 
       // Immediately purge search index entries when restricting a workspace project to sector/private.

@@ -667,15 +667,15 @@ function assertDateRange(startDate: string | null, dueDate: string | null): void
   }
 }
 
-/** Enforces that a sub-issue never becomes wider than its parent: same project, and same channel when parent has one. */
+/** Enforces that a sub-issue matches its parent's project and channel scope (including null). */
 export function assertParentScope(
   parent: Pick<IssueRow, "projectId" | "channelId">,
   child: { projectId: string | null; channelId: string | null },
 ): void {
-  if (child.projectId !== parent.projectId) {
+  if ((child.projectId ?? null) !== (parent.projectId ?? null)) {
     throw new HttpError(400, "issue.parent_scope", "A sub-issue must stay in the same project as its parent");
   }
-  if (parent.channelId !== null && child.channelId !== parent.channelId) {
+  if ((child.channelId ?? null) !== (parent.channelId ?? null)) {
     throw new HttpError(400, "issue.parent_scope", "A sub-issue must stay in the same channel as its parent");
   }
 }
@@ -1663,13 +1663,36 @@ export async function updateIssueTx(
     if (!allowed) throw forbidden("The agent or you aren't in this issue's scope");
   }
 
-  // Moving a delegated task into a private project strips the agent delegate and cancels open sessions (D4).
-  const clearedDelegateForPrivate =
-    projectChanged &&
-    targetProjectAccess !== null &&
-    !projectAllowsAgentDelegation(targetProjectAccess.project) &&
-    change.delegate === undefined &&
-    peopleOf(current).delegate !== null;
+  // Enforce D4 on delegate & open sessions (including @mention sessions) when moving to a restricted project.
+  const targetProject = targetProjectAccess?.project ?? null;
+  const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
+  const targetIsSector =
+    targetProject !== null && targetProject.visibility === "sector" && !targetForbidsAllAgents;
+  const existingDelegate = peopleOf(current).delegate;
+  let clearedDelegateForScope = false;
+  let allowedSessionAgentId: string | null | undefined;
+  if (projectChanged && targetForbidsAllAgents) {
+    clearedDelegateForScope = change.delegate === undefined && existingDelegate !== null;
+    allowedSessionAgentId = null;
+  } else if (projectChanged && targetIsSector) {
+    if (change.delegate !== undefined) {
+      allowedSessionAgentId = change.delegate?.id ?? null;
+    } else if (existingDelegate !== null) {
+      const ok = await canDelegateToAgent(
+        txDb,
+        { workspaceId: current.workspaceId, projectId: nextProjectId, channelId: current.channelId },
+        existingDelegate.id,
+      );
+      if (ok) {
+        allowedSessionAgentId = existingDelegate.id;
+      } else {
+        clearedDelegateForScope = true;
+        allowedSessionAgentId = null;
+      }
+    } else {
+      allowedSessionAgentId = null;
+    }
+  }
 
   const spot: Spot | undefined =
     after !== undefined
@@ -1688,12 +1711,12 @@ export async function updateIssueTx(
   const keeps =
     change.assignee !== undefined &&
     change.delegate === undefined &&
-    !clearedDelegateForPrivate &&
+    !clearedDelegateForScope &&
     current.delegate === null &&
     current.assignee?.type === "agent"
       ? { delegate: current.assignee }
       : {};
-  const clearPrivateDelegate = clearedDelegateForPrivate
+  const clearScopeDelegate = clearedDelegateForScope
     ? {
         delegate: null,
         delegationRev: current.delegationRev + 1,
@@ -1721,7 +1744,7 @@ export async function updateIssueTx(
       ...keeps,
       // Every write of the delegate (the same agent again too) is a new delegation: the session goes with it.
       ...(change.delegate !== undefined ? { delegationRev: current.delegationRev + 1 } : {}),
-      ...clearPrivateDelegate,
+      ...clearScopeDelegate,
       projectId: nextProjectId,
       columnId,
       boardPosition,
@@ -1733,7 +1756,7 @@ export async function updateIssueTx(
     .returning();
   if (!next) throw notFound("Issue not found");
 
-  if (clearedDelegateForPrivate) {
+  if (allowedSessionAgentId !== undefined) {
     await tx
       .update(issueSessions)
       .set({ state: "canceled", reason: "undelegated", updatedAt: at, endedAt: at })
@@ -1741,6 +1764,7 @@ export async function updateIssueTx(
         and(
           eq(issueSessions.issueId, current.id),
           inArray(issueSessions.state, ["pending", "active", "awaiting_input"]),
+          allowedSessionAgentId === null ? undefined : ne(issueSessions.agentId, allowedSessionAgentId),
         ),
       );
   }
@@ -1777,10 +1801,7 @@ export async function updateIssueTx(
   }
   const prevDelegate = peopleOf(current).delegate;
   const nextDelegate = peopleOf(next).delegate;
-  if (
-    (change.delegate !== undefined || clearedDelegateForPrivate) &&
-    !sameActor(nextDelegate, prevDelegate)
-  ) {
+  if ((change.delegate !== undefined || clearedDelegateForScope) && !sameActor(nextDelegate, prevDelegate)) {
     if (nextDelegate)
       record("delegated", "delegated the issue to an agent", {
         type: nextDelegate.type,

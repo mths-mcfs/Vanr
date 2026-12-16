@@ -201,9 +201,15 @@ describe("invalidation table", () => {
         ["listProjectMembers", { workspaceId: "w", projectId: "prj_1" }],
         ["listWorkTags", { workspaceId: "w" }],
         ["listIssues", { workspaceId: "w" }],
+        ["listIssueChecklists", { workspaceId: "w" }],
         ["getIssueBySeq", { workspaceId: "w" }],
       ]);
     }
+    expect(
+      keysForEvent({ type: "work_tag.list_updated", payload: {}, scope: { kind: "workspace" } }, "w").map(
+        (k) => [k.method, k.args],
+      ),
+    ).toEqual([["listWorkTags", { workspaceId: "w" }]]);
     const createdKeys = keysForEvent(
       { type: "issue.created", payload: { issueId: "iss_1", number: 1 }, scope: { kind: "workspace" } },
       "w",
@@ -222,6 +228,7 @@ describe("invalidation table", () => {
     expect(sectorKeys).toContain("listProjects");
     expect(sectorKeys).toContain("getProject");
     expect(sectorKeys).toContain("listWorkTags");
+    expect(sectorKeys).toContain("listIssueChecklists");
   });
 });
 

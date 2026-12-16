@@ -19,12 +19,12 @@ import { agentInWorkspace } from "./agents";
 import { canReadChannel, channelInWorkspace } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { fileBytes, fileFor, versionOf } from "./drive";
-import { HttpError, notFound } from "./http";
+import { forbidden, HttpError, notFound } from "./http";
 import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";
 import { requireCanTalk } from "./runners/plans";
 import { rowsOf } from "./search-index";
-import { canDelegateToAgent } from "./work-access";
+import { canDelegateToAgent, seesIssue } from "./work-access";
 
 const { messages, members, users, agents } = schema;
 
@@ -38,6 +38,37 @@ async function consultable(deps: AppDeps, me: WorkspaceMember, agentId: string) 
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
   return agent;
+}
+
+/**
+ * Enforces D4 on project tasks before an AI job (triage or criteria check) builds a prompt or calls the model:
+ * private projects never allow agents; sector projects allow only the agent currently delegated to the task.
+ */
+export async function requireIssueAiAgent(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  issue: IssueRow,
+  agentId: string,
+): Promise<void> {
+  await consultable(deps, me, agentId);
+  if (!issue.projectId) return;
+  const canDelegate = await canDelegateToAgent(
+    deps.db,
+    { workspaceId: issue.workspaceId, projectId: issue.projectId, channelId: issue.channelId },
+    agentId,
+    me.userId,
+  );
+  if (!canDelegate) {
+    throw forbidden("This agent cannot run AI actions on this project's task");
+  }
+  const canSee = await seesIssue(deps.db, issue, {
+    workspaceId: issue.workspaceId,
+    userId: me.userId,
+    agentId,
+  });
+  if (!canSee) {
+    throw forbidden("This agent is not allowed on this task under project access rules");
+  }
 }
 
 /** The answer's first JSON object (the model sometimes writes around it). */
@@ -312,7 +343,7 @@ export async function checkCriteria(
   agentId: string,
 ): Promise<Criterion[]> {
   // Checked even when no criterion has evidence (no model call): it signs the check.
-  await consultable(deps, me, agentId);
+  await requireIssueAiAgent(deps, me, issue, agentId);
   const at = deps.now().toISOString();
   const withEvidence = issue.criteria.filter((c) => (c.evidence ?? []).length > 0);
   const verdicts = new Map<string, { passes: boolean; reason: string }>();
@@ -421,6 +452,7 @@ export async function suggestTriage(
   issue: IssueRow,
   agentId: string,
 ): Promise<IssueTriage> {
+  await requireIssueAiAgent(deps, me, issue, agentId);
   const { db } = deps;
   const people = await db
     .select({ id: users.id, name: users.name })

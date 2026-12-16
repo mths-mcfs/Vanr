@@ -4,6 +4,7 @@
 // sees the issue).
 import type {
   ActorRef,
+  IssueActivity,
   IssueColumnInput,
   IssueColumnPatch,
   IssueCommentInput,
@@ -64,7 +65,12 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
-import { requireProjectAccess, requireTaskAccess, type TaskAction } from "../work-access";
+import {
+  projectAllowsAgentDelegation,
+  requireProjectAccess,
+  requireTaskAccess,
+  type TaskAction,
+} from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues, issueTimeline, issueBlocks, agents } = schema;
@@ -381,11 +387,13 @@ export function registerIssues(app: Hono<AppEnv>) {
     }
     if (!target) throw notFound("Column not found");
     const current = peopleOf(row).delegate;
-    // The column's trigger: entering a column with an agent delegates to it (unless the edit picked another).
+    const targetAllowsAgents = targetProject === null || projectAllowsAgentDelegation(targetProject.project);
+    // The column's trigger: entering another open column with an agent delegates to it (including stage-remapped
+    // columns on project move), unless the edit picked another delegate or the destination forbids agents (D4).
     const fromColumn =
       asked === undefined &&
-      input.columnId &&
-      input.columnId !== row.columnId &&
+      targetAllowsAgents &&
+      target.id !== row.columnId &&
       target.agentId &&
       !closedStage(target.stage)
         ? ({ type: "agent", id: target.agentId } as const)
@@ -408,6 +416,8 @@ export function registerIssues(app: Hono<AppEnv>) {
     const { assignee: _legacy, delegate: _asked, ...plain } = rest;
     const change: IssueChange = {
       ...plain,
+      // When a project move's remapped column triggered delegation, pin that columnId so the saved row matches.
+      ...(fromColumn && input.columnId === undefined ? { columnId: target.id } : {}),
       ...(assignee !== undefined ? { assignee } : {}),
       ...(delegate !== undefined ? { delegate } : {}),
       ...(rawDelegation !== undefined ? { delegation: cleanDelegation(rawDelegation) } : {}),
@@ -513,14 +523,15 @@ export function registerIssues(app: Hono<AppEnv>) {
 
   app.get(`${WORKSPACE}/issues/:issueId/activity`, async (c) => {
     const me = requireMember(c);
+    const deps = c.get("deps");
     const row = await issueOf(c, me);
-    const rows = await c
-      .get("deps")
-      .db.select()
+    const rows = await deps.db
+      .select()
       .from(issueTimeline)
       .where(eq(issueTimeline.issueId, row.id))
       .orderBy(asc(issueTimeline.seq));
-    return c.json({ activity: rows.map(toActivity) });
+    const activity = await redactBlockerActivity(deps.db, me, rows.map(toActivity));
+    return c.json({ activity });
   });
 
   app.get(`${WORKSPACE}/issues/:issueId/sessions`, async (c) => {
@@ -619,6 +630,79 @@ export function registerIssues(app: Hono<AppEnv>) {
     const { moveTo } = readQuery(c, z.object({ moveTo: id64 }));
     const cols = await deleteColumn(db, me.workspaceId, param(c, "issueColumnId"), moveTo);
     return columnsReply(c, me.workspaceId, cols);
+  });
+}
+
+/** Extracts a blocker issue number from `textVars.number` or legacy `#N` text so read-time ACL can revalidate it. */
+function blockerRefNumber(
+  act: IssueActivity,
+): { kind: "none" } | { kind: "invalid" } | { kind: "number"; value: number } {
+  if (act.textVars && Object.hasOwn(act.textVars, "number")) {
+    const raw = act.textVars.number;
+    const num =
+      typeof raw === "number"
+        ? raw
+        : typeof raw === "string" && issueSeq.test(raw)
+          ? Number(raw)
+          : Number.NaN;
+    if (Number.isSafeInteger(num) && num >= 1 && num <= ISSUE_SEQ_MAX) {
+      return { kind: "number", value: num };
+    }
+    return { kind: "invalid" };
+  }
+  const match = /#([1-9][0-9]*)\b/.exec(act.text);
+  if (match?.[1]) {
+    const num = Number(match[1]);
+    if (Number.isSafeInteger(num) && num >= 1 && num <= ISSUE_SEQ_MAX) {
+      return { kind: "number", value: num };
+    }
+    return { kind: "invalid" };
+  }
+  return act.text.includes("#") ? { kind: "invalid" } : { kind: "none" };
+}
+
+/**
+ * Revalidates blocker numbers in `blocked_by`/`unblocked_by` activity events against what `me` currently sees,
+ * in a single batched query, neutralizing any hidden or unverifiable reference (e.g. after moving a task out of
+ * a private project).
+ */
+async function redactBlockerActivity(
+  db: AppDeps["db"],
+  me: WorkspaceMember,
+  list: IssueActivity[],
+): Promise<IssueActivity[]> {
+  const refs = list.map((act) =>
+    act.event === "blocked_by" || act.event === "unblocked_by" ? blockerRefNumber(act) : null,
+  );
+  const numbers = [...new Set(refs.flatMap((r) => (r?.kind === "number" ? [r.value] : [])))];
+  const visible = new Set(
+    numbers.length > 0
+      ? (
+          await db
+            .select({ number: issues.number })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.workspaceId, me.workspaceId),
+                inArray(issues.number, numbers),
+                visibleIssuesSql(me),
+              ),
+            )
+        ).map((x) => x.number)
+      : [],
+  );
+  return list.map((act, i) => {
+    const ref = refs[i];
+    if (!ref || ref.kind === "none") return act;
+    if (ref.kind === "number" && visible.has(ref.value)) return act;
+    const said = act.event === "blocked_by" ? "marked as blocked by" : "no longer blocked by";
+    const restVars = act.textVars ? { ...act.textVars } : null;
+    if (restVars) delete restVars.number;
+    return {
+      ...act,
+      text: `${said} a private issue`,
+      textVars: restVars && Object.keys(restVars).length > 0 ? restVars : null,
+    };
   });
 }
 

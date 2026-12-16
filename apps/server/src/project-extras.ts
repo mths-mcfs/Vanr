@@ -499,6 +499,7 @@ export async function createWorkTag(
     throw err;
   }
   if (project) await publishProject(deps, me.workspaceId, project, "project.updated");
+  else deps.hub.toWorkspace(me.workspaceId, { type: "work_tag.list_updated" });
   return toWorkTag(created);
 }
 
@@ -527,4 +528,5 @@ export async function deleteWorkTag(deps: AppDeps, me: WorkspaceMember, tagId: s
       .where(and(eq(workTags.workspaceId, me.workspaceId), eq(workTags.id, existing.id)));
   });
   if (project) await publishProject(deps, me.workspaceId, project, "project.updated");
+  else deps.hub.toWorkspace(me.workspaceId, { type: "work_tag.list_updated" });
 }

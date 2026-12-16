@@ -1320,7 +1320,7 @@ async function resolveDebateIssueScope(
     await requireProjectAccess(db, me, projectId, "create_task");
   }
   const channelId = row.channelId ?? parent.channelId ?? undefined;
-  const keepParent = parent.channelId === null || (channelId ?? null) === parent.channelId;
+  const keepParent = (channelId ?? null) === (parent.channelId ?? null);
   return { parentId: keepParent ? parent.id : null, projectId, channelId };
 }
 

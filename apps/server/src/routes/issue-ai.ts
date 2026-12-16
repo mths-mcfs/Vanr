@@ -15,7 +15,7 @@ import { z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
 import { notFound, param, readJson } from "../http";
-import { checkCriteria, draftSpec, suggestTriage } from "../issue-ai";
+import { checkCriteria, draftSpec, requireIssueAiAgent, suggestTriage } from "../issue-ai";
 import { type IssueRow, logEvent, publishIssue, toIssue } from "../issues";
 import { requireTaskAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
@@ -138,6 +138,7 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await issueOf(c, me);
     const { agentId } = await readJson(c, agentBody);
+    await requireIssueAiAgent(deps, me, row, agentId);
     if (row.criteria.length === 0) return c.json(await toIssue(deps, me, row));
     const checked = await checkCriteria(deps, me, row, agentId);
     // Still allowed to read the issue after the model answered: otherwise nothing is saved or returned.

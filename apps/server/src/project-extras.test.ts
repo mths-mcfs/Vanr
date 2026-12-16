@@ -793,4 +793,461 @@ describe("Structured work tags CRUD + ACL + uniqueness", () => {
     expect((await api(ana, `/work-tags/${wsTag.id}`, { method: "DELETE" })).status).toBe(403);
     expect((await api(owner, `/work-tags/${wsTag.id}`, { method: "DELETE" })).status).toBe(204);
   });
+
+  test("S8: global work tag create and delete emit work_tag.list_updated to the workspace", async () => {
+    const events: { target: string; type: string }[] = [];
+    const off = server.deps.hub.onPublish((target, event) => {
+      if (event.type === "work_tag.list_updated") events.push({ target, type: event.type });
+    });
+    const createdRes = await api(ana, "/work-tags", jsonInit("POST", { name: "Global RT", color: "teal" }));
+    expect(createdRes.status).toBe(201);
+    const { tag } = await readJson<{ tag: WorkTag }>(createdRes);
+    const delRes = await api(owner, `/work-tags/${tag.id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(204);
+    off();
+    expect(events).toEqual([
+      { target: `workspace:${workspaceId}`, type: "work_tag.list_updated" },
+      { target: `workspace:${workspaceId}`, type: "work_tag.list_updated" },
+    ]);
+  });
+});
+
+describe("Round 1 review hardening (S2-S7)", () => {
+  test("S2: activity revalidates blocked_by and unblocked_by references after a task leaves a private project", async () => {
+    const taskA = await readJson<Issue>(
+      await api(ana, "/issues", jsonInit("POST", { title: "Priv A", projectId: privProj.project.id })),
+    );
+    const taskB = await readJson<Issue>(
+      await api(ana, "/issues", jsonInit("POST", { title: "Priv B", projectId: privProj.project.id })),
+    );
+    expect(
+      (await api(ana, `/issues/${taskA.id}/blocked-by`, jsonInit("POST", { issueId: taskB.id }))).status,
+    ).toBe(200);
+    expect((await api(ana, `/issues/${taskA.id}/blocked-by/${taskB.id}`, { method: "DELETE" })).status).toBe(
+      200,
+    );
+    // Re-add blocker and move only A out to workspace project.
+    expect(
+      (await api(ana, `/issues/${taskA.id}/blocked-by`, jsonInit("POST", { issueId: taskB.id }))).status,
+    ).toBe(200);
+    expect(
+      (await api(ana, `/issues/${taskA.id}`, jsonInit("PATCH", { projectId: wsProj.project.id }))).status,
+    ).toBe(200);
+
+    const biaIssue = await readJson<Issue>(await api(bia, `/issues/seq/${taskA.number}`));
+    expect(biaIssue.blockedBy).toEqual([]);
+    const biaAct = await readJson<{ activity: IssueActivity[] }>(
+      await api(bia, `/issues/${taskA.id}/activity`),
+    );
+    const biaBlockerEvents = biaAct.activity.filter(
+      (e) => e.event === "blocked_by" || e.event === "unblocked_by",
+    );
+    expect(biaBlockerEvents).toHaveLength(3);
+    for (const ev of biaBlockerEvents) {
+      expect(ev.text).not.toContain(`#${taskB.number}`);
+      expect(ev.textVars).toBeNull();
+      expect(ev.text).toBe(
+        ev.event === "blocked_by"
+          ? "marked as blocked by a private issue"
+          : "no longer blocked by a private issue",
+      );
+    }
+    // Ana still sees taskB and gets the real number.
+    const anaAct = await readJson<{ activity: IssueActivity[] }>(
+      await api(ana, `/issues/${taskA.id}/activity`),
+    );
+    const anaBlocked = anaAct.activity.find((e) => e.event === "blocked_by");
+    expect(anaBlocked?.text).toContain(`#${taskB.number}`);
+    expect(anaBlocked?.textVars).toEqual({ number: taskB.number });
+  });
+
+  test("S3: moving a task cancels active mention sessions incompatible with private and sector D4 scope", async () => {
+    const secProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        ana,
+        "/projects",
+        jsonInit("POST", { name: "Sector D4", sectorId: activeSectorId, visibility: "sector" }),
+      ),
+    );
+    const secondAgentId = newId("agt");
+    await server.deps.db.insert(schema.agents).values({
+      id: secondAgentId,
+      workspaceId,
+      name: "Second",
+      handle: "second",
+      role: "assistant",
+      instructions: "",
+      model: "claude-haiku-5-5",
+      ownerUserId: owner.user.id,
+      archivedAt: new Date("2026-01-01T00:00:00.000Z"),
+      appearance: { color: "teal", eyes: "round", adornment: "none" },
+    });
+
+    const at = server.deps.now();
+    // Case 1: active mention session with delegate === null moved into private project -> canceled.
+    const mentionOnly = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "Mention only", projectId: wsProj.project.id })),
+    );
+    await server.deps.db.insert(issueSessions).values({
+      id: newId("ises"),
+      workspaceId,
+      issueId: mentionOnly.id,
+      agentId,
+      state: "active",
+      trigger: "mention",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (await api(owner, `/issues/${mentionOnly.id}`, jsonInit("PATCH", { projectId: privProj.project.id })))
+        .status,
+    ).toBe(200);
+    const privSessions = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, mentionOnly.id));
+    expect(privSessions.map((s) => s.state)).toEqual(["canceled"]);
+
+    // Case 2: active mention session with delegate === null moved into sector project -> canceled.
+    const mentionForSector = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", { title: "Mention sector", projectId: wsProj.project.id }),
+      ),
+    );
+    await server.deps.db.insert(issueSessions).values({
+      id: newId("ises"),
+      workspaceId,
+      issueId: mentionForSector.id,
+      agentId,
+      state: "active",
+      trigger: "mention",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (
+        await api(
+          owner,
+          `/issues/${mentionForSector.id}`,
+          jsonInit("PATCH", { projectId: secProj.project.id }),
+        )
+      ).status,
+    ).toBe(200);
+    const secOnlyMention = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, mentionForSector.id));
+    expect(secOnlyMention.map((s) => s.state)).toEqual(["canceled"]);
+
+    // Case 3: delegated to agentId + mention session for secondAgentId moved into sector -> keeps agentId, cancels secondAgentId.
+    const mixedTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "Delegated plus mention",
+          projectId: wsProj.project.id,
+          delegate: { type: "agent", id: agentId },
+        }),
+      ),
+    );
+    const keptId = newId("ises");
+    const droppedId = newId("ises");
+    await server.deps.db.insert(issueSessions).values([
+      {
+        id: keptId,
+        workspaceId,
+        issueId: mixedTask.id,
+        agentId,
+        state: "active",
+        trigger: "assign",
+        requestedBy: owner.user.id,
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        id: droppedId,
+        workspaceId,
+        issueId: mixedTask.id,
+        agentId: secondAgentId,
+        state: "active",
+        trigger: "mention",
+        requestedBy: owner.user.id,
+        createdAt: at,
+        updatedAt: at,
+      },
+    ]);
+    expect(
+      (await api(owner, `/issues/${mixedTask.id}`, jsonInit("PATCH", { projectId: secProj.project.id })))
+        .status,
+    ).toBe(200);
+    const afterMixed = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, mixedTask.id));
+    expect(afterMixed.find((s) => s.id === keptId)?.state).toBe("active");
+    expect(afterMixed.find((s) => s.id === droppedId)?.state).toBe("canceled");
+  });
+
+  test("S4: restricting project visibility to private or sector enforces D4 on existing tasks and sessions", async () => {
+    const pPriv = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Will become private", visibility: "workspace" }),
+      ),
+    );
+    const task = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "Delegated before private",
+          projectId: pPriv.project.id,
+          delegate: { type: "agent", id: agentId },
+        }),
+      ),
+    );
+    const activeId = newId("ises");
+    const at = server.deps.now();
+    await server.deps.db.insert(issueSessions).values({
+      id: activeId,
+      workspaceId,
+      issueId: task.id,
+      agentId,
+      state: "active",
+      trigger: "assign",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (await api(owner, `/projects/${pPriv.project.id}`, jsonInit("PATCH", { visibility: "private" })))
+        .status,
+    ).toBe(200);
+    const reloaded = await readJson<Issue>(await api(owner, `/issues/seq/${task.number}`));
+    expect(reloaded.delegate).toBeNull();
+    const privSess = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, activeId));
+    expect(privSess[0]?.state).toBe("canceled");
+
+    // Workspace -> sector cancels non-delegated mention sessions.
+    const pSec = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Will become sector", sectorId: activeSectorId, visibility: "workspace" }),
+      ),
+    );
+    const secTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", { title: "Mention before sector", projectId: pSec.project.id }),
+      ),
+    );
+    const mentionId = newId("ises");
+    await server.deps.db.insert(issueSessions).values({
+      id: mentionId,
+      workspaceId,
+      issueId: secTask.id,
+      agentId,
+      state: "active",
+      trigger: "mention",
+      requestedBy: owner.user.id,
+      createdAt: at,
+      updatedAt: at,
+    });
+    expect(
+      (
+        await api(
+          owner,
+          `/projects/${pSec.project.id}`,
+          jsonInit("PATCH", { visibility: "sector", sectorId: activeSectorId }),
+        )
+      ).status,
+    ).toBe(200);
+    const secSess = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, mentionId));
+    expect(secSess[0]?.state).toBe("canceled");
+  });
+
+  test("S5: triage and criteria/check return 403 on private and non-delegated sector tasks without calling the model", async () => {
+    const privTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "Secret AI guard",
+          projectId: privProj.project.id,
+          criteria: ["Passes check"],
+        }),
+      ),
+    );
+    const critId = must(privTask.criteria[0], "criterion").id;
+    expect(
+      (
+        await api(
+          owner,
+          `/issues/${privTask.id}/criteria/${critId}/evidence`,
+          jsonInit("PUT", { evidence: [{ kind: "test", text: "ok" }] }),
+        )
+      ).status,
+    ).toBe(200);
+
+    const secProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Sector AI guard", sectorId: activeSectorId, visibility: "sector" }),
+      ),
+    );
+    const secTask = await readJson<Issue>(
+      await api(
+        owner,
+        "/issues",
+        jsonInit("POST", {
+          title: "Undelegated sector AI",
+          projectId: secProj.project.id,
+          criteria: ["Check me"],
+        }),
+      ),
+    );
+
+    let modelCalls = 0;
+    const origComplete = server.deps.runtime.complete;
+    server.deps.runtime.complete = async (input) => {
+      modelCalls += 1;
+      return origComplete(input);
+    };
+    try {
+      expect((await api(owner, `/issues/${privTask.id}/triage`, jsonInit("POST", { agentId }))).status).toBe(
+        403,
+      );
+      expect(
+        (await api(owner, `/issues/${privTask.id}/criteria/check`, jsonInit("POST", { agentId }))).status,
+      ).toBe(403);
+      expect((await api(owner, `/issues/${secTask.id}/triage`, jsonInit("POST", { agentId }))).status).toBe(
+        403,
+      );
+      expect(
+        (await api(owner, `/issues/${secTask.id}/criteria/check`, jsonInit("POST", { agentId }))).status,
+      ).toBe(403);
+    } finally {
+      server.deps.runtime.complete = origComplete;
+    }
+    expect(modelCalls).toBe(0);
+    const afterPriv = await readJson<Issue>(await api(owner, `/issues/seq/${privTask.number}`));
+    expect(afterPriv.triage).toBeNull();
+    expect(afterPriv.criteria[0]?.check).toBeUndefined();
+  });
+
+  test("S6: parent with channelId null rejects child with private channel on POST and PATCH, and debate conversion drops incompatible parent", async () => {
+    const openParent = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", { title: "No-channel parent", projectId: wsProj.project.id }),
+      ),
+    );
+    expect(openParent.channelId).toBeNull();
+
+    // POST with parentId + mismatched private channel -> 400 issue.parent_scope
+    const badCreate = await api(
+      ana,
+      "/issues",
+      jsonInit("POST", {
+        title: "Mismatched child",
+        parentId: openParent.id,
+        projectId: wsProj.project.id,
+        channelId: secretChannelId,
+      }),
+    );
+    expect(badCreate.status).toBe(400);
+    expect(await readJson(badCreate)).toMatchObject({ error: { code: "issue.parent_scope" } });
+
+    // PATCH reparenting a private-channel task under a channelId: null parent -> 400 issue.parent_scope
+    const chanTask = await readJson<Issue>(
+      await api(
+        ana,
+        "/issues",
+        jsonInit("POST", {
+          title: "Private channel task",
+          projectId: wsProj.project.id,
+          channelId: secretChannelId,
+        }),
+      ),
+    );
+    const badPatch = await api(ana, `/issues/${chanTask.id}`, jsonInit("PATCH", { parentId: openParent.id }));
+    expect(badPatch.status).toBe(400);
+    expect(await readJson(badPatch)).toMatchObject({ error: { code: "issue.parent_scope" } });
+
+    // Debate in secretChannel opened from openParent (channelId: null) converts keeping secretChannel & projectId without parentId
+    const debRes = await api(
+      ana,
+      "/debates",
+      jsonInit("POST", {
+        title: "Private debate on open task",
+        goal: "Plan next steps",
+        sourceIssueId: openParent.id,
+        channelId: secretChannelId,
+        agentIds: [agentId],
+      }),
+    );
+    expect(debRes.status).toBe(201);
+    const deb = await readJson<{ id: string }>(debRes);
+    const derivedRes = await api(
+      ana,
+      `/debates/${deb.id}/issues`,
+      jsonInit("POST", { items: [{ title: "Channel-scoped action", description: "" }] }),
+    );
+    expect(derivedRes.status).toBe(201);
+    const derivedList = await readJson<{ issues: { id: string; number: number }[] }>(derivedRes);
+    const derived = await readJson<Issue>(
+      await api(ana, `/issues/seq/${must(derivedList.issues[0], "derived").number}`),
+    );
+    expect(derived.channelId).toBe(secretChannelId);
+    expect(derived.projectId).toBe(wsProj.project.id);
+    expect(derived.parent).toBeNull();
+  });
+
+  test("S7: moving projectId without explicit columnId triggers the remapped status's column agent", async () => {
+    const destProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
+      await api(
+        owner,
+        "/projects",
+        jsonInit("POST", { name: "Auto-delegate dest", visibility: "workspace" }),
+      ),
+    );
+    const destTodo = statusOf(destProj.statuses, "todo");
+    expect(
+      (
+        await api(
+          owner,
+          `/projects/${destProj.project.id}/statuses/${destTodo.id}`,
+          jsonInit("PATCH", { agentId }),
+        )
+      ).status,
+    ).toBe(200);
+
+    const task = await readJson<Issue>(
+      await api(owner, "/issues", jsonInit("POST", { title: "Move to auto column" })),
+    );
+    const movedRes = await api(
+      owner,
+      `/issues/${task.id}`,
+      jsonInit("PATCH", { projectId: destProj.project.id }),
+    );
+    expect(movedRes.status).toBe(200);
+    const moved = await readJson<Issue>(movedRes);
+    expect(moved.columnId).toBe(destTodo.id);
+    expect(moved.delegate).toEqual({ type: "agent", id: agentId });
+    const sessions = await server.deps.db
+      .select()
+      .from(issueSessions)
+      .where(eq(issueSessions.issueId, task.id));
+    expect(sessions.some((s) => s.agentId === agentId && s.trigger === "column")).toBe(true);
+  });
 });

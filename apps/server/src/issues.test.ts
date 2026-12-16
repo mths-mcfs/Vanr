@@ -518,7 +518,7 @@ describe("what an issue points to", () => {
       body: "hi",
     });
     const base = { workspaceId, title: "Linked", author: person(ana) };
-    const before = await createIssue(server.deps, { ...base, title: "Before" });
+    const before = await createIssue(server.deps, { ...base, title: "Before", channelId: general });
     const cases: [Parameters<typeof createIssue>[1], string][] = [
       [{ ...base, channelId: awayGeneral }, "Channel not found"],
       [{ ...base, parentId: foreignIssue.id }, "Issue not found"],
