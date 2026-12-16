@@ -3,7 +3,15 @@
 // toolbar and views loaded on demand.
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueStage, Project, ProjectStatus, ProjectTone, ProjectViewType } from "@vanr/contract";
+import {
+  can,
+  type Issue,
+  type IssueStage,
+  type Project,
+  type ProjectStatus,
+  type ProjectTone,
+  type ProjectViewType,
+} from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -40,6 +48,7 @@ import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigati
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
 import { isArchived, toneOf } from "../../sectors/shared.ts";
 import {
   ISSUES_REFRESH_MS,
@@ -435,6 +444,16 @@ export function DefaultProjectHeaderActions({
   const { fresh: projectFresh, checking: projectChecking } = useContext(ProjectFreshnessContext);
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
+  const liveSession = useLiveSession();
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const sessionErrored =
+    liveSession.failed || (!liveSession.isLoading && !liveSession.isFetching && liveSession.me === null);
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const myLiveId = sessionLive ? (liveSession.me?.user.id ?? "") : "";
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
   const [dialog, setDialog] = useState<"settings" | "statuses" | null>(null);
   const [templateDialog, setTemplateDialog] = useState<
     "apply-task" | "save-project" | "apply-project" | null
@@ -455,18 +474,23 @@ export function DefaultProjectHeaderActions({
     { workspaceId, projectId: project.id },
     { enabled: needsPrivateMembers },
   );
-  const isProjectCreator = project.createdBy !== null && project.createdBy === myId;
+  const isProjectCreatorLive = sessionLive && project.createdBy !== null && project.createdBy === myLiveId;
   const needsSectorMembers =
-    !isAdmin && !isProjectCreator && project.visibility !== "private" && project.sectorId !== null;
+    sessionLive &&
+    !isAdminLive &&
+    !isProjectCreatorLive &&
+    project.visibility !== "private" &&
+    project.sectorId !== null;
   const sectorMembers = useApiQuery(
     "listSectorMembers",
     { workspaceId, sectorId: project.sectorId ?? "" },
     { enabled: needsSectorMembers },
   );
-  const isSectorLead =
+  const isSectorLeadLive =
+    sessionLive &&
     !sectorMembers.isError &&
     !sectorMembers.isFetching &&
-    (sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false);
+    (sectorMembers.data?.some((member) => member.userId === myLiveId && member.role === "lead") ?? false);
 
   const privateMembersFresh =
     !needsPrivateMembers ||
@@ -478,6 +502,10 @@ export function DefaultProjectHeaderActions({
     project.visibility === "private" && privateMembersFresh
       ? (members.data?.find((member) => member.userId === myId)?.role ?? null)
       : null;
+  const privateRoleLive =
+    sessionLive && project.visibility === "private" && privateMembersFresh
+      ? (members.data?.find((member) => member.userId === myLiveId)?.role ?? null)
+      : null;
 
   // For private projects, non-admins see management actions only when their explicit role is manager.
   // For workspace/sector projects, the Project contract does not expose a canManage flag (sector leads
@@ -485,22 +513,24 @@ export function DefaultProjectHeaderActions({
   const canManage =
     isAdmin || leavingPrivate || project.visibility !== "private" || privateRole === "manager";
 
-  // S1 & S2: live fail-closed template permissions requiring settled, error-free queries.
+  // S1 & S2: live fail-closed template permissions requiring settled, error-free session & queries.
   const canEditLive =
+    sessionLive &&
     projectFresh &&
-    (isAdmin ||
+    (isAdminLive ||
       leavingPrivate ||
       (project.visibility !== "private"
         ? true
-        : privateMembersFresh && (privateRole === "manager" || privateRole === "editor")));
+        : privateMembersFresh && (privateRoleLive === "manager" || privateRoleLive === "editor")));
   const canManageTemplatesLive =
+    sessionLive &&
     projectFresh &&
-    (isAdmin ||
+    (isAdminLive ||
       (project.visibility === "private"
-        ? privateMembersFresh && privateRole === "manager"
-        : isProjectCreator || isSectorLead));
+        ? privateMembersFresh && privateRoleLive === "manager"
+        : isProjectCreatorLive || isSectorLeadLive));
 
-  // S1 & S2: close save/apply-task dialogs automatically if source edit permission is lost or errored.
+  // S1 & S2: close save/apply-task dialogs automatically if session errors or source edit permission is lost.
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
@@ -509,15 +539,21 @@ export function DefaultProjectHeaderActions({
       return;
     }
     if (templateDialog !== "save-project" && templateDialog !== "apply-task") return;
-    if (privateMembersErrored || (!projectChecking && !privateMembersChecking && !canEditLive)) {
+    if (
+      sessionErrored ||
+      privateMembersErrored ||
+      (!liveSession.isFetching && !projectChecking && !privateMembersChecking && !canEditLive)
+    ) {
       setTemplateDialog(null);
     }
   }, [
     canEditLive,
+    liveSession.isFetching,
     privateMembersChecking,
     privateMembersErrored,
     project.id,
     projectChecking,
+    sessionErrored,
     templateDialog,
   ]);
 

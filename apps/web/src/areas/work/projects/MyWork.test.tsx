@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { prefixKey } from "@vanr/client/react";
 import { type App, chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 
 const HOME = "/workspace/workspace_birchwood";
@@ -880,5 +881,341 @@ describe("TemplatesDialog flows and D7 permissions", () => {
         within(overflowDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
       ).toBe(false),
     );
+  });
+
+  test("S1 (Round 2): live session + getIssueBySeq guards block save-project and save-task during revalidation or errors even for cached admin", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected issue #1");
+    issue.projectId = "prj_catalogue";
+    issue.columnId = "col_prj_catalogue_todo";
+
+    // Part A: cached admin on ProjectShell — getMe 500 closes Save project as template and hides menu entries.
+    const projectApp = await renderApp({
+      path: `${HOME}/projects/prj_catalogue`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(projectApp, "Save project as template");
+    const saveProjectDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    await waitFor(() =>
+      expect(
+        within(saveProjectDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
+
+    server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
+    await act(async () => {
+      await projectApp.runtime.queryClient.invalidateQueries({
+        queryKey: projectApp.runtime.session.options.queryKey,
+      });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+
+    // Templates menu hides write actions while getMe is errored even though admin was previously cached.
+    await projectApp.user.click(screen.getByRole("button", { name: "Templates" }));
+    expect(screen.queryByRole("menuitem", { name: "Save project as template" }) === null).toBe(true);
+    expect(screen.queryByRole("menuitem", { name: "New task from template" }) === null).toBe(true);
+    server.unforce("getMe");
+    projectApp.unmount();
+
+    // Part B: Issue.tsx — getIssueBySeq in-flight disables Save template; 403 over cached issue closes dialog and discards source.
+    const issueApp = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await issueApp.user.click(screen.getByRole("button", { name: "More" }));
+    await issueApp.user.click(await screen.findByRole("menuitem", { name: "Save as template" }));
+    const saveTaskDialog = await screen.findByRole("dialog", { name: "Save as template" });
+    await waitFor(() =>
+      expect(
+        within(saveTaskDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
+
+    const heldIssue = server.hold("getIssueBySeq");
+    const issueKey = prefixKey(issueApp.runtime.api.client, {
+      method: "getIssueBySeq",
+      args: { workspaceId: "workspace_birchwood", issueSeq: "1" },
+    });
+    void issueApp.runtime.queryClient.invalidateQueries({ queryKey: issueKey });
+    await waitFor(() =>
+      expect(
+        within(saveTaskDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+      ).toBe(true),
+    );
+
+    heldIssue.release();
+    await waitFor(() =>
+      expect(
+        within(saveTaskDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
+
+    // Returning 403 on getIssueBySeq discards the cached source issue and closes the dialog.
+    server.force("getIssueBySeq", { kind: "error", status: 403, code: "forbidden" }, 4);
+    await act(async () => {
+      await issueApp.runtime.queryClient.invalidateQueries({ queryKey: issueKey });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    expect(await screen.findByText("This issue isn't here")).toBeDefined();
+    server.unforce("getIssueBySeq");
+  });
+
+  test("S2 (Round 2): live session closes open inline editors and hides D7 controls for both global and project templates during getMe pending/500", async () => {
+    const server = newServer();
+    server.work.workTemplates.push(
+      {
+        id: "wtpl_global_project",
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        kind: "project",
+        name: "Global launch",
+        description: "Workspace-wide project template",
+        payload: { color: "cobalt", defaultView: "list" },
+        createdBy: "usr_ana",
+        createdAt: AT,
+        updatedAt: AT,
+      },
+      {
+        id: "wtpl_catalogue_project",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        kind: "project",
+        name: "Catalogue copy",
+        description: "Project-scoped template",
+        payload: { color: "moss", defaultView: "board" },
+        createdBy: "usr_ana",
+        createdAt: AT,
+        updatedAt: AT,
+      },
+    );
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(app, "New project from template");
+    const gallery = await screen.findByRole("dialog", { name: "Project templates" });
+
+    // Admin sees Edit/Delete on BOTH global and project templates and opens inline editor on global template.
+    await within(gallery).findByRole("button", { name: "Edit Global launch" });
+    await within(gallery).findByRole("button", { name: "Edit Catalogue copy" });
+    await app.user.click(within(gallery).getByRole("button", { name: "Edit Global launch" }));
+    expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
+
+    // Hold getMe in flight: inline editor closes and D7 Edit/Delete vanish for BOTH global & project templates.
+    const heldMe = server.hold("getMe");
+    void app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+    await waitFor(() => {
+      expect(within(gallery).queryByRole("textbox", { name: "Template name" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Edit Global launch" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Delete Global launch" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Edit Catalogue copy" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Delete Catalogue copy" }) === null).toBe(true);
+    });
+
+    heldMe.release();
+    await within(gallery).findByRole("button", { name: "Edit Global launch" });
+    await app.user.click(within(gallery).getByRole("button", { name: "Edit Global launch" }));
+    expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
+
+    // Force getMe 500: inline editor closes and D7 controls stay hidden for both global & project templates.
+    server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+    });
+    await waitFor(() => {
+      expect(within(gallery).queryByRole("textbox", { name: "Template name" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Edit Global launch" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Delete Global launch" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Edit Catalogue copy" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Delete Catalogue copy" }) === null).toBe(true);
+    });
+    server.unforce("getMe");
+  });
+
+  test("S4 (Round 2): blocks project template save on listIssues error and depth > 1 nested subtasks", async () => {
+    // Part A: listIssues 500 must NOT unlock Save template until the user explicitly unchecks including tasks.
+    const errServer = newServer();
+    errServer.force("listIssues", { kind: "error", status: 500, code: "internal" }, 12);
+    const errApp = await renderApp({
+      path: `${HOME}/projects/prj_catalogue`,
+      signedInAs: "usr_ana",
+      server: errServer,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(errApp, "Save project as template");
+    const errDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    expect(await within(errDialog).findByText("The project's tasks could not be loaded")).toBeDefined();
+    expect(within(errDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+
+    // Explicitly unchecking "Include current tasks" unlocks structure-only save.
+    await errApp.user.click(within(errDialog).getByRole("checkbox", { name: "Include current tasks" }));
+    await waitFor(() =>
+      expect(within(errDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+    errServer.unforce("listIssues");
+    errApp.unmount();
+
+    // Part B: depth > 1 nested subtasks (A -> B -> C) block saving with clear alert until explicitly unchecked.
+    const deepServer = newServer();
+    const seed = deepServer.work.issues[0];
+    if (seed === undefined) throw new Error("Expected seeded issue");
+    deepServer.work.issues.length = 0;
+    deepServer.work.issues.push(
+      {
+        ...seed,
+        id: "iss_deep_a",
+        number: 701,
+        title: "Root A",
+        projectId: "prj_catalogue",
+        columnId: "col_prj_catalogue_todo",
+        parent: null,
+        subIssues: [{ id: "iss_deep_b", number: 702, title: "Child B", status: "todo" }],
+        archivedAt: null,
+      },
+      {
+        ...seed,
+        id: "iss_deep_b",
+        number: 702,
+        title: "Child B",
+        projectId: "prj_catalogue",
+        columnId: "col_prj_catalogue_todo",
+        parent: { id: "iss_deep_a", number: 701, title: "Root A" },
+        subIssues: [{ id: "iss_deep_c", number: 703, title: "Grandchild C", status: "todo" }],
+        archivedAt: null,
+      },
+      {
+        ...seed,
+        id: "iss_deep_c",
+        number: 703,
+        title: "Grandchild C",
+        projectId: "prj_catalogue",
+        columnId: "col_prj_catalogue_todo",
+        parent: { id: "iss_deep_b", number: 702, title: "Child B" },
+        subIssues: [],
+        archivedAt: null,
+      },
+    );
+    deepServer.work.extras.parents.set("iss_deep_b", "iss_deep_a");
+    deepServer.work.extras.parents.set("iss_deep_c", "iss_deep_b");
+
+    const deepApp = await renderApp({
+      path: `${HOME}/projects/prj_catalogue`,
+      signedInAs: "usr_ana",
+      server: deepServer,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(deepApp, "Save project as template");
+    const deepDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    expect(await within(deepDialog).findByText(/nested subtasks deeper than one level/)).toBeDefined();
+    expect(within(deepDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    await deepApp.user.click(within(deepDialog).getByRole("checkbox", { name: /Include current tasks/ }));
+    await waitFor(() =>
+      expect(within(deepDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+  });
+
+  test("S4 (Round 2): blocks project template save when 2,000-record pagination scan is truncated", async () => {
+    const capServer = newServer();
+    const templateIssue = capServer.work.issues[0];
+    if (templateIssue === undefined) throw new Error("Expected seeded issue");
+    capServer.work.issues.length = 0;
+    for (let idx = 0; idx < 2_001; idx += 1) {
+      capServer.work.issues.push({
+        ...templateIssue,
+        id: `iss_cap_${idx}`,
+        number: 10_000 + idx,
+        title: `Cap task ${idx}`,
+        projectId: "prj_catalogue",
+        columnId: "col_prj_catalogue_todo",
+        boardPosition: idx,
+        parent: null,
+        subIssues: [],
+        archivedAt: null,
+      });
+    }
+
+    const capApp = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?q=nomatchxyz`,
+      signedInAs: "usr_ana",
+      server: capServer,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(capApp, "Save project as template");
+    const capDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    expect(await within(capDialog).findByText(/more than 2,?000 tasks/)).toBeDefined();
+    expect(within(capDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    await capApp.user.click(within(capDialog).getByRole("checkbox", { name: "Include current tasks" }));
+    await waitFor(() =>
+      expect(within(capDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+  }, 15_000);
+
+  test("S5 (Round 2): MyWork requires live session even for cached admin and invalidates getMe on 403 write denial", async () => {
+    const server = newServer();
+    seedMyWorkIssues(server, "usr_ana");
+
+    const app = await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "My Work" });
+
+    const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
+    const dueInput = screen.getByLabelText("Due date for #41 Pay press invoice");
+    const prioritySelect = screen.getByRole("combobox", { name: "Priority for #41 Pay press invoice" });
+    await waitFor(() => {
+      expect(completeBtn.hasAttribute("disabled")).toBe(false);
+      expect(dueInput.hasAttribute("disabled")).toBe(false);
+      expect(prioritySelect.hasAttribute("disabled")).toBe(false);
+    });
+
+    // Hold getMe in flight: cached admin MUST lose inline write controls while session is revalidating.
+    const heldMe = server.hold("getMe");
+    void app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+    await waitFor(() => {
+      expect(completeBtn.hasAttribute("disabled")).toBe(true);
+      expect(dueInput.hasAttribute("disabled")).toBe(true);
+      expect(prioritySelect.hasAttribute("disabled")).toBe(true);
+    });
+    heldMe.release();
+    await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+    // getMe 500 error also keeps inline write controls disabled for cached admin.
+    server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+    });
+    await waitFor(() => {
+      expect(completeBtn.hasAttribute("disabled")).toBe(true);
+      expect(dueInput.hasAttribute("disabled")).toBe(true);
+      expect(prioritySelect.hasAttribute("disabled")).toBe(true);
+    });
+
+    server.unforce("getMe");
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
+    });
+    await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
+
+    // Denied 403 write invalidates getMe (session query) alongside getMyWork and project permissions.
+    const getMeCallsBefore = server.calls.filter((call) => call.method === "getMe").length;
+    server.force("updateIssue", { kind: "error", status: 403, code: "forbidden" }, 1);
+    await app.user.click(completeBtn);
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "getMe").length).toBeGreaterThan(getMeCallsBefore);
+    });
   });
 });

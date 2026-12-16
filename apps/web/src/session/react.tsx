@@ -30,6 +30,33 @@ export function useSession(): {
 }
 
 /**
+ * Live session state for write/admin guards that must fail closed while `getMe` is revalidating or errored.
+ * Separate from `useSession()` so screens like sign-in/invitation flows do not re-render on `isFetching`.
+ */
+export function useLiveSession(): {
+  me: Me | null | undefined;
+  isLoading: boolean;
+  isFetching: boolean;
+  isSuccess: boolean;
+  failed: boolean;
+  error: unknown;
+  retry: () => void;
+} {
+  const { session } = useRuntime();
+  useVanrClient();
+  const query = useQuery(session.options);
+  return {
+    me: query.data,
+    isLoading: query.isPending,
+    isFetching: query.isFetching,
+    isSuccess: query.isSuccess,
+    failed: query.isError,
+    error: query.error,
+    retry: () => void query.refetch(),
+  };
+}
+
+/**
  * Finishes a sign-in: asks the server who is signed in now and drops what was cached for whoever
  * was here before. Returns the person, or null when the server still sees nobody.
  */

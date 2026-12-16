@@ -9,19 +9,20 @@
 // silently widens a selected project scope to global (`projectId: null`).
 import { useQuery } from "@tanstack/react-query";
 import { shouldRetry, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type {
-  Issue,
-  IssueChecklist,
-  Project,
-  ProjectStatus,
-  ProjectTone,
-  ProjectViewType,
-  ProjectVisibility,
-  WorkTemplate,
-  WorkTemplateChecklist,
-  WorkTemplatePayload,
-  WorkTemplateStatus,
-  WorkTemplateTask,
+import {
+  can,
+  type Issue,
+  type IssueChecklist,
+  type Project,
+  type ProjectStatus,
+  type ProjectTone,
+  type ProjectViewType,
+  type ProjectVisibility,
+  type WorkTemplate,
+  type WorkTemplateChecklist,
+  type WorkTemplatePayload,
+  type WorkTemplateStatus,
+  type WorkTemplateTask,
 } from "@vanr/contract";
 import {
   Button,
@@ -42,8 +43,9 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
 import { isArchived } from "../../sectors/shared.ts";
-import { STAGES, TITLE_MAX, useColumnName, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
+import { STAGES, TITLE_MAX, useColumnName, useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import {
   NO_SECTOR,
@@ -103,6 +105,19 @@ export type TemplatesDialogProps = {
 };
 
 type TemplateScope = "workspace" | "project";
+
+/** S1 & S2: live fail-closed session snapshot — never trusts cached admin during getMe revalidation or error. */
+function useLiveTemplateSession(workspaceId: string) {
+  const liveSession = useLiveSession();
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const myLiveId = sessionLive ? (liveSession.me?.user.id ?? "") : "";
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
+  return { sessionLive, myLiveId, isAdminLive };
+}
 
 function sanitizeLabels(labels: readonly string[]): string[] | undefined {
   const clean = labels
@@ -288,16 +303,19 @@ function SaveProjectTemplateDialog({
   const outcome = useOutcome();
   const columnName = useColumnName();
   const client = useVanrClient();
+  const { sessionLive } = useLiveTemplateSession(workspaceId);
   const formId = useId();
+  const effectiveCanEdit = canEditSource && sessionLive;
 
   // S4: fetch the full project task list independently of ProjectShell's ?q= / active filters,
-  // paginating cleanly across listIssues pages.
+  // paginating cleanly across listIssues pages and probing past PROJECT_ISSUES_MAX_SCAN to detect truncation.
   const projectIssuesQuery = useQuery({
     queryKey: ["workTemplateSourceIssues", workspaceId, project.id],
     queryFn: async ({ signal }) => {
       const collected: Issue[] = [];
       const seen = new Set<string>();
       let offset = 0;
+      let hitLimit = false;
       while (offset < PROJECT_ISSUES_MAX_SCAN) {
         const page = await client.api.listIssues(
           {
@@ -321,20 +339,51 @@ function SaveProjectTemplateDialog({
         }
         if (page.length < PROJECT_ISSUES_PAGE_SIZE || added === 0) break;
         offset += page.length;
+        if (offset >= PROJECT_ISSUES_MAX_SCAN) hitLimit = true;
       }
-      return collected;
+      let truncated = false;
+      if (hitLimit) {
+        const probe = await client.api.listIssues(
+          {
+            workspaceId,
+            query: {
+              projectId: project.id,
+              includeArchived: false,
+              limit: 1,
+              offset,
+            },
+          },
+          { signal },
+        );
+        truncated = probe.some((issue) => !seen.has(issue.id));
+      }
+      return { issues: collected, truncated };
     },
     retry: shouldRetry,
   });
 
-  const rootIssues = useMemo(
+  const allProjectIssues = useMemo(
     () =>
-      (projectIssuesQuery.data ?? []).filter(
-        (issue) =>
-          issue.projectId === project.id && issue.parent === null && (issue.archivedAt ?? null) === null,
+      (projectIssuesQuery.data?.issues ?? []).filter(
+        (issue) => issue.projectId === project.id && (issue.archivedAt ?? null) === null,
       ),
-    [project.id, projectIssuesQuery.data],
+    [project.id, projectIssuesQuery.data?.issues],
   );
+
+  const rootIssues = useMemo(
+    () => allProjectIssues.filter((issue) => issue.parent === null),
+    [allProjectIssues],
+  );
+
+  const hasIncompleteScan = projectIssuesQuery.data?.truncated === true;
+  const hasDeepSubtasks = useMemo(() => {
+    const byId = new Map(allProjectIssues.map((issue) => [issue.id, issue]));
+    return allProjectIssues.some(
+      (issue) =>
+        issue.parent !== null &&
+        (issue.subIssues.length > 0 || (byId.get(issue.parent.id)?.parent ?? null) !== null),
+    );
+  }, [allProjectIssues]);
 
   const rootCount = rootIssues.length;
   const subtaskCount = useMemo(
@@ -348,14 +397,25 @@ function SaveProjectTemplateDialog({
   );
   const tasksExceeded = rootCount > MAX_TEMPLATE_TASKS || totalIssuesCount > MAX_TEMPLATE_TOTAL_ISSUES;
   const tasksWithinLimits = !tasksExceeded && !subtasksExceeded;
+  const tasksRepresentable = tasksWithinLimits && !hasIncompleteScan && !hasDeepSubtasks;
 
+  const issuesPending = projectIssuesQuery.isPending || projectIssuesQuery.isFetching;
+  const issuesError = projectIssuesQuery.isError;
+  const issuesReady = projectIssuesQuery.isSuccess && !issuesPending && !issuesError;
+
+  // S4: never treat loading or failed listIssues as "no tasks" — only skip task verification when
+  // the user explicitly unchecks including tasks.
   const [includeTasksChoice, setIncludeTasksChoice] = useState<boolean | null>(null);
-  const includeTasks = includeTasksChoice ?? rootCount > 0;
+  const userOptedOut = includeTasksChoice === false;
+  const includeTasks = userOptedOut
+    ? false
+    : issuesReady
+      ? rootCount > 0 || hasIncompleteScan || hasDeepSubtasks
+      : true;
 
   // S3: load checklists for every included root task so project templates preserve checklists round-trip.
   const rootIssueIds = useMemo(() => rootIssues.map((issue) => issue.id), [rootIssues]);
-  const shouldLoadChecklists =
-    includeTasks && projectIssuesQuery.isSuccess && tasksWithinLimits && rootIssueIds.length > 0;
+  const shouldLoadChecklists = includeTasks && issuesReady && tasksRepresentable && rootIssueIds.length > 0;
 
   const projectChecklistsQuery = useQuery({
     queryKey: ["workTemplateSourceChecklists", workspaceId, project.id, rootIssueIds],
@@ -419,27 +479,20 @@ function SaveProjectTemplateDialog({
   const hasDuplicateStatuses = duplicateStatusKeys.size > 0;
   const statusesValid = statusDrafts.every((st) => st.name.trim() !== "") && !hasDuplicateStatuses;
 
-  const issuesPending = projectIssuesQuery.isPending || projectIssuesQuery.isFetching;
-  const issuesError = projectIssuesQuery.isError;
   const checklistsPending =
     shouldLoadChecklists && (projectChecklistsQuery.isPending || projectChecklistsQuery.isFetching);
   const checklistsError = shouldLoadChecklists && projectChecklistsQuery.isError;
   const includeTasksReady =
-    !includeTasks ||
-    (!issuesPending &&
-      !issuesError &&
-      tasksWithinLimits &&
-      !checklistsPending &&
-      !checklistsError &&
-      !checklistStats.exceeded);
+    userOptedOut ||
+    (issuesReady && tasksRepresentable && !checklistsPending && !checklistsError && !checklistStats.exceeded);
 
   const busy = create.isPending;
-  const ready = canEditSource && name.trim() !== "" && statusesValid && includeTasksReady && !busy;
+  const ready = effectiveCanEdit && name.trim() !== "" && statusesValid && includeTasksReady && !busy;
 
   const submit = () => {
     if (!ready) return;
     // S1: never widen a selected project scope to global (`projectId: null`).
-    if (scope === "project" && !canEditSource) return;
+    if (scope === "project" && !effectiveCanEdit) return;
     const targetProjectId = scope === "project" ? project.id : null;
 
     const trimmedName = name.trim();
@@ -548,15 +601,17 @@ function SaveProjectTemplateDialog({
                   className="project-form__select"
                   aria-label={t("templates.scope.label")}
                   value={scope}
-                  disabled={busy || !canEditSource}
+                  disabled={busy || !effectiveCanEdit}
                   onValueChange={(value) => {
-                    if (value === "workspace" || (value === "project" && canEditSource)) {
+                    if (value === "workspace" || (value === "project" && effectiveCanEdit)) {
                       setScope(value);
                     }
                   }}
                 >
                   <SelectItem value="workspace">{t("templates.scope.workspace")}</SelectItem>
-                  {canEditSource && <SelectItem value="project">{t("templates.scope.project")}</SelectItem>}
+                  {effectiveCanEdit && (
+                    <SelectItem value="project">{t("templates.scope.project")}</SelectItem>
+                  )}
                 </Select>
               }
             />
@@ -621,31 +676,61 @@ function SaveProjectTemplateDialog({
           )}
 
           {issuesPending ? (
-            <PartLoading />
+            <div className="templates-dialog__section">
+              <PartLoading />
+              <Checkbox
+                label={t("templates.field.includeTasksUnknown")}
+                checked={includeTasks}
+                disabled={busy}
+                onCheckedChange={(checked) => setIncludeTasksChoice(checked === true)}
+              />
+            </div>
           ) : issuesError ? (
-            <PartError
-              title={t("project.tasks.failed")}
-              error={projectIssuesQuery.error}
-              onRetry={() => void projectIssuesQuery.refetch()}
-            />
+            <div className="templates-dialog__section">
+              <PartError
+                title={t("project.tasks.failed")}
+                error={projectIssuesQuery.error}
+                onRetry={() => void projectIssuesQuery.refetch()}
+              />
+              <Checkbox
+                label={t("templates.field.includeTasksUnknown")}
+                checked={includeTasks}
+                disabled={busy}
+                onCheckedChange={(checked) => setIncludeTasksChoice(checked === true)}
+              />
+            </div>
           ) : (
-            rootCount > 0 && (
+            (rootCount > 0 || hasIncompleteScan || hasDeepSubtasks) && (
               <div className="templates-dialog__section">
                 <Checkbox
-                  label={t("templates.field.includeTasks", { count: rootCount })}
+                  label={
+                    hasIncompleteScan
+                      ? t("templates.field.includeTasksUnknown")
+                      : t("templates.field.includeTasks", { count: rootCount })
+                  }
                   checked={includeTasks}
                   disabled={busy}
                   onCheckedChange={(checked) => setIncludeTasksChoice(checked === true)}
                 />
-                {includeTasks && checklistsPending && <PartLoading />}
-                {includeTasks && checklistsError && (
+                {includeTasks && hasIncompleteScan && (
+                  <Callout tone="danger" role="alert">
+                    {t("templates.limits.scanTruncated", { limit: PROJECT_ISSUES_MAX_SCAN })}
+                  </Callout>
+                )}
+                {includeTasks && !hasIncompleteScan && hasDeepSubtasks && (
+                  <Callout tone="danger" role="alert">
+                    {t("templates.limits.deepSubtasks")}
+                  </Callout>
+                )}
+                {includeTasks && tasksRepresentable && checklistsPending && <PartLoading />}
+                {includeTasks && tasksRepresentable && checklistsError && (
                   <PartError
                     title={t("checklists.failed")}
                     error={projectChecklistsQuery.error}
                     onRetry={() => void projectChecklistsQuery.refetch()}
                   />
                 )}
-                {includeTasks && tasksWithinLimits && !checklistsPending && !checklistsError && (
+                {includeTasks && tasksRepresentable && !checklistsPending && !checklistsError && (
                   <p className="templates-dialog__meta">
                     {t("templates.field.includeTasksSummary", {
                       roots: rootCount,
@@ -654,7 +739,7 @@ function SaveProjectTemplateDialog({
                     })}
                   </p>
                 )}
-                {includeTasks && tasksExceeded && (
+                {includeTasks && !hasIncompleteScan && !hasDeepSubtasks && tasksExceeded && (
                   <Callout tone="danger" role="alert">
                     {t("templates.limits.tasksExceeded", {
                       roots: rootCount,
@@ -664,12 +749,16 @@ function SaveProjectTemplateDialog({
                     })}
                   </Callout>
                 )}
-                {includeTasks && !tasksExceeded && subtasksExceeded && (
-                  <Callout tone="danger" role="alert">
-                    {t("templates.limits.subtasksExceeded", { maxSubtasks: MAX_TEMPLATE_SUBTASKS })}
-                  </Callout>
-                )}
-                {includeTasks && tasksWithinLimits && checklistStats.exceeded && (
+                {includeTasks &&
+                  !hasIncompleteScan &&
+                  !hasDeepSubtasks &&
+                  !tasksExceeded &&
+                  subtasksExceeded && (
+                    <Callout tone="danger" role="alert">
+                      {t("templates.limits.subtasksExceeded", { maxSubtasks: MAX_TEMPLATE_SUBTASKS })}
+                    </Callout>
+                  )}
+                {includeTasks && tasksRepresentable && checklistStats.exceeded && (
                   <Callout tone="danger" role="alert">
                     {t("templates.limits.checklistsExceeded", {
                       maxChecklists: MAX_TEMPLATE_CHECKLISTS,
@@ -714,10 +803,12 @@ function SaveTaskTemplateDialog({
   const common = useMessages("common");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
+  const { sessionLive } = useLiveTemplateSession(workspaceId);
   const formId = useId();
+  const effectiveCanEdit = canEditSource && sessionLive;
 
   const checklistsQuery = useApiQuery("listIssueChecklists", { workspaceId, issueId: issue.id });
-  const canUseProjectScope = project !== null && canEditSource;
+  const canUseProjectScope = project !== null && effectiveCanEdit;
 
   const [name, setName] = useState(issue.title.slice(0, PROJECT_NAME_MAX));
   const [description, setDescription] = useState("");
@@ -742,9 +833,9 @@ function SaveTaskTemplateDialog({
     checklistStats.totalItems > MAX_TEMPLATE_CHECKLIST_ITEMS_TOTAL;
 
   const busy = create.isPending;
-  const scopeValid = scope === "workspace" || (project !== null && canEditSource);
+  const scopeValid = scope === "workspace" || (project !== null && effectiveCanEdit);
   const ready =
-    canEditSource &&
+    effectiveCanEdit &&
     scopeValid &&
     name.trim() !== "" &&
     taskTitle.trim() !== "" &&
@@ -756,7 +847,7 @@ function SaveTaskTemplateDialog({
   const submit = () => {
     if (!ready) return;
     // S1: never convert a selected project scope into global (`projectId: null`).
-    if (scope === "project" && (project === null || !canEditSource)) return;
+    if (scope === "project" && (project === null || !effectiveCanEdit)) return;
     const targetProjectId = scope === "project" && project !== null ? project.id : null;
 
     const trimmedName = name.trim();
@@ -1108,8 +1199,7 @@ function ApplyProjectTemplateDialog({
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const go = useGo();
-  const isAdmin = useConfigures(workspaceId);
-  const myId = useMyId();
+  const { sessionLive, myLiveId, isAdminLive } = useLiveTemplateSession(workspaceId);
   const formId = useId();
 
   const templatesQuery = useApiQuery("listWorkTemplates", {
@@ -1164,13 +1254,14 @@ function ApplyProjectTemplateDialog({
     !projectsQuery.isFetching &&
     projectsQuery.data !== undefined;
   const canManageTemplate = (tpl: WorkTemplate): boolean => {
-    if (tpl.projectId === null) return isAdmin;
-    if (isAdmin) return true;
+    if (!sessionLive) return false;
+    if (tpl.projectId === null) return isAdminLive;
+    if (isAdminLive) return true;
     if (currentProject !== null && tpl.projectId === currentProject.id) return canManageCurrentProject;
     if (!projectsFresh) return false;
     const ownerProject = projectsById.get(tpl.projectId);
     if (ownerProject === undefined) return false;
-    return ownerProject.visibility !== "private" && ownerProject.createdBy === myId;
+    return ownerProject.visibility !== "private" && ownerProject.createdBy === myLiveId;
   };
 
   const selectTemplate = (tpl: WorkTemplate) => {
@@ -1415,8 +1506,9 @@ function ApplyTaskTemplateDialog({
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const columnName = useColumnName();
-  const isAdmin = useConfigures(workspaceId);
+  const { sessionLive, isAdminLive } = useLiveTemplateSession(workspaceId);
   const formId = useId();
+  const effectiveCanEdit = canEditSource && sessionLive;
 
   const templatesQuery = useApiQuery("listWorkTemplates", {
     workspaceId,
@@ -1446,12 +1538,14 @@ function ApplyTaskTemplateDialog({
 
   const busy = apply.isPending || update.isPending || remove.isPending;
 
-  // S2: live D7 check derived from current session & live project management access.
-  const canManageTemplate = (tpl: WorkTemplate): boolean =>
-    tpl.projectId === null ? isAdmin : canManageProject;
+  // S2: live D7 check derived from settled, error-free session & live project management access.
+  const canManageTemplate = (tpl: WorkTemplate): boolean => {
+    if (!sessionLive) return false;
+    return tpl.projectId === null ? isAdminLive : isAdminLive || canManageProject;
+  };
 
   const selectTemplate = (tpl: WorkTemplate) => {
-    if (!canEditSource) return;
+    if (!effectiveCanEdit) return;
     setSelected(tpl);
     const taskDef = tpl.payload.task;
     setTitle((taskDef?.title ?? tpl.name).slice(0, TITLE_MAX));
@@ -1465,7 +1559,7 @@ function ApplyTaskTemplateDialog({
   };
 
   const submitApply = () => {
-    if (!canEditSource || selected === null || title.trim() === "" || busy) return;
+    if (!effectiveCanEdit || selected === null || title.trim() === "" || busy) return;
     const trimmedTitle = title.trim();
     apply.mutate(
       {
@@ -1514,7 +1608,7 @@ function ApplyTaskTemplateDialog({
                 variant="primary"
                 type="submit"
                 form={formId}
-                disabled={!canEditSource || title.trim() === "" || busy}
+                disabled={!effectiveCanEdit || title.trim() === "" || busy}
                 loading={apply.isPending}
               >
                 {t("templates.applyTask.submit")}
@@ -1553,7 +1647,7 @@ function ApplyTaskTemplateDialog({
                     template={tpl}
                     summary={summary}
                     canManage={canManageTemplate(tpl)}
-                    canUse={canEditSource}
+                    canUse={effectiveCanEdit}
                     busy={busy}
                     onUse={() => selectTemplate(tpl)}
                     onUpdate={async (patch) => {

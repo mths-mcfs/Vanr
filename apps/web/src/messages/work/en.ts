@@ -1448,4 +1448,9 @@ export default {
   "templates.limits.taskExceeded":
     "This task exceeds the template limit ({maxSubtasks} subtasks, {maxChecklists} checklists, {maxItems} items per checklist, {maxTotalItems} checklist items total).",
   "templates.field.includeTasksSummary": "{roots} tasks, {subtasks} subtasks, {checklists} checklists",
+  "templates.field.includeTasksUnknown": "Include current tasks",
+  "templates.limits.scanTruncated":
+    "This project has more than {limit} tasks, so its full task list could not be loaded into a template. Uncheck including tasks to save only the project structure.",
+  "templates.limits.deepSubtasks":
+    "This project contains nested subtasks deeper than one level, which templates cannot preserve without losing hierarchy. Uncheck including tasks to save only the project structure.",
 } as const satisfies Catalog;

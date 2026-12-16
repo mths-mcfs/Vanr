@@ -1456,4 +1456,9 @@ export default {
   "templates.limits.taskExceeded":
     "Esta tarefa passa do limite do template ({maxSubtasks} subtarefas, {maxChecklists} checklists, {maxItems} itens por checklist, {maxTotalItems} itens de checklist no total).",
   "templates.field.includeTasksSummary": "{roots} tarefas, {subtasks} subtarefas, {checklists} checklists",
+  "templates.field.includeTasksUnknown": "Incluir tarefas atuais",
+  "templates.limits.scanTruncated":
+    "Este projeto tem mais de {limit} tarefas, então não foi possível carregar todas no template. Desmarque a inclusão de tarefas para salvar apenas a estrutura do projeto.",
+  "templates.limits.deepSubtasks":
+    "Este projeto tem subtarefas aninhadas com mais de um nível, que os templates não preservam sem perder a hierarquia. Desmarque a inclusão de tarefas para salvar apenas a estrutura do projeto.",
 } satisfies TranslationOf<typeof en>;

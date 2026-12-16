@@ -6,7 +6,15 @@
 // activity log with the comment box. The same detail opens in the board/project side-peek.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
+import {
+  can,
+  type Issue,
+  type IssueActivity,
+  type IssueColumn,
+  type IssuePatch,
+  type IssuePriority,
+  type Sector,
+} from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -44,7 +52,7 @@ import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { useDraft } from "../../../session/react.tsx";
+import { useDraft, useLiveSession } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { TemplatesDialog } from "../projects/TemplatesDialog.tsx";
 import { RichText } from "../RichText.tsx";
@@ -118,8 +126,8 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
   );
   if (!valid) return <Missing workspaceId={workspaceId} />;
   if (issue.isPending) return <ScreenLoading />;
-  // A 404 on a later read (the issue went, or its channel was left) wins over what was read before.
-  if (issue.isError && isApiError(issue.error) && issue.error.status === 404)
+  // A 404/403 on a later read (the issue went, or access was revoked) wins over what was read before.
+  if (issue.isError && isApiError(issue.error) && (issue.error.status === 404 || issue.error.status === 403))
     return <Missing workspaceId={workspaceId} />;
   if (issue.isError && issue.data === undefined) {
     return (
@@ -133,7 +141,12 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
   }
   return (
     <Screen width="narrow" className="work-issue">
-      <IssueDetail workspaceId={workspaceId} issue={issue.data} />
+      <IssueDetail
+        workspaceId={workspaceId}
+        issue={issue.data}
+        sourceFetching={issue.isFetching}
+        sourceError={issue.isError ? issue.error : null}
+      />
     </Screen>
   );
 }
@@ -173,16 +186,29 @@ export function IssueDetail({
   columns: providedColumns,
   peek,
   onClose,
+  sourceFetching = false,
+  sourceError = null,
 }: {
   workspaceId: string;
   issue: Issue;
   columns?: readonly IssueColumn[];
   peek?: boolean;
   onClose?: () => void;
+  sourceFetching?: boolean;
+  sourceError?: unknown;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
   const actors = useActors(workspaceId);
+  const liveSession = useLiveSession();
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const sessionErrored =
+    liveSession.failed || (!liveSession.isLoading && !liveSession.isFetching && liveSession.me === null);
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
 
@@ -301,10 +327,26 @@ export function IssueDetail({
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(issue.description);
 
+  // S1: require live, settled session + source issue + project/member queries before allowing Save as template
+  // (cached admin role cannot unlock saving during getMe or getIssueBySeq revalidation or error).
   const permissionsChecking =
+    liveSession.isFetching ||
+    sourceFetching ||
     (projectId !== null && currentProjectQuery.isFetching) ||
-    (projectId !== null && currentProject?.visibility === "private" && !isAdmin && privateMembers.isFetching);
-  const canEditLive = canEdit && !permissionsChecking;
+    (projectId !== null &&
+      currentProject?.visibility === "private" &&
+      !isAdminLive &&
+      privateMembers.isFetching);
+  const canEditLive =
+    sessionLive &&
+    sourceError === null &&
+    !sourceFetching &&
+    canEdit &&
+    !permissionsChecking &&
+    (projectId === null ||
+      currentProject?.visibility !== "private" ||
+      isAdminLive ||
+      (!privateMembers.isPending && !privateMembers.isError && privateMembers.data !== undefined));
 
   useEffect(() => {
     if (!canEdit) {
@@ -313,13 +355,18 @@ export function IssueDetail({
     }
   }, [canEdit]);
 
-  // S1: close Save as template dialog if source edit permission is lost, errored, or source changes.
+  // S1: close Save as template dialog if session, source issue, or source edit permission is lost or errored.
   useEffect(() => {
     if (!savingTemplate) return;
-    if (permissionsError !== null || (!permissionsChecking && !canEdit)) {
+    if (
+      sessionErrored ||
+      sourceError !== null ||
+      permissionsError !== null ||
+      (!permissionsChecking && !canEditLive)
+    ) {
       setSavingTemplate(false);
     }
-  }, [canEdit, permissionsChecking, permissionsError, savingTemplate]);
+  }, [canEditLive, permissionsChecking, permissionsError, savingTemplate, sessionErrored, sourceError]);
 
   const prevTemplateSourceRef = useRef(`${issue.id}:${projectId ?? ""}`);
   useEffect(() => {

@@ -12,15 +12,24 @@ import {
   useApiQuery,
   useVanrClient,
 } from "@vanr/client/react";
-import type { Issue, IssuePatch, IssuePriority, MyWorkResponse, Project } from "@vanr/contract";
+import {
+  can,
+  type Issue,
+  type IssuePatch,
+  type IssuePriority,
+  type MyWorkResponse,
+  type Project,
+} from "@vanr/contract";
 import { Button, EmptyState, Group, Input, Screen, Select, SelectItem } from "@vanr/ui";
 import { Check } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { z } from "zod";
+import { useRuntime } from "../../../app/context.tsx";
 import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { ISSUES_REFRESH_MS, PRIORITIES, useConfigures, useMyId, useOutcome } from "../issues/shared.tsx";
+import { useLiveSession } from "../../../session/react.tsx";
+import { ISSUES_REFRESH_MS, PRIORITIES, useOutcome } from "../issues/shared.tsx";
 import { TaskPeek } from "./TaskPeek.tsx";
 
 const MY_WORK_BUCKETS = ["overdue", "today", "upcoming", "noDate"] as const;
@@ -101,10 +110,17 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
   const shell = useMessages("shell");
   const go = useGo();
   const client = useVanrClient();
+  const { session: sessionHandle } = useRuntime();
   const queryClient = useQueryClient();
   const outcome = useOutcome();
-  const isAdmin = useConfigures(workspaceId);
-  const myId = useMyId();
+  const liveSession = useLiveSession();
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const myId = sessionLive ? (liveSession.me?.user.id ?? "") : "";
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
   const address = useSearch(MyWorkSearch, EMPTY_SEARCH);
   const today = useLocalToday();
   useDocumentTitle(shell("route.myWork"));
@@ -126,9 +142,15 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
   );
 
   // S5: query membership for every distinct private project referenced by My Work tasks (D6-safe:
-  // never queries members on workspace/sector projects or for admins).
+  // never queries members on workspace/sector projects or for confirmed live admins).
   const privateProjectIds = useMemo(() => {
-    if (isAdmin || myWork.isError || myWork.data === undefined || projectsQuery.data === undefined) {
+    if (
+      !sessionLive ||
+      isAdminLive ||
+      myWork.isError ||
+      myWork.data === undefined ||
+      projectsQuery.data === undefined
+    ) {
       return [] as string[];
     }
     const ids = new Set<string>();
@@ -140,7 +162,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
       }
     }
     return [...ids].sort();
-  }, [isAdmin, myWork.data, myWork.isError, projectsById, projectsQuery.data]);
+  }, [isAdminLive, myWork.data, myWork.isError, projectsById, projectsQuery.data, sessionLive]);
 
   const privateMemberQueries = useQueries({
     queries: privateProjectIds.map((projectId) => ({
@@ -174,21 +196,23 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
 
   const canEditIssue = useCallback(
     (issue: Issue): boolean => {
+      if (!sessionLive) return false;
       const projectId = issue.projectId ?? null;
       if (projectId === null) return true;
-      if (isAdmin) return true;
+      if (isAdminLive) return true;
       if (!projectsFresh) return false;
       const project = projectsById.get(projectId);
       if (project === undefined) return false;
       if (project.visibility !== "private") return true;
       return privateWriteAccess.get(projectId) ?? false;
     },
-    [isAdmin, privateWriteAccess, projectsById, projectsFresh],
+    [isAdminLive, privateWriteAccess, projectsById, projectsFresh, sessionLive],
   );
 
-  // S5: after a denied write (403/404), revalidate rows and affected project permissions immediately.
+  // S5: after a denied write (403/404), revalidate session, rows, and affected project permissions immediately.
   const invalidateOnDenied = useCallback(
     (issue: Issue) => {
+      void queryClient.invalidateQueries({ queryKey: sessionHandle.options.queryKey });
       const prefixes = [
         prefixKey(client, { method: "getMyWork", args: { workspaceId } }),
         prefixKey(client, { method: "listProjects", args: { workspaceId } }),
@@ -218,7 +242,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
         void queryClient.invalidateQueries({ queryKey: key });
       }
     },
-    [client, queryClient, workspaceId],
+    [client, queryClient, sessionHandle.options.queryKey, workspaceId],
   );
 
   const updateIssue = useApiMutation("updateIssue", {
