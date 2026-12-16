@@ -82,19 +82,42 @@ export function blocksOf(text: string): Block[] {
 const INLINE =
   /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|_([^_\s][^_]*)_|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)/g;
 
-function inline(text: string, key: string): ReactNode[] {
+// Same boundary rules as `parseMentions` in `@vanr/engine/text`: skips emails like `a@b.com`.
+const MENTION = /(?<![\p{L}\p{N}_@.-])@([a-z0-9][a-z0-9_-]{1,31})(?![a-z0-9_-])/giu;
+
+function plainSegment(segment: string, key: string, highlightMentions: boolean): ReactNode[] {
+  if (!highlightMentions || !segment.includes("@")) return [segment];
+  const out: ReactNode[] = [];
+  let last = 0;
+  let n = 0;
+  for (const match of segment.matchAll(MENTION)) {
+    const at = match.index ?? 0;
+    if (at > last) out.push(segment.slice(last, at));
+    const whole = match[0] ?? "";
+    out.push(
+      <span key={`${key}.m${n++}`} className="work-mention">
+        {whole}
+      </span>,
+    );
+    last = at + whole.length;
+  }
+  if (last < segment.length) out.push(segment.slice(last));
+  return out;
+}
+
+function inline(text: string, key: string, highlightMentions: boolean): ReactNode[] {
   const out: ReactNode[] = [];
   let last = 0;
   let n = 0;
   for (const match of text.matchAll(INLINE)) {
     const at = match.index ?? 0;
-    if (at > last) out.push(text.slice(last, at));
+    if (at > last) out.push(...plainSegment(text.slice(last, at), `${key}.p${n}`, highlightMentions));
     const id = `${key}.${n++}`;
     const [whole, code, bold, star, under, label, address, bare] = match;
     if (code !== undefined) out.push(<code key={id}>{code}</code>);
-    else if (bold !== undefined) out.push(<strong key={id}>{inline(bold, id)}</strong>);
+    else if (bold !== undefined) out.push(<strong key={id}>{inline(bold, id, highlightMentions)}</strong>);
     else if (star !== undefined || under !== undefined)
-      out.push(<em key={id}>{inline(star ?? under ?? "", id)}</em>);
+      out.push(<em key={id}>{inline(star ?? under ?? "", id, highlightMentions)}</em>);
     else {
       const href = safeHref(address ?? bare ?? "");
       const shown = label ?? bare ?? whole;
@@ -110,23 +133,23 @@ function inline(text: string, key: string): ReactNode[] {
     }
     last = at + whole.length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(...plainSegment(text.slice(last), `${key}.t`, highlightMentions));
   return out;
 }
 
 /** A line break inside a paragraph stays a line break. */
-function lines(text: string, key: string): ReactNode[] {
+function lines(text: string, key: string, highlightMentions: boolean): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;
   for (const line of text.split("\n")) {
     if (at > 0) out.push(<br key={`${key}.br${at}`} />);
-    out.push(...inline(line, `${key}.${at}`));
+    out.push(...inline(line, `${key}.${at}`, highlightMentions));
     at += 1;
   }
   return out;
 }
 
-export function RichText({ text }: { text: string }) {
+export function RichText({ text, highlightMentions = false }: { text: string; highlightMentions?: boolean }) {
   return (
     <div className="work-rich">
       {blocksOf(text).map((block) => {
@@ -135,11 +158,11 @@ export function RichText({ text }: { text: string }) {
           case "heading":
             return (
               <p key={key} className="work-rich__heading">
-                {inline(block.text, key)}
+                {inline(block.text, key, highlightMentions)}
               </p>
             );
           case "quote":
-            return <blockquote key={key}>{lines(block.text, key)}</blockquote>;
+            return <blockquote key={key}>{lines(block.text, key, highlightMentions)}</blockquote>;
           case "code":
             return (
               <pre key={key}>
@@ -148,12 +171,12 @@ export function RichText({ text }: { text: string }) {
             );
           case "list": {
             const items = block.items.map((item) => (
-              <li key={`l${item.line}`}>{inline(item.text, `l${item.line}`)}</li>
+              <li key={`l${item.line}`}>{inline(item.text, `l${item.line}`, highlightMentions)}</li>
             ));
             return block.ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>;
           }
           default:
-            return <p key={key}>{lines(block.text, key)}</p>;
+            return <p key={key}>{lines(block.text, key, highlightMentions)}</p>;
         }
       })}
     </div>

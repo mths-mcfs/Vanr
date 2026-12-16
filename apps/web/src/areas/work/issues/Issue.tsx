@@ -6,7 +6,15 @@
 // activity log with the comment box. The same detail opens in the board/project side-peek.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
+import type {
+  Issue,
+  IssueActivity,
+  IssueColumn,
+  IssuePatch,
+  IssuePriority,
+  ProjectVisibility,
+  Sector,
+} from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -30,7 +38,7 @@ import {
 import {
   Archive,
   ArchiveRestore,
-  ArrowUp,
+  BookOpen,
   Check,
   CircleDot,
   MoreHorizontal,
@@ -43,14 +51,12 @@ import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { useDraft } from "../../../session/react.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { RichText } from "../RichText.tsx";
 import { FieldsDialog, IssueFields } from "./Fields.tsx";
 import { Relations } from "./Relations.tsx";
 import {
   type Actors,
-  COMMENT_MAX,
   DESCRIPTION_MAX,
   ISSUES_REFRESH_MS,
   NOBODY,
@@ -65,8 +71,11 @@ import {
   useMyId,
   useOutcome,
 } from "./shared.tsx";
+import { CommentAttachments, TaskAttachments } from "./TaskAttachments.tsx";
 import { TaskChecklists } from "./TaskChecklists.tsx";
+import { TaskCommentComposer } from "./TaskCommentComposer.tsx";
 import { type DelegationAiAccess, TaskDelegationDrawer } from "./TaskDelegationDrawer.tsx";
+import { TaskLinksPanel } from "./TaskLinksPanel.tsx";
 import { TaskTagsPicker } from "./TaskTagsPicker.tsx";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
@@ -344,6 +353,10 @@ export function IssueDetail({
     const updated = await update.mutateAsync({ workspaceId, issueId: issue.id, body: { labels } });
     outcome.done(t("issue.saved"));
     return updated;
+  };
+
+  const patchFilesAsync = async (fileIds: string[]): Promise<Issue> => {
+    return update.mutateAsync({ workspaceId, issueId: issue.id, body: { fileIds } });
   };
 
   const columnName = useColumnName();
@@ -755,6 +768,14 @@ export function IssueDetail({
         </Part>
         <TaskChecklists workspaceId={workspaceId} issue={issue} actors={actors} canEdit={canEdit} />
         <Relations workspaceId={workspaceId} issue={issue} columns={mutableColumns} canEdit={canEdit} />
+        <TaskAttachments
+          workspaceId={workspaceId}
+          issue={issue}
+          canEdit={canEdit}
+          busy={busy}
+          onPatchFiles={patchFilesAsync}
+        />
+        <TaskLinksPanel workspaceId={workspaceId} issue={issue} canEdit={canEdit} />
         <TaskDelegationDrawer
           workspaceId={workspaceId}
           issue={issue}
@@ -767,7 +788,14 @@ export function IssueDetail({
           canEdit={canEdit}
           onPatch={(body) => patch(body)}
         />
-        <Activity workspaceId={workspaceId} issue={issue} actors={actors} canComment={canComment} />
+        <Activity
+          workspaceId={workspaceId}
+          issue={issue}
+          projectVisibility={currentProject?.visibility ?? null}
+          actors={actors}
+          canEdit={canEdit}
+          canComment={canComment}
+        />
         {managing && (
           <FieldsDialog
             workspaceId={workspaceId}
@@ -863,43 +891,27 @@ function IssueDates({
 function Activity({
   workspaceId,
   issue,
+  projectVisibility,
   actors,
+  canEdit,
   canComment,
 }: {
   workspaceId: string;
   issue: Issue;
+  projectVisibility: ProjectVisibility | null;
   actors: Actors;
+  canEdit: boolean;
   canComment: boolean;
 }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
-  const outcome = useOutcome();
   const me = useMyId();
   const activity = useApiQuery(
     "getIssueActivity",
     { workspaceId, issueId: issue.id },
     { refetchInterval: ISSUES_REFRESH_MS },
   );
-  const [text, setText, discard] = useDraft(`work.issue-comment.${issue.id}`);
-  const comment = useApiMutation("createIssueComment", {
-    invalidates: () => [{ method: "getIssueActivity", args: { workspaceId, issueId: issue.id } }],
-    onError: (error) => outcome.failed(error),
-  });
   const line = useActivityLine(actors);
-  const send = () => {
-    const body = text.trim();
-    if (!canComment || body === "" || comment.isPending) return;
-    comment.mutate(
-      { workspaceId, issueId: issue.id, body: { text: body } },
-      {
-        onSuccess: () => {
-          setText("");
-          discard();
-          outcome.done(t("issue.commented"));
-        },
-      },
-    );
-  };
 
   return (
     <Part label={t("issue.activity")}>
@@ -930,8 +942,45 @@ function Activity({
                   <time dateTime={entry.createdAt}>{ago(entry.createdAt)}</time>
                 </p>
                 <div className="work-log__text">
-                  <RichText text={entry.text} />
+                  <RichText text={entry.text} highlightMentions />
                 </div>
+                {entry.pageRefs !== undefined && entry.pageRefs.length > 0 && (
+                  <ul className="work-page-refs" aria-label={t("composer.commentPageRefs")}>
+                    {entry.pageRefs.map((ref) => {
+                      const slug = ref.slug?.trim();
+                      return (
+                        <li key={ref.pageId}>
+                          {slug ? (
+                            <AppLink
+                              className="work-page-ref"
+                              route="wikiPage"
+                              params={{ workspaceId, pageId: slug }}
+                            >
+                              <BookOpen size={12} aria-hidden="true" />
+                              <span>{ref.title}</span>
+                            </AppLink>
+                          ) : (
+                            <span className="work-page-ref is-disabled">
+                              <BookOpen size={12} aria-hidden="true" />
+                              <span>{ref.title}</span>
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {entry.attachments.length > 0 && (
+                  <CommentAttachments
+                    workspaceId={workspaceId}
+                    issueId={issue.id}
+                    activityId={entry.id}
+                    fileIds={entry.attachments}
+                    canUnlink={
+                      canComment && ((entry.author.type === "person" && entry.author.id === me) || canEdit)
+                    }
+                  />
+                )}
               </li>
             ) : (
               <li key={entry.id} className="work-log__event">
@@ -943,35 +992,13 @@ function Activity({
           )}
         </ol>
       )}
-      <form
-        className="work-composer"
-        onSubmit={(event) => {
-          event.preventDefault();
-          send();
-        }}
-      >
-        <Textarea
-          className="work-composer__field"
-          rows={2}
-          aria-label={t("issue.comment")}
-          value={text}
-          maxLength={COMMENT_MAX}
-          placeholder={t("issue.commentPlaceholder")}
-          // What is typed while it goes out would be emptied with what went out.
-          disabled={!canComment || comment.isPending}
-          onChange={(event) => setText(event.target.value)}
-        />
-        <Button
-          className="work-composer__send"
-          variant="primary"
-          size="sm"
-          type="submit"
-          icon={<ArrowUp size={16} />}
-          aria-label={t("issue.commentSend")}
-          disabled={!canComment || text.trim() === ""}
-          loading={comment.isPending}
-        />
-      </form>
+      <TaskCommentComposer
+        workspaceId={workspaceId}
+        issue={issue}
+        projectVisibility={projectVisibility}
+        actors={actors}
+        canComment={canComment}
+      />
     </Part>
   );
 }

@@ -8,6 +8,7 @@
 import type * as T from "@vanr/contract";
 import { nextRuns, occurrences } from "@vanr/engine/recurrence";
 import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
+import { parseMentions } from "@vanr/engine/text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
@@ -2689,6 +2690,23 @@ export class FakeWork {
           textVars: null,
         };
         this.activity.push(entry);
+        const targetProject =
+          issue.projectId != null
+            ? this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === issue.projectId)
+            : undefined;
+        const allowsAgents = targetProject === undefined || this.projectAllowsAgent(targetProject);
+        // Mirror routes/issues.ts: only `@agent` handles in plain `said` start a session; `pageRefs` never do.
+        if (allowsAgents) {
+          const handles = parseMentions(said);
+          if (handles.length > 0) {
+            const visibleAgents = this.host.agents(scope.workspaceId, scope.user.id);
+            for (const agent of visibleAgents) {
+              if (agent.archivedAt !== null || !agent.reachable) continue;
+              if (!handles.includes(agent.handle.toLowerCase())) continue;
+              extras.start(this.kit, scope, issue, agent.id, "mention", issue.delegation);
+            }
+          }
+        }
         this.emitIssueUpdated(issue);
         return reply(201, this.hydrateActivity(scope, entry));
       }),

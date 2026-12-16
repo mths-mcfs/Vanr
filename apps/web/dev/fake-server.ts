@@ -385,7 +385,7 @@ export class FakeServer {
         (p) =>
           p.workspaceId === scope.workspaceId &&
           p.deletedAt === null &&
-          (p.id === pageIdOrSlug || p.slug === pageIdOrSlug),
+          ((p.id ?? `pg_${p.slug}`) === pageIdOrSlug || p.slug === pageIdOrSlug),
       );
       if (!page) return null;
       if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
@@ -395,7 +395,7 @@ export class FakeServer {
       ) {
         return null;
       }
-      return { pageId: page.id ?? page.slug, slug: page.slug, title: page.title };
+      return { pageId: page.id ?? `pg_${page.slug}`, slug: page.slug, title: page.title };
     };
     const canReadBase = (
       scope: { workspaceId: string; user: T.User; role: T.Role },

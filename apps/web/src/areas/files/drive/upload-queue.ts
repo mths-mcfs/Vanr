@@ -32,8 +32,10 @@ export const isLive = (item: UploadItem) =>
  * The browser's key for a file and where it goes: the same file picked again after a reload for the
  * same place (and over the same version) has the same key; anything else is another upload.
  */
-export const fileKey = (workspaceId: string, file: File, target: UploadTarget = {}) =>
-  `${workspaceId}:${target.fileId ?? target.channelId ?? "new"}:${target.parentVersion ?? target.threadId ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
+export const fileKey = (workspaceId: string, file: File, target: UploadTarget = {}) => {
+  const project = target.projectId ? `:project=${target.projectId}` : "";
+  return `${workspaceId}:${target.fileId ?? target.channelId ?? "new"}${project}:${target.parentVersion ?? target.threadId ?? ""}:${file.name}:${file.size}:${file.lastModified}`;
+};
 
 const Saved = z.record(z.string(), z.string());
 
@@ -84,6 +86,8 @@ export type UploadTarget = {
   /** A new file of this conversation (a message's attachment) instead of the workspace's. */
   channelId?: string;
   threadId?: string;
+  /** A new file scoped to this project so it inherits project ACL in Drive. */
+  projectId?: string | null;
 };
 
 export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, item: UploadItem) => void) {
@@ -138,6 +142,7 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
           // A finished session is kept too: completing it again gives back the file it made.
           if (resume !== undefined && resume.offset > item.file.size) resume = undefined;
         }
+        const { projectId, ...restTarget } = target;
         const detail = await uploadInParts(
           client.api,
           workspaceId,
@@ -145,7 +150,8 @@ export function useUploadQueue(workspaceId: string, onDone: (file: FileDetail, i
           {
             fileName: item.file.name,
             ...(item.file.type !== "" && { contentType: item.file.type }),
-            ...target,
+            ...restTarget,
+            ...(projectId != null && projectId !== "" && { projectId }),
           },
           {
             ...(resume !== undefined && { resume }),
