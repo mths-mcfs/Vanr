@@ -4,12 +4,23 @@
 import { hashKey, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
-import type { Issue, IssueFilter, Project, ProjectStatus, ProjectViewType } from "@vanr/contract";
+import {
+  can,
+  type Issue,
+  type IssueFilter,
+  type Project,
+  type ProjectStatus,
+  type ProjectViewType,
+} from "@vanr/contract";
 import {
   Button,
   Group,
   Icon,
   IdentityRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
   Row,
   Screen,
   SectorBadge,
@@ -18,7 +29,7 @@ import {
   TabsTrigger,
   Tile,
 } from "@vanr/ui";
-import { FolderKanban, Lock, Settings, SlidersHorizontal } from "lucide-react";
+import { FolderKanban, LayoutTemplate, Lock, Settings, SlidersHorizontal } from "lucide-react";
 import {
   type ComponentType,
   createContext,
@@ -53,6 +64,7 @@ import { ProjectToolbar } from "./ProjectToolbar.tsx";
 import { StatusManagerDialog } from "./StatusManagerDialog.tsx";
 import type { AssignablePerson } from "./TaskInlineCells.tsx";
 import { TaskPeek } from "./TaskPeek.tsx";
+import { TemplatesDialog, type TemplatesDialogMode } from "./TemplatesDialog.tsx";
 
 export const PROJECT_VIEWS = [
   "list",
@@ -148,6 +160,10 @@ export type ProjectShellSlots = {
 };
 
 export const ProjectShellContext = createContext<ProjectViewProps | null>(null);
+const ProjectFreshnessContext = createContext<{ fresh: boolean; checking: boolean }>({
+  fresh: true,
+  checking: false,
+});
 
 export function useProjectShell(): ProjectViewProps {
   const value = useContext(ProjectShellContext);
@@ -428,6 +444,10 @@ export function ProjectShell({
     () => [...(project.data?.statuses ?? [])].sort((a, b) => a.position - b.position),
     [project.data?.statuses],
   );
+  const freshness = useMemo(
+    () => ({ fresh: !project.isError && !project.isFetching, checking: project.isFetching }),
+    [project.isError, project.isFetching],
+  );
 
   const meReady =
     session.me !== null &&
@@ -597,116 +617,118 @@ export function ProjectShell({
 
   return (
     <ProjectShellContext.Provider value={viewProps}>
-      <Screen
-        width={
-          activeView === "board" || activeView === "timeline"
-            ? "full"
-            : activeView === "list"
-              ? peeking
-                ? "full"
-                : "wide"
-              : peeking
-                ? "wide"
-                : "default"
-        }
-        className="project-screen"
-      >
-        <Group className="project-head">
-          <IdentityRow
-            tile={<Tile tone={data.color} icon={FolderKanban} />}
-            name={data.name}
-            nameAs="h1"
-            {...(data.description !== null &&
-              data.description.trim() !== "" && { description: data.description })}
-            trailing={
-              <HeaderActions
-                workspaceId={workspaceId}
-                project={data}
-                leavingPrivate={leavingPrivate}
-                onLeavingPrivateChange={setLeavingPrivate}
-                writeLocked={
-                  !ready ||
-                  !meReady ||
-                  !projectFresh ||
-                  (data.visibility === "private" && (leavingPrivate || !privateMembersFresh))
-                }
-              />
-            }
-          />
-          <div className="project-head__meta">
-            {sector !== null && (
-              <AppLink
-                className="project-head__sector"
-                route="sector"
-                params={{ workspaceId, sectorId: sector.id }}
-              >
-                <SectorBadge name={sector.name} tone={toneOf(sector.id)} />
-              </AppLink>
-            )}
-            <span className="project-head__badge">
-              {data.visibility === "private" && <Lock size={12} aria-hidden="true" />}
-              {t(`project.visibility.${data.visibility}`)}
-            </span>
-            {data.archivedAt !== null && (
-              <span className="project-head__badge project-head__badge--archived">
-                {t("project.archived")}
+      <ProjectFreshnessContext.Provider value={freshness}>
+        <Screen
+          width={
+            activeView === "board" || activeView === "timeline"
+              ? "full"
+              : activeView === "list"
+                ? peeking
+                  ? "full"
+                  : "wide"
+                : peeking
+                  ? "wide"
+                  : "default"
+          }
+          className="project-screen"
+        >
+          <Group className="project-head">
+            <IdentityRow
+              tile={<Tile tone={data.color} icon={FolderKanban} />}
+              name={data.name}
+              nameAs="h1"
+              {...(data.description !== null &&
+                data.description.trim() !== "" && { description: data.description })}
+              trailing={
+                <HeaderActions
+                  workspaceId={workspaceId}
+                  project={data}
+                  leavingPrivate={leavingPrivate}
+                  onLeavingPrivateChange={setLeavingPrivate}
+                  writeLocked={
+                    !ready ||
+                    !meReady ||
+                    !projectFresh ||
+                    (data.visibility === "private" && (leavingPrivate || !privateMembersFresh))
+                  }
+                />
+              }
+            />
+            <div className="project-head__meta">
+              {sector !== null && (
+                <AppLink
+                  className="project-head__sector"
+                  route="sector"
+                  params={{ workspaceId, sectorId: sector.id }}
+                >
+                  <SectorBadge name={sector.name} tone={toneOf(sector.id)} />
+                </AppLink>
+              )}
+              <span className="project-head__badge">
+                {data.visibility === "private" && <Lock size={12} aria-hidden="true" />}
+                {t(`project.visibility.${data.visibility}`)}
               </span>
-            )}
-            <span className="project-head__count">{t("project.openCount", { count: openCount })}</span>
-          </div>
-        </Group>
+              {data.archivedAt !== null && (
+                <span className="project-head__badge project-head__badge--archived">
+                  {t("project.archived")}
+                </span>
+              )}
+              <span className="project-head__count">{t("project.openCount", { count: openCount })}</span>
+            </div>
+          </Group>
 
-        {mountedViews.length > 0 && (
-          <div className="project-bar">
-            <Tabs
-              value={activeView}
-              onValueChange={(next) => {
-                const view = PROJECT_VIEWS.find((each) => each === next);
-                if (view !== undefined) updateState({ view });
-              }}
-            >
-              <TabsList aria-label={t("project.views.label")}>
-                {mountedViews.map((entry) => (
-                  <TabsTrigger key={entry.id} value={entry.id}>
-                    {t(`project.view.${entry.id}`)}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
-          </div>
-        )}
+          {mountedViews.length > 0 && (
+            <div className="project-bar">
+              <Tabs
+                value={activeView}
+                onValueChange={(next) => {
+                  const view = PROJECT_VIEWS.find((each) => each === next);
+                  if (view !== undefined) updateState({ view });
+                }}
+              >
+                <TabsList aria-label={t("project.views.label")}>
+                  {mountedViews.map((entry) => (
+                    <TabsTrigger key={entry.id} value={entry.id}>
+                      {t(`project.view.${entry.id}`)}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+            </div>
+          )}
 
-        {transientProjectError !== null && (
-          <PartError
-            title={t("project.failed")}
-            error={transientProjectError}
-            onRetry={() => void project.refetch()}
-          />
-        )}
-
-        <Toolbar {...viewProps} />
-
-        <div className={peeking ? "work-split is-peeking" : "work-split"}>
-          <div className="work-split__main">
-            <Suspense fallback={<PartLoading />}>
-              {ActiveView !== undefined && <ActiveView {...viewProps} />}
-            </Suspense>
-          </div>
-          {state.task !== undefined && (
-            <TaskPeek
-              workspaceId={workspaceId}
-              issueSeq={state.task}
-              columns={statuses}
-              onClose={closeTask}
+          {transientProjectError !== null && (
+            <PartError
+              title={t("project.failed")}
+              error={transientProjectError}
+              onRetry={() => void project.refetch()}
             />
           )}
-        </div>
-      </Screen>
+
+          <Toolbar {...viewProps} />
+
+          <div className={peeking ? "work-split is-peeking" : "work-split"}>
+            <div className="work-split__main">
+              <Suspense fallback={<PartLoading />}>
+                {ActiveView !== undefined && <ActiveView {...viewProps} />}
+              </Suspense>
+            </div>
+            {state.task !== undefined && (
+              <TaskPeek
+                workspaceId={workspaceId}
+                issueSeq={state.task}
+                columns={statuses}
+                onClose={closeTask}
+              />
+            )}
+          </div>
+        </Screen>
+      </ProjectFreshnessContext.Provider>
     </ProjectShellContext.Provider>
   );
 }
 
-/** Default header actions for managing a project's statuses and settings (D3). */
+/** Default header actions for managing a project's statuses, settings (D3), and templates (D7). */
 export function DefaultProjectHeaderActions({
   workspaceId,
   project,
@@ -721,10 +743,26 @@ export function DefaultProjectHeaderActions({
   writeLocked?: boolean;
 }) {
   const t = useMessages("work");
+  const shellContext = useContext(ProjectShellContext);
+  const { fresh: projectFresh, checking: projectChecking } = useContext(ProjectFreshnessContext);
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
+  const liveSession = useLiveSession();
+  const sessionLive =
+    liveSession.isSuccess && !liveSession.failed && !liveSession.isFetching && liveSession.me != null;
+  const sessionErrored =
+    liveSession.failed || (!liveSession.isLoading && !liveSession.isFetching && liveSession.me === null);
+  const liveRole = sessionLive
+    ? (liveSession.me?.workspaces.find((workspace) => workspace.id === workspaceId)?.role ?? null)
+    : null;
+  const myLiveId = sessionLive ? (liveSession.me?.user.id ?? "") : "";
+  const isAdminLive = sessionLive && liveRole !== null && can(liveRole, "configure");
   const [dialog, setDialog] = useState<"settings" | "statuses" | null>(null);
+  const [templateDialog, setTemplateDialog] = useState<
+    "apply-task" | "save-project" | "apply-project" | null
+  >(null);
   const [localLeavingPrivate, setLocalLeavingPrivate] = useState(false);
+  const templatesTrigger = useRef<HTMLButtonElement>(null);
   const statusesTrigger = useRef<HTMLButtonElement>(null);
   const settingsTrigger = useRef<HTMLButtonElement>(null);
 
@@ -739,51 +777,174 @@ export function DefaultProjectHeaderActions({
   }, [project.visibility]);
 
   // D6 & S2: never query project members on workspace/sector projects or while leaving private.
+  const needsPrivateMembers = project.visibility === "private" && !isAdmin && !leavingPrivate;
   const members = useApiQuery(
     "listProjectMembers",
     { workspaceId, projectId: project.id },
-    { enabled: project.visibility === "private" && !isAdmin && !leavingPrivate },
+    { enabled: needsPrivateMembers },
   );
+  const isProjectCreatorLive = sessionLive && project.createdBy !== null && project.createdBy === myLiveId;
+  const needsSectorMembers =
+    sessionLive &&
+    !isAdminLive &&
+    !isProjectCreatorLive &&
+    project.visibility !== "private" &&
+    project.sectorId !== null;
+  const sectorMembers = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: project.sectorId ?? "" },
+    { enabled: needsSectorMembers },
+  );
+  const isSectorLeadLive =
+    sessionLive &&
+    !sectorMembers.isError &&
+    !sectorMembers.isFetching &&
+    (sectorMembers.data?.some((member) => member.userId === myLiveId && member.role === "lead") ?? false);
+
+  const privateMembersFresh =
+    !needsPrivateMembers ||
+    (!members.isPending && !members.isError && !members.isFetching && members.data !== undefined);
+  const privateMembersChecking = needsPrivateMembers && (members.isPending || members.isFetching);
+  const privateMembersErrored = needsPrivateMembers && members.isError;
+
+  const privateRole =
+    project.visibility === "private" && privateMembersFresh
+      ? (members.data?.find((member) => member.userId === myId)?.role ?? null)
+      : null;
+  const privateRoleLive =
+    sessionLive && project.visibility === "private" && privateMembersFresh
+      ? (members.data?.find((member) => member.userId === myLiveId)?.role ?? null)
+      : null;
 
   // For private projects, non-admins see management actions only when their explicit role is manager.
   // For workspace/sector projects, the Project contract does not expose a canManage flag (sector leads
   // can also manage), so we show the buttons and surface 403 clearly inside the dialogs if denied.
   const canManage =
-    isAdmin ||
-    leavingPrivate ||
-    project.visibility !== "private" ||
-    (members.data?.some((member) => member.userId === myId && member.role === "manager") ?? false);
+    isAdmin || leavingPrivate || project.visibility !== "private" || privateRole === "manager";
 
-  if (!canManage && dialog === null) return null;
+  // S1 & S2: live fail-closed template permissions requiring settled, error-free session & queries.
+  const canEditLive =
+    sessionLive &&
+    projectFresh &&
+    (isAdminLive ||
+      leavingPrivate ||
+      (project.visibility !== "private"
+        ? true
+        : privateMembersFresh && (privateRoleLive === "manager" || privateRoleLive === "editor")));
+  const canManageTemplatesLive =
+    sessionLive &&
+    projectFresh &&
+    (isAdminLive ||
+      (project.visibility === "private"
+        ? privateMembersFresh && privateRoleLive === "manager"
+        : isProjectCreatorLive || isSectorLeadLive));
+
+  // S1 & S2: close save/apply-task dialogs automatically if session errors or source edit permission is lost.
+  const prevProjectIdRef = useRef(project.id);
+  useEffect(() => {
+    if (prevProjectIdRef.current !== project.id) {
+      prevProjectIdRef.current = project.id;
+      setTemplateDialog(null);
+      return;
+    }
+    if (templateDialog !== "save-project" && templateDialog !== "apply-task") return;
+    if (
+      sessionErrored ||
+      privateMembersErrored ||
+      (!liveSession.isFetching && !projectChecking && !privateMembersChecking && !canEditLive)
+    ) {
+      setTemplateDialog(null);
+    }
+  }, [
+    canEditLive,
+    liveSession.isFetching,
+    privateMembersChecking,
+    privateMembersErrored,
+    project.id,
+    projectChecking,
+    sessionErrored,
+    templateDialog,
+  ]);
+
+  const statuses = shellContext?.statuses ?? project.statuses ?? [];
+  const liveTemplateMode: TemplatesDialogMode | null =
+    templateDialog === null
+      ? null
+      : templateDialog === "apply-task"
+        ? { kind: "apply-task", project, statuses }
+        : templateDialog === "save-project"
+          ? { kind: "save-project", project, statuses }
+          : { kind: "apply-project", initialSectorId: project.sectorId, project };
 
   const actionsDisabled = writeLocked || !canManage;
 
   return (
     <div className="project-head__actions">
-      <Button
-        ref={statusesTrigger}
-        variant="secondary"
-        size="sm"
-        disabled={actionsDisabled}
-        icon={<Icon icon={SlidersHorizontal} size="sm" />}
-        onClick={() => {
-          if (!actionsDisabled) setDialog("statuses");
-        }}
-      >
-        {t("project.statuses.action")}
-      </Button>
-      <Button
-        ref={settingsTrigger}
-        variant="secondary"
-        size="sm"
-        disabled={actionsDisabled}
-        icon={<Icon icon={Settings} size="sm" />}
-        onClick={() => {
-          if (!actionsDisabled) setDialog("settings");
-        }}
-      >
-        {t("project.settings.action")}
-      </Button>
+      <Menu>
+        <MenuTrigger asChild>
+          <Button
+            ref={templatesTrigger}
+            variant="secondary"
+            size="sm"
+            icon={<Icon icon={LayoutTemplate} size="sm" />}
+          >
+            {t("templates.action")}
+          </Button>
+        </MenuTrigger>
+        <MenuContent align="end">
+          {canEditLive && (
+            <MenuItem onSelect={() => setTemplateDialog("apply-task")}>
+              {t("templates.newTaskFromTemplate")}
+            </MenuItem>
+          )}
+          {canEditLive && (
+            <MenuItem onSelect={() => setTemplateDialog("save-project")}>
+              {t("templates.saveProject")}
+            </MenuItem>
+          )}
+          <MenuItem onSelect={() => setTemplateDialog("apply-project")}>
+            {t("templates.newProjectFromTemplate")}
+          </MenuItem>
+        </MenuContent>
+      </Menu>
+      {(canManage || dialog !== null) && (
+        <>
+          <Button
+            ref={statusesTrigger}
+            variant="secondary"
+            size="sm"
+            disabled={actionsDisabled}
+            icon={<Icon icon={SlidersHorizontal} size="sm" />}
+            onClick={() => {
+              if (!actionsDisabled) setDialog("statuses");
+            }}
+          >
+            {t("project.statuses.action")}
+          </Button>
+          <Button
+            ref={settingsTrigger}
+            variant="secondary"
+            size="sm"
+            disabled={actionsDisabled}
+            icon={<Icon icon={Settings} size="sm" />}
+            onClick={() => {
+              if (!actionsDisabled) setDialog("settings");
+            }}
+          >
+            {t("project.settings.action")}
+          </Button>
+        </>
+      )}
+      {liveTemplateMode !== null && (
+        <TemplatesDialog
+          workspaceId={workspaceId}
+          mode={liveTemplateMode}
+          canEditSource={canEditLive}
+          canManageProject={canManageTemplatesLive}
+          onClose={() => setTemplateDialog(null)}
+          returnFocus={() => templatesTrigger.current?.focus()}
+        />
+      )}
       {dialog === "statuses" && (
         <StatusManagerDialog
           workspaceId={workspaceId}

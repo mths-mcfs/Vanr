@@ -113,6 +113,7 @@ function TaskPeekBody({
       issue={issue.data}
       {...(columns !== undefined && { columns })}
       peek
+      sourceFetching={issue.isFetching}
       onClose={onClose}
     />
   );
