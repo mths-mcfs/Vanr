@@ -233,6 +233,16 @@ const textArray = (xs: readonly string[]) =>
 const bigintArray = (xs: readonly number[]) =>
   sql`${`{${xs.map((x) => Math.trunc(x)).join(",")}}`}::bigint[]`;
 
+const intArray = (xs: readonly number[]) =>
+  sql`${`{${xs
+    .map((x) => {
+      if (!Number.isSafeInteger(x) || x < -2147483648 || x > 2147483647) {
+        throw new RangeError(`Expected 32-bit integer, got ${String(x)}`);
+      }
+      return x;
+    })
+    .join(",")}}`}::integer[]`;
+
 const vectorLiteral = (v: readonly number[]) => `[${v.map((x) => (Number.isFinite(x) ? x : 0)).join(",")}]`;
 
 export interface UpsertEntry {
@@ -1256,10 +1266,12 @@ export class PgSearchIndex implements SearchIndex {
     if (!tsq) return [];
     const perm = await this.permission(viewer);
     if (!perm) return [];
-    const terms = tsQuery({ ...q, phrases: [] }, prefix, match);
     const phrases = q.phrases.map(phraseMatch);
     const join = match === "any" ? sql` or ` : sql` and `;
-    const lexicalMatch = sql`(${sql.join([...(terms ? [sql`c.tsv @@ ${terms}`] : []), ...phrases], join)})`;
+    const terms = phrases.length ? tsQuery({ ...q, phrases: [] }, prefix, match) : null;
+    const lexicalMatch = phrases.length
+      ? sql`(${sql.join([...(terms ? [sql`c.tsv @@ ${terms}`] : []), ...phrases], join)})`
+      : null;
     // With `any`, a free term can match approximately. A phrase-only query still needs a real phrase.
     const requirePhrases = phrases.length && (match === "all" || !terms);
     const excl = excluded(q);
@@ -1280,7 +1292,7 @@ export class PgSearchIndex implements SearchIndex {
     const lexical = rowsOf(
       await this.db.execute(sql`
         select c.id, c.source_kind, c.source_id, c.ordinal from search_chunks c, (select ${tsq} as q) tq
-        where ${where} and c.tsv @@ tq.q and ${lexicalMatch}
+        where ${where} and c.tsv @@ tq.q${lexicalMatch ? sql` and ${lexicalMatch}` : sql``}
         order by ts_rank_cd(c.tsv, tq.q, 32) desc, c.created_at desc
         limit ${legLimit}`),
     );
@@ -1289,12 +1301,32 @@ export class PgSearchIndex implements SearchIndex {
     // Name: a title close to the whole query (a typo, a file name).
     const name = [...q.terms, ...q.phrases, ...(prefix ? [prefix] : [])].join(" ");
     if (name.length >= 3) {
+      const byNameLimit = Math.min(legLimit, 50);
       const byName = rowsOf(
         await this.db.execute(sql`
-          select c.id, c.source_kind, c.source_id, c.ordinal from search_chunks c
-          where ${where} and ${name} <% c.title_fold and c.ordinal = 0
-          order by word_similarity(${name}, c.title_fold) desc
-          limit ${Math.min(legLimit, 50)}`),
+          select id, source_kind, source_id, ordinal from (
+            (
+              select c.id, c.source_kind, c.source_id, c.ordinal,
+                (c.title_fold <->> ${name}) as dist,
+                c.created_at
+              from search_chunks c
+              where ${where} and ${name} <% c.title_fold and c.ordinal = 0 and octet_length(c.title_fold) <= 1000
+              order by c.title_fold <->> ${name} asc, c.created_at desc, c.id asc
+              limit ${byNameLimit}
+            )
+            union all
+            (
+              select c.id, c.source_kind, c.source_id, c.ordinal,
+                (c.title_fold <->> ${name}) as dist,
+                c.created_at
+              from search_chunks c
+              where ${where} and ${name} <% c.title_fold and c.ordinal = 0 and octet_length(c.title_fold) > 1000
+              order by c.title_fold <->> ${name} asc, c.created_at desc, c.id asc
+              limit ${byNameLimit}
+            )
+          ) t
+          order by dist asc, created_at desc, id asc
+          limit ${byNameLimit}`),
       );
       legs.push(byName);
     }
@@ -1351,17 +1383,18 @@ export class PgSearchIndex implements SearchIndex {
     if (!top.length) return [];
     const currentPerm = await this.permission(viewer);
     if (!currentPerm) return [];
+    const topKinds = top.map(({ row }) => String(row.source_kind));
+    const topIds = top.map(({ row }) => String(row.source_id));
+    const topOrdinals = top.map(({ row }) => Number(row.ordinal));
     const rows = rowsOf(
       await this.db.execute(sql`
         select c.id, c.source_kind, c.source_id, c.ordinal, c.title, c.text, c.url, c.channel_id, c.author_id,
           c.created_at, c.page, c.untrusted
-        from search_chunks c
-        where (c.source_kind, c.source_id, c.ordinal) in (${sql.join(
-          top.map(
-            ({ row }) => sql`(${row.source_kind}::text, ${row.source_id}::text, ${row.ordinal}::integer)`,
-          ),
-          sql`, `,
-        )}) and ${sql.join([currentPerm, ...narrowing], sql` and `)}`),
+        from unnest(${textArray(topKinds)}, ${textArray(topIds)}, ${intArray(topOrdinals)})
+          as k(source_kind, source_id, ordinal)
+        join search_chunks c
+          on c.source_kind = k.source_kind and c.source_id = k.source_id and c.ordinal = k.ordinal
+        where ${sql.join([currentPerm, ...narrowing], sql` and `)}`),
     );
     const byKey = new Map(rows.map((r) => [chunkKey(r), r]));
     let candidates: {

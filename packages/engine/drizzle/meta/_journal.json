@@ -183,6 +183,13 @@
       "when": 1797381000000,
       "tag": "0025_ledger_counters_and_runs_ledgered",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797390079927,
+      "tag": "0026_search_title_trgm_gist_idx",
+      "breakpoints": true
     }
   ]
 }

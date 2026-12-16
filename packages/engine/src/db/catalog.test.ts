@@ -28,6 +28,7 @@ import messageEffects from "./fixtures/catalog-message-effects.json";
 import postBotsCore from "./fixtures/catalog-post-bots-core.json";
 import principalSectorsCore from "./fixtures/catalog-principal-sectors-core.json";
 import routineVersions from "./fixtures/catalog-routine-versions-drafts-and-triggers.json";
+import searchTitleTrgmGistIdx from "./fixtures/catalog-search-title-trgm-gist-idx.json";
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
 import singletonPrincipalCutover from "./fixtures/catalog-singleton-principal-cutover.json";
@@ -126,6 +127,7 @@ const additions: MigrationDelta[] = [
   humanProjectManagement,
   wikiNotionMeta,
   ledgerCountersAndRunsHasUsageLines,
+  searchTitleTrgmGistIdx,
 ];
 
 const sections = [
