@@ -1199,4 +1199,22 @@ export default {
     "Quem criou esta rotina também precisa liderar esse setor, senão ela não conseguiria rodar lá. Peça a essa pessoa ou a um admin.",
   "error.routine.process_sector":
     "Uma rotina que inicia um processo pertence ao setor desse processo. Publique para levá-la até lá.",
+
+  "project.failed": "Não deu para carregar este projeto",
+  "project.missing.title": "Este projeto não está aqui",
+  "project.missing.body": "Ele pode ter sido removido, ou você pode não ter acesso a ele.",
+  "project.archived": "Arquivado",
+  "project.visibility.workspace": "Espaço de trabalho",
+  "project.visibility.sector": "Setor",
+  "project.visibility.private": "Privado",
+  "project.openCount": { one: "{count} aberta", other: "{count} abertas" },
+  "project.views.label": "Visões do projeto",
+  "project.view.list": "Lista",
+  "project.view.board": "Quadro",
+  "project.view.calendar": "Calendário",
+  "project.view.timeline": "Cronograma",
+  "project.statuses.label": "Status",
+  "project.tasks.failed": "Não deu para carregar as tarefas deste projeto",
+  "project.tasks.empty.title": "Nenhuma tarefa neste projeto ainda",
+  "project.tasks.empty.body": "As tarefas vinculadas a este projeto aparecem aqui agrupadas por status.",
 } satisfies TranslationOf<typeof en>;
