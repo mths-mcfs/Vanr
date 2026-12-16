@@ -27,6 +27,7 @@ import {
 } from "@vanr/engine/search-query";
 import { fold } from "@vanr/engine/text";
 import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
+import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
@@ -706,7 +707,9 @@ function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): C
     facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
   };
   // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
-  const pieces = chunkText([{ text: page.body }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
+  // Strip opaque `@(vanr:<kind>:<id>)` mentions before chunking so global search and Cmd+K never leak raw IDs.
+  const searchableBody = stripWikiMentions(page.body);
+  const pieces = chunkText([{ text: searchableBody }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
   if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
   return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
 }
@@ -767,10 +770,15 @@ function debateChunks(
 async function projectVisibilities(tx: Tx, rows: readonly { projectId: string | null }[]) {
   const projectIds = unique(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
   if (!projectIds.length) return new Map<string, string>();
+  // Lock referenced project rows in ascending ID order with FOR SHARE so a concurrent
+  // `PATCH /projects/:id` visibility restriction (`FOR NO KEY UPDATE` + `unindexMany`)
+  // serializes against reindexing and never leaves stale chunks behind.
   const found = await tx
     .select({ id: projects.id, visibility: projects.visibility })
     .from(projects)
-    .where(inArray(projects.id, projectIds));
+    .where(inArray(projects.id, projectIds))
+    .orderBy(asc(projects.id))
+    .for("share");
   return new Map(found.map((p) => [p.id, p.visibility]));
 }
 

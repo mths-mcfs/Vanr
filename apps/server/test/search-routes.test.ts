@@ -422,6 +422,40 @@ describe("Cmd+K palette", () => {
     expect(people.people.map((p: { name: string }) => p.name)).toEqual(["Beto"]);
     expect(await palette(caio, "")).toEqual({ channels: [], people: [], agents: [], hits: [] });
   });
+
+  test("redacts opaque @(vanr:<kind>:<id>) wiki mentions before chunking for global search and Cmd+K (A3)", async () => {
+    const { workspaceId, ana } = await team();
+    const id = newId("pag");
+    // Include one mention in the first sentence and one spanning across the 1500-char chunk boundary.
+    const filler = `${"alpha ".repeat(248)}boundary `;
+    const pageBody = `Revisar @(vanr:issue:iss_7) hoje.\n\n${filler}@(vanr:person:usr_secret_boundary) fim.`;
+    await server.deps.db.insert(schema.knowledgePages).values({
+      id,
+      workspaceId,
+      slug: "mention-redaction-page",
+      title: "Mention redaction",
+      body: pageBody,
+      version: 1,
+      updatedBy: { type: "person", id: ana.user.id },
+    });
+    await reindex(server.deps, { kind: "wiki", id });
+
+    const hits = await search(ana, workspaceId, "revisar");
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.snippet).toContain("Revisar hoje.");
+    expect(hits[0]?.snippet).not.toContain("@(vanr:");
+    expect(hits[0]?.snippet).not.toContain("iss_7");
+
+    // Raw mention IDs must not match search queries, including mentions near chunk boundaries.
+    expect(await search(ana, workspaceId, "iss_7")).toEqual([]);
+    expect(await search(ana, workspaceId, "usr_secret_boundary")).toEqual([]);
+
+    const paletteRes = await body(
+      await ana.browser.fetch(`${W(workspaceId)}/search/palette?q=${encodeURIComponent("revisar")}`),
+    );
+    expect(paletteRes.hits[0]?.snippet).not.toContain("@(vanr:");
+    expect(paletteRes.hits[0]?.snippet).not.toContain("iss_7");
+  });
 });
 
 describe("ask mode", () => {

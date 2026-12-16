@@ -140,6 +140,21 @@ const EXTRAS: Record<string, string> = {
     "generates an agent draft reply in Atendimento without sending (#228 PR-3H-1); after the table",
   getDeskSectorResources:
     "the FAQ pages, member calendars and reachable Bases of a desk bridge's sector (#253 PR-C5); after the table",
+  listProjects: "lists visible projects with open task counts and statuses (#393 PR-3); after the table",
+  createProject: "creates a project with default statuses (#393 PR-3); after the table",
+  getProject: "reads one visible project with its statuses and open task count (#393 PR-3); after the table",
+  updateProject:
+    "updates a project's metadata, visibility, sector or archive state (#393 PR-3); after the table",
+  deleteProject: "deletes an empty project (#393 PR-3); after the table",
+  listProjectMembers: "lists members of a project (#393 PR-3); after the table",
+  addProjectMember: "adds or updates a member on a project (#393 PR-3); after the table",
+  updateProjectMember: "changes a project member's role (#393 PR-3); after the table",
+  removeProjectMember: "removes a member from a project (#393 PR-3); after the table",
+  listProjectStatuses: "lists custom statuses of a project (#393 PR-3); after the table",
+  createProjectStatus: "creates a custom status on a project (#393 PR-3); after the table",
+  updateProjectStatus: "updates a custom status on a project (#393 PR-3); after the table",
+  deleteProjectStatus:
+    "deletes a custom status on a project and remaps its tasks (#393 PR-3); after the table",
 };
 
 const rows: Row[] = table.methods;

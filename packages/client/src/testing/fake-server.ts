@@ -31,6 +31,15 @@ interface Request {
 
 type Handler = (req: Request) => unknown;
 
+export interface FakeSector {
+  id: string;
+  workspaceId: string;
+  name: string;
+  archivedAt: string | null;
+  memberIds: string[];
+  leadIds: string[];
+}
+
 export interface FakeState {
   users: T.User[];
   workspaces: (T.Workspace & { settings: { timezone: string } })[];
@@ -39,6 +48,10 @@ export interface FakeState {
   messages: T.Message[];
   /** Per person and channel: id of the last message they read. */
   reads: Map<string, string>;
+  sectors: FakeSector[];
+  projects: (Omit<T.Project, "openIssueCount" | "statuses"> & { workspaceId: string })[];
+  projectMembers: (Omit<T.ProjectMember, "name" | "handle"> & { workspaceId: string })[];
+  projectStatuses: (T.ProjectStatus & { workspaceId: string })[];
 }
 
 export interface FakeServerOptions {
@@ -59,6 +72,40 @@ export interface FakeServer {
 }
 
 const SAMPLE_TIME = "2026-11-02T09:00:00.000Z";
+const PROJECT_STAGES: readonly T.IssueStage[] = ["todo", "in_progress", "reviewing", "done", "canceled"];
+const DEFAULT_PROJECT_STATUSES: readonly {
+  name: string;
+  stage: T.IssueStage;
+  color: T.ProjectTone;
+}[] = [
+  { name: "To do", stage: "todo", color: "ink" },
+  { name: "In progress", stage: "in_progress", color: "cobalt" },
+  { name: "In review", stage: "reviewing", color: "amber" },
+  { name: "Done", stage: "done", color: "moss" },
+  { name: "Canceled", stage: "canceled", color: "clay" },
+];
+const TONE_SCHEMA = s.literal("amber", "clay", "cobalt", "ink", "moss", "rose", "teal", "violet");
+const VISIBILITY_SCHEMA = s.literal("private", "sector", "workspace");
+const VIEW_TYPE_SCHEMA = s.literal("board", "calendar", "list", "timeline");
+const MEMBER_ROLE_SCHEMA = s.literal("editor", "manager", "viewer");
+const STAGE_SCHEMA = s.literal("todo", "in_progress", "reviewing", "done", "canceled");
+
+function seedProjectStatuses(
+  workspaceId: string,
+  projectId: string,
+  nextId: (prefix: string) => string,
+): (T.ProjectStatus & { workspaceId: string })[] {
+  return DEFAULT_PROJECT_STATUSES.map((st, position) => ({
+    id: nextId("col_"),
+    workspaceId,
+    projectId,
+    name: st.name,
+    stage: st.stage,
+    color: st.color,
+    position,
+    agentId: null,
+  }));
+}
 
 function person(user: T.User, role: T.Role, handle: string, timezone: string, workspaceId: string) {
   return {
@@ -159,6 +206,81 @@ function sampleState(): FakeState {
       }),
     ],
     reads: new Map(),
+    sectors: [
+      {
+        id: "sec_hardware",
+        workspaceId,
+        name: "Hardware",
+        archivedAt: null,
+        memberIds: [ada.id, sam.id],
+        leadIds: [ada.id],
+      },
+    ],
+    projects: [
+      {
+        id: "prj_firmware",
+        workspaceId,
+        sectorId: "sec_hardware",
+        name: "Harbor firmware",
+        description: "Tide sensor firmware milestones.",
+        color: "cobalt",
+        icon: null,
+        visibility: "workspace",
+        position: 0,
+        defaultView: "list",
+        archivedAt: null,
+        createdBy: ada.id,
+        createdAt: SAMPLE_TIME,
+        updatedAt: SAMPLE_TIME,
+      },
+      {
+        id: "prj_board",
+        workspaceId,
+        sectorId: null,
+        name: "Board roadmap",
+        description: "Private leadership planning.",
+        color: "violet",
+        icon: null,
+        visibility: "private",
+        position: 1,
+        defaultView: "board",
+        archivedAt: null,
+        createdBy: ada.id,
+        createdAt: SAMPLE_TIME,
+        updatedAt: SAMPLE_TIME,
+      },
+    ],
+    projectMembers: [
+      {
+        workspaceId,
+        projectId: "prj_board",
+        userId: ada.id,
+        role: "manager",
+        createdAt: SAMPLE_TIME,
+      },
+    ],
+    projectStatuses: [
+      ...DEFAULT_PROJECT_STATUSES.map((st, position) => ({
+        id: `col_prj_firmware_${st.stage}`,
+        workspaceId,
+        projectId: "prj_firmware",
+        name: st.name,
+        stage: st.stage,
+        color: st.color,
+        position,
+        agentId: null,
+      })),
+      ...DEFAULT_PROJECT_STATUSES.map((st, position) => ({
+        id: `col_prj_board_${st.stage}`,
+        workspaceId,
+        projectId: "prj_board",
+        name: st.name,
+        stage: st.stage,
+        color: st.color,
+        position,
+        agentId: null,
+      })),
+    ],
   };
 }
 
@@ -191,7 +313,18 @@ const ROUTES = Object.entries(endpoints).map(([name, ep]) => ({ name, ep, ...com
 
 export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
   const state: FakeState = options.empty
-    ? { users: [], workspaces: [], members: [], channels: [], messages: [], reads: new Map() }
+    ? {
+        users: [],
+        workspaces: [],
+        members: [],
+        channels: [],
+        messages: [],
+        reads: new Map(),
+        sectors: [],
+        projects: [],
+        projectMembers: [],
+        projectStatuses: [],
+      }
     : sampleState();
   let me: string | null =
     options.actingUser === undefined ? (state.users[0]?.id ?? null) : options.actingUser;
@@ -256,6 +389,77 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     return { m, msg };
   };
   const reactionsOf = (msg: T.Message) => ({ reactions: msg.reactions });
+  const isAdmin = (role: T.Role) => role === "owner" || role === "admin";
+  const requireWritableSector = (m: FakeState["members"][number], sectorId: string) => {
+    const sec = state.sectors.find((x) => x.workspaceId === m.workspaceId && x.id === sectorId);
+    if (!sec || (!isAdmin(m.role) && !sec.memberIds.includes(m.userId))) {
+      throw new Fail(404, "not_found", "Sector not found");
+    }
+    if (sec.archivedAt !== null) {
+      throw new Fail(409, "sector.archived", "The sector is archived");
+    }
+  };
+  const projectRoleOf = (
+    m: FakeState["members"][number],
+    p: FakeState["projects"][number],
+  ): "none" | "viewer" | "editor" | "manager" => {
+    if (p.workspaceId !== m.workspaceId) return "none";
+    if (isAdmin(m.role)) return "manager";
+    const isCreator = p.createdBy !== null && p.createdBy === m.userId;
+    const sec = p.sectorId
+      ? state.sectors.find((x) => x.workspaceId === m.workspaceId && x.id === p.sectorId)
+      : undefined;
+    if (p.visibility === "workspace") {
+      return isCreator || sec?.leadIds.includes(m.userId) ? "manager" : "editor";
+    }
+    if (p.visibility === "sector") {
+      if (!p.sectorId) return isCreator ? "manager" : "none";
+      if (!sec || !sec.memberIds.includes(m.userId)) return "none";
+      return isCreator || sec.leadIds.includes(m.userId) ? "manager" : "editor";
+    }
+    const pm = state.projectMembers.find(
+      (x) => x.workspaceId === m.workspaceId && x.projectId === p.id && x.userId === m.userId,
+    );
+    return pm?.role ?? "none";
+  };
+  const projectStatusesOf = (workspaceId: string, projectId: string): T.ProjectStatus[] =>
+    state.projectStatuses
+      .filter((x) => x.workspaceId === workspaceId && x.projectId === projectId)
+      .sort((a, b) => a.position - b.position)
+      .map(({ workspaceId: _w, ...st }) => st);
+  const saveProjectStatusOrder = (ordered: (T.ProjectStatus & { workspaceId: string })[]) => {
+    const sorted = [...ordered].sort(
+      (a, b) => PROJECT_STAGES.indexOf(a.stage) - PROJECT_STAGES.indexOf(b.stage),
+    );
+    sorted.forEach((st, idx) => {
+      st.position = idx;
+    });
+  };
+  const toProject = (p: FakeState["projects"][number]): T.Project => {
+    const { workspaceId: _w, ...rest } = p;
+    return { ...rest, openIssueCount: 0, statuses: projectStatusesOf(p.workspaceId, p.id) };
+  };
+  const toProjectMember = (pm: FakeState["projectMembers"][number]): T.ProjectMember => {
+    const personRow = state.members.find((x) => x.workspaceId === pm.workspaceId && x.userId === pm.userId);
+    return {
+      projectId: pm.projectId,
+      userId: pm.userId,
+      role: pm.role,
+      createdAt: pm.createdAt,
+      ...(personRow ? { name: personRow.name, handle: personRow.handle } : {}),
+    };
+  };
+  const projectIn = (req: Request, need: "view" | "manage" = "view") => {
+    const m = membership(req.params.workspaceId);
+    const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === req.params.projectId);
+    if (!p) throw new Fail(404, "not_found", "Project not found");
+    const role = projectRoleOf(m, p);
+    if (role === "none") throw new Fail(404, "not_found", "Project not found");
+    if (need === "manage" && role !== "manager") {
+      throw new Fail(403, "forbidden", "You don't have permission for this project action");
+    }
+    return { m, p };
+  };
 
   const handlers: Partial<Record<MethodName, Handler>> = {
     getHealth: () => ({
@@ -479,6 +683,367 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         if (r.count === 0) msg.reactions = msg.reactions.filter((x) => x !== r);
       }
       return reactionsOf(msg);
+    },
+    listProjects: (req) => {
+      const m = membership(req.params.workspaceId);
+      const includeArchived =
+        req.query.get("includeArchived") === "true" || req.query.get("includeArchived") === "1";
+      const sectorId = req.query.get("sectorId");
+      return {
+        projects: state.projects
+          .filter(
+            (p) =>
+              p.workspaceId === m.workspaceId &&
+              projectRoleOf(m, p) !== "none" &&
+              (includeArchived || p.archivedAt === null) &&
+              (!sectorId || p.sectorId === sectorId),
+          )
+          .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt))
+          .map(toProject),
+      };
+    },
+    createProject: (req) => {
+      const m = membership(req.params.workspaceId);
+      const input = bodyOf(
+        s.object({
+          name: s.string,
+          description: s.optional(s.nullable(s.string)),
+          color: s.optional(TONE_SCHEMA),
+          icon: s.optional(s.nullable(s.string)),
+          sectorId: s.optional(s.nullable(s.string)),
+          visibility: s.optional(VISIBILITY_SCHEMA),
+          position: s.optional(s.number),
+          defaultView: s.optional(VIEW_TYPE_SCHEMA),
+        }),
+        req.body,
+      );
+      const name = input.name.trim();
+      if (!name) throw new Fail(400, "invalid_request", "A project needs a name");
+      const sectorId = input.sectorId ?? null;
+      const visibility: T.ProjectVisibility = input.visibility ?? (sectorId ? "sector" : "workspace");
+      if (visibility === "sector" && !sectorId) {
+        throw new Fail(400, "invalid_request", "A sector project requires a sectorId");
+      }
+      if (sectorId) requireWritableSector(m, sectorId);
+      const at = now().toISOString();
+      const wsProjects = state.projects.filter((x) => x.workspaceId === m.workspaceId);
+      const nextPos = wsProjects.length > 0 ? Math.max(...wsProjects.map((x) => x.position)) + 1 : 0;
+      const p: FakeState["projects"][number] = {
+        id: newId("prj_"),
+        workspaceId: m.workspaceId,
+        sectorId,
+        name,
+        description: input.description ?? null,
+        color: input.color ?? "cobalt",
+        icon: input.icon ?? null,
+        visibility,
+        position: input.position ?? nextPos,
+        defaultView: input.defaultView ?? "list",
+        archivedAt: null,
+        createdBy: m.userId,
+        createdAt: at,
+        updatedAt: at,
+      };
+      state.projects.push(p);
+      if (visibility === "private") {
+        state.projectMembers.push({
+          workspaceId: m.workspaceId,
+          projectId: p.id,
+          userId: m.userId,
+          role: "manager",
+          createdAt: at,
+        });
+      }
+      state.projectStatuses.push(...seedProjectStatuses(m.workspaceId, p.id, newId));
+      const statuses = projectStatusesOf(m.workspaceId, p.id);
+      return { project: toProject(p), statuses };
+    },
+    getProject: (req) => {
+      const { p } = projectIn(req, "view");
+      return { project: toProject(p), statuses: projectStatusesOf(p.workspaceId, p.id) };
+    },
+    updateProject: (req) => {
+      const { m, p } = projectIn(req, "manage");
+      const input = bodyOf(
+        s.object({
+          name: s.optional(s.string),
+          description: s.optional(s.nullable(s.string)),
+          color: s.optional(TONE_SCHEMA),
+          icon: s.optional(s.nullable(s.string)),
+          sectorId: s.optional(s.nullable(s.string)),
+          visibility: s.optional(VISIBILITY_SCHEMA),
+          position: s.optional(s.number),
+          defaultView: s.optional(VIEW_TYPE_SCHEMA),
+          archived: s.optional(s.boolean),
+        }),
+        req.body,
+      );
+      const nextSectorId = input.sectorId !== undefined ? input.sectorId : p.sectorId;
+      const nextVisibility = input.visibility !== undefined ? input.visibility : p.visibility;
+      if (nextVisibility === "sector" && !nextSectorId) {
+        throw new Fail(400, "invalid_request", "A sector project requires a sectorId");
+      }
+      if (
+        nextSectorId !== null &&
+        (input.sectorId !== undefined || (nextVisibility === "sector" && p.visibility !== "sector"))
+      ) {
+        requireWritableSector(m, nextSectorId);
+      }
+      const prevVisibility = p.visibility;
+      const at = now().toISOString();
+      if (input.name !== undefined) p.name = input.name.trim();
+      if (input.description !== undefined) p.description = input.description;
+      if (input.color !== undefined) p.color = input.color;
+      if (input.icon !== undefined) p.icon = input.icon;
+      if (input.sectorId !== undefined) p.sectorId = input.sectorId;
+      if (input.visibility !== undefined) p.visibility = input.visibility;
+      if (input.position !== undefined) p.position = input.position;
+      if (input.defaultView !== undefined) p.defaultView = input.defaultView;
+      if (input.archived !== undefined) p.archivedAt = input.archived ? (p.archivedAt ?? at) : null;
+      p.updatedAt = at;
+      if (prevVisibility !== "private" && p.visibility === "private") {
+        state.projectMembers = state.projectMembers.filter(
+          (x) => !(x.workspaceId === m.workspaceId && x.projectId === p.id),
+        );
+        state.projectMembers.push({
+          workspaceId: m.workspaceId,
+          projectId: p.id,
+          userId: m.userId,
+          role: "manager",
+          createdAt: at,
+        });
+      }
+      return { project: toProject(p), statuses: projectStatusesOf(p.workspaceId, p.id) };
+    },
+    deleteProject: (req) => {
+      const { p } = projectIn(req, "manage");
+      state.projects = state.projects.filter((x) => x.id !== p.id);
+      state.projectMembers = state.projectMembers.filter((x) => x.projectId !== p.id);
+      state.projectStatuses = state.projectStatuses.filter((x) => x.projectId !== p.id);
+      return null;
+    },
+    listProjectMembers: (req) => {
+      const { p } = projectIn(req, "view");
+      return {
+        members: state.projectMembers
+          .filter((x) => x.workspaceId === p.workspaceId && x.projectId === p.id)
+          .map(toProjectMember),
+      };
+    },
+    addProjectMember: (req) => {
+      const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
+      const input = bodyOf(s.object({ userId: s.string, role: s.optional(MEMBER_ROLE_SCHEMA) }), req.body);
+      const wsMember = state.members.find(
+        (x) => x.workspaceId === p.workspaceId && x.userId === input.userId,
+      );
+      if (!wsMember) throw new Fail(404, "not_found", "Member not found");
+      const role: T.ProjectMemberRole = input.role ?? "editor";
+      const existing = state.projectMembers.find(
+        (x) => x.workspaceId === p.workspaceId && x.projectId === p.id && x.userId === input.userId,
+      );
+      if (p.visibility === "private" && existing?.role === "manager" && role !== "manager") {
+        const otherManagers = state.projectMembers.filter(
+          (x) =>
+            x.workspaceId === p.workspaceId &&
+            x.projectId === p.id &&
+            x.role === "manager" &&
+            x.userId !== input.userId,
+        );
+        if (otherManagers.length === 0) {
+          throw new Fail(409, "project.last_manager", "A private project needs at least one manager");
+        }
+      }
+      if (existing) {
+        existing.role = role;
+        return { member: toProjectMember(existing) };
+      }
+      const created = {
+        workspaceId: p.workspaceId,
+        projectId: p.id,
+        userId: input.userId,
+        role,
+        createdAt: now().toISOString(),
+      };
+      state.projectMembers.push(created);
+      return { member: toProjectMember(created) };
+    },
+    updateProjectMember: (req) => {
+      const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
+      const { role } = bodyOf(s.object({ role: MEMBER_ROLE_SCHEMA }), req.body);
+      const targetUserId = req.params.userId ?? "";
+      const existing = state.projectMembers.find(
+        (x) => x.workspaceId === p.workspaceId && x.projectId === p.id && x.userId === targetUserId,
+      );
+      if (!existing) throw new Fail(404, "not_found", "Member not found");
+      if (p.visibility === "private" && existing.role === "manager" && role !== "manager") {
+        const otherManagers = state.projectMembers.filter(
+          (x) =>
+            x.workspaceId === p.workspaceId &&
+            x.projectId === p.id &&
+            x.role === "manager" &&
+            x.userId !== targetUserId,
+        );
+        if (otherManagers.length === 0) {
+          throw new Fail(409, "project.last_manager", "A private project needs at least one manager");
+        }
+      }
+      existing.role = role;
+      return { member: toProjectMember(existing) };
+    },
+    removeProjectMember: (req) => {
+      const { p } = projectIn(req, "manage");
+      if (p.visibility !== "private") {
+        throw new Fail(409, "project.not_private", "Only private projects manage explicit members");
+      }
+      const targetUserId = req.params.userId ?? "";
+      const existing = state.projectMembers.find(
+        (x) => x.workspaceId === p.workspaceId && x.projectId === p.id && x.userId === targetUserId,
+      );
+      if (!existing) throw new Fail(404, "not_found", "Member not found");
+      if (p.visibility === "private" && existing.role === "manager") {
+        const otherManagers = state.projectMembers.filter(
+          (x) =>
+            x.workspaceId === p.workspaceId &&
+            x.projectId === p.id &&
+            x.role === "manager" &&
+            x.userId !== targetUserId,
+        );
+        if (otherManagers.length === 0) {
+          throw new Fail(409, "project.last_manager", "A private project needs at least one manager");
+        }
+      }
+      state.projectMembers = state.projectMembers.filter((x) => x !== existing);
+      return null;
+    },
+    listProjectStatuses: (req) => {
+      const { p } = projectIn(req, "view");
+      return { statuses: projectStatusesOf(p.workspaceId, p.id) };
+    },
+    createProjectStatus: (req) => {
+      const { p } = projectIn(req, "manage");
+      const input = bodyOf(
+        s.object({
+          name: s.string,
+          stage: STAGE_SCHEMA,
+          color: s.optional(s.nullable(TONE_SCHEMA)),
+          afterId: s.optional(s.string),
+        }),
+        req.body,
+      );
+      const cols = state.projectStatuses
+        .filter((x) => x.workspaceId === p.workspaceId && x.projectId === p.id)
+        .sort((a, b) => a.position - b.position);
+      const after = input.afterId ? cols.find((x) => x.id === input.afterId) : undefined;
+      if (input.afterId && (!after || after.stage !== input.stage)) {
+        throw new Fail(400, "issue.column_stage", "Put the status next to one of the same stage");
+      }
+      const created = {
+        id: newId("col_"),
+        workspaceId: p.workspaceId,
+        projectId: p.id,
+        name: input.name.trim(),
+        stage: input.stage,
+        color: input.color ?? null,
+        position: cols.length,
+        agentId: null,
+      };
+      state.projectStatuses.push(created);
+      const sameStage = cols.filter((x) => x.stage === input.stage);
+      const anchor = after ?? sameStage[sameStage.length - 1];
+      const ordered = [...cols];
+      ordered.splice(anchor ? ordered.indexOf(anchor) + 1 : ordered.length, 0, created);
+      saveProjectStatusOrder(ordered);
+      const statuses = projectStatusesOf(p.workspaceId, p.id);
+      return { status: statuses.find((x) => x.id === created.id), statuses };
+    },
+    updateProjectStatus: (req) => {
+      const { m, p } = projectIn(req, "manage");
+      const input = bodyOf(
+        s.object({
+          name: s.optional(s.string),
+          stage: s.optional(STAGE_SCHEMA),
+          color: s.optional(s.nullable(TONE_SCHEMA)),
+          index: s.optional(s.number),
+          agentId: s.optional(s.nullable(s.string)),
+        }),
+        req.body,
+      );
+      if (input.agentId !== undefined) {
+        if (!isAdmin(m.role)) throw new Fail(403, "forbidden", "Only an admin sets the agent of a status");
+        const allowsAgent =
+          p.visibility === "workspace" || (p.visibility === "sector" && p.sectorId !== null);
+        if (input.agentId !== null && !allowsAgent) {
+          throw new Fail(403, "forbidden", "Agents cannot be assigned to statuses in a private project");
+        }
+      }
+      const cols = state.projectStatuses
+        .filter((x) => x.workspaceId === p.workspaceId && x.projectId === p.id)
+        .sort((a, b) => a.position - b.position);
+      const col = cols.find((x) => x.id === req.params.statusId);
+      if (!col) throw new Fail(404, "not_found", "Status not found");
+      const nextStage = input.stage ?? col.stage;
+      const stageChanged = nextStage !== col.stage;
+      if (stageChanged && cols.filter((x) => x.stage === col.stage).length <= 1) {
+        throw new Fail(409, "issue.column_last_of_stage", "Each stage keeps at least one status");
+      }
+      if (input.name !== undefined) col.name = input.name.trim();
+      if (input.color !== undefined) col.color = input.color;
+      if (input.agentId !== undefined) col.agentId = input.agentId;
+      if (stageChanged) col.stage = nextStage;
+      if (stageChanged || input.index !== undefined) {
+        const rest = cols.filter((x) => x.id !== col.id);
+        if (stageChanged) {
+          const sameStage = rest.filter((x) => x.stage === nextStage);
+          const ordered = [...rest];
+          if (input.index !== undefined) {
+            const first = ordered.findIndex((x) => x.stage === nextStage);
+            const count = sameStage.length + 1;
+            if (first >= 0) {
+              ordered.splice(Math.min(Math.max(input.index, first), first + count - 1), 0, col);
+            } else {
+              ordered.push(col);
+            }
+          } else {
+            const anchor = sameStage[sameStage.length - 1];
+            ordered.splice(anchor ? ordered.indexOf(anchor) + 1 : ordered.length, 0, col);
+          }
+          saveProjectStatusOrder(ordered);
+        } else if (input.index !== undefined) {
+          const first = cols.findIndex((x) => x.stage === col.stage);
+          const count = cols.filter((x) => x.stage === col.stage).length;
+          rest.splice(Math.min(Math.max(input.index, first), first + count - 1), 0, col);
+          saveProjectStatusOrder(rest);
+        }
+      }
+      const statuses = projectStatusesOf(p.workspaceId, p.id);
+      return { status: statuses.find((x) => x.id === col.id), statuses };
+    },
+    deleteProjectStatus: (req) => {
+      const { p } = projectIn(req, "manage");
+      const cols = state.projectStatuses
+        .filter((x) => x.workspaceId === p.workspaceId && x.projectId === p.id)
+        .sort((a, b) => a.position - b.position);
+      const col = cols.find((x) => x.id === req.params.statusId);
+      if (!col) throw new Fail(404, "not_found", "Status not found");
+      if (cols.filter((x) => x.stage === col.stage).length <= 1) {
+        throw new Fail(409, "issue.column_last_of_stage", "Each stage keeps at least one status");
+      }
+      const moveTo = req.query.get("moveTo");
+      if (moveTo !== null) {
+        const target = cols.find((x) => x.id === moveTo);
+        if (!target || target.id === col.id) {
+          throw new Fail(400, "issue.column_move_to", "Pick another status of this project");
+        }
+      }
+      state.projectStatuses = state.projectStatuses.filter((x) => x.id !== col.id);
+      saveProjectStatusOrder(cols.filter((x) => x.id !== col.id));
+      return { statuses: projectStatusesOf(p.workspaceId, p.id) };
     },
   };
 

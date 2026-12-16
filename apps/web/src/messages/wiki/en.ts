@@ -210,6 +210,16 @@ export default {
   "draft.archived": "Archived (v{version})",
   "draft.readOnly": "Read only",
   "draft.readOnlyBody": "The live draft is not open to you, so this is the published text.",
+  "draft.outdated": "Update required",
+  "draft.outdatedTitle": "A newer version of the editor is available",
+  "draft.outdatedBody": "Reload this page to keep editing with the latest document format.",
+  "draft.outdatedUnsyncedBody":
+    "You have local edits that have not synced yet. Copy your draft before reloading so they are not lost.",
+  "draft.copyLocal": "Copy local draft",
+  "draft.copiedLocal": "Local draft copied to clipboard.",
+  "draft.copyLocalFailed":
+    "Could not copy automatically. Select the text below and copy it before reloading.",
+  "draft.reload": "Reload page",
   "draft.publish": "Publish",
   "draft.publishedToast": "Published as version {version}.",
   "draft.discard": "Discard draft",

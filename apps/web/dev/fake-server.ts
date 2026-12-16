@@ -459,6 +459,8 @@ export class FakeServer {
     this.work = new FakeWork({
       ...host,
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
+      people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
+      emitToUser: (workspaceId, userId, event) => this.emitToUser(workspaceId, userId, event),
       messages: () => this.state.messages,
       readsChannel: (userId, channelId, workspaceId) => {
         const channel = this.state.channels.find((candidate) => candidate.id === channelId);
@@ -1042,6 +1044,15 @@ export class FakeServer {
       if (socket.workspaceId !== workspaceId) continue;
       if (channelId === undefined) socket.push({ type: "event", scope: "workspace", event });
       else if (socket.channels.has(channelId)) socket.push({ type: "event", channelId, event });
+    }
+  }
+
+  /** Sends an audience-scoped event only to one user's open sockets in the workspace. */
+  emitToUser(workspaceId: string, userId: string, event: { type: string } & Record<string, unknown>): void {
+    for (const socket of this.sockets) {
+      if (socket.workspaceId === workspaceId && socket.userId === userId) {
+        socket.push({ type: "event", scope: "user", event });
+      }
     }
   }
 

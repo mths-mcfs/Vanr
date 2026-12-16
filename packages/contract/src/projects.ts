@@ -27,6 +27,7 @@ export interface Project {
   openIssueCount?: number;
   position: number;
   sectorId: string | null;
+  statuses?: ProjectStatus[];
   updatedAt: string;
   visibility: ProjectVisibility;
 }
@@ -56,6 +57,8 @@ export interface ProjectPatch {
 
 export interface ProjectMember {
   createdAt: string;
+  handle?: string;
+  name?: string;
   projectId: string;
   role: ProjectMemberRole;
   userId: string;

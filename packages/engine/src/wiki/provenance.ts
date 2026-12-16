@@ -8,7 +8,9 @@ import type {
   WikiProvenanceLine,
 } from "@vanr/contract";
 import { diffLines } from "diff";
+import { matchWikiMentionAt } from "./mentions";
 import { normalizeProvenanceText, provenanceBlockHash } from "./provenance-hash";
+import { groupToggleItems, MAX_TOGGLE_DEPTH } from "./toggle";
 
 export { normalizeProvenanceText, provenanceBlockHash };
 
@@ -212,11 +214,12 @@ type BlockNode =
     }
   | { kind: "thematic_break"; startLine: number; endLine: number }
   | { kind: "table"; rows: string[][]; colCount: number; startLine: number; endLine: number }
-  | { kind: "definition"; raw: string; startLine: number; endLine: number };
+  | { kind: "definition"; raw: string; startLine: number; endLine: number }
+  | { kind: "toggle"; summary: string; children: BlockNode[]; startLine: number; endLine: number };
 
 type ContainerNode = Extract<
   BlockNode,
-  { kind: "doc" | "blockquote" | "list" | "list_item" | "footnote_definition" }
+  { kind: "doc" | "blockquote" | "list" | "list_item" | "footnote_definition" | "toggle" }
 >;
 
 function isContainer(node: BlockNode): node is ContainerNode {
@@ -225,7 +228,8 @@ function isContainer(node: BlockNode): node is ContainerNode {
     node.kind === "blockquote" ||
     node.kind === "list" ||
     node.kind === "list_item" ||
-    node.kind === "footnote_definition"
+    node.kind === "footnote_definition" ||
+    node.kind === "toggle"
   );
 }
 
@@ -708,6 +712,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
   const refDefs = new Set<string>();
   const footnoteDefs = new Set<string>();
   const stack: BlockNode[] = [doc];
+  let hasHtmlBlock = false;
 
   const finalizeNode = (node: BlockNode, parent: ContainerNode) => {
     if (node.kind === "paragraph") {
@@ -1122,6 +1127,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
                 startLine: lineNum,
                 endLine: lineNum,
               };
+              hasHtmlBlock = true;
               pushNode(htmlNode);
               if (htmlBlockEndsOnLine(htmlType, fullLine)) {
                 stack.pop();
@@ -1281,7 +1287,48 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
   }
 
   closeFrom(1);
+  if (hasHtmlBlock) groupTogglesInContainer(doc);
   return { doc, refDefs, footnoteDefs };
+}
+
+function groupTogglesInContainer(root: ContainerNode): void {
+  const work: { node: ContainerNode; toggleDepth: number }[] = [{ node: root, toggleDepth: 0 }];
+  while (work.length > 0) {
+    const current = work.pop();
+    if (!current) break;
+    const { node: container, toggleDepth } = current;
+    const flow =
+      container.kind === "doc" || container.kind === "blockquote" || container.kind === "list_item";
+    if (flow && container.children.some((item) => item.kind === "html_block")) {
+      container.children = groupToggleItems(
+        container.children,
+        {
+          htmlOf: (item) =>
+            item.kind === "html_block"
+              ? item.lines.length === 1
+                ? (item.lines[0] ?? "")
+                : item.lines.join("\n")
+              : null,
+          createToggle: (open, match, body, close) => ({
+            kind: "toggle",
+            summary: match.summary,
+            children: body,
+            startLine: open.startLine,
+            endLine: (close ?? open).endLine,
+          }),
+        },
+        Math.max(0, MAX_TOGGLE_DEPTH - toggleDepth),
+      );
+    }
+    for (const child of container.children) {
+      if (isContainer(child)) {
+        work.push({
+          node: child,
+          toggleDepth: child.kind === "toggle" ? toggleDepth + 1 : toggleDepth,
+        });
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,7 +1416,7 @@ for (const ch of "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~") {
 }
 
 const INLINE_SPECIAL_TABLE = new Uint8Array(128);
-for (const code of [10, 33, 36, 37, 38, 42, 60, 61, 91, 92, 93, 95, 96, 126]) {
+for (const code of [10, 33, 36, 37, 38, 42, 60, 61, 64, 91, 92, 93, 95, 96, 126]) {
   INLINE_SPECIAL_TABLE[code] = 1;
 }
 
@@ -1552,16 +1599,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `==...==` (no `=` or `\n`, at least 1 char) -> wikiRaw verbatim
-  if (c === 61 && s.charCodeAt(pos + 1) === 61) {
-    let i = pos + 2;
-    while (i < s.length && s.charCodeAt(i) !== 61 && s.charCodeAt(i) !== 10) i++;
-    if (i > pos + 2 && s.charCodeAt(i) === 61 && s.charCodeAt(i + 1) === 61) {
-      return { text: s.slice(pos, i + 2), end: i + 2 };
-    }
-    return null;
-  }
-
   // `$...$` (`$(?=\S)[^$\n]*?\S$(?!\d)`) -> wikiRaw verbatim
   if (c === 36 && pos + 2 < s.length) {
     const nextCh = s.charCodeAt(pos + 1);
@@ -1692,14 +1729,26 @@ function matchRefLabel(s: string, pos: number): { label: string; end: number } |
 }
 
 interface DelimToken {
-  char: "*" | "_" | "~";
+  char: "*" | "_" | "~" | "=";
   origLen: number;
   remLen: number;
   canOpen: boolean;
   canClose: boolean;
+  srcStart: number;
+  srcEnd: number;
+  remAfter?: boolean;
 }
 
 type InlineToken = string | DelimToken;
+type AtomKind = "atom" | "mention";
+
+interface InlineAtomTracker {
+  atoms: number[];
+  mentions: number[];
+  tagHighlights: number[];
+  tagCandidates: number[];
+  nonText: Set<number> | null;
+}
 
 interface BracketEntry {
   tokenIdx: number;
@@ -1709,11 +1758,92 @@ interface BracketEntry {
   delimBottom: number;
 }
 
+const INLINE_TEXT_ATOM_RE = /(?:^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|\s\^[A-Za-z0-9-]+(?=\s*$)/u;
+
+function lowerBound(arr: number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((arr[mid] as number) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function hasInOpenRange(arr: number[], lo: number, hi: number): boolean {
+  if (arr.length === 0 || (arr[arr.length - 1] as number) <= lo) return false;
+  const idx = lowerBound(arr, lo + 1);
+  return idx < arr.length && (arr[idx] as number) < hi;
+}
+
+function pushSorted(arr: number[], idx: number): void {
+  const len = arr.length;
+  if (len === 0 || (arr[len - 1] as number) < idx) {
+    arr.push(idx);
+    return;
+  }
+  const pos = lowerBound(arr, idx);
+  if (arr[pos] !== idx) arr.splice(pos, 0, idx);
+}
+
+function truncateFrom(arr: number[], minIdx: number): void {
+  while (arr.length > 0 && (arr[arr.length - 1] as number) >= minIdx) {
+    arr.pop();
+  }
+}
+
+function hasInlineTextAtom(
+  tokens: InlineToken[],
+  openerTokIdx: number,
+  closerTokIdx: number,
+  nonText: Set<number> | null,
+): boolean {
+  let seg = "";
+  const flush = (): boolean => {
+    if (seg.length > 0) {
+      if ((seg.includes("#") || seg.includes("^")) && INLINE_TEXT_ATOM_RE.test(seg)) return true;
+      seg = "";
+    }
+    return false;
+  };
+  for (let k = openerTokIdx + 1; k < closerTokIdx; k++) {
+    if (nonText?.has(k)) {
+      if (flush()) return true;
+      continue;
+    }
+    const tok = tokens[k];
+    if (typeof tok === "string") {
+      seg += tok;
+      continue;
+    }
+    if (tok === undefined) continue;
+    if (tok.remLen === tok.origLen) {
+      seg += tok.char.repeat(tok.remLen);
+    } else if (tok.remLen === 0) {
+      if (flush()) return true;
+    } else if (tok.remAfter) {
+      if (flush()) return true;
+      seg += tok.char.repeat(tok.remLen);
+    } else {
+      seg += tok.char.repeat(tok.remLen);
+      if (flush()) return true;
+    }
+  }
+  return flush();
+}
+
 /**
- * CommonMark section 6.2 emphasis + GFM strikethrough delimiter resolution in O(N) time
+ * CommonMark section 6.2 emphasis + GFM strikethrough + wiki highlight delimiter resolution in O(N) time
  * using a doubly-linked delimiter list and per-key `openersBottom` tracking.
  */
-function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDelimIdx: number): void {
+function processEmphasis(
+  tokens: InlineToken[],
+  delimIndices: number[],
+  bottomDelimIdx: number,
+  src: string,
+  tracker: InlineAtomTracker,
+): void {
   const count = delimIndices.length - bottomDelimIdx;
   if (count <= 0) return;
 
@@ -1733,17 +1863,18 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
   };
 
   // Indexed by `(charIdx * 6) + (origLen % 3) * 2 + (canOpen ? 1 : 0)`, initialized to -1.
-  const openersBottom = new Int32Array(18).fill(-1);
+  const openersBottom = new Int32Array(24).fill(-1);
   let closerIdx = 0;
 
   while (closerIdx >= 0) {
-    const closer = tokens[delimIndices[bottomDelimIdx + closerIdx] as number];
+    const closerTokIdx = delimIndices[bottomDelimIdx + closerIdx] as number;
+    const closer = tokens[closerTokIdx];
     if (typeof closer !== "object" || closer.remLen === 0 || !closer.canClose) {
       closerIdx = next[closerIdx] as number;
       continue;
     }
 
-    const charSlot = closer.char === "*" ? 0 : closer.char === "_" ? 1 : 2;
+    const charSlot = closer.char === "*" ? 0 : closer.char === "_" ? 1 : closer.char === "~" ? 2 : 3;
     const bottomKey = charSlot * 6 + (closer.origLen % 3) * 2 + (closer.canOpen ? 1 : 0);
     const minOpener = openersBottom[bottomKey] as number;
 
@@ -1755,6 +1886,11 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       if (typeof opener === "object" && opener.remLen > 0 && opener.canOpen && opener.char === closer.char) {
         if (closer.char === "~") {
           if (opener.origLen <= 2 && closer.origLen <= 2 && opener.origLen === closer.origLen) {
+            found = true;
+            break;
+          }
+        } else if (closer.char === "=") {
+          if (opener.origLen === 2 && closer.origLen === 2) {
             found = true;
             break;
           }
@@ -1782,10 +1918,49 @@ function processEmphasis(tokens: InlineToken[], delimIndices: number[], bottomDe
       continue;
     }
 
-    const opener = tokens[delimIndices[bottomDelimIdx + openerIdx] as number] as DelimToken;
-    const useDelims = closer.char === "~" ? opener.remLen : opener.remLen >= 2 && closer.remLen >= 2 ? 2 : 1;
+    const openerTokIdx = delimIndices[bottomDelimIdx + openerIdx] as number;
+    const opener = tokens[openerTokIdx] as DelimToken;
+    const useDelims =
+      closer.char === "~" || closer.char === "="
+        ? opener.remLen
+        : opener.remLen >= 2 && closer.remLen >= 2
+          ? 2
+          : 1;
+    const rawStart = opener.srcEnd - useDelims;
+    const rawEnd = closer.srcStart + useDelims;
     opener.remLen -= useDelims;
     closer.remLen -= useDelims;
+    opener.srcEnd -= useDelims;
+    closer.srcStart += useDelims;
+    if (closer.remLen > 0) closer.remAfter = true;
+
+    // Mirror Milkdown's opaque `wiki_raw` preservation for highlights wrapping inline atoms
+    // and emphasis/strong/delete wrapping a `wiki_mention`.
+    const hasMention = hasInOpenRange(tracker.mentions, openerTokIdx, closerTokIdx);
+    const hasDirectAtom =
+      hasMention ||
+      (closer.char === "=" &&
+        (hasInOpenRange(tracker.atoms, openerTokIdx, closerTokIdx) ||
+          hasInOpenRange(tracker.tagHighlights, openerTokIdx, closerTokIdx)));
+    const hasTagAtom =
+      closer.char === "=" &&
+      !hasDirectAtom &&
+      hasInOpenRange(tracker.tagCandidates, openerTokIdx, closerTokIdx) &&
+      hasInlineTextAtom(tokens, openerTokIdx, closerTokIdx, tracker.nonText);
+    const collapseOpaque = hasMention || (closer.char === "=" && (hasDirectAtom || hasTagAtom));
+    if (collapseOpaque) {
+      for (let k = openerTokIdx + 1; k < closerTokIdx; k++) tokens[k] = "";
+      const rawText = src.slice(rawStart, rawEnd);
+      if (opener.remLen === 0 && closer.remLen === 0) {
+        tokens[openerTokIdx] = rawText;
+        tokens[closerTokIdx] = "";
+      } else if (openerTokIdx + 1 < closerTokIdx) {
+        tokens[openerTokIdx + 1] = rawText;
+      }
+      if (hasTagAtom) {
+        pushSorted(tracker.tagHighlights, closerTokIdx);
+      }
+    }
 
     // Splice out all delimiters strictly between opener and closer in O(1).
     next[openerIdx] = closerIdx;
@@ -1832,9 +2007,37 @@ function extractInlineText(
   }
   if (firstSpecial === n) return s;
 
+  const mayTrackAtoms = s.includes("==");
+  const mayTrackNonText = mayTrackAtoms && (s.includes("#") || s.includes("^"));
   const tokens: InlineToken[] = firstSpecial > 0 ? [s.slice(0, firstSpecial)] : [];
   const delimIndices: number[] = [];
   const brackets: BracketEntry[] = [];
+  const tracker: InlineAtomTracker = {
+    atoms: [],
+    mentions: [],
+    tagHighlights: [],
+    tagCandidates: [],
+    nonText: null,
+  };
+  if (mayTrackNonText && firstSpecial > 0) {
+    const lead = tokens[0] as string;
+    if (lead.includes("#") || lead.includes("^")) tracker.tagCandidates.push(0);
+  }
+  const markAtom = (idx: number, kind: AtomKind) => {
+    if (mayTrackAtoms) pushSorted(tracker.atoms, idx);
+    if (kind === "mention") pushSorted(tracker.mentions, idx);
+  };
+  const markNonText = (idx: number) => {
+    if (!mayTrackNonText) return;
+    tracker.nonText ??= new Set();
+    tracker.nonText.add(idx);
+  };
+  const pushPlainText = (text: string) => {
+    if (mayTrackNonText && (text.includes("#") || text.includes("^"))) {
+      tracker.tagCandidates.push(tokens.length);
+    }
+    tokens.push(text);
+  };
   let pos = firstSpecial;
 
   while (pos < n) {
@@ -1870,6 +2073,7 @@ function extractInlineText(
         ) {
           code = code.slice(1, -1);
         }
+        markNonText(tokens.length);
         tokens.push(code);
         pos = matchedEnd + tickLen;
         continue;
@@ -1879,10 +2083,20 @@ function extractInlineText(
       continue;
     }
 
-    // 2. Wiki inline atoms (`\[[...]]`, `![[...]]`, `[[...]]`, `[!callout]`, `%%...%%`, `==...==`, `$...$`)
-    if (c === 33 || c === 36 || c === 37 || c === 61 || c === 91 || c === 92) {
+    // 2. Wiki inline atoms (`\[[...]]`, `![[...]]`, `[[...]]`, `[!callout]`, `%%...%%`, `$...$`) and `@(vanr:...)` mentions
+    if (c === 64) {
+      const mention = matchWikiMentionAt(s, pos);
+      if (mention !== null) {
+        markAtom(tokens.length, "mention");
+        tokens.push(mention.raw);
+        pos = mention.end;
+        continue;
+      }
+    }
+    if (c === 33 || c === 36 || c === 37 || c === 91 || c === 92) {
       const atom = matchWikiInlineAtom(s, pos);
       if (atom !== null) {
+        markAtom(tokens.length, "atom");
         tokens.push(atom.text);
         pos = atom.end;
         continue;
@@ -1894,12 +2108,13 @@ function extractInlineText(
       if (pos + 1 < n) {
         const next = s.charCodeAt(pos + 1);
         if (next === 10) {
+          markAtom(tokens.length, "atom");
           tokens.push(" ");
           pos += 2;
           continue;
         }
         if (next < 128 && ASCII_PUNCT_TABLE[next] === 1) {
-          tokens.push(s[pos + 1] as string);
+          pushPlainText(s[pos + 1] as string);
           pos += 2;
           continue;
         }
@@ -1913,6 +2128,7 @@ function extractInlineText(
     if (c === 60) {
       const uriEnd = matchAutolinkUri(s, pos);
       if (uriEnd > pos) {
+        markNonText(tokens.length);
         tokens.push(s.slice(pos + 1, uriEnd - 1));
         pos = uriEnd;
         continue;
@@ -1920,12 +2136,15 @@ function extractInlineText(
       AUTOLINK_EMAIL_RE.lastIndex = pos;
       const email = AUTOLINK_EMAIL_RE.exec(s);
       if (email?.[1]) {
+        markNonText(tokens.length);
         tokens.push(email[1]);
         pos += email[0].length;
         continue;
       }
       const htmlEnd = matchInlineHtml(s, pos);
       if (htmlEnd > pos) {
+        markAtom(tokens.length, "atom");
+        tokens.push("");
         pos = htmlEnd;
         continue;
       }
@@ -1938,7 +2157,7 @@ function extractInlineText(
     if (c === 38) {
       const ent = decodeEntity(s, pos);
       if (ent !== null) {
-        tokens.push(ent.value);
+        pushPlainText(ent.value);
         pos = ent.end;
         continue;
       }
@@ -2057,12 +2276,47 @@ function extractInlineText(
       }
 
       if (isRefLink) {
+        truncateFrom(tracker.atoms, opener.tokenIdx);
+        truncateFrom(tracker.mentions, opener.tokenIdx);
+        truncateFrom(tracker.tagHighlights, opener.tokenIdx);
+        truncateFrom(tracker.tagCandidates, opener.tokenIdx);
+        if (tracker.nonText !== null) {
+          for (let k = opener.tokenIdx; k < tokens.length; k++) tracker.nonText.delete(k);
+        }
         tokens.length = opener.tokenIdx;
         delimIndices.length = opener.delimBottom;
+        markAtom(tokens.length, "atom");
         tokens.push(s.slice(opener.srcPos, endPos));
       } else {
-        processEmphasis(tokens, delimIndices, opener.delimBottom);
-        tokens[opener.tokenIdx] = "";
+        const linkHasMention =
+          !opener.isImage &&
+          tracker.mentions.length > 0 &&
+          (tracker.mentions[tracker.mentions.length - 1] as number) > opener.tokenIdx;
+        if (linkHasMention) {
+          truncateFrom(tracker.atoms, opener.tokenIdx);
+          truncateFrom(tracker.mentions, opener.tokenIdx);
+          truncateFrom(tracker.tagHighlights, opener.tokenIdx);
+          truncateFrom(tracker.tagCandidates, opener.tokenIdx);
+          if (tracker.nonText !== null) {
+            for (let k = opener.tokenIdx; k < tokens.length; k++) tracker.nonText.delete(k);
+          }
+          tokens.length = opener.tokenIdx;
+          delimIndices.length = opener.delimBottom;
+          markAtom(tokens.length, "mention");
+          tokens.push(s.slice(opener.srcPos, endPos));
+        } else {
+          processEmphasis(tokens, delimIndices, opener.delimBottom, s, tracker);
+          tokens[opener.tokenIdx] = "";
+          if (mayTrackNonText) {
+            markNonText(opener.tokenIdx);
+            markNonText(tokens.length);
+            tokens.push("");
+          }
+          if (opener.isImage) {
+            truncateFrom(tracker.mentions, opener.tokenIdx);
+            markAtom(tokens.length - 1, "atom");
+          }
+        }
       }
 
       if (!opener.isImage) {
@@ -2076,34 +2330,50 @@ function extractInlineText(
       continue;
     }
 
-    // 10. Emphasis (`*`, `_`) and GFM strikethrough (`~`) delimiter runs
-    if (c === 42 || c === 95 || c === 126) {
-      const ch = c === 42 ? "*" : c === 95 ? "_" : "~";
+    // 10. Emphasis (`*`, `_`), GFM strikethrough (`~`), and wiki highlight (`==`) delimiter runs
+    if (c === 42 || c === 95 || c === 126 || c === 61) {
+      const ch = c === 42 ? "*" : c === 95 ? "_" : c === 126 ? "~" : "=";
       let runLen = 0;
       while (pos + runLen < n && s.charCodeAt(pos + runLen) === c) runLen++;
 
       const before = classifyFlankChar(s, pos - 1, true);
       const after = classifyFlankChar(s, pos + runLen, false);
+      const prevCode = pos > 0 ? s.charCodeAt(pos - 1) : -1;
+      const nextCode = pos + runLen < n ? s.charCodeAt(pos + runLen) : -1;
 
       const leftFlanking = !after.ws && (!after.punct || before.ws || before.punct);
       const rightFlanking = !before.ws && (!before.punct || after.ws || after.punct);
+      // Micromark loosens `*`/`_` open/close adjacent to other attention markers (`~`, `=`).
+      const attnOpen = leftFlanking || nextCode === 126 || nextCode === 61;
+      const attnClose = rightFlanking || prevCode === 126 || prevCode === 61;
 
       let canOpen: boolean;
       let canClose: boolean;
       if (ch === "_") {
-        canOpen = leftFlanking && (!rightFlanking || before.punct);
-        canClose = rightFlanking && (!leftFlanking || after.punct);
+        canOpen = attnOpen && (!attnClose || before.punct);
+        canClose = attnClose && (!attnOpen || after.punct);
       } else if (ch === "~") {
         canOpen = runLen <= 2 && leftFlanking;
         canClose = runLen <= 2 && rightFlanking;
+      } else if (ch === "=") {
+        canOpen = runLen === 2 && !after.ws;
+        canClose = runLen === 2 && !before.ws;
       } else {
-        canOpen = leftFlanking;
-        canClose = rightFlanking;
+        canOpen = attnOpen;
+        canClose = attnClose;
       }
 
       if (canOpen || canClose) {
         delimIndices.push(tokens.length);
-        tokens.push({ char: ch, origLen: runLen, remLen: runLen, canOpen, canClose });
+        tokens.push({
+          char: ch,
+          origLen: runLen,
+          remLen: runLen,
+          canOpen,
+          canClose,
+          srcStart: pos,
+          srcEnd: pos + runLen,
+        });
       } else {
         tokens.push(s.slice(pos, pos + runLen));
       }
@@ -2126,10 +2396,10 @@ function extractInlineText(
       if (ch < 128 && INLINE_SPECIAL_TABLE[ch] === 1) break;
       pos++;
     }
-    tokens.push(s.slice(textStart, pos));
+    pushPlainText(s.slice(textStart, pos));
   }
 
-  processEmphasis(tokens, delimIndices, 0);
+  processEmphasis(tokens, delimIndices, 0, s, tracker);
 
   if (tokens.length === 1) return tokens[0] as string;
   return (tokens as string[]).join("");
@@ -2230,6 +2500,18 @@ function extractBlockText(
         }
         break;
       }
+      case "toggle": {
+        if (node.summary) parts.push(node.summary);
+        const children = node.children;
+        for (let i = children.length - 1; i >= 0; i--) {
+          work.push({
+            node: children[i] as BlockNode,
+            inFlow: true,
+            isFirstInListItem: false,
+          });
+        }
+        break;
+      }
       case "blockquote":
       case "list":
       case "footnote_definition":
@@ -2268,6 +2550,8 @@ function blockNodeType(node: BlockNode): WikiProvenanceBlockType {
       return "table";
     case "thematic_break":
       return "thematic_break";
+    case "toggle":
+      return "toggle";
     default:
       return "paragraph";
   }
