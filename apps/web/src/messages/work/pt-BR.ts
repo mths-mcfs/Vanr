@@ -1655,6 +1655,24 @@ export default {
   "project.calendar.undatedTitle": "Tarefas sem data",
   "project.calendar.undatedCount": { one: "{count} sem data", other: "{count} sem data" },
 
+  "project.board.label": "Quadro do projeto",
+  "project.board.sortedNotice": "Ordenado por {sort}. Arrastar muda apenas o status.",
+  "project.board.grabHint":
+    "Espaço ou Enter para pegar, setas para mover, Espaço ou Enter para soltar, Esc para cancelar.",
+  "project.board.grabHintSorted":
+    "Espaço ou Enter para pegar, setas esquerda ou direita para mudar o status, Espaço ou Enter para soltar, Esc para cancelar.",
+  "project.board.pickedSorted": "#{number} pega em {column}.",
+  "project.board.movingSorted": "#{number} está sobre {column}.",
+  "project.board.droppedSorted": "#{number} movida para {column}.",
+  "project.board.cardActions": "Opções de movimento para #{number}",
+  "project.board.moveToStatus": "Mover para status",
+  "project.board.reorder": "Posição na coluna",
+  "project.board.moveUp": "Mover para cima",
+  "project.board.moveDown": "Mover para baixo",
+  "project.board.overdue": "Atrasada: {date}",
+  "project.board.dueOn": "Prazo {date}",
+  "project.board.checklistCount": "{done}/{total} itens de checklist",
+
   "project.timeline.label": "Cronograma do projeto",
   "project.timeline.nav": "Navegação do cronograma",
   "project.timeline.previousWeek": "Semana anterior",
