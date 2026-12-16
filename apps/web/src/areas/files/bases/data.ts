@@ -138,8 +138,8 @@ type Saves = {
    * it wait. A later move among the cards of that column was made on it, and takes it along.
    */
   refused: Map<string, Record<string, unknown>>;
-  /** Confirmed local version transitions per row so pinned drafts advance across this client's own saves. */
-  transitions: Map<string, Map<number, number>>;
+  /** Confirmed local version intervals per row so pinned drafts advance across this client's own saves. */
+  transitions: Map<string, VersionRange[]>;
 };
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
@@ -175,35 +175,41 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   return left;
 }
 
-const MAX_TRANSITIONS = 64;
+type VersionRange = { from: number; to: number };
+const MAX_RANGES = 64;
 
-function recordTransition(
-  transitions: Map<string, Map<number, number>>,
-  key: string,
-  from: number,
-  to: number,
-) {
+function recordTransition(transitions: Map<string, VersionRange[]>, key: string, from: number, to: number) {
   if (to <= from) return;
-  let chain = transitions.get(key);
-  if (chain === undefined) {
-    chain = new Map();
-    transitions.set(key, chain);
+  const ranges = transitions.get(key) ?? [];
+  const merged: VersionRange[] = [];
+  let nextFrom = from;
+  let nextTo = to;
+  let inserted = false;
+  for (const range of ranges) {
+    if (range.to < nextFrom) {
+      merged.push(range);
+    } else if (nextTo < range.from) {
+      if (!inserted) {
+        merged.push({ from: nextFrom, to: nextTo });
+        inserted = true;
+      }
+      merged.push(range);
+    } else {
+      nextFrom = Math.min(nextFrom, range.from);
+      nextTo = Math.max(nextTo, range.to);
+    }
   }
-  chain.set(from, to);
-  if (chain.size > MAX_TRANSITIONS) {
-    const oldest = chain.keys().next().value;
-    if (oldest !== undefined) chain.delete(oldest);
-  }
+  if (!inserted) merged.push({ from: nextFrom, to: nextTo });
+  if (merged.length > MAX_RANGES) merged.splice(0, merged.length - MAX_RANGES);
+  transitions.set(key, merged);
 }
 
-function resolveLocalChain(chain: Map<number, number> | undefined, originVersion: number): number {
-  if (chain === undefined) return originVersion;
-  let current = originVersion;
-  while (true) {
-    const next = chain.get(current);
-    if (next === undefined || next <= current) return current;
-    current = next;
+function resolveLocalChain(ranges: VersionRange[] | undefined, originVersion: number): number {
+  if (ranges === undefined) return originVersion;
+  for (const range of ranges) {
+    if (originVersion >= range.from && originVersion <= range.to) return range.to;
   }
+  return originVersion;
 }
 
 /** Explicit outcome of saving a row so callers can keep unsaved drafts and abort navigation on failure. */

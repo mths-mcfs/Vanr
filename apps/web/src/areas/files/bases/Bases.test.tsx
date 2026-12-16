@@ -1234,4 +1234,31 @@ describe("row dirty state and exit guards", () => {
         .map((c) => c.params.parentVersion),
     ).toEqual([1, 2]);
   });
+
+  test("S11: 64 and 65 consecutive local property edits still allow saving an open v1 note", async () => {
+    for (const edits of [64, 65]) {
+      const server = newServer();
+      const { tasks } = ids(server);
+      const wash = tasks.rows[0];
+      const app = await renderApp({
+        path: `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}&row=${wash?.id}`,
+        signedInAs: "usr_ana",
+        server,
+      });
+      const panel = await screen.findByRole("dialog", { name: "Row" });
+      await app.user.type(await within(panel).findByRole("textbox", { name: "Page text" }), `Note ${edits}`);
+      const status = within(panel).getByRole("combobox", { name: "Status of Wash" });
+      for (let i = 0; i < edits; i++) {
+        fireEvent.change(status, { target: { value: i % 2 === 0 ? "doing" : "todo" } });
+      }
+      await waitFor(() => expect(wash?.version).toBe(edits + 1));
+      await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+      await waitFor(() => expect(wash?.body).toBe(`Note ${edits}`));
+      expect(wash?.version).toBe(edits + 2);
+      expect(within(panel).queryByRole("alert") === null).toBe(true);
+      const bodyCall = server.calls.filter((c) => c.method === "updateBaseRow").at(-1);
+      expect(bodyCall?.params.parentVersion).toBe(edits + 1);
+      app.unmount();
+    }
+  });
 });
