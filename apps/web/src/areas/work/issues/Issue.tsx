@@ -4,8 +4,9 @@
 // structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
 // an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
 // activity log with the comment box. The same detail opens in the board/project side-peek.
+import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
 import {
   Button,
@@ -38,7 +39,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -66,7 +67,7 @@ import {
   useOutcome,
 } from "./shared.tsx";
 import { TaskChecklists } from "./TaskChecklists.tsx";
-import { TaskDelegationDrawer } from "./TaskDelegationDrawer.tsx";
+import { type DelegationAiAccess, TaskDelegationDrawer } from "./TaskDelegationDrawer.tsx";
 import { TaskTagsPicker } from "./TaskTagsPicker.tsx";
 
 const NUMBER = /^[1-9][0-9]{0,9}$/;
@@ -203,15 +204,21 @@ export function IssueDetail({
   const resolvedMatches = columnsList?.some((column) => column.id === issue.columnId) ?? false;
   const mutableColumns = resolvedMatches && columnsList !== undefined ? [...columnsList] : [];
 
-  const projectsQuery = useApiQuery("listProjects", { workspaceId, query: { includeArchived: true } });
-  const currentProject = useMemo(
-    () => (projectId === null ? null : (projectsQuery.data?.find((each) => each.id === projectId) ?? null)),
-    [projectId, projectsQuery.data],
+  const currentProjectQuery = useApiQuery(
+    "getProject",
+    { workspaceId, projectId: projectId ?? "" },
+    { enabled: projectId !== null },
   );
+  const projectsQuery = useApiQuery("listProjects", { workspaceId, query: { includeArchived: true } });
+  const currentProject = projectId === null ? null : (currentProjectQuery.data ?? null);
   const selectableProjects = useMemo(() => {
     const all = projectsQuery.data ?? [];
-    return all.filter((each) => each.archivedAt === null || each.id === projectId);
-  }, [projectId, projectsQuery.data]);
+    const list = all.filter((each) => each.archivedAt === null || each.id === projectId);
+    if (currentProject !== null && !list.some((each) => each.id === currentProject.id)) {
+      return [currentProject, ...list];
+    }
+    return list;
+  }, [currentProject, projectId, projectsQuery.data]);
 
   // D6: only query project members when the task belongs to a private project and the user isn't admin.
   const privateMembers = useApiQuery(
@@ -219,23 +226,82 @@ export function IssueDetail({
     { workspaceId, projectId: projectId ?? "" },
     { enabled: projectId !== null && currentProject?.visibility === "private" && !isAdmin },
   );
-  const privateRole =
-    currentProject?.visibility === "private" && !isAdmin
-      ? (privateMembers.data?.find((member) => member.userId === myId)?.role ?? null)
-      : null;
-  const canEdit = privateRole !== "viewer";
-  const canManageProject =
-    isAdmin ||
-    (currentProject !== null && (currentProject.visibility !== "private" || privateRole === "manager"));
+  const isProjectCreator =
+    currentProject !== null && currentProject.createdBy !== null && currentProject.createdBy === myId;
+  // S4 / D7: sector leads manage tags on their sector's projects alongside admins and project creators.
+  const sectorMembers = useApiQuery(
+    "listSectorMembers",
+    { workspaceId, sectorId: currentProject?.sectorId ?? "" },
+    {
+      enabled:
+        !isAdmin &&
+        !isProjectCreator &&
+        currentProject !== null &&
+        currentProject.visibility !== "private" &&
+        currentProject.sectorId !== null,
+    },
+  );
+  const isSectorLead =
+    sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
+
+  // S1: fail closed whenever a task belongs to a project whose metadata or private membership isn't confirmed yet.
+  let canEdit = false;
+  let canComment = false;
+  let canManageProject = false;
+  let aiAccess: DelegationAiAccess = "allowed";
+  let permissionsError: unknown = null;
+  if (projectId === null) {
+    canEdit = true;
+    canComment = true;
+    aiAccess = "allowed";
+  } else if (currentProject === null) {
+    aiAccess = currentProjectQuery.isError ? "error" : "loading";
+    permissionsError = currentProjectQuery.isError ? currentProjectQuery.error : null;
+  } else if (currentProject.visibility === "private") {
+    aiAccess = "private";
+    if (isAdmin) {
+      canEdit = true;
+      canComment = true;
+      canManageProject = true;
+    } else if (privateMembers.data === undefined) {
+      permissionsError = privateMembers.isError ? privateMembers.error : null;
+    } else {
+      const privateRole = privateMembers.data.find((member) => member.userId === myId)?.role ?? null;
+      canEdit = privateRole === "editor" || privateRole === "manager";
+      canComment = canEdit;
+      canManageProject = privateRole === "manager";
+    }
+  } else {
+    aiAccess = "allowed";
+    canEdit = true;
+    canComment = true;
+    canManageProject = isAdmin || isProjectCreator || isSectorLead;
+  }
+
+  const retryPermissions = () => {
+    if (projectId !== null && currentProjectQuery.isError) void currentProjectQuery.refetch();
+    if (currentProject?.visibility === "private" && !isAdmin && privateMembers.isError) {
+      void privateMembers.refetch();
+    }
+  };
 
   const fields = useApiQuery("listIssueFields", { workspaceId });
   const sector = useIssueSector(workspaceId, currentProject?.sectorId ?? null, issue.channelId);
   const outcome = useOutcome();
+  const client = useVanrClient();
+  const queryClient = useQueryClient();
   const [managing, setManaging] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(issue.title);
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(issue.description);
+
+  useEffect(() => {
+    if (!canEdit) {
+      setEditingTitle(false);
+      setEditingDesc(false);
+    }
+  }, [canEdit]);
 
   const refreshes = (args: { body: IssuePatch }, updated: Issue) => {
     const targetProjectId =
@@ -270,6 +336,16 @@ export function IssueDetail({
       { onSuccess: () => outcome.done(toastMessage ?? t("issue.saved")) },
     );
 
+  const patchLabelsAsync = async (labels: string[]): Promise<Issue> => {
+    const updated = await update.mutateAsync({ workspaceId, issueId: issue.id, body: { labels } });
+    queryClient.setQueryData(
+      queryKey(client, "getIssueBySeq", { workspaceId, issueSeq: String(issue.number) }),
+      updated,
+    );
+    outcome.done(t("issue.saved"));
+    return updated;
+  };
+
   const columnName = useColumnName();
   const ago = useRelativeTime();
   const busy = update.isPending;
@@ -282,6 +358,7 @@ export function IssueDetail({
   };
 
   const saveTitle = () => {
+    if (!canEdit || busy) return;
     const trimmed = titleDraft.trim();
     if (trimmed === "" || trimmed === issue.title) {
       setEditingTitle(false);
@@ -306,6 +383,7 @@ export function IssueDetail({
   };
 
   const saveDesc = () => {
+    if (!canEdit || busy) return;
     if (descDraft === issue.description) {
       setEditingDesc(false);
       return;
@@ -487,6 +565,13 @@ export function IssueDetail({
             </div>
           </Callout>
         )}
+        {permissionsError !== null && (
+          <PartError
+            title={t("issue.permissionsFailed")}
+            error={permissionsError}
+            onRetry={retryPermissions}
+          />
+        )}
         {!providedMatches && columnsQuery.isError && columnsQuery.data === undefined && (
           <PartError
             title={t("issue.columnsFailed")}
@@ -564,7 +649,7 @@ export function IssueDetail({
                   size="sm"
                   aria-label={t("issue.project")}
                   value={projectId ?? NO_PROJECT}
-                  disabled={busy || !canEdit}
+                  disabled={busy || !canEdit || projectsQuery.isPending || projectsQuery.isError}
                   onValueChange={(value) => patch({ projectId: value === NO_PROJECT ? null : value })}
                 >
                   <SelectItem value={NO_PROJECT}>{t("issue.noProject")}</SelectItem>
@@ -645,7 +730,7 @@ export function IssueDetail({
                   canEdit={canEdit}
                   canManageProject={canManageProject}
                   busy={busy}
-                  onPatch={(body) => patch(body)}
+                  onPatchLabels={patchLabelsAsync}
                 />
               }
             />
@@ -673,14 +758,16 @@ export function IssueDetail({
         <TaskDelegationDrawer
           workspaceId={workspaceId}
           issue={issue}
-          project={currentProject}
+          aiAccess={aiAccess}
+          permissionsError={permissionsError}
+          onRetryPermissions={retryPermissions}
           columns={mutableColumns}
           actors={actors}
           busy={busy}
           canEdit={canEdit}
           onPatch={(body) => patch(body)}
         />
-        <Activity workspaceId={workspaceId} issue={issue} actors={actors} />
+        <Activity workspaceId={workspaceId} issue={issue} actors={actors} canComment={canComment} />
         {managing && (
           <FieldsDialog
             workspaceId={workspaceId}
@@ -773,7 +860,17 @@ function IssueDates({
 }
 
 /** What happened on the issue as a calm log: events as quiet lines, comments as conversation, then the box. */
-function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
+function Activity({
+  workspaceId,
+  issue,
+  actors,
+  canComment,
+}: {
+  workspaceId: string;
+  issue: Issue;
+  actors: Actors;
+  canComment: boolean;
+}) {
   const t = useMessages("work");
   const ago = useRelativeTime();
   const outcome = useOutcome();
@@ -791,7 +888,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
   const line = useActivityLine(actors);
   const send = () => {
     const body = text.trim();
-    if (body === "" || comment.isPending) return;
+    if (!canComment || body === "" || comment.isPending) return;
     comment.mutate(
       { workspaceId, issueId: issue.id, body: { text: body } },
       {
@@ -861,7 +958,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           maxLength={COMMENT_MAX}
           placeholder={t("issue.commentPlaceholder")}
           // What is typed while it goes out would be emptied with what went out.
-          disabled={comment.isPending}
+          disabled={!canComment || comment.isPending}
           onChange={(event) => setText(event.target.value)}
         />
         <Button
@@ -871,7 +968,7 @@ function Activity({ workspaceId, issue, actors }: { workspaceId: string; issue: 
           type="submit"
           icon={<ArrowUp size={16} />}
           aria-label={t("issue.commentSend")}
-          disabled={text.trim() === ""}
+          disabled={!canComment || text.trim() === ""}
           loading={comment.isPending}
         />
       </form>

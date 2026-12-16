@@ -5,7 +5,7 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueColumn, IssueRef } from "@vanr/contract";
 import { Button, Checkbox, Group, GroupActions, Input, Row, Select, SelectItem } from "@vanr/ui";
 import { Plus, X } from "lucide-react";
-import { type ComponentPropsWithoutRef, useMemo, useState } from "react";
+import { type ComponentPropsWithoutRef, useState } from "react";
 import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { safeHref } from "../RichText.tsx";
@@ -42,11 +42,7 @@ export function Relations({
   const outcome = useOutcome();
   const [subTitle, setSubTitle] = useState("");
   const projectId = issue.projectId ?? null;
-  const all = useApiQuery(
-    "listIssues",
-    { workspaceId },
-    { enabled: (!isClosed(issue.status) && canEdit) || issue.subIssues.length > 0 },
-  );
+  const all = useApiQuery("listIssues", { workspaceId }, { enabled: !isClosed(issue.status) && canEdit });
 
   const refreshes = () => [
     { method: "getIssueBySeq" as const, args: { workspaceId, issueSeq: String(issue.number) } },
@@ -76,35 +72,6 @@ export function Relations({
     invalidates: refreshes,
     onError: (error) => outcome.failed(error),
   });
-
-  // Sort subtasks by subtaskPosition ASC (nulls last), then sequence number ASC.
-  const subPositions = useMemo(() => {
-    const map = new Map<string, number | null>();
-    for (const item of all.data ?? []) {
-      map.set(item.id, item.subtaskPosition ?? null);
-    }
-    return map;
-  }, [all.data]);
-
-  const orderedSubIssues = useMemo(() => {
-    return [...issue.subIssues].sort((a, b) => {
-      const ap = subPositions.get(a.id) ?? null;
-      const bp = subPositions.get(b.id) ?? null;
-      if (ap !== null && bp !== null && ap !== bp) return ap - bp;
-      if (ap !== null && bp === null) return -1;
-      if (ap === null && bp !== null) return 1;
-      return a.number - b.number;
-    });
-  }, [issue.subIssues, subPositions]);
-
-  const nextSubPosition = useMemo(() => {
-    let max = -1024;
-    for (const sub of issue.subIssues) {
-      const pos = subPositions.get(sub.id);
-      if (typeof pos === "number" && pos > max) max = pos;
-    }
-    return max < 0 ? issue.subIssues.length * 1024 : max + 1024;
-  }, [issue.subIssues, subPositions]);
 
   const doneColumn = columns.find((col) => col.stage === "done");
   const todoColumn =
@@ -139,7 +106,6 @@ export function Relations({
           parentId: issue.id,
           ...(issue.projectId !== undefined && { projectId: issue.projectId }),
           ...(issue.channelId !== null && { channelId: issue.channelId }),
-          subtaskPosition: nextSubPosition,
         },
       },
       {
@@ -153,7 +119,7 @@ export function Relations({
 
   const empty =
     issue.parent === null &&
-    orderedSubIssues.length === 0 &&
+    issue.subIssues.length === 0 &&
     issue.blockedBy.length === 0 &&
     issue.blocks.length === 0 &&
     issue.pullRequests.length === 0 &&
@@ -165,7 +131,8 @@ export function Relations({
         {empty && <Row kind="property" className="work-issue__quiet" title={t("relations.none")} />}
         {issue.parent !== null && linked(issue.parent, t("relations.parent"))}
 
-        {orderedSubIssues.map((sub) => {
+        {/* S5: trust server-guaranteed subIssues ordering (subtaskPosition ASC NULLS LAST, number ASC). */}
+        {issue.subIssues.map((sub) => {
           const isDone = sub.status === "done";
           const target = isDone ? todoColumn : doneColumn;
           const subBusy = toggleSub.isPending && toggleSub.variables?.issueId === sub.id;

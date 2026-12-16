@@ -3,12 +3,13 @@
 // reveals sector delegation (`delegatedSectorId`) and agent/AI controls respecting D4 (no AI
 // agent delegation on private projects).
 import { useApiQuery } from "@vanr/client/react";
-import type { Issue, IssueColumn, IssuePatch, Project } from "@vanr/contract";
+import type { Issue, IssueColumn, IssuePatch } from "@vanr/contract";
 import { Button, Callout, Chip, Group, Row, Select, SelectItem } from "@vanr/ui";
 import { ChevronDown, ChevronUp, Sparkles } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useMessages } from "../../../i18n/react.tsx";
 import { isArchived } from "../../sectors/shared.ts";
+import { PartError, PartLoading } from "../parts.tsx";
 import { Triage, useSuggestTriage } from "./Ai.tsx";
 import { Criteria } from "./Criteria.tsx";
 import { AgentPart } from "./Delegation.tsx";
@@ -17,10 +18,14 @@ import { type Actors, Part } from "./shared.tsx";
 
 const NO_SECTOR = "__none";
 
+export type DelegationAiAccess = "allowed" | "private" | "loading" | "error";
+
 export function TaskDelegationDrawer({
   workspaceId,
   issue,
-  project,
+  aiAccess,
+  permissionsError,
+  onRetryPermissions,
   columns,
   actors,
   busy,
@@ -29,7 +34,9 @@ export function TaskDelegationDrawer({
 }: {
   workspaceId: string;
   issue: Issue;
-  project: Project | null;
+  aiAccess: DelegationAiAccess;
+  permissionsError: unknown;
+  onRetryPermissions: () => void;
   columns: IssueColumn[];
   actors: Actors;
   busy: boolean;
@@ -40,7 +47,6 @@ export function TaskDelegationDrawer({
   const panelId = useId();
   const [open, setOpen] = useState(false);
 
-  const isPrivateProject = project?.visibility === "private";
   const delegatedSectorId = issue.delegatedSectorId ?? null;
 
   // Fetch sectors when the drawer is open or when a delegated sector chip needs its name.
@@ -97,7 +103,7 @@ export function TaskDelegationDrawer({
                 : actors.name(issue.delegate)}
             </Chip>
           )}
-          {!isPrivateProject && issue.triage?.state === "pending" && <Chip>{t("triage.chip")}</Chip>}
+          {aiAccess === "allowed" && issue.triage?.state === "pending" && <Chip>{t("triage.chip")}</Chip>}
         </div>
       </div>
 
@@ -131,10 +137,18 @@ export function TaskDelegationDrawer({
             </Group>
           </Part>
 
-          {isPrivateProject ? (
+          {aiAccess === "private" ? (
             <Callout tone="info" role="status">
               {t("delegationDrawer.privateNotice")}
             </Callout>
+          ) : aiAccess === "loading" ? (
+            <PartLoading />
+          ) : aiAccess === "error" ? (
+            <PartError
+              title={t("issue.permissionsFailed")}
+              error={permissionsError}
+              onRetry={onRetryPermissions}
+            />
           ) : (
             <>
               {issue.triage?.state === "pending" ? (

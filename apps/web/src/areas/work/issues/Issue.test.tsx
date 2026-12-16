@@ -464,4 +464,426 @@ describe("human task detail (PR-13)", () => {
     await waitFor(() => expect(server.work.issues[0]?.delegatedSectorId).toBe("sec_print"));
     expect(await screen.findByText("Sector: Print room")).toBeDefined();
   });
+
+  test("S1: delayed private project membership keeps viewer read-only before and after resolution", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((i) => i.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_roadmap";
+    first.columnId = "col_prj_roadmap_todo";
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "viewer",
+      createdAt: AT,
+    });
+    const heldMembers = server.hold("listProjectMembers");
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    // While listProjectMembers is still pending: fail closed on editing, comments, checklists, tags and AI.
+    expect(screen.queryByRole("button", { name: "Edit title" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Edit description" }) === null).toBe(true);
+    expect(screen.getByRole("combobox", { name: "Priority" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("textbox", { name: "Comment" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Add checklist" }) === null).toBe(true);
+    expect(screen.queryByRole("button", { name: "Manage tags" }) === null).toBe(true);
+
+    // Delegation & AI drawer on a private project never offers Hand to Scout even while members load.
+    await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(
+      await screen.findByText(
+        "This task belongs to a private project. AI agents cannot access or be delegated to private project tasks.",
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
+
+    // Release membership (viewer): all editing and commenting stays disabled.
+    await act(async () => heldMembers.release());
+    await waitFor(() => expect(server.calls.some((call) => call.method === "listProjectMembers")).toBe(true));
+    expect(screen.queryByRole("button", { name: "Edit title" }) === null).toBe(true);
+    expect(screen.getByRole("textbox", { name: "Comment" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Add checklist" }) === null).toBe(true);
+  });
+
+  test("S1: 503 on listProjects or getProject for a private project never offers Hand to Scout and offers Retry", async () => {
+    // 1) listProjects 503: getProject still confirms privacy so D4 holds and Hand to Scout is never shown.
+    const server1 = newServer();
+    const issue1 = server1.work.issues.find((i) => i.number === 1);
+    if (issue1 === undefined) throw new Error("Expected seeded issue #1");
+    issue1.projectId = "prj_roadmap";
+    issue1.columnId = "col_prj_roadmap_todo";
+    server1.force("listProjects", { kind: "error", status: 503, code: "unavailable" }, 4);
+
+    const app1 = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server: server1 });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await app1.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(
+      await screen.findByText(
+        "This task belongs to a private project. AI agents cannot access or be delegated to private project tasks.",
+      ),
+    ).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
+    app1.unmount();
+
+    // 2) getProject 503: fail closed (read-only + Retry, never offering Hand to Scout) and recover on Retry.
+    const server2 = newServer();
+    const issue2 = server2.work.issues.find((i) => i.number === 1);
+    if (issue2 === undefined) throw new Error("Expected seeded issue #1");
+    issue2.projectId = "prj_roadmap";
+    issue2.columnId = "col_prj_roadmap_todo";
+    server2.force("getProject", { kind: "error", status: 503, code: "unavailable" }, 4);
+
+    const app2 = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server: server2 });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    expect(await screen.findByText("Permissions for this task could not be verified")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Edit title" }) === null).toBe(true);
+    expect(screen.getByRole("textbox", { name: "Comment" }).hasAttribute("disabled")).toBe(true);
+
+    await app2.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
+    expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
+
+    // Clicking Retry refetches getProject, confirms private project D4 notice, and restores admin edit access.
+    const retryBtn = screen.getAllByRole("button", { name: "Retry" })[0];
+    if (retryBtn === undefined) throw new Error("Expected Retry button");
+    await app2.user.click(retryBtn);
+    expect(
+      await screen.findByText(
+        "This task belongs to a private project. AI agents cannot access or be delegated to private project tasks.",
+      ),
+    ).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Edit title" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
+  });
+
+  test("S2: projectless tasks only show workspace tags, and global + project name collisions render one toggle with scoped deletes", async () => {
+    const server = newServer();
+    server.work.workTags.push(
+      {
+        id: "wtg_global_shared",
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        name: "UrgentPrint",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtg_cat_shared",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_catalogue",
+        name: "UrgentPrint",
+        color: "rose",
+        createdAt: AT,
+      },
+      {
+        id: "wtg_road_only",
+        workspaceId: "workspace_birchwood",
+        projectId: "prj_roadmap",
+        name: "PrivateRoadmapTag",
+        color: "violet",
+        createdAt: AT,
+      },
+    );
+
+    // Task #1 has projectId === null: must NOT show prj_roadmap or prj_catalogue tags.
+    const app1 = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await app1.user.click(
+      within(screen.getByRole("region", { name: "Details" })).getByRole("button", { name: "Manage tags" }),
+    );
+    const popover1 = await screen.findByRole("dialog", { name: "Task tags" });
+    expect(await within(popover1).findByRole("button", { name: "Toggle tag UrgentPrint" })).toBeDefined();
+    expect(within(popover1).queryByRole("button", { name: "Toggle tag PrivateRoadmapTag" }) === null).toBe(
+      true,
+    );
+    app1.unmount();
+
+    // Task #2 in prj_catalogue has both global and project tags named "UrgentPrint": one toggle, two scoped delete buttons.
+    const second = server.work.issues.find((i) => i.number === 2);
+    if (second === undefined) throw new Error("Expected seeded issue #2");
+    second.projectId = "prj_catalogue";
+    second.columnId = "col_prj_catalogue_in_progress";
+
+    const app2 = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+    await app2.user.click(
+      within(screen.getByRole("region", { name: "Details" })).getByRole("button", { name: "Manage tags" }),
+    );
+    const popover2 = await screen.findByRole("dialog", { name: "Task tags" });
+    expect(await within(popover2).findAllByRole("button", { name: "Toggle tag UrgentPrint" })).toHaveLength(
+      1,
+    );
+    expect(within(popover2).getByRole("button", { name: "Delete project tag UrgentPrint" })).toBeDefined();
+    expect(within(popover2).getByRole("button", { name: "Delete workspace tag UrgentPrint" })).toBeDefined();
+    expect(within(popover2).queryByRole("button", { name: "Toggle tag PrivateRoadmapTag" }) === null).toBe(
+      true,
+    );
+  });
+
+  test("S3: creating a tag while applying, removing, and remotely updating labels preserves all live labels", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((i) => i.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.labels = ["Keep", "Drop"];
+    server.work.workTags.push(
+      {
+        id: "wtg_a",
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        name: "A",
+        color: "cobalt",
+        createdAt: AT,
+      },
+      {
+        id: "wtg_keep",
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        name: "Keep",
+        color: "moss",
+        createdAt: AT,
+      },
+      {
+        id: "wtg_drop",
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        name: "Drop",
+        color: "clay",
+        createdAt: AT,
+      },
+    );
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const details = screen.getByRole("region", { name: "Details" });
+    await app.user.click(within(details).getByRole("button", { name: "Manage tags" }));
+    const popover = await screen.findByRole("dialog", { name: "Task tags" });
+
+    // Hold createWorkTag("B").
+    const heldCreate = server.hold("createWorkTag");
+    const filter = within(popover).getByRole("textbox", { name: "Filter tags" });
+    await app.user.type(filter, "B");
+    await app.user.click(within(popover).getByRole("button", { name: "Create “B”" }));
+
+    // While "B" is in-flight: apply "A", remove "Drop", and simulate a remote label "Remote".
+    await app.user.clear(filter);
+    await app.user.click(within(popover).getByRole("button", { name: "Toggle tag A" }));
+    await waitFor(() => expect(first.labels).toEqual(["Keep", "Drop", "A"]));
+
+    await app.user.click(within(popover).getByRole("button", { name: "Toggle tag Drop" }));
+    await waitFor(() => expect(first.labels).toEqual(["Keep", "A"]));
+
+    // Remote actor adds "Remote" on the server before "B" resolves.
+    first.labels = [...first.labels, "Remote"];
+
+    // Release createWorkTag("B"): final labels must preserve A, Keep, Remote and append B (without resurrecting Drop).
+    await act(async () => heldCreate.release());
+    await waitFor(() => expect(first.labels).toEqual(["Keep", "A", "Remote", "B"]));
+  });
+
+  test("S4: regular editor in a workspace/sector project does not see project tag delete button", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((i) => i.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_catalogue";
+    first.columnId = "col_prj_catalogue_todo";
+    server.work.workTags.push({
+      id: "wtg_cat_only",
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_catalogue",
+      name: "CatalogueTag",
+      color: "moss",
+      createdAt: AT,
+    });
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await app.user.click(
+      within(screen.getByRole("region", { name: "Details" })).getByRole("button", { name: "Manage tags" }),
+    );
+    const popover = await screen.findByRole("dialog", { name: "Task tags" });
+    expect(await within(popover).findByRole("button", { name: "Toggle tag CatalogueTag" })).toBeDefined();
+    expect(within(popover).queryByRole("button", { name: "Delete tag CatalogueTag" }) === null).toBe(true);
+  });
+
+  test("S5: subtasks preserve server ordering even when an earlier subtask is archived and omitted from listIssues", async () => {
+    const server = newServer();
+    const parent = server.work.issues.find((i) => i.number === 1);
+    const subArchived = server.work.issues.find((i) => i.number === 2);
+    const subActive = server.work.issues.find((i) => i.number === 3);
+    if (parent === undefined || subArchived === undefined || subActive === undefined) {
+      throw new Error("Expected seeded issues #1, #2, #3");
+    }
+    subArchived.subtaskPosition = 10;
+    subArchived.archivedAt = AT;
+    subActive.subtaskPosition = 20;
+    server.work.extras.parents.set(subArchived.id, parent.id);
+    server.work.extras.parents.set(subActive.id, parent.id);
+
+    await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const related = screen.getByRole("region", { name: "Related" });
+    const links = within(related)
+      .getAllByRole("link")
+      .map((link) => link.textContent?.trim() ?? "");
+    expect(links).toEqual(["#2 Draft the release notes", "#3 Archive the old invoices"]);
+  });
+
+  test("S6: checklist drafts survive A -> B -> A switching, remote dueDate updates, and 403 errors on rename", async () => {
+    const server = newServer();
+    const issueA = server.work.issues.find((i) => i.number === 1);
+    if (issueA === undefined) throw new Error("Expected seeded issue #1");
+    server.work.checklists.push({
+      id: "ichk_s6",
+      workspaceId: "workspace_birchwood",
+      issueId: issueA.id,
+      title: "Pre-press",
+      position: 0,
+      createdAt: AT,
+      updatedAt: AT,
+      items: [
+        {
+          id: "ichi_1",
+          checklistId: "ichk_s6",
+          title: "Check ink",
+          done: false,
+          assigneeId: null,
+          dueDate: "2026-11-10",
+          position: 0,
+          createdAt: AT,
+          updatedAt: AT,
+        },
+        {
+          id: "ichi_2",
+          checklistId: "ichk_s6",
+          title: "Verify paper",
+          done: false,
+          assigneeId: null,
+          dueDate: "2026-11-12",
+          position: 1,
+          createdAt: AT,
+          updatedAt: AT,
+        },
+      ],
+    });
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const checklistsA = () => screen.getByRole("region", { name: "Checklists" });
+    expect(await within(checklistsA()).findByText("Pre-press")).toBeDefined();
+
+    // Start editing checklist title and Check ink's dueDate locally (unsaved).
+    await app.user.click(within(checklistsA()).getByRole("button", { name: "Rename Pre-press" }));
+    const renameInput = within(checklistsA()).getByRole("textbox", { name: "Checklist name" });
+    await app.user.clear(renameInput);
+    await app.user.type(renameInput, "Press v2");
+    const inkDue = within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement;
+    fireEvent.change(inkDue, { target: { value: "2026-12-20" } });
+
+    // Switch A -> B -> A: drafts must survive intact.
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("2") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
+    await act(async () => {
+      await app.runtime.router.navigate({ to: issuePage("1") });
+    });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const returnedRename = (await within(checklistsA()).findByRole("textbox", {
+      name: "Checklist name",
+    })) as HTMLInputElement;
+    expect(returnedRename.value).toBe("Press v2");
+    const returnedInkDue = within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement;
+    expect(returnedInkDue.value).toBe("2026-12-20");
+
+    // Remote update changes dueDate on both items: Check ink keeps local draft, untouched Verify paper syncs.
+    const checklist = server.work.checklists[0];
+    const item0 = checklist?.items[0];
+    const item1 = checklist?.items[1];
+    if (item0 === undefined || item1 === undefined) throw new Error("Expected seeded checklist items");
+    item0.dueDate = "2026-12-05";
+    item1.dueDate = "2026-12-09";
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(
+        (within(checklistsA()).getByLabelText("Due date for Verify paper") as HTMLInputElement).value,
+      ).toBe("2026-12-09"),
+    );
+    expect((within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement).value).toBe(
+      "2026-12-20",
+    );
+
+    // 403 on updateIssueChecklist must keep rename editor open with typed draft and error visible.
+    server.force("updateIssueChecklist", { kind: "error", status: 403, code: "forbidden" }, 1);
+    await app.user.click(within(checklistsA()).getByRole("button", { name: "Save" }));
+    expect(await within(checklistsA()).findByRole("alert")).toBeDefined();
+    expect(
+      (within(checklistsA()).getByRole("textbox", { name: "Checklist name" }) as HTMLInputElement).value,
+    ).toBe("Press v2");
+  });
+
+  test("S7: task at 20-tag limit warns, disables adding/creating, and keeps removing enabled", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((i) => i.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    const twenty = Array.from({ length: 20 }, (_, index) => `Tag ${index + 1}`);
+    first.labels = [...twenty];
+    for (const [index, name] of [...twenty, "Tag 21"].entries()) {
+      server.work.workTags.push({
+        id: `wtg_lim_${index + 1}`,
+        workspaceId: "workspace_birchwood",
+        projectId: null,
+        name,
+        color: "cobalt",
+        createdAt: AT,
+      });
+    }
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    const details = screen.getByRole("region", { name: "Details" });
+
+    // Remove button on existing chip stays enabled.
+    expect(within(details).getByRole("button", { name: "Remove tag Tag 1" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+
+    await app.user.click(within(details).getByRole("button", { name: "Manage tags" }));
+    const popover = await screen.findByRole("dialog", { name: "Task tags" });
+    expect(
+      await within(popover).findByText("This task reached the limit of 20 tags. Remove one to add another."),
+    ).toBeDefined();
+    // Unapplied tag toggle is disabled; already-applied tag toggle stays enabled for removal.
+    expect(within(popover).getByRole("button", { name: "Toggle tag Tag 21" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(within(popover).getByRole("button", { name: "Toggle tag Tag 1" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+
+    // Inline create-and-apply is disabled at the 20-tag limit.
+    const filter = within(popover).getByRole("textbox", { name: "Filter tags" });
+    await app.user.type(filter, "BrandNew");
+    expect(within(popover).getByRole("button", { name: "Create “BrandNew”" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+
+    // Removing one tag brings count to 19, clears the limit notice, and re-enables Tag 21.
+    await app.user.clear(filter);
+    await app.user.click(within(popover).getByRole("button", { name: "Toggle tag Tag 1" }));
+    await waitFor(() => expect(first.labels).toHaveLength(19));
+    await waitFor(() =>
+      expect(
+        within(popover).queryByText("This task reached the limit of 20 tags. Remove one to add another.") ===
+          null,
+      ).toBe(true),
+    );
+    expect(within(popover).getByRole("button", { name: "Toggle tag Tag 21" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+  });
 });

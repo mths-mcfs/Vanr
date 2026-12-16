@@ -1,11 +1,13 @@
 // Named human checklists on a task: multiple checklists with progress bar, inline rename/delete,
-// quick-add items on Enter, inline item title edit, per-item human assignee and due date, and
-// clear 403/error handling for read-only viewers.
+// quick-add items on Enter, inline item title edit, per-item human assignee and due date,
+// drafts persisted per (issueId, checklistId, itemId) across task switches and remote updates,
+// and clear 403/error handling that keeps inline editors open with the user's draft on failure.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueChecklist, IssueChecklistItem } from "@vanr/contract";
 import { Button, Callout, Checkbox, Group, Input, Meter, Row, Select, SelectItem } from "@vanr/ui";
 import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useInvalidateOn } from "../../../realtime/react.tsx";
@@ -14,6 +16,48 @@ import { type Actors, NOBODY, Part, useOutcome } from "./shared.tsx";
 
 const CHECKLIST_TITLE_MAX = 200;
 const ITEM_TITLE_MAX = 300;
+
+/**
+ * Optional string draft stored in the user-scoped draft store so edits survive task switches
+ * (A -> B -> A) and remote `issue.updated` refreshes. `undefined` means untouched (sync live
+ * server values); any string (including `""`) represents an active local edit.
+ */
+function useOptionalDraft(
+  key: string,
+): [draft: string | undefined, setDraft: (value: string) => void, clearDraft: () => void] {
+  const { drafts } = useRuntime();
+  const read = useCallback((): string | undefined => {
+    const raw = drafts.read(key);
+    if (raw === undefined) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return typeof parsed === "string" ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [drafts, key]);
+
+  const [value, setValue] = useState<string | undefined>(read);
+  const [trackedKey, setTrackedKey] = useState(key);
+  if (trackedKey !== key) {
+    setTrackedKey(key);
+    setValue(read());
+  }
+
+  const setDraft = useCallback(
+    (next: string) => {
+      drafts.write(key, JSON.stringify(next));
+      setValue(next);
+    },
+    [drafts, key],
+  );
+  const clearDraft = useCallback(() => {
+    drafts.remove(key);
+    setValue(undefined);
+  }, [drafts, key]);
+
+  return [value, setDraft, clearDraft];
+}
 
 export function TaskChecklists({
   workspaceId,
@@ -30,9 +74,17 @@ export function TaskChecklists({
   const common = useMessages("common");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
-  const [addingList, setAddingList] = useState(false);
-  const [newListTitle, setNewListTitle] = useState("");
+  const [newListDraft, setNewListDraft, clearNewListDraft] = useOptionalDraft(
+    `work.checklist.new.${issue.id}`,
+  );
+  const addingList = newListDraft !== undefined;
+  const newListTitle = newListDraft ?? "";
   const [actionError, setActionError] = useState<unknown>(null);
+  const [errorIssueId, setErrorIssueId] = useState(issue.id);
+  if (errorIssueId !== issue.id) {
+    setErrorIssueId(issue.id);
+    setActionError(null);
+  }
 
   const query = useApiQuery("listIssueChecklists", { workspaceId, issueId: issue.id });
   useInvalidateOn("issue.updated", {
@@ -65,8 +117,7 @@ export function TaskChecklists({
       { workspaceId, issueId: issue.id, body: { title } },
       {
         onSuccess: () => {
-          setNewListTitle("");
-          setAddingList(false);
+          clearNewListDraft();
         },
       },
     );
@@ -85,7 +136,7 @@ export function TaskChecklists({
               {describe(actionError)}
             </Callout>
           )}
-          {checklists.length === 0 && !addingList && (
+          {checklists.length === 0 && (!canEdit || !addingList) && (
             <Group>
               <Row kind="property" className="work-issue__quiet" title={t("checklists.empty")} />
             </Group>
@@ -93,6 +144,7 @@ export function TaskChecklists({
           {checklists.map((checklist) => (
             <ChecklistCard
               key={checklist.id}
+              issueId={issue.id}
               checklist={checklist}
               actors={actors}
               canEdit={canEdit}
@@ -106,14 +158,17 @@ export function TaskChecklists({
                     ? (deleteItem.variables.itemId ?? null)
                     : null
               }
-              onRename={(title) => {
+              onRename={(title, onSaved) => {
                 setActionError(null);
-                updateList.mutate({
-                  workspaceId,
-                  issueId: issue.id,
-                  checklistId: checklist.id,
-                  body: { title },
-                });
+                updateList.mutate(
+                  {
+                    workspaceId,
+                    issueId: issue.id,
+                    checklistId: checklist.id,
+                    body: { title },
+                  },
+                  { onSuccess: onSaved },
+                );
               }}
               onDelete={() => {
                 setActionError(null);
@@ -126,15 +181,18 @@ export function TaskChecklists({
                   { onSuccess: onAdded },
                 );
               }}
-              onUpdateItem={(itemId, body) => {
+              onUpdateItem={(itemId, body, onSaved) => {
                 setActionError(null);
-                updateItem.mutate({
-                  workspaceId,
-                  issueId: issue.id,
-                  checklistId: checklist.id,
-                  itemId,
-                  body,
-                });
+                updateItem.mutate(
+                  {
+                    workspaceId,
+                    issueId: issue.id,
+                    checklistId: checklist.id,
+                    itemId,
+                    body,
+                  },
+                  onSaved !== undefined ? { onSuccess: onSaved } : undefined,
+                );
               }}
               onDeleteItem={(itemId) => {
                 setActionError(null);
@@ -165,11 +223,10 @@ export function TaskChecklists({
                     maxLength={CHECKLIST_TITLE_MAX}
                     disabled={createList.isPending}
                     autoFocus
-                    onChange={(event) => setNewListTitle(event.target.value)}
+                    onChange={(event) => setNewListDraft(event.target.value)}
                     onKeyDown={(event) => {
                       if (event.key === "Escape") {
-                        setAddingList(false);
-                        setNewListTitle("");
+                        clearNewListDraft();
                       }
                     }}
                   />
@@ -187,10 +244,7 @@ export function TaskChecklists({
                     size="sm"
                     variant="quiet"
                     disabled={createList.isPending}
-                    onClick={() => {
-                      setAddingList(false);
-                      setNewListTitle("");
-                    }}
+                    onClick={clearNewListDraft}
                   >
                     {common("action.cancel")}
                   </Button>
@@ -204,7 +258,7 @@ export function TaskChecklists({
                   icon={<Plus size={14} />}
                   onClick={() => {
                     setActionError(null);
-                    setAddingList(true);
+                    setNewListDraft("");
                   }}
                 >
                   {t("checklists.add")}
@@ -218,6 +272,7 @@ export function TaskChecklists({
 }
 
 function ChecklistCard({
+  issueId,
   checklist,
   actors,
   canEdit,
@@ -231,6 +286,7 @@ function ChecklistCard({
   onUpdateItem,
   onDeleteItem,
 }: {
+  issueId: string;
   checklist: IssueChecklist;
   actors: Actors;
   canEdit: boolean;
@@ -238,34 +294,40 @@ function ChecklistCard({
   deleting: boolean;
   addingItem: boolean;
   pendingItemId: string | null;
-  onRename: (title: string) => void;
+  onRename: (title: string, onSaved: () => void) => void;
   onDelete: () => void;
   onAddItem: (title: string, onAdded: () => void) => void;
   onUpdateItem: (
     itemId: string,
     body: { title?: string; done?: boolean; assigneeId?: string | null; dueDate?: string | null },
+    onSaved?: () => void,
   ) => void;
   onDeleteItem: (itemId: string) => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(checklist.title);
-  const [newItem, setNewItem] = useState("");
+  const [titleDraft, setTitleDraft, clearTitleDraft] = useOptionalDraft(
+    `work.checklist.rename.${issueId}.${checklist.id}`,
+  );
+  const [newItemDraft, setNewItemDraft, clearNewItemDraft] = useOptionalDraft(
+    `work.checklist.newItem.${issueId}.${checklist.id}`,
+  );
+  const editingTitle = titleDraft !== undefined && canEdit;
+  const newItem = newItemDraft ?? "";
 
   const total = checklist.items.length;
   const done = checklist.items.filter((item) => item.done).length;
   const progressText = t("checklists.progress", { done, total });
 
   const saveTitle = () => {
+    if (!canEdit || renaming || titleDraft === undefined) return;
     const trimmed = titleDraft.trim();
     if (trimmed === "" || trimmed === checklist.title) {
-      setEditingTitle(false);
-      setTitleDraft(checklist.title);
+      clearTitleDraft();
       return;
     }
-    onRename(trimmed);
-    setEditingTitle(false);
+    // S6: close the inline rename editor only after the mutation succeeds or the user cancels.
+    onRename(trimmed, clearTitleDraft);
   };
 
   return (
@@ -289,8 +351,7 @@ function ChecklistCard({
               onChange={(event) => setTitleDraft(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
-                  setEditingTitle(false);
-                  setTitleDraft(checklist.title);
+                  clearTitleDraft();
                 }
               }}
             />
@@ -309,10 +370,8 @@ function ChecklistCard({
               variant="ghost"
               icon={<X size={14} />}
               aria-label={common("action.cancel")}
-              onClick={() => {
-                setEditingTitle(false);
-                setTitleDraft(checklist.title);
-              }}
+              disabled={renaming}
+              onClick={clearTitleDraft}
             />
           </form>
         ) : (
@@ -329,10 +388,7 @@ function ChecklistCard({
                   icon={<Pencil size={14} />}
                   aria-label={t("checklists.rename", { title: checklist.title })}
                   disabled={renaming || deleting}
-                  onClick={() => {
-                    setTitleDraft(checklist.title);
-                    setEditingTitle(true);
-                  }}
+                  onClick={() => setTitleDraft(checklist.title)}
                 />
                 <Button
                   size="sm"
@@ -361,11 +417,13 @@ function ChecklistCard({
           {checklist.items.map((item) => (
             <ChecklistItemRow
               key={item.id}
+              issueId={issueId}
+              checklistId={checklist.id}
               item={item}
               actors={actors}
               canEdit={canEdit}
               busy={pendingItemId === item.id}
-              onUpdate={(body) => onUpdateItem(item.id, body)}
+              onUpdate={(body, onSaved) => onUpdateItem(item.id, body, onSaved)}
               onDelete={() => onDeleteItem(item.id)}
             />
           ))}
@@ -379,7 +437,7 @@ function ChecklistCard({
             event.preventDefault();
             const title = newItem.trim();
             if (title === "" || addingItem) return;
-            onAddItem(title, () => setNewItem(""));
+            onAddItem(title, clearNewItemDraft);
           }}
         >
           <Input
@@ -389,7 +447,11 @@ function ChecklistCard({
             value={newItem}
             maxLength={ITEM_TITLE_MAX}
             disabled={addingItem}
-            onChange={(event) => setNewItem(event.target.value)}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (next === "") clearNewItemDraft();
+              else setNewItemDraft(next);
+            }}
           />
           <Button
             type="submit"
@@ -408,6 +470,8 @@ function ChecklistCard({
 }
 
 function ChecklistItemRow({
+  issueId,
+  checklistId,
   item,
   actors,
   canEdit,
@@ -415,38 +479,44 @@ function ChecklistItemRow({
   onUpdate,
   onDelete,
 }: {
+  issueId: string;
+  checklistId: string;
   item: IssueChecklistItem;
   actors: Actors;
   canEdit: boolean;
   busy: boolean;
-  onUpdate: (body: {
-    title?: string;
-    done?: boolean;
-    assigneeId?: string | null;
-    dueDate?: string | null;
-  }) => void;
+  onUpdate: (
+    body: {
+      title?: string;
+      done?: boolean;
+      assigneeId?: string | null;
+      dueDate?: string | null;
+    },
+    onSaved?: () => void,
+  ) => void;
   onDelete: () => void;
 }) {
   const t = useMessages("work");
   const common = useMessages("common");
-  const [editing, setEditing] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(item.title);
-  const [dueDraft, setDueDraft] = useState(item.dueDate ?? "");
-  const [savedDue, setSavedDue] = useState(item.dueDate ?? "");
-  if ((item.dueDate ?? "") !== savedDue) {
-    setSavedDue(item.dueDate ?? "");
-    setDueDraft(item.dueDate ?? "");
-  }
+  const [titleDraft, setTitleDraft, clearTitleDraft] = useOptionalDraft(
+    `work.checklist.itemTitle.${issueId}.${checklistId}.${item.id}`,
+  );
+  const [dueDraft, setDueDraft, clearDueDraft] = useOptionalDraft(
+    `work.checklist.itemDue.${issueId}.${checklistId}.${item.id}`,
+  );
+  const editing = titleDraft !== undefined && canEdit;
+  // S6: untouched dueDate syncs live from server; an active local edit is never overwritten by issue.updated.
+  const dueValue = dueDraft !== undefined ? dueDraft : (item.dueDate ?? "");
 
   const saveTitle = () => {
+    if (!canEdit || busy || titleDraft === undefined) return;
     const trimmed = titleDraft.trim();
     if (trimmed === "" || trimmed === item.title) {
-      setEditing(false);
-      setTitleDraft(item.title);
+      clearTitleDraft();
       return;
     }
-    onUpdate({ title: trimmed });
-    setEditing(false);
+    // S6: close the inline item editor only after the mutation succeeds or the user cancels.
+    onUpdate({ title: trimmed }, clearTitleDraft);
   };
 
   return (
@@ -470,8 +540,7 @@ function ChecklistItemRow({
               onChange={(event) => setTitleDraft(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
-                  setEditing(false);
-                  setTitleDraft(item.title);
+                  clearTitleDraft();
                 }
               }}
             />
@@ -490,10 +559,8 @@ function ChecklistItemRow({
               variant="ghost"
               icon={<X size={14} />}
               aria-label={common("action.cancel")}
-              onClick={() => {
-                setEditing(false);
-                setTitleDraft(item.title);
-              }}
+              disabled={busy}
+              onClick={clearTitleDraft}
             />
           </form>
         ) : (
@@ -533,12 +600,17 @@ function ChecklistItemRow({
           type="date"
           className="work-checklists__due"
           aria-label={t("checklists.itemDue", { title: item.title })}
-          value={dueDraft}
+          value={dueValue}
           disabled={!canEdit || busy}
           onChange={(event) => setDueDraft(event.target.value)}
           onBlur={() => {
+            if (!canEdit || dueDraft === undefined) return;
             const next = dueDraft === "" ? null : dueDraft;
-            if (next !== item.dueDate) onUpdate({ dueDate: next });
+            if (next === item.dueDate) {
+              clearDueDraft();
+              return;
+            }
+            onUpdate({ dueDate: next }, clearDueDraft);
           }}
         />
 
@@ -549,10 +621,7 @@ function ChecklistItemRow({
             icon={<Pencil size={14} />}
             aria-label={t("checklists.editItem", { title: item.title })}
             disabled={busy}
-            onClick={() => {
-              setTitleDraft(item.title);
-              setEditing(true);
-            }}
+            onClick={() => setTitleDraft(item.title)}
           />
         )}
         {canEdit && (
