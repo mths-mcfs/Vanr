@@ -669,26 +669,31 @@ async function neighborsOf(
       // Chunks the index marked `none` (never embedded) wait for nothing, unless others are queued.
       const queued = chunk(sql`embed_state in ('pending', 'working')`);
       const never = chunk(sql`embed_state = 'none'`);
-      pendingCondition = and(
+      const cond = and(
         eq(knowledgePages.docStatus, "official"),
         embeddableSql,
         sql`not ${embedded} and (${queued} or not ${never})`,
       );
-      pending = (
-        await deps.db
-          .select({ id: knowledgePages.id })
-          .from(knowledgePages)
-          .leftJoin(officialRev, officialRevisionJoinOn())
-          .where(and(meetsSql(page, viewer), pendingCondition))
-          .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
-          .limit(PROMOTION_NEIGHBORS * 2)
-      ).map((r) => r.id);
-      const near = await deps.db.execute(sql`
-        select ${searchChunks.sourceId} as id from ${searchChunks}
-        where ${chunks} and embedding is not null and embedding_model = ${v.key}
-        group by ${searchChunks.sourceId}
-        order by min(embedding <=> ${v.literal}::halfvec), ${searchChunks.sourceId}
-        limit ${PROMOTION_NEIGHBORS}`);
+      const [pendingRows, near] = await deps.db.transaction(
+        async (tx) => {
+          const pendingIds = await tx
+            .select({ id: knowledgePages.id })
+            .from(knowledgePages)
+            .leftJoin(officialRev, officialRevisionJoinOn())
+            .where(and(meetsSql(page, viewer), cond))
+            .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id));
+          const hits = await tx.execute(sql`
+            select ${searchChunks.sourceId} as id from ${searchChunks}
+            where ${chunks} and embedding is not null and embedding_model = ${v.key}
+            group by ${searchChunks.sourceId}
+            order by min(embedding <=> ${v.literal}::halfvec), ${searchChunks.sourceId}
+            limit ${PROMOTION_NEIGHBORS}`);
+          return [pendingIds, hits] as const;
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
+      pendingCondition = cond;
+      pending = pendingRows.map((r) => r.id);
       legs.push(rowsOf(near).map((r) => String(r.id)));
     }
   } catch (err) {
@@ -741,11 +746,17 @@ async function neighborsOf(
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
   // Count every eligible official page not in `comparedIds` that still needs direct comparison: diverged
-  // official pages, pending-embedding tip-official pages, or (when vector search failed/skipped) any
-  // embeddable tip-official page. A single COUNT(*) over one OR avoids double-counting and cap drift.
+  // official pages, pending-embedding tip-official pages (including any that were pending in the vector
+  // snapshot even if their embeddings finished right after `near`), or (when vector search failed/skipped)
+  // any embeddable tip-official page. A single COUNT(*) over one OR avoids double-counting and cap drift.
+  const leftoverPending = pending.filter((id) => !comparedIds.has(id));
   const tipUnsearchedCondition = vectorFailed
     ? and(eq(knowledgePages.docStatus, "official"), embeddableSql)
-    : pendingCondition;
+    : pendingCondition
+      ? leftoverPending.length
+        ? or(pendingCondition, inArray(knowledgePages.id, leftoverPending))
+        : pendingCondition
+      : undefined;
   const unsearchedCondition = tipUnsearchedCondition
     ? or(divergedOfficialSql(), tipUnsearchedCondition)
     : divergedOfficialSql();

@@ -4,6 +4,7 @@
 // vector leg of the search needs pgvector: `wiki-pgvector.test.ts` proves it on a real Postgres.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { embedderStorageKey, fakeEmbedder } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
 import { emptyUsage } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
@@ -2077,6 +2078,51 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     }
   });
 
+  function wrapVectorSnapshot(idb: typeof server.deps.db, afterVectorSnapshot: () => Promise<void>) {
+    const dialect = new PgDialect();
+    let sawReadOnlyRepeatable = false;
+    let sawHalfvec = false;
+    let fired = false;
+    const wrapExec = <T extends object>(obj: T, root: boolean): T =>
+      new Proxy(obj, {
+        get(target, prop) {
+          if (prop === "execute") {
+            return async (stmt: Parameters<typeof idb.execute>[0]) => {
+              const text = typeof stmt === "string" ? stmt : dialect.sqlToQuery(stmt.getSQL()).sql;
+              if (text.includes("::halfvec")) {
+                sawHalfvec = true;
+                return { rows: [] };
+              }
+              return (target as typeof idb).execute(stmt);
+            };
+          }
+          if (root && prop === "transaction") {
+            return async (
+              fn: (tx: Parameters<Parameters<typeof idb.transaction>[0]>[0]) => Promise<unknown>,
+              config?: Parameters<typeof idb.transaction>[1],
+            ) => {
+              if (config?.isolationLevel === "repeatable read" && config?.accessMode === "read only") {
+                sawReadOnlyRepeatable = true;
+              }
+              const before = sawHalfvec;
+              const res = await idb.transaction((tx) => fn(wrapExec(tx, false)), config);
+              if (!before && sawHalfvec && !fired) {
+                fired = true;
+                await afterVectorSnapshot();
+              }
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    return {
+      db: wrapExec(idb, true),
+      stats: () => ({ sawReadOnlyRepeatable, sawHalfvec, fired }),
+    };
+  }
+
   test("S8: 6 pending pages with the 6th edited after pending query yields uncheckedNeighbors=0 and compares each once", async () => {
     const isolated = await startTestServer();
     try {
@@ -2107,31 +2153,18 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       expect(ordered).toHaveLength(6);
       const sixth = ordered[5]?.slug ?? "";
 
-      let flip = true;
-      const dialect = new PgDialect();
-      const wrapped = new Proxy(idb, {
-        get(target, prop) {
-          if (prop !== "execute") return Reflect.get(target, prop);
-          return async (stmt: Parameters<typeof idb.execute>[0]) => {
-            const text = typeof stmt === "string" ? stmt : dialect.sqlToQuery(stmt.getSQL()).sql;
-            if (!text.includes("::halfvec")) return idb.execute(stmt);
-            if (flip) {
-              flip = false;
-              const edit = await call(beto, "PUT", `${pages}/${sixth}`, {
-                parentVersion: 2,
-                body: "Alterada durante busca",
-              });
-              expect(edit.status).toBe(200);
-              expect(edit.body.officialVersion).toBe(2);
-            }
-            return { rows: [] };
-          };
-        },
+      const wrapped = wrapVectorSnapshot(idb, async () => {
+        const edit = await call(beto, "PUT", `${pages}/${sixth}`, {
+          parentVersion: 2,
+          body: "Alterada durante busca",
+        });
+        expect(edit.status).toBe(200);
+        expect(edit.body.officialVersion).toBe(2);
       });
       (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
       const fakeDeps = {
         ...isolated.deps,
-        db: wrapped,
+        db: wrapped.db,
         testModelFor: async () => () => false,
         config: {
           ...isolated.deps.config,
@@ -2160,6 +2193,7 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
           }),
         },
       );
+      expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
       expect(report.neighbors).toHaveLength(6);
       expect(new Set(report.neighbors.map((x) => x.slug)).size).toBe(6);
       expect(modelCalls).toBe(6);
@@ -2207,31 +2241,18 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
         );
         await idb.execute(sql`update search_chunks set embed_state = 'pending' where source_kind = 'wiki'`);
 
-        let flip = true;
-        const dialect = new PgDialect();
-        const wrapped = new Proxy(idb, {
-          get(target, prop) {
-            if (prop !== "execute") return Reflect.get(target, prop);
-            return async (stmt: Parameters<typeof idb.execute>[0]) => {
-              const text = typeof stmt === "string" ? stmt : dialect.sqlToQuery(stmt.getSQL()).sql;
-              if (!text.includes("::halfvec")) return idb.execute(stmt);
-              if (flip) {
-                flip = false;
-                const edit = await call(beto, "PUT", `${pages}/${slugs[10]}`, {
-                  parentVersion: 2,
-                  body: "Alterada durante busca",
-                });
-                expect(edit.status).toBe(200);
-                expect(edit.body.officialVersion).toBe(2);
-              }
-              return { rows: [] };
-            };
-          },
+        const wrapped = wrapVectorSnapshot(idb, async () => {
+          const edit = await call(beto, "PUT", `${pages}/${slugs[10]}`, {
+            parentVersion: 2,
+            body: "Alterada durante busca",
+          });
+          expect(edit.status).toBe(200);
+          expect(edit.body.officialVersion).toBe(2);
         });
         (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
         const fakeDeps = {
           ...isolated.deps,
-          db: wrapped,
+          db: wrapped.db,
           testModelFor: async () => () => false,
           config: {
             ...isolated.deps.config,
@@ -2259,13 +2280,102 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
           me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
           parentVersion: 1,
         });
+        expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
         expect(outcome.outcome).toBe("conflicts");
         if (outcome.outcome === "conflicts") {
           expect(outcome.report.neighbors).toHaveLength(11);
           expect(new Set(outcome.report.neighbors.map((x) => x.slug)).size).toBe(11);
           expect(outcome.report.neighbors.map((x) => x.slug)).toContain(slugs[10] ?? "");
           expect(outcome.report.neighbors.map((x) => x.slug)).not.toContain(slugs[11] ?? "");
-          expect(outcome.report.uncheckedNeighbors).toBeGreaterThanOrEqual(1);
+          expect(outcome.report.uncheckedNeighbors).toBe(1);
+        }
+        const after = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        expect(after).toMatchObject({ docStatus: "draft", version: 1, officialVersion: null });
+      } finally {
+        await isolated.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "S16: 6 working pages embedded after vector search but before final COUNT(*) still yield uncheckedNeighbors=1 and block promotePage",
+    async () => {
+      const isolated = await startTestServer();
+      try {
+        const idb = isolated.deps.db;
+        const ana = await signedIn(isolated, "Ana", email("s16-ana"));
+        const { workspaceId } = await seedWorkspace(isolated, ana, "S16 Ops");
+        const pages = `/api/v1/workspaces/${workspaceId}/wiki/pages`;
+        const slugs: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          const item = await call(ana, "POST", pages, { title: `Receita ${i}`, body: "Bolo de chocolate" });
+          const slug = item.body.slug as string;
+          await call(ana, "POST", `${pages}/${slug}/promote`, {
+            parentVersion: 1,
+            resolution: "override",
+            reason: "ok",
+          });
+          slugs.push(slug);
+        }
+        for (let i = 0; i < slugs.length; i++) {
+          await idb.execute(
+            sql`update knowledge_pages set updated_at = now() - (${i} || ' minutes')::interval where slug = ${slugs[i]}`,
+          );
+        }
+        const cand = await call(ana, "POST", pages, { title: "Engenharia", body: "Computador" });
+        const row = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
+        await idb.execute(
+          sql`alter table search_chunks add column embedding text, add column embedding_model text`,
+        );
+        await idb.execute(sql`update search_chunks set embed_state = 'working' where source_kind = 'wiki'`);
+
+        const activeKey = embedderStorageKey(fakeEmbedder());
+        const wrapped = wrapVectorSnapshot(idb, async () => {
+          await idb.execute(
+            sql`update search_chunks set embedding = '[0.1]', embedding_model = ${activeKey}, embed_state = 'done' where source_kind = 'wiki'`,
+          );
+        });
+        (isolated.deps.search as unknown as { vectorOn: () => Promise<boolean> }).vectorOn = async () => true;
+        let modelCalls = 0;
+        const fakeDeps = {
+          ...isolated.deps,
+          db: wrapped.db,
+          testModelFor: async () => () => false,
+          config: {
+            ...isolated.deps.config,
+            search: { ...isolated.deps.config.search, embedder: { kind: "fake" as const } },
+          },
+          runtime: {
+            ...isolated.deps.runtime,
+            providerForWorkspace: async () => ({
+              kind: "anthropic" as const,
+              keySource: "workspace" as const,
+              async *stream() {
+                modelCalls++;
+                yield {
+                  type: "turn" as const,
+                  content: [{ type: "text" as const, text: "NONE" }],
+                  raw: null,
+                  stop: "end_turn" as const,
+                  usage: emptyUsage(),
+                };
+              },
+            }),
+          },
+        };
+        const outcome = await promotePage(fakeDeps, {
+          row,
+          me: { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
+          parentVersion: 1,
+        });
+        expect(wrapped.stats()).toEqual({ sawReadOnlyRepeatable: true, sawHalfvec: true, fired: true });
+        expect(modelCalls).toBe(5);
+        expect(outcome.outcome).toBe("conflicts");
+        if (outcome.outcome === "conflicts") {
+          expect(outcome.report.neighbors).toHaveLength(5);
+          expect(outcome.report.neighbors.map((x) => x.slug)).not.toContain(slugs[5] ?? "");
+          expect(outcome.report.uncheckedNeighbors).toBe(1);
         }
         const after = await pageBySlug(idb, { workspaceId, system: true }, cand.body.slug as string);
         expect(after).toMatchObject({ docStatus: "draft", version: 1, officialVersion: null });
