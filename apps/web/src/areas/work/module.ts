@@ -3,6 +3,7 @@
 import "../../styles/work.css";
 import "../../styles/projects.css";
 import "../../styles/projects-calendar.css";
+import "../../styles/projects-timeline.css";
 import type { AreaModule } from "../../app/areas.ts";
 import { AssignmentScreen } from "./assignments/Assignment.tsx";
 import { AssignmentsScreen } from "./assignments/Assignments.tsx";
