@@ -68,6 +68,8 @@ export type ProjectQueryState = {
 
 const WORKSPACE_ISSUE_LIMIT = 1_000;
 
+export type ProjectTasksTruncation = "limit" | "incomplete" | null;
+
 export type ProjectViewProps = {
   readonly workspaceId: string;
   readonly project: Project;
@@ -75,7 +77,7 @@ export type ProjectViewProps = {
   readonly issues: readonly Issue[];
   readonly issuesLoading: boolean;
   readonly issuesError: unknown;
-  readonly issuesTruncated: boolean;
+  readonly issuesTruncation: ProjectTasksTruncation;
   readonly onRetryIssues: () => void;
   readonly state: ProjectQueryState;
   readonly onUpdateState: (patch: Partial<ProjectQueryState>) => void;
@@ -275,11 +277,14 @@ export function ProjectShell({
       : (sectors.data?.find((each) => each.id === data.sectorId && !isArchived(each)) ?? null);
   const openCount = data.openIssueCount ?? projectIssues.filter((issue) => !isClosed(issue.status)).length;
   const totalFetchedIssues = issuesQuery.data?.length ?? 0;
-  const issuesTruncated =
-    !issuesQuery.isPending &&
-    !issuesQuery.isError &&
-    (totalFetchedIssues >= WORKSPACE_ISSUE_LIMIT ||
-      (state.q === "" && (data.openIssueCount ?? 0) > 0 && projectIssues.length === 0));
+  const issuesTruncation: ProjectTasksTruncation =
+    issuesQuery.isPending || issuesQuery.isError
+      ? null
+      : totalFetchedIssues >= WORKSPACE_ISSUE_LIMIT
+        ? "limit"
+        : state.q === "" && (data.openIssueCount ?? 0) > 0 && projectIssues.length === 0
+          ? "incomplete"
+          : null;
   const HeaderActions = slots?.headerActions;
   const Toolbar = slots?.toolbar;
   const ActiveView = mountedViews.find((entry) => entry.id === activeView)?.component;
@@ -292,7 +297,7 @@ export function ProjectShell({
     issues: projectIssues,
     issuesLoading: issuesQuery.isPending,
     issuesError: issuesQuery.isError ? issuesQuery.error : null,
-    issuesTruncated,
+    issuesTruncation,
     onRetryIssues: () => void issuesQuery.refetch(),
     state,
     onUpdateState: updateState,
@@ -385,7 +390,7 @@ function ProjectOverviewList({
   issues,
   issuesLoading,
   issuesError,
-  issuesTruncated,
+  issuesTruncation,
   onRetryIssues,
   onOpenTask,
 }: ProjectViewProps) {
@@ -436,9 +441,11 @@ function ProjectOverviewList({
         </ul>
       )}
 
-      {issuesTruncated && (
+      {issuesTruncation !== null && (
         <Callout tone="warning" title={t("project.tasks.truncated.title")}>
-          {t("project.tasks.truncated.body", { limit: WORKSPACE_ISSUE_LIMIT })}
+          {issuesTruncation === "limit"
+            ? t("project.tasks.truncated.body", { limit: WORKSPACE_ISSUE_LIMIT })
+            : t("project.tasks.incomplete.body")}
         </Callout>
       )}
 
@@ -447,7 +454,7 @@ function ProjectOverviewList({
       ) : issuesError !== null && issues.length === 0 ? (
         <PartError title={t("project.tasks.failed")} error={issuesError} onRetry={onRetryIssues} />
       ) : issues.length === 0 ? (
-        issuesTruncated ? null : (
+        issuesTruncation !== null ? null : (
           <EmptyState title={t("project.tasks.empty.title")} description={t("project.tasks.empty.body")} />
         )
       ) : statuses.length === 0 ? (

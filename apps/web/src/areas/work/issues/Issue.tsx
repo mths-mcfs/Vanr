@@ -9,6 +9,7 @@ import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueActivity, IssueColumn, IssuePatch, IssuePriority, Sector } from "@vanr/contract";
 import {
   Button,
+  Chip,
   Group,
   IdentityRow,
   Input,
@@ -146,20 +147,22 @@ export function IssueDetail({
   const t = useMessages("work");
   const common = useMessages("common");
   const actors = useActors(workspaceId);
+  const providedMatches = providedColumns?.some((column) => column.id === issue.columnId) ?? false;
   const projectId = issue.projectId ?? null;
   const workspaceColumns = useApiQuery(
     "listIssueColumns",
     { workspaceId },
-    { enabled: providedColumns === undefined && projectId === null },
+    { enabled: !providedMatches && projectId === null },
   );
   const projectColumns = useApiQuery(
     "listProjectStatuses",
     { workspaceId, projectId: projectId ?? "" },
-    { enabled: providedColumns === undefined && projectId !== null },
+    { enabled: !providedMatches && projectId !== null },
   );
   const columnsQuery = projectId !== null ? projectColumns : workspaceColumns;
-  const columnsList = providedColumns ?? columnsQuery.data;
-  const mutableColumns = columnsList === undefined ? [] : [...columnsList];
+  const columnsList = providedMatches ? providedColumns : columnsQuery.data;
+  const resolvedMatches = columnsList?.some((column) => column.id === issue.columnId) ?? false;
+  const mutableColumns = resolvedMatches && columnsList !== undefined ? [...columnsList] : [];
   const fields = useApiQuery("listIssueFields", { workspaceId });
   const sector = useIssueSector(workspaceId, issue.channelId);
   const triage = useSuggestTriage(workspaceId, issue);
@@ -225,22 +228,25 @@ export function IssueDetail({
             })}
             trailing={
               <>
-                {columnsList !== undefined && (
-                  <Select
-                    size="sm"
-                    className="work-issue__state"
-                    aria-label={t("issue.column")}
-                    value={issue.columnId}
-                    disabled={busy}
-                    onValueChange={(columnId) => patch({ columnId })}
-                  >
-                    {columnsList.map((each: IssueColumn) => (
-                      <SelectItem key={each.id} value={each.id}>
-                        {columnName(each)}
-                      </SelectItem>
-                    ))}
-                  </Select>
-                )}
+                {columnsList !== undefined &&
+                  (resolvedMatches ? (
+                    <Select
+                      size="sm"
+                      className="work-issue__state"
+                      aria-label={t("issue.column")}
+                      value={issue.columnId}
+                      disabled={busy}
+                      onValueChange={(columnId) => patch({ columnId })}
+                    >
+                      {columnsList.map((each: IssueColumn) => (
+                        <SelectItem key={each.id} value={each.id}>
+                          {columnName(each)}
+                        </SelectItem>
+                      ))}
+                    </Select>
+                  ) : (
+                    <Chip className="work-pill">{t(`stage.${issue.status}`)}</Chip>
+                  ))}
                 <Menu>
                   <MenuTrigger asChild>
                     <Button
@@ -265,7 +271,7 @@ export function IssueDetail({
             }
           />
         </Group>
-        {providedColumns === undefined && columnsQuery.isError && columnsQuery.data === undefined && (
+        {!providedMatches && columnsQuery.isError && columnsQuery.data === undefined && (
           <PartError
             title={t("issue.columnsFailed")}
             error={columnsQuery.error}

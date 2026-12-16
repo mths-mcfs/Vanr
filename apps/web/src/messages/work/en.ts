@@ -1214,4 +1214,5 @@ export default {
   "project.tasks.truncated.title": "Showing an incomplete task preview",
   "project.tasks.truncated.body":
     "Only the first {limit} workspace tasks were loaded, so some tasks in this project may not appear here yet.",
+  "project.tasks.incomplete.body": "Some tasks in this project are not shown in this preview yet.",
 } as const satisfies Catalog;

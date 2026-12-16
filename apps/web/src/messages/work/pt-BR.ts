@@ -1220,4 +1220,5 @@ export default {
   "project.tasks.truncated.title": "Exibindo uma prévia incompleta das tarefas",
   "project.tasks.truncated.body":
     "Apenas as primeiras {limit} tarefas do espaço de trabalho foram carregadas, então algumas tarefas deste projeto podem não aparecer aqui ainda.",
+  "project.tasks.incomplete.body": "Algumas tarefas deste projeto ainda não aparecem nesta prévia.",
 } satisfies TranslationOf<typeof en>;

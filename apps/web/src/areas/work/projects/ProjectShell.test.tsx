@@ -187,6 +187,37 @@ describe("ProjectShell", () => {
     await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
     expect(screen.getByText("1 open")).toBeDefined();
     expect(await screen.findByText("Showing an incomplete task preview")).toBeDefined();
+    expect(screen.getByText(/Only the first 1,000 workspace tasks were loaded/)).toBeDefined();
+    expect(screen.queryByText("No tasks in this project yet") === null).toBe(true);
+  });
+
+  test("shows a generic incomplete preview notice when openIssueCount > 0 with fewer than 1,000 tasks returned", async () => {
+    const server = newServer();
+    const first = server.work.issues.find((issue) => issue.number === 1);
+    if (first === undefined) throw new Error("Expected seeded issue #1");
+    first.projectId = "prj_catalogue";
+    first.columnId = "col_prj_catalogue_todo";
+
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const response = await send(url, init);
+        const parsed = new URL(url, "http://vanr.test");
+        if (parsed.pathname.endsWith("/issues") && response.ok) {
+          const payload = (await response.json()) as { issues: (typeof first)[] };
+          return Response.json({ issues: payload.issues.filter((each) => each.number !== 1) });
+        }
+        return response;
+      };
+    };
+
+    await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    expect(
+      await screen.findByText("Some tasks in this project are not shown in this preview yet."),
+    ).toBeDefined();
+    expect(screen.queryByText(/Only the first 1,000 workspace tasks were loaded/) === null).toBe(true);
     expect(screen.queryByText("No tasks in this project yet") === null).toBe(true);
   });
 });
@@ -351,5 +382,71 @@ describe("shared TaskPeek", () => {
       );
     });
     expect((await within(peek).findByRole("combobox", { name: "Column" })).textContent).toBe("In progress");
+  });
+
+  test("resolves the task's own project statuses when peeked from another project's URL", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    const catalogueTodo = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_todo");
+    const catalogueInProgress = server.work.projectStatuses.find(
+      (st) => st.id === "col_prj_catalogue_in_progress",
+    );
+    if (issue === undefined || catalogueTodo === undefined || catalogueInProgress === undefined) {
+      throw new Error("Expected seeded catalogue issue and statuses");
+    }
+    catalogueTodo.name = "Catalogue backlog";
+    catalogueInProgress.name = "Catalogue active";
+    issue.projectId = "prj_catalogue";
+    issue.columnId = catalogueTodo.id;
+
+    // Open prj_roadmap while peeking task #1 which belongs to prj_catalogue.
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap?task=1`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+
+    const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
+    const statusSelect = await within(peek).findByRole("combobox", { name: "Column" });
+    expect(statusSelect.textContent).toBe("Catalogue backlog");
+
+    await act(async () => {
+      statusSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await app.user.click(await screen.findByRole("option", { name: "Catalogue active" }));
+
+    await waitFor(() => {
+      expect(server.work.issues.find((each) => each.number === 1)?.columnId).toBe(catalogueInProgress.id);
+    });
+  });
+
+  test("shows a read-only stage instead of a broken status selector when getIssueBySeq omits projectId for a project task", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected seeded issue #1");
+    issue.projectId = "prj_catalogue";
+    issue.columnId = "col_prj_catalogue_in_progress";
+    issue.status = "in_progress";
+
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const response = await send(url, init);
+        const parsed = new URL(url, "http://vanr.test");
+        if (parsed.pathname.endsWith("/issues/seq/1") && response.ok) {
+          const body = (await response.json()) as Record<string, unknown>;
+          delete body.projectId;
+          return Response.json(body);
+        }
+        return response;
+      };
+    };
+
+    await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    expect(await screen.findByText("In progress")).toBeDefined();
+    expect(screen.queryByRole("combobox", { name: "Column" }) === null).toBe(true);
   });
 });
