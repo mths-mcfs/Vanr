@@ -36,6 +36,16 @@ export interface SearchAccess {
    * When provided, cloud embedding load and write-back enforce visibility atomically in SQL.
    */
   publicChannelSql?: (channelIdColumn: SQL) => SQL;
+  /**
+   * Optional live SQL predicate enforcing current source-row ACL (e.g. project visibility on issues/files)
+   * inside every search leg before `LIMIT` and on the final read.
+   */
+  sourceAccessSql?: (viewer: Viewer, chunk: { sourceKind: SQL; sourceId: SQL }) => SQL | null;
+  /**
+   * Optional live SQL predicate verifying that a chunk's source row is still publicly embeddable by cloud
+   * embedders (e.g. not belonging to a `sector` or `private` project).
+   */
+  cloudEmbedSourceSql?: (chunk: { sourceKind: SQL; sourceId: SQL }) => SQL;
 }
 
 /** The contract test's world as a `SearchAccess` (the same one the `canRead` oracle reads). */
@@ -423,19 +433,34 @@ export class PgSearchIndex implements SearchIndex {
         }
       }
     }
-    const isEligible = (c: ChunkInput): boolean => {
+    let blockedSources: Set<string> | null = null;
+    if (embedder && !embedder.isLocal && this.opts.access.cloudEmbedSourceSql) {
+      const blocked = rowsOf(
+        await this.db.execute(sql`
+          select s.kind, s.id
+          from unnest(
+            ${textArray(deduped.map((e) => e.source.kind))},
+            ${textArray(deduped.map((e) => e.source.id))}
+          ) as s(kind, id)
+          where not (${this.opts.access.cloudEmbedSourceSql({ sourceKind: sql`s.kind`, sourceId: sql`s.id` })})`),
+      );
+      if (blocked.length) blockedSources = new Set(blocked.map((r) => `${r.kind}:${r.id}`));
+    }
+    const isEligible = (sourceKey: string, c: ChunkInput): boolean => {
       if (!embedder) return false;
       if (embedder.isLocal) return true;
+      if (blockedSources?.has(sourceKey)) return false;
       if (c.scope.kind === "workspace") return true;
       if (c.scope.kind === "channel") return publicChannels.has(c.scope.channelId);
       return false;
     };
 
     const preparedSources = deduped.map(({ source, chunks }) => {
-      const prepared = chunks.map((raw) => prepareChunk(raw, isEligible(raw), activeKey));
+      const key = `${source.kind}:${source.id}`;
+      const prepared = chunks.map((raw) => prepareChunk(raw, isEligible(key, raw), activeKey));
       return {
         source,
-        key: `${source.kind}:${source.id}`,
+        key,
         prepared,
         wantedFacts: prepared.map((p) => p.facts).sort(),
       };
@@ -598,9 +623,20 @@ export class PgSearchIndex implements SearchIndex {
         }
       }
     }
-    const isEligible = (c: ChunkInput): boolean => {
+    let blockedIds: Set<string> | null = null;
+    if (embedder && !embedder.isLocal && this.opts.access.cloudEmbedSourceSql) {
+      const blocked = rowsOf(
+        await this.db.execute(sql`
+          select s.id
+          from unnest(${textArray(sources.map((s) => s.id))}) as s(id)
+          where not (${this.opts.access.cloudEmbedSourceSql({ sourceKind: sql`${kind}`, sourceId: sql`s.id` })})`),
+      );
+      if (blocked.length) blockedIds = new Set(blocked.map((r) => String(r.id)));
+    }
+    const isEligible = (id: string, c: ChunkInput): boolean => {
       if (!embedder) return false;
       if (embedder.isLocal) return true;
+      if (blockedIds?.has(id)) return false;
       if (c.scope.kind === "workspace") return true;
       if (c.scope.kind === "channel") return publicChannels.has(c.scope.channelId);
       return false;
@@ -625,7 +661,7 @@ export class PgSearchIndex implements SearchIndex {
     }
     const stale: string[] = [];
     for (const { id, chunks } of sources) {
-      const wanted = chunks.map((raw) => prepareChunk(raw, isEligible(raw), activeKey).facts).sort();
+      const wanted = chunks.map((raw) => prepareChunk(raw, isEligible(id, raw), activeKey).facts).sort();
       const stored = (storedById.get(id) ?? []).sort();
       if (wanted.length !== stored.length || !wanted.every((f, i) => f === stored[i])) {
         stale.push(id);
@@ -725,10 +761,12 @@ export class PgSearchIndex implements SearchIndex {
     const activeKey = embedderStorageKey(embedder);
     const adoptLegacyVoyage = !isLocal && embedder.model === "voyage-4";
     const publicChannelSql = this.opts.access.publicChannelSql;
+    const cloudEmbedSourceSql = this.opts.access.cloudEmbedSourceSql;
     const cloudEligibleSql =
       !isLocal && publicChannelSql
-        ? sql`(c.scope_kind = 'workspace'
-            or (c.scope_kind = 'channel' and c.channel_id is not null and ${publicChannelSql(sql`c.channel_id`)}))`
+        ? sql`((c.scope_kind = 'workspace'
+            or (c.scope_kind = 'channel' and c.channel_id is not null and ${publicChannelSql(sql`c.channel_id`)}))
+            ${cloudEmbedSourceSql ? sql`and (${cloudEmbedSourceSql({ sourceKind: sql`c.source_kind`, sourceId: sql`c.source_id` })})` : sql``})`
         : null;
     let updated = 0;
     let after = 0;
@@ -773,10 +811,12 @@ export class PgSearchIndex implements SearchIndex {
         const scopeKind = String(r.scope_kind);
         const channelId = r.channel_id ? String(r.channel_id) : null;
         let allowed: boolean;
-        if (isLocal || scopeKind === "workspace") {
+        if (isLocal) {
           allowed = true;
         } else if (cloudEligibleSql) {
           allowed = Boolean(r.is_eligible);
+        } else if (scopeKind === "workspace") {
+          allowed = true;
         } else if (scopeKind === "channel" && channelId) {
           let pub = channelCache.get(channelId);
           if (pub === undefined) {
@@ -876,10 +916,12 @@ export class PgSearchIndex implements SearchIndex {
     const activeKey = embedderStorageKey(embedder);
     const isLocal = Boolean(embedder.isLocal);
     const publicChannelSql = this.opts.access.publicChannelSql;
+    const cloudEmbedSourceSql = this.opts.access.cloudEmbedSourceSql;
     const cloudEligibleSql =
       !isLocal && publicChannelSql
-        ? sql`(c.scope_kind = 'workspace'
-            or (c.scope_kind = 'channel' and c.channel_id is not null and ${publicChannelSql(sql`c.channel_id`)}))`
+        ? sql`((c.scope_kind = 'workspace'
+            or (c.scope_kind = 'channel' and c.channel_id is not null and ${publicChannelSql(sql`c.channel_id`)}))
+            ${cloudEmbedSourceSql ? sql`and (${cloudEmbedSourceSql({ sourceKind: sql`c.source_kind`, sourceId: sql`c.source_id` })})` : sql``})`
         : null;
 
     const now = this.now();
@@ -1180,6 +1222,11 @@ export class PgSearchIndex implements SearchIndex {
         or (c.scope_kind = 'channel' and c.channel_id = any(${textArray(channels)}))
         or (c.scope_kind in ('channel', 'private') and ${principal} = any(c.principals)))`);
     }
+    const sourceSql = this.opts.access.sourceAccessSql?.(viewer, {
+      sourceKind: sql`c.source_kind`,
+      sourceId: sql`c.source_id`,
+    });
+    if (sourceSql) parts.push(sourceSql);
     return sql.join(parts, sql` and `);
   }
 

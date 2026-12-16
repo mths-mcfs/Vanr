@@ -16,7 +16,8 @@ import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { fileFor } from "../drive";
 import { notFound, param, readJson } from "../http";
 import { checkCriteria, draftSpec, suggestTriage } from "../issue-ai";
-import { type IssueRow, issueSeenBy, logEvent, publishIssue, toIssue } from "../issues";
+import { type IssueRow, logEvent, publishIssue, toIssue } from "../issues";
+import { requireTaskAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues } = schema;
@@ -50,8 +51,9 @@ const evidenceBody = z
 
 const agentBody = z.object({ agentId: id64 }).strict() satisfies z.ZodType<IssueAgentInput>;
 
-/** The issue in the path, if the person sees it: one of a channel they don't read is the same 404 as a missing one. */
-const issueOf = (c: Ctx, me: WorkspaceMember) => issueSeenBy(c.get("deps").db, me, param(c, "issueId"));
+/** The issue in the path, checked for visibility (404) and edit permission (403). */
+const issueOf = async (c: Ctx, me: WorkspaceMember) =>
+  (await requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), "edit")).issue;
 
 /**
  * Rewrites the criteria from the issue as it is now, locked, so an edit made while this request waited (on a file

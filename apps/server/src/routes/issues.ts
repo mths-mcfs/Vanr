@@ -39,12 +39,12 @@ import {
   addComment,
   changeColumn,
   checkParent,
+  columnsForBoard,
   columnsOf,
   createIssue,
   deleteColumn,
   type IssueChange,
   type IssueRow,
-  issueById,
   issueNumberSeenBy,
   issueSeenBy,
   logEvent,
@@ -63,6 +63,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
+import { requireTaskAccess, type TaskAction } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { issues, issueTimeline, issueBlocks, agents } = schema;
@@ -177,19 +178,20 @@ async function checkDelegate(
   deps: AppDeps,
   me: WorkspaceMember,
   agentId: string,
-  /** The issue's channel: the agent has to be in it too, checked before anything is written. */
-  scope?: { channelId: string | null },
+  /** The issue's channel/project: the agent has to be allowed in its scope, checked before writing. */
+  scope?: { channelId: string | null; projectId?: string | null },
 ): Promise<AgentRow> {
   const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
   if (agent.archivedAt) throw notFound("Agent not found");
   await requireCanTalk(deps.db, agent, me.userId);
-  if (scope)
-    await requireInScope(
-      deps.db,
-      { workspaceId: me.workspaceId, channelId: scope.channelId },
-      me.userId,
-      agent.id,
-    );
+  if (scope) {
+    const issueScope = {
+      workspaceId: me.workspaceId,
+      channelId: scope.channelId,
+      projectId: scope.projectId ?? null,
+    };
+    await requireInScope(deps.db, issueScope, me.userId, agent.id);
+  }
   return agent;
 }
 
@@ -205,9 +207,9 @@ function splitPeople(input: { assignee?: ActorRef | null; delegate?: ActorRef | 
   };
 }
 
-/** The issue in the path, if the person sees it: one of a channel they don't read is the same 404 as a missing one. */
-async function issueOf(c: Ctx, me: WorkspaceMember) {
-  return issueSeenBy(c.get("deps").db, me, param(c, "issueId"));
+/** The issue in the path, checked for visibility (404) and capability for `action` (403). */
+async function issueOf(c: Ctx, me: WorkspaceMember, action: TaskAction = "view") {
+  return (await requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), action)).issue;
 }
 
 function columnsReply(c: Ctx, workspaceId: string, cols: Awaited<ReturnType<typeof columnsOf>>) {
@@ -218,7 +220,7 @@ function columnsReply(c: Ctx, workspaceId: string, cols: Awaited<ReturnType<type
 /** The issue as the person sees it, read again (a session may have changed it meanwhile). */
 const reply = async (c: Ctx, me: WorkspaceMember, row: IssueRow, status: 200 | 201 = 200) => {
   const deps = c.get("deps");
-  return c.json(await toIssue(deps, me, await issueById(deps.db, me.workspaceId, row.id)), status);
+  return c.json(await toIssue(deps, me, await issueSeenBy(deps.db, me, row.id)), status);
 };
 
 export function registerIssues(app: Hono<AppEnv>) {
@@ -298,14 +300,14 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.patch(`${WORKSPACE}/issues/:issueId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const { issue: row, project } = await requireTaskAccess(deps.db, me, param(c, "issueId"), "edit");
     const input = await readJson(c, updateIssueBody);
     const { delegation: rawDelegation, fields: rawFields, triage: closeTriage, ...rest } = input;
     if (closeTriage && row.triage?.state !== "pending")
       throw conflict("issue.triage_closed", "There's no pending suggestion");
     const { assignee, delegate: asked } = splitPeople(input);
     if (input.parentId) await checkParent(deps.db, me, input.parentId);
-    const cols = await columnsOf(deps.db, me.workspaceId);
+    const cols = await columnsForBoard(deps.db, me.workspaceId, row.projectId);
     const target = cols.find((x) => x.id === (input.columnId ?? row.columnId));
     if (!target) throw notFound("Column not found");
     const current = peopleOf(row).delegate;
@@ -319,6 +321,9 @@ export function registerIssues(app: Hono<AppEnv>) {
         ? ({ type: "agent", id: target.agentId } as const)
         : undefined;
     const delegate = asked !== undefined ? asked : fromColumn;
+    if (delegate && project && !project.canDelegate) {
+      throw forbidden("You don't have permission to delegate tasks in this project");
+    }
     const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
     // Asking again for the agent already delegated starts its session if it has none open.
     const agent =
@@ -362,7 +367,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.put(`${WORKSPACE}/issues/:issueId/criteria/:criterionId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "edit");
     const { done } = await readJson(c, z.object({ done: z.boolean() }).strict());
     const updated = await setCriterion(deps, row, param(c, "criterionId"), done, me$(me));
     return reply(c, me, updated);
@@ -372,7 +377,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.put(`${WORKSPACE}/issues/:issueId/criteria`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "edit");
     const { criteria } = await readJson(c, criteriaBody);
     return reply(c, me, await setCriteria(deps, row, criteria, me$(me)));
   });
@@ -386,7 +391,8 @@ export function registerIssues(app: Hono<AppEnv>) {
     blocker: IssueRow,
     said: string,
   ): { text: string; vars?: Record<string, number> } =>
-    blocker.channelId !== null && blocker.channelId !== row.channelId
+    (blocker.channelId !== null && blocker.channelId !== row.channelId) ||
+    (blocker.projectId !== null && blocker.projectId !== row.projectId)
       ? { text: `${said} a private issue` }
       : { text: `${said} #${blocker.number}`, vars: { number: blocker.number } };
 
@@ -394,7 +400,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/issues/:issueId/blocked-by`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "edit");
     const { issueId } = await readJson(c, z.object({ issueId: id64 }).strict());
     const blocker = await issueSeenBy(deps.db, me, issueId);
     if (await addBlock(deps.db, me.workspaceId, blocker.id, row.id, me$(me))) {
@@ -413,7 +419,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.delete(`${WORKSPACE}/issues/:issueId/blocked-by/:blockerId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "edit");
     const blocker = await issueSeenBy(deps.db, me, param(c, "blockerId"));
     const gone = await deps.db
       .delete(issueBlocks)
@@ -458,7 +464,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/issues/:issueId/comments`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "comment");
     const input = await readJson(c, commentBody);
     // Each file has to be of the workspace and one the person can open: otherwise the same 404 as a missing one.
     const attachments: string[] = [];
@@ -498,7 +504,7 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/issues/:issueId/ask-agent`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
+    const row = await issueOf(c, me, "delegate");
     const input = await readJson(
       c,
       z.object({ agentId: id64, delegation: delegationSchema.optional() }).strict(),
@@ -556,7 +562,7 @@ async function askAgent(
 ) {
   const { db } = deps;
   const agent = await checkDelegate(deps, me, agentId, row);
-  const cols = await columnsOf(db, me.workspaceId);
+  const cols = await columnsForBoard(db, me.workspaceId, row.projectId);
   const current = cols.find((x) => x.id === row.columnId);
   if (current && closedStage(current.stage)) throw closedForAgent();
   const working = current?.stage === "todo" ? cols.find((x) => x.stage === "in_progress") : current;

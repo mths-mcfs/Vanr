@@ -17,7 +17,7 @@ import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/eng
 import { newId } from "@vanr/engine/ids";
 import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { eventsInRange, expand, timezoneOf } from "./calendar";
 import { skippedRuns } from "./calendar-agenda";
@@ -26,9 +26,9 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { isUniqueViolation } from "./db-errors";
 import { conflict, HttpError, notFound } from "./http";
 import { parseServerUrl, resolveHost } from "./integrations/net";
-import { columnsOf, visibleIssuesSql } from "./issues";
 import { readCapped } from "./routes/routines";
 import { anchorOf, canSeeRoutine, seriesRule, triggersOf } from "./routines";
+import { openIssueStageSql, visibleIssuesSql } from "./work-access";
 
 const {
   calendarIcsFeeds,
@@ -185,10 +185,8 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
     }
   }
 
-  const cols = await columnsOf(db, me.workspaceId);
-  const closed = new Set(cols.filter((c) => c.stage === "done" || c.stage === "canceled").map((c) => c.id));
   const person = JSON.stringify({ type: "person", id: me.userId });
-  // Only the issues the person still sees: one of a channel they left or never read stays out of the feed.
+  // Only live, open issues the person still sees across both workspace and project boards.
   const due = await db
     .select()
     .from(issues)
@@ -196,9 +194,10 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
       and(
         eq(issues.workspaceId, me.workspaceId),
         visibleIssuesSql(me),
+        isNull(issues.archivedAt),
+        openIssueStageSql(me.workspaceId),
         sql`${issues.dueDate} is not null`,
         or(sql`${issues.assignee} @> ${person}::jsonb`, sql`${issues.createdBy} @> ${person}::jsonb`),
-        closed.size ? notInArray(issues.columnId, [...closed]) : undefined,
       ),
     )
     .orderBy(desc(issues.dueDate))

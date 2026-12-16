@@ -34,6 +34,7 @@ import type { AppDeps } from "./context";
 import { contentOf } from "./drive";
 import { log } from "./logger";
 import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
+import { visibleProjectsSql } from "./work-access";
 
 const {
   channels,
@@ -46,6 +47,7 @@ const {
   files,
   fileVersions,
   issues,
+  projects,
   debates,
   debatePosts,
   dbRows,
@@ -108,6 +110,52 @@ export function dbAccess(db: Db): SearchAccess {
       return sql`exists (
         select 1 from ${channels} ch
         where ch.id = ${channelIdColumn} and ch.kind = 'channel' and ch.visibility = 'public'
+      )`;
+    },
+    sourceAccessSql(viewer, c) {
+      return sql`(
+        (${c.sourceKind} <> 'issue' or exists (
+          select 1 from ${issues}
+          where ${issues.id} = ${c.sourceId}
+            and ${issues.workspaceId} = ${viewer.workspaceId}
+            and (${issues.projectId} is null or ${issues.projectId} in (
+              select ${projects.id} from ${projects} where ${visibleProjectsSql(viewer)}
+            ))
+        ))
+        and (${c.sourceKind} <> 'file' or exists (
+          select 1 from ${files}
+          where ${files.id} = ${c.sourceId}
+            and ${files.workspaceId} = ${viewer.workspaceId}
+            and ${files.deletedAt} is null
+            and (${files.projectId} is null or ${files.projectId} in (
+              select ${projects.id} from ${projects} where ${visibleProjectsSql(viewer)}
+            ))
+        ))
+      )`;
+    },
+    cloudEmbedSourceSql(c) {
+      return sql`(
+        (${c.sourceKind} <> 'issue' or exists (
+          select 1 from ${issues}
+          where ${issues.id} = ${c.sourceId}
+            and (${issues.projectId} is null or exists (
+              select 1 from ${projects}
+              where ${projects.id} = ${issues.projectId}
+                and ${projects.workspaceId} = ${issues.workspaceId}
+                and ${projects.visibility} = 'workspace'
+            ))
+        ))
+        and (${c.sourceKind} <> 'file' or exists (
+          select 1 from ${files}
+          where ${files.id} = ${c.sourceId}
+            and ${files.deletedAt} is null
+            and (${files.projectId} is null or exists (
+              select 1 from ${projects}
+              where ${projects.id} = ${files.projectId}
+                and ${projects.workspaceId} = ${files.workspaceId}
+                and ${projects.visibility} = 'workspace'
+            ))
+        ))
       )`;
     },
   };
@@ -570,12 +618,14 @@ export function fileParts(version: typeof fileVersions.$inferSelect): TextPart[]
   }
 }
 
-/** Builds the expected search chunks for a file row and its current version. */
+/** Builds the expected search chunks for a file row and its current version. Restricted project files stay out. */
 function fileChunks(
   row: typeof files.$inferSelect,
   v: typeof fileVersions.$inferSelect | null,
+  projectVisibility?: string | null,
 ): ChunkInput[] {
   if (row.deletedAt || !v) return [];
+  if (row.projectId !== null && projectVisibility !== "workspace") return [];
   const parts = fileParts(v);
   const has: HasFacet[] = [];
   if (row.kind === "file") has.push("file");
@@ -661,8 +711,14 @@ function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): C
   return pieces.map((c, ordinal) => ({ ...base, ordinal, text: c.text }));
 }
 
-function issueChunks(row: typeof issues.$inferSelect | undefined): ChunkInput[] {
+function issueChunks(
+  row: typeof issues.$inferSelect | undefined,
+  projectVisibility?: string | null,
+): ChunkInput[] {
   if (!row) return [];
+  // Tasks inside restricted (`sector` / `private`) projects stay out of the global workspace search index
+  // and external embeddings; returning `[]` also removes stale entries when a task or project is restricted.
+  if (row.projectId !== null && projectVisibility !== "workspace") return [];
   const text = [row.description, ...row.criteria.map((c) => `- ${c.text}`)].join("\n");
   return chunksOf(
     {
@@ -706,6 +762,16 @@ function debateChunks(
     },
     [{ text }],
   );
+}
+
+async function projectVisibilities(tx: Tx, rows: readonly { projectId: string | null }[]) {
+  const projectIds = unique(rows.flatMap((r) => (r.projectId ? [r.projectId] : [])));
+  if (!projectIds.length) return new Map<string, string>();
+  const found = await tx
+    .select({ id: projects.id, visibility: projects.visibility })
+    .from(projects)
+    .where(inArray(projects.id, projectIds));
+  return new Map(found.map((p) => [p.id, p.visibility]));
 }
 
 /**
@@ -757,6 +823,7 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
         .for("share");
       const byId = new Map(rows.map((r) => [r.id, r]));
       const live = rows.filter((r) => !r.deletedAt);
+      const projVis = await projectVisibilities(tx, live);
       const vByFile = new Map<string, typeof fileVersions.$inferSelect>();
       if (live.length) {
         const verRows = await tx
@@ -772,9 +839,10 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
       }
       return ids.map((id) => {
         const row = byId.get(id);
+        const vis = row?.projectId ? (projVis.get(row.projectId) ?? null) : null;
         return {
           source: { kind: "file", id },
-          chunks: row ? fileChunks(row, vByFile.get(id) ?? null) : [],
+          chunks: row ? fileChunks(row, vByFile.get(id) ?? null, vis) : [],
         };
       });
     }
@@ -786,7 +854,12 @@ async function buildMany(tx: Tx, kind: IndexedKind, ids: readonly string[]): Pro
         .orderBy(asc(issues.id))
         .for("share");
       const byId = new Map(rows.map((r) => [r.id, r]));
-      return ids.map((id) => ({ source: { kind: "issue", id }, chunks: issueChunks(byId.get(id)) }));
+      const projVis = await projectVisibilities(tx, rows);
+      return ids.map((id) => {
+        const row = byId.get(id);
+        const vis = row?.projectId ? (projVis.get(row.projectId) ?? null) : null;
+        return { source: { kind: "issue", id }, chunks: issueChunks(row, vis) };
+      });
     }
     case "debate": {
       const rows = await tx
@@ -927,16 +1000,17 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
   let after = "";
   for (;;) {
     const rows = await deps.db
-      .select({ file: files, version: fileVersions })
+      .select({ file: files, version: fileVersions, projectVisibility: projects.visibility })
       .from(files)
       .leftJoin(fileVersions, and(eq(fileVersions.fileId, files.id), eq(fileVersions.version, files.version)))
+      .leftJoin(projects, and(eq(projects.id, files.projectId), eq(projects.workspaceId, files.workspaceId)))
       .where(and(isNull(files.deletedAt), sql`${files.id} > ${after}`))
       .orderBy(files.id)
       .limit(batch);
     if (!rows.length) break;
-    const candidates = rows.map(({ file, version }) => ({
+    const candidates = rows.map(({ file, version, projectVisibility }) => ({
       id: file.id,
-      chunks: fileChunks(file, version),
+      chunks: fileChunks(file, version, projectVisibility),
     }));
     let stale: string[];
     try {
@@ -968,16 +1042,26 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Issues of a channel indexed when every issue was the whole workspace's: built again with their channel's scope.
+  // Issues of a channel indexed as workspace-wide, or issues in restricted projects with stale chunks.
   let issueAfter = "";
   for (;;) {
     const ids = rowsOf(
       await deps.db.execute(sql`
         select ${issues.id} as id from ${issues}
         where ${issues.id} > ${issueAfter}
-          and ${issues.channelId} is not null and exists (
-            select 1 from ${searchChunks} c
-            where c.source_kind = 'issue' and c.source_id = ${issues.id} and c.scope_kind = 'workspace')
+          and (
+            (${issues.channelId} is not null and exists (
+              select 1 from ${searchChunks} c
+              where c.source_kind = 'issue' and c.source_id = ${issues.id} and c.scope_kind = 'workspace'))
+            or (${issues.projectId} is not null and exists (
+              select 1 from ${searchChunks} c
+              where c.source_kind = 'issue' and c.source_id = ${issues.id})
+              and not exists (
+                select 1 from ${projects} p
+                where p.id = ${issues.projectId}
+                  and p.workspace_id = ${issues.workspaceId}
+                  and p.visibility = 'workspace'))
+          )
         order by ${issues.id}
         limit ${batch}`),
     ).map((r) => String(r.id));

@@ -6,12 +6,12 @@
 import type { CalendarRange, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { occurrences } from "@vanr/engine/recurrence";
-import { and, desc, eq, gte, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import { seesSpend } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { estimateRoutineWithSpeakers, loadRoutineSpeakers, recentRoutineCosts } from "./estimates";
 import { seesSessionSpend, toSessions } from "./issue-sessions";
-import { columnsOf, peopleOf, visibleIssuesSql } from "./issues";
+import { peopleOf } from "./issues";
 import { log } from "./logger";
 import {
   anchorOf,
@@ -28,6 +28,7 @@ import {
   USER_SKIP,
   visibleRunsSql,
 } from "./routines";
+import { openIssueStageSql, visibleIssuesSql } from "./work-access";
 
 const { routines, routineExecutions, issues, issueSessions } = schema;
 
@@ -214,8 +215,6 @@ export async function dueSlots(
   fromDate: string,
   toDate: string,
 ): Promise<CalendarRange["dueItems"]> {
-  const cols = await columnsOf(deps.db, me.workspaceId);
-  const closed = cols.filter((c) => c.stage === "done" || c.stage === "canceled").map((c) => c.id);
   const rows = await deps.db
     .select()
     .from(issues)
@@ -223,9 +222,10 @@ export async function dueSlots(
       and(
         eq(issues.workspaceId, me.workspaceId),
         visibleIssuesSql(me),
+        isNull(issues.archivedAt),
+        openIssueStageSql(me.workspaceId),
         gte(issues.dueDate, fromDate),
         lte(issues.dueDate, toDate),
-        closed.length ? notInArray(issues.columnId, closed) : undefined,
       ),
     )
     .limit(1000);
@@ -253,6 +253,8 @@ export async function sessionSlots(
       and(
         eq(issueSessions.workspaceId, me.workspaceId),
         visibleIssuesSql(me),
+        isNull(issues.archivedAt),
+        openIssueStageSql(me.workspaceId),
         inArray(issueSessions.state, [...OPEN_SESSIONS]),
         // The latest news is never before the row's own change: a session changed after `to` is out of range.
         lt(issueSessions.updatedAt, to),
