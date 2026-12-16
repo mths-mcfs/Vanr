@@ -2,6 +2,7 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
+import { ApiError } from "../errors.ts";
 import * as s from "../schema.ts";
 import {
   ExternalFaqPackage,
@@ -99,7 +100,16 @@ export const wiki = {
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/move",
     C.WikiPage,
-  ).body<T.WikiMoveInput>(),
+  ).body<T.WikiMoveInput>((body) => {
+    if (body && typeof body.sortOrder === "number" && !Number.isFinite(body.sortOrder)) {
+      throw new ApiError({
+        status: 0,
+        code: "invalid_request",
+        message: "sortOrder must be a finite number or null",
+        params: { field: "sortOrder" },
+      });
+    }
+  }),
   lockWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/lock", C.WikiPage).body<{
     locked: boolean;
   }>(),

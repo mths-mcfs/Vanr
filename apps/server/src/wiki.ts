@@ -1846,8 +1846,35 @@ export async function movePage(
         sql`select pg_advisory_xact_lock(hashtext('wiki_move'), hashtext(${row.workspaceId}))`,
       );
     }
-    const page = await livePage(tx, row.id);
-    if (page.workspaceId !== row.workspaceId) throw notFound("Page not found");
+    const parentIdToLock =
+      input.parentId !== undefined && input.parentId !== null && input.parentId !== row.id
+        ? input.parentId
+        : null;
+    const fetchPage = () => pageLock.row(tx, row.id);
+    const fetchParent = async () => {
+      if (!parentIdToLock) return null;
+      const [p] = await tx
+        .select({
+          id: knowledgePages.id,
+          workspaceId: knowledgePages.workspaceId,
+          parentId: knowledgePages.parentId,
+          deletedAt: knowledgePages.deletedAt,
+          access: knowledgePages.access,
+        })
+        .from(knowledgePages)
+        .where(eq(knowledgePages.id, parentIdToLock))
+        .for("share");
+      return p ?? null;
+    };
+    const { lockedPage, lockedParent } =
+      parentIdToLock && parentIdToLock < row.id
+        ? { lockedParent: await fetchParent(), lockedPage: await fetchPage() }
+        : { lockedPage: await fetchPage(), lockedParent: await fetchParent() };
+
+    if (!lockedPage || lockedPage.deletedAt || lockedPage.workspaceId !== row.workspaceId) {
+      throw notFound("Page not found");
+    }
+    const page = lockedPage;
     await unlockedFor(author)(tx, page);
     const viewer = opts?.viewer ?? viewerOfAuthor(page.workspaceId, author);
     if (viewer.agentId && !(await canReadPage(tx, viewer, page))) {
@@ -1862,22 +1889,17 @@ export async function movePage(
           "A page cannot be moved inside itself or its descendants",
         );
       }
-      const [directParent] = await tx
-        .select({ id: knowledgePages.id, parentId: knowledgePages.parentId })
-        .from(knowledgePages)
-        .where(
-          and(
-            eq(knowledgePages.workspaceId, page.workspaceId),
-            eq(knowledgePages.id, input.parentId),
-            isNull(knowledgePages.deletedAt),
-            readablePagesSql(viewer),
-          ),
-        )
-        .for("share");
-      if (!directParent) throw notFound("Parent page not found");
+      if (
+        !lockedParent ||
+        lockedParent.workspaceId !== page.workspaceId ||
+        lockedParent.deletedAt !== null ||
+        !(await canReadPage(tx, viewer, lockedParent))
+      ) {
+        throw notFound("Parent page not found");
+      }
 
-      const visited = new Set<string>([page.id, directParent.id]);
-      let cursor: string | null = directParent.parentId;
+      const visited = new Set<string>([page.id, lockedParent.id]);
+      let cursor: string | null = lockedParent.parentId;
       let steps = 0;
       while (cursor !== null) {
         if (cursor === page.id || visited.has(cursor) || ++steps > MAX_ANCESTOR_DEPTH) {

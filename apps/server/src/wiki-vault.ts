@@ -45,6 +45,8 @@ export const VAULT_LIMITS = {
 const CHUNK = 16 * 1024;
 const SKIP = /(^|\/)(\.obsidian|\.trash|\.git|__MACOSX)(\/|$)|(^|\/)\.[^/]*$/;
 
+class AttachmentPathOccupied extends Error {}
+
 export interface VaultEntry {
   path: string;
   bytes: Uint8Array;
@@ -295,9 +297,20 @@ export async function importVault(
     result.created = pages.length;
   }
 
-  const liveAttachments = new Set(
-    (await attachmentsOf(deps, importerViewer)).map((a) => a.path.toLowerCase()),
-  );
+  // Check all active attachment paths across the workspace (without channel ACL filtering) so importing
+  // a vault never overwrites an existing active attachment link or creates a duplicate file in the Drive.
+  const occupiedRows = await deps.db
+    .select({ pathKey: wikiAttachments.pathKey })
+    .from(wikiAttachments)
+    .innerJoin(files, eq(files.id, wikiAttachments.fileId))
+    .where(
+      and(
+        eq(wikiAttachments.workspaceId, input.workspaceId),
+        eq(files.workspaceId, input.workspaceId),
+        isNull(files.deletedAt),
+      ),
+    );
+  const liveAttachments = new Set(occupiedRows.map((a) => a.pathKey));
   // Each attachment commits with its file only while the author is still a member, read (and held) in the
   // file's own transaction; past a removal, no attachment more is written and the answer says which.
   let removed = false;
@@ -312,9 +325,10 @@ export async function importVault(
     }
     const name = file.path.split("/").pop() ?? file.path;
     const path = normalizeFolder([input.folder ?? "", file.path].join("/"));
+    const pathKey = path.toLowerCase();
     // An attachment already at the same path stays as it is, like the notes: importing the same vault again
     // doesn't duplicate a file in the Drive.
-    if (liveAttachments.has(path.toLowerCase())) {
+    if (liveAttachments.has(pathKey)) {
       result.skipped++;
       continue;
     }
@@ -327,12 +341,29 @@ export async function importVault(
         file: { bytes: file.bytes, fileName: name.slice(0, 255), contentType: contentTypeOf(name) },
         inTx: async (tx, row) => {
           await requireWriter(tx, input.workspaceId, input.author);
+          const [existingAttachment] = await tx
+            .select({ fileId: wikiAttachments.fileId })
+            .from(wikiAttachments)
+            .where(
+              and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+            )
+            .for("update");
+          if (existingAttachment) {
+            const [existingFile] = await tx
+              .select({ deletedAt: files.deletedAt })
+              .from(files)
+              .where(and(eq(files.id, existingAttachment.fileId), eq(files.workspaceId, input.workspaceId)))
+              .for("share");
+            if (existingFile && existingFile.deletedAt === null) {
+              throw new AttachmentPathOccupied();
+            }
+          }
           await tx
             .insert(wikiAttachments)
             .values({
               workspaceId: input.workspaceId,
               path,
-              pathKey: path.toLowerCase(),
+              pathKey,
               fileId: row.id,
               createdAt: deps.now(),
             })
@@ -343,12 +374,17 @@ export async function importVault(
         },
       });
     } catch (err) {
+      if (err instanceof AttachmentPathOccupied) {
+        liveAttachments.add(pathKey);
+        result.skipped++;
+        continue;
+      }
       if (!(err instanceof HttpError && err.status === 403)) throw err;
       removed = true;
       result.failed.push({ path: file.path, error: "forbidden" });
       continue;
     }
-    liveAttachments.add(path.toLowerCase());
+    liveAttachments.add(pathKey);
     result.attachments++;
   }
   // Nothing was written: the removed author gets the same answer as for notes.

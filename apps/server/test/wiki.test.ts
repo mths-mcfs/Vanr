@@ -1892,6 +1892,37 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
           cur = parentOf.get(cur) ?? null;
         }
       }
+
+      // 3. Interleave apply-template(A, B) with move(B, { parentId: A.id }) where A.id < B.id:
+      // ascending ID lock order prevents deadlocks and both commit cleanly.
+      const p1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P1", body: "" });
+      const p2 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P2", body: "" });
+      const [low, highInit] = (p1.id as string) < (p2.id as string) ? [p1, p2] : [p2, p1];
+      const high = await ana.api.wiki.replaceWikiPage(workspaceId, highInit.slug, {
+        body: "Template body",
+        parentVersion: 1,
+      });
+      const metaRes = await ana.browser.json(
+        `/api/v1/workspaces/${workspaceId}/wiki/pages/${high.slug}/meta`,
+        "PATCH",
+        { parentVersion: high.version, isTemplate: true },
+      );
+      expect(metaRes.status).toBe(200);
+
+      const tplHold = holdFirstRead(originalRow);
+      pageLock.row = tplHold.row;
+      const applying = ana.browser.json(
+        `/api/v1/workspaces/${workspaceId}/wiki/pages/${low.slug}/apply-template`,
+        "POST",
+        { templateId: high.id },
+      );
+      await tplHold.reached;
+      const movingHigh = ana.api.wiki.moveWikiPage(workspaceId, high.slug, { parentId: low.id });
+      await waitingForLock(pg, "move(B -> A) never waited on A's row lock in ID order");
+      tplHold.release();
+      expect((await applying).status).toBe(200);
+      expect((await movingHigh).parentId).toBe(low.id);
+      expect((await ana.api.wiki.getWikiPage(workspaceId, low.slug)).body).toBe("Template body");
     } finally {
       pageLock.row = originalRow;
       await pg.stop();
@@ -2813,6 +2844,34 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
       new Uint8Array(await new Response(await exportVault(server.deps, intersectViewer)).arrayBuffer()),
     );
     expect(Object.keys(intersectZip)).toEqual(["wiki/assets/open.txt"]);
+
+    // Re-importing a vault with a path occupied by a private-channel attachment preserves the active
+    // wiki_attachments fileId and creates no duplicate Drive file (A1).
+    const driveFilesBefore = await server.deps.db
+      .select({ id: schema.files.id })
+      .from(schema.files)
+      .where(eq(schema.files.workspaceId, workspaceId));
+    const reimport = await beto.api.wiki.importWikiVault(workspaceId, {
+      file: new Blob([zipSync({ "Vault/assets/secret.txt": strToU8("OVERWRITE-ATTEMPT") })]),
+      fileName: "overwrite.zip",
+    });
+    expect(reimport.skipped).toBe(1);
+    expect(reimport.attachments).toBe(0);
+    const [secretLinkAfter] = await server.deps.db
+      .select({ fileId: schema.wikiAttachments.fileId })
+      .from(schema.wikiAttachments)
+      .where(
+        and(
+          eq(schema.wikiAttachments.workspaceId, workspaceId),
+          eq(schema.wikiAttachments.pathKey, "assets/secret.txt"),
+        ),
+      );
+    expect(secretLinkAfter?.fileId).toBe(secretFile.id);
+    const driveFilesAfter = await server.deps.db
+      .select({ id: schema.files.id })
+      .from(schema.files)
+      .where(eq(schema.files.workspaceId, workspaceId));
+    expect(driveFilesAfter).toHaveLength(driveFilesBefore.length);
 
     // Streaming revocation guard: if secretFile is trashed after exportVault opens and before stream is read,
     // its bytes are never included in the zip.
