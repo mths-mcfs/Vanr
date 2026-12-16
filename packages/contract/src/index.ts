@@ -650,6 +650,7 @@ export type {
   WikiGraph,
   WikiHunk,
   WikiIndex,
+  WikiMoveInput,
   WikiPage,
   WikiPageProvenance,
   WikiPageSummary,

@@ -95,9 +95,11 @@ export const wiki = {
   renameWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/rename", C.WikiPage).body<{
     title: string;
   }>(),
-  moveWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/move", C.WikiPage).body<{
-    folder: string;
-  }>(),
+  moveWikiPage: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/move",
+    C.WikiPage,
+  ).body<T.WikiMoveInput>(),
   lockWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/lock", C.WikiPage).body<{
     locked: boolean;
   }>(),
