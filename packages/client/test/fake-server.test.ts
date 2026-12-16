@@ -493,4 +493,185 @@ describe("fake server", () => {
     });
     expect(wsLegacyFallback.delegate).toEqual({ type: "agent", id: "agt_1" });
   });
+
+  test("PR-5 parity: projectId uploads, comment attachment ACL & unlinking, pageRefs, and ACL-safe links", async () => {
+    const { api, workspaceId, server } = setup();
+    server.state.wikiPages.push(
+      {
+        id: "kp_pub",
+        workspaceId,
+        slug: "guide",
+        title: "Guide",
+        deletedAt: null,
+        access: null,
+      },
+      {
+        id: "kp_priv",
+        workspaceId,
+        slug: "exec-only",
+        title: "Exec Only",
+        deletedAt: null,
+        access: { kind: "private", userIds: ["user_ada"] },
+      },
+    );
+    server.state.bases.push(
+      { id: "db_pub", workspaceId, title: "Public Base", pageId: null, sourceFileId: null },
+      { id: "db_priv", workspaceId, title: "Private Base", pageId: "kp_priv", sourceFileId: null },
+    );
+    server.state.baseRows.push(
+      { id: "row_pub", workspaceId, databaseId: "db_pub", tableId: "tbl_pub", title: "Alpha" },
+      { id: "row_priv", workspaceId, databaseId: "db_priv", tableId: "tbl_priv", title: "Secret" },
+    );
+
+    // Upload private project file via multipart & resumable upload
+    const privUpload = await api.uploadFile({
+      workspaceId,
+      body: {
+        file: { blob: new Blob(["secret"], { type: "text/plain" }), fileName: "board.txt" },
+        projectId: "prj_board",
+      },
+    });
+    expect(privUpload.projectId).toBe("prj_board");
+    const pubUpload = await api.uploadFile({
+      workspaceId,
+      body: {
+        file: { blob: new Blob(["public"], { type: "text/plain" }), fileName: "readme.txt" },
+      },
+    });
+    expect(pubUpload.projectId).toBeNull();
+
+    const sess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "chunk.txt", size: 5, projectId: "prj_board" },
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: sess.id,
+      query: { offset: 0 },
+      body: new Blob(["12345"]),
+    });
+    const completed = await api.completeFileUpload({ workspaceId, uploadId: sess.id });
+    expect(completed.projectId).toBe("prj_board");
+
+    // Task comment with public + private attachments and public + private pageRefs
+    const task = await api.createIssue({
+      workspaceId,
+      body: { title: "Review docs", projectId: "prj_firmware" },
+    });
+    const comment = await api.createIssueComment({
+      workspaceId,
+      issueId: task.id,
+      body: {
+        text: "See docs",
+        attachedFileIds: [pubUpload.id, privUpload.id],
+        pageRefs: [
+          { pageId: "kp_pub", title: "spoof" },
+          { pageId: "kp_priv", title: "spoof" },
+        ],
+      },
+    });
+    expect(comment.attachments).toEqual([pubUpload.id, privUpload.id]);
+    expect(comment.pageRefs).toEqual([
+      { pageId: "kp_pub", slug: "guide", title: "Guide" },
+      { pageId: "kp_priv", slug: "exec-only", title: "Exec Only" },
+    ]);
+
+    // Links CRUD + URL validation + dedupe
+    const badUrl = await api
+      .createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: "javascript:alert(1)" },
+      })
+      .catch((e) => e);
+    expect(badUrl).toMatchObject({ status: 400, code: "invalid_url" });
+    const lWikiPub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_pub" },
+    });
+    const lWikiPriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "wiki_page", targetId: "kp_priv" },
+    });
+    const lBasePub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base", targetId: "db_pub" },
+    });
+    const lBasePriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base", targetId: "db_priv" },
+    });
+    const lRowPub = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_pub", targetMeta: { databaseId: "db_pub" } },
+    });
+    const lRowPriv = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "base_row", targetId: "row_priv", targetMeta: { databaseId: "db_priv" } },
+    });
+    const lUrl = await api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: { targetKind: "url", url: "https://vanr.dev", label: "Vanr" },
+    });
+    expect((await api.listIssueLinks({ workspaceId, issueId: task.id })).length).toBe(7);
+
+    // Sam cannot see private files, private pageRefs, or private links, and cannot upload to prj_board
+    server.signIn("user_sam");
+    expect((await api.listFiles({ workspaceId })).map((f) => f.id)).toEqual([pubUpload.id]);
+    expect(await api.getFile({ workspaceId, fileId: privUpload.id }).catch((e) => e)).toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect(
+      await api
+        .uploadFile({
+          workspaceId,
+          body: {
+            file: { blob: new Blob(["x"]), fileName: "x.txt" },
+            projectId: "prj_board",
+          },
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    const samActivity = await api.getIssueActivity({ workspaceId, issueId: task.id });
+    expect(samActivity[0]?.attachments).toEqual([pubUpload.id]);
+    expect(samActivity[0]?.pageRefs).toEqual([{ pageId: "kp_pub", slug: "guide", title: "Guide" }]);
+    expect(
+      await api
+        .removeCommentAttachment({
+          workspaceId,
+          issueId: task.id,
+          activityId: comment.id,
+          fileId: privUpload.id,
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+
+    const samLinks = await api.listIssueLinks({ workspaceId, issueId: task.id });
+    expect(samLinks.map((l) => l.id)).toEqual([lWikiPub.id, lBasePub.id, lRowPub.id, lUrl.id]);
+    expect(lWikiPriv.id && lBasePriv.id && lRowPriv.id).toBeTruthy();
+
+    // Ada unlinks pubUpload from comment: removed from comment, file stays in Drive; deletes link
+    server.signIn("user_ada");
+    const unlinked = await api.removeCommentAttachment({
+      workspaceId,
+      issueId: task.id,
+      activityId: comment.id,
+      fileId: pubUpload.id,
+    });
+    expect(unlinked.attachments).toEqual([privUpload.id]);
+    expect((await api.getFile({ workspaceId, fileId: pubUpload.id })).id).toBe(pubUpload.id);
+    await api.deleteIssueLink({ workspaceId, issueId: task.id, linkId: lUrl.id });
+    expect((await api.listIssueLinks({ workspaceId, issueId: task.id })).some((l) => l.id === lUrl.id)).toBe(
+      false,
+    );
+  });
 });

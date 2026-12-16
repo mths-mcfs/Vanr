@@ -369,7 +369,21 @@ export class FakeServer {
       },
       emit: (workspaceId, event) => this.emit(workspaceId, event),
     };
-    this.files = new FakeFiles(host);
+    const readsChannel = (userId: string, channelId: string, workspaceId: string) => {
+      const channel = this.state.channels.find((candidate) => candidate.id === channelId);
+      return (
+        channel !== undefined &&
+        channel.workspaceId === workspaceId &&
+        (channel.visibility === "public" || channel.memberIds.includes(userId))
+      );
+    };
+    this.files = new FakeFiles({
+      ...host,
+      readsChannel,
+      canSeeProject: (scope, projectId) => this.work.canSeeProject(scope, projectId),
+      checkProjectUpload: (scope, projectId) => this.work.checkProjectUpload(scope, projectId),
+      isProjectRestricted: (workspaceId, projectId) => this.work.isProjectRestricted(workspaceId, projectId),
+    });
     this.bases = new FakeBases(host);
     this.wiki = new FakeWiki({
       ...host,
@@ -462,27 +476,99 @@ export class FakeServer {
       people: (workspaceId) => this.state.members.filter((member) => member.workspaceId === workspaceId),
       emitToUser: (workspaceId, userId, event) => this.emitToUser(workspaceId, userId, event),
       messages: () => this.state.messages,
-      readsChannel: (userId, channelId, workspaceId) => {
-        const channel = this.state.channels.find((candidate) => candidate.id === channelId);
-        return (
-          channel !== undefined &&
-          channel.workspaceId === workspaceId &&
-          (channel.visibility === "public" || channel.memberIds.includes(userId))
-        );
-      },
+      readsChannel,
       canSeeFile: (userId, fileId, workspaceId) => {
         const file = this.files.files.find(
           (candidate) =>
             candidate.id === fileId && candidate.workspaceId === workspaceId && candidate.deletedAt === null,
         );
         if (file === undefined) return false;
-        if (file.channelId === null) return true;
-        const channel = this.state.channels.find((candidate) => candidate.id === file.channelId);
-        return (
-          channel !== undefined &&
-          channel.workspaceId === workspaceId &&
-          (channel.visibility === "public" || channel.memberIds.includes(userId))
+        if (file.projectId) {
+          const role = this.memberOf(workspaceId, userId)?.role ?? "member";
+          const user = this.state.users.find((u) => u.id === userId);
+          if (!user || !this.work.canSeeProject({ workspaceId, user, role }, file.projectId)) return false;
+        }
+        return file.channelId === null || readsChannel(userId, file.channelId, workspaceId);
+      },
+      resolveWikiPage: (scope, pageId) => {
+        const page = this.wiki.pages.find(
+          (p) =>
+            p.workspaceId === scope.workspaceId &&
+            p.deletedAt === null &&
+            (p.id === pageId || p.slug === pageId),
         );
+        if (!page) return null;
+        if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
+        if (
+          page.access?.kind === "channel" &&
+          !readsChannel(scope.user.id, page.access.channelId, scope.workspaceId)
+        ) {
+          return null;
+        }
+        return { pageId: page.id ?? page.slug, slug: page.slug, title: page.title };
+      },
+      resolveBase: (scope, baseId) => {
+        const base = this.bases.bases.find((b) => b.workspaceId === scope.workspaceId && b.id === baseId);
+        if (!base) return null;
+        if (base.pageId) {
+          const page = this.wiki.pages.find(
+            (p) =>
+              p.workspaceId === scope.workspaceId &&
+              p.deletedAt === null &&
+              (p.id === base.pageId || p.slug === base.pageId),
+          );
+          if (!page) return null;
+          if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
+          if (
+            page.access?.kind === "channel" &&
+            !readsChannel(scope.user.id, page.access.channelId, scope.workspaceId)
+          ) {
+            return null;
+          }
+        }
+        if (base.sourceFileId) {
+          const file = this.files.files.find(
+            (f) => f.id === base.sourceFileId && f.workspaceId === scope.workspaceId && f.deletedAt === null,
+          );
+          if (!file) return null;
+          if (file.projectId && !this.work.canSeeProject(scope, file.projectId)) return null;
+          if (file.channelId && !readsChannel(scope.user.id, file.channelId, scope.workspaceId)) return null;
+        }
+        return { id: base.id, title: base.title };
+      },
+      resolveBaseRow: (scope, databaseId, rowId, tableId) => {
+        const base = this.bases.bases.find((b) => b.workspaceId === scope.workspaceId && b.id === databaseId);
+        if (!base) return null;
+        if (base.pageId) {
+          const page = this.wiki.pages.find(
+            (p) =>
+              p.workspaceId === scope.workspaceId &&
+              p.deletedAt === null &&
+              (p.id === base.pageId || p.slug === base.pageId),
+          );
+          if (!page) return null;
+          if (page.access?.kind === "private" && !page.access.userIds.includes(scope.user.id)) return null;
+          if (
+            page.access?.kind === "channel" &&
+            !readsChannel(scope.user.id, page.access.channelId, scope.workspaceId)
+          ) {
+            return null;
+          }
+        }
+        if (base.sourceFileId) {
+          const file = this.files.files.find(
+            (f) => f.id === base.sourceFileId && f.workspaceId === scope.workspaceId && f.deletedAt === null,
+          );
+          if (!file) return null;
+          if (file.projectId && !this.work.canSeeProject(scope, file.projectId)) return null;
+          if (file.channelId && !readsChannel(scope.user.id, file.channelId, scope.workspaceId)) return null;
+        }
+        const row = base.rows.find((r) => r.id === rowId);
+        if (!row) return null;
+        if (tableId && row.tableId !== tableId) return null;
+        const rawTitle = row.props[base.table.titlePropId];
+        const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : "Untitled";
+        return { id: row.id, databaseId: base.id, tableId: row.tableId, title };
       },
     });
     this.assignments = new FakeAssignments({

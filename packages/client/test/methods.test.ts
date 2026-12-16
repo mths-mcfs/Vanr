@@ -168,6 +168,11 @@ const EXTRAS: Record<string, string> = {
   listWorkTags: "lists workspace and visible project tags (#393 PR-4); after the table",
   createWorkTag: "creates a structured tag in a workspace or project (#393 PR-4); after the table",
   deleteWorkTag: "deletes a structured tag (#393 PR-4); after the table",
+  listIssueLinks: "lists ACL-filtered Wiki, Base, row and URL links on a task (#393 PR-5); after the table",
+  createIssueLink: "creates an ACL-verified link on a task (#393 PR-5); after the table",
+  deleteIssueLink: "deletes a link from a task (#393 PR-5); after the table",
+  removeCommentAttachment:
+    "unlinks one file attachment from a task comment without deleting the Drive file (#393 PR-5); after the table",
 };
 
 const rows: Row[] = table.methods;

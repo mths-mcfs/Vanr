@@ -202,6 +202,7 @@ describe("invalidation table", () => {
         ["listWorkTags", { workspaceId: "w" }],
         ["listIssues", { workspaceId: "w" }],
         ["listIssueChecklists", { workspaceId: "w" }],
+        ["listIssueLinks", { workspaceId: "w" }],
         ["listIssueSessions", { workspaceId: "w" }],
         ["listMyIssueSessions", { workspaceId: "w" }],
         ["getIssueBySeq", { workspaceId: "w" }],
@@ -223,6 +224,7 @@ describe("invalidation table", () => {
     ).map((k) => [k.method, k.args]);
     expect(updatedKeys).toContainEqual(["listProjects", { workspaceId: "w" }]);
     expect(updatedKeys).toContainEqual(["listIssueChecklists", { workspaceId: "w", issueId: "iss_1" }]);
+    expect(updatedKeys).toContainEqual(["listIssueLinks", { workspaceId: "w", issueId: "iss_1" }]);
     const sectorKeys = keysForEvent(
       { type: "sector.updated", payload: { sectorId: "sec_1" }, scope: { kind: "workspace" } },
       "w",
@@ -231,6 +233,7 @@ describe("invalidation table", () => {
     expect(sectorKeys).toContain("getProject");
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listIssueChecklists");
+    expect(sectorKeys).toContain("listIssueLinks");
     expect(sectorKeys).toContain("listIssueSessions");
     expect(sectorKeys).toContain("listMyIssueSessions");
   });

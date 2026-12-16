@@ -27,6 +27,7 @@ import {
 } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
+import { requireProjectAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { files, fileVersions, threads } = schema;
@@ -100,10 +101,19 @@ async function startStream(body: globalThis.Blob, fileId: string): Promise<Reada
   });
 }
 
-export async function placement(deps: AppDeps, me: WorkspaceMember, channelId?: string, threadId?: string) {
+export async function placement(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  channelId?: string,
+  threadId?: string,
+  projectId?: string,
+) {
+  if (projectId) {
+    await requireProjectAccess(deps.db, me, projectId, "comment");
+  }
   if (!channelId) {
     if (threadId) throw new HttpError(400, "invalid_request", "threadId needs channelId");
-    return { channelId: null, threadId: null };
+    return { channelId: null, threadId: null, projectId: projectId ?? null };
   }
   await writableChannel(deps.db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
   if (threadId) {
@@ -113,7 +123,7 @@ export async function placement(deps: AppDeps, me: WorkspaceMember, channelId?: 
       .where(and(eq(threads.id, threadId), eq(threads.channelId, channelId)));
     if (!t) throw notFound("Thread not found");
   }
-  return { channelId, threadId: threadId ?? null };
+  return { channelId, threadId: threadId ?? null, projectId: projectId ?? null };
 }
 
 function formText(form: Form, key: string, max: number): string | undefined {
@@ -218,11 +228,12 @@ export function registerDrive(app: Hono<AppEnv>) {
           content: fileContentSchema,
           channelId: z.string().optional(),
           threadId: z.string().optional(),
+          projectId: z.string().trim().min(1).max(64).optional(),
           note: z.string().trim().max(500).optional(),
         })
         .strict(),
     );
-    const where = await placement(deps, me, input.channelId, input.threadId);
+    const where = await placement(deps, me, input.channelId, input.threadId, input.projectId);
     const { row, version } = await createFile(deps, {
       workspaceId: me.workspaceId,
       title: input.title,
@@ -244,6 +255,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       me,
       formText(form, "channelId", 100),
       formText(form, "threadId", 100),
+      formText(form, "projectId", 64),
     );
     const { row, version } = await createFile(deps, {
       workspaceId: me.workspaceId,
@@ -296,6 +308,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     const input = await readJson(
       c,
       z
@@ -315,6 +328,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     const form = await readForm(c);
     const file = await readFormFile(form);
     const rawParent = formText(form, "parentVersion", 20) ?? formText(form, "expectedVersion", 20);
@@ -404,6 +418,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     if (!canDeleteFile(row, me)) throw forbidden("Only who created it or an admin can delete it");
     await trashFile(deps, row, me$(me));
     return c.body(null, 204);
@@ -417,6 +432,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       .from(files)
       .where(and(eq(files.id, param(c, "fileId")), eq(files.workspaceId, me.workspaceId)));
     if (!row || !(await canSeeFile(deps.db, row, me$(me)))) throw notFound("File not found");
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     if (!row.deletedAt) throw conflict("file.not_deleted", "This file is not in the trash");
     if (!canDeleteFile(row, me)) throw forbidden("Only who created it or an admin can restore it");
     const restored = await restoreFile(deps, row);

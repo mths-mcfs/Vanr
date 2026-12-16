@@ -10,6 +10,7 @@ import type {
   IssueCommentInput,
   IssueCriteriaInput,
   IssueInput,
+  IssuePageRef,
   IssuePatch,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -21,7 +22,6 @@ import { z } from "zod";
 import { type AgentRow, agentInWorkspace } from "../agents";
 import { writableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { fileFor } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { PRIORITIES } from "../issue-ai";
 import { checkFieldPatch, fieldValuesSchema, mergeFieldValues } from "../issue-fields";
@@ -54,10 +54,11 @@ import {
   peopleOf,
   publishColumns,
   publishIssue,
+  removeCommentAttachment,
   STAGES,
   setCriteria,
   setCriterion,
-  toActivity,
+  toActivities,
   toColumn,
   toIssue,
   toIssues,
@@ -66,6 +67,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
+import { snapshot } from "../wiki";
 import {
   projectAllowsAgentDelegation,
   requireProjectAccess,
@@ -81,6 +83,8 @@ const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId 
 export const ISSUE_LIST_LIMIT = 1000;
 /** Files one comment attaches at most. */
 export const COMMENT_FILES_MAX = 10;
+/** Typed Wiki page references one comment attaches at most. */
+export const COMMENT_PAGE_REFS_MAX = 20;
 
 const actorSchema = z.object({ type: z.enum(["person", "agent"]), id: z.string().min(1).max(64) }).strict();
 const agentRef = z.object({ type: z.literal("agent"), id: z.string().min(1).max(64) }).strict();
@@ -177,10 +181,19 @@ const criteriaBody = z
   })
   .strict() satisfies z.ZodType<IssueCriteriaInput>;
 
+const pageRefInput = z
+  .object({
+    pageId: id64,
+    slug: z.string().trim().max(200).optional(),
+    title: z.string().max(300),
+  })
+  .strict() satisfies z.ZodType<IssuePageRef>;
+
 const commentBody = z
   .object({
     text: z.string().trim().min(1).max(20_000),
     attachedFileIds: z.array(z.string().min(1).max(64)).max(COMMENT_FILES_MAX).optional(),
+    pageRefs: z.array(pageRefInput).max(COMMENT_PAGE_REFS_MAX).optional(),
   })
   .strict() satisfies z.ZodType<IssueCommentInput>;
 const columnBody = z
@@ -555,14 +568,31 @@ export function registerIssues(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/issues/:issueId/activity`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await issueOf(c, me);
-    const rows = await deps.db
-      .select()
-      .from(issueTimeline)
-      .where(eq(issueTimeline.issueId, row.id))
-      .orderBy(asc(issueTimeline.seq));
-    const activity = await redactBlockerActivity(deps.db, me, rows.map(toActivity));
+    const issueId = param(c, "issueId");
+    const activity = await snapshot(deps.db, async (tx) => {
+      const txDb = tx as unknown as AppDeps["db"];
+      const row = (await requireTaskAccess(txDb, me, issueId, "view")).issue;
+      const rows = await tx
+        .select()
+        .from(issueTimeline)
+        .where(eq(issueTimeline.issueId, row.id))
+        .orderBy(asc(issueTimeline.seq));
+      return redactBlockerActivity(txDb, me, await toActivities(txDb, me, rows));
+    });
     return c.json({ activity });
+  });
+
+  app.delete(`${WORKSPACE}/issues/:issueId/activity/:activityId/attachments/:fileId`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const activity = await removeCommentAttachment(
+      deps,
+      me,
+      param(c, "issueId"),
+      param(c, "activityId"),
+      param(c, "fileId"),
+    );
+    return c.json(activity);
   });
 
   app.get(`${WORKSPACE}/issues/:issueId/sessions`, async (c) => {
@@ -581,14 +611,15 @@ export function registerIssues(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await issueOf(c, me, "comment");
     const input = await readJson(c, commentBody);
-    // Each file has to be of the workspace and one the person can open: otherwise the same 404 as a missing one.
-    const attachments: string[] = [];
-    for (const id of new Set(input.attachedFileIds ?? [])) {
-      attachments.push((await fileFor(deps.db, me.workspaceId, id, me$(me))).id);
-    }
-    const act = await addComment(deps, row, { text: input.text, attachments }, me$(me));
-    // An @agent in the comment opens its session on the issue (without changing the delegate). An agent the
-    // person can't talk to, or a closed issue, starts nothing: the comment stays.
+    const act = await addComment(
+      deps,
+      row,
+      { text: input.text, attachments: input.attachedFileIds ?? [], pageRefs: input.pageRefs },
+      me$(me),
+    );
+    // An @agent in the comment text opens its session on the issue (without changing the delegate). Typed
+    // `pageRefs` stay completely outside `parseMentions` so referencing a page named after an agent never
+    // starts an agent session. An agent the person can't talk to, or a closed issue, starts nothing.
     const handles = parseMentions(input.text);
     if (handles.length) {
       const named = await deps.db

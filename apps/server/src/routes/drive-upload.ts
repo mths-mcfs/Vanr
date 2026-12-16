@@ -12,9 +12,19 @@ import { and, count, eq, inArray, lt, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
-import { addVersion, createFile, fileFor, sha256Of, titleSchema, toFileDetail, versionOf } from "../drive";
+import {
+  addVersion,
+  createFile,
+  fileFor,
+  requireLockedProjectComment,
+  sha256Of,
+  titleSchema,
+  toFileDetail,
+  versionOf,
+} from "../drive";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
+import { requireProjectAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 import { me$, placement } from "./drive";
 
@@ -122,6 +132,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
           title: titleSchema.optional(),
           channelId: z.string().optional(),
           threadId: z.string().optional(),
+          projectId: z.string().trim().min(1).max(64).optional(),
           note: z.string().trim().max(500).optional(),
           fileId: z.string().optional(),
           parentVersion: z.number().int().min(1).optional(),
@@ -137,13 +148,22 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
         maxBytes: MAX_RESUMABLE_BYTES,
       });
     // Where it will land is checked now (an error before sending 1 GB) and again when completing.
+    let sessionProjectId: string | null = null;
     if (input.fileId) {
       const row = await fileFor(deps.db, me.workspaceId, input.fileId, me$(me));
       if (row.kind !== "file")
         throw new HttpError(400, "file.kind_mismatch", `This file is a ${row.kind}`, {
           kind: row.kind,
         });
-    } else await placement(deps, me, input.channelId, input.threadId);
+      if (input.projectId !== undefined && input.projectId !== row.projectId) {
+        throw new HttpError(400, "invalid_request", "projectId cannot differ from the target file's project");
+      }
+      if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
+      sessionProjectId = row.projectId;
+    } else {
+      const where = await placement(deps, me, input.channelId, input.threadId, input.projectId);
+      sessionProjectId = where.projectId;
+    }
     const now = deps.now();
     const [open_] = await deps.db
       .select({ n: count() })
@@ -165,27 +185,40 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
       throw new HttpError(507, "upload.no_space", "The server has no space for this file right now");
     const id = newId("upl");
     await (await open(stagingPath(deps, id), "w")).close();
-    const [row] = await deps.db
-      .insert(uploadSessions)
-      .values({
-        id,
-        workspaceId: me.workspaceId,
-        userId: me.userId,
-        fileId: input.fileId ?? null,
-        parentVersion: input.parentVersion ?? null,
-        channelId: input.channelId ?? null,
-        threadId: input.threadId ?? null,
-        title: input.title ?? null,
-        note: input.note ?? null,
-        fileName: input.fileName,
-        contentType: input.contentType || "application/octet-stream",
-        size: input.size,
-        sha256: input.sha256 ?? null,
-        createdAt: now,
-        updatedAt: now,
-        expiresAt: new Date(now.getTime() + SESSION_MS),
-      })
-      .returning();
+    let row: SessionRow | undefined;
+    try {
+      row = await deps.db.transaction(async (tx) => {
+        if (sessionProjectId) {
+          await requireLockedProjectComment(tx, me.workspaceId, me$(me), sessionProjectId);
+        }
+        const [inserted] = await tx
+          .insert(uploadSessions)
+          .values({
+            id,
+            workspaceId: me.workspaceId,
+            userId: me.userId,
+            fileId: input.fileId ?? null,
+            parentVersion: input.parentVersion ?? null,
+            channelId: input.channelId ?? null,
+            threadId: input.threadId ?? null,
+            projectId: sessionProjectId,
+            title: input.title ?? null,
+            note: input.note ?? null,
+            fileName: input.fileName,
+            contentType: input.contentType || "application/octet-stream",
+            size: input.size,
+            sha256: input.sha256 ?? null,
+            createdAt: now,
+            updatedAt: now,
+            expiresAt: new Date(now.getTime() + SESSION_MS),
+          })
+          .returning();
+        return inserted;
+      });
+    } catch (err) {
+      await rm(stagingPath(deps, id), { force: true });
+      throw err;
+    }
     if (!row) throw new Error("upload insert failed");
     return c.json(toSession(row));
   });
@@ -305,24 +338,35 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
         throw new HttpError(422, "upload.checksum_mismatch", "The file arrived different from what was sent");
       }
       const file = { blob: staged, sha256, fileName: row.fileName, contentType: row.contentType };
-      const saved = row.fileId
-        ? await addVersion(deps, {
-            row: await fileFor(deps.db, me.workspaceId, row.fileId, me$(me)),
-            author: me$(me),
-            parentVersion: row.parentVersion ?? undefined,
-            upload: claimed,
-            note: row.note,
-            file,
-          })
-        : await createFile(deps, {
-            workspaceId: me.workspaceId,
-            upload: claimed,
-            title: row.title ?? row.fileName,
-            author: me$(me),
-            note: row.note,
-            file,
-            ...(await placement(deps, me, row.channelId ?? undefined, row.threadId ?? undefined)),
-          });
+      let saved: { row: typeof schema.files.$inferSelect; version: typeof schema.fileVersions.$inferSelect };
+      if (row.fileId) {
+        const target = await fileFor(deps.db, me.workspaceId, row.fileId, me$(me));
+        if (target.projectId) await requireProjectAccess(deps.db, me, target.projectId, "comment");
+        saved = await addVersion(deps, {
+          row: target,
+          author: me$(me),
+          parentVersion: row.parentVersion ?? undefined,
+          upload: claimed,
+          note: row.note,
+          file,
+        });
+      } else {
+        saved = await createFile(deps, {
+          workspaceId: me.workspaceId,
+          upload: claimed,
+          title: row.title ?? row.fileName,
+          author: me$(me),
+          note: row.note,
+          file,
+          ...(await placement(
+            deps,
+            me,
+            row.channelId ?? undefined,
+            row.threadId ?? undefined,
+            row.projectId ?? undefined,
+          )),
+        });
+      }
       await rm(stagingPath(deps, id), { force: true });
       return c.json(toFileDetail(saved.row, saved.version, me));
     } catch (err) {

@@ -10,10 +10,16 @@ import { z } from "zod";
 import { agentChannelsSql, canReadChannel, readableChannelsSql } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { extractable } from "./drive-extract";
-import { HttpError, notFound } from "./http";
+import { forbidden, HttpError, notFound } from "./http";
 import { confirmBlobs, discardBlob } from "./integrations/storage";
 import { reindex, unindex } from "./search-index";
-import { issueAudience, projectAccess, visibleProjectsSql } from "./work-access";
+import {
+  allowsProjectAction,
+  issueAudience,
+  projectAccess,
+  resolveProjectAccess,
+  visibleProjectsSql,
+} from "./work-access";
 
 const { files, fileVersions, uploadSessions, projects } = schema;
 export type FileRow = typeof files.$inferSelect;
@@ -119,6 +125,7 @@ export function toFile(row: FileRow, me: WorkspaceMember | null): File {
     updatedAt: row.updatedAt.toISOString(),
     channelId: row.channelId,
     threadId: row.threadId,
+    projectId: row.projectId,
     deletable: canDeleteFile(row, me),
   };
 }
@@ -355,6 +362,32 @@ export async function readFormFile(form: Form): Promise<FilePayload> {
 }
 
 type UploadClaim = Pick<typeof uploadSessions.$inferSelect, "id" | "updatedAt">;
+type DriveTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * Locks a project `FOR SHARE` (canonical lock order: `projects` before `drive-quota`/`files`/`upload_sessions`)
+ * and verifies that `actor` can attach or modify files in it (404 when invisible, 403 when read-only).
+ */
+export async function requireLockedProjectComment(
+  tx: DriveTx,
+  workspaceId: string,
+  actor: ActorRef,
+  projectId: string,
+): Promise<void> {
+  const [project] = await tx
+    .select()
+    .from(projects)
+    .where(and(eq(projects.workspaceId, workspaceId), eq(projects.id, projectId)))
+    .for("share");
+  if (!project) throw notFound("Project not found");
+  const viewer =
+    actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
+  const access = await resolveProjectAccess(tx as unknown as Db, viewer, project);
+  if (!access.canView) throw notFound("Project not found");
+  if (!allowsProjectAction(access, "comment")) {
+    throw forbidden("You don't have permission for this project action");
+  }
+}
 
 async function finishUpload(tx: Db, claim: UploadClaim | undefined, row: FileRow, version: FileVersionRow) {
   if (!claim) return;
@@ -407,6 +440,9 @@ export async function createFile(
   if (file) await assertDriveQuota(db, deps, input.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (input.projectId) {
+        await requireLockedProjectComment(tx, input.workspaceId, input.author, input.projectId);
+      }
       if (file) await assertDriveQuota(tx, deps, input.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       const [row] = await tx
@@ -501,6 +537,9 @@ export async function addVersion(
   if (file) await assertDriveQuota(db, deps, row.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (row.projectId) {
+        await requireLockedProjectComment(tx, row.workspaceId, input.author, row.projectId);
+      }
       if (file) await assertDriveQuota(tx, deps, row.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       // Only goes up if nobody went up first (two saves at once don't become the same version).

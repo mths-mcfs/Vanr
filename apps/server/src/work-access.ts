@@ -49,6 +49,7 @@ export type WorkIssueRow = typeof issues.$inferSelect;
 
 export type ProjectAction =
   | "view"
+  | "comment"
   | "create_task"
   | "edit_task"
   | "delete_task"
@@ -340,6 +341,7 @@ export function allowsProjectAction(access: ProjectAccess, action: ProjectAction
       return access.canView;
     case "create_task":
       return access.canCreateTask;
+    case "comment":
     case "edit_task":
       return access.canEditTask;
     case "delete_task":

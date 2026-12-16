@@ -1,11 +1,21 @@
 // The workspace's issues: a short number per workspace, a board with columns by stage, acceptance criteria,
 // a timeline (comments and events) and notices for whoever is assigned or opened the issue.
-import type { ActorRef, Issue, IssueActivity, IssueColumn, IssueRef, IssueStage, Role } from "@vanr/contract";
+import type {
+  ActorRef,
+  Issue,
+  IssueActivity,
+  IssueColumn,
+  IssuePageRef,
+  IssueRef,
+  IssueStage,
+  Role,
+} from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { parseMentions } from "@vanr/engine/text";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import type { AppDeps } from "./context";
+import type { AppDeps, WorkspaceMember } from "./context";
 import { fileFor, visibleFilesSql } from "./drive";
 import { type BusEvent, deliverNow, type Subscriber } from "./events/bus";
 import { conflict, forbidden, HttpError, notFound } from "./http";
@@ -16,6 +26,7 @@ import { notify } from "./notifications";
 import { domainEventData, fireRoutineEvent } from "./routines";
 import { reindex, unindexMany } from "./search-index";
 import { sectorAccess } from "./sectors";
+import { readablePagesSql, viewerOfActor } from "./wiki-access";
 import {
   assertTaskAccess,
   canDelegateToAgent,
@@ -41,6 +52,7 @@ const {
   members,
   agents,
   files,
+  knowledgePages,
   processRuns,
   projects,
   sectors,
@@ -756,7 +768,11 @@ export async function addBlock(
   });
 }
 
-export function toActivity(r: typeof issueTimeline.$inferSelect): IssueActivity {
+export function toActivity(
+  r: typeof issueTimeline.$inferSelect,
+  opts?: { attachments?: string[]; pageRefs?: IssuePageRef[] },
+): IssueActivity {
+  const pageRefs = opts?.pageRefs ?? r.pageRefs;
   return {
     id: r.id,
     kind: r.kind,
@@ -767,8 +783,75 @@ export function toActivity(r: typeof issueTimeline.$inferSelect): IssueActivity 
     author: r.author,
     createdAt: r.createdAt.toISOString(),
     auto: r.auto,
-    attachments: r.attachments,
+    attachments: opts?.attachments ?? r.attachments,
+    ...(pageRefs && pageRefs.length > 0 ? { pageRefs } : {}),
   };
+}
+
+/**
+ * Hydrates timeline rows in batch for `viewer`, filtering `attachments` against live file visibility
+ * (`visibleFilesSql` + not trashed) and resolving `pageRefs` against `readablePagesSql` + not trashed
+ * with live `{ pageId, slug, title }` — omitting deleted or inaccessible targets completely (zero N+1).
+ */
+export async function toActivities(
+  db: Db,
+  viewer: IssueViewer,
+  rows: (typeof issueTimeline.$inferSelect)[],
+): Promise<IssueActivity[]> {
+  if (rows.length === 0) return [];
+  const allFileIds = [...new Set(rows.flatMap((r) => r.attachments))];
+  const visibleFileIds = new Set(
+    allFileIds.length > 0
+      ? (
+          await db
+            .select({ id: files.id })
+            .from(files)
+            .where(
+              and(
+                eq(files.workspaceId, viewer.workspaceId),
+                inArray(files.id, allFileIds),
+                isNull(files.deletedAt),
+                visibleFilesSql({ type: "person", id: viewer.userId }, viewer.workspaceId),
+              ),
+            )
+        ).map((f) => f.id)
+      : [],
+  );
+  const allPageIds = [...new Set(rows.flatMap((r) => (r.pageRefs ?? []).map((p) => p.pageId)))];
+  const visiblePages = new Map(
+    allPageIds.length > 0
+      ? (
+          await db
+            .select({
+              id: knowledgePages.id,
+              slug: knowledgePages.slug,
+              title: knowledgePages.title,
+            })
+            .from(knowledgePages)
+            .where(
+              and(
+                eq(knowledgePages.workspaceId, viewer.workspaceId),
+                isNull(knowledgePages.deletedAt),
+                inArray(knowledgePages.id, allPageIds),
+                readablePagesSql({ workspaceId: viewer.workspaceId, userId: viewer.userId }),
+              ),
+            )
+        ).map((p) => [p.id, p])
+      : [],
+  );
+  return rows.map((r) => {
+    const attachments = r.attachments.filter((id) => visibleFileIds.has(id));
+    const seenPages = new Set<string>();
+    const pageRefs: IssuePageRef[] = [];
+    for (const ref of r.pageRefs ?? []) {
+      if (seenPages.has(ref.pageId)) continue;
+      const live = visiblePages.get(ref.pageId);
+      if (!live) continue;
+      seenPages.add(ref.pageId);
+      pageRefs.push({ pageId: live.id, slug: live.slug, title: live.title });
+    }
+    return toActivity(r, { attachments, pageRefs });
+  });
 }
 
 interface TimelineEvent {
@@ -1437,42 +1520,197 @@ export async function setCriteria(
   return result;
 }
 
-/** A comment on the timeline (with the files it attaches, already checked) and a notice to whoever follows the issue. */
+/**
+ * A comment on the timeline (validating attachments and typed `pageRefs` under the canonical lock order
+ * `projects FOR SHARE -> issues FOR NO KEY UPDATE`) and notices to mentioned people and followers.
+ */
 export async function addComment(
   deps: AppDeps,
   row: IssueRow,
-  input: { text: string; attachments: string[] },
+  input: { text: string; attachments: string[]; pageRefs?: IssuePageRef[] },
   by: ActorRef,
 ): Promise<IssueActivity> {
   const at = deps.now();
-  const act = await deps.db.transaction(async (tx) => {
-    const [inserted] = await tx
-      .insert(issueTimeline)
-      .values({
-        id: newId("iact"),
-        issueId: row.id,
-        kind: "comment",
-        text: input.text,
-        author: by,
-        attachments: input.attachments,
-        createdAt: at,
-      })
-      .returning();
-    if (!inserted) throw new Error("comment insert returned nothing");
-    await tx.update(issues).set({ updatedAt: at }).where(eq(issues.id, row.id));
-    await issueEvent(tx, row, by, "issue.commented", { activityId: inserted.id });
-    return inserted;
-  });
+  const dedupedAttachments = [...new Set(input.attachments)];
+  const dedupedPageIds = [...new Set((input.pageRefs ?? []).map((p) => p.pageId))];
+  let hintProjectIds: string[] = row.projectId ? [row.projectId] : [];
+  let committed: {
+    issue: IssueRow;
+    act: typeof issueTimeline.$inferSelect;
+    pageRefs: IssuePageRef[];
+  } | null = null;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [probe] = await deps.db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)));
+    const lockProjectIds = [
+      ...new Set([...hintProjectIds, ...(probe?.projectId ? [probe.projectId] : [])]),
+    ].sort();
+    try {
+      committed = await deps.db.transaction(async (tx) => {
+        const lockedProjects = await lockProjectsShare(tx, row.workspaceId, lockProjectIds);
+        const [current] = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.id, row.id), eq(issues.workspaceId, row.workspaceId)))
+          .for("no key update");
+        if (!current) throw notFound("Issue not found");
+        if (current.projectId && !lockedProjects.has(current.projectId)) {
+          throw new ProjectLockRetryError([...lockedProjects, current.projectId]);
+        }
+        const txDb = tx as unknown as Db;
+        await assertTaskAccess(txDb, viewerFromActor(current.workspaceId, by), current, "comment");
+        for (const fileId of dedupedAttachments) {
+          await fileFor(txDb, current.workspaceId, fileId, by);
+        }
+        let resolvedPageRefs: IssuePageRef[] = [];
+        if (dedupedPageIds.length > 0) {
+          const pages = await tx
+            .select({
+              id: knowledgePages.id,
+              slug: knowledgePages.slug,
+              title: knowledgePages.title,
+            })
+            .from(knowledgePages)
+            .where(
+              and(
+                eq(knowledgePages.workspaceId, current.workspaceId),
+                isNull(knowledgePages.deletedAt),
+                inArray(knowledgePages.id, dedupedPageIds),
+                readablePagesSql(viewerOfActor(current.workspaceId, by)),
+              ),
+            );
+          const byId = new Map(pages.map((p) => [p.id, p]));
+          if (byId.size !== dedupedPageIds.length) throw notFound("Page not found");
+          resolvedPageRefs = dedupedPageIds.flatMap((id) => {
+            const page = byId.get(id);
+            return page ? [{ pageId: page.id, slug: page.slug, title: page.title }] : [];
+          });
+        }
+        const [inserted] = await tx
+          .insert(issueTimeline)
+          .values({
+            id: newId("iact"),
+            issueId: current.id,
+            kind: "comment",
+            text: input.text,
+            author: by,
+            attachments: dedupedAttachments,
+            pageRefs: resolvedPageRefs,
+            createdAt: at,
+          })
+          .returning();
+        if (!inserted) throw new Error("comment insert returned nothing");
+        await tx.update(issues).set({ updatedAt: at }).where(eq(issues.id, current.id));
+        await issueEvent(tx, current, by, "issue.commented", { activityId: inserted.id });
+        return { issue: current, act: inserted, pageRefs: resolvedPageRefs };
+      });
+      break;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!committed) throw conflict("version.stale", "This issue changed concurrently; try again");
+
   // The comment is saved: a failed notice is logged, not answered as a failure the client would retry (and
   // post the comment twice).
-  await notifyComment(deps, row, by, input.text).catch((err) =>
-    log.error("issue.comment_notify_failed", { issueId: row.id, err }),
+  await notifyComment(deps, committed.issue, by, input.text).catch((err) =>
+    log.error("issue.comment_notify_failed", { issueId: committed.issue.id, err }),
   );
   // The comment is saved: a failed live update doesn't turn it into an error the person would post again.
-  await publishIssue(deps, row.id).catch((err) =>
-    log.error("issue.publish_failed", { issueId: row.id, err }),
+  await publishIssue(deps, committed.issue.id).catch((err) =>
+    log.error("issue.publish_failed", { issueId: committed.issue.id, err }),
   );
-  return toActivity(act);
+  return toActivity(committed.act, { attachments: dedupedAttachments, pageRefs: committed.pageRefs });
+}
+
+/**
+ * Unlinks one attachment from a comment without deleting the underlying Drive file.
+ * Author needs `comment`; non-authors need `edit`. Rejects hidden/inaccessible files with 404 to prevent probing.
+ */
+export async function removeCommentAttachment(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  issueId: string,
+  activityId: string,
+  fileId: string,
+): Promise<IssueActivity> {
+  const at = deps.now();
+  const actor: ActorRef = { type: "person", id: me.userId };
+  let hintProjectIds: string[] = [];
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [probe] = await deps.db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, me.workspaceId)));
+    const lockProjectIds = [
+      ...new Set([...hintProjectIds, ...(probe?.projectId ? [probe.projectId] : [])]),
+    ].sort();
+    try {
+      const hydrated = await deps.db.transaction(async (tx) => {
+        const lockedProjects = await lockProjectsShare(tx, me.workspaceId, lockProjectIds);
+        const [current] = await tx
+          .select()
+          .from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.workspaceId, me.workspaceId)))
+          .for("no key update");
+        if (!current) throw notFound("Issue not found");
+        if (current.projectId && !lockedProjects.has(current.projectId)) {
+          throw new ProjectLockRetryError([...lockedProjects, current.projectId]);
+        }
+        const txDb = tx as unknown as Db;
+        await assertTaskAccess(txDb, me, current, "view");
+        await assertTaskAccess(txDb, me, current, "comment");
+
+        const [act] = await tx
+          .select()
+          .from(issueTimeline)
+          .where(and(eq(issueTimeline.id, activityId), eq(issueTimeline.issueId, current.id)))
+          .for("update");
+        if (!act || act.kind !== "comment") throw notFound("Comment not found");
+
+        const isAuthor = act.author.type === "person" && act.author.id === me.userId;
+        if (!isAuthor) {
+          await assertTaskAccess(txDb, me, current, "edit");
+        }
+        if (!act.attachments.includes(fileId)) throw notFound("Attachment not found");
+        // Verify the caller can see this attachment so hidden files cannot be probed or unlinked.
+        await fileFor(txDb, me.workspaceId, fileId, actor);
+
+        const nextAttachments = act.attachments.filter((id) => id !== fileId);
+        const [updated] = await tx
+          .update(issueTimeline)
+          .set({ attachments: nextAttachments })
+          .where(eq(issueTimeline.id, act.id))
+          .returning();
+        if (!updated) throw notFound("Comment not found");
+        await tx.update(issues).set({ updatedAt: at }).where(eq(issues.id, current.id));
+        await issueEvent(tx, current, actor, "issue.updated", {
+          changes: ["activity_attachments"],
+          activityId: act.id,
+        });
+        const [activity] = await toActivities(txDb, me, [updated]);
+        if (!activity) throw notFound("Comment not found");
+        return activity;
+      });
+      await publishIssue(deps, issueId).catch((err) => log.error("issue.publish_failed", { issueId, err }));
+      return hydrated;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError) {
+        hintProjectIds = [...new Set([...hintProjectIds, ...err.projectIds])];
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw conflict("version.stale", "This issue changed concurrently; try again");
 }
 
 const noticeSource = (row: IssueRow) => ({ issueId: row.id, issueSeq: row.number, label: `#${row.number}` });
@@ -1508,7 +1746,55 @@ async function watchers(db: Db, row: IssueRow, by: ActorRef): Promise<string[]> 
 }
 
 export async function notifyComment(deps: AppDeps, row: IssueRow, by: ActorRef, text: string) {
+  const notified = new Set<string>();
+  const handles = parseMentions(text);
+  if (handles.length > 0) {
+    const activeAgents = await deps.db
+      .select({ handle: agents.handle })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.workspaceId, row.workspaceId),
+          isNull(agents.archivedAt),
+          inArray(sql`lower(${agents.handle})`, handles),
+        ),
+      );
+    const agentHandles = new Set(activeAgents.map((a) => a.handle.toLowerCase()));
+    const personHandles = handles.filter((h) => !agentHandles.has(h));
+    if (personHandles.length > 0) {
+      const mentioned = await deps.db
+        .select({ userId: members.userId })
+        .from(members)
+        .where(
+          and(
+            eq(members.workspaceId, row.workspaceId),
+            inArray(sql`lower(${members.handle})`, personHandles),
+          ),
+        );
+      for (const target of mentioned) {
+        if (by.type === "person" && target.userId === by.id) continue;
+        if (notified.has(target.userId)) continue;
+        if (!(await seesIssue(deps.db, row, { workspaceId: row.workspaceId, userId: target.userId }))) {
+          continue;
+        }
+        notified.add(target.userId);
+        // Neutral preview (`latest: {}`): omits confidential task title and comment text outside the app;
+        // `source.issueId` is revalidated on inbox read and push/email delivery if project access changes later.
+        await notify(deps, {
+          workspaceId: row.workspaceId,
+          userId: target.userId,
+          kind: "mention",
+          reason: "mentioned",
+          groupKey: `issue_mention:${row.id}`,
+          actor: by,
+          source: noticeSource(row),
+          latest: {},
+        });
+      }
+    }
+  }
   for (const userId of await watchers(deps.db, row, by)) {
+    if (notified.has(userId)) continue;
     await notify(deps, {
       workspaceId: row.workspaceId,
       userId,

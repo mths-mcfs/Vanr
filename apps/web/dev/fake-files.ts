@@ -20,6 +20,14 @@ export type FilesHost = {
   /** The workspace and the caller of a member-only call, or the error answer. */
   scope: (params: Record<string, unknown>, session: string | undefined) => Scope | FilesReply;
   emit: (workspaceId: string, event: { type: string } & Record<string, unknown>) => void;
+  /** Whether the person reads the channel (optional; defaults to allowed when omitted). */
+  readsChannel?: (userId: string, channelId: string, workspaceId: string) => boolean;
+  /** Whether the person can view a project-scoped file (optional; defaults to allowed when omitted). */
+  canSeeProject?: (scope: Scope, projectId: string) => boolean;
+  /** Validates upload/write access to a project (404 invisible, 403 viewer, null allowed). */
+  checkProjectUpload?: (scope: Scope, projectId: string) => FilesReply | null;
+  /** Whether a project is restricted (private/sector) so search omits its files' snippets. */
+  isProjectRestricted?: (workspaceId: string, projectId: string) => boolean;
 };
 
 type Version = {
@@ -36,6 +44,7 @@ export type FakeFile = {
   kind: T.FileKind;
   channelId: string | null;
   threadId: string | null;
+  projectId?: string | null;
   createdBy: T.ActorRef;
   createdAt: string;
   deletedAt: string | null;
@@ -49,6 +58,10 @@ type Upload = {
   size: number;
   received: number;
   contentType: string | null;
+  title: string | null;
+  channelId: string | null;
+  threadId: string | null;
+  projectId: string | null;
   fileId: string | null;
   parentVersion: number | null;
   status: T.UploadSession["status"];
@@ -196,10 +209,27 @@ export class FakeFiles {
     this.uploads = [];
   }
 
-  private find(workspaceId: string, id: unknown, trashed = false): FakeFile | undefined {
-    return this.files.find(
-      (file) => file.workspaceId === workspaceId && file.id === id && (file.deletedAt !== null) === trashed,
+  private canSee(scope: Scope, file: FakeFile): boolean {
+    if (file.workspaceId !== scope.workspaceId) return false;
+    if (file.projectId && this.host.canSeeProject && !this.host.canSeeProject(scope, file.projectId)) {
+      return false;
+    }
+    if (
+      file.channelId &&
+      this.host.readsChannel &&
+      !this.host.readsChannel(scope.user.id, file.channelId, scope.workspaceId)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private find(scope: Scope, id: unknown, trashed = false): FakeFile | undefined {
+    const file = this.files.find(
+      (each) =>
+        each.workspaceId === scope.workspaceId && each.id === id && (each.deletedAt !== null) === trashed,
     );
+    return file !== undefined && this.canSee(scope, file) ? file : undefined;
   }
 
   private mayDelete(file: FakeFile, scope: Scope) {
@@ -214,6 +244,7 @@ export class FakeFiles {
       id: file.id,
       channelId: file.channelId,
       threadId: file.threadId,
+      projectId: file.projectId ?? null,
       createdAt: file.createdAt,
       createdBy: file.createdBy,
       deletable: this.mayDelete(file, scope),
@@ -255,6 +286,13 @@ export class FakeFiles {
     if (wanted !== undefined && !wanted.includes("file")) return [];
     return this.files
       .filter((file) => file.workspaceId === scope.workspaceId && file.deletedAt === null)
+      .filter((file) => this.canSee(scope, file))
+      .filter(
+        (file) =>
+          !file.projectId ||
+          !this.host.isProjectRestricted ||
+          !this.host.isProjectRestricted(scope.workspaceId, file.projectId),
+      )
       .filter((file) => {
         const haystack = `${file.title} ${this.body(file)}`.toLowerCase();
         return words.length > 0 && words.every((word) => haystack.includes(word));
@@ -310,6 +348,7 @@ export class FakeFiles {
         const q = text(params.q)?.toLowerCase();
         const files = this.files
           .filter((file) => file.workspaceId === scope.workspaceId && file.deletedAt === null)
+          .filter((file) => this.canSee(scope, file))
           .filter((file) => q === undefined || file.title.toLowerCase().includes(q))
           .filter((file) => params.kind === undefined || file.kind === params.kind)
           .filter((file) => params.authorKind === undefined || file.createdBy.type === params.authorKind)
@@ -318,12 +357,12 @@ export class FakeFiles {
         return reply(200, { files });
       }),
       getFile: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         const detail = file && this.detail(file, scope, count(params.version));
         return detail === undefined ? notFound() : reply(200, detail);
       }),
       listFileVersions: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
         return reply(200, {
           versions: file.versions.map(({ version, author, createdAt, note }) => ({
@@ -335,7 +374,7 @@ export class FakeFiles {
         });
       }),
       getFileText: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
         return reply(200, {
           version: file.versions.at(-1)?.version ?? 1,
@@ -344,7 +383,7 @@ export class FakeFiles {
         });
       }),
       getFileDownload: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
         if (file.kind !== "file")
           return fail(400, "file.not_a_file", "Only uploaded files can be downloaded");
@@ -354,7 +393,7 @@ export class FakeFiles {
         });
       }),
       getFileBlob: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
         return {
           status: 200,
@@ -367,6 +406,11 @@ export class FakeFiles {
         const content = params.content as T.FileContent | undefined;
         if (title === undefined || title === "" || content === undefined)
           return fail(400, "invalid_request", "Invalid body");
+        const projectId = text(params.projectId)?.trim() || null;
+        if (projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, projectId);
+          if (denied) return denied;
+        }
         const now = this.host.now().toISOString();
         const file: FakeFile = {
           workspaceId: scope.workspaceId,
@@ -375,6 +419,7 @@ export class FakeFiles {
           kind: content.kind === "file" ? "file" : content.kind,
           channelId: text(params.channelId) ?? null,
           threadId: null,
+          projectId,
           createdBy: person(scope.user.id),
           createdAt: now,
           deletedAt: null,
@@ -389,8 +434,12 @@ export class FakeFiles {
         return reply(201, this.detail(file, scope));
       }),
       createFileVersion: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
+        if (file.projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, file.projectId);
+          if (denied) return denied;
+        }
         const latest = file.versions.at(-1)?.version ?? 0;
         if (count(params.parentVersion) !== latest) {
           return fail(409, "file.version_conflict", "Someone saved a newer version", { version: latest });
@@ -410,8 +459,12 @@ export class FakeFiles {
         return reply(200, this.detail(file, scope));
       }),
       deleteFile: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
+        if (file.projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, file.projectId);
+          if (denied) return denied;
+        }
         if (!this.mayDelete(file, scope)) return fail(403, "forbidden", "Not yours");
         file.deletedAt = this.host.now().toISOString();
         this.host.emit(scope.workspaceId, {
@@ -422,8 +475,12 @@ export class FakeFiles {
         return reply(204, null);
       }),
       restoreFile: within((scope, params) => {
-        const file = this.find(scope.workspaceId, params.fileId, true);
+        const file = this.find(scope, params.fileId, true);
         if (file === undefined) return notFound();
+        if (file.projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, file.projectId);
+          if (denied) return denied;
+        }
         if (!this.mayDelete(file, scope)) return fail(403, "forbidden", "Not yours");
         file.deletedAt = null;
         this.host.emit(scope.workspaceId, {
@@ -435,7 +492,10 @@ export class FakeFiles {
       }),
       getFileTrash: within((scope) => {
         const files: T.TrashedFile[] = this.files
-          .filter((file) => file.workspaceId === scope.workspaceId && file.deletedAt !== null)
+          .filter(
+            (file) =>
+              file.workspaceId === scope.workspaceId && file.deletedAt !== null && this.canSee(scope, file),
+          )
           .map((file) => ({
             id: file.id,
             title: file.title,
@@ -452,12 +512,24 @@ export class FakeFiles {
         const fileName = text(params.fileName);
         if (size === undefined || fileName === undefined) return fail(400, "invalid_request", "Invalid body");
         const fileId = text(params.fileId) ?? null;
+        let projectId = text(params.projectId)?.trim() || null;
         if (fileId !== null) {
-          const file = this.find(scope.workspaceId, fileId);
+          const file = this.find(scope, fileId);
           if (file === undefined) return notFound();
+          if (projectId !== null && projectId !== (file.projectId ?? null)) {
+            return fail(400, "invalid_request", "projectId cannot differ from the target file's project");
+          }
+          projectId = file.projectId ?? null;
+          if (projectId && this.host.checkProjectUpload) {
+            const denied = this.host.checkProjectUpload(scope, projectId);
+            if (denied) return denied;
+          }
           if (count(params.parentVersion) !== file.versions.at(-1)?.version) {
             return fail(409, "file.version_conflict", "Someone saved a newer version");
           }
+        } else if (projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, projectId);
+          if (denied) return denied;
         }
         const upload: Upload = {
           workspaceId: scope.workspaceId,
@@ -467,6 +539,10 @@ export class FakeFiles {
           size,
           received: 0,
           contentType: text(params.contentType) ?? null,
+          title: text(params.title)?.trim() || null,
+          channelId: text(params.channelId)?.trim() || null,
+          threadId: text(params.threadId)?.trim() || null,
+          projectId,
           fileId,
           parentVersion: count(params.parentVersion) ?? null,
           status: "open",
@@ -512,8 +588,9 @@ export class FakeFiles {
         if (upload === undefined) return notFound();
         // Completing again gives back what the first completion made, as the server does.
         if (upload.status === "done" && upload.resultFileId !== null) {
-          const made = this.find(scope.workspaceId, upload.resultFileId);
+          const made = this.find(scope, upload.resultFileId);
           if (made !== undefined) return reply(200, this.detail(made, scope));
+          return notFound();
         }
         if (upload.received < upload.size) return fail(409, "upload.incomplete", "Parts are missing");
         const now = this.host.now().toISOString();
@@ -522,22 +599,33 @@ export class FakeFiles {
           upload.size,
           upload.contentType ?? "application/octet-stream",
         );
-        let file = upload.fileId === null ? undefined : this.find(scope.workspaceId, upload.fileId);
+        let file = upload.fileId === null ? undefined : this.find(scope, upload.fileId);
+        if (upload.fileId !== null && file === undefined) return notFound();
+        const effectiveProjectId = file ? (file.projectId ?? null) : upload.projectId;
+        if (effectiveProjectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, effectiveProjectId);
+          if (denied) return denied;
+        }
         if (file === undefined) {
           file = {
             workspaceId: scope.workspaceId,
             id: this.host.id("fil"),
-            title: upload.fileName,
+            title: upload.title ?? upload.fileName,
             kind: "file",
-            channelId: null,
-            threadId: null,
+            channelId: upload.channelId,
+            threadId: upload.threadId,
+            projectId: upload.projectId,
             createdBy: person(scope.user.id),
             createdAt: now,
             deletedAt: null,
             versions: [{ version: 1, content, author: person(scope.user.id), createdAt: now, note: null }],
           };
           this.files.push(file);
-          this.host.emit(scope.workspaceId, { type: "file.created", fileId: file.id, channelId: null });
+          this.host.emit(scope.workspaceId, {
+            type: "file.created",
+            fileId: file.id,
+            channelId: file.channelId,
+          });
         } else {
           const latest = file.versions.at(-1)?.version ?? 0;
           // Someone saved while the parts went up: the version this one replaces is no longer the current one.
@@ -584,6 +672,13 @@ export class FakeFiles {
         const channelIdField = raw.get("channelId");
         const channelId =
           typeof channelIdField === "string" && channelIdField.trim() ? channelIdField.trim() : null;
+        const projectIdField = raw.get("projectId");
+        const projectId =
+          typeof projectIdField === "string" && projectIdField.trim() ? projectIdField.trim() : null;
+        if (projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, projectId);
+          if (denied) return denied;
+        }
         const now = this.host.now().toISOString();
         const isBoard = fileName.toLowerCase().endsWith(".excalidraw");
         const content = uploaded(fileName, entry.size, entry.type || "application/octet-stream", {
@@ -598,6 +693,7 @@ export class FakeFiles {
           kind: "file",
           channelId,
           threadId: null,
+          projectId,
           createdBy: person(scope.user.id),
           createdAt: now,
           deletedAt: null,
@@ -612,8 +708,12 @@ export class FakeFiles {
           return fail(400, "file_required", "Send the file as multipart/form-data");
         const entry = raw.get("file");
         if (!(entry instanceof Blob)) return fail(400, "file_required", "File is required");
-        const initialFile = this.find(scope.workspaceId, params.fileId);
+        const initialFile = this.find(scope, params.fileId);
         if (initialFile === undefined) return notFound();
+        if (initialFile.projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, initialFile.projectId);
+          if (denied) return denied;
+        }
         const initialLatest = initialFile.versions.at(-1);
         const initialFileName =
           "name" in entry && typeof entry.name === "string" && entry.name
@@ -630,8 +730,12 @@ export class FakeFiles {
         // so two concurrent uploads with the same `parentVersion` serialize cleanly (one 200, one 409).
         const readText = isTextual ? await entry.text() : null;
 
-        const file = this.find(scope.workspaceId, params.fileId);
+        const file = this.find(scope, params.fileId);
         if (file === undefined) return notFound();
+        if (file.projectId && this.host.checkProjectUpload) {
+          const denied = this.host.checkProjectUpload(scope, file.projectId);
+          if (denied) return denied;
+        }
         const latest = file.versions.at(-1);
         const rawParent = raw.get("parentVersion") ?? raw.get("expectedVersion");
         if (typeof rawParent === "string" && rawParent.trim() !== "") {

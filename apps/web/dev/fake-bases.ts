@@ -17,6 +17,8 @@ export type FakeBase = {
   views: T.BaseView[];
   rows: FakeRow[];
   linked?: boolean;
+  pageId?: string | null;
+  sourceFileId?: string | null;
 };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });

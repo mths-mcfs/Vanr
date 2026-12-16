@@ -253,6 +253,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getIssueBySeq"),
       ws(ctx)("getIssueActivity", { issueId: p.issueId }),
       ws(ctx)("listIssueChecklists", { issueId: p.issueId }),
+      ws(ctx)("listIssueLinks", { issueId: p.issueId }),
       ws(ctx)("listIssueSessions", { issueId: p.issueId }),
       ws(ctx)("listMyIssueSessions"),
     ],
@@ -267,6 +268,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listWorkTags"),
       ws(ctx)("listIssues"),
       ws(ctx)("listIssueChecklists"),
+      ws(ctx)("listIssueLinks"),
       ws(ctx)("listIssueSessions"),
       ws(ctx)("listMyIssueSessions"),
       ws(ctx)("getIssueBySeq"),
@@ -281,6 +283,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listWorkTags"),
       ws(ctx)("listIssues"),
       ws(ctx)("listIssueChecklists"),
+      ws(ctx)("listIssueLinks"),
       ws(ctx)("listIssueSessions"),
       ws(ctx)("listMyIssueSessions"),
       ws(ctx)("getIssueBySeq"),
@@ -367,11 +370,12 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listSectorGrants", { sectorId }),
         // A paused or archived sector changes what its processes may do.
         k("listProcesses"),
-        // Sector membership or status changes affect which projects, tags, checklists, and sessions a reader can see.
+        // Sector membership or status changes affect which projects, tags, checklists, links, and sessions a reader can see.
         k("listProjects"),
         k("getProject"),
         k("listWorkTags"),
         k("listIssueChecklists"),
+        k("listIssueLinks"),
         k("listIssueSessions"),
         k("listMyIssueSessions"),
         // ...whether its desk conversations reply on their own, and what a bridge bound to it may reach.
