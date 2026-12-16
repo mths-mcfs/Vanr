@@ -48,7 +48,7 @@ export function GeneralSection() {
   return (
     <>
       <Workspace workspaceId={workspaceId} saved={settings.data} editable={editable} />
-      <Reviewer workspaceId={workspaceId} on={settings.data.approvalReviewer} editable={editable} />
+      {editable && <Reviewer workspaceId={workspaceId} on={settings.data.approvalReviewer} />}
     </>
   );
 }
@@ -224,7 +224,7 @@ function Editor({
 }
 
 /** A small model decides the risk-flagged approval requests for the person. Off by default. */
-function Reviewer({ workspaceId, on, editable }: { workspaceId: string; on: boolean; editable: boolean }) {
+function Reviewer({ workspaceId, on }: { workspaceId: string; on: boolean }) {
   const t = useMessages("settings");
   const outcome = useOutcome();
   const hint = useId();
@@ -238,7 +238,7 @@ function Reviewer({ workspaceId, on, editable }: { workspaceId: string; on: bool
           title={t("general.reviewer")}
           aria-describedby={hint}
           checked={on}
-          disabled={!editable || save.isPending}
+          disabled={save.isPending}
           onCheckedChange={(next) =>
             save.mutate(
               { workspaceId, body: { approvalReviewer: next } },

@@ -21,7 +21,11 @@ describe("the settings frame", () => {
   test("an admin sees every section, a member only the ones they may open", async () => {
     await renderApp({ path: at("general"), signedInAs: "usr_jonas" });
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(await sections()).toContain("Storage");
+    const list = await sections();
+    expect(list).toContain("Storage");
+    expect(list).toContain("Runners");
+    expect(list).toContain("MCP access");
+    expect(list).toContain("Skills");
     expect(await toAgent()).toHaveLength(1);
     noNavInMain();
   });
@@ -32,19 +36,21 @@ describe("the settings frame", () => {
     expect(await toAgent()).toEqual([]);
   });
 
-  test("a member does not get Storage in the list, and its address says why", async () => {
+  test("a member does not get operational sections in the list, while direct routes still open", async () => {
     await renderApp({ path: at("general"), signedInAs: "usr_iris" });
     await screen.findByRole("heading", { level: 2, name: "General" });
-    expect(await sections()).toEqual([
-      "General",
-      "Members",
-      "Runners",
-      "MCP access",
-      "Skills",
-      "Profile",
-      "Notification preferences",
-    ]);
+    expect(await sections()).toEqual(["General", "Members", "Profile", "Notification preferences"]);
     noNavInMain();
+  });
+
+  test.each([
+    ["runners", "/workspace/workspace_birchwood/settings/runners", "Runners"],
+    ["mcp", "/workspace/workspace_birchwood/settings/mcp", "MCP access"],
+    ["skills", "/workspace/workspace_birchwood/skills", "Skills"],
+  ])("a member can still open %s directly by URL", async (_label, path, headingName) => {
+    await renderApp({ path, signedInAs: "usr_iris" });
+    expect(await screen.findByRole("heading", { name: headingName })).toBeDefined();
+    expect(screen.queryByText("This section is for admins")).toBeNull();
   });
 
   test("a member who opens Storage by its address sees it is for admins, and no form", async () => {
@@ -65,7 +71,7 @@ describe("general settings", () => {
     expect(screen.getByText("Europe/Lisbon")).toBeDefined();
     expect(screen.queryByRole("button", { name: /^Birchwood Labs Only admins/ }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: /Time zone/ }) === null).toBe(true);
-    expect(screen.getByRole("switch", { name: /Approval reviewer/ }).hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByRole("switch", { name: /Approval reviewer/ })).toBeNull();
     // The context opens to be read in full, with nothing to save.
     await app.user.click(screen.getByRole("button", { name: /Context for the agent/ }));
     const dialog = await screen.findByRole("dialog", { name: "What the agent knows about this workspace" });
