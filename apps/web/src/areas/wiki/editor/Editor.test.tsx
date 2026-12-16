@@ -2397,4 +2397,99 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       edAtoms.unmount();
     }
   });
+
+  test("S2/A2: /toggle and turnBlockInto preserve image alt, spaced URL, and title across both synced Y.Docs", async () => {
+    const extractFirstImage = (summaryMarkdown: string) => {
+      const images: { alt: string; src: string; title: string }[] = [];
+      parse(`${summaryMarkdown}\n`).descendants((node) => {
+        if (node.type.name === "image") {
+          images.push({
+            alt: String(node.attrs.alt ?? ""),
+            src: String(node.attrs.src ?? ""),
+            title: String(node.attrs.title ?? ""),
+          });
+        }
+      });
+      return images[0] ?? null;
+    };
+
+    const cases = [
+      {
+        body: 'See [[Guide]] ![chart](<https://example.com/report Q1.png> "Trend for Q1") $x^2$\n',
+        expected: { alt: "chart", src: "https://example.com/report Q1.png", title: "Trend for Q1" },
+        hasGuideAndMath: true,
+      },
+      {
+        body: '![chart](https://example.com/chart.png "Trend for Q1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for Q1" },
+        hasGuideAndMath: false,
+      },
+    ] as const;
+
+    for (const { body, expected, hasGuideAndMath } of cases) {
+      // 1) Via typing `/toggle` at the start of the line and pressing Enter across synced Y.Docs.
+      const { mine, theirs } = shared(body);
+      const ed = await openInteractive(body, { editable: true, doc: mine });
+      try {
+        await act(async () => {
+          ed.ref.current?.selectRange(1, 1);
+        });
+        await act(async () => {
+          ed.ref.current?.insertText("/toggle");
+        });
+        await within(ed.container).findByRole("option", { name: "Toggle" });
+        await act(async () => {
+          fireEvent.keyDown(ed.text, { key: "Enter" });
+        });
+
+        const mineMd = markdownOf(mine);
+        const theirsMd = markdownOf(theirs);
+        expect(theirsMd).toBe(mineMd);
+        expect(serialize(parse(mineMd))).toBe(mineMd);
+
+        for (const peerDoc of [mine, theirs]) {
+          const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
+          pmDoc.check();
+          const summary = pmDoc.firstChild?.firstChild;
+          expect(summary?.type.name).toBe("toggle_summary");
+          const summaryText = summary?.textContent ?? "";
+          expect(extractFirstImage(summaryText)).toEqual(expected);
+          if (hasGuideAndMath) {
+            expect(summaryText).toContain("[[Guide]]");
+            expect(summaryText).toContain("$x^2$");
+          }
+        }
+      } finally {
+        ed.unmount();
+      }
+
+      // 2) Via `turnBlockInto(..., "toggle")` directly through BlockMenu across synced Y.Docs.
+      const pair = shared(body);
+      const edTurn = await openInteractive(body, { editable: true, doc: pair.mine });
+      try {
+        await act(async () => {
+          edTurn.ref.current?.selectRange(1, 1);
+        });
+        await act(async () =>
+          fireEvent.click(within(edTurn.container).getByRole("button", { name: "Block actions" })),
+        );
+        const menu = within(edTurn.container).getByRole("menu", { name: "Block actions" });
+        await act(async () => fireEvent.click(within(menu).getByRole("menuitem", { name: "Toggle" })));
+
+        const mineMd = markdownOf(pair.mine);
+        const theirsMd = markdownOf(pair.theirs);
+        expect(theirsMd).toBe(mineMd);
+        expect(serialize(parse(mineMd))).toBe(mineMd);
+
+        for (const peerDoc of [pair.mine, pair.theirs]) {
+          const pmDoc = yXmlFragmentToProseMirrorRootNode(textOf(peerDoc), parse("").type.schema);
+          pmDoc.check();
+          const summaryText = pmDoc.firstChild?.firstChild?.textContent ?? "";
+          expect(extractFirstImage(summaryText)).toEqual(expected);
+        }
+      } finally {
+        edTurn.unmount();
+      }
+    }
+  });
 });

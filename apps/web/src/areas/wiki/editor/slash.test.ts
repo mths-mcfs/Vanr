@@ -245,6 +245,70 @@ describe("the categorized / menu in prose", () => {
     expect(result.md1).toBe(result.md2);
   });
 
+  test("inserting /toggle preserves image title, spaced/unbalanced URLs, escaped alt, and quoted titles when reparsed (S2/A2)", async () => {
+    const cases = [
+      {
+        md: 'See [[Guide]] ![chart](<https://example.com/report Q1.png> "Trend for Q1") $x^2$\n',
+        expected: { alt: "chart", src: "https://example.com/report Q1.png", title: "Trend for Q1" },
+      },
+      {
+        md: '![chart](https://example.com/chart.png "Trend for Q1")\n',
+        expected: { alt: "chart", src: "https://example.com/chart.png", title: "Trend for Q1" },
+      },
+      {
+        md: '![chart \\[Q1\\]](<https://example.com/report (Q1.png> "Trend \\"Q1\\" (final)")\n',
+        expected: {
+          alt: "chart [Q1]",
+          src: "https://example.com/report (Q1.png",
+          title: 'Trend "Q1" (final)',
+        },
+      },
+    ] as const;
+
+    for (const { md, expected } of cases) {
+      const editor = await Editor.make()
+        .config((ctx) => {
+          ctx.set(rootCtx, document.createElement("div"));
+          ctx.set(defaultValueCtx, md);
+          configureWikiMarkdown(ctx);
+        })
+        .use(wikiMarkdownPlugins)
+        .create();
+      close = () => editor.destroy();
+
+      const result = editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const parse = ctx.get(parserCtx);
+        const serialize = ctx.get(serializerCtx);
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+        filterSlash("", enLabel, "text")
+          .find((item) => item.id === "toggle")
+          ?.run(ctx);
+        view.state.doc.check();
+        const summaryText = view.state.doc.firstChild?.firstChild?.textContent ?? "";
+        const md1 = serialize(view.state.doc);
+        const md2 = serialize(parse(md1));
+        const reparsedSummary = parse(`${summaryText}\n`);
+        const images: { alt: string; src: string; title: string }[] = [];
+        reparsedSummary.descendants((node: Node) => {
+          if (node.type.name === "image") {
+            images.push({
+              alt: String(node.attrs.alt ?? ""),
+              src: String(node.attrs.src ?? ""),
+              title: String(node.attrs.title ?? ""),
+            });
+          }
+        });
+        return { summaryText, md1, md2, imageAttrs: images[0] ?? null };
+      });
+
+      expect(result.imageAttrs).toEqual(expected);
+      expect(result.md1).toBe(result.md2);
+      await close();
+      close = undefined;
+    }
+  });
+
   test("inserting /toggle inside a multi-item list converts only that item and preserves siblings (S1/A1)", async () => {
     const editor = await Editor.make()
       .config((ctx) => {
