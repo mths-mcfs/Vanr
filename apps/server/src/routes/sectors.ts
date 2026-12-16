@@ -63,22 +63,25 @@ async function validateSectorProfileModels(
   profile: SectorExecutionProfile | undefined,
 ): Promise<void> {
   if (!profile) return;
-  const entries = [
-    ["model", profile.model],
-    ["fastModel", profile.fastModel],
-  ] as const;
-  const nonCatalog = entries.filter(([, id]) => id !== undefined && findModel(id) === null);
-  if (nonCatalog.length === 0) return;
+  const entries = (
+    [
+      ["model", profile.model],
+      ["fastModel", profile.fastModel],
+    ] as const
+  ).filter((entry): entry is readonly ["model" | "fastModel", string] => entry[1] !== undefined);
+  if (entries.length === 0) return;
   const cred = await credentialOf(db, { workspaceId, credentialId });
-  const customIds = new Set(
-    cred && !cred.revokedAt && cred.provider === "custom"
-      ? (cred.extra.customModels ?? []).map((m) => m.id)
-      : [],
-  );
-  for (const [field, id] of nonCatalog) {
-    if (id !== undefined && !customIds.has(id)) {
-      throw badRequest("Unknown model", { field });
+  if (cred && !cred.revokedAt && cred.provider === "custom") {
+    const customIds = new Set((cred.extra.customModels ?? []).map((m) => m.id));
+    for (const [field, id] of entries) {
+      if (!customIds.has(id)) {
+        throw badRequest("The sector's credential does not run this model", { field, provider: "custom" });
+      }
     }
+    return;
+  }
+  for (const [field, id] of entries) {
+    if (findModel(id) === null) throw badRequest("Unknown model", { field });
   }
 }
 

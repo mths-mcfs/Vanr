@@ -21,11 +21,13 @@ import { untrustedSources } from "@vanr/engine/memory";
 import {
   ADVISOR_MAX_TOKENS,
   advisorPairOk,
+  contextWindowOf,
   DEFAULT_MODEL,
   utilityModelFor,
 } from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
+import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import {
   type AdvisorSpec,
   addUsage,
@@ -223,6 +225,35 @@ type Answer = { answer: string; actorUserId: string } | null;
 const ACTIVE_STATUSES = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
 const MAX_TURNS = 12;
 const MAX_TOKENS = 16_000;
+const turnMaxTokensFor = (w: number) =>
+  w <= MAX_TOKENS * 2 ? Math.min(MAX_TOKENS, Math.max(512, Math.floor(w * 0.25))) : MAX_TOKENS;
+
+async function fitToolsToWindow(
+  specs: readonly ToolSpec[],
+  windowTokens: number,
+  maxOutputTokens: number,
+  system: string,
+  pinned: readonly string[],
+): Promise<ToolSpec[]> {
+  if (!specs.length) return [];
+  const usable = Math.floor(windowTokens * 0.85);
+  const minHistory = Math.min(2048, Math.max(512, Math.floor(usable * 0.25)));
+  const budget = Math.max(0, usable - maxOutputTokens - (await estimateTokens(system)) - minHistory);
+  if (!budget) return [];
+  if ((await estimateTokens(JSON.stringify(specs))) <= budget) return [...specs];
+  const rank = new Map(pinned.map((name, i) => [name, i]));
+  const ordered = [...specs].sort((a, b) => (rank.get(a.name) ?? Infinity) - (rank.get(b.name) ?? Infinity));
+  const kept: ToolSpec[] = [];
+  for (let used = 2, i = 0; i < ordered.length; i++) {
+    const spec = ordered[i] as ToolSpec;
+    const cost = (await estimateTokens(JSON.stringify(spec))) + 1;
+    if (used + cost <= budget) {
+      kept.push(spec);
+      used += cost;
+    }
+  }
+  return kept;
+}
 const HEARTBEAT_MS = 15_000;
 /** The server gives up on a one-shot completion (`complete`, `completeForSector`) after 15 min. */
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
@@ -3147,21 +3178,34 @@ export class AgentRuntime implements RuntimePort {
           !(draftFor && t.name === "ask_user"),
       );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
-      // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
-      const specs =
-        claudeApi && this.deps.config.toolSearch === "auto"
-          ? await withLoading(
-              toolSpecs(tools),
-              await pinnedTools(db, live.agent.id, this.deps.now(), { isPrimary: live.agent.isPrimary }),
-            )
-          : toolSpecs(tools);
-      let historyBudget = await computeHistoryBudget({
-        model: live.agent.model,
-        contextWindow: provider?.contextWindowOf?.(live.agent.model),
-        maxOutputTokens: MAX_TOKENS,
-        system,
-        tools: specs,
+      // rest goes deferred and the API's search finds them. Small custom windows trim tools to fit their budget.
+      const baseSpecs = toolSpecs(tools);
+      const pinned = await pinnedTools(db, live.agent.id, this.deps.now(), {
+        isPrimary: live.agent.isPrimary,
       });
+      const budgetTurn = async (p: ModelProvider | null) => {
+        const w = p?.contextWindowOf?.(live.agent.model) ?? contextWindowOf(live.agent.model);
+        const turnMaxTokens = turnMaxTokensFor(w);
+        const useClaude = p?.kind === "anthropic" || p?.kind === "fake";
+        const turnSpecs =
+          useClaude && this.deps.config.toolSearch === "auto"
+            ? await withLoading(baseSpecs, pinned)
+            : p?.kind === "custom"
+              ? await fitToolsToWindow(baseSpecs, w, turnMaxTokens, system, pinned)
+              : baseSpecs;
+        return {
+          turnMaxTokens,
+          specs: turnSpecs,
+          historyBudget: await computeHistoryBudget({
+            model: live.agent.model,
+            contextWindow: w,
+            maxOutputTokens: turnMaxTokens,
+            system,
+            tools: turnSpecs,
+          }),
+        };
+      };
+      let { turnMaxTokens, specs, historyBudget } = await budgetTurn(provider);
       // Track tool access scopes and requester-scoped provenance observed across this run so subsequent
       // private assistant text turns, tool calls, and pause frames inherit both live tool grants and
       // requester-restricted archive audience even when compacted into a later span without the original tool_result.
@@ -3588,9 +3632,10 @@ export class AgentRuntime implements RuntimePort {
           invoke,
         });
 
-      // The advisor only through the API, and only with a valid pair; fixed for the run (the API rejects dropping
-      // the tool while its result is in the history).
-      const advisor = remote ? undefined : advisorOf(live.agent);
+      // The advisor only runs on Anthropic's API, and only with a valid pair; fixed for the run.
+      const advisorFor = (p: ModelProvider | null) =>
+        !remote && p?.kind === "anthropic" ? advisorOf(live.agent) : undefined;
+      let advisor = advisorFor(provider);
       const maxTurns = live.limits?.maxTurns ?? MAX_TURNS;
       let finished = false;
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -3636,7 +3681,7 @@ export class AgentRuntime implements RuntimePort {
               scopes: await this.scopesOf(live),
               promptBytes:
                 utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(specs)),
-              maxTokens: MAX_TOKENS,
+              maxTokens: turnMaxTokens,
               advisor,
             });
         if (held && !held.ok) {
@@ -3656,7 +3701,7 @@ export class AgentRuntime implements RuntimePort {
             system,
             messages: history,
             tools: specs,
-            maxTokens: MAX_TOKENS,
+            maxTokens: turnMaxTokens,
             signal: live.controller.signal,
             ...(advisor ? { advisor } : {}),
           })) {
@@ -3683,15 +3728,8 @@ export class AgentRuntime implements RuntimePort {
             usageModel = live.agent.model;
             provider = await modelProvider();
             testModel = provider.kind === "fake";
-            if (provider.contextWindowOf) {
-              historyBudget = await computeHistoryBudget({
-                model: live.agent.model,
-                contextWindow: provider.contextWindowOf(live.agent.model),
-                maxOutputTokens: MAX_TOKENS,
-                system,
-                tools: specs,
-              });
-            }
+            advisor = advisorFor(provider);
+            ({ turnMaxTokens, specs, historyBudget } = await budgetTurn(provider));
             turn--;
             continue;
           }
@@ -5025,14 +5063,15 @@ export class AgentRuntime implements RuntimePort {
     const at = this.deps.now();
     const scope = await agentBudgetScope(this.deps.db, agent);
     const spent = await this.deps.ledger.spent(scope, at);
-    let book = priceBook;
-    if (!book) {
-      const provider = await this.opts.providerFor(agent);
-      book = "error" in provider ? PRICES : (provider.priceBook ?? PRICES);
-    }
+    const resolved = priceBook ? null : await this.opts.providerFor(agent);
+    const provider = resolved && !("error" in resolved) ? resolved : null;
+    const book = priceBook ?? provider?.priceBook ?? PRICES;
+    const maxTokens = turnMaxTokensFor(
+      provider?.contextWindowOf?.(agent.model) ?? contextWindowOf(agent.model),
+    );
     // A model with no price has no floor: its call is refused on its own, not as a budget that ran out.
     const floor = book.at(agent.model, at)
-      ? estimateUsd(book, { model: agent.model, promptBytes: 0, maxTokens: MAX_TOKENS, at })
+      ? estimateUsd(book, { model: agent.model, promptBytes: 0, maxTokens, at })
       : 0;
     if (rejected || spent + floor > scope.limitUsd) {
       await this.notifyBudget(agent, "exhausted", spent, scope.limitUsd);

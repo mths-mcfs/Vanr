@@ -2,7 +2,7 @@
 // Inception and Muse.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { CREDENTIAL_PROVIDERS } from "@vanr/contract";
-import { costUsd } from "../usage";
+import { costUsd, usageLines } from "../usage";
 import { callCostUsd, contextWindowOf, findModel, MODELS, utilityModel } from "./catalog";
 import { customProvider, type PiProviderKind, piProvider } from "./pi-provider";
 import { PRICE_LIST, PRICES } from "./prices";
@@ -492,5 +492,45 @@ describe("customProvider wire behavior", () => {
     })().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ModelError);
     expect((err as ModelError).code).toBe("bad_request");
+  });
+
+  test("ignores provider-reported cost even when baseUrl points at OpenRouter", async () => {
+    const mockFetch = (async () =>
+      sse([
+        { id: "c1", choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }] },
+        {
+          id: "c1",
+          choices: [],
+          usage: {
+            prompt_tokens: 1_000,
+            completion_tokens: 100,
+            total_tokens: 1_100,
+            is_byok: false,
+            cost: 0.42,
+          },
+        },
+      ])) as unknown as typeof fetch;
+    const provider = customProvider({
+      baseUrl: "https://openrouter.ai/api/v1",
+      models: [{ id: "demo" }],
+      fetch: mockFetch,
+    });
+    const events: ModelEvent[] = [];
+    for await (const e of provider.stream(request("demo"))) events.push(e);
+    const turn = events.at(-1);
+    if (turn?.type !== "turn") throw new Error("expected turn");
+    expect(turn.usage.reportedCostUsd).toBeUndefined();
+    const [line] = usageLines(PRICES, {
+      workspaceId: "ws",
+      agentId: null,
+      userId: null,
+      runId: "r",
+      source: "chat",
+      model: "demo",
+      usage: turn.usage,
+      priceBook: provider.priceBook,
+      at: new Date(),
+    });
+    expect([line?.costUsd, line?.priceVersion]).toEqual([0, "demo@custom"]);
   });
 });

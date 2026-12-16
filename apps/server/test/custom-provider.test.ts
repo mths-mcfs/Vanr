@@ -7,13 +7,22 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { type Api, ApiError, createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
 import { and, desc, eq } from "drizzle-orm";
+import { guardedCustomFetch } from "../src/models";
 import { computeHistoryBudget } from "../src/runtime/compaction";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
-const { channelMemberships, credentials, emojiReactions, messages, runs, usageLines, usageReservations } =
-  schema;
+const {
+  agents,
+  channelMemberships,
+  credentials,
+  emojiReactions,
+  messages,
+  runs,
+  usageLines,
+  usageReservations,
+} = schema;
 
 interface RecordedRequest {
   path: string;
@@ -245,12 +254,16 @@ describe("custom OpenAI-compatible provider", () => {
       const reactions = await db.select().from(emojiReactions).where(eq(emojiReactions.actorId, agent.id));
       expect(reactions.map((r) => r.reaction)).toEqual(["🔥"]);
 
-      // Every HTTP request went to /v1/chat/completions with NO Authorization header.
+      // Every HTTP request went to /v1/chat/completions with NO Authorization header, max_tokens >= 512,
+      // and a tool payload trimmed to fit the 8,192-token context window.
       expect(sent).toHaveLength(2);
       for (const req of sent) {
         expect(req.path).toBe("/v1/chat/completions");
         expect(req.authorization).toBeNull();
         expect(req.body.model).toBe("llama3.2");
+        expect(req.body.max_tokens).toBeGreaterThanOrEqual(512);
+        expect(req.body.max_tokens).toBeLessThanOrEqual(4096);
+        expect(JSON.stringify(req.body.tools ?? []).length).toBeLessThan(20_000);
       }
 
       // Ledger recorded token usage with costUsd = 0 and priceVersion = "llama3.2@custom".
@@ -598,6 +611,34 @@ describe("custom OpenAI-compatible provider", () => {
       expect(cloudRun?.status).toBe("failed");
       expect(cloudRun?.errorCode).toBe("bad_request");
       expect(sent).toHaveLength(0);
+
+      // S6: localhost is pinned to validated IPs (never left unpinned), preserving Host and falling back across validated IPs.
+      const tried: { url: string; host: string | null }[] = [];
+      const ipv4Only = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          return Response.json({ host: req.headers.get("host") });
+        },
+      });
+      try {
+        const gf = guardedCustomFetch(
+          (async (input: string | URL | Request, init?: RequestInit) => {
+            const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            tried.push({ url: u, host: new Headers(init?.headers).get("host") });
+            return fetch(input, init);
+          }) as unknown as typeof fetch,
+          () => ({ allowPrivateNetworks: true, allowPlaintext: true }),
+          async () => ["::1", "127.0.0.1"],
+        );
+        const res = await gf(`http://localhost:${ipv4Only.port}/v1/chat/completions`);
+        expect(res.ok).toBe(true);
+        expect(await res.json()).toEqual({ host: `localhost:${ipv4Only.port}` });
+        expect(tried.map((t) => new URL(t.url).hostname)).toEqual(["[::1]", "127.0.0.1"]);
+        expect(tried.every((t) => t.host === `localhost:${ipv4Only.port}`)).toBe(true);
+      } finally {
+        ipv4Only.stop(true);
+      }
     },
     SERVER_TEST_MS,
   );
@@ -677,11 +718,35 @@ describe("custom OpenAI-compatible provider", () => {
       );
       expect(memberProbe.status).toBe(403);
 
-      // Legacy call without query params remains backwards compatible.
+      // S3: primary custom credential wins ID collisions in workspace list, and legacy list omits custom defaultModel.
+      const addCustom = (
+        label: string,
+        customModels: { id: string; label?: string; inputPricePerMillion?: number }[],
+      ) =>
+        wsA.client.createCredential({
+          workspaceId: wsA.workspaceId,
+          body: { label, provider: "custom", baseUrl, customModels },
+        });
+      const credAPrimary = await addCustom("Ollama A Primary", [
+        { id: "model-alpha", label: "Alpha Primary", inputPricePerMillion: 5 },
+      ]);
+      await wsA.client.updateSettings({
+        workspaceId: wsA.workspaceId,
+        body: { primaryCredentialId: credAPrimary.id },
+      });
+      const listPrimary = await wsA.client.listModels({ query: { workspaceId: wsA.workspaceId } });
+      expect(listPrimary.defaultModel).toBe("model-alpha");
+      expect(listPrimary.models.find((m) => m.id === "model-alpha")).toMatchObject({
+        label: "Alpha Primary",
+        inputPricePerMillion: 5,
+      });
       const legacy = await wsA.client.listModels();
-      expect(legacy.models.some((m) => m.provider === "anthropic")).toBe(true);
+      expect([legacy.models.some((m) => m.provider === "anthropic"), legacy.defaultModel]).toEqual([
+        true,
+        "",
+      ]);
 
-      // Sector execution profile accepts custom models on its granted custom credential and rejects unknown ones.
+      // S4: sector execution profile accepts custom models on its granted custom credential and rejects unknown or native ones.
       const sector = await wsA.client.createSector({
         workspaceId: wsA.workspaceId,
         body: { name: "Inference" },
@@ -697,15 +762,56 @@ describe("custom OpenAI-compatible provider", () => {
         body: { executionProfile: { credentialId: credA.id, model: "model-alpha" } },
       });
       expect(updatedSector.executionProfile).toEqual({ credentialId: credA.id, model: "model-alpha" });
+      for (const executionProfile of [
+        { credentialId: credA.id, model: "model-beta" },
+        { credentialId: credA.id, model: "gpt-6-luna" },
+        { credentialId: credA.id, model: "model-alpha", fastModel: "gpt-6-luna" },
+      ]) {
+        const err = await expectApiError(
+          wsA.client.updateSector({
+            workspaceId: wsA.workspaceId,
+            sectorId: sector.id,
+            body: { executionProfile },
+          }),
+        );
+        expect(err.status).toBe(400);
+      }
 
-      const unknownSectorModel = await expectApiError(
-        wsA.client.updateSector({
-          workspaceId: wsA.workspaceId,
-          sectorId: sector.id,
-          body: { executionProfile: { model: "model-beta" } },
-        }),
-      );
-      expect(unknownSectorModel.status).toBe(400);
+      // S5: custom credential rejects explicit advisor, clears prior advisor on switch, and ignores stale DB advisor at runtime.
+      const credHaiku = await addCustom("Custom Haiku", [
+        { id: "claude-haiku-5-5", inputPricePerMillion: 1 },
+      ]);
+      const { id: principalId } = await wsA.client.getPrincipalAgent({ workspaceId: wsA.workspaceId });
+      const editPrincipal = (body: Parameters<Api["updateAgent"]>[0]["body"]) =>
+        wsA.client.updateAgent({ workspaceId: wsA.workspaceId, agentId: principalId, body });
+      await wsA.client.updateSettings({ workspaceId: wsA.workspaceId, body: { primaryCredentialId: null } });
+      await editPrincipal({ model: "claude-haiku-5-5", advisor: { model: "claude-opus-5-5", maxUses: 1 } });
+      expect(
+        (
+          await expectApiError(
+            editPrincipal({
+              credentialId: credHaiku.id,
+              model: "claude-haiku-5-5",
+              advisor: { model: "claude-opus-5-5", maxUses: 1 },
+            }),
+          )
+        ).status,
+      ).toBe(400);
+      expect(
+        (await editPrincipal({ credentialId: credHaiku.id, model: "claude-haiku-5-5" })).advisor,
+      ).toBeNull();
+      await selfhostServer.deps.db
+        .update(agents)
+        .set({ advisorModel: "claude-opus-5-5" })
+        .where(eq(agents.id, principalId));
+      await wsA.client.setAgentChannels({
+        workspaceId: wsA.workspaceId,
+        agentId: principalId,
+        body: { channels: [{ channelId: wsA.general, replyMode: "mention" }] },
+      });
+      responders = [() => sse(completionsText("OK without advisor"))];
+      const haikuRun = await wsA.post("@principal check stale advisor");
+      expect([haikuRun?.status, haikuRun?.errorCode]).toEqual(["done", null]);
     },
     SERVER_TEST_MS,
   );

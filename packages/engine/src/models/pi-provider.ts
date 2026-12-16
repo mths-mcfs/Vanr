@@ -196,10 +196,13 @@ const Counts = z
   .refine((u) => u.input + u.cacheRead + u.cacheWrite > 0, "no prompt tokens");
 
 /** Undefined when the response has no valid count: nothing to charge by. */
-function usageOf(raw: PiUsage): Usage | undefined {
+function usageOf(raw: PiUsage, opts: { allowReportedCost?: boolean } = {}): Usage | undefined {
   const u = Counts.safeParse(raw);
   if (!u.success) return undefined;
-  const billed = raw.cost.totalFromProvider ? z.number().nonnegative().safeParse(raw.cost.total) : null;
+  const billed =
+    opts.allowReportedCost !== false && raw.cost.totalFromProvider
+      ? z.number().nonnegative().safeParse(raw.cost.total)
+      : null;
   return {
     inputTokens: u.data.input,
     cachedTokens: u.data.cacheRead,
@@ -209,8 +212,11 @@ function usageOf(raw: PiUsage): Usage | undefined {
   };
 }
 
-function turnOf(message: AssistantMessage): Extract<ModelEvent, { type: "turn" }> {
-  const usage = usageOf(message.usage);
+function turnOf(
+  message: AssistantMessage,
+  opts: { allowReportedCost?: boolean } = {},
+): Extract<ModelEvent, { type: "turn" }> {
+  const usage = usageOf(message.usage, opts);
   if (!usage) throw new ModelError("invalid_response", "Invalid usage in the response");
   const callIds: Record<string, string> = {};
   const content: ModelContent[] = [];
@@ -365,7 +371,7 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
       input: ["text"],
       cost: { input: inputPrice, output: outputPrice, cacheRead: inputPrice, cacheWrite: inputPrice },
       contextWindow,
-      maxTokens: Math.min(32_768, contextWindow),
+      maxTokens: Math.min(16_384, Math.max(512, Math.floor(contextWindow * 0.5))),
       compat: {
         supportsStore: false,
         supportsDeveloperRole: false,
@@ -411,7 +417,7 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
           throw err;
         }
       };
-      const events = api.streamSimple(
+      const events = api.stream(
         model,
         normalizeContext({
           systemPrompt: req.system,
@@ -427,22 +433,21 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
           apiKey: key || CUSTOM_NO_KEY_SENTINEL,
           fetch: send as typeof fetch,
           signal: req.signal,
-          maxTokens: req.maxTokens,
+          maxTokens: Math.min(req.maxTokens, model.maxTokens),
           maxRetries: req.retries ?? RETRIES,
-          reasoning: "low",
           cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
         },
       );
       for await (const event of events) {
         if (event.type === "text_delta") yield { type: "text", text: event.delta };
         else if (event.type === "thinking_start") yield { type: "thinking" };
-        else if (event.type === "done") yield turnOf(event.message);
+        else if (event.type === "done") yield turnOf(event.message, { allowReportedCost: false });
         else if (event.type === "error") {
           const { errorMessage, usage } = event.error;
           throw new ModelError(
             errorCode(status),
             blockedMessage ?? errorMessage ?? "The custom call failed",
-            usageOf(usage),
+            usageOf(usage, { allowReportedCost: false }),
           );
         }
       }

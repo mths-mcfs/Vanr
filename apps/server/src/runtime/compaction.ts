@@ -121,9 +121,10 @@ export async function computeHistoryBudget(input: {
   const count = input.tokenCounter ?? estimateTokens;
   const windowTokens = input.contextWindow ?? contextWindowOf(input.model);
   const usable = Math.floor(windowTokens * CONTEXT_UTILIZATION);
+  const minFloor = Math.min(MIN_HISTORY_BUDGET_TOKENS, Math.max(256, Math.floor(usable * 0.25)));
   const overhead =
     (await count(input.system)) + (input.tools.length > 0 ? await count(JSON.stringify(input.tools)) : 0);
-  return Math.max(MIN_HISTORY_BUDGET_TOKENS, usable - input.maxOutputTokens - overhead);
+  return Math.max(minFloor, usable - input.maxOutputTokens - overhead);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

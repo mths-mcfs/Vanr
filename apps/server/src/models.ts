@@ -35,6 +35,18 @@ const METADATA_HOSTS = new Set(["metadata.google.internal", "metadata.goog", "me
 const AWS_IPV6_IMDS = parseIp("fd00:ec2::254");
 const MAX_CUSTOM_REDIRECTS = 5;
 const CROSS_ORIGIN_HEADERS = new Set(["accept", "content-type", "user-agent"]);
+const CONNECT_ERRORS = new Set([
+  "ConnectionRefused",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "FailedToOpenSocket",
+]);
+const isConnectError = (err: unknown): boolean =>
+  typeof err === "object" &&
+  err !== null &&
+  (("code" in err && CONNECT_ERRORS.has(String(err.code))) || ("cause" in err && isConnectError(err.cause)));
 
 function isMetadataHost(host: string): boolean {
   const bare = host
@@ -64,7 +76,7 @@ async function resolveCustomTarget(
   url: URL,
   policy: NetRules,
   resolve: Resolver = systemDnsResolver,
-): Promise<string> {
+): Promise<string[]> {
   if (isMetadataHost(url.hostname)) {
     throw new HttpError(400, "blocked_host", "Cloud metadata endpoints are not allowed", {
       field: "baseUrl",
@@ -85,8 +97,8 @@ async function resolveCustomTarget(
       });
     }
   }
-  const first = ips[0];
-  if (!first) {
+  ips = [...new Set(ips)];
+  if (!ips[0]) {
     throw new HttpError(400, "unreachable", "That host does not resolve", {
       field: "baseUrl",
       host: url.hostname,
@@ -104,12 +116,7 @@ async function resolveCustomTarget(
       host: url.hostname,
     });
   }
-  // Keep loopback hostnames (e.g. localhost) unpinned when private networks are allowed so dual-stack
-  // local servers bound on 127.0.0.1 or ::1 stay reachable; pin all other hostnames against DNS rebinding.
-  if (policy.allowPrivateNetworks && !isIP(bare) && ips.every((ip) => addressKind(ip) === "loopback")) {
-    return bare;
-  }
-  return first;
+  return ips;
 }
 
 function pinUrl(url: URL, ip: string, init: RequestInit): [string, RequestInit] {
@@ -176,10 +183,25 @@ export function guardedCustomFetch(
       const policy = getPolicy();
       const checked = parseServerUrl(url, policy.allowPrivateNetworks, policy.allowPlaintext);
       if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
-      const ip = await raceSignal(resolveCustomTarget(checked, policy, resolve), req.signal);
+      const ips = await raceSignal(resolveCustomTarget(checked, policy, resolve), req.signal);
       if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
-      const [target, sent] = pinUrl(checked, ip, { ...req, redirect: "manual" });
-      const res = await fetchFn(target, sent);
+      let res: Response | undefined;
+      for (const [i, ip] of ips.entries()) {
+        const [target, sent] = pinUrl(checked, ip, { ...req, redirect: "manual" });
+        try {
+          res = await fetchFn(target, sent);
+          break;
+        } catch (err) {
+          if (
+            req.signal?.aborted ||
+            i === ips.length - 1 ||
+            req.body instanceof ReadableStream ||
+            !isConnectError(err)
+          )
+            throw err;
+        }
+      }
+      if (!res) throw new HttpError(400, "unreachable", "That host could not be reached");
       const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
       if (!location || init.redirect === "manual") return res;
       const next = new URL(location, checked);

@@ -139,19 +139,33 @@ function advisorColumns(
   model: string,
   asked: z.infer<typeof advisor> | undefined,
   current: { advisorModel: string | null } | null,
+  supportsAdvisor = true,
 ): { advisorModel?: string | null; advisorMaxUses?: number } {
   if (asked === undefined) {
-    if (current?.advisorModel && !advisorPairOk(model, current.advisorModel)) return { advisorModel: null };
+    if (current?.advisorModel && (!supportsAdvisor || !advisorPairOk(model, current.advisorModel))) {
+      return { advisorModel: null };
+    }
     return {};
   }
   if (asked === null) return { advisorModel: null };
-  if (!advisorPairOk(model, asked.model))
+  if (!supportsAdvisor || !advisorPairOk(model, asked.model))
     throw new HttpError(400, "agent.advisor_pair", "This model can't use that advisor", {
       field: "advisor",
       model,
       advisor: asked.model,
     });
   return { advisorModel: asked.model, advisorMaxUses: asked.maxUses };
+}
+
+async function supportsAdvisorFor(
+  tx: Db,
+  payer: Pick<AgentRow, "workspaceId" | "credentialId">,
+  target: AnsweringTarget,
+) {
+  if (target.kind === "native") return target.provider === "anthropic";
+  if (target.kind !== "any") return false;
+  const cred = await credentialOf(tx, payer);
+  return !(cred && !cred.revokedAt && cred.provider === "custom");
 }
 
 type KeysHeld = { tx: Db; testModel: TestModelCheck };
@@ -488,9 +502,11 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (!q.workspaceId) {
       // Another provider's models only show to whoever sets agents up in a workspace with its key.
       const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
+      const models = nativeModelsFor(providers, at);
+      const rawDefault = await defaultModelOf(db, user.id);
       return c.json({
-        models: nativeModelsFor(providers, at),
-        defaultModel: await defaultModelOf(db, user.id),
+        models,
+        defaultModel: models.some((m) => m.id === rawDefault) ? rawDefault : "",
       });
     }
     const [membership] = await db
@@ -535,20 +551,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       .from(credentials)
       .where(and(eq(credentials.workspaceId, q.workspaceId), isNull(credentials.revokedAt)))
       .orderBy(asc(credentials.createdAt));
-    const providers = new Set<string>(["anthropic"]);
-    for (const cred of active) {
-      if (cred.provider !== "custom") providers.add(cred.provider);
-    }
-    const models = nativeModelsFor(providers, at);
-    const seen = new Set(models.map((m) => m.id));
-    for (const cred of active) {
-      if (cred.provider !== "custom") continue;
-      for (const spec of cred.extra.customModels ?? []) {
-        if (seen.has(spec.id)) continue;
-        seen.add(spec.id);
-        models.push(toCustomModelItem(spec));
-      }
-    }
     const [ws] = await db
       .select({ primaryCredentialId: workspaces.primaryCredentialId })
       .from(workspaces)
@@ -556,6 +558,28 @@ export function registerAgents(app: Hono<AppEnv>) {
     const primary = ws?.primaryCredentialId
       ? active.find((cred) => cred.id === ws.primaryCredentialId)
       : undefined;
+    const providers = new Set<string>(["anthropic"]);
+    for (const cred of active) {
+      if (cred.provider !== "custom") providers.add(cred.provider);
+    }
+    const models: Model[] = [];
+    const seen = new Set<string>();
+    const addCustom = (cred: typeof credentials.$inferSelect) => {
+      for (const spec of cred.extra.customModels ?? []) {
+        if (seen.has(spec.id)) continue;
+        seen.add(spec.id);
+        models.push(toCustomModelItem(spec));
+      }
+    };
+    if (primary?.provider === "custom") addCustom(primary);
+    for (const item of nativeModelsFor(providers, at)) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      models.push(item);
+    }
+    for (const cred of active) {
+      if (cred.provider === "custom" && cred.id !== primary?.id) addCustom(cred);
+    }
     const defaultModel = !primary
       ? DEFAULT_MODEL
       : primary.provider === "custom"
@@ -615,7 +639,12 @@ export function registerAgents(app: Hono<AppEnv>) {
         const target = await allowedTarget(c.get("deps"), payer, held);
         const model = input.model ?? defaultModelForTarget(target);
         await requireModelRuns(c.get("deps"), payer, model, held);
-        const advised = advisorColumns(model, input.advisor, null);
+        const advised = advisorColumns(
+          model,
+          input.advisor,
+          null,
+          await supportsAdvisorFor(tx, payer, target),
+        );
         const [created] = await tx
           .insert(agents)
           .values({
@@ -742,15 +771,20 @@ export function registerAgents(app: Hono<AppEnv>) {
     ]);
     const model = input.model ?? row.model;
     const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
-    const advised = advisorColumns(model, input.advisor, row);
     const binds =
       input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
     // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
     const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
       const { tx } = held;
       await requireCredential(tx, me.workspaceId, input.credentialId);
-      if (model !== row.model || credentialId !== row.credentialId)
-        await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model, held);
+      const payer = { workspaceId: me.workspaceId, credentialId };
+      let advised: ReturnType<typeof advisorColumns> = {};
+      if (binds) {
+        const target = await allowedTarget(deps, payer, held);
+        if (model !== row.model || credentialId !== row.credentialId)
+          await requireModelRuns(deps, payer, model, held);
+        advised = advisorColumns(model, input.advisor, row, await supportsAdvisorFor(tx, payer, target));
+      }
       // Instructions only change through the versioned writer (author, reason, undo).
       if (input.instructions !== undefined)
         await writeInstructions(tx, now(), {
@@ -958,7 +992,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       !remote &&
       (input.harness !== row.harnessKind || (input.model !== undefined && input.model !== row.model));
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
-    const write = async (tx: Db, apiModel?: string) => {
+    const write = async (tx: Db, apiModel?: string, supportsAdvisor = true) => {
       const [saved] = await tx
         .update(agents)
         .set(
@@ -975,8 +1009,8 @@ export function registerAgents(app: Hono<AppEnv>) {
                     : {}),
                 ...(apiModel !== undefined ? { model: apiModel } : {}),
                 ...fallback,
-                // As in PATCH: a new model turns off an advisor that no longer holds for it.
-                ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row)),
+                // As in PATCH: a new model or non-Anthropic credential turns off an advisor that no longer holds.
+                ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row, supportsAdvisor)),
                 updatedAt: now(),
               }
             : { ...fallback, updatedAt: now() },
@@ -992,13 +1026,14 @@ export function registerAgents(app: Hono<AppEnv>) {
     const updated = !toApi
       ? await write(db)
       : await withKeysHeld(deps, me.workspaceId, async (held) => {
+          const target = await allowedTarget(deps, row, held);
+          const supportsAdvisor = await supportsAdvisorFor(held.tx, row, target);
           if (input.model !== undefined) {
             await requireModelRuns(deps, row, input.model, held);
-            return write(held.tx, input.model);
+            return write(held.tx, input.model, supportsAdvisor);
           }
-          const target = await allowedTarget(deps, row, held);
           const kept = modelRunsOnTarget(target, row.model) ? row.model : defaultModelForTarget(target);
-          return write(held.tx, kept);
+          return write(held.tx, kept, supportsAdvisor);
         });
     return c.json(await harnessView(deps, updated, me.userId));
   });
