@@ -39,7 +39,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -301,12 +301,34 @@ export function IssueDetail({
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(issue.description);
 
+  const permissionsChecking =
+    (projectId !== null && currentProjectQuery.isFetching) ||
+    (projectId !== null && currentProject?.visibility === "private" && !isAdmin && privateMembers.isFetching);
+  const canEditLive = canEdit && !permissionsChecking;
+
   useEffect(() => {
     if (!canEdit) {
       setEditingTitle(false);
       setEditingDesc(false);
     }
   }, [canEdit]);
+
+  // S1: close Save as template dialog if source edit permission is lost, errored, or source changes.
+  useEffect(() => {
+    if (!savingTemplate) return;
+    if (permissionsError !== null || (!permissionsChecking && !canEdit)) {
+      setSavingTemplate(false);
+    }
+  }, [canEdit, permissionsChecking, permissionsError, savingTemplate]);
+
+  const prevTemplateSourceRef = useRef(`${issue.id}:${projectId ?? ""}`);
+  useEffect(() => {
+    const key = `${issue.id}:${projectId ?? ""}`;
+    if (prevTemplateSourceRef.current !== key) {
+      prevTemplateSourceRef.current = key;
+      setSavingTemplate(false);
+    }
+  }, [issue.id, projectId]);
 
   const refreshes = (args: { body: IssuePatch }, updated: Issue) => {
     const targetProjectId =
@@ -547,9 +569,11 @@ export function IssueDetail({
                         {archived ? t("issue.restore") : t("issue.archive")}
                       </MenuItem>
                     )}
-                    <MenuItem icon={<LayoutTemplate size={14} />} onSelect={() => setSavingTemplate(true)}>
-                      {t("templates.saveTask")}
-                    </MenuItem>
+                    {canEditLive && (
+                      <MenuItem icon={<LayoutTemplate size={14} />} onSelect={() => setSavingTemplate(true)}>
+                        {t("templates.saveTask")}
+                      </MenuItem>
+                    )}
                     <MenuItem icon={<Settings2 size={14} />} onSelect={() => setManaging(true)}>
                       {t("fields.manage")}
                     </MenuItem>
@@ -788,8 +812,8 @@ export function IssueDetail({
               kind: "save-task",
               issue,
               project: currentProject,
-              canEditProject: canEdit,
             }}
+            canEditSource={canEditLive}
             onClose={() => setSavingTemplate(false)}
           />
         )}

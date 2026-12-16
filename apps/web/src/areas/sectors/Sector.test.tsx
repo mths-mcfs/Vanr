@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 
@@ -635,6 +635,28 @@ describe("a sector's projects", () => {
 
     await renderApp({ path: `${LIST}/sec_wholesale`, signedInAs: "usr_ana", server });
     expect(await screen.findByText("No projects linked to this sector yet.")).toBeDefined();
+    expect(within(screen.getByRole("main")).queryByRole("button", { name: "New project" }) === null).toBe(
+      true,
+    );
+  });
+
+  test("S8: closes the open New project dialog if the sector is archived mid-session", async () => {
+    const { server, sectors } = setup();
+    const app = await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+
+    const projects = await group("Projects");
+    await app.user.click(projects.getByRole("button", { name: "New project" }));
+    await screen.findByRole("dialog", { name: "New project" });
+
+    // Archive the sector while the New project dialog is open.
+    const print = sectors.sectors[0];
+    if (print === undefined) throw new Error("Expected Print sector");
+    print.archivedAt = "2026-11-15T12:00:00.000Z";
+    await act(async () => {
+      server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    });
+
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
     expect(within(screen.getByRole("main")).queryByRole("button", { name: "New project" }) === null).toBe(
       true,
     );

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type App, chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 
 const HOME = "/workspace/workspace_birchwood";
@@ -242,6 +242,121 @@ describe("My Work (/my-work)", () => {
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("list", { name: /Overdue/ })).toBeDefined();
   });
+
+  test("S5: disables inline writes for private project viewers while keeping read-only TaskPeek, prioritizes refresh errors, and revalidates on 403", async () => {
+    const server = newServer();
+    seedMyWorkIssues(server, "usr_iris");
+    const privIssue = server.work.issues.find((each) => each.id === "iss_mw_overdue");
+    if (privIssue === undefined) throw new Error("Expected seeded overdue issue");
+    privIssue.projectId = "prj_roadmap";
+    privIssue.columnId = "col_prj_roadmap_todo";
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "viewer",
+      createdAt: AT,
+    });
+
+    const app = await renderApp({ path: MY_WORK, signedInAs: "usr_iris", server });
+    const overdue = await screen.findByRole("list", { name: /Overdue/ });
+    expect(within(overdue).getByText("Pay press invoice")).toBeDefined();
+
+    // Viewer cannot complete, edit due date, or edit priority on the private project task.
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Complete #41 Pay press invoice" }).hasAttribute("disabled"),
+      ).toBe(true);
+      expect(screen.getByLabelText("Due date for #41 Pay press invoice").hasAttribute("disabled")).toBe(true);
+      expect(
+        screen.getByRole("combobox", { name: "Priority for #41 Pay press invoice" }).hasAttribute("disabled"),
+      ).toBe(true);
+    });
+
+    // Clicking still opens shared TaskPeek in read-only mode.
+    await app.user.click(screen.getByRole("button", { name: "Open #41 Pay press invoice" }));
+    const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
+    expect(await within(peek).findByRole("heading", { level: 2, name: "Pay press invoice" })).toBeDefined();
+    await app.user.click(within(peek).getByRole("button", { name: "Close" }));
+
+    // Upgrade to editor so controls enable, then silently downgrade on server so write fails with 403.
+    const membership = server.work.projectMembers.find(
+      (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+    );
+    if (membership !== undefined) membership.role = "editor";
+    await act(async () => {
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Complete #41 Pay press invoice" }).hasAttribute("disabled"),
+      ).toBe(false);
+    });
+
+    if (membership !== undefined) membership.role = "viewer";
+    const memberCallsBefore = server.calls.filter((call) => call.method === "listProjectMembers").length;
+    await app.user.click(screen.getByRole("button", { name: "Complete #41 Pay press invoice" }));
+
+    // After 403, MyWork invalidates permissions & rows and disables controls again.
+    await waitFor(() => {
+      expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBeGreaterThan(
+        memberCallsBefore,
+      );
+      expect(
+        screen.getByRole("button", { name: "Complete #41 Pay press invoice" }).hasAttribute("disabled"),
+      ).toBe(true);
+    });
+
+    // A refresh error (e.g. 403/500) must take precedence over stale cached rows.
+    server.force("getMyWork", { kind: "error", status: 403, code: "forbidden" }, 4);
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getMyWork"),
+      });
+    });
+    expect(await screen.findByText("Your work could not be loaded")).toBeDefined();
+    expect(screen.queryByText("Pay press invoice") === null).toBe(true);
+  });
+
+  test("S7: advances local today and refetches buckets when focus resumes after midnight", async () => {
+    const server = newServer();
+    seedMyWorkIssues(server);
+    const tomorrow = isoOffset(1);
+    const RealDate = Date;
+
+    await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: /Today/ });
+
+    // Simulate clock advancing across local midnight to tomorrow, then resuming tab focus.
+    const tomorrowNoon = new RealDate(`${tomorrow}T12:00:00`);
+    class ShiftedDate extends RealDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) super(tomorrowNoon.getTime());
+        else super(...(args as [number]));
+      }
+      static override now() {
+        return tomorrowNoon.getTime();
+      }
+    }
+    globalThis.Date = ShiftedDate as unknown as DateConstructor;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(
+          server.calls.some((call) => call.method === "getMyWork" && call.params.today === tomorrow),
+        ).toBe(true);
+      });
+      // Task #42 (due yesterday relative to tomorrow) moves from Today into Overdue.
+      await waitFor(() => {
+        const overdue = screen.getByRole("list", { name: /Overdue/ });
+        expect(within(overdue).getByText("Proof cover bleed")).toBeDefined();
+      });
+    } finally {
+      globalThis.Date = RealDate;
+    }
+  });
 });
 
 describe("TemplatesDialog flows and D7 permissions", () => {
@@ -444,7 +559,7 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     expect(within(memberGallery).queryByRole("button", { name: "Edit Bug triage" }) === null).toBe(true);
     memberApp.unmount();
 
-    // Private project viewer Iris: cannot see "New task from template" and cannot save with project scope.
+    // Private project viewer Iris: cannot see "New task from template" or "Save project as template".
     server.work.projectMembers.push({
       workspaceId: "workspace_birchwood",
       projectId: "prj_roadmap",
@@ -460,6 +575,7 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
     await viewerApp.user.click(screen.getByRole("button", { name: "Templates" }));
     expect(screen.queryByRole("menuitem", { name: "New task from template" }) === null).toBe(true);
+    expect(screen.queryByRole("menuitem", { name: "Save project as template" }) === null).toBe(true);
     viewerApp.unmount();
 
     // Workspace admin Ana: can rename (updateWorkTemplate) and delete (deleteWorkTemplate) templates.
@@ -486,5 +602,283 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await adminApp.user.click(within(adminGallery).getByRole("button", { name: "Delete Bug triage" }));
     await waitFor(() => expect(within(adminGallery).queryByText("Bug triage") === null).toBe(true));
     expect(server.work.workTemplates.some((tpl) => tpl.id === "wtpl_bug_triage")).toBe(false);
+  });
+
+  test("S1: blocks private viewer from saving tasks as template and closes save dialog on mid-dialog role downgrade without widening scope", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected issue #1");
+    issue.projectId = "prj_roadmap";
+    issue.columnId = "col_prj_roadmap_todo";
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "viewer",
+      createdAt: AT,
+    });
+
+    // Viewer on private project issue does not see "Save as template".
+    const viewerIssue = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await viewerIssue.user.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.queryByRole("menuitem", { name: "Save as template" }) === null).toBe(true);
+    viewerIssue.unmount();
+
+    // Editor opens "Save project as template" with project scope, then is downgraded to viewer mid-dialog.
+    const membership = server.work.projectMembers.find(
+      (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+    );
+    if (membership !== undefined) membership.role = "editor";
+    const editorApp = await renderApp({
+      path: `${HOME}/projects/prj_roadmap`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    await openTemplatesMenu(editorApp, "Save project as template");
+    const saveDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    await chooseOption(
+      editorApp,
+      within(saveDialog).getByRole("combobox", { name: "Scope" }),
+      "This project",
+    );
+
+    // Downgrade to viewer while dialog is open -> dialog closes automatically, zero templates created.
+    const countBefore = server.work.workTemplates.length;
+    if (membership !== undefined) membership.role = "viewer";
+    await act(async () => {
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    expect(server.work.workTemplates.length).toBe(countBefore);
+  });
+
+  test("S2: live D7 permissions close open inline editors on manager->editor downgrade and close dialog on manager->viewer", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "manager",
+      createdAt: AT,
+    });
+    server.work.workTemplates.push({
+      id: "wtpl_roadmap_task",
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      kind: "task",
+      name: "Roadmap review",
+      description: "Private project template",
+      payload: { task: { title: "Review Q4 goals" } },
+      createdBy: "usr_iris",
+      createdAt: AT,
+      updatedAt: AT,
+    });
+
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_roadmap`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    await openTemplatesMenu(app, "New task from template");
+    const gallery = await screen.findByRole("dialog", { name: "Task templates" });
+
+    // Open inline edit form while Iris is manager.
+    await app.user.click(await within(gallery).findByRole("button", { name: "Edit Roadmap review" }));
+    expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
+
+    // Downgrade manager -> editor while dialog is open: inline edit closes and D7 buttons disappear.
+    const membership = server.work.projectMembers.find(
+      (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
+    );
+    if (membership !== undefined) membership.role = "editor";
+    await act(async () => {
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => {
+      expect(within(gallery).queryByRole("textbox", { name: "Template name" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Edit Roadmap review" }) === null).toBe(true);
+      expect(within(gallery).queryByRole("button", { name: "Delete Roadmap review" }) === null).toBe(true);
+    });
+
+    // Downgrade editor -> viewer: apply-task dialog closes automatically.
+    if (membership !== undefined) membership.role = "viewer";
+    await act(async () => {
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+  });
+
+  test("S3: round-trips project task checklists on save->apply and blocks single-task save on checklist load error with Retry", async () => {
+    const server = newServer();
+    const issue = server.work.issues.find((each) => each.number === 1);
+    if (issue === undefined) throw new Error("Expected issue #1");
+    issue.projectId = "prj_catalogue";
+    issue.columnId = "col_prj_catalogue_todo";
+    server.work.checklists.push({
+      id: "ichk_proj_1",
+      workspaceId: "workspace_birchwood",
+      issueId: issue.id,
+      title: "Launch gate",
+      position: 0,
+      items: [
+        {
+          id: "ichki_proj_1",
+          checklistId: "ichk_proj_1",
+          title: "Approve final proof",
+          done: false,
+          assigneeId: null,
+          dueDate: null,
+          position: 0,
+          createdAt: AT,
+          updatedAt: AT,
+        },
+      ],
+      createdAt: AT,
+      updatedAt: AT,
+    });
+
+    // Part A: save project as template and apply it -> checklist survives round-trip.
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(app, "Save project as template");
+    const saveDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    const nameInput = within(saveDialog).getByRole("textbox", { name: /Template name/ });
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Catalogue with checklists");
+    await waitFor(() =>
+      expect(within(saveDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+    await app.user.click(within(saveDialog).getByRole("button", { name: "Save template" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+
+    const savedTpl = server.work.workTemplates.find((tpl) => tpl.name === "Catalogue with checklists");
+    expect(savedTpl?.payload.tasks?.[0]?.checklists).toEqual([
+      { title: "Launch gate", items: ["Approve final proof"] },
+    ]);
+
+    // Apply the saved project template and confirm the new project's task gets the checklist!
+    await openTemplatesMenu(app, "New project from template");
+    const gallery = await screen.findByRole("dialog", { name: "Project templates" });
+    const card = (await within(gallery).findByText("Catalogue with checklists")).closest("li");
+    if (card === null) throw new Error("Expected template card");
+    await app.user.click(within(card).getByRole("button", { name: "Use" }));
+    const applyDialog = await screen.findByRole("dialog", { name: "Catalogue with checklists" });
+    await app.user.click(within(applyDialog).getByRole("button", { name: "Create project from template" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+
+    const createdProj = server.work.projects.find((p) => p.name === "Catalogue with checklists");
+    const createdTask = server.work.issues.find(
+      (i) => i.projectId === createdProj?.id && i.title === "Reprint the spring catalogue",
+    );
+    expect(createdTask).toBeDefined();
+    const createdChecklist = server.work.checklists.find((cl) => cl.issueId === createdTask?.id);
+    expect(createdChecklist?.title).toBe("Launch gate");
+    expect(createdChecklist?.items.map((item) => item.title)).toEqual(["Approve final proof"]);
+    app.unmount();
+
+    // Part B: single-task save blocks on checklist fetch error and recovers on Retry.
+    server.force("listIssueChecklists", { kind: "error", status: 500, code: "internal" }, 8);
+    const issueApp = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+    await issueApp.user.click(screen.getByRole("button", { name: "More" }));
+    await issueApp.user.click(await screen.findByRole("menuitem", { name: "Save as template" }));
+
+    const taskDialog = await screen.findByRole("dialog", { name: "Save as template" });
+    expect(await within(taskDialog).findByText("The checklists could not be loaded")).toBeDefined();
+    expect(within(taskDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+
+    server.unforce("listIssueChecklists");
+    await issueApp.user.click(within(taskDialog).getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(within(taskDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+    const tplName = within(taskDialog).getByRole("textbox", { name: /Template name/ });
+    await issueApp.user.clear(tplName);
+    await issueApp.user.type(tplName, "Recovered task template");
+    await issueApp.user.click(within(taskDialog).getByRole("button", { name: "Save template" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+
+    const recovered = server.work.workTemplates.find((tpl) => tpl.name === "Recovered task template");
+    expect(recovered?.payload.task?.checklists).toEqual([
+      { title: "Launch gate", items: ["Approve final proof"] },
+    ]);
+  });
+
+  test("S4 & S6: fetches full project tasks ignoring ?q= filter, blocks saving over 50 tasks, and rejects duplicate normalized status names", async () => {
+    const server = newServer();
+    const base = server.work.issues[0];
+    if (base === undefined) throw new Error("Expected base issue");
+    base.projectId = "prj_catalogue";
+    base.columnId = "col_prj_catalogue_todo";
+
+    // Open ProjectShell with an unmatched ?q= filter -> Save project as template must still find task #1.
+    const app = await renderApp({
+      path: `${HOME}/projects/prj_catalogue?q=nomatchxyz`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(app, "Save project as template");
+    const dialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    expect(await within(dialog).findByText("Include current tasks (1)")).toBeDefined();
+
+    // S6: duplicate normalized status name ("  to do  " matching "To do") disables Save template.
+    const doneStatusInput = within(dialog).getByRole("textbox", { name: "Template status 4" });
+    await app.user.clear(doneStatusInput);
+    await app.user.type(doneStatusInput, "  to do  ");
+    expect(
+      within(dialog).getByText(
+        "Status names must be unique (ignoring uppercase/lowercase) so tasks map back to the right stage.",
+      ),
+    ).toBeDefined();
+    expect(doneStatusInput.getAttribute("aria-invalid")).toBe("true");
+    expect(within(dialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(true);
+    app.unmount();
+
+    // S4: > 50 root tasks blocks saving while "Include current tasks" is checked (no silent drop).
+    for (let idx = 0; idx < 51; idx += 1) {
+      server.work.issues.push({
+        ...base,
+        id: `iss_overflow_${idx}`,
+        number: 500 + idx,
+        title: `Overflow task ${idx}`,
+        projectId: "prj_catalogue",
+        columnId: "col_prj_catalogue_todo",
+        parent: null,
+        subIssues: [],
+        archivedAt: null,
+      });
+    }
+    const overflowApp = await renderApp({
+      path: `${HOME}/projects/prj_catalogue`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+    await openTemplatesMenu(overflowApp, "Save project as template");
+    const overflowDialog = await screen.findByRole("dialog", { name: "Save project as template" });
+    expect(await within(overflowDialog).findByText(/exceeds the template limit/)).toBeDefined();
+    expect(
+      within(overflowDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    // Unchecking "Include current tasks" allows saving only the project structure.
+    await overflowApp.user.click(
+      within(overflowDialog).getByRole("checkbox", { name: /Include current tasks/ }),
+    );
+    await waitFor(() =>
+      expect(
+        within(overflowDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
   });
 });

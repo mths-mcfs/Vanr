@@ -1,10 +1,11 @@
 // The sector's projects, mounted as a Group beside ProcessesGroup (no tablist/tab inside <main>).
 // Lists visible projects linked to this sector with color dot, name, visibility badge, and open task
-// count; offers a New project action pre-bound to this sector (inheriting D1 sector visibility).
+// count; offers a New project action pre-bound to this sector (inheriting D1 sector visibility) and
+// closes/resets the dialog if the sector is archived or creation access is lost (S8).
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Group, GroupActions, Row } from "@vanr/ui";
 import { Lock, Plus } from "lucide-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { SectorTabProps } from "./access.ts";
@@ -23,7 +24,12 @@ export function ProjectsGroup({ workspaceId, sector, access }: SectorTabProps) {
   const [creating, setCreating] = useState(false);
   const newProjectTrigger = useRef<HTMLButtonElement>(null);
   const label = t("projects.title");
-  const canCreate = !isArchived(sector) && access.known && access.member;
+  const canCreate = !isArchived(sector) && access.known && access.member && access.error === null;
+
+  // S8: close/reset the New project dialog immediately if the sector is archived or creation access drops.
+  useEffect(() => {
+    if (creating && !canCreate) setCreating(false);
+  }, [canCreate, creating]);
 
   return (
     <>
@@ -77,7 +83,7 @@ export function ProjectsGroup({ workspaceId, sector, access }: SectorTabProps) {
           );
         }}
       </TabState>
-      {creating && (
+      {creating && canCreate && (
         <Suspense fallback={null}>
           <LazyNewProjectDialog
             workspaceId={workspaceId}

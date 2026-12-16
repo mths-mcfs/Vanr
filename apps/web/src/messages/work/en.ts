@@ -1437,4 +1437,15 @@ export default {
   "templates.statusesPreview": "Statuses included",
   "templates.taskPreview": "Task structure",
   "templates.statusNameOf": "Template status {index}",
+  "templates.duplicateStatusError":
+    "Status names must be unique (ignoring uppercase/lowercase) so tasks map back to the right stage.",
+  "templates.limits.tasksExceeded":
+    "This project has {roots} root tasks and {total} total tasks including subtasks, which exceeds the template limit ({maxRoots} root tasks and {maxTotal} total). Uncheck including tasks to save only the project structure.",
+  "templates.limits.subtasksExceeded":
+    "At least one task has more than {maxSubtasks} subtasks, which exceeds the template limit. Uncheck including tasks to save only the project structure.",
+  "templates.limits.checklistsExceeded":
+    "The included checklists exceed the template limit ({maxChecklists} checklists per task, {maxItems} items per checklist, {maxTotalItems} items total).",
+  "templates.limits.taskExceeded":
+    "This task exceeds the template limit ({maxSubtasks} subtasks, {maxChecklists} checklists, {maxItems} items per checklist, {maxTotalItems} checklist items total).",
+  "templates.field.includeTasksSummary": "{roots} tasks, {subtasks} subtasks, {checklists} checklists",
 } as const satisfies Catalog;

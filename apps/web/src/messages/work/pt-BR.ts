@@ -1445,4 +1445,15 @@ export default {
   "templates.statusesPreview": "Status incluídos",
   "templates.taskPreview": "Estrutura da tarefa",
   "templates.statusNameOf": "Status do template {index}",
+  "templates.duplicateStatusError":
+    "Os nomes dos status precisam ser únicos (sem diferenciar maiúsculas e minúsculas) para as tarefas voltarem ao estágio certo.",
+  "templates.limits.tasksExceeded":
+    "Este projeto tem {roots} tarefas principais e {total} tarefas no total com subtarefas, acima do limite do template ({maxRoots} tarefas principais e {maxTotal} no total). Desmarque a inclusão de tarefas para salvar apenas a estrutura do projeto.",
+  "templates.limits.subtasksExceeded":
+    "Pelo menos uma tarefa tem mais de {maxSubtasks} subtarefas, acima do limite do template. Desmarque a inclusão de tarefas para salvar apenas a estrutura do projeto.",
+  "templates.limits.checklistsExceeded":
+    "Os checklists incluídos passam do limite do template ({maxChecklists} checklists por tarefa, {maxItems} itens por checklist, {maxTotalItems} itens no total).",
+  "templates.limits.taskExceeded":
+    "Esta tarefa passa do limite do template ({maxSubtasks} subtarefas, {maxChecklists} checklists, {maxItems} itens por checklist, {maxTotalItems} itens de checklist no total).",
+  "templates.field.includeTasksSummary": "{roots} tarefas, {subtasks} subtarefas, {checklists} checklists",
 } satisfies TranslationOf<typeof en>;
