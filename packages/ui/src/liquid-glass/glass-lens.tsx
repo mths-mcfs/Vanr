@@ -658,7 +658,8 @@ export function GlassLens({ value, orientation, disabled = false }: GlassLensPro
       // Let go where it appeared: the click that follows chooses the option. A press that is
       // cancelled, or one no click follows, chooses nothing.
       if (apart) {
-        if (e.type === "pointercancel") leave();
+        if (!("glassMoving" in root.dataset)) stop();
+        else if (e.type === "pointercancel") leave();
         else graceTimer = window.setTimeout(leave, GRACE);
       }
       dragX = dragY = null;

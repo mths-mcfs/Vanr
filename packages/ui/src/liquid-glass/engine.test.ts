@@ -2169,6 +2169,25 @@ describe("non-blocking KHR_parallel_shader_compile boot", () => {
       expect(hA.mixShares.length).toBe(1);
       expect(hA.mixShares[0]!).toBeGreaterThan(0);
       expect(hA.mixShares[0]!).toBeLessThan(0.05);
+
+      // S5: recapture at +400 ms into the 600 ms fade while GLANCE_DIFF is still compiling must NOT reset a.since to 0.
+      hA.texSubImageUnits.length = 0;
+      hA.mixShares.length = 0;
+      v.dirty = true;
+      hA.engine.wake();
+      hA.stepFrame(400);
+      expect(hA.texSubImageUnits).not.toContain(2);
+      expect(hA.texSubImageUnits).toContain(5);
+      expect(hA.mixShares.length).toBe(1);
+      expect(hA.mixShares[0]!).toBeGreaterThan(0.7);
+      expect(hA.mixShares[0]!).toBeLessThan(1);
+
+      // +200 ms later (616 ms total since fade start): fade settles on its original 600 ms deadline (0 further mix draws, idles).
+      hA.setCompletion(true, "glanceDiff");
+      hA.mixShares.length = 0;
+      hA.stepFrame(200);
+      expect(hA.mixShares).toEqual([]);
+      expect(hA.pendingRafCount).toBe(0);
     } finally {
       hA.cleanup();
     }

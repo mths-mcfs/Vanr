@@ -180,11 +180,17 @@ describe("GlassLens S3 highlight fade deferred until drawn()", () => {
     expect(animateCalls).toBe(0);
     expect("glassMoving" in group.dataset).toBe(false);
 
-    // 2. Release BEFORE drawn() fires -> grace expires -> leave() resets cleanly without stale fade when drawn() later fires.
+    // 2. Release BEFORE drawn() fires -> even if drawn() arrives 10 ms later (inside the 80 ms GRACE window),
+    //    highlight must stay strictly at opacity 1 with no data-glass-moving flash.
     window.dispatchEvent(
       new PointerEvent("pointerup", { bubbles: true, button: 0, pointerId: 1, clientX: 150, clientY: 20 }),
     );
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 10));
+    registeredView!.drawn?.();
+    expect(animateCalls).toBe(0);
+    expect("glassMoving" in group.dataset).toBe(false);
+    // Still clean after GRACE (80 ms) elapses.
+    await new Promise((r) => setTimeout(r, 100));
     registeredView!.drawn?.();
     expect(animateCalls).toBe(0);
     expect("glassMoving" in group.dataset).toBe(false);

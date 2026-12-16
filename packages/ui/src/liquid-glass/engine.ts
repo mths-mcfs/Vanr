@@ -4097,13 +4097,19 @@ export function createGlassEngine(): GlassEngine | null {
           a.pendingMix = null;
           dropProbe(a);
           if (same && mx) {
-            // Only GLANCE_DIFF is still compiling: start the smooth MIX fade without a GPU probe.
-            begun = true;
-            a.since = now;
-            a.over = over;
-            a.even = !!f.live;
-            a.dx = dx;
-            a.dy = dy;
+            if (a.since > 0) {
+              // Keep an active fade on its original deadline while refreshing `next`.
+              a.dx += dx;
+              a.dy += dy;
+            } else {
+              // Only GLANCE_DIFF is still compiling: start the smooth MIX fade without a GPU probe.
+              begun = true;
+              a.since = now;
+              a.over = over;
+              a.even = !!f.live;
+              a.dx = dx;
+              a.dy = dy;
+            }
           } else if (!same) {
             a.since = 0;
           }
