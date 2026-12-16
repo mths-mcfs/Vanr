@@ -5,13 +5,6 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
-import {
-  agentChannelsSql,
-  canReadChannel,
-  channelInWorkspace,
-  isChannelMember,
-  readableChannelsSql,
-} from "./channels";
 import type { AppDeps } from "./context";
 import { type BusEvent, deliverNow, type Subscriber } from "./events/bus";
 import { HttpError, notFound } from "./http";
@@ -21,6 +14,7 @@ import { log } from "./logger";
 import { notify } from "./notifications";
 import { domainEventData, fireRoutineEvent } from "./routines";
 import { reindex } from "./search-index";
+import { issueAudience, seesIssue, visibleIssuesSql, type WorkViewer } from "./work-access";
 
 const {
   issues,
@@ -31,7 +25,6 @@ const {
   debates,
   messages,
   channels,
-  channelMemberships,
   members,
   agents,
   files,
@@ -58,13 +51,13 @@ export const toColumn = (r: ColumnRow): IssueColumn => ({
   agentId: r.agentId,
 });
 
-/** The workspace's columns in board order. A new workspace gets one column per stage (empty name = the stage's name). */
+/** The workspace's legacy columns (`project_id IS NULL`) in board order. A new workspace gets one per stage. */
 export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<ColumnRow[]> {
   const list = () =>
     db
       .select()
       .from(boardColumns)
-      .where(eq(boardColumns.workspaceId, workspaceId))
+      .where(and(eq(boardColumns.workspaceId, workspaceId), isNull(boardColumns.projectId)))
       .orderBy(asc(boardColumns.position));
   const rows = await list();
   if (rows.length > 0) return rows;
@@ -73,16 +66,35 @@ export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<Colum
     const [any] = await tx
       .select({ id: boardColumns.id })
       .from(boardColumns)
-      .where(eq(boardColumns.workspaceId, workspaceId))
+      .where(and(eq(boardColumns.workspaceId, workspaceId), isNull(boardColumns.projectId)))
       .limit(1);
     if (any) return;
-    await tx
-      .insert(boardColumns)
-      .values(
-        STAGES.map((stage, position) => ({ id: newId("col"), workspaceId, name: "", stage, position })),
-      );
+    await tx.insert(boardColumns).values(
+      STAGES.map((stage, position) => ({
+        id: newId("col"),
+        workspaceId,
+        projectId: null,
+        name: "",
+        stage,
+        position,
+      })),
+    );
   });
   return list();
+}
+
+/** Columns belonging to one board: workspace default columns when `projectId` is null, else that project's. */
+export async function columnsForBoard(
+  db: Db | Tx,
+  workspaceId: string,
+  projectId: string | null,
+): Promise<ColumnRow[]> {
+  if (!projectId) return columnsOf(db, workspaceId);
+  return db
+    .select()
+    .from(boardColumns)
+    .where(and(eq(boardColumns.workspaceId, workspaceId), eq(boardColumns.projectId, projectId)))
+    .orderBy(asc(boardColumns.position));
 }
 
 /** Renumbers the positions and keeps the columns grouped in the order of the stages. */
@@ -95,7 +107,11 @@ export async function saveColumnOrder(db: Db | Tx, ordered: ColumnRow[]): Promis
 }
 
 export function publishColumns(deps: AppDeps, workspaceId: string, rows: ColumnRow[]) {
-  deps.hub.toWorkspace(workspaceId, { type: "issue_column.list_updated", columns: rows.map(toColumn) });
+  const workspaceCols = rows.filter((r) => r.projectId === null);
+  deps.hub.toWorkspace(workspaceId, {
+    type: "issue_column.list_updated",
+    columns: workspaceCols.map(toColumn),
+  });
 }
 
 /**
@@ -110,7 +126,7 @@ const columnsIn = (tx: Tx, workspaceId: string) =>
   tx
     .select()
     .from(boardColumns)
-    .where(eq(boardColumns.workspaceId, workspaceId))
+    .where(and(eq(boardColumns.workspaceId, workspaceId), isNull(boardColumns.projectId)))
     .orderBy(asc(boardColumns.position));
 
 /** Runs a change of the columns under their lock and answers the list as it ended. */
@@ -141,7 +157,14 @@ export function addColumn(
       throw new HttpError(400, "issue.column_stage", "Put the column next to one of the same stage");
     const [col] = await tx
       .insert(boardColumns)
-      .values({ id: newId("col"), workspaceId, name: input.name, stage: input.stage, position: cols.length })
+      .values({
+        id: newId("col"),
+        workspaceId,
+        projectId: null,
+        name: input.name,
+        stage: input.stage,
+        position: cols.length,
+      })
       .returning();
     if (!col) throw new Error("column insert returned nothing");
     const sameStage = cols.filter((x) => x.stage === input.stage);
@@ -166,9 +189,27 @@ export function changeColumn(
     const col = cols.find((x) => x.id === columnId);
     if (!col) throw notFound("Column not found");
     if (input.name !== undefined)
-      await tx.update(boardColumns).set({ name: input.name }).where(eq(boardColumns.id, col.id));
+      await tx
+        .update(boardColumns)
+        .set({ name: input.name })
+        .where(
+          and(
+            eq(boardColumns.id, col.id),
+            eq(boardColumns.workspaceId, workspaceId),
+            isNull(boardColumns.projectId),
+          ),
+        );
     if (input.agentId !== undefined)
-      await tx.update(boardColumns).set({ agentId: input.agentId }).where(eq(boardColumns.id, col.id));
+      await tx
+        .update(boardColumns)
+        .set({ agentId: input.agentId })
+        .where(
+          and(
+            eq(boardColumns.id, col.id),
+            eq(boardColumns.workspaceId, workspaceId),
+            isNull(boardColumns.projectId),
+          ),
+        );
     if (input.index !== undefined) {
       const ordered = cols.filter((x) => x.id !== col.id);
       const first = cols.findIndex((x) => x.stage === col.stage);
@@ -204,11 +245,19 @@ export function deleteColumn(
         update ${issues} set "column_id" = ${target.id}, "board_position" = m.top + v.rn
         from (
           select "id", row_number() over (order by "board_position", "number" desc) as rn
-          from ${issues} where "column_id" = ${col.id}
+          from ${issues} where "workspace_id" = ${workspaceId} and "column_id" = ${col.id}
         ) as v,
-        (select coalesce(max("board_position"), -1) as top from ${issues} where "column_id" = ${target.id}) as m
+        (select coalesce(max("board_position"), -1) as top from ${issues} where "workspace_id" = ${workspaceId} and "column_id" = ${target.id}) as m
         where ${issues.id} = v."id"`);
-      await tx.delete(boardColumns).where(eq(boardColumns.id, col.id));
+      await tx
+        .delete(boardColumns)
+        .where(
+          and(
+            eq(boardColumns.id, col.id),
+            eq(boardColumns.workspaceId, workspaceId),
+            isNull(boardColumns.projectId),
+          ),
+        );
       await saveColumnOrder(
         tx,
         cols.filter((x) => x.id !== col.id),
@@ -223,43 +272,11 @@ export type IssueViewer = { workspaceId: string; userId: string; role?: Role };
 
 /**
  * Who reads issues: a person, an agent, or an agent for a person (a run), who then sees only what both see, as
- * for the wiki (`wikiViewer`). With neither, only the workspace's issues.
+ * for the wiki (`wikiViewer`). Delegated to `work-access.ts`.
  */
-export type IssueReader = { workspaceId: string; userId?: string; agentId?: string };
+export type IssueReader = WorkViewer;
 
-/**
- * The issues the reader sees: those of no channel belong to the whole workspace, and one opened in a channel
- * (an agent's issue carries the channel it was asked in) is seen by whoever reads that channel. A private channel
- * or a DM the person isn't in hides its issues, as it hides its messages; an agent reads its own channels' issues,
- * as it reads their files.
- */
-export function visibleIssuesSql(reader: IssueReader): SQL {
-  const reads: SQL[] = [];
-  if (reader.userId)
-    reads.push(
-      sql`${issues.channelId} in ${readableChannelsSql({ workspaceId: reader.workspaceId, userId: reader.userId })}`,
-    );
-  if (reader.agentId) reads.push(sql`${issues.channelId} in ${agentChannelsSql(reader.agentId)}`);
-  if (reads.length === 0) return sql`(${issues.channelId} is null)`;
-  return sql`(${issues.channelId} is null or (${sql.join(reads, sql` and `)}))`;
-}
-
-/** Whether the reader sees this issue (the same rule as `visibleIssuesSql`, for one row already read). */
-export async function seesIssue(
-  db: Db,
-  row: Pick<IssueRow, "workspaceId" | "channelId">,
-  reader: IssueReader,
-): Promise<boolean> {
-  if (row.channelId === null) return true;
-  if (row.workspaceId !== reader.workspaceId || (!reader.userId && !reader.agentId)) return false;
-  const { channelId } = row;
-  if (
-    reader.userId &&
-    !(await canReadChannel(db, { workspaceId: row.workspaceId, userId: reader.userId, channelId }))
-  )
-    return false;
-  return !reader.agentId || isChannelMember(db, channelId, { type: "agent", id: reader.agentId });
-}
+export { seesIssue, visibleIssuesSql };
 
 async function oneIssue(db: Db, where: SQL | undefined): Promise<IssueRow> {
   const [row] = await db.select().from(issues).where(where);
@@ -352,6 +369,20 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
       : []
     ).map((x) => [x.id, x]),
   );
+  // Also resolve project-scoped columns referenced by returned issues, sub-issues and blockers so their stage
+  // never falls back silently to `"todo"`.
+  const missingColIds = [
+    ...new Set(
+      [...rows, ...children, ...linked.values()].map((x) => x.columnId).filter((id) => !cols.has(id)),
+    ),
+  ];
+  if (missingColIds.length > 0) {
+    const extraCols = await db
+      .select()
+      .from(boardColumns)
+      .where(and(eq(boardColumns.workspaceId, workspaceId), inArray(boardColumns.id, missingColIds)));
+    for (const c of extraCols) cols.set(c.id, c);
+  }
   const debatesLinked = await db
     .select({
       id: debates.id,
@@ -488,27 +519,22 @@ export async function toIssue(deps: AppDeps, viewer: IssueViewer, row: IssueRow)
 
 /**
  * Tells whoever sees the issue that it changed (`issue.updated`, the id only: each one reads it again through
- * their own scoped read). An issue of no channel or of a public one goes to the workspace; one of a private
- * channel or a DM goes only to the people in it, so a member outside it, or one who left, hears nothing.
+ * their own scoped read). Only workspace-wide issues (no restricted project and no private channel/DM) go to
+ * `toWorkspace`; restricted project or channel issues go exclusively via `toUser` to their exact audience.
  */
 export async function publishIssue(deps: AppDeps, issueId: string): Promise<void> {
   const [row] = await deps.db
-    .select({ workspaceId: issues.workspaceId, channelId: issues.channelId })
+    .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
     .from(issues)
     .where(eq(issues.id, issueId));
   if (!row) return;
   const event = { type: "issue.updated", issueId };
-  const channel = row.channelId ? await channelInWorkspace(deps.db, row.workspaceId, row.channelId) : null;
-  if (!row.channelId || (channel?.kind === "channel" && channel.visibility === "public")) {
+  const audience = await issueAudience(deps.db, row);
+  if (audience === "workspace") {
     deps.hub.toWorkspace(row.workspaceId, event);
     return;
   }
-  if (!channel) return;
-  const people = await deps.db
-    .select({ userId: channelMemberships.memberId })
-    .from(channelMemberships)
-    .where(and(eq(channelMemberships.channelId, channel.id), eq(channelMemberships.memberType, "person")));
-  for (const p of people) deps.hub.toUser(row.workspaceId, p.userId, event);
+  for (const userId of audience) deps.hub.toUser(row.workspaceId, userId, event);
 }
 
 /**
@@ -681,6 +707,7 @@ const lockBoard = (tx: Tx, workspaceId: string) =>
 /** What an issue points to by id: each one has to be of the issue's workspace. */
 interface Links {
   columnId?: string;
+  columnProjectId?: string | null;
   channelId?: string | null;
   parentId?: string | null;
   assignee?: ActorRef | null;
@@ -703,7 +730,17 @@ async function checkLinks(tx: Tx, workspaceId: string, links: Links): Promise<vo
       tx
         .select({ id: boardColumns.id })
         .from(boardColumns)
-        .where(and(eq(boardColumns.id, links.columnId), eq(boardColumns.workspaceId, workspaceId))),
+        .where(
+          and(
+            eq(boardColumns.id, links.columnId),
+            eq(boardColumns.workspaceId, workspaceId),
+            links.columnProjectId === undefined
+              ? undefined
+              : links.columnProjectId === null
+                ? isNull(boardColumns.projectId)
+                : eq(boardColumns.projectId, links.columnProjectId),
+          ),
+        ),
       "Column",
     );
   if (links.channelId)
@@ -887,6 +924,7 @@ export async function createIssueTx(
     .where(eq(issues.workspaceId, input.workspaceId));
   await checkLinks(tx, input.workspaceId, {
     columnId: column.id,
+    columnProjectId: null,
     channelId: input.channelId,
     parentId: input.parentId,
     assignee: input.assignee,
@@ -1254,7 +1292,6 @@ export async function updateIssue(
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>,
 ): Promise<IssueRow> {
   const { db } = deps;
-  const cols = await columnsOf(db, row.workspaceId);
   const at = deps.now();
   const { after, fieldPatch, ...fields } = change;
   const places = change.columnId !== undefined || change.boardPosition !== undefined || after !== undefined;
@@ -1269,12 +1306,22 @@ export async function updateIssue(
     if (change.parentId) await refuseParentCycle(tx, current.workspaceId, current.id, change.parentId);
     await checkLinks(tx, current.workspaceId, {
       columnId: change.columnId,
+      columnProjectId: current.projectId,
       assignee: change.assignee,
       delegate: change.delegate,
       parentId: change.parentId,
       fileIds: change.fileIds,
     });
     const columnId = change.columnId ?? current.columnId;
+    const cols = await tx
+      .select()
+      .from(boardColumns)
+      .where(
+        and(
+          eq(boardColumns.workspaceId, current.workspaceId),
+          inArray(boardColumns.id, [...new Set([current.columnId, columnId])]),
+        ),
+      );
     const spot: Spot | undefined =
       after !== undefined
         ? { after }

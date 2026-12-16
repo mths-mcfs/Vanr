@@ -32,8 +32,9 @@ import type { AppDeps } from "./context";
 import { drainDeliveries, scheduleDeliveries } from "./notify-delivery";
 import { requestEnded, requestStates, waitingKeyOf } from "./notify-requests";
 import { parseSettings, settingsFor } from "./notify-settings";
+import { seesIssue, visibleIssuesSql } from "./work-access";
 
-const { notifications } = schema;
+const { notifications, issues } = schema;
 type Row = typeof notifications.$inferSelect;
 type Actor = { type: "person" | "agent"; id: string };
 
@@ -78,6 +79,27 @@ export function toNotification(row: Row): AppNotification {
 /** In the inbox: not done and not snoozed (or the snooze already ended). */
 const visible = (now: Date): SQL =>
   sql`${notifications.doneAt} is null and (${notifications.mutedUntil} is null or ${notifications.mutedUntil} <= ${now.toISOString()}::timestamptz)`;
+
+/** Revalidates issue-backed notices against live visibility so revoked project/channel access hides them immediately. */
+function accessibleSourceSql(workspaceId: string, userId: string): SQL {
+  const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
+  return sql`(${issueId} is null or exists (
+    select 1 from ${issues}
+    where ${issues.id} = ${issueId}
+      and ${visibleIssuesSql({ workspaceId, userId })}
+  ))`;
+}
+
+async function seesNotificationIssue(db: Db, row: Row): Promise<boolean> {
+  const issueId = typeof row.source.issueId === "string" ? row.source.issueId : null;
+  if (!issueId) return true;
+  const [issue] = await db
+    .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
+    .from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
+  if (!issue) return false;
+  return seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId });
+}
 
 export function filterSql(filter: NotificationFilter): SQL | undefined {
   switch (filter) {
@@ -125,7 +147,14 @@ export async function countsFor(
       fyi: sql<number>`(count(*) filter (where ${notifications.tab} = 'fyi' and ${notifications.readAt} is null))::int`,
     })
     .from(notifications)
-    .where(and(eq(notifications.workspaceId, workspaceId), eq(notifications.userId, userId), visible(now)));
+    .where(
+      and(
+        eq(notifications.workspaceId, workspaceId),
+        eq(notifications.userId, userId),
+        visible(now),
+        accessibleSourceSql(workspaceId, userId),
+      ),
+    );
   return {
     all: row?.all ?? 0,
     mentions: row?.mentions ?? 0,
@@ -151,7 +180,10 @@ export async function publishNotifications(deps: AppDeps, rows: Row[]) {
   const now = deps.now();
   const people = new Map<string, { workspaceId: string; userId: string }>();
   for (const row of rows) {
-    const hidden = !!row.doneAt || (!!row.mutedUntil && row.mutedUntil > now);
+    const hidden =
+      !!row.doneAt ||
+      (!!row.mutedUntil && row.mutedUntil > now) ||
+      !(await seesNotificationIssue(deps.db, row));
     deps.hub.toUser(
       row.workspaceId,
       row.userId,
@@ -455,7 +487,9 @@ async function wakeReminders(deps: AppDeps) {
     )
     .returning();
   await publishNotifications(deps, rows);
-  for (const row of rows) await scheduleDeliveries(deps, row, { reminder: true });
+  for (const row of rows) {
+    if (await seesNotificationIssue(deps.db, row)) await scheduleDeliveries(deps, row, { reminder: true });
+  }
 }
 
 const RECONCILE_PAGE = 500;
@@ -804,6 +838,7 @@ export async function listNotifications(
         eq(notifications.workspaceId, input.workspaceId),
         eq(notifications.userId, input.userId),
         visible(input.now),
+        accessibleSourceSql(input.workspaceId, input.userId),
         filterSql(input.filter),
         after,
       ),

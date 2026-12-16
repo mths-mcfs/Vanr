@@ -13,8 +13,9 @@ import { extractable } from "./drive-extract";
 import { HttpError, notFound } from "./http";
 import { confirmBlobs, discardBlob } from "./integrations/storage";
 import { reindex, unindex } from "./search-index";
+import { issueAudience, projectAccess, visibleProjectsSql } from "./work-access";
 
-const { files, fileVersions, uploadSessions } = schema;
+const { files, fileVersions, uploadSessions, projects } = schema;
 export type FileRow = typeof files.$inferSelect;
 export type FileVersionRow = typeof fileVersions.$inferSelect;
 
@@ -164,8 +165,19 @@ export function toTrashed(row: FileRow): TrashedFile {
   };
 }
 
-/** Who may see it: without a channel, the whole workspace; with one, whoever reads it (person) or is in it (agent). */
+/**
+ * Who may see a file: requires project view access (when `projectId` is set) AND channel access (when
+ * `channelId` is set). Without either, visible to the whole workspace.
+ */
 export async function canSeeFile(db: Db, row: FileRow, viewer: ActorRef): Promise<boolean> {
+  if (row.projectId) {
+    const projectViewer =
+      viewer.type === "person"
+        ? { workspaceId: row.workspaceId, userId: viewer.id }
+        : { workspaceId: row.workspaceId, agentId: viewer.id };
+    const access = await projectAccess(db, projectViewer, row.projectId);
+    if (!access?.canView) return false;
+  }
   if (!row.channelId) return true;
   if (viewer.type === "person") {
     return canReadChannel(db, { workspaceId: row.workspaceId, userId: viewer.id, channelId: row.channelId });
@@ -202,16 +214,32 @@ export async function versionOf(db: Db, row: FileRow, version?: number): Promise
   return v;
 }
 
-export function publishFile(deps: AppDeps, type: "file.created" | "file.updated", row: FileRow): void {
-  const event = { type, file: toFile(row, null) };
+async function dispatchFileEvent(
+  deps: AppDeps,
+  row: FileRow,
+  event: { type: string; [key: string]: unknown },
+): Promise<void> {
+  if (row.projectId) {
+    const audience = await issueAudience(deps.db, row);
+    if (audience !== "workspace") {
+      for (const userId of audience) deps.hub.toUser(row.workspaceId, userId, event);
+      return;
+    }
+  }
   if (row.channelId) deps.hub.toChannel(row.channelId, event);
   else deps.hub.toWorkspace(row.workspaceId, event);
 }
 
-export function publishFileDeleted(deps: AppDeps, row: FileRow): void {
-  const event = { type: "file.deleted", fileId: row.id, channelId: row.channelId };
-  if (row.channelId) deps.hub.toChannel(row.channelId, event);
-  else deps.hub.toWorkspace(row.workspaceId, event);
+export async function publishFile(
+  deps: AppDeps,
+  type: "file.created" | "file.updated",
+  row: FileRow,
+): Promise<void> {
+  await dispatchFileEvent(deps, row, { type, file: toFile(row, null) });
+}
+
+export async function publishFileDeleted(deps: AppDeps, row: FileRow): Promise<void> {
+  await dispatchFileEvent(deps, row, { type: "file.deleted", fileId: row.id, channelId: row.channelId });
 }
 
 // Each write has a key of its own (version plus a random suffix). With the key from the version alone, two
@@ -243,9 +271,9 @@ async function withBlob<T>(
   }
 }
 
-/** Visibility in SQL (before the `limit`): no channel, or a channel the viewer reads (person) or is in (agent). */
+/** Visibility in SQL (before `limit`): requires both channel access and project access when set. */
 export function visibleFilesSql(viewer: ActorRef, workspaceId: string): SQL {
-  return or(
+  const channelOk = or(
     isNull(files.channelId),
     sql`${files.channelId} in ${
       viewer.type === "person"
@@ -253,6 +281,12 @@ export function visibleFilesSql(viewer: ActorRef, workspaceId: string): SQL {
         : agentChannelsSql(viewer.id)
     }`,
   ) as SQL;
+  const projectViewer =
+    viewer.type === "person" ? { workspaceId, userId: viewer.id } : { workspaceId, agentId: viewer.id };
+  const projectOk = sql`(${files.projectId} is null or ${files.projectId} in (
+    select ${projects.id} from ${projects} where ${visibleProjectsSql(projectViewer)}
+  ))`;
+  return and(channelOk, projectOk) as SQL;
 }
 
 /**
@@ -355,6 +389,7 @@ interface NewFile {
   author: ActorRef;
   channelId?: string | null;
   threadId?: string | null;
+  projectId?: string | null;
   note?: string | null;
 }
 
@@ -386,6 +421,7 @@ export async function createFile(
           updatedBy: input.author,
           channelId: input.channelId ?? null,
           threadId: input.threadId ?? null,
+          projectId: input.projectId ?? null,
           createdAt: at,
           updatedAt: at,
         })
@@ -408,7 +444,7 @@ export async function createFile(
     }),
   );
   await reindex(deps, { kind: "file", id: result.row.id });
-  publishFile(deps, "file.created", result.row);
+  await publishFile(deps, "file.created", result.row);
   return result;
 }
 
@@ -501,7 +537,7 @@ export async function addVersion(
     }),
   );
   await reindex(deps, { kind: "file", id: result.row.id });
-  publishFile(deps, "file.updated", result.row);
+  await publishFile(deps, "file.updated", result.row);
   deps.whiteboardLive?.fileSaved(result.row, result.version.text);
   return result;
 }
@@ -529,7 +565,7 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
     return r;
   });
   if (!updated) throw notFound("File not found");
-  publishFileDeleted(deps, updated);
+  await publishFileDeleted(deps, updated);
   deps.whiteboardLive?.fileClosed(updated);
   return updated;
 }
@@ -568,7 +604,7 @@ export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow>
   });
   if (!updated) throw notFound("File not found");
   await reindex(deps, { kind: "file", id: updated.id });
-  publishFile(deps, "file.created", updated);
+  await publishFile(deps, "file.created", updated);
   return updated;
 }
 

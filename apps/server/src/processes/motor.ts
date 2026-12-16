@@ -145,6 +145,7 @@ const {
   connections,
   mailConnections,
   issues,
+  projects,
   debates,
   runners: runnerRows,
 } = schema;
@@ -3472,19 +3473,39 @@ const PAGE_SUBJECTS = new Set(["page", "wiki_page", "knowledge_page"]);
 
 /**
  * Whether a sector's run may hear this event, by the rules routines follow: content from a private channel or a DM
- * (the payload's `channelId`, an issue's or a debate's channel), a page with an access list, or a payload marked
- * private stays with the people who read it, and a sector's run reads nobody's in particular.
+ * (the payload's `channelId`, an issue's or a debate's channel), a page with an access list, a private project, or
+ * a payload marked private stays with the people who read it. A `sector` project's issue reaches only runs of that
+ * exact sector (`allowedSectorId`), never other sectors.
  */
-async function reachesSectorRuns(db: Db, event: BusEvent): Promise<boolean> {
+async function reachesSectorRuns(
+  db: Db,
+  event: BusEvent,
+): Promise<{ ok: true; allowedSectorId: string | null } | { ok: false }> {
   const p = event.payload;
-  if (p.private === true || p.visibility === "private") return false;
+  if (p.private === true || p.visibility === "private") return { ok: false };
   let channelId = typeof p.channelId === "string" ? p.channelId : null;
-  if (!channelId && event.subjectId && event.subjectKind === "issue") {
+  let projectId = typeof p.projectId === "string" ? p.projectId : null;
+  if (event.subjectId && event.subjectKind === "issue") {
     const [issue] = await db
-      .select({ channelId: issues.channelId })
+      .select({ channelId: issues.channelId, projectId: issues.projectId })
       .from(issues)
       .where(and(eq(issues.workspaceId, event.workspaceId), eq(issues.id, event.subjectId)));
-    channelId = issue?.channelId ?? null;
+    if (issue) {
+      if (!channelId) channelId = issue.channelId;
+      if (issue.projectId) projectId = issue.projectId;
+    }
+  }
+  let allowedSectorId: string | null = null;
+  if (projectId) {
+    const [project] = await db
+      .select({ visibility: projects.visibility, sectorId: projects.sectorId })
+      .from(projects)
+      .where(and(eq(projects.workspaceId, event.workspaceId), eq(projects.id, projectId)));
+    if (!project || project.visibility === "private") return { ok: false };
+    if (project.visibility === "sector") {
+      if (!project.sectorId) return { ok: false };
+      allowedSectorId = project.sectorId;
+    }
   }
   if (!channelId && event.subjectId && event.subjectKind === "debate") {
     const [debate] = await db
@@ -3493,21 +3514,22 @@ async function reachesSectorRuns(db: Db, event: BusEvent): Promise<boolean> {
       .where(and(eq(debates.workspaceId, event.workspaceId), eq(debates.id, event.subjectId)));
     channelId = debate?.channelId ?? null;
   }
-  if (channelId && !(await isPublicChannel(db, event.workspaceId, channelId))) return false;
+  if (channelId && !(await isPublicChannel(db, event.workspaceId, channelId))) return { ok: false };
   if (event.subjectId && event.subjectKind && PAGE_SUBJECTS.has(event.subjectKind)) {
     const [page] = await db
       .select({ access: knowledgePages.access })
       .from(knowledgePages)
       .where(and(eq(knowledgePages.workspaceId, event.workspaceId), eq(knowledgePages.id, event.subjectId)));
-    if (page?.access) return false;
+    if (page?.access) return { ok: false };
   }
-  return true;
+  return { ok: true, allowedSectorId };
 }
 
 /**
  * The bus subscriber that hands domain events to the runs waiting for them (`wait_event`). Only trusted events (a
  * customer's message never moves a run that didn't come from the desk), only the runs of the event's sector (or any
- * sector's, for an event with none), and only what the event's channel lets a sector read (`reachesSectorRuns`).
+ * sector's, for an event with none), and only what the event's channel and project let a sector read
+ * (`reachesSectorRuns`).
  */
 export function processEventWaits(motor: ProcessMotor, db: () => Db): Subscriber {
   return {
@@ -3515,7 +3537,7 @@ export function processEventWaits(motor: ProcessMotor, db: () => Db): Subscriber
     async handle(event) {
       if (event.untrusted) return;
       const waiting = await db()
-        .select({ id: processRuns.id })
+        .select({ id: processRuns.id, sectorId: processRuns.sectorId })
         .from(processRuns)
         .where(
           and(
@@ -3526,8 +3548,11 @@ export function processEventWaits(motor: ProcessMotor, db: () => Db): Subscriber
             sql`${processRuns.wait}->>'eventType' = ${event.type}`,
           ),
         );
-      if (waiting.length === 0 || !(await reachesSectorRuns(db(), event))) return;
-      for (const run of waiting)
+      if (waiting.length === 0) return;
+      const reach = await reachesSectorRuns(db(), event);
+      if (!reach.ok) return;
+      for (const run of waiting) {
+        if (reach.allowedSectorId && run.sectorId !== reach.allowedSectorId) continue;
         await motor.wake(run.id, "event", {
           eventId: event.id,
           eventType: event.type,
@@ -3536,6 +3561,7 @@ export function processEventWaits(motor: ProcessMotor, db: () => Db): Subscriber
           occurredAt: event.occurredAt,
           payload: event.payload,
         });
+      }
     },
   };
 }

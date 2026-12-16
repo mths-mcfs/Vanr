@@ -54,7 +54,14 @@ import {
 } from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "./agents";
-import { canReadChannel, channelInWorkspace, existingDm, openDm, readableChannelsSql } from "./channels";
+import {
+  canReadChannel,
+  channelInWorkspace,
+  existingDm,
+  isPublicChannel,
+  openDm,
+  readableChannelsSql,
+} from "./channels";
 import { claim as claimEffect } from "./claims";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { debateWorkflowId, openDebate, registerDebateWorkflow } from "./debates";
@@ -76,6 +83,7 @@ import { notify } from "./notifications";
 import { readableRuns } from "./run-access";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "./runners/plans";
 import type { RunLimits } from "./runtime/runtime";
+import { seesIssue } from "./work-access";
 
 const {
   routines,
@@ -913,6 +921,8 @@ export interface RoutineContext {
   channelId?: string;
   /** The sector the event came from: checked again when the run starts, since the creator may have left it. */
   sectorId?: string;
+  /** The project-scoped issue the event came from: revalidated when the run starts. */
+  issueId?: string;
   /**
    * The fire's structured payload (`event`, `webhook`, a test's sample), within FIRE_DATA_CHARS: what a process
    * target's `inputMapping` reads (`fireRoot`).
@@ -2556,6 +2566,16 @@ async function execute(
       "The routine now answers where the event's channel can't be read",
       "private_context",
     );
+  const issueRef = contextIssueRef(context, run);
+  if (issueRef) {
+    const issue = await issueScopeOf(db, row.workspaceId, issueRef.id);
+    if (issue ? !(await issueReachesRoutine(db, row, issue)) : issueRef.explicit)
+      return fail(
+        "routines.run.private_context",
+        "The routine now answers where the event's issue can't be read",
+        "private_context",
+      );
+  }
   // Nor a sector's event to a creator who no longer reads that sector, or to a routine moved out of it.
   if (
     context?.sectorId &&
@@ -3313,6 +3333,8 @@ export async function fireRoutineEvent(
     context: string;
     /** The channel the context comes from: a private one or a DM keeps it among the people who read it. */
     channelId?: string | null;
+    /** Issue subject ID when firing an issue event (resolved automatically for `issue.created`). */
+    issueId?: string | null;
     /** What the filters look at; without it, no author, no labels and the context as the text. */
     facts?: EventFacts;
     /** The domain event as structured data (`domainEventData`): a process target maps its input from it. */
@@ -3331,7 +3353,17 @@ export async function fireRoutineEvent(
         sql`((${routines.trigger}->>'kind' = 'event' and ${routines.trigger}->>'event' = ${input.event}) or ${routines.extraTriggers} @> ${probe}::jsonb)`,
       ),
     );
-  const rows = await keptInChannel(deps.db, candidates, input.channelId ?? null);
+  const candidateIssueId = input.issueId ?? (input.event === "issue.created" ? input.eventId : null);
+  const issueRow = candidateIssueId ? await issueScopeOf(deps.db, input.workspaceId, candidateIssueId) : null;
+  const effectiveChannelId = input.channelId ?? issueRow?.channelId ?? null;
+  let rows: RoutineRow[];
+  if (issueRow) {
+    const scoped = { ...issueRow, channelId: effectiveChannelId };
+    rows = [];
+    for (const row of candidates) if (await issueReachesRoutine(deps.db, row, scoped)) rows.push(row);
+  } else {
+    rows = await keptInChannel(deps.db, candidates, effectiveChannelId);
+  }
   const facts = input.facts ?? { author: null, labels: [], text: input.context };
   const triggered: ExecutionRow[] = [];
   for (const row of rows) {
@@ -3349,7 +3381,8 @@ export async function fireRoutineEvent(
       key: `event:${input.event}:${input.eventId}`,
       context: {
         text: input.context,
-        ...(input.channelId ? { channelId: input.channelId } : {}),
+        ...(effectiveChannelId ? { channelId: effectiveChannelId } : {}),
+        ...(issueRow?.projectId ? { issueId: issueRow.id } : {}),
         ...(row.target.kind === "process" && input.data ? { data: input.data } : {}),
       },
     });
@@ -3456,7 +3489,11 @@ export function domainEventData(event: DomainEvent): Record<string, unknown> | n
  * The fire of a domain event: the agent reads the event as context (marked as outside data when the event carries
  * outside content, flag A, with its source), and a process target maps its input from `event`.
  */
-function domainEventContext(event: DomainEvent, channelId: string | null): RoutineContext {
+function domainEventContext(
+  event: DomainEvent,
+  channelId: string | null,
+  issueId?: string | null,
+): RoutineContext {
   const data = domainEventData(event);
   const subject = event.subjectKind
     ? ` (${[event.subjectKind, event.subjectId].filter(Boolean).join(" ")})`
@@ -3466,6 +3503,7 @@ function domainEventContext(event: DomainEvent, channelId: string | null): Routi
     ...(event.untrusted ? { untrusted: event.source ?? `event ${event.type}` } : {}),
     ...(channelId ? { channelId } : {}),
     ...(event.sectorId ? { sectorId: event.sectorId } : {}),
+    ...(issueId ? { issueId } : {}),
     ...(data ? { data } : {}),
   };
 }
@@ -3476,7 +3514,8 @@ function domainEventContext(event: DomainEvent, channelId: string | null): Routi
  * (`fireRoutineEvent`), whose visibility rules know their content; every other type comes here. The fire's key is
  * the event's id, so a redelivered event (the bus delivers at least once) runs each routine once. An event a
  * routine or an agent made fires nothing (`routineMade`); a private channel's event (`eventChannel`) reaches
- * only the routines `keptInChannel` lets it; and a sector's event stays within what `eventReaches` allows.
+ * only the routines `keptInChannel` lets it; an issue's event also checks project scope (`issueReachesRoutine`);
+ * and a sector's event stays within what `eventReaches` allows.
  * `processLaunch` binds the process motor for these deps (`bindRoutineProcessLaunch`).
  */
 export async function handleDomainEventForRoutines(
@@ -3498,10 +3537,23 @@ export async function handleDomainEventForRoutines(
         sql`((${routines.trigger}->>'kind' = 'event' and ${routines.trigger}->>'event' = ${event.type}) or ${routines.extraTriggers} @> ${probe}::jsonb)`,
       ),
     );
-  const channelId = await eventChannel(deps.db, event);
-  const rows = await keptInChannel(deps.db, candidates, channelId);
+  const issueRow =
+    event.subjectKind === "issue" && event.subjectId
+      ? await issueScopeOf(deps.db, event.workspaceId, event.subjectId)
+      : null;
+  const channelId = issueRow
+    ? ((typeof event.payload.channelId === "string" ? event.payload.channelId : null) ?? issueRow.channelId)
+    : await eventChannel(deps.db, event);
+  let rows: RoutineRow[];
+  if (issueRow) {
+    const scoped = { ...issueRow, channelId };
+    rows = [];
+    for (const row of candidates) if (await issueReachesRoutine(deps.db, row, scoped)) rows.push(row);
+  } else {
+    rows = await keptInChannel(deps.db, candidates, channelId);
+  }
   const facts = domainEventFacts(event);
-  const context = domainEventContext(event, channelId);
+  const context = domainEventContext(event, channelId, issueRow?.projectId ? issueRow.id : null);
   const triggered: ExecutionRow[] = [];
   for (const row of rows) {
     if (!(await eventReaches(deps.db, row, event))) continue;
@@ -3547,6 +3599,71 @@ async function contextReaches(db: Db, row: RoutineRow, channelId: string): Promi
   const ownDm = target.kind === "dm" || target.kind === "conversation";
   if (!ownDm && !(target.kind === "channel" && target.channelId === channelId)) return false;
   return canReadChannel(db, { workspaceId: row.workspaceId, userId: row.createdBy, channelId });
+}
+
+async function issueScopeOf(db: Db, workspaceId: string, issueId: string) {
+  const [issue] = await db
+    .select({
+      id: schema.issues.id,
+      workspaceId: schema.issues.workspaceId,
+      projectId: schema.issues.projectId,
+      channelId: schema.issues.channelId,
+    })
+    .from(schema.issues)
+    .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.id, issueId)));
+  return issue ?? null;
+}
+
+function contextIssueRef(
+  context: RoutineContext | undefined,
+  run: ExecutionRow,
+): { id: string; explicit: boolean } | null {
+  if (typeof context?.issueId === "string" && context.issueId) return { id: context.issueId, explicit: true };
+  const ev = isPlainObject(context?.data) && isPlainObject(context.data.event) ? context.data.event : null;
+  if (ev && ev.subjectKind === "issue" && typeof ev.subjectId === "string" && ev.subjectId) {
+    return { id: ev.subjectId, explicit: false };
+  }
+  if (run.dedupeKey?.startsWith("event:issue.created:")) {
+    const id = run.dedupeKey.slice("event:issue.created:".length);
+    if (id) return { id, explicit: false };
+  }
+  return null;
+}
+
+/**
+ * Whether an issue event may reach this routine. Channel restrictions apply first. For an issue inside a
+ * restricted (`sector` / `private`) project, delivery is blocked unless recipient and destination stay within
+ * the issue's audience: creator's own DM (while the creator sees the issue), or a process routine of the same
+ * sector for a `sector` project with no private channel.
+ */
+async function issueReachesRoutine(
+  db: Db,
+  row: RoutineRow,
+  issue: { id: string; workspaceId: string; projectId: string | null; channelId: string | null },
+): Promise<boolean> {
+  if (issue.channelId && !(await contextReaches(db, row, issue.channelId))) return false;
+  if (!issue.projectId) return true;
+  const [project] = await db
+    .select({ visibility: schema.projects.visibility, sectorId: schema.projects.sectorId })
+    .from(schema.projects)
+    .where(and(eq(schema.projects.workspaceId, row.workspaceId), eq(schema.projects.id, issue.projectId)));
+  if (!project) return false;
+  if (project.visibility === "workspace") return true;
+  const target = storedTargetOf(row);
+  const ownDm = target.kind === "dm" || target.kind === "conversation";
+  if (ownDm) {
+    return seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.createdBy });
+  }
+  if (
+    project.visibility === "sector" &&
+    project.sectorId !== null &&
+    target.kind === "process" &&
+    row.sectorId === project.sectorId
+  ) {
+    if (issue.channelId && !(await isPublicChannel(db, row.workspaceId, issue.channelId))) return false;
+    return seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.createdBy });
+  }
+  return false;
 }
 
 /**
