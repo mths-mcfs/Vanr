@@ -471,7 +471,17 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     () => (body === undefined ? null : { kind: "static", body }),
     [body],
   );
-  const source = liveSource !== null && live.ready && live.status !== "denied" ? liveSource : staticSource;
+  const outdatedWithUnsynced =
+    live.status === "outdated" &&
+    live.ready &&
+    (live.unsynced > 0 || live.live?.provider.hasUnsyncedChanges === true);
+  const source =
+    liveSource !== null &&
+    live.ready &&
+    live.status !== "denied" &&
+    (live.status !== "outdated" || outdatedWithUnsynced)
+      ? liveSource
+      : staticSource;
 
   // Scrolls to the `?at=` heading in the editor on screen. The published text is scrolled while it is
   // there, but the live editor that replaces it starts at the top, so only the live one counts as arrived;
@@ -627,12 +637,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const createdIt = firstAuthor?.type === "person" && firstAuthor.id === userId;
   // A read the live document revoked counts at once, even before (or if never) the page reads again.
   const denied = live.status === "denied";
+  const outdated = live.status === "outdated";
   const mayDelete = !denied && (admin || (!p.locked && createdIt && !live.readOnly));
   // Offline, the live document still takes edits: they wait in it and sync on reconnect.
   // One rule for every write control: the page says this person may edit it, and the live document has
-  // not said otherwise since (a lock seen live, a revoked read). While who reads it is being saved the
-  // controls rest too, but the writes already waiting their turn still go: they are finished first.
-  const mayEdit = p.editable && live.status !== "denied" && !live.readOnly;
+  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
+  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
+  const mayEdit = p.editable && !denied && !outdated && !live.readOnly;
   const canWrite = mayEdit && !restricting;
   const canEditMeta = canWrite && (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
   const editable = canWrite && editing && source?.kind === "live";
@@ -826,20 +837,34 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     await refresh();
   };
 
+  const copyLocalDraft = async () => {
+    const markdown = editor.current?.readMarkdown();
+    if (markdown === null || markdown === undefined) return;
+    try {
+      if (navigator.clipboard?.writeText === undefined) throw new Error("clipboard_unavailable");
+      await navigator.clipboard.writeText(markdown);
+      toast.push({ tone: "success", title: t("draft.copiedLocal") });
+    } catch {
+      toast.push({ tone: "danger", title: t("draft.copyLocalFailed") });
+    }
+  };
+
   const status =
-    live.status === "denied"
-      ? { tone: "neutral" as const, text: t("draft.readOnly") }
-      : live.status === "offline"
-        ? { tone: "warning" as const, text: t("draft.offline") }
-        : live.status === "connecting"
-          ? { tone: "neutral" as const, text: t("draft.connecting") }
-          : conflict !== null
-            ? { tone: "danger" as const, text: t("draft.conflict") }
-            : live.unsynced > 0
-              ? { tone: "neutral" as const, text: t("draft.saving") }
-              : dirty
-                ? { tone: "warning" as const, text: t("draft.unpublished") }
-                : { tone: "success" as const, text: t("draft.published", { version: p.version }) };
+    live.status === "outdated"
+      ? { tone: "warning" as const, text: t("draft.outdated") }
+      : live.status === "denied"
+        ? { tone: "neutral" as const, text: t("draft.readOnly") }
+        : live.status === "offline"
+          ? { tone: "warning" as const, text: t("draft.offline") }
+          : live.status === "connecting"
+            ? { tone: "neutral" as const, text: t("draft.connecting") }
+            : conflict !== null
+              ? { tone: "danger" as const, text: t("draft.conflict") }
+              : live.unsynced > 0
+                ? { tone: "neutral" as const, text: t("draft.saving") }
+                : dirty
+                  ? { tone: "warning" as const, text: t("draft.unpublished") }
+                  : { tone: "success" as const, text: t("draft.published", { version: p.version }) };
 
   const pendingProposals = canWrite
     ? (review.notes.data?.proposals ?? []).filter((proposal) => proposal.status === "pending").length
@@ -1156,6 +1181,31 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 }
               >
                 {t("draft.conflictBody", { version: conflict })}
+              </Callout>
+            )}
+            {live.status === "outdated" && (
+              <Callout
+                tone="warning"
+                role="alert"
+                title={t("draft.outdatedTitle")}
+                actions={
+                  outdatedWithUnsynced ? (
+                    <>
+                      <Button size="sm" variant="primary" onClick={() => void copyLocalDraft()}>
+                        {t("draft.copyLocal")}
+                      </Button>
+                      <Button size="sm" variant="quiet" onClick={() => window.location.reload()}>
+                        {t("draft.reload")}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
+                      {t("draft.reload")}
+                    </Button>
+                  )
+                }
+              >
+                {outdatedWithUnsynced ? t("draft.outdatedUnsyncedBody") : t("draft.outdatedBody")}
               </Callout>
             )}
             {live.status === "denied" && (

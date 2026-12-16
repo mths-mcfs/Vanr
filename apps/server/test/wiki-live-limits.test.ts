@@ -4,6 +4,7 @@
 // one person's sockets have caps. Whoever passes one closes alone: the others on the page go on.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import { eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
@@ -79,9 +80,12 @@ const statusesOf = (received: Uint8Array[], name: string) =>
 /** Opens a socket and says whether the upgrade went through (false: rejected before it opened). */
 function opens(browser: Browser, workspaceId: string): Promise<{ opened: boolean; ws: WebSocket }> {
   const cookie = [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
-  const ws = new WebSocket(`${server.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${workspaceId}`, {
-    headers: { cookie, origin: server.url },
-  } as never);
+  const ws = new WebSocket(
+    `${server.url.replace(/^http/, "ws")}${COLLAB_PATH}?workspaceId=${workspaceId}&schemaVersion=${WIKI_EDITOR_SCHEMA_VERSION}`,
+    {
+      headers: { cookie, origin: server.url },
+    } as never,
+  );
   return new Promise((resolve) => {
     ws.addEventListener("open", () => resolve({ opened: true, ws }));
     ws.addEventListener("close", () => resolve({ opened: false, ws }));

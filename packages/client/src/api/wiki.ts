@@ -49,6 +49,18 @@ export interface PromoteWikiPageBody {
 export const wiki = {
   listWikiPages: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages", Pages),
   getWikiSearch: e("GET", "/api/v1/workspaces/:workspaceId/wiki/search", Pages).query<{ q: string }>(),
+  /** Searches active, reader-visible mention candidates (`page`, `person`, `agent`, `sector`, `base`, `row`, `issue`). */
+  searchWikiMentions: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/wiki/mentions",
+    C.WikiMentionsSearchResult,
+  ).query<T.WikiMentionsSearchQuery>(),
+  /** Resolves a batch of opaque `@(vanr:<kind>:<id>)` mentions against the current reader's ACL. */
+  resolveWikiMentions: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/mentions/resolve",
+    C.ResolveWikiMentionsResult,
+  ).body<T.ResolveWikiMentionsInput>(),
   getWikiPage: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage),
   createWikiPage: e(
     "POST",

@@ -1,0 +1,211 @@
+/*
+ * Projects: sidebar hierarchy (Spaces -> Projects) and ProjectShell layout.
+ * Tokens only, no literal colors, font faces/sizes, or animations/transitions (styles.test.ts checks this).
+ */
+@layer vanr.app {
+  /* ---------- Work sidebar: Spaces & Projects ---------- */
+
+  .work-col__spaces {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-col__space {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    width: 100%;
+    min-height: 1.75rem;
+    padding: 0 var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background: none;
+    color: var(--vr-fg-muted);
+    font-family: var(--vr-font-ui);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .work-col__space:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .work-col__space:focus-visible {
+    outline: var(--vr-ring) solid var(--vr-focus);
+    outline-offset: -2px;
+  }
+
+  .work-col__chevron {
+    flex-shrink: 0;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-col__projects {
+    padding-inline-start: var(--vr-space-3);
+  }
+
+  .work-col__project {
+    gap: var(--vr-space-2);
+  }
+
+  .work-col__lock {
+    flex-shrink: 0;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-col__count {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-col__foot {
+    padding-top: var(--vr-space-3);
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  /* ---------- ProjectShell ---------- */
+
+  .project-screen {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-5);
+  }
+
+  .project-head {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .project-head__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-2) var(--vr-space-4) var(--vr-space-3);
+    border-top: var(--vr-border) solid var(--vr-line);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .project-head__sector {
+    display: inline-flex;
+    text-decoration: none;
+  }
+
+  .project-head__badge {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    padding: 2px var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-bg-active);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-head__count {
+    margin-inline-start: auto;
+    color: var(--vr-fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .project-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .project-statuses {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .project-status {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .project-status__count {
+    color: var(--vr-fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .project-tone-dot {
+    display: inline-block;
+    flex-shrink: 0;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-fg-subtle);
+  }
+
+  .project-tone-dot[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-ink);
+  }
+
+  .project-tone-dot[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-ink);
+  }
+
+  .project-tone-dot[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-ink);
+  }
+
+  .project-tone-dot[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-ink);
+  }
+
+  .project-tone-dot[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-ink);
+  }
+
+  .project-tone-dot[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-ink);
+  }
+
+  .project-tone-dot[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-ink);
+  }
+
+  .project-tone-dot[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-ink);
+  }
+
+  .project-status-group__label {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .project-overview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-4);
+  }
+}

@@ -1,16 +1,19 @@
 // The editor on a live document shared by two people: what it shows around the text (the changes agents
 // proposed, a table's controls, a diagram) never changes the document, and never keeps the other's out.
 import { beforeAll, describe, expect, test } from "bun:test";
-import { Editor as Milkdown, parserCtx, serializerCtx } from "@milkdown/kit/core";
+import { editorViewCtx, Editor as Milkdown, parserCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
+import { TextSelection } from "@milkdown/kit/prose/state";
+import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
 import { act, render, waitFor, within } from "@testing-library/react";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";
 import { LocaleProvider } from "../../../i18n/react.tsx";
 import { memoryStore } from "../../../platform/storage.ts";
+import { anchorFor } from "../page/Annotations.tsx";
 import type { Live } from "../page/collab.ts";
-import { Editor } from "./Editor.tsx";
+import { Editor, trimPicked } from "./Editor.tsx";
 import type { Proposed } from "./proposals.ts";
 
 const BODY = `# Closing
@@ -602,5 +605,259 @@ describe("a table", () => {
     await act(async () => text.querySelector<HTMLElement>('[data-role="col-drag-handle"]')?.click());
     await act(async () => within(text).getByRole("button", { name: "Align the column right" }).click());
     expect(markdownOf(mine)).toContain("| ---: | ----- |");
+  });
+});
+
+describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki_mention)", () => {
+  test("opening a page with toggle, checklist, bold highlight, mention, table and callout emits zero Yjs updates", async () => {
+    const rich = [
+      "Intro ==**bold** highlight== and @(vanr:person:usr_1) and [link](https://example.com).",
+      "",
+      "<details><summary>Release checklist</summary>",
+      "",
+      "- [x] Verify ==important step== with @(vanr:agent:agt_1)",
+      "- [ ] Update [[Guide]]",
+      "",
+      "</details>",
+      "",
+      "| Col A | Col B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "> [!note] Callout",
+      "> Body text.",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+    const { mine } = shared(rich);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const editor = await open(mine, none(rich));
+
+    expect(written).toEqual([]);
+    expect(editor.text.querySelector("details.wiki-toggle")).not.toBeNull();
+    expect(editor.text.querySelector("summary.wiki-toggle__summary")?.textContent).toBe("Release checklist");
+    expect(editor.text.querySelector("mark.wiki-highlight")?.textContent).toBe("bold highlight");
+    expect(editor.text.querySelector('[data-mention-kind="person"][data-mention-id="usr_1"]')).not.toBeNull();
+    expect(markdownOf(mine)).toBe(
+      rich.replace("| --- | --- |\n| 1 | 2 |", "| ----- | ----- |\n| 1     | 2     |"),
+    );
+  });
+
+  test("proposals before, inside summary, inside body, and after a toggle align accurately (F10)", async () => {
+    const docBody = [
+      "Before toggle.",
+      "",
+      "<details><summary>Summary title</summary>",
+      "",
+      "- [x] First task",
+      "- [ ] Second task",
+      "",
+      "Inside paragraph.",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+
+    const editor = await open(
+      shared(docBody).mine,
+      asksOn(
+        docBody,
+        ["Before toggle.", "Before toggle updated."],
+        ["<summary>Summary title</summary>", "<summary>Updated title</summary>"],
+        ["- [x] First task", "- [x] First task done"],
+        ["Inside paragraph.", "Inside paragraph edited."],
+        ["The end.", "Final line."],
+      ),
+    );
+
+    expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2", "change p/3", "change p/4"]);
+    expect(editor.before("p/0")).toBe("Before toggle.");
+    expect(editor.before("p/1")).toBe("Summary title");
+    expect(editor.before("p/2")).toBe("First task");
+    expect(editor.before("p/3")).toBe("Inside paragraph.");
+    expect(editor.before("p/4")).toBe("The end.");
+    expect(editor.struck()).toEqual(["Summary", "The end"]);
+  });
+
+  test("text inside ==highlight== is selectable for commenting (F11)", async () => {
+    const body = "Read ==important clause== carefully.\n";
+    const view = await act(async () =>
+      render(
+        <LocaleProvider initial="en" store={memoryStore()}>
+          <Editor
+            source={{ kind: "static", body }}
+            editable={false}
+            label="Text"
+            pages={[]}
+            hooks={hooks}
+            proposed={none(body)}
+            renderChange={() => null}
+          />
+        </LocaleProvider>,
+      ),
+    );
+    const text = await within(view.container).findByRole("textbox", { name: "Text" });
+    await waitFor(() =>
+      expect(text.querySelector("mark.wiki-highlight")?.textContent).toBe("important clause"),
+    );
+    // Verify text inside highlight is selectable ProseMirror text and anchors cleanly in the published Markdown.
+    const parsed = parse(body);
+    const from = 6;
+    const to = 15;
+    const picked = trimPicked(
+      parsed.textBetween(from, to, "\n\n"),
+      parsed.textBetween(0, from, "\n\n"),
+      parsed.textBetween(to, parsed.content.size, "\n\n"),
+    );
+    expect(picked).toEqual({ quote: "important", before: "Read ", after: " clause carefully." });
+    const anchor = anchorFor(body, picked as NonNullable<typeof picked>);
+    expect(anchor.quote).toBe("important");
+    expect(anchor.position).toBe(body.indexOf("important"));
+  });
+
+  test("proposals inside toggle summary with Markdown escapes or HTML entities strike only the changed word (S9)", async () => {
+    for (const summaryRaw of ["test \\* Summary", "Hello &quot; Summary", "A &amp; Summary"]) {
+      const docBody = `<details><summary>${summaryRaw}</summary>\n\nBody.\n\n</details>\n\nThe end.\n`;
+      const editor = await open(
+        shared(docBody).mine,
+        asksOn(docBody, [
+          `<summary>${summaryRaw}</summary>`,
+          `<summary>${summaryRaw.replace("Summary", "XXX")}</summary>`,
+        ]),
+      );
+      expect(editor.shown()).toEqual(["change p/0"]);
+      expect(editor.struck()).toEqual(["Summary"]);
+    }
+  });
+
+  test("proposals align across highlight+mention atoms inside a toggle with zero Yjs updates (S3/S2)", async () => {
+    const docBody = [
+      "Before ==hello world==.",
+      "",
+      "<details><summary>Summary title</summary>",
+      "",
+      "Body ==@(vanr:person:usr_1)== here.",
+      "",
+      "</details>",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+    const { mine } = shared(docBody);
+    const written: Uint8Array[] = [];
+    mine.on("update", (u: Uint8Array) => written.push(u));
+    const editor = await open(
+      mine,
+      asksOn(
+        docBody,
+        ["Before ==hello world==.", "Before ==hello updated==."],
+        ["<summary>Summary title</summary>", "<summary>Summary updated</summary>"],
+        ["Body ==@(vanr:person:usr_1)== here.", "Body ==@(vanr:person:usr_1)== revised."],
+        ["The end.", "Final line."],
+      ),
+    );
+    expect(written).toEqual([]);
+    expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2", "change p/3"]);
+    expect(editor.edited()).toEqual([]);
+    expect(editor.text.querySelector("mark.wiki-highlight")?.textContent).toBe("hello world");
+  });
+
+  test("applying strong across an inline wiki_mention keeps both synced tabs identical without diverging marks (S3)", async () => {
+    const body = "Ping @(vanr:person:usr_1) and [[Guide]] now.\n\nThe end.\n";
+    const { mine, theirs } = shared(body);
+    const mountCollab = async (doc: Y.Doc) => {
+      const root = document.createElement("div");
+      document.body.append(root);
+      const ed = await Milkdown.make()
+        .config((ctx) => {
+          ctx.set(rootCtx, root);
+          configureWikiMarkdown(ctx);
+        })
+        .use(wikiMarkdownPlugins)
+        .use(collab)
+        .create();
+      ed.action((ctx) => {
+        ctx.get(collabServiceCtx).bindDoc(doc).connect();
+      });
+      return {
+        ed,
+        view: () => ed.action((ctx) => ctx.get(editorViewCtx)),
+        cleanup: async () => {
+          await ed.destroy();
+          root.remove();
+        },
+      };
+    };
+
+    const a = await mountCollab(mine);
+    const b = await mountCollab(theirs);
+    try {
+      const viewA = a.view();
+      const viewB = b.view();
+      const strong = viewA.state.schema.marks.strong;
+      expect(strong).toBeDefined();
+      if (!strong) return;
+
+      // 1. Applying strong directly onto `@(vanr:person:usr_1)` leaves both tabs unchanged and identical.
+      viewA.dispatch(viewA.state.tr.addMark(6, 7, strong.create()));
+      expect(viewA.state.doc.toJSON()).toEqual(viewB.state.doc.toJSON());
+      expect(markdownOf(mine)).toBe(body);
+
+      // 2. Selecting from "Ping " through "@(vanr:person:usr_1) and [[Guide]] now." strips marks from atoms
+      // while syncing strong on surrounding text identically across both tabs.
+      const paraEnd = viewA.state.doc.firstChild?.nodeSize ?? 1;
+      const tr = viewA.state.tr
+        .setSelection(TextSelection.create(viewA.state.doc, 1, paraEnd - 1))
+        .addMark(1, paraEnd - 1, strong.create());
+      viewA.dispatch(tr);
+
+      for (const doc of [viewA.state.doc, viewB.state.doc]) {
+        doc.descendants((node) => {
+          if (node.type.name === "wiki_mention" || node.type.name === "wiki_link") {
+            expect(node.marks).toEqual([]);
+          }
+        });
+      }
+      expect(viewA.state.doc.toJSON()).toEqual(viewB.state.doc.toJSON());
+      expect(markdownOf(mine)).toBe(markdownOf(theirs));
+      expect(markdownOf(mine)).toContain("**Ping** @(vanr:person:usr_1) **and** [[Guide]] **now.**");
+    } finally {
+      await a.cleanup();
+      await b.cleanup();
+    }
+  });
+
+  test("proposals align on ==x=42==, toggle, and multi-line opaque blockquote wrapper (S2/S4/S11)", async () => {
+    const docBody = [
+      "Value ==x=42== here.",
+      "",
+      "<details><summary>Check</summary>",
+      "",
+      "Inside body.",
+      "",
+      "</details>",
+      "",
+      "> **Review",
+      "> @(vanr:person:usr_1)** today.",
+      "",
+      "The end.",
+      "",
+    ].join("\n");
+    const { mine } = shared(docBody);
+    const editor = await open(
+      mine,
+      asksOn(
+        docBody,
+        ["Value ==x=42== here.", "Value ==x=99== here."],
+        ["Inside body.", "Inside updated."],
+        ["> @(vanr:person:usr_1)** today.", "> @(vanr:person:usr_1)** tomorrow."],
+      ),
+    );
+    expect(editor.shown()).toEqual(["change p/0", "change p/1", "change p/2"]);
+    expect(editor.edited()).toEqual([]);
   });
 });

@@ -40,6 +40,8 @@ export function proseNodeBlockType(name: string): WikiProvenanceBlockType {
     case "hr":
     case "horizontal_rule":
       return "thematic_break";
+    case "toggle":
+      return "toggle";
     default:
       return "paragraph";
   }
@@ -56,6 +58,11 @@ export function extractProseBlockText(node: ProseNode): string {
       const inner = raw.replace(/^!?\[\[/, "").replace(/\]\]$/, "");
       const pipe = inner.indexOf("|");
       return pipe >= 0 ? inner.slice(pipe + 1) : inner;
+    }
+    if (leaf.type.name === "wiki_mention") {
+      const kind = String(leaf.attrs.kind ?? "");
+      const id = String(leaf.attrs.id ?? "");
+      return kind && id ? `@(vanr:${kind}:${id})` : "";
     }
     if (leaf.type.name === "wiki_raw") {
       return String(leaf.attrs.raw ?? "");

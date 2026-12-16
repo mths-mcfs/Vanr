@@ -2,6 +2,7 @@
 // A sign-out closes the browser's and the wiki's sockets of that session at once (one session hook for both),
 // and the stop closes all three and frees the port.
 import { describe, expect, test } from "bun:test";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { RunningServer } from "../src/server";
 import { COLLAB_PATH } from "../src/wiki-collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
@@ -26,10 +27,13 @@ async function threeSockets(srv: RunningServer, who: string) {
   const { workspaceId } = await seedWorkspace(srv, ana, "Sockets");
   const browser = await TestSocket.open(ana.browser, workspaceId);
   const runner = raw(`${wsBase(srv)}/api/v1/runners/connect`);
-  const wiki = raw(`${wsBase(srv)}${COLLAB_PATH}?workspaceId=${encodeURIComponent(workspaceId)}`, {
-    cookie: cookieOf(ana.browser),
-    origin: srv.url,
-  });
+  const wiki = raw(
+    `${wsBase(srv)}${COLLAB_PATH}?workspaceId=${encodeURIComponent(workspaceId)}&schemaVersion=${WIKI_EDITOR_SCHEMA_VERSION}`,
+    {
+      cookie: cookieOf(ana.browser),
+      origin: srv.url,
+    },
+  );
   await Promise.all([runner.opened, wiki.opened]);
   return { ana, browser, runner, wiki };
 }

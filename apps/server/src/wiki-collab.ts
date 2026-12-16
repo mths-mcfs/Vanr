@@ -12,11 +12,13 @@
 // transaction, everyone whose edits it carries. An update that would take the page past MAX_BODY is
 // answered with SyncStatus false and never applied, stored or relayed.
 
-import { type Document, Hocuspocus } from "@hocuspocus/server";
+import type { Document } from "@hocuspocus/server";
+import { Hocuspocus } from "@hocuspocus/server";
 import type { ActorRef } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { merge3 } from "@vanr/engine/wiki/merge";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { LiveProvenanceStep } from "@vanr/engine/wiki/provenance";
 import { and, eq, inArray } from "drizzle-orm";
 import * as Y from "yjs";
@@ -43,7 +45,7 @@ import {
 } from "./wiki";
 import { readablePagesSql } from "./wiki-access";
 import { checkLinks } from "./wiki-links";
-import { type WikiMarkdown, wikiMarkdown, YFRAGMENT } from "./wiki-md";
+import { readSchemaVersion, type WikiMarkdown, wikiMarkdown, YFRAGMENT, YMETA } from "./wiki-md";
 
 const { knowledgePages, pageRevisions, wikiPageDocs, members, agents, sessions: authSessions } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -108,6 +110,11 @@ const CLOSE = {
   // was rejected), so the client drops its local document and loads the page again from the server.
   tooLarge: [4413, "content-too-large"],
   outOfSync: [4412, "out-of-sync"],
+  // The client's editor schema is older than the server's: reject before syncing so old nodes cannot strip new ones.
+  // Legacy v1 tabs omit `schemaVersion` and only stop retrying on 4403 (`WIKI_CLOSE.revoked`); explicit older
+  // versions know 4414 (`WIKI_CLOSE.OUTDATED_SCHEMA`) and show the reload prompt.
+  legacySchema: [4403, "outdated-schema"],
+  outdatedSchema: [4414, "outdated-schema"],
   // Too much at once from one person: incoming buffer full or too many sockets on the page.
   tooMany: [4429, "too-many-messages"],
 } as const satisfies Record<string, readonly [number, string]>;
@@ -163,6 +170,8 @@ export interface CollabSocketData {
   sessionId: string;
   /** When that session expires (ms): checked against the clock on every message, without the database. */
   sessionExpiresAt: number;
+  /** Editor schema version negotiated via `schemaVersion` (`null` when omitted by legacy tabs, `0` when malformed). */
+  schemaVersion: number | null;
   req: Request;
   peer?: Peer;
   conn?: ReturnType<Hocuspocus["handleConnection"]>;
@@ -194,6 +203,8 @@ interface Session {
   liveSteps: TrackedProvenanceStep[];
   /** A newer version that couldn't be merged into the draft (the changes cross). */
   conflictVersion: number | null;
+  /** True while a legacy v1 dirty draft exceeds MAX_BODY strictly from v2 delimiter escaping on load. */
+  legacyOverflow?: boolean;
   closed: boolean;
   idle?: ReturnType<typeof setTimeout>;
   agentPresence?: ReturnType<typeof setTimeout>;
@@ -317,8 +328,16 @@ export async function checkCollabUpgrade(
   if (isClosing()) return unavailable();
   const origin = req.headers.get("origin");
   if (origin && !trustedOrigins.includes(origin)) return fail(403, "forbidden", "Origin not allowed");
-  const workspaceId = new URL(req.url).searchParams.get("workspaceId");
+  const url = new URL(req.url);
+  const workspaceId = url.searchParams.get("workspaceId");
   if (!workspaceId) return fail(400, "invalid_request", "Missing workspaceId");
+  const rawSchemaVersion = url.searchParams.get("schemaVersion");
+  const schemaVersion =
+    rawSchemaVersion === null
+      ? null
+      : /^[1-9]\d*$/.test(rawSchemaVersion)
+        ? Number.parseInt(rawSchemaVersion, 10)
+        : 0;
   const session = await deps.auth.api.getSession({ headers: req.headers });
   if (isClosing()) return unavailable();
   if (!session) return fail(401, "unauthorized", "Sign in to continue");
@@ -337,6 +356,7 @@ export async function checkCollabUpgrade(
       name: session.user.name,
       sessionId: session.session.id,
       sessionExpiresAt: new Date(session.session.expiresAt).getTime(),
+      schemaVersion,
       req,
     },
   };
@@ -689,34 +709,85 @@ export function createWikiCollab(
   }
 
   /**
-   * A saved state from before the live limits (content outside the editor's fragment, or past the state's
-   * cap) opens trimmed: the other shared types are emptied, which keeps the fragment's history (a tab that
-   * reconnects with it merges as usual); if that still passes the cap, the draft's text starts a new
-   * history. The draft's text stays the same either way.
+   * Saves the draft unless a legacy v1 dirty draft still exceeds MAX_BODY after v2 delimiter escaping,
+   * preserving the original v1 bytes in the database until the author shortens it within MAX_BODY.
+   */
+  async function persistDraft(s: Session, doc: Y.Doc) {
+    if (s.legacyOverflow) {
+      if ((await textOf(s, doc)).length > MAX_BODY) return;
+      s.legacyOverflow = false;
+    }
+    await persist(s, doc);
+  }
+
+  /**
+   * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
+   * types and oversized history, and upgrades legacy v1 states (lacking `wiki_meta.schemaVersion >= 2`)
+   * once on load without touching v2 CRDT history or attributing an edit to the reader.
    */
   async function loadableState(s: Session, state: Uint8Array): Promise<Uint8Array> {
     const doc = new Y.Doc();
     try {
       Y.applyUpdate(doc, state);
-      if (state.byteLength <= LIVE_LIMITS.stateBytes && !foreignContent(doc)) return state;
-      doc.transact((tr) => {
-        for (const [key, type] of doc.share) {
-          if (key === YFRAGMENT) continue;
-          for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
-          for (const item of type._map.values()) if (!item.deleted) item.delete(tr);
+      const legacyV1 = readSchemaVersion(doc) < WIKI_EDITOR_SCHEMA_VERSION;
+      let out = state;
+      let reseeded = false;
+      if (state.byteLength > LIVE_LIMITS.stateBytes || foreignContent(doc)) {
+        doc.transact((tr) => {
+          for (const [key, type] of doc.share) {
+            if (key === YFRAGMENT) continue;
+            if (key === YMETA) {
+              for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
+              for (const [k, item] of type._map) {
+                if (item.deleted) continue;
+                if (k !== "schemaVersion") {
+                  item.delete(tr);
+                } else {
+                  const vals = item.content.getContent();
+                  const v = vals[vals.length - 1];
+                  if (vals.length !== 1 || typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+                    item.delete(tr);
+                  }
+                }
+              }
+              continue;
+            }
+            for (let item = type._start; item; item = item.right) if (!item.deleted) item.delete(tr);
+            for (const item of type._map.values()) if (!item.deleted) item.delete(tr);
+          }
+        });
+        out = Y.encodeStateAsUpdate(doc);
+        if (out.byteLength > LIVE_LIMITS.stateBytes) {
+          const m = await markdown();
+          const targetMd =
+            legacyV1 && !s.dirty ? s.baseBody : m.serializePreserving(m.fromYDoc(doc), s.baseBody);
+          if (legacyV1 && s.dirty && targetMd.length > MAX_BODY) s.legacyOverflow = true;
+          const fresh = m.toYDoc(targetMd);
+          out = Y.encodeStateAsUpdate(fresh);
+          fresh.destroy();
+          reseeded = true;
         }
-      });
-      let out = Y.encodeStateAsUpdate(doc);
-      if (out.byteLength > LIVE_LIMITS.stateBytes) {
-        const fresh = (await markdown()).toYDoc(await textOf(s, doc));
-        out = Y.encodeStateAsUpdate(fresh);
-        fresh.destroy();
+        log.warn("wiki.draft_state_trimmed", {
+          pageId: s.pageId,
+          bytes: state.byteLength,
+          now: out.byteLength,
+        });
       }
-      log.warn("wiki.draft_state_trimmed", {
-        pageId: s.pageId,
-        bytes: state.byteLength,
-        now: out.byteLength,
-      });
+      if (!reseeded && legacyV1) {
+        const m = await markdown();
+        const targetMd = !s.dirty ? s.baseBody : m.serializePreserving(m.fromYDoc(doc), s.baseBody);
+        if (s.dirty && targetMd.length > MAX_BODY) s.legacyOverflow = true;
+        const upgraded = m.toYDoc(targetMd);
+        try {
+          out = Y.encodeStateAsUpdate(upgraded);
+          log.info("wiki.draft_state_upgraded", {
+            pageId: s.pageId,
+            schemaVersion: WIKI_EDITOR_SCHEMA_VERSION,
+          });
+        } finally {
+          upgraded.destroy();
+        }
+      }
       return out;
     } finally {
       doc.destroy();
@@ -785,6 +856,7 @@ export function createWikiCollab(
     s.baseBody = row.body;
     s.dirty = target !== row.body;
     s.conflictVersion = null;
+    s.legacyOverflow = false;
     if (!s.dirty) {
       s.editors = [];
       s.liveSteps = [];
@@ -879,6 +951,7 @@ export function createWikiCollab(
         parentVersion: page.version,
         baseBody: page.body,
         conflictVersion: null,
+        legacyOverflow: false,
       };
       await persist({ ...s, ...clean }, doc, async (tx, locked) => {
         if (locked.locked && !(opts.canBypassLock && (await bypassesLock(tx, locked.workspaceId, by))))
@@ -927,6 +1000,7 @@ export function createWikiCollab(
       s.liveSteps = s.liveSteps.filter((st) => st.editSeq > seen);
     }
     s.conflictVersion = null;
+    s.legacyOverflow = false;
     await persist(s, doc);
     broadcast(name, { type: "published", version: saved.version });
     return saved;
@@ -992,7 +1066,7 @@ export function createWikiCollab(
     later(wait, () => {
       void serial(s.pageId, async () => {
         const open = sessions.get(name) === s ? hocuspocus.documents.get(name) : undefined;
-        if (open && !s.closed) await persist(s, open);
+        if (open && !s.closed) await persistDraft(s, open);
       }).catch((err) => {
         if (err instanceof HttpError && err.code === "wiki.busy") retrySave(name, s, attempt + 1);
         else log.error("wiki.draft_save_failed", { err, pageId: s.pageId });
@@ -1013,6 +1087,11 @@ export function createWikiCollab(
     maxDebounce: 10_000,
     quiet: true,
     onAuthenticate: track(async ({ documentName, context, connectionConfig }) => {
+      const schemaReject = schemaClose(context.peer.data.schemaVersion);
+      if (schemaReject) {
+        context.peer.close(schemaReject);
+        throw new Error("outdated_schema");
+      }
       const [kind, workspaceId, slug, ...rest] = documentName.split("/");
       if (kind !== "wiki" || !workspaceId || !slug || rest.length || workspaceId !== context.workspaceId)
         throw new Error("forbidden");
@@ -1101,7 +1180,7 @@ export function createWikiCollab(
           const m = await markdown();
           Y.applyUpdate(document, Y.encodeStateAsUpdate(m.toYDoc(page.body)));
         }
-        await persist(s, document);
+        await persistDraft(s, document);
         sessions.set(documentName, s);
         for (const done of [...(loading.get(documentName) ?? [])]) done(s);
         loading.delete(documentName);
@@ -1149,7 +1228,7 @@ export function createWikiCollab(
     async onStoreDocument({ documentName, document }) {
       const s = sessions.get(documentName);
       if (!s || s.closed) return;
-      await serial(s.pageId, () => persist(s, document)).catch((err) => {
+      await serial(s.pageId, () => persistDraft(s, document)).catch((err) => {
         if (err instanceof DraftRejected) abandon(documentName, s, err);
         else if (err instanceof HttpError && err.code === "wiki.busy") retrySave(documentName, s, 0);
         else log.error("wiki.draft_save_failed", { err, pageId: s.pageId });
@@ -1216,7 +1295,7 @@ export function createWikiCollab(
       // Rejected: the client's document now differs from the server's and every later update of it depends
       // on this one, so the connection closes after the rejection instead of acknowledging what can't apply.
       // Over a limit: the page's length or links, the encoded state, or content outside the editor's fragment.
-      if (size === "too_large" || size > MAX_BODY) {
+      if (size === "too_large" || (size > MAX_BODY && !s.legacyOverflow)) {
         p.sendNow(syncStatus(head.rawKey, false));
         return p.close(CLOSE.tooLarge);
       }
@@ -1237,15 +1316,36 @@ export function createWikiCollab(
       if (!pendingBefore && hasPending(document)) {
         p.sendNow(syncStatus(head.rawKey, false));
         p.close(CLOSE.outOfSync);
+      } else if (s.legacyOverflow && size <= MAX_BODY) {
+        s.legacyOverflow = false;
       }
     }).catch((err) => {
       if (!stopped) throw err;
     });
   }
 
-  /** Whether a shared type other than the editor's fragment holds anything not deleted. */
+  /** Whether `wiki_meta` contains only the server-stamped integer `schemaVersion` key. */
+  const validMeta = (type: { _start: Y.Item | null; _map: Map<string, Y.Item> }) => {
+    for (let item = type._start; item; item = item.right) if (!item.deleted) return false;
+    for (const [key, item] of type._map) {
+      if (item.deleted) continue;
+      if (key !== "schemaVersion") return false;
+      const values = item.content.getContent();
+      const value = values[values.length - 1];
+      if (values.length !== 1 || typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  /** Whether a shared type other than the editor's fragment (or valid `wiki_meta`) holds anything not deleted. */
   const foreignContent = (doc: Y.Doc) =>
-    [...doc.share].some(([key, type]) => key !== YFRAGMENT && liveContent(type));
+    [...doc.share].some(([key, type]) => {
+      if (key === YFRAGMENT) return false;
+      if (key === YMETA) return !validMeta(type);
+      return liveContent(type);
+    });
 
   /** Whether the document holds updates Yjs couldn't apply yet (they miss what they depend on). */
   const hasPending = (doc: Y.Doc) => doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
@@ -1280,24 +1380,49 @@ export function createWikiCollab(
     const probe = new Y.Doc();
     try {
       Y.applyUpdate(probe, Y.encodeStateAsUpdate(document));
+      let metaTouched = false;
+      let docChanged = false;
+      probe.on("afterTransaction", (tr: Y.Transaction) => {
+        if (tr.changed.size > 0) docChanged = true;
+        const meta = probe.share.get(YMETA);
+        if (meta && tr.changed.has(meta)) metaTouched = true;
+      });
       Y.applyUpdate(probe, update);
+      if (metaTouched) return "too_large";
       // A new item integrated under a deleted parent disappears without becoming pending. Reject it
       // before Hocuspocus can confirm it, excluding deletions the update itself intentionally carries.
       const decoded = Y.decodeUpdate(update);
+      const meta = probe.share.get(YMETA);
       for (const item of decoded.structs) {
-        if (!(item instanceof Y.Item) || item.content instanceof Y.ContentDeleted) continue;
+        if (!(item instanceof Y.Item)) continue;
         const clock = Math.max(item.id.clock, Y.getState(document.store, item.id.client));
         if (clock >= item.id.clock + item.length || clock >= Y.getState(probe.store, item.id.client))
           continue;
         const id = Y.createID(item.id.client, clock);
-        if (Y.getItem(probe.store, id).deleted && !Y.isDeleted(decoded.ds, id)) return "out_of_sync";
+        const integrated = Y.getItem(probe.store, id);
+        // Clients may not mutate the server-owned `wiki_meta` map (even with the same value).
+        if ((meta && integrated.parent === meta) || (item.parent as unknown) === YMETA) return "too_large";
+        if (item.content instanceof Y.ContentDeleted) continue;
+        if (integrated.deleted && !Y.isDeleted(decoded.ds, id)) return "out_of_sync";
       }
-      if (foreignContent(probe) || Y.encodeStateAsUpdate(probe).byteLength > LIVE_LIMITS.stateBytes)
+      if (
+        foreignContent(probe) ||
+        readSchemaVersion(probe) !== readSchemaVersion(document) ||
+        Y.encodeStateAsUpdate(probe).byteLength > LIVE_LIMITS.stateBytes
+      )
         return "too_large";
       const text = await textOf(s, probe);
       checkLinks(text);
       // A NUL can't be published (Postgres text can't hold it): an update that brings one is invalid.
-      return text.includes("\0") ? null : text.length;
+      if (text.includes("\0")) return null;
+      if (text.length > MAX_BODY) {
+        if (!s.legacyOverflow) return "too_large";
+        const prevLen = (await textOf(s, document)).length;
+        if (prevLen <= MAX_BODY) return "too_large";
+        const isNoOpSync = !docChanged && decoded.structs.length === 0;
+        if (!isNoOpSync && text.length >= prevLen) return "too_large";
+      }
+      return text.length;
     } catch (err) {
       return err instanceof HttpError && err.code === "wiki.too_many_links" ? "too_large" : null;
     } finally {
@@ -1318,7 +1443,7 @@ export function createWikiCollab(
     if (loaded && s) {
       const result = await fn(s, loaded, loaded);
       if (save)
-        await persist(s, loaded).catch((err) => {
+        await persistDraft(s, loaded).catch((err) => {
           if (err instanceof DraftRejected) abandon(name, s, err);
           throw err;
         });
@@ -1358,7 +1483,7 @@ export function createWikiCollab(
     try {
       Y.applyUpdate(doc, await loadableState(offline, unb64(saved.state)));
       const result = await fn(offline, doc, null);
-      if (save) await persist(offline, doc);
+      if (save) await persistDraft(offline, doc);
       return result;
     } finally {
       doc.destroy();
@@ -1489,6 +1614,7 @@ export function createWikiCollab(
                 editors: [],
                 liveSteps: [] as TrackedProvenanceStep[],
                 conflictVersion: null,
+                legacyOverflow: false,
               };
               await persist(reset, copy, async (tx, page) => {
                 await requireWriter(tx, page.workspaceId, by);
@@ -1641,6 +1767,14 @@ export function createWikiCollab(
     },
   };
 
+  /** Close code for an outdated or legacy-unversioned client, or `null` when compatible. */
+  const schemaClose = (version: number | null): readonly [number, string] | null =>
+    version === null
+      ? CLOSE.legacySchema
+      : version < WIKI_EDITOR_SCHEMA_VERSION
+        ? CLOSE.outdatedSchema
+        : null;
+
   /** The person's open sockets, all pages. */
   const socketsOf = (userId: string) =>
     [...peers].filter((p) => !p.closed && p.data.userId === userId).length;
@@ -1648,6 +1782,8 @@ export function createWikiCollab(
   const socket = {
     open(ws: Bun.ServerWebSocket<CollabSocketData>) {
       if (closing) return ws.close(...CLOSE.revoked);
+      const schemaReject = schemaClose(ws.data.schemaVersion);
+      if (schemaReject) return ws.close(...schemaReject);
       // Upgrades checked at the same time can all pass the cap at the upgrade; the extra ones close here.
       if (socketsOf(ws.data.userId) >= LIVE_LIMITS.connectionsPerPerson) return ws.close(...CLOSE.tooMany);
       const peer = new Peer(ws.data, ws, { verdict, deliver });

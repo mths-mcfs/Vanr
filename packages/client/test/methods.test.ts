@@ -46,6 +46,9 @@ const EXTRAS: Record<string, string> = {
   unfavoriteWikiPage:
     "removes a wiki page from the current user's personal favorites (#392 PR 2a); after the table",
   applyWikiTemplate: "applies a workspace template to an empty wiki page (#392 PR 2a); after the table",
+  searchWikiMentions: "searches active reader-visible wiki mention candidates (#392 PR 9a); after the table",
+  resolveWikiMentions:
+    "resolves a batch of opaque wiki mentions against the current reader's ACL (#392 PR 9a); after the table",
   createBaseTableAggregate: "a base's totals for its chart (#204); the route came after the table",
   importBaseXlsx: "creates a base from a raw binary XLSX upload (#228 PR-3E); the route came after the table",
   importBaseTableXlsx:

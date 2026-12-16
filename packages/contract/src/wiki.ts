@@ -353,7 +353,8 @@ export type WikiProvenanceBlockType =
   | "list"
   | "paragraph"
   | "table"
-  | "thematic_break";
+  | "thematic_break"
+  | "toggle";
 
 export interface WikiProvenanceBlock {
   author: ActorRef & { actingFor?: string };
@@ -444,4 +445,80 @@ export interface WikiGitSyncInput {
 export interface WikiGitSyncResult {
   config: WikiGitConfig;
   summary: WikiGitSyncSummary;
+}
+
+/** Entity kinds that can be referenced with opaque `@(vanr:<kind>:<id>)` inline mentions in wiki Markdown. */
+export type WikiMentionKind = "person" | "agent" | "sector" | "base" | "row" | "issue";
+export const WIKI_MENTION_KINDS = [
+  "person",
+  "agent",
+  "sector",
+  "base",
+  "row",
+  "issue",
+] as const satisfies readonly WikiMentionKind[];
+
+/** Candidate kinds returned by the wiki `@` mention search (includes wiki pages alongside entity mentions). */
+export type WikiMentionSearchKind = "page" | "person" | "agent" | "sector" | "base" | "row" | "issue";
+export const WIKI_MENTION_SEARCH_KINDS = [
+  "page",
+  "person",
+  "agent",
+  "sector",
+  "base",
+  "row",
+  "issue",
+] as const satisfies readonly WikiMentionSearchKind[];
+
+/** One active, reader-visible candidate returned by `GET /wiki/mentions`. */
+export interface WikiMentionCandidate {
+  folder?: string | null;
+  href: string;
+  icon?: string | null;
+  id: string;
+  kind: WikiMentionSearchKind;
+  label: string;
+  slug?: string | null;
+  subtitle?: string | null;
+}
+
+/** Opaque entity mention reference sent to `POST /wiki/mentions/resolve`. */
+export interface WikiMentionRef {
+  id: string;
+  kind: WikiMentionKind;
+}
+
+/**
+ * ACL-evaluated resolution of one opaque mention reference for the current reader.
+ * When `accessible` is `false`, `label`, `subtitle` and `href` are always `null`.
+ */
+export interface WikiResolvedMention {
+  accessible: boolean;
+  href: string | null;
+  id: string;
+  kind: WikiMentionKind;
+  label: string | null;
+  subtitle?: string | null;
+}
+
+/** Query parameters of `GET /wiki/mentions`. */
+export interface WikiMentionsSearchQuery {
+  kind?: WikiMentionSearchKind;
+  limit?: number;
+  q?: string;
+}
+
+/** Response body of `GET /wiki/mentions`. */
+export interface WikiMentionsSearchResult {
+  items: WikiMentionCandidate[];
+}
+
+/** Request body of `POST /wiki/mentions/resolve`. */
+export interface ResolveWikiMentionsInput {
+  refs: WikiMentionRef[];
+}
+
+/** Response body of `POST /wiki/mentions/resolve`. */
+export interface ResolveWikiMentionsResult {
+  mentions: WikiResolvedMention[];
 }

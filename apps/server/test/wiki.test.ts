@@ -2319,6 +2319,16 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
           body: `${"🚀".repeat(1200)} tail`,
           expectFallback: false,
         },
+        {
+          title: "Opaque mention redacted in excerpt",
+          body: "Assigned to @(vanr:person:usr_secret_1) for @(vanr:issue:iss_private_99) review.",
+          expectFallback: false,
+        },
+        {
+          title: "Opaque mention split across prefix boundary",
+          body: `${"#".repeat(EXCERPT_PREFIX_LEN - 10)}@(vanr:issue:iss_boundary_42) visible after mention`,
+          expectFallback: true,
+        },
       ];
 
       for (const c of cases) {
@@ -2353,6 +2363,12 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
       for (const c of cases) {
         expect(byTitle.get(c.title)).toBe(excerptOf(c.body));
       }
+      const redacted = byTitle.get("Opaque mention redacted in excerpt") ?? "";
+      expect(redacted).toBe("Assigned to for review.");
+      expect(redacted).not.toContain("vanr:");
+      expect(redacted).not.toContain("usr_secret_1");
+      expect(redacted).not.toContain("iss_private_99");
+      expect(byTitle.get("Opaque mention split across prefix boundary")).toBe("visible after mention");
 
       // Deterministic fuzz across boundary-crossing tokens.
       const tokens = [
@@ -2370,6 +2386,9 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
         "]",
         "|",
         "#",
+        "@(vanr:person:usr_1)",
+        "@(vanr:issue:iss_99)",
+        "@(vanr:",
         "alpha ",
         "beta ",
         "   ",

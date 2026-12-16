@@ -2,7 +2,9 @@
 // the same through someone else's publish and through a dropped connection, and whatever the server
 // says about the right to write (a conflict, a lock, a revoked read) takes every write control away.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { HocuspocusProvider } from "@hocuspocus/provider";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import * as Y from "yjs";
 import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
 import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 
@@ -330,6 +332,82 @@ describe("a live wiki page", () => {
     } finally {
       FakeCollabSocket.seed = null;
       HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
+  test("sends schemaVersion=2 and handles 4414 outdated schema without reconnecting (F1)", async () => {
+    const server = withIrisPage();
+    await renderApp({
+      path: `${WIKI}/iris-note?mode=edit`,
+      signedInAs: "usr_iris",
+      wikiSocket: live,
+      server,
+    });
+    await waitFor(() => expect(status()).toBe("Version 1 published"));
+    expect(new URL(socket().url).searchParams.get("schemaVersion")).toBe("2");
+
+    await act(async () => socket().serverClose(4414, "outdated-schema"));
+    await waitFor(() => expect(status()).toBe("Update required"));
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("A newer version of the editor is available")).toBeDefined();
+    expect(within(alert).getByRole("button", { name: "Reload page" })).toBeDefined();
+    expect(screen.queryByRole("textbox", { name: "Page title" }) === null).toBe(true);
+
+    // Must not enter a reconnect loop after 4414.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(FakeCollabSocket.instances).toHaveLength(1);
+  });
+
+  test("preserves local unsynced offline draft read-only with copy button when 4414 arrives on reconnect (A2)", async () => {
+    let provider: HocuspocusProvider | null = null;
+    const originalAttach = HocuspocusProvider.prototype.attach;
+    HocuspocusProvider.prototype.attach = function attachSpy(...args) {
+      provider = this;
+      return originalAttach.apply(this, args);
+    };
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "Rascunho" }]);
+    try {
+      const app = await renderApp({
+        path: `${WIKI}/press-checklist?mode=edit`,
+        signedInAs: "usr_ana",
+        wikiSocket: live,
+      });
+      const editor = await liveEditor("Text of Press checklist");
+      expect(editor.textContent).toContain("Rascunho");
+
+      // Drop connection and make an offline edit before reconnect receives 4414.
+      FakeCollabSocket.autoOpen = false;
+      await act(async () => socket(0).serverClose(1006));
+      await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(2));
+      await act(async () => {
+        const frag = provider?.document.getXmlFragment("prosemirror");
+        const firstPara = frag?.get(0);
+        const firstText = firstPara instanceof Y.XmlElement ? firstPara.get(0) : null;
+        if (firstText instanceof Y.XmlText) firstText.insert(0, "LOCAL ");
+      });
+      await waitFor(() => expect(editor.textContent).toContain("LOCAL Rascunho"));
+
+      await act(async () => socket(1).serverClose(4414, "outdated-schema"));
+      await waitFor(() => expect(status()).toBe("Update required"));
+      await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("false"));
+
+      // Local offline text stays visible in read-only mode instead of being overwritten by the published body.
+      expect(editor.textContent).toContain("LOCAL Rascunho");
+      const alert = await screen.findByRole("alert");
+      expect(within(alert).getByText(/have not synced yet/i)).toBeDefined();
+      const copyBtn = within(alert).getByRole("button", { name: "Copy local draft" });
+      await act(async () => {
+        fireEvent.click(copyBtn);
+      });
+      await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("LOCAL Rascunho\n"));
+
+      // Socket stays stopped after 4414.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(FakeCollabSocket.instances).toHaveLength(2);
+      app.unmount();
+    } finally {
+      HocuspocusProvider.prototype.attach = originalAttach;
+      FakeCollabSocket.seed = null;
     }
   });
 

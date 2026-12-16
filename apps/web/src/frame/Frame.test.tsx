@@ -70,7 +70,6 @@ describe("navigation", () => {
     const columns: [path: string, head: string, links: string[]][] = [
       ["/decisions", "Decisions", ["/decisions", "/decisions?status=closed", "/approvals", "/proposals"]],
       ["/sectors", "Sectors", ["/processes", "/routines", "/debates"]],
-      ["/issues", "Work", ["/issues", "/assignments", "/calendar"]],
       ["/wiki", "Knowledge", ["/wiki", "/files", "/bases", "/search"]],
     ];
     for (const [path, head, links] of columns) {
@@ -82,6 +81,19 @@ describe("navigation", () => {
         ),
       ).toEqual(links);
     }
+    await visit(app, "/issues");
+    await within(await findColumn()).findByRole("link", { name: /Spring catalogue/ });
+    const workHrefs = [...column().querySelectorAll<HTMLAnchorElement>("a.col__item")].map((link) =>
+      link.getAttribute("href")?.replace(HOME, ""),
+    );
+    expect(workHrefs).toEqual([
+      "/issues",
+      "/calendar",
+      "/projects/prj_catalogue",
+      "/projects/prj_roadmap",
+      "/assignments",
+    ]);
+    expect(new Set(workHrefs).size).toBe(workHrefs.length);
     await visit(app, "/threads");
     await within(await findColumn()).findByRole("link", { name: /general/ });
     const hrefs = within(column())
@@ -140,6 +152,7 @@ describe("navigation", () => {
       ["/sectors", "usr_ana", titled],
       ["/threads", "usr_ana", titled],
       ["/issues", "usr_ana", titled],
+      ["/projects/prj_catalogue", "usr_ana", titled],
       ["/wiki", "usr_ana", titled],
     ];
     const offenders: { path: string; as: string; repeated: number }[] = [];

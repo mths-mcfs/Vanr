@@ -1193,4 +1193,26 @@ export default {
     "Who created this routine must lead that sector too, or the routine couldn't run there. Ask them, or an admin.",
   "error.routine.process_sector":
     "A routine that starts a process belongs to that process's sector. Publish it to move it there.",
+
+  "project.failed": "This project could not be loaded",
+  "project.missing.title": "This project isn't here",
+  "project.missing.body": "It may have been removed, or you may not have access to it.",
+  "project.archived": "Archived",
+  "project.visibility.workspace": "Workspace",
+  "project.visibility.sector": "Sector",
+  "project.visibility.private": "Private",
+  "project.openCount": { one: "{count} open", other: "{count} open" },
+  "project.views.label": "Project views",
+  "project.view.list": "List",
+  "project.view.board": "Board",
+  "project.view.calendar": "Calendar",
+  "project.view.timeline": "Timeline",
+  "project.statuses.label": "Statuses",
+  "project.tasks.failed": "The project's tasks could not be loaded",
+  "project.tasks.empty.title": "No tasks in this project yet",
+  "project.tasks.empty.body": "Tasks linked to this project appear here grouped by status.",
+  "project.tasks.truncated.title": "Showing an incomplete task preview",
+  "project.tasks.truncated.body":
+    "Only the first {limit} workspace tasks were loaded, so some tasks in this project may not appear here yet.",
+  "project.tasks.incomplete.body": "Some tasks in this project are not shown in this preview yet.",
 } as const satisfies Catalog;

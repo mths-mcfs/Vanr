@@ -423,6 +423,54 @@ export class FakeWiki {
         );
         return reply(200, { pages: pages.slice(0, 50).map((page) => this.summary(page)) });
       }),
+      searchWikiMentions: within((scope, params) => {
+        const q = (text(params.q) ?? "").trim().toLowerCase();
+        const kind = text(params.kind);
+        if (
+          kind !== undefined &&
+          !["page", "person", "agent", "sector", "base", "row", "issue"].includes(kind)
+        ) {
+          return fail(400, "invalid_query", "Invalid mention kind");
+        }
+        const rawLimit = Number(params.limit ?? 20);
+        const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 20;
+        const items: T.WikiMentionCandidate[] = [];
+        if (!kind || kind === "page") {
+          for (const page of this.live(scope.workspaceId)) {
+            if (
+              q &&
+              !page.title.toLowerCase().includes(q) &&
+              !page.slug.toLowerCase().includes(q) &&
+              !page.folder.toLowerCase().includes(q)
+            ) {
+              continue;
+            }
+            items.push({
+              kind: "page",
+              id: page.id ?? `pg_${page.slug}`,
+              label: page.title,
+              subtitle: page.folder || null,
+              slug: page.slug,
+              folder: page.folder,
+              icon: page.icon ?? null,
+              href: `/workspace/${encodeURIComponent(scope.workspaceId)}/wiki/${encodeURIComponent(page.slug)}`,
+            });
+          }
+        }
+        return reply(200, { items: items.slice(0, limit) });
+      }),
+      resolveWikiMentions: within((_scope, params) => {
+        const refs = Array.isArray(params.refs) ? (params.refs as T.WikiMentionRef[]) : [];
+        const mentions: T.WikiResolvedMention[] = refs.map((ref) => ({
+          kind: ref.kind,
+          id: ref.id,
+          accessible: false,
+          label: null,
+          subtitle: null,
+          href: null,
+        }));
+        return reply(200, { mentions });
+      }),
       getWikiPage: onPage((scope, page) => reply(200, this.detail(page, scope))),
       createWikiPage: within((scope, params) => {
         const rawTitle = text(params.title)?.trim() ?? "";

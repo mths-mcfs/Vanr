@@ -12,10 +12,11 @@ import type {
   WikiTopRead,
   WikiTrashedPage,
 } from "@vanr/contract";
-import { can } from "@vanr/contract";
+import { can, WIKI_MENTION_KINDS, WIKI_MENTION_SEARCH_KINDS } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { PROP_TYPES, propText } from "@vanr/engine/props";
 import { diffText } from "@vanr/engine/wiki/diff";
+import { isValidMentionId } from "@vanr/engine/wiki/mentions";
 import { WIKI_PROP_LIMITS } from "@vanr/engine/wiki/props-vault";
 import { and, desc, eq, gte, ilike, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
@@ -90,6 +91,12 @@ import {
 } from "../wiki-checks";
 import { deleteWikiGitConfig, getWikiGitConfig, saveWikiGitConfig, syncWikiGit } from "../wiki-git";
 import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki-links";
+import {
+  MAX_RESOLVE_REFS,
+  resolveWikiMentions,
+  sanitizeMentionsLimit,
+  searchWikiMentions,
+} from "../wiki-mentions";
 import {
   checkNewDoc,
   compileExternalFaqPackage,
@@ -329,6 +336,47 @@ export function registerWiki(app: Hono<AppEnv>) {
       );
     });
     return c.json({ pages });
+  });
+
+  app.get(`${WORKSPACE}/wiki/mentions`, async (c) => {
+    const me = requireMember(c);
+    const query = readQuery(
+      c,
+      z.object({
+        q: z.string().trim().max(200).optional(),
+        kind: z.enum(WIKI_MENTION_SEARCH_KINDS).optional(),
+        limit: z.string().optional(),
+      }),
+    );
+    const items = await searchWikiMentions(c.get("deps").db, me, {
+      q: query.q,
+      kind: query.kind,
+      limit: sanitizeMentionsLimit(query.limit),
+    });
+    return c.json({ items });
+  });
+
+  app.post(`${WORKSPACE}/wiki/mentions/resolve`, async (c) => {
+    const me = requireMember(c);
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          refs: z
+            .array(
+              z
+                .object({
+                  kind: z.enum(WIKI_MENTION_KINDS),
+                  id: z.string().min(1).max(128).refine(isValidMentionId, "Invalid mention id"),
+                })
+                .strict(),
+            )
+            .max(MAX_RESOLVE_REFS),
+        })
+        .strict(),
+    );
+    const mentions = await resolveWikiMentions(c.get("deps").db, me, input.refs);
+    return c.json({ mentions });
   });
 
   app.post(`${WORKSPACE}/wiki/pages`, async (c) => {

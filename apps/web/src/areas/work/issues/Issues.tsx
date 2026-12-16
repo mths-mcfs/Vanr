@@ -31,10 +31,10 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/scree
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
+import { TaskPeek } from "../projects/TaskPeek.tsx";
 import { Board, type Move } from "./Board.tsx";
 import { IssueCommands } from "./Commands.tsx";
 import { completeFilter, EMPTY_FILTER, matches } from "./filter.ts";
-import { IssueDetail } from "./Issue.tsx";
 import { NewIssueDialog, usePrincipal } from "./NewIssue.tsx";
 import { sessionOpen, step } from "./rules.ts";
 import { type Actors, ISSUES_REFRESH_MS, SEARCH_MAX, useActors, useMyId, useOutcome } from "./shared.tsx";
@@ -477,9 +477,11 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
                 )}
               </div>
               {peeking && (
-                <aside className="work-peek" aria-label={t("peek.label")}>
-                  <Peek workspaceId={workspaceId} number={current.number} onClose={() => setPeek(false)} />
-                </aside>
+                <TaskPeek
+                  workspaceId={workspaceId}
+                  issueSeq={current.number}
+                  onClose={() => setPeek(false)}
+                />
               )}
             </div>
           )}
@@ -581,27 +583,6 @@ function IssueRow({
         />
       }
     />
-  );
-}
-
-/** The issue in the peek, read fresh by its number. */
-function Peek({
-  workspaceId,
-  number,
-  onClose,
-}: {
-  workspaceId: string;
-  number: number;
-  onClose: () => void;
-}) {
-  const t = useMessages("work");
-  const issue = useApiQuery("getIssueBySeq", { workspaceId, issueSeq: String(number) });
-  if (issue.isPending) return <PartLoading />;
-  if (issue.isError && issue.data === undefined)
-    return <PartError title={t("issue.failed")} error={issue.error} onRetry={() => void issue.refetch()} />;
-  // Keyed by the issue: switching the peek to another one starts its editors afresh.
-  return (
-    <IssueDetail key={issue.data.id} workspaceId={workspaceId} issue={issue.data} peek onClose={onClose} />
   );
 }
 
