@@ -97,12 +97,17 @@ type SessionInput = {
   keepOpen?: boolean;
   run?: { runId: string; channelId: string };
 };
-type SessionPlan = {
+export type SessionPlan = {
   input: SessionInput;
   channel: Awaited<ReturnType<typeof channelInWorkspace>>;
   channelId: string;
 };
-type Locked = { opened: SessionRow; saved: IssueRow; brief: Record<string, string> | null; kept: boolean };
+export type Locked = {
+  opened: SessionRow;
+  saved: IssueRow;
+  brief: Record<string, string> | null;
+  kept: boolean;
+};
 
 /**
  * The one way a session opens or attaches, whatever delegated (create, PATCH, a column, a mention, ask, or the agent's
@@ -211,7 +216,11 @@ export async function updateAndStartSession(
 }
 
 /** Before any lock: the agent and the person can talk, the issue reads open in `columnId`, the DM is open. */
-async function planSession(deps: AppDeps, input: SessionInput, columnId: string): Promise<SessionPlan> {
+export async function planSession(
+  deps: AppDeps,
+  input: SessionInput,
+  columnId: string,
+): Promise<SessionPlan> {
   const { db } = deps;
   const { agent, by, run } = input;
   if (agent.archivedAt) throw notFound("Agent not found");
@@ -238,7 +247,7 @@ async function planSession(deps: AppDeps, input: SessionInput, columnId: string)
  * Under the issue's row lock, in the caller's transaction: the session opens on the issue as `saved` there. With an
  * edit, `before` is the row the edit found under its lock.
  */
-async function openLocked(
+export async function openLocked(
   tx: Db,
   deps: AppDeps,
   plan: SessionPlan,
@@ -321,7 +330,7 @@ async function openLocked(
 }
 
 /** After the commit: the request goes to the person's DM and the runtime, or the issue is only published. */
-async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: Locked): Promise<SessionRow> {
+export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: Locked): Promise<SessionRow> {
   // What the agent reads is the issue as saved under the lock, not as this request first read it.
   const { channel, input } = plan;
   const { by } = input;

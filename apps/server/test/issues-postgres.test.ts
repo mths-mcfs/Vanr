@@ -22,10 +22,11 @@ import { addColumn, columnsOf, createIssue, setCriterion, updateIssue } from "..
 import { log } from "../src/logger";
 import { applyConsolidation, normalizeItems } from "../src/memory-consolidation";
 import { approveReview, queueMemoryReview } from "../src/memory-reviews";
-import { createProject, updateProject } from "../src/projects";
+import { createProject, createProjectStatus, deleteProjectStatus, updateProject } from "../src/projects";
 import { saveSkill } from "../src/routes/skills";
 import { reindex, reindexMany } from "../src/search-index";
 import type { RunningServer } from "../src/server";
+import { bulkUpdateIssues } from "../src/work-queries";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, gate, instrumented, outcome, sqlText, WAIT_MS } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
@@ -1048,6 +1049,192 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       } finally {
         release3.open();
         await Promise.allSettled(pending3);
+      }
+    });
+  }, 60_000);
+
+  test("bulk issue moves and project status deletion serialize cleanly without deadlocks or orphaned columns", async () => {
+    await withServer("bulk_del_st", async (server, admin, { workspaceId, userId }) => {
+      const { db } = server.deps;
+      const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
+      const by = { type: "person" as const, id: userId };
+
+      // Interleaving 1: deleteProjectStatus holds projects FOR SHARE -> lockBoard -> lockColumns and deletes
+      // `extra1` (remapping t1a to defaultTodo) while bulkUpdateIssues tries to move [t1a, t1b] into `extra1`.
+      const { project: p1, statuses: st1 } = await createProject(server.deps, me, {
+        name: "Bulk status race 1",
+        visibility: "workspace",
+      });
+      const defaultTodo1 = st1.find((s) => s.stage === "todo");
+      const inProg1 = st1.find((s) => s.stage === "in_progress");
+      if (!defaultTodo1 || !inProg1) throw new Error("missing default statuses");
+      const { status: extra1 } = await createProjectStatus(server.deps, me, p1.id, {
+        name: "Backlog",
+        stage: "todo",
+      });
+      const t1a = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p1.id,
+        columnId: extra1.id,
+        title: "Task 1a",
+        author: by,
+        viewer: me,
+      });
+      const t1b = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p1.id,
+        columnId: inProg1.id,
+        title: "Task 1b",
+        author: by,
+        viewer: me,
+      });
+
+      const held1 = gate();
+      const release1 = gate();
+      const pending1: Promise<unknown>[] = [];
+      try {
+        const deleting = deleteProjectStatus(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "board_columns"',
+              run: async () => {
+                held1.open();
+                await release1.opened;
+              },
+            },
+          }),
+          me,
+          p1.id,
+          extra1.id,
+          defaultTodo1.id,
+        );
+        pending1.push(deleting);
+        await held1.opened;
+
+        const bulkPids = new Set<number>();
+        let bulkDone = false;
+        const bulking = bulkUpdateIssues(withDb(server.deps, { pids: bulkPids }), me, {
+          issueIds: [t1a.id, t1b.id],
+          columnId: extra1.id,
+        })
+          .then(
+            () => 200,
+            (err: unknown) => {
+              if (err instanceof HttpError) return err.status;
+              throw err;
+            },
+          )
+          .finally(() => {
+            bulkDone = true;
+          });
+        pending1.push(bulking);
+        await waitForLockOrDone(admin, bulkPids, () => bulkDone, "bulkUpdateIssues");
+        release1.open();
+
+        const [remainingStatuses, bulkStatus] = await Promise.all([deleting, bulking]);
+        expect(bulkStatus).toBe(404);
+        expect(remainingStatuses.some((s) => s.id === extra1.id)).toBe(false);
+        const liveColIds1 = new Set(remainingStatuses.map((s) => s.id));
+        const finalRows1 = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.projectId, p1.id)));
+        const byId1 = new Map(finalRows1.map((r) => [r.id, r]));
+        expect(byId1.get(t1a.id)?.columnId).toBe(defaultTodo1.id);
+        expect(byId1.get(t1b.id)?.columnId).toBe(inProg1.id);
+        for (const r of finalRows1) expect(liveColIds1.has(r.columnId)).toBe(true);
+      } finally {
+        release1.open();
+        await Promise.allSettled(pending1);
+      }
+
+      // Interleaving 2: bulkUpdateIssues acquires projects FOR SHARE -> lockBoard -> lockColumns -> issues
+      // FOR NO KEY UPDATE first and moves [t2a, t2b] into `extra2`; concurrent deleteProjectStatus waits,
+      // then remaps BOTH moved tasks into `defaultTodo2` and deletes `extra2`.
+      const { project: p2, statuses: st2 } = await createProject(server.deps, me, {
+        name: "Bulk status race 2",
+        visibility: "workspace",
+      });
+      const defaultTodo2 = st2.find((s) => s.stage === "todo");
+      const inProg2 = st2.find((s) => s.stage === "in_progress");
+      if (!defaultTodo2 || !inProg2) throw new Error("missing default statuses");
+      const { status: extra2 } = await createProjectStatus(server.deps, me, p2.id, {
+        name: "Triage",
+        stage: "todo",
+      });
+      const t2a = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p2.id,
+        columnId: inProg2.id,
+        title: "Task 2a",
+        author: by,
+        viewer: me,
+      });
+      const t2b = await createIssue(server.deps, {
+        workspaceId,
+        projectId: p2.id,
+        columnId: inProg2.id,
+        title: "Task 2b",
+        author: by,
+        viewer: me,
+      });
+
+      const held2 = gate();
+      const release2 = gate();
+      const pending2: Promise<unknown>[] = [];
+      try {
+        const bulking = bulkUpdateIssues(
+          withDb(server.deps, {
+            pids: new Set(),
+            after: {
+              kind: "select",
+              match: 'from "issues"',
+              run: async () => {
+                held2.open();
+                await release2.opened;
+              },
+            },
+          }),
+          me,
+          { issueIds: [t2a.id, t2b.id], columnId: extra2.id },
+        );
+        pending2.push(bulking);
+        await held2.opened;
+
+        const delPids = new Set<number>();
+        let delDone = false;
+        const deleting = deleteProjectStatus(
+          withDb(server.deps, { pids: delPids }),
+          me,
+          p2.id,
+          extra2.id,
+          defaultTodo2.id,
+        ).finally(() => {
+          delDone = true;
+        });
+        pending2.push(deleting);
+        await waitForLockOrDone(admin, delPids, () => delDone, "deleteProjectStatus");
+        release2.open();
+
+        const [bulkRes, remainingStatuses2] = await Promise.all([bulking, deleting]);
+        expect(bulkRes.updatedIds.sort()).toEqual([t2a.id, t2b.id].sort());
+        expect(remainingStatuses2.some((s) => s.id === extra2.id)).toBe(false);
+        const liveColIds2 = new Set(remainingStatuses2.map((s) => s.id));
+        const finalRows2 = await db
+          .select()
+          .from(schema.issues)
+          .where(and(eq(schema.issues.workspaceId, workspaceId), eq(schema.issues.projectId, p2.id)));
+        expect(finalRows2).toHaveLength(2);
+        for (const r of finalRows2) {
+          expect(r.columnId).toBe(defaultTodo2.id);
+          expect(liveColIds2.has(r.columnId)).toBe(true);
+        }
+        expect(new Set(finalRows2.map((r) => r.boardPosition)).size).toBe(2);
+      } finally {
+        release2.open();
+        await Promise.allSettled(pending2);
       }
     });
   }, 60_000);

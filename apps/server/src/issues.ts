@@ -636,7 +636,7 @@ export async function checkParent(db: Db, viewer: IssueReader, parentId: string)
   });
 }
 
-const lockParents = (tx: Tx, workspaceId: string) =>
+export const lockParents = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-parents:${workspaceId}`}))`);
 
 /**
@@ -1132,15 +1132,30 @@ export async function createIssueTx(
   deps: AppDeps,
   tx: Tx,
   input: NewIssue & { processRunId?: string },
-  txOpts: { lockProjectIds?: readonly string[] } = {},
+  txOpts: {
+    lockProjectIds?: readonly string[];
+    lockedProjectIds?: ReadonlySet<string>;
+    boardLocked?: boolean;
+    columnsLocked?: boolean;
+    parentsLocked?: boolean;
+  } = {},
 ): Promise<{ row: IssueRow; afterCommit: () => Promise<void> }> {
   // Canonical lock order: projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents -> row locks.
-  const prelockIds =
-    txOpts.lockProjectIds !== undefined ? txOpts.lockProjectIds : input.projectId ? [input.projectId] : [];
-  const lockedProjects = await lockProjectsShare(tx, input.workspaceId, prelockIds);
-  await lockBoard(tx, input.workspaceId);
-  await lockColumns(tx, input.workspaceId);
-  if (input.parentId) await lockParents(tx, input.workspaceId);
+  const lockedProjects =
+    txOpts.lockedProjectIds !== undefined
+      ? txOpts.lockedProjectIds
+      : await lockProjectsShare(
+          tx,
+          input.workspaceId,
+          txOpts.lockProjectIds !== undefined
+            ? txOpts.lockProjectIds
+            : input.projectId
+              ? [input.projectId]
+              : [],
+        );
+  if (!txOpts.boardLocked) await lockBoard(tx, input.workspaceId);
+  if (!txOpts.columnsLocked) await lockColumns(tx, input.workspaceId);
+  if (input.parentId && !txOpts.parentsLocked) await lockParents(tx, input.workspaceId);
 
   const txDb = tx as unknown as Db;
   const viewer = input.viewer ?? viewerFromActor(input.workspaceId, input.author);
@@ -1577,6 +1592,8 @@ export interface UpdateIssueOptions {
   parentsLocked?: boolean;
   /** Pre-collected project IDs to lock `FOR SHARE` first before board/column/issue locks (S18). */
   lockProjectIds?: readonly string[];
+  /** Caller already holds `FOR SHARE` on these project IDs in canonical order (bulk updates). */
+  lockedProjectIds?: ReadonlySet<string>;
   /**
    * When defined, revalidated against the resolved destination column's `agentId` under `lockColumns` before
    * writing; throws `ColumnAgentChangedError` on mismatch so `PATCH /issues/:issueId` re-plans cleanly (S19).
@@ -1615,11 +1632,16 @@ export async function updateIssueTx(
   const touchesColumns = change.columnId !== undefined || change.projectId !== undefined;
   const touchesParents = change.parentId !== undefined || change.projectId !== undefined;
 
-  const prelockIds =
-    opts.lockProjectIds !== undefined
-      ? opts.lockProjectIds
-      : [...(row.projectId ? [row.projectId] : []), ...(change.projectId ? [change.projectId] : [])];
-  const lockedProjects = await lockProjectsShare(tx, row.workspaceId, prelockIds);
+  const lockedProjects =
+    opts.lockedProjectIds !== undefined
+      ? opts.lockedProjectIds
+      : await lockProjectsShare(
+          tx,
+          row.workspaceId,
+          opts.lockProjectIds !== undefined
+            ? opts.lockProjectIds
+            : [...(row.projectId ? [row.projectId] : []), ...(change.projectId ? [change.projectId] : [])],
+        );
 
   if (places && !opts.boardLocked) await lockBoard(tx, row.workspaceId);
   if (touchesColumns && !opts.columnsLocked) await lockColumns(tx, row.workspaceId);
@@ -1720,12 +1742,15 @@ export async function updateIssueTx(
   }
   const columnId = toCol?.id ?? current.columnId;
 
+  const archivedAt =
+    archived === undefined ? current.archivedAt : archived ? (current.archivedAt ?? at) : null;
   const targetProject = targetProjectAccess?.project ?? null;
   const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
   // S19: under `projects FOR SHARE -> lockColumns -> issues FOR NO KEY UPDATE`, verify the resolved column's
   // auto-delegation agent still matches what the route planned before checking delegate or writing anything.
   if (opts.expectedColumnAgentId !== undefined) {
     const liveColumnAgentId =
+      archivedAt === null &&
       toCol &&
       toCol.id !== current.columnId &&
       toCol.agentId &&
@@ -1846,8 +1871,6 @@ export async function updateIssueTx(
         .map((id) => fieldPatch.names[id] ?? id)
     : [];
   const completedAt = nextCompletedAt(current.completedAt, fromCol?.stage, toCol?.stage, at);
-  const archivedAt =
-    archived === undefined ? current.archivedAt : archived ? (current.archivedAt ?? at) : null;
   const beforeAudience = projectChanged ? await issueAudience(txDb, current) : null;
 
   const [next] = await tx

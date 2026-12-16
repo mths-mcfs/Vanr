@@ -248,7 +248,7 @@ async function projectStatusesIn(tx: Db | Tx, workspaceId: string, projectId: st
 }
 
 /** Checks that `sectorId` exists in the workspace, the caller is a member (or admin), and the sector is active. */
-async function requireWritableSector(tx: Tx, me: WorkspaceMember, sectorId: string): Promise<void> {
+export async function requireWritableSector(tx: Tx, me: WorkspaceMember, sectorId: string): Promise<void> {
   const [sector] = await tx
     .select({ id: sectors.id, archivedAt: sectors.archivedAt })
     .from(sectors)

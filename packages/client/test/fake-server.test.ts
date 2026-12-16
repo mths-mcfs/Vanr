@@ -493,4 +493,152 @@ describe("fake server", () => {
     });
     expect(wsLegacyFallback.delegate).toEqual({ type: "agent", id: "agt_1" });
   });
+
+  test("my-work, atomic bulk updates, templates, and project-scoped issue views work against the fake server", async () => {
+    const { api, workspaceId, server } = setup();
+
+    // Seeded templates include both a project template and a task template.
+    const seededTemplates = await api.listWorkTemplates({ workspaceId });
+    expect(seededTemplates.map((t) => t.kind).sort()).toEqual(["project", "task"]);
+
+    // Apply project template -> creates project + custom statuses + starter tasks + subtasks + checklists.
+    const projectTpl = seededTemplates.find((t) => t.kind === "project");
+    const taskTpl = seededTemplates.find((t) => t.kind === "task");
+    if (!projectTpl || !taskTpl) throw new Error("Expected seeded project and task templates");
+
+    const appliedProject = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: projectTpl.id,
+      body: { name: "Q1 Release", visibility: "workspace" },
+    });
+    expect(appliedProject.projectId).toBeTruthy();
+    const createdProj = await api.getProject({
+      workspaceId,
+      projectId: appliedProject.projectId as string,
+    });
+    expect(createdProj.name).toBe("Q1 Release");
+    expect(createdProj.statuses?.map((s) => s.name)).toEqual([
+      "Planning",
+      "Building",
+      "Review",
+      "Launched",
+      "Dropped",
+    ]);
+    const projIssues = await api.listIssues({
+      workspaceId,
+      query: { projectId: createdProj.id },
+    });
+    const scopeTask = projIssues.find((i) => i.title === "Confirm launch scope");
+    expect(scopeTask?.subIssues).toHaveLength(2);
+    expect(await api.listIssueChecklists({ workspaceId, issueId: scopeTask?.id ?? "" })).toHaveLength(1);
+
+    // Apply task template into the new project.
+    const appliedTask = await api.applyWorkTemplate({
+      workspaceId,
+      templateId: taskTpl.id,
+      body: { projectId: createdProj.id, name: "Fix sensor drift" },
+    });
+    expect(appliedTask.issueId).toBeTruthy();
+    const appliedChecklists = await api.listIssueChecklists({
+      workspaceId,
+      issueId: appliedTask.issueId as string,
+    });
+    expect(appliedChecklists[0]?.items.map((x) => x.title)).toEqual([
+      "Confirm root cause",
+      "Verify fix on staging",
+    ]);
+
+    // My Work buckets (overdue, today, upcoming, noDate) + ACL exclusion.
+    const tOver = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Past due",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-01",
+      },
+    });
+    const tToday = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Due today",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-03",
+      },
+    });
+    const tUpcoming = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Next week",
+        projectId: "prj_firmware",
+        assignee: { type: "person", id: "user_ada" },
+        dueDate: "2026-11-10",
+      },
+    });
+    const tNoDate = await api.createIssue({
+      workspaceId,
+      body: {
+        title: "Backlog",
+        projectId: "prj_board",
+        assignee: { type: "person", id: "user_ada" },
+      },
+    });
+    const myWork = await api.getMyWork({ workspaceId, query: { today: "2026-11-03" } });
+    expect(myWork.overdue.map((i) => i.id)).toEqual([tOver.id]);
+    expect(myWork.today.map((i) => i.id)).toEqual([tToday.id]);
+    expect(myWork.upcoming.map((i) => i.id)).toEqual([tUpcoming.id]);
+    expect(myWork.noDate.map((i) => i.id)).toEqual([tNoDate.id]);
+
+    // Bulk update succeeds atomically, and rolls back completely when one ID is invisible to Sam.
+    const bulkRes = await api.bulkUpdateIssues({
+      workspaceId,
+      body: {
+        issueIds: [tOver.id, tToday.id],
+        priority: "urgent",
+        labelsAdd: ["sprint-1"],
+      },
+    });
+    expect(bulkRes.updatedIds).toEqual([tOver.id, tToday.id]);
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    server.signIn("user_sam");
+    const bulkHiddenErr = await api
+      .bulkUpdateIssues({
+        workspaceId,
+        body: { issueIds: [tOver.id, tNoDate.id], priority: "low" },
+      })
+      .catch((e) => e);
+    expect(bulkHiddenErr).toMatchObject({ status: 404, code: "not_found" });
+    // tOver stayed urgent (atomic rollback).
+    expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
+      "urgent",
+    );
+
+    // Project-scoped layout-only saved views (no filter predicates required) + ACL.
+    server.signIn("user_ada");
+    const privView = await api.createIssueView({
+      workspaceId,
+      body: {
+        name: "Board by priority",
+        projectId: "prj_board",
+        viewType: "board",
+        groupBy: "priority",
+        sortBy: [{ key: "dueDate", dir: "asc" }],
+        columns: ["title", "priority", "dueDate"],
+        shared: true,
+      },
+    });
+    expect(privView.projectId).toBe("prj_board");
+    expect(privView.filter).toEqual({ match: "all", rules: [] });
+    expect(privView.viewType).toBe("board");
+
+    server.signIn("user_sam");
+    expect(await api.listIssueViews({ workspaceId })).toEqual([]);
+    expect(
+      await api.listIssueViews({ workspaceId, query: { projectId: "prj_board" } }).catch((e) => e),
+    ).toMatchObject({ status: 404, code: "not_found" });
+  });
 });
