@@ -10,13 +10,17 @@ import { dirname, join, resolve } from "node:path";
 import type { AgentRef, HarnessEvent, HarnessTurnResult, opArgs } from "@vanr/engine/runner-protocol";
 import { z } from "zod";
 import { type Access, inside, RunnerError } from "./access";
+import { runAcpTurn } from "./acp";
+import { type AcpPreset, getAcpPreset } from "./acp-presets";
 import { type CliBins, type CliWatch, cliEnv } from "./cli";
-import { ensureDir, writePrivate } from "./config";
+import { type AcpConfig, ensureDir, writePrivate } from "./config";
 import { maybe, parseLine } from "./lines";
 import { MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV, type McpBridge, type ToolOutcome } from "./mcp";
 import { sandboxed } from "./ops";
 import {
+  type AgentAcpState,
   type AgentCli,
+  agentAcpState,
   agentCli,
   CLI_DOMAINS,
   type CommandSandbox,
@@ -321,6 +325,8 @@ export class Harnesses {
       mcpCommand: string[];
       sandbox: CommandSandbox;
       policy: PolicyContext;
+      acp?: AcpConfig | null | (() => AcpConfig | null | undefined);
+      which?: (name: string) => string | null;
     },
   ) {}
 
@@ -363,7 +369,14 @@ export class Harnesses {
     },
   ): Promise<HarnessTurnResult> {
     if (args.executor !== "claude_code" && args.executor !== "codex") {
-      throw new RunnerError("unsupported", `Executor "${args.executor}" is not supported by this runner yet`);
+      const preset = getAcpPreset(args.executor);
+      if (!preset) {
+        throw new RunnerError(
+          "unsupported",
+          `Executor "${args.executor}" is not supported by this runner yet`,
+        );
+      }
+      return await this.runAcpPresetTurn(agent, args, io, preset);
     }
     const executor = args.executor;
     this.opts.access.requireTool(executor === "codex" ? "codex" : "claude");
@@ -447,6 +460,103 @@ export class Harnesses {
       cli?.release();
       this.running--;
       if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  private async runAcpPresetTurn(
+    agent: AgentRef,
+    args: HarnessTurnArgs,
+    io: {
+      signal: AbortSignal;
+      emit: (event: HarnessEvent) => void;
+      callTool: (name: string, input: unknown) => Promise<ToolOutcome>;
+    },
+    preset: AcpPreset,
+  ): Promise<HarnessTurnResult> {
+    this.opts.access.requireTool(preset.tool);
+    this.opts.cli.requireReady(preset.executor);
+    const sandboxStatus = this.opts.sandbox.status();
+    if (!isolated(sandboxStatus)) {
+      throw new RunnerError(
+        "sandbox_not_ready",
+        sandboxStatus.reason ?? "Live OS sandbox is required for ACP harnesses",
+      );
+    }
+    if (this.running >= MAX_PROCESSES) {
+      throw new RunnerError(
+        "no_slot",
+        "This environment is already thinking for other agents; try again soon",
+      );
+    }
+    const acp = typeof this.opts.acp === "function" ? (this.opts.acp() ?? null) : (this.opts.acp ?? null);
+    const bin = preset.resolveBin({
+      bins: this.opts.bins,
+      acp,
+      which: this.opts.which,
+    });
+    if (!bin) {
+      throw new RunnerError(
+        "not_logged_in",
+        preset.authMode === "configured"
+          ? `${preset.name} is not configured in this environment`
+          : `${preset.name} is not installed in this environment`,
+      );
+    }
+    this.running++;
+    const timeoutSeconds = Math.min(args.timeoutSeconds ?? DEFAULT_TIMEOUT_S, 86_400);
+    let bridge: { token: string; close: () => void } | null = null;
+    let acpState: AgentAcpState | null = null;
+    const turnAbort = new AbortController();
+    const stop = () => turnAbort.abort();
+    const onParentAbort = () => turnAbort.abort();
+    io.signal.addEventListener("abort", onParentAbort, { once: true });
+    this.children.add(stop);
+    try {
+      if (io.signal.aborted) throw new RunnerError("canceled", "Canceled");
+      const cwd = this.opts.access.agentRoot(agent, join(this.opts.home, "harness", "work"));
+      acpState = agentAcpState(preset.executor, this.opts.policy, bin, agent);
+      bridge = await this.opts.bridge.open(args.tools, io.callTool);
+      if (io.signal.aborted) throw new RunnerError("canceled", "Canceled");
+      const mcp = this.mcpReadable();
+      const box = {
+        readable: [...acpState.read, ...mcp.outside],
+        writable: acpState.write,
+        denyRead: acpState.denyRead,
+        denyWrite: acpState.denyWrite,
+        runnerInner: { read: [...mcp.inner], write: [cwd, ...acpState.innerWrite] },
+        domains: preset.domains({ acp }),
+        network: args.network ?? { mode: "off" as const, domains: [] },
+      };
+      return await runAcpTurn({
+        cmd: bin,
+        argv: preset.acpArgs({ acp, stateDir: acpState.stateDir }),
+        cwd,
+        system: args.system,
+        prompt: args.prompt,
+        ...(args.model ? { model: args.model } : {}),
+        env: acpState.env,
+        mcp: {
+          command: this.opts.mcpCommand,
+          token: bridge.token,
+          socketPath: this.opts.bridge.path,
+          serverName: MCP_SERVER_NAME,
+          allowedTools: args.tools.map((t) => t.name),
+        },
+        box,
+        sandbox: this.opts.sandbox,
+        policy: this.opts.policy,
+        timeoutMs: timeoutSeconds * 1000,
+        io: {
+          signal: turnAbort.signal,
+          emit: io.emit,
+        },
+      });
+    } finally {
+      io.signal.removeEventListener("abort", onParentAbort);
+      this.children.delete(stop);
+      bridge?.close();
+      acpState?.release();
+      this.running--;
     }
   }
 

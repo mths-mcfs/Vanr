@@ -6,8 +6,9 @@
 // status`, `codex login status`). If the CLI is not on the plan, the turn does not run.
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import type { RunnerCli } from "@vanr/contract";
+import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
 import {
   blockedEnv as blockedEnvName,
   type CliStates,
@@ -15,13 +16,26 @@ import {
 } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { RunnerError } from "./access";
+import {
+  ACP_BLOCKED_ENV,
+  ACP_PRESETS,
+  ACP_RESERVED_ENV,
+  type AcpAuthMode,
+  type CliRun,
+  getAcpPreset,
+} from "./acp-presets";
+import type { AcpConfig } from "./config";
 
 const RUNNER_PREFIX = `${PRODUCT.slug.toUpperCase()}_`;
 
-export const blockedEnv = blockedEnvName;
+export const blockedEnv = (name: string) => blockedEnvName(name) || ACP_BLOCKED_ENV.has(name);
 
 /** Names an agent secret may not have (plus the runner's own variables). */
-export const reservedSecretName = (name: string) => reservedName(name) || name.startsWith(RUNNER_PREFIX);
+export const reservedSecretName = (name: string) =>
+  reservedName(name) ||
+  ACP_BLOCKED_ENV.has(name) ||
+  ACP_RESERVED_ENV.has(name) ||
+  name.startsWith(RUNNER_PREFIX);
 
 /**
  * Environment of a process the runner starts: the runner's own minus the blocked variables, the agent's
@@ -46,30 +60,42 @@ export function cliEnv(
 export function noPlanEnv(root: string): Record<string, string> {
   const claude = join(root, ".cli", "claude");
   const codex = join(root, ".cli", "codex");
-  for (const dir of [claude, codex]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return { CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex };
+  const antigravity = join(root, ".cli", "antigravity");
+  for (const dir of [claude, codex, antigravity]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return { CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, ANTIGRAVITY_APP_DATA_DIR: antigravity };
 }
 
-export type Executor = "claude_code" | "codex";
+export type Executor = HarnessExecutor;
 export interface CliBins {
   claude: string;
   codex: string;
+  antigravity?: string;
+  acp?: string;
+  opencode?: string;
+  cursor?: string;
+  cline?: string;
+  copilot?: string;
+  hermes?: string;
 }
 
-type Run = (
-  cmd: string,
-  args: string[],
-) => { status: number | null; stdout: string; stderr?: string; error?: Error };
+type Run = CliRun;
 
-const defaultRun: Run = (cmd, args) => {
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 8000, env: cliEnv() });
-  return {
-    status: r.status,
-    stdout: `${r.stdout ?? ""}`,
-    stderr: `${r.stderr ?? ""}`,
-    ...(r.error ? { error: r.error } : {}),
+const makeDefaultRun =
+  (baseEnv: Record<string, string | undefined>): Run =>
+  (cmd, args, opts) => {
+    const r = spawnSync(cmd, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: opts?.timeoutMs ?? 8000,
+      env: opts?.env ?? cliEnv({}, baseEnv),
+    });
+    return {
+      status: r.status,
+      stdout: `${r.stdout ?? ""}`,
+      stderr: `${r.stderr ?? ""}`,
+      ...(r.error ? { error: r.error } : {}),
+    };
   };
-};
 
 const word = (v: unknown) => (typeof v === "string" && /^[\w.-]{1,40}$/.test(v) ? v : null);
 
@@ -126,24 +152,59 @@ function codexState(run: Run, bin: string): RunnerCli | null {
 
 const TTL_MS = 10 * 60_000;
 
+export interface CliWatchOptions {
+  bins: CliBins;
+  installed: HarnessExecutor[] | (() => HarnessExecutor[]);
+  acp?: AcpConfig | null | (() => AcpConfig | null | undefined);
+  home?: string;
+  env?: Record<string, string | undefined>;
+  which?: (name: string) => string | null;
+  run?: Run;
+  now?: () => number;
+}
+
 /** State of the CLIs, kept for 10 minutes (`hello` and `cli.changed` carry it to the server). */
 export class CliWatch {
   private cache: { at: number; value: CliStates } | null = null;
 
-  constructor(
-    private readonly opts: { bins: CliBins; installed: Executor[]; run?: Run; now?: () => number },
-  ) {}
+  constructor(private readonly opts: CliWatchOptions) {}
+
+  private getAcp(): AcpConfig | null {
+    const raw = typeof this.opts.acp === "function" ? this.opts.acp() : this.opts.acp;
+    return raw ?? null;
+  }
+
+  private getInstalled(): HarnessExecutor[] {
+    return typeof this.opts.installed === "function" ? this.opts.installed() : this.opts.installed;
+  }
 
   private detect(): CliStates {
-    const run = this.opts.run ?? defaultRun;
+    const env = this.opts.env ?? process.env;
+    const run = this.opts.run ?? makeDefaultRun(env);
+    const installed = this.getInstalled();
+    const acp = this.getAcp();
+    const home = this.opts.home ?? homedir();
+    const now = (this.opts.now ?? Date.now)();
     const out: CliStates = {};
-    if (this.opts.installed.includes("claude_code")) {
+    if (installed.includes("claude_code")) {
       const s = claudeState(run, this.opts.bins.claude);
       if (s) out.claude_code = s;
     }
-    if (this.opts.installed.includes("codex")) {
+    if (installed.includes("codex")) {
       const s = codexState(run, this.opts.bins.codex);
       if (s) out.codex = s;
+    }
+    for (const preset of ACP_PRESETS) {
+      if (!installed.includes(preset.executor)) continue;
+      const bin = preset.resolveBin({
+        bins: this.opts.bins,
+        acp,
+        env,
+        which: this.opts.which,
+      });
+      if (!bin) continue;
+      const s = preset.detect({ bin, run, acp, home, env, which: this.opts.which, now });
+      if (s) out[preset.executor] = s;
     }
     return out;
   }
@@ -154,11 +215,25 @@ export class CliWatch {
     return this.cache.value;
   }
 
-  /** Before using the CLI: it must be on the plan. Checks again if the cache says it is not. */
-  requireSubscription(executor: Executor): RunnerCli {
+  /** Before using any harness executor: checks subscription login or explicit local configuration. */
+  requireReady(executor: HarnessExecutor): RunnerCli {
+    const preset = getAcpPreset(executor);
+    const authMode: AcpAuthMode = preset?.authMode ?? "subscription";
+    const expectedLogin = authMode === "configured" ? "configured" : "subscription";
+    const name =
+      preset?.name ??
+      (executor === "codex" ? "Codex" : executor === "claude_code" ? "Claude Code" : executor);
+
     let state = this.states()[executor];
-    if (state?.login !== "subscription") state = this.states(true)[executor];
-    const name = executor === "codex" ? "Codex" : "Claude Code";
+    if (state?.login !== expectedLogin) state = this.states(true)[executor];
+
+    if (authMode === "configured") {
+      if (!state || state.login !== "configured") {
+        throw new RunnerError("not_logged_in", `${name} is not configured in this environment`);
+      }
+      return state;
+    }
+
     if (!state) throw new RunnerError("not_logged_in", `${name} is not installed in this environment`);
     if (state.login === "api_key")
       throw new RunnerError(
@@ -168,5 +243,10 @@ export class CliWatch {
     if (state.login !== "subscription")
       throw new RunnerError("not_logged_in", `${name} in this environment is not logged in to a plan`);
     return state;
+  }
+
+  /** Before using the CLI: it must be on the plan. Checks again if the cache says it is not. */
+  requireSubscription(executor: "claude_code" | "codex"): RunnerCli {
+    return this.requireReady(executor);
   }
 }

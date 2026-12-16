@@ -13,11 +13,22 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { existsSync, linkSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
-import type { RunnerSandbox } from "@vanr/contract";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { HarnessExecutor, RunnerSandbox } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { agentDir, inside, type Principal, protectedUnder, RunnerError } from "./access";
 import { which } from "./jobs";
@@ -169,7 +180,7 @@ export class NetworkModes {
 }
 
 /** Domains the CLI itself uses to think (the plan login and the API). */
-export const CLI_DOMAINS: Record<"claude_code" | "codex", string[]> = {
+export const CLI_DOMAINS: Record<"claude_code" | "codex" | "antigravity", string[]> = {
   claude_code: [
     "api.anthropic.com",
     "*.anthropic.com",
@@ -179,6 +190,14 @@ export const CLI_DOMAINS: Record<"claude_code" | "codex", string[]> = {
     "*.claude.com",
   ],
   codex: ["chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com"],
+  antigravity: [
+    "*.googleapis.com",
+    "googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+  ],
 };
 
 /** Known Unix sockets outside the home: the user bus, Docker, X11, key agents. */
@@ -219,14 +238,16 @@ export interface PolicyContext {
   uid: number;
   /** The runner's PATH (its folders inside the home come back for reading, minus the sensitive ones). */
   path: string;
-  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); else under the home. */
-  cliDirs?: Partial<Record<"claude_code" | "codex", string>>;
+  /** The person's CLI folders when they moved them (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`); else under the home. */
+  cliDirs?: Partial<Record<"claude_code" | "codex" | "antigravity", string>>;
 }
 
 export const defaultPolicyContext = (runnerHome: string): PolicyContext => {
-  const cliDirs: Partial<Record<"claude_code" | "codex", string>> = {};
+  const cliDirs: Partial<Record<"claude_code" | "codex" | "antigravity", string>> = {};
   if (process.env.CLAUDE_CONFIG_DIR) cliDirs.claude_code = resolve(process.env.CLAUDE_CONFIG_DIR);
   if (process.env.CODEX_HOME) cliDirs.codex = resolve(process.env.CODEX_HOME);
+  if (process.env.ANTIGRAVITY_APP_DATA_DIR)
+    cliDirs.antigravity = resolve(process.env.ANTIGRAVITY_APP_DATA_DIR);
   return {
     home: homedir(),
     runnerHome,
@@ -357,13 +378,151 @@ export const noLoginFile = (executor: "claude_code" | "codex") =>
 export const personalCliDir = (executor: "claude_code" | "codex", ctx: PolicyContext) =>
   ctx.cliDirs?.[executor] ?? join(ctx.home, CLI_STATE[executor].dir);
 
+const CLI_STATE_FOLDER: Record<HarnessExecutor, string> = {
+  claude_code: "claude",
+  codex: "codex",
+  antigravity: "antigravity",
+  acp: "acp",
+  opencode: "opencode",
+  cursor: "cursor",
+  cline: "cline",
+  copilot: "copilot",
+  hermes: "hermes",
+};
+
 /**
  * The agent's own state of a CLI, in the runner folder: one per agent, sector and CLI, so one agent neither
  * reads nor resumes another's sessions (nor its own from another sector), and none of them sees the person's.
  */
-export function agentCliStateDir(ctx: PolicyContext, agent: Principal, executor: "claude_code" | "codex") {
-  return join(resolve(ctx.runnerHome), "cli", agentDir(agent), CLI_STATE[executor].folder);
+export function agentCliStateDir(ctx: PolicyContext, agent: Principal, executor: HarnessExecutor) {
+  return join(resolve(ctx.runnerHome), "cli", agentDir(agent), CLI_STATE_FOLDER[executor]);
 }
+
+const ANTIGRAVITY_TOKEN_FILES = ["antigravity-oauth-token", "acp_token.json", "oauth_creds.json"] as const;
+const ANTIGRAVITY_TOKEN_MAX_BYTES = 256 * 1024;
+const RAW_TOKEN_RE = /^[A-Za-z0-9._~+/=-]{8,8192}$/;
+
+export interface AntigravityTokenMatch {
+  kind: "subscription" | "api_key";
+  path: string;
+  filename: (typeof ANTIGRAVITY_TOKEN_FILES)[number];
+}
+
+/** Candidate personal Antigravity app-data folders on this host. */
+export function personalAntigravityDirs(ctx: Pick<PolicyContext, "home" | "cliDirs">): string[] {
+  if (ctx.cliDirs?.antigravity) return [resolve(ctx.cliDirs.antigravity)];
+  return [join(ctx.home, ".gemini", "antigravity-cli"), join(ctx.home, ".config", "antigravity-cli")];
+}
+
+function nonEmptyField(obj: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) return val.trim();
+  }
+  return null;
+}
+
+function isExpiredToken(obj: Record<string, unknown>, now: number): boolean {
+  for (const key of ["expiry_date", "expires_at", "expiresAt"]) {
+    const raw = obj[key];
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const ms = raw < 1e12 ? raw * 1000 : raw;
+      return ms <= now;
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed <= now;
+    }
+  }
+  return false;
+}
+
+function classifyAntigravityTokenFile(
+  path: string,
+  filename: (typeof ANTIGRAVITY_TOKEN_FILES)[number],
+  now: number,
+): AntigravityTokenMatch | null {
+  let real: string;
+  try {
+    real = realpathSync(path);
+    const st = statSync(real);
+    if (!st.isFile() || st.size === 0 || st.size > ANTIGRAVITY_TOKEN_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  let text: string;
+  try {
+    text = readFileSync(real, "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!text) return null;
+  if (text.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const method = nonEmptyField(obj, [
+      "authMethod",
+      "auth_method",
+      "authType",
+      "auth_type",
+      "type",
+    ])?.toLowerCase();
+    if (method === "api_key" || method === "api-key") return { kind: "api_key", path: real, filename };
+    const hasOAuth =
+      nonEmptyField(obj, [
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+        "oauth_token",
+        "oauthToken",
+        "token",
+        "id_token",
+        "idToken",
+      ]) !== null;
+    if (hasOAuth) {
+      const hasRefresh = nonEmptyField(obj, ["refresh_token", "refreshToken"]) !== null;
+      if (!hasRefresh && isExpiredToken(obj, now)) return null;
+      return { kind: "subscription", path: real, filename };
+    }
+    if (nonEmptyField(obj, ["api_key", "apiKey"]) !== null) return { kind: "api_key", path: real, filename };
+    return null;
+  }
+  if (filename === "antigravity-oauth-token" && RAW_TOKEN_RE.test(text)) {
+    return { kind: "subscription", path: real, filename };
+  }
+  return null;
+}
+
+/** Finds an Antigravity OAuth (or API-key) token file in the configured or default personal data folders. */
+export function findAntigravityTokenFile(input: {
+  home: string;
+  appDataDir?: string | null;
+  now?: number;
+}): AntigravityTokenMatch | null {
+  const dirs = input.appDataDir
+    ? [resolve(input.appDataDir)]
+    : [join(input.home, ".gemini", "antigravity-cli"), join(input.home, ".config", "antigravity-cli")];
+  const now = input.now ?? Date.now();
+  let apiKeyMatch: AntigravityTokenMatch | null = null;
+  for (const dir of dirs) {
+    for (const filename of ANTIGRAVITY_TOKEN_FILES) {
+      const match = classifyAntigravityTokenFile(join(dir, filename), filename, now);
+      if (match?.kind === "subscription") return match;
+      if (match?.kind === "api_key" && !apiKeyMatch) apiKeyMatch = match;
+    }
+  }
+  return apiKeyMatch;
+}
+
+export const noAntigravityLoginFile = () =>
+  "Antigravity has no OAuth token file in this environment; sign in with your account so agent sessions can read it in isolation.";
 
 /** Live sessions per login link: the link goes away with the last one. */
 const loginUsers = new Map<string, number>();
@@ -479,6 +638,129 @@ export function agentCli(
   };
 }
 
+/** Live sessions per isolated ACP token link: reused across concurrent turns and removed on last release. */
+const activeTokenLinks = new Map<string, number>();
+
+function stageTokenFile(source: string, dest: string): void {
+  const existing = activeTokenLinks.get(dest) ?? 0;
+  if (existing > 0 && existsSync(dest)) {
+    activeTokenLinks.set(dest, existing + 1);
+    return;
+  }
+  const tmp = `${dest}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    try {
+      linkSync(source, tmp);
+    } catch (err) {
+      const code = err instanceof Error && "code" in err ? String(err.code) : "";
+      if (code !== "EXDEV") throw err;
+      writeFileSync(tmp, readFileSync(source), { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+    }
+    renameSync(tmp, dest);
+  } catch (err) {
+    const code = err instanceof Error && "code" in err ? String(err.code) : "error";
+    throw new RunnerError(
+      "not_logged_in",
+      `The Antigravity OAuth token could not be isolated for agent sessions (${code})`,
+    );
+  } finally {
+    // POSIX rename(2) is a no-op when tmp and dest hard-link the same inode; always remove tmp.
+    rmSync(tmp, { force: true });
+  }
+  activeTokenLinks.set(dest, existing + 1);
+}
+
+function releaseTokenFile(dest: string): void {
+  const left = (activeTokenLinks.get(dest) ?? 1) - 1;
+  if (left > 0) {
+    activeTokenLinks.set(dest, left);
+    return;
+  }
+  activeTokenLinks.delete(dest);
+  rmSync(dest, { force: true });
+}
+
+function binDirsFor(bin: string | null, ctx: PolicyContext): string[] {
+  if (!bin || (!isAbsolute(bin) && !bin.includes(sep))) return [];
+  const home = resolve(ctx.home);
+  const runner = resolve(ctx.runnerHome);
+  return [...new Set([dirname(resolve(bin)), dirname(realOrSelf(bin))])].filter(
+    (d) => d !== home && !inside(d, runner) && !inside(runner, d) && !sensitive(d),
+  );
+}
+
+export interface AgentAcpState {
+  stateDir: string;
+  read: string[];
+  write: string[];
+  denyRead: string[];
+  denyWrite: string[];
+  innerWrite: string[];
+  env: Record<string, string>;
+  release(): void;
+}
+
+/**
+ * Isolated per-agent state for an ACP harness inside the mandatory OS sandbox.
+ * Personal CLI folders never mount; for Antigravity, only the validated OAuth token file is staged read-only
+ * into the agent's own state directory and unlinked when the turn ends.
+ */
+export function agentAcpState(
+  executor: Exclude<HarnessExecutor, "claude_code" | "codex">,
+  ctx: PolicyContext,
+  bin: string | null,
+  agent: Principal,
+): AgentAcpState {
+  const read = binDirsFor(bin, ctx);
+  if (executor === "antigravity") {
+    const token = findAntigravityTokenFile({
+      home: ctx.home,
+      appDataDir: ctx.cliDirs?.antigravity,
+    });
+    if (!token || token.kind !== "subscription") {
+      throw new RunnerError(
+        "not_logged_in",
+        token?.kind === "api_key"
+          ? "Antigravity in this environment uses an API key, not a plan; log in with your subscription"
+          : noAntigravityLoginFile(),
+      );
+    }
+    const stateDir = agentCliStateDir(ctx, agent, "antigravity");
+    const dataDir = join(stateDir, "data");
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const tokenDest = join(dataDir, token.filename);
+    stageTokenFile(token.path, tokenDest);
+    let released = false;
+    return {
+      stateDir,
+      read,
+      write: [],
+      denyRead: [],
+      denyWrite: [tokenDest],
+      innerWrite: [stateDir],
+      env: { ANTIGRAVITY_APP_DATA_DIR: dataDir },
+      release: () => {
+        if (released) return;
+        released = true;
+        releaseTokenFile(tokenDest);
+      },
+    };
+  }
+  const stateDir = agentCliStateDir(ctx, agent, executor);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  return {
+    stateDir,
+    read,
+    write: [],
+    denyRead: [],
+    denyWrite: [],
+    innerWrite: [stateDir],
+    env: {},
+    release: () => {},
+  };
+}
+
 /**
  * File policy of an agent process. `readable` and `writable` are the agent's folders (and the
  * process's extra ones); everything under the home and the runner folder become unreadable, the session sockets
@@ -512,7 +794,11 @@ export function fsPolicy(
   const writable = [...input.writable.filter(keepOut), ...innerWrite];
   const readable = [...input.readable.filter(keepOut), ...innerRead, ...writable, ...pathDirsInHome(ctx)];
   const scan = protectedUnder(input.writable.filter(keepOut), input.liberated ?? []);
-  const personal = [personalCliDir("claude_code", ctx), personalCliDir("codex", ctx)];
+  const personal = [
+    personalCliDir("claude_code", ctx),
+    personalCliDir("codex", ctx),
+    ...personalAntigravityDirs(ctx),
+  ];
   return {
     denyRead: existing([
       ...HOME_ROOTS,

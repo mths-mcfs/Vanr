@@ -8,8 +8,9 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { RunnerAccess } from "@vanr/contract";
+import type { HarnessExecutor, RunnerAccess } from "@vanr/contract";
 import {
+  ACP_HARNESS_FEATURE,
   type AgentRef,
   BROWSER_GUARD_FEATURE,
   type CliStates,
@@ -27,6 +28,7 @@ import {
   type RunnerError as RunnerErrorBody,
   type RunnerFrame,
   type RunnerOp,
+  type RunnerTool,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
   SECTOR_SCOPE_FEATURE,
@@ -37,11 +39,12 @@ import {
 } from "@vanr/engine/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
-import { Access, type Principal, RunnerError, scopeKey, sectorPrincipal } from "./access";
+import { Access, type Principal, RunnerError, reduceRunnerAccess, scopeKey, sectorPrincipal } from "./access";
+import { detectAcpExecutors } from "./acp-presets";
 import type { BrowserDriver } from "./browser";
 import { CdpBrowser, type CdpBrowserOptions, sentHook } from "./cdp";
 import { BROWSER_NO_SANDBOX_ENV, findChrome } from "./chrome";
-import { CliWatch } from "./cli";
+import { type CliBins, CliWatch } from "./cli";
 import {
   configMtime,
   RUNNER_VERSION,
@@ -108,15 +111,15 @@ function mergeMasks(masks: Masks, all: Masks | null): Masks {
 
 export interface RunnerClientOptions {
   home: string;
-  /** Installed executors; without it, looks for `claude` and `codex` in PATH. */
-  executors?: ("claude_code" | "codex")[];
+  /** Installed executors; without it, looks for `claude`, `codex`, and registered ACP presets. */
+  executors?: HarnessExecutor[];
   /** The agent's browser; without it, uses the Chrome/Chromium of this environment if it finds one. */
   browser?: BrowserDriver | null;
   /** For tests: name resolver of the browser proxy and an accepted self-signed certificate. */
   browserTest?: Pick<CdpBrowserOptions, "resolve" | "insecureTls">;
   log?: (line: string) => void;
-  /** For tests: Claude Code and Codex executables (a fake in place of the real one). */
-  bins?: { claude?: string; codex?: string };
+  /** For tests: CLI executables (a fake in place of the real one). */
+  bins?: Partial<CliBins>;
   /** For tests: base wait of the backoff. */
   backoffBaseMs?: number;
   /** How to start this runner's MCP server (the harness CLI starts that command). */
@@ -141,6 +144,7 @@ const FEATURES = [
   SECTOR_PRINCIPAL_FEATURE,
   VALIDATE_RUN_FEATURE,
   STAGING_OVERLAY_FEATURE,
+  ACP_HARNESS_FEATURE,
 ];
 
 /**
@@ -259,7 +263,7 @@ export class RunnerClient {
   /** This connection's hello went neutral: the real one goes on a new connection once the secrets are read. */
   private helloNeutral = false;
   private welcomeWaiters: (() => void)[] = [];
-  private readonly executors: ("claude_code" | "codex")[];
+  private readonly executors: HarnessExecutor[] | null;
   private readonly browser: BrowserDriver | null;
   private sandbox: CommandSandbox;
   private readonly policy: PolicyContext;
@@ -299,15 +303,13 @@ export class RunnerClient {
       close: async () => {},
     };
     this.sandboxReady = this.openSandbox();
-    const bins = {
+    const bins: CliBins = {
       claude: opts.bins?.claude ?? which("claude") ?? "claude",
       codex: opts.bins?.codex ?? which("codex") ?? "codex",
+      ...(opts.bins?.antigravity ? { antigravity: opts.bins.antigravity } : {}),
+      ...(opts.bins?.acp ? { acp: opts.bins.acp } : {}),
     };
-    this.executors =
-      opts.executors ??
-      [which("claude") ? "claude_code" : null, which("codex") ? "codex" : null].filter(
-        (e): e is "claude_code" | "codex" => e !== null,
-      );
+    this.executors = opts.executors ?? null;
     const chrome = opts.browser === undefined ? findChrome() : null;
     this.browser =
       opts.browser !== undefined
@@ -323,7 +325,11 @@ export class RunnerClient {
               ...opts.browserTest,
             })
           : null;
-    this.cli = new CliWatch({ bins, installed: this.executors });
+    this.cli = new CliWatch({
+      bins,
+      installed: () => this.currentExecutors(),
+      acp: () => this.config.acp,
+    });
     // Getter: the sandbox may reopen (the person turns it on or off in the CLI) without recreating jobs and harnesses.
     const client = this;
     this.jobs = new Jobs({
@@ -353,7 +359,17 @@ export class RunnerClient {
         return client.sandbox;
       },
       policy: this.policy,
+      acp: () => this.config.acp,
     });
+  }
+
+  private currentExecutors(): HarnessExecutor[] {
+    if (this.executors) return this.executors;
+    return [
+      ...(which("claude") ? (["claude_code"] as const) : []),
+      ...(which("codex") ? (["codex"] as const) : []),
+      ...detectAcpExecutors({ bins: this.opts.bins, acp: this.config.acp }),
+    ];
   }
 
   private async openSandbox(): Promise<void> {
@@ -569,7 +585,7 @@ export class RunnerClient {
         paused: this.config.paused,
         access: this.config.access,
         browser: !!this.browser,
-        executors: this.executors,
+        executors: this.currentExecutors(),
         cli,
         // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
@@ -1088,29 +1104,16 @@ export class RunnerClient {
 
   /** The server only reduces (removing a folder or an agent, turning a tool off); allowing happens here in the environment. */
   private reduceAccess(
-    input:
-      | { removeFolder: { path: string; agentId?: string } }
-      | { disableTool: keyof RunnerAccess["tools"] },
+    input: { removeFolder: { path: string; agentId?: string } } | { disableTool: RunnerTool },
   ): RunnerAccess {
     this.reloadConfig();
-    const access = structuredClone(this.config.access);
-    if ("disableTool" in input) access.tools[input.disableTool] = false;
-    else {
-      const { path, agentId } = input.removeFolder;
-      access.folders = access.folders.flatMap((f) => {
-        if (f.path !== path) return [f];
-        if (!agentId) return [];
-        const agents = f.agents.filter((a) => a !== agentId);
-        // A folder for everyone (empty list) does not become "for no one": without the agent, the folder goes.
-        return f.agents.length === 0 || agents.length === 0 ? [] : [{ ...f, agents }];
-      });
-    }
+    const access = reduceRunnerAccess(this.config.access, input);
     this.saveConfig({ access });
     this.send({ type: "access.changed", access });
     return access;
   }
 
-  /** The CLI (`folders`, `tools`, `pause`) changes the config on disk; the runner notices and tells the server. */
+  /** The CLI (`folders`, `tools`, `acp`, `pause`) changes the config on disk; the runner notices and tells the server. */
   private reloadConfig() {
     const m = configMtime(this.opts.home);
     if (m === this.mtime) return;
@@ -1121,6 +1124,10 @@ export class RunnerClient {
     this.config = next;
     if (JSON.stringify(prev.access) !== JSON.stringify(next.access))
       this.send({ type: "access.changed", access: next.access });
+    if (JSON.stringify(prev.acp ?? null) !== JSON.stringify(next.acp ?? null)) {
+      this.cliCheckedAt = 0;
+      this.recheckCli();
+    }
     if (prev.paused !== next.paused) this.send({ type: "runner.state", paused: next.paused });
     if (prev.sandbox !== next.sandbox && !this.opts.sandbox)
       void openSandbox({ disabled: !next.sandbox, log: (l) => this.log(l) }).then((sandbox) => {
