@@ -216,6 +216,16 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   );
   const columns = useApiQuery("listIssueColumns", { workspaceId });
   const fields = useApiQuery("listIssueFields", { workspaceId });
+  const selectedIssue = useMemo(
+    () => (issues.data ?? []).find((issue) => issue.id === selected) ?? null,
+    [issues.data, selected],
+  );
+  const commandProjectId = commanding ? (selectedIssue?.projectId ?? null) : null;
+  const commandProjectStatuses = useApiQuery(
+    "listProjectStatuses",
+    { workspaceId, projectId: commandProjectId ?? "" },
+    { enabled: commandProjectId !== null },
+  );
   const patchOne = useApiMutation("updateIssue", {
     invalidates: () => [{ method: "listIssues", args: { workspaceId } }],
     onError: (error) => outcome.failed(error),
@@ -275,7 +285,7 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
       </>
     );
   }
-  const allColumns = columns.data ?? [];
+  const allColumns = (columns.data ?? []).filter((column) => (column.projectId ?? null) === null);
   const stageOf = new Map(allColumns.map((column) => [column.id, column.stage]));
   const stage = (issue: Issue): IssueStage => stageOf.get(issue.columnId) ?? issue.status;
   const shownColumns = allColumns.filter((column) => showCanceled || column.stage !== "canceled");
@@ -312,10 +322,24 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
 
   const move = (issue: Issue, to: Move) => {
     if (to.columnId === issue.columnId && to.boardPosition === issue.boardPosition) return;
+    // Never move a project-scoped issue into a workspace-global column or vice versa.
+    const targetColumn = allColumns.find((column) => column.id === to.columnId);
+    if (targetColumn !== undefined && (targetColumn.projectId ?? null) !== (issue.projectId ?? null)) return;
+    if ((issue.projectId ?? null) !== null && targetColumn === undefined) return;
     setMoves((current) => new Map(current).set(issue.id, to));
     update.mutate({ workspaceId, issueId: issue.id, body: to });
   };
-  const patch = (issue: Issue, body: IssuePatch) => patchOne.mutate({ workspaceId, issueId: issue.id, body });
+  const patch = (issue: Issue, body: IssuePatch) => {
+    if (body.columnId !== undefined) {
+      const issueProjectId = issue.projectId ?? null;
+      const pool = issueProjectId === null ? allColumns : (commandProjectStatuses.data ?? []);
+      const allowed = pool.some(
+        (column) => column.id === body.columnId && (column.projectId ?? null) === issueProjectId,
+      );
+      if (!allowed) return;
+    }
+    patchOne.mutate({ workspaceId, issueId: issue.id, body });
+  };
   const show = (next: { view?: "list" | "board"; show?: "sessions" }) =>
     void go(
       "issues",
@@ -499,7 +523,13 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
         <IssueCommands
           issue={current}
           link={`${location.origin}/workspace/${workspaceId}/issues/${current.number}`}
-          columns={allColumns}
+          columns={
+            (current.projectId ?? null) === null
+              ? allColumns
+              : (commandProjectStatuses.data ?? []).filter(
+                  (column) => (column.projectId ?? null) === (current.projectId ?? null),
+                )
+          }
           actors={actors}
           principal={principal}
           onPatch={(body) => patch(current, body)}
