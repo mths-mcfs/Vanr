@@ -67,7 +67,7 @@ describe("ProjectShell", () => {
 
     // Only mounted views appear in the view switcher: no dead/empty tabs.
     const tabs = within(screen.getByRole("tablist", { name: "Project views" })).getAllByRole("tab");
-    expect(tabs.map((tab) => tab.textContent)).toEqual(["List"]);
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["List", "Board"]);
 
     const statuses = screen.getByRole("list", { name: "Statuses" });
     expect(within(statuses).getByText("To do")).toBeDefined();

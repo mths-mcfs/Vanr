@@ -1460,4 +1460,22 @@ export default {
   "project.bulk.updated": { one: "{count} task updated", other: "{count} tasks updated" },
   "project.bulk.archived": { one: "{count} task archived", other: "{count} tasks archived" },
   "project.bulk.moved": { one: "{count} task moved", other: "{count} tasks moved" },
+
+  "project.board.label": "Project board",
+  "project.board.sortedNotice": "Sorted by {sort}. Dragging changes status only.",
+  "project.board.grabHint":
+    "Space or Enter to pick up, arrow keys to move, Space or Enter to drop, Escape to cancel.",
+  "project.board.grabHintSorted":
+    "Space or Enter to pick up, left or right arrows to change status, Space or Enter to drop, Escape to cancel.",
+  "project.board.pickedSorted": "#{number} picked up in {column}.",
+  "project.board.movingSorted": "#{number} is over {column}.",
+  "project.board.droppedSorted": "#{number} moved to {column}.",
+  "project.board.cardActions": "Move options for #{number}",
+  "project.board.moveToStatus": "Move to status",
+  "project.board.reorder": "Position in column",
+  "project.board.moveUp": "Move up",
+  "project.board.moveDown": "Move down",
+  "project.board.overdue": "Overdue: {date}",
+  "project.board.dueOn": "Due {date}",
+  "project.board.checklistCount": "{done}/{total} checklist items",
 } as const satisfies Catalog;

@@ -1467,4 +1467,22 @@ export default {
   "project.bulk.updated": { one: "{count} tarefa atualizada", other: "{count} tarefas atualizadas" },
   "project.bulk.archived": { one: "{count} tarefa arquivada", other: "{count} tarefas arquivadas" },
   "project.bulk.moved": { one: "{count} tarefa movida", other: "{count} tarefas movidas" },
+
+  "project.board.label": "Quadro do projeto",
+  "project.board.sortedNotice": "Ordenado por {sort}. Arrastar muda apenas o status.",
+  "project.board.grabHint":
+    "Espaço ou Enter para pegar, setas para mover, Espaço ou Enter para soltar, Esc para cancelar.",
+  "project.board.grabHintSorted":
+    "Espaço ou Enter para pegar, setas esquerda ou direita para mudar o status, Espaço ou Enter para soltar, Esc para cancelar.",
+  "project.board.pickedSorted": "#{number} pega em {column}.",
+  "project.board.movingSorted": "#{number} está sobre {column}.",
+  "project.board.droppedSorted": "#{number} movida para {column}.",
+  "project.board.cardActions": "Opções de movimento para #{number}",
+  "project.board.moveToStatus": "Mover para status",
+  "project.board.reorder": "Posição na coluna",
+  "project.board.moveUp": "Mover para cima",
+  "project.board.moveDown": "Mover para baixo",
+  "project.board.overdue": "Atrasada: {date}",
+  "project.board.dueOn": "Prazo {date}",
+  "project.board.checklistCount": "{done}/{total} itens de checklist",
 } satisfies TranslationOf<typeof en>;

@@ -32,7 +32,7 @@ import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { TaskPeek } from "../projects/TaskPeek.tsx";
-import { Board, type Move } from "./Board.tsx";
+import { Board, boardColumnForIssue, type Move } from "./Board.tsx";
 import { IssueCommands } from "./Commands.tsx";
 import { completeFilter, EMPTY_FILTER, matches } from "./filter.ts";
 import { NewIssueDialog, usePrincipal } from "./NewIssue.tsx";
@@ -306,7 +306,7 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     : view === "board"
       ? shownColumns.flatMap((column) =>
           shown
-            .filter((issue) => issue.columnId === column.id)
+            .filter((issue) => boardColumnForIssue(shownColumns, issue)?.id === column.id)
             .sort((a, b) => a.boardPosition - b.boardPosition || b.number - a.number),
         )
       : groups.flatMap((group) => (group.folded ? [] : group.issues));
@@ -444,7 +444,6 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
                     columns={shownColumns}
                     issues={shown}
                     actors={actors}
-                    principal={principal}
                     selected={selected}
                     onSelect={setSelected}
                     onPeek={(issue) => {

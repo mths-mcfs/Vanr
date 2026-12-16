@@ -22,6 +22,7 @@ import { FolderKanban, Lock, Settings, SlidersHorizontal } from "lucide-react";
 import {
   type ComponentType,
   createContext,
+  lazy,
   Suspense,
   useCallback,
   useContext,
@@ -155,8 +156,11 @@ export function useProjectShell(): ProjectViewProps {
   return value;
 }
 
+const ProjectBoardView = lazy(() => import("./ProjectBoardView.tsx"));
+
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
   { id: "list", component: ProjectListView },
+  { id: "board", component: ProjectBoardView },
 ];
 
 function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
