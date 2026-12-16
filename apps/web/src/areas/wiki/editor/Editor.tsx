@@ -477,20 +477,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
       .use(
-        blockTargetPlugin((tracked, view) => {
-          if (tracked === null) {
-            setBlockMenu(null);
-            return;
-          }
-          const resolved = resolveBlockTarget(view.state, tracked.pos);
-          if (resolved === null || resolved.node.type.name !== tracked.typeName) {
-            setBlockMenu(null);
-            return;
-          }
-          setBlockMenu((current) => (current === null ? null : { ...current, target: resolved }));
-        }),
-      )
-      .use(
         selectionPlugin({
           onPick: () => latest.current.onPick,
           onSelection,
@@ -510,6 +496,25 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         })),
       );
     if (live !== null) editor.use(collab).use(agentBlocks(() => live.provider.awareness));
+    // Register after `collab` so `ySyncPluginKey` state is already populated during `apply`.
+    editor.use(
+      blockTargetPlugin((tracked, view) => {
+        if (tracked === null) {
+          setBlockMenu(null);
+          return;
+        }
+        const resolved = resolveBlockTarget(view.state, tracked.pos);
+        if (
+          resolved === null ||
+          resolved.node.type.name !== tracked.typeName ||
+          JSON.stringify(resolved.node.toJSON()) !== tracked.contentSignature
+        ) {
+          setBlockMenu(null);
+          return;
+        }
+        setBlockMenu((current) => (current === null ? null : { ...current, target: resolved }));
+      }),
+    );
     void editor.create().then(() => {
       if (disposed) {
         void editor.destroy();
@@ -914,7 +919,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     const tracked = blockTargetKey.getState(view.state) ?? null;
     if (tracked === null) return null;
     const liveNode = view.state.doc.nodeAt(tracked.pos);
-    if (liveNode === null || liveNode.type.name !== tracked.typeName) {
+    if (
+      liveNode === null ||
+      liveNode.type.name !== tracked.typeName ||
+      JSON.stringify(liveNode.toJSON()) !== tracked.contentSignature
+    ) {
       view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
       return null;
     }
@@ -967,6 +976,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         view.state.tr.setMeta(blockTargetKey, {
           pos: target.pos,
           typeName: target.node.type.name,
+          contentSignature: JSON.stringify(target.node.toJSON()),
           savedTextSelection,
         }),
       );
@@ -986,7 +996,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       const view = ctx.get(editorViewCtx);
       const tracked = readLiveTrackedBlock(view);
       if (tracked === null) return;
-      turnBlockInto(view, tracked.pos, kind);
+      turnBlockInto(view, tracked.pos, kind, undefined, {
+        parse: ctx.get(parserCtx),
+        serialize: ctx.get(serializerCtx),
+      });
       view.dispatch(view.state.tr.setMeta(blockTargetKey, null));
     });
     setBlockMenu(null);
@@ -1017,6 +1030,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         tr.setMeta(blockTargetKey, {
           pos: movedTo,
           typeName: tracked.typeName,
+          contentSignature: tracked.contentSignature,
           savedTextSelection: tracked.savedTextSelection,
         });
       });
@@ -1027,6 +1041,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         setBlockMenu(null);
         return;
       }
+      // Re-anchor Yjs RelativePosition AFTER `moveBlock`'s dispatch has synced to Y.Doc so a
+      // subsequent remote edit above the moved block resolves cleanly.
+      view.dispatch(
+        view.state.tr.setMeta(blockTargetKey, {
+          pos: updated.pos,
+          typeName: updated.node.type.name,
+          contentSignature: JSON.stringify(updated.node.toJSON()),
+          savedTextSelection: tracked.savedTextSelection,
+        }),
+      );
       setBlockMenu((current) => (current === null ? null : { ...current, target: updated }));
     });
   };
@@ -1077,7 +1101,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     editorRef.current?.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       if (!editable.current || !view.editable) return;
-      turnBlockInto(view, range.from, kind, range);
+      turnBlockInto(view, range.from, kind, range, {
+        parse: ctx.get(parserCtx),
+        serialize: ctx.get(serializerCtx),
+      });
     });
   };
 

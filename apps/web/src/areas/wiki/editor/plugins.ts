@@ -72,6 +72,7 @@ export const openForcedSlashMeta = {
 export type TrackedBlockTarget = {
   pos: number;
   typeName: string;
+  contentSignature: string;
   savedTextSelection: { relFrom: number; relTo: number } | null;
   yRelPos?: Y.RelativePosition | null;
 };
@@ -103,7 +104,8 @@ function resolveYRelPos(
   if (!sync?.binding) return null;
   const abs = Y.createAbsolutePositionFromRelativePosition(relPos, sync.doc);
   if (abs === null) return null;
-  // Confirm the Yjs item anchored by `relPos` is still alive at this index (not deleted remotely).
+  // Confirm the Yjs item anchored by `relPos` is still alive at this index (not deleted remotely,
+  // even when an identical sibling sits immediately after it).
   if (relPos.item !== null) {
     if (!(abs.type instanceof Y.XmlFragment) || abs.index >= abs.type.length) return null;
     const child = abs.type.get(abs.index) as { _item?: { id?: Y.ID; deleted?: boolean } } | undefined;
@@ -123,9 +125,9 @@ function resolveYRelPos(
 
 /**
  * Tracks the block targeted by an open `BlockMenu` across both local ProseMirror transactions (via
- * `tr.mapping`) and remote `y-prosemirror` sync replacements (via Yjs `RelativePosition`). Clears
- * itself automatically if the block is deleted or its node type changes remotely so stale positions
- * never act on the wrong block.
+ * `tr.mapping`) and remote `y-prosemirror` sync replacements (via Yjs `RelativePosition`). Checks
+ * both node type and serialized content signature so remote rewrites, swaps, or deletions close
+ * the menu immediately instead of acting on the wrong block.
  */
 export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null, view: EditorView) => void) =>
   $prose(
@@ -151,10 +153,17 @@ export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null,
               const mappedPos = resolveYRelPos(newState, value.yRelPos, oldState);
               if (mappedPos === null) return null;
               const mappedNode = newState.doc.nodeAt(mappedPos);
-              if (mappedNode === null || mappedNode.type.name !== value.typeName) return null;
+              if (
+                mappedNode === null ||
+                mappedNode.type.name !== value.typeName ||
+                JSON.stringify(mappedNode.toJSON()) !== value.contentSignature
+              ) {
+                return null;
+              }
               return {
                 pos: mappedPos,
                 typeName: value.typeName,
+                contentSignature: value.contentSignature,
                 savedTextSelection: value.savedTextSelection,
                 yRelPos: value.yRelPos,
               };
@@ -166,11 +175,18 @@ export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null,
             if (start.deleted || start.deletedAfter || insideDeleted) return null;
 
             const mappedNode = newState.doc.nodeAt(start.pos);
-            if (mappedNode === null || mappedNode.type.name !== value.typeName) return null;
+            if (
+              mappedNode === null ||
+              mappedNode.type.name !== value.typeName ||
+              JSON.stringify(mappedNode.toJSON()) !== value.contentSignature
+            ) {
+              return null;
+            }
 
             return {
               pos: start.pos,
               typeName: value.typeName,
+              contentSignature: value.contentSignature,
               savedTextSelection: value.savedTextSelection,
               yRelPos: value.yRelPos ?? captureYRelPos(newState, start.pos, oldState),
             };

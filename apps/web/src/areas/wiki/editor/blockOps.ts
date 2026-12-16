@@ -64,8 +64,8 @@ export type BlockTarget = {
   kind: TurnIntoKind | null;
 };
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: reject raw control characters in URLs
-const HAS_CONTROL = /[\u0000-\u001f\u007f]/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: reject C0, DEL, and C1 control characters in URLs
+const HAS_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const HAS_WHITESPACE = /\s/;
 const SAFE_ORIGIN = "https://vanr.invalid";
 
@@ -163,12 +163,27 @@ function isBlockContainer(node: ProseMirrorNode): boolean {
     name === "toggle" ||
     name === "blockquote" ||
     name === "bullet_list" ||
-    name === "ordered_list"
+    name === "ordered_list" ||
+    name === "list_item"
   );
 }
 
 function isSimpleTextblock(node: ProseMirrorNode): boolean {
   return node.type.name === "paragraph" || node.type.name === "heading";
+}
+
+function textblockHasVisibleContent(node: ProseMirrorNode): boolean {
+  if (node.content.size === 0) return false;
+  let visible = false;
+  node.forEach((child) => {
+    if (visible) return;
+    if (child.isText) {
+      if ((child.text ?? "").trim() !== "") visible = true;
+    } else if (child.type.name !== "hardbreak") {
+      visible = true;
+    }
+  });
+  return visible;
 }
 
 function hasDescendantType(node: ProseMirrorNode, names: ReadonlySet<string>): boolean {
@@ -200,7 +215,14 @@ export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): bo
   const name = node.type.name;
   if (NON_CONVERTIBLE_BLOCKS.has(name)) return false;
 
-  if (name === "paragraph" || name === "heading" || name === "code_block") {
+  if (name === "paragraph" || name === "heading") {
+    if (kind === "task") return textblockHasVisibleContent(node);
+    return true;
+  }
+
+  if (name === "code_block") {
+    if (kind === "task") return node.textContent.trim() !== "";
+    if (kind === "bullet" || kind === "ordered") return node.textContent.trim() !== "";
     return true;
   }
 
@@ -214,7 +236,10 @@ export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): bo
     if (kind === "h1" || kind === "h2" || kind === "h3") {
       return allSimple && !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_TEXT);
     }
-    if (kind === "bullet" || kind === "ordered" || kind === "task") {
+    if (kind === "task") {
+      return allSimple && children.some(textblockHasVisibleContent);
+    }
+    if (kind === "bullet" || kind === "ordered") {
       return allSimple;
     }
     if (kind === "code") {
@@ -227,19 +252,16 @@ export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): bo
   }
 
   if (name === "bullet_list" || name === "ordered_list") {
-    if (
-      kind === "bullet" ||
-      kind === "ordered" ||
-      kind === "task" ||
-      kind === "paragraph" ||
-      kind === "quote"
-    ) {
+    if (kind === "bullet" || kind === "ordered" || kind === "paragraph" || kind === "quote") {
       return true;
     }
     const items: ProseMirrorNode[] = [];
     node.forEach((item) => {
       items.push(item);
     });
+    if (kind === "task") {
+      return items.every((item) => item.firstChild !== null && textblockHasVisibleContent(item.firstChild));
+    }
     const firstItemFirstChild = items[0]?.firstChild ?? null;
     if (kind === "h1" || kind === "h2" || kind === "h3") {
       return (
@@ -258,16 +280,13 @@ export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): bo
   }
 
   if (name === "list_item") {
-    if (
-      kind === "bullet" ||
-      kind === "ordered" ||
-      kind === "task" ||
-      kind === "paragraph" ||
-      kind === "quote"
-    ) {
+    if (kind === "bullet" || kind === "ordered" || kind === "paragraph" || kind === "quote") {
       return true;
     }
     const firstChild = node.firstChild;
+    if (kind === "task") {
+      return firstChild !== null && textblockHasVisibleContent(firstChild);
+    }
     if (kind === "h1" || kind === "h2" || kind === "h3") {
       return (
         firstChild !== null &&
@@ -285,22 +304,27 @@ export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): bo
   }
 
   if (name === "toggle") {
-    if (
-      kind === "toggle" ||
-      kind === "paragraph" ||
-      kind === "quote" ||
-      kind === "h1" ||
-      kind === "h2" ||
-      kind === "h3"
-    ) {
+    const summaryText =
+      node.firstChild?.type.name === "toggle_summary" ? node.firstChild.textContent.trim() : "";
+    if (kind === "toggle" || kind === "paragraph" || kind === "quote") {
       return true;
+    }
+    if (kind === "h1" || kind === "h2" || kind === "h3") {
+      // Never skip an empty toggle summary and flatten body blocks (tables/lists) into a heading.
+      return summaryText !== "";
     }
     const bodyBlocks: ProseMirrorNode[] = [];
     node.forEach((child, _offset, index) => {
       if (index > 0) bodyBlocks.push(child);
     });
-    if (kind === "bullet" || kind === "ordered" || kind === "task") {
-      return bodyBlocks.every(isSimpleTextblock);
+    if (kind === "task") {
+      return (
+        bodyBlocks.every(isSimpleTextblock) &&
+        (summaryText !== "" || bodyBlocks.some(textblockHasVisibleContent))
+      );
+    }
+    if (kind === "bullet" || kind === "ordered") {
+      return bodyBlocks.every(isSimpleTextblock) && (summaryText !== "" || bodyBlocks.length > 0);
     }
     if (kind === "code") {
       return !hasDescendantType(node, STRUCTURAL_INCOMPATIBLE_FOR_CODE);
@@ -326,8 +350,9 @@ function makeTarget(
   parentPos: number,
   index: number,
 ): BlockTarget {
-  // Inside a toggle, child 0 is `toggle_summary`, so body blocks start at index 1.
-  const minIndex = parent.type.name === "toggle" ? 1 : 0;
+  // Inside a toggle or list_item, child 0 is `toggle_summary` or the item's main paragraph, so
+  // movable nested blocks start at index 1.
+  const minIndex = parent.type.name === "toggle" || parent.type.name === "list_item" ? 1 : 0;
   const allowedTurnInto = allowedTurnIntoFor(node);
   return {
     pos,
@@ -345,9 +370,10 @@ function makeTarget(
 
 /**
  * Resolves the block targeted by a position (either the hovered block from `BlockProvider` or the
- * current cursor position). Preserves nested targets (`list_item` in a multi-item list, `paragraph`
- * in a multi-block `blockquote`, body block in a `toggle`) while promoting single-child wrappers
- * (`blockquote` or list with 1 child) to the container itself.
+ * current cursor position). Preserves nested targets (`list_item` in a multi-item list, nested
+ * sublist/block inside a `list_item`, `paragraph` in a multi-block `blockquote`, body block in a
+ * `toggle`) while promoting single-child wrappers (`blockquote` or list with 1 child) to the
+ * container itself.
  */
 export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockTarget | null {
   const { doc } = state;
@@ -363,7 +389,7 @@ export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockT
     const parentPos = $direct.depth === 0 ? 0 : $direct.before($direct.depth);
     if (
       isBlockContainer(parent) &&
-      !(parent.type.name === "toggle" && index === 0) &&
+      !((parent.type.name === "toggle" || parent.type.name === "list_item") && index === 0) &&
       !(
         (parent.type.name === "bullet_list" ||
           parent.type.name === "ordered_list" ||
@@ -384,7 +410,7 @@ export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockT
     const parent = $pos.node(depth - 1);
     const index = $pos.index(depth - 1);
     if (!isBlockContainer(parent)) continue;
-    if (parent.type.name === "toggle" && index === 0) continue;
+    if ((parent.type.name === "toggle" || parent.type.name === "list_item") && index === 0) continue;
     if (WALK_UP_ONLY_NODES.has(node.type.name)) continue;
     if (
       (parent.type.name === "bullet_list" ||
@@ -636,12 +662,18 @@ function serializeInlineToMarkdown(node: ProseMirrorNode, preserveMarks: boolean
   return out.join("");
 }
 
-/** Splits an inline fragment at `hardbreak` nodes so single-line nodes like headings never carry breaks. */
-function splitInlineOnHardbreak(fragment: Fragment): Fragment[] {
+/** Splits an inline fragment at `hardbreak` nodes and raw newlines so single-line nodes like headings never carry breaks. */
+function splitInlineOnHardbreak(fragment: Fragment, schema: Schema): Fragment[] {
   const lines: ProseMirrorNode[][] = [[]];
   fragment.forEach((child) => {
     if (child.type.name === "hardbreak") {
       lines.push([]);
+    } else if (child.isText && child.text !== undefined && /\r?\n/.test(child.text)) {
+      const parts = child.text.split(/\r?\n/);
+      parts.forEach((part, idx) => {
+        if (idx > 0) lines.push([]);
+        if (part !== "") lines[lines.length - 1]?.push(schema.text(part, child.marks));
+      });
     } else {
       lines[lines.length - 1]?.push(child);
     }
@@ -711,7 +743,7 @@ function extractLeadInlineForHeading(
 ): { inline: Fragment; rest: ProseMirrorNode[] } {
   const paragraph = schema.nodes.paragraph;
   if (node.type.name === "paragraph" || node.type.name === "heading") {
-    const segments = splitInlineOnHardbreak(node.content);
+    const segments = splitInlineOnHardbreak(node.content, schema);
     const [lead = Fragment.empty, ...extra] = segments;
     const rest =
       paragraph === undefined
@@ -731,7 +763,7 @@ function extractLeadInlineForHeading(
   const [first, ...tail] = blocks;
   if (first === undefined) return { inline: Fragment.empty, rest: [] };
   if (first.type.name === "paragraph" || first.type.name === "heading") {
-    const segments = splitInlineOnHardbreak(first.content);
+    const segments = splitInlineOnHardbreak(first.content, schema);
     const [lead = Fragment.empty, ...extra] = segments;
     const extraBlocks =
       paragraph === undefined
@@ -768,14 +800,33 @@ function buildList(
       };
       items.push(listItem.create(attrs, item.content));
     });
+  } else if (node.type.name === "code_block") {
+    // Filter out blank lines from code blocks so list/task conversion never emits empty items.
+    const lines = node.textContent.split(/\r?\n/).filter((line) => line.trim() !== "");
+    if (lines.length === 0) return null;
+    lines.forEach((line, i) => {
+      items.push(
+        listItem.create(
+          {
+            listType: kind === "ordered" ? "ordered" : "bullet",
+            label: kind === "ordered" ? `${i + 1}.` : "•",
+            spread: false,
+            checked: kind === "task" ? false : null,
+          },
+          [paragraphFromText(schema, line)],
+        ),
+      );
+    });
   } else {
     const blocks = unwrapToBlocks(node, schema);
     let idx = 0;
     for (const block of blocks) {
       let itemParagraph: ProseMirrorNode;
       if (block.type.name === "paragraph") {
+        if (kind === "task" && !textblockHasVisibleContent(block)) continue;
         itemParagraph = block;
       } else if (block.type.name === "heading") {
+        if (kind === "task" && !textblockHasVisibleContent(block)) continue;
         // Convert inner headings directly to paragraphs so list_item never gets a leading empty paragraph.
         itemParagraph = paragraph.create(null, block.content);
       } else {
@@ -868,6 +919,51 @@ function isAlreadyTargetKind(node: ProseMirrorNode, kind: TurnIntoKind, parent?:
   return blockKindOf(node, parent) === kind;
 }
 
+export type MarkdownCodec = {
+  parse: (markdown: string) => ProseMirrorNode;
+  serialize: (doc: ProseMirrorNode) => string;
+};
+
+/**
+ * Ensures replacement nodes are already at their canonical Markdown fixpoint (`md1 === md2`) so
+ * raw text like `#tag` or `https://example.com` coming from a `code_block` parses into `wiki_raw`
+ * / `link` immediately instead of drifting between the 1st and 2nd serialization.
+ */
+function canonicalizeBlocks(
+  blocks: ProseMirrorNode[],
+  schema: Schema,
+  codec?: MarkdownCodec,
+): ProseMirrorNode[] {
+  if (codec === undefined || blocks.length === 0) return blocks;
+  const docType = schema.nodes.doc;
+  if (!docType) return blocks;
+  try {
+    let current = docType.create(null, blocks);
+    let md = codec.serialize(current);
+    for (let pass = 0; pass < 2; pass++) {
+      const reparsed = codec.parse(md);
+      const nextMd = codec.serialize(reparsed);
+      if (nextMd === md) {
+        if (pass === 0) return blocks;
+        const out: ProseMirrorNode[] = [];
+        current.forEach((child) => {
+          out.push(child);
+        });
+        return out.length > 0 ? out : blocks;
+      }
+      current = reparsed;
+      md = nextMd;
+    }
+    const out: ProseMirrorNode[] = [];
+    current.forEach((child) => {
+      out.push(child);
+    });
+    return out.length > 0 ? out : blocks;
+  } catch {
+    return blocks;
+  }
+}
+
 /**
  * Converts the block at `targetPos` into `kind` while preserving inline formatting, inline atoms,
  * and nested siblings. Rejects incompatible structural conversions cleanly.
@@ -877,6 +973,7 @@ export function turnBlockInto(
   targetPos: number,
   kind: TurnIntoKind,
   preserveSelection?: { from: number; to: number },
+  codec?: MarkdownCodec,
 ): boolean {
   if (!view.editable) return false;
   const target = resolveBlockTarget(view.state, targetPos);
@@ -885,38 +982,42 @@ export function turnBlockInto(
   const { schema } = view.state;
   const { pos, node, parent, parentPos, index } = target;
 
-  // Converting a list_item into a list kind converts its enclosing list cleanly.
-  if (
-    node.type.name === "list_item" &&
-    (parent.type.name === "bullet_list" || parent.type.name === "ordered_list") &&
-    (kind === "bullet" || kind === "ordered" || kind === "task")
-  ) {
-    if (blockKindOf(parent) === kind) {
-      view.focus();
-      return true;
-    }
-    const list = buildList(parent, schema, kind);
-    if (list === null) return false;
-    const tr = view.state.tr.replaceWith(parentPos, parentPos + parent.nodeSize, list);
-    tr.setSelection(Selection.near(tr.doc.resolve(Math.min(pos + 1, tr.doc.content.size))));
-    view.dispatch(tr);
-    view.focus();
-    return true;
-  }
-
   if (isAlreadyTargetKind(node, kind, parent)) {
     view.focus();
     return true;
   }
 
-  // Converting a single list_item inside a multi-item list into a non-list block splits the list
-  // around that item so its sibling items stay intact.
+  // Converting a single `list_item` inside a multi-item list operates only on THAT item so sibling
+  // items keep their checkboxes and list type intact.
   if (
     node.type.name === "list_item" &&
     (parent.type.name === "bullet_list" || parent.type.name === "ordered_list")
   ) {
-    const replacement = buildReplacementNodes(node, schema, kind);
-    if (replacement === null || replacement.length === 0) return false;
+    // Toggling bullet <-> task inside a bullet_list only flips `checked` on this single list_item.
+    if (parent.type.name === "bullet_list" && (kind === "bullet" || kind === "task")) {
+      const nextAttrs = {
+        ...node.attrs,
+        listType: "bullet",
+        label: "•",
+        checked: kind === "task" ? false : null,
+      };
+      const tr = view.state.tr.setNodeMarkup(pos, undefined, nextAttrs);
+      tr.setSelection(Selection.near(tr.doc.resolve(Math.min(pos + 1, tr.doc.content.size))));
+      view.dispatch(tr);
+      view.focus();
+      return true;
+    }
+
+    // For ordered <-> bullet/task or non-list targets, split the enclosing list around this item.
+    const rawReplacement =
+      kind === "bullet" || kind === "ordered" || kind === "task"
+        ? buildList(parent.type.create(parent.attrs, [node]), schema, kind)
+          ? [buildList(parent.type.create(parent.attrs, [node]), schema, kind) as ProseMirrorNode]
+          : null
+        : buildReplacementNodes(node, schema, kind);
+    if (rawReplacement === null || rawReplacement.length === 0) return false;
+    const replacement = canonicalizeBlocks(rawReplacement, schema, codec);
+
     const beforeItems: ProseMirrorNode[] = [];
     const afterItems: ProseMirrorNode[] = [];
     parent.forEach((item, _offset, idx) => {
@@ -941,11 +1042,20 @@ export function turnBlockInto(
     return true;
   }
 
-  const replacement = buildReplacementNodes(node, schema, kind);
-  if (replacement === null || replacement.length === 0) return false;
+  const rawReplacement = buildReplacementNodes(node, schema, kind);
+  if (rawReplacement === null || rawReplacement.length === 0) return false;
+  const replacement = canonicalizeBlocks(rawReplacement, schema, codec);
 
   const end = pos + node.nodeSize;
   const tr = view.state.tr.replaceWith(pos, end, Fragment.from(replacement));
+  if (
+    parent.type.name === "list_item" &&
+    parent.attrs.spread !== true &&
+    replacement.some((n) => n.type.name !== "bullet_list" && n.type.name !== "ordered_list")
+  ) {
+    // A nested non-list block (e.g. toggle) inside a list_item serializes canonically as a loose item.
+    tr.setNodeMarkup(parentPos, undefined, { ...parent.attrs, spread: true });
+  }
 
   // If converting a single textblock directly from BubbleMenu, keep the highlighted text selected.
   const firstNew = replacement[0];
@@ -1086,7 +1196,12 @@ export function deleteBlock(view: EditorView, targetPos: number): boolean {
   let parent = target.parent;
   let parentPos = target.parentPos;
 
-  while (parent !== view.state.doc && parent.type.name !== "toggle" && parent.childCount === 1) {
+  while (
+    parent !== view.state.doc &&
+    parent.type.name !== "toggle" &&
+    parent.type.name !== "list_item" &&
+    parent.childCount === 1
+  ) {
     deleteFrom = parentPos;
     deleteTo = parentPos + parent.nodeSize;
     const $above = view.state.doc.resolve(parentPos);
