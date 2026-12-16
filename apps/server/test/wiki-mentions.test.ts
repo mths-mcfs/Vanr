@@ -7,6 +7,7 @@ import type {
   WikiResolvedMention,
 } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { formatWikiMention } from "@vanr/engine/wiki/mentions";
 import { and, eq } from "drizzle-orm";
 import { createDatabase, createRow } from "../src/bases/write";
@@ -739,5 +740,167 @@ describe("wiki mentions search & ACL resolution", () => {
       expect(allPathsAndContents).not.toContain("TAREFA_SIGILOSA_666");
       expect(allPathsAndContents.includes("PAGINA_RESTRITA_555")).toBe(expectRestrictedPage);
     }
+  });
+
+  test("GET /wiki/mentions interleaves all 7 kinds within each relevance tier when q is non-empty (S1)", async () => {
+    const ana = await signedIn(server, "Ana Interleave", email("ana-s1"));
+    const { workspaceId } = await seedWorkspace(server, ana, "Mentions S1");
+    const acmePerson = await memberOf(server, workspaceId, "Acme Pessoa", email("acme-person"));
+
+    const principal = await principalIn(server, workspaceId);
+    await db()
+      .update(agents)
+      .set({ name: "Acme Agente", handle: "acme-agente" })
+      .where(eq(agents.id, principal.id));
+
+    const acmeSector = await createSector(db(), {
+      workspaceId,
+      name: "Acme Setor",
+      slug: "acme-setor",
+      by: ana.user.id,
+      at: server.deps.now(),
+    });
+
+    const acmeBase = await createDatabase(server.deps, {
+      workspaceId,
+      title: "Acme Base",
+      actor: { type: "person", id: ana.user.id },
+    });
+    const [acmeTable] = await db()
+      .select()
+      .from(schema.dbTables)
+      .where(eq(schema.dbTables.databaseId, acmeBase.id));
+    if (!acmeTable) throw new Error("Expected acme table");
+    const acmeRow = await createRow(server.deps, acmeTable, {
+      actor: { type: "person", id: ana.user.id },
+      props: { [acmeTable.titlePropId]: "Acme Registro" },
+    });
+
+    const acmeIssue = await createIssue(server.deps, {
+      workspaceId,
+      title: "Acme Tarefa",
+      author: { type: "person", id: ana.user.id },
+    });
+
+    await createPages(
+      server.deps,
+      workspaceId,
+      { type: "person", id: ana.user.id },
+      Array.from({ length: 53 }, (_, i) => ({
+        workspaceId,
+        title: `Acme Page ${String(i + 1).padStart(2, "0")}`,
+        body: "acme",
+        author: { type: "person" as const, id: ana.user.id },
+      })),
+    );
+
+    const expectedKinds = ["page", "person", "agent", "sector", "base", "row", "issue"] as const;
+    for (const lim of [undefined, 50] as const) {
+      const res = await searchMentions(ana, workspaceId, { q: "Acme", limit: lim });
+      expect(res.status).toBe(200);
+      expect(res.data.items).toHaveLength(lim ?? 20);
+      const foundKinds = new Set(res.data.items.map((item) => item.kind));
+      for (const kind of expectedKinds) {
+        expect(foundKinds.has(kind)).toBe(true);
+      }
+      const foundIds = new Set(res.data.items.map((item) => `${item.kind}:${item.id}`));
+      expect(foundIds.has(`person:${acmePerson.user.id}`)).toBe(true);
+      expect(foundIds.has(`agent:${principal.id}`)).toBe(true);
+      expect(foundIds.has(`sector:${acmeSector.id}`)).toBe(true);
+      expect(foundIds.has(`base:${acmeBase.id}`)).toBe(true);
+      expect(foundIds.has(`row:${acmeRow.id}`)).toBe(true);
+      expect(foundIds.has(`issue:${acmeIssue.id}`)).toBe(true);
+    }
+  });
+
+  test("GET /wiki/mentions ranks exact matches in SQL before LIMIT for pages and issues (S2)", async () => {
+    const ana = await signedIn(server, "Ana Rank", email("ana-s2"));
+    const { workspaceId } = await seedWorkspace(server, ana, "Mentions S2");
+
+    // (a) 1 older exact page "Delta" + 52 newer substring pages "Acme Delta NN".
+    const exactDelta = await createPage(server.deps, {
+      workspaceId,
+      title: "Delta",
+      body: "exact match",
+      author: { type: "person", id: ana.user.id },
+    });
+    const olderAt = new Date(server.deps.now().getTime() - 60_000);
+    await db()
+      .update(schema.knowledgePages)
+      .set({ updatedAt: olderAt })
+      .where(eq(schema.knowledgePages.id, exactDelta.id));
+
+    await createPages(
+      server.deps,
+      workspaceId,
+      { type: "person", id: ana.user.id },
+      Array.from({ length: 52 }, (_, i) => ({
+        workspaceId,
+        title: `Acme Delta ${String(i + 1).padStart(2, "0")}`,
+        body: "substring match",
+        author: { type: "person" as const, id: ana.user.id },
+      })),
+    );
+
+    const deltaCombined = await searchMentions(ana, workspaceId, { q: "Delta" });
+    expect(deltaCombined.status).toBe(200);
+    expect(deltaCombined.data.items[0]?.id).toBe(exactDelta.id);
+    expect(deltaCombined.data.items[0]?.label).toBe("Delta");
+
+    const deltaSingle = await searchMentions(ana, workspaceId, { q: "Delta", kind: "page", limit: 1 });
+    expect(deltaSingle.status).toBe(200);
+    expect(deltaSingle.data.items).toHaveLength(1);
+    expect(deltaSingle.data.items[0]?.id).toBe(exactDelta.id);
+    expect(deltaSingle.data.items[0]?.label).toBe("Delta");
+
+    // (b) 101 issues (#1..#101) where #1 is oldest and #101 is newest.
+    const firstIssue = await createIssue(server.deps, {
+      workspaceId,
+      title: "Primeira tarefa",
+      author: { type: "person", id: ana.user.id },
+    });
+    expect(firstIssue.number).toBe(1);
+    const baseMs = server.deps.now().getTime();
+    await db()
+      .update(issues)
+      .set({ updatedAt: new Date(baseMs - 200_000) })
+      .where(eq(issues.id, firstIssue.id));
+
+    await db()
+      .insert(issues)
+      .values(
+        Array.from({ length: 100 }, (_, idx) => {
+          const num = idx + 2;
+          const ts = new Date(baseMs + num * 1000);
+          return {
+            id: newId("iss"),
+            workspaceId,
+            number: num,
+            title: `Tarefa ${num}`,
+            columnId: firstIssue.columnId,
+            boardPosition: num,
+            createdBy: { type: "person" as const, id: ana.user.id },
+            createdAt: ts,
+            updatedAt: ts,
+          };
+        }),
+      );
+
+    const hashOneDefault = await searchMentions(ana, workspaceId, { q: "#1" });
+    expect(hashOneDefault.status).toBe(200);
+    expect(hashOneDefault.data.items[0]?.id).toBe(firstIssue.id);
+    expect(hashOneDefault.data.items[0]?.subtitle).toBe("#1");
+
+    const hashOneLimit1 = await searchMentions(ana, workspaceId, { q: "#1", kind: "issue", limit: 1 });
+    expect(hashOneLimit1.status).toBe(200);
+    expect(hashOneLimit1.data.items).toHaveLength(1);
+    expect(hashOneLimit1.data.items[0]?.id).toBe(firstIssue.id);
+    expect(hashOneLimit1.data.items[0]?.subtitle).toBe("#1");
+
+    const bareOneLimit1 = await searchMentions(ana, workspaceId, { q: "1", kind: "issue", limit: 1 });
+    expect(bareOneLimit1.status).toBe(200);
+    expect(bareOneLimit1.data.items).toHaveLength(1);
+    expect(bareOneLimit1.data.items[0]?.id).toBe(firstIssue.id);
+    expect(bareOneLimit1.data.items[0]?.subtitle).toBe("#1");
   });
 });

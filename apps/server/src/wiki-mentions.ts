@@ -25,16 +25,6 @@ export const DEFAULT_MENTIONS_LIMIT = 20;
 export const MAX_MENTIONS_LIMIT = 50;
 export const MAX_RESOLVE_REFS = 200;
 
-const KIND_ORDER: Readonly<Record<WikiMentionSearchKind, number>> = {
-  page: 0,
-  person: 1,
-  agent: 2,
-  sector: 3,
-  base: 4,
-  row: 5,
-  issue: 6,
-};
-
 /** Escapes PostgreSQL `LIKE`/`ILIKE` wildcard and escape characters (`\`, `%`, `_`). */
 export function escapeLike(value: string): string {
   return value.replace(/[%_\\]/g, "\\$&");
@@ -115,8 +105,36 @@ function inaccessibleMention(ref: WikiMentionRef): WikiResolvedMention {
 
 function matchScore(candidate: WikiMentionCandidate, qLower: string): number {
   const label = candidate.label.toLowerCase();
-  const sub = (candidate.subtitle ?? "").toLowerCase().replace(/^[@#]/, "");
-  if (label === qLower || (sub && sub === qLower)) return 0;
+  const rawSub = (candidate.subtitle ?? "").toLowerCase();
+  const slug = (candidate.slug ?? "").toLowerCase();
+
+  if (candidate.kind === "issue") {
+    const numTarget = qLower.startsWith("#") ? qLower.slice(1) : qLower;
+    const numSub = rawSub.startsWith("#") ? rawSub.slice(1) : rawSub;
+    if (label === qLower || (numTarget !== "" && numSub === numTarget)) return 0;
+    if (label.startsWith(qLower) || (numTarget !== "" && numSub.startsWith(numTarget))) return 1;
+    if (label.includes(qLower) || (numTarget !== "" && numSub.includes(numTarget))) return 2;
+    return 3;
+  }
+
+  if (candidate.kind === "person" || candidate.kind === "agent") {
+    const handleSub = rawSub.startsWith("@") ? rawSub.slice(1) : rawSub;
+    if (label === qLower || (handleSub !== "" && handleSub === qLower)) return 0;
+    if (label.startsWith(qLower) || (handleSub !== "" && handleSub.startsWith(qLower))) return 1;
+    if (label.includes(qLower) || (handleSub !== "" && handleSub.includes(qLower))) return 2;
+    return 3;
+  }
+
+  if (candidate.kind === "page" || candidate.kind === "sector") {
+    if (label === qLower || (slug !== "" && slug === qLower)) return 0;
+    if (label.startsWith(qLower) || (slug !== "" && slug.startsWith(qLower))) return 1;
+    if (label.includes(qLower) || (candidate.kind === "sector" && slug !== "" && slug.includes(qLower))) {
+      return 2;
+    }
+    return 3;
+  }
+
+  if (label === qLower) return 0;
   if (label.startsWith(qLower)) return 1;
   if (label.includes(qLower)) return 2;
   return 3;
@@ -138,6 +156,20 @@ function interleaveByKind(groups: WikiMentionCandidate[][], limit: number): Wiki
   return out;
 }
 
+function rankAndInterleaveByKind(
+  groups: WikiMentionCandidate[][],
+  qLower: string,
+  limit: number,
+): WikiMentionCandidate[] {
+  const out: WikiMentionCandidate[] = [];
+  for (const tier of [0, 1, 2, 3]) {
+    if (out.length >= limit) break;
+    const tierGroups = groups.map((group) => group.filter((item) => matchScore(item, qLower) === tier));
+    out.push(...interleaveByKind(tierGroups, limit - out.length));
+  }
+  return out;
+}
+
 function rowDisplayTitle(raw: string | null): string {
   const trimmed = (raw ?? "").trim();
   return trimmed || "Untitled";
@@ -152,10 +184,16 @@ export async function searchWikiMentions(
   const workspaceId = me.workspaceId;
   const viewer = { workspaceId, userId: me.userId };
   const q = (input.q ?? "").trim();
+  const qLower = q.toLowerCase();
   const limit = sanitizeMentionsLimit(input.limit);
-  const like = q ? `%${escapeLike(q)}%` : null;
+  const escaped = q ? escapeLike(q) : null;
+  const like = escaped ? `%${escaped}%` : null;
+  const prefixLike = escaped ? `${escaped}%` : null;
   const issueNumQuery = q.startsWith("#") ? q.slice(1) : q;
-  const issueNumLike = issueNumQuery ? `%${escapeLike(issueNumQuery)}%` : null;
+  const issueNumLower = issueNumQuery.toLowerCase();
+  const issueNumEscaped = issueNumQuery ? escapeLike(issueNumQuery) : null;
+  const issueNumLike = issueNumEscaped ? `%${issueNumEscaped}%` : null;
+  const issueNumPrefixLike = issueNumEscaped ? `${issueNumEscaped}%` : null;
   const kinds: readonly WikiMentionSearchKind[] = input.kind ? [input.kind] : WIKI_MENTION_SEARCH_KINDS;
 
   return snapshot(db, async (tx) => {
@@ -170,6 +208,15 @@ export async function searchWikiMentions(
     for (const kind of kinds) {
       switch (kind) {
         case "page": {
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${knowledgePages.title}) = ${qLower} or lower(${knowledgePages.slug}) = ${qLower} then 0
+                  when ${knowledgePages.title} ilike ${prefixLike} or ${knowledgePages.slug} ilike ${prefixLike} then 1
+                  when ${knowledgePages.title} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: knowledgePages.id,
@@ -194,7 +241,7 @@ export async function searchWikiMentions(
                   : undefined,
               ),
             )
-            .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.title))
+            .orderBy(...(rank ? [rank] : []), desc(knowledgePages.updatedAt), asc(knowledgePages.title))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -211,6 +258,15 @@ export async function searchWikiMentions(
           break;
         }
         case "person": {
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${users.name}) = ${qLower} or lower(${members.handle}) = ${qLower} then 0
+                  when ${users.name} ilike ${prefixLike} or ${members.handle} ilike ${prefixLike} then 1
+                  when ${users.name} ilike ${like} or ${members.handle} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: members.userId,
@@ -225,7 +281,7 @@ export async function searchWikiMentions(
                 like ? or(ilike(users.name, like), ilike(members.handle, like)) : undefined,
               ),
             )
-            .orderBy(asc(users.name), asc(members.userId))
+            .orderBy(...(rank ? [rank] : []), asc(users.name), asc(members.userId))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -239,6 +295,15 @@ export async function searchWikiMentions(
           break;
         }
         case "agent": {
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${agents.name}) = ${qLower} or lower(${agents.handle}) = ${qLower} then 0
+                  when ${agents.name} ilike ${prefixLike} or ${agents.handle} ilike ${prefixLike} then 1
+                  when ${agents.name} ilike ${like} or ${agents.handle} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: agents.id,
@@ -252,7 +317,7 @@ export async function searchWikiMentions(
                 like ? or(ilike(agents.name, like), ilike(agents.handle, like)) : undefined,
               ),
             )
-            .orderBy(asc(agents.name), asc(agents.id))
+            .orderBy(...(rank ? [rank] : []), asc(agents.name), asc(agents.id))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -266,6 +331,15 @@ export async function searchWikiMentions(
           break;
         }
         case "sector": {
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${sectors.name}) = ${qLower} or lower(${sectors.slug}) = ${qLower} then 0
+                  when ${sectors.name} ilike ${prefixLike} or ${sectors.slug} ilike ${prefixLike} then 1
+                  when ${sectors.name} ilike ${like} or ${sectors.slug} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: sectors.id,
@@ -280,7 +354,7 @@ export async function searchWikiMentions(
                 like ? or(ilike(sectors.name, like), ilike(sectors.slug, like)) : undefined,
               ),
             )
-            .orderBy(asc(sectors.name), asc(sectors.id))
+            .orderBy(...(rank ? [rank] : []), asc(sectors.name), asc(sectors.id))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -295,6 +369,15 @@ export async function searchWikiMentions(
           break;
         }
         case "base": {
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${dbDatabases.title}) = ${qLower} then 0
+                  when ${dbDatabases.title} ilike ${prefixLike} then 1
+                  when ${dbDatabases.title} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: dbDatabases.id,
@@ -303,7 +386,7 @@ export async function searchWikiMentions(
             })
             .from(dbDatabases)
             .where(and(visibleDatabasesSql(viewer), like ? ilike(dbDatabases.title, like) : undefined))
-            .orderBy(desc(dbDatabases.updatedAt), asc(dbDatabases.title))
+            .orderBy(...(rank ? [rank] : []), desc(dbDatabases.updatedAt), asc(dbDatabases.title))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -319,6 +402,16 @@ export async function searchWikiMentions(
         }
         case "row": {
           const rowTitle = sql<string | null>`${dbRows.props} ->> ${dbTables.titlePropId}`;
+          const rowTitleTrimmed = sql`btrim(coalesce(${dbRows.props} ->> ${dbTables.titlePropId}, ''))`;
+          const rank =
+            like && prefixLike
+              ? sql<number>`case
+                  when lower(${rowTitleTrimmed}) = ${qLower} then 0
+                  when ${rowTitleTrimmed} ilike ${prefixLike} then 1
+                  when ${rowTitleTrimmed} ilike ${like} then 2
+                  else 3
+                end`
+              : null;
           const rows = await tx
             .select({
               id: dbRows.id,
@@ -344,7 +437,7 @@ export async function searchWikiMentions(
                   : undefined,
               ),
             )
-            .orderBy(desc(dbRows.editedAt), asc(dbRows.id))
+            .orderBy(...(rank ? [rank] : []), desc(dbRows.editedAt), asc(dbRows.id))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -358,6 +451,22 @@ export async function searchWikiMentions(
           break;
         }
         case "issue": {
+          const rank =
+            like && prefixLike
+              ? issueNumLike && issueNumPrefixLike
+                ? sql<number>`case
+                    when lower(${issues.title}) = ${qLower} or ${issues.number}::text = ${issueNumLower} then 0
+                    when ${issues.title} ilike ${prefixLike} or ${issues.number}::text ilike ${issueNumPrefixLike} then 1
+                    when ${issues.title} ilike ${like} or ${issues.number}::text ilike ${issueNumLike} then 2
+                    else 3
+                  end`
+                : sql<number>`case
+                    when lower(${issues.title}) = ${qLower} then 0
+                    when ${issues.title} ilike ${prefixLike} then 1
+                    when ${issues.title} ilike ${like} then 2
+                    else 3
+                  end`
+              : null;
           const rows = await tx
             .select({
               id: issues.id,
@@ -378,7 +487,7 @@ export async function searchWikiMentions(
                   : undefined,
               ),
             )
-            .orderBy(desc(issues.updatedAt), desc(issues.number))
+            .orderBy(...(rank ? [rank] : []), desc(issues.updatedAt), desc(issues.number))
             .limit(limit);
           groups.push(
             rows.map((r) => ({
@@ -397,19 +506,7 @@ export async function searchWikiMentions(
     if (groups.length <= 1) return (groups[0] ?? []).slice(0, limit);
     if (!q) return interleaveByKind(groups, limit);
 
-    const qLower = q.toLowerCase();
-    return groups
-      .flat()
-      .sort((a, b) => {
-        const scoreDiff = matchScore(a, qLower) - matchScore(b, qLower);
-        if (scoreDiff !== 0) return scoreDiff;
-        const kindDiff = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
-        if (kindDiff !== 0) return kindDiff;
-        const labelDiff = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
-        if (labelDiff !== 0) return labelDiff;
-        return a.id.localeCompare(b.id);
-      })
-      .slice(0, limit);
+    return rankAndInterleaveByKind(groups, qLower, limit);
   });
 }
 
