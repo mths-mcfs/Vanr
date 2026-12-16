@@ -186,7 +186,7 @@ describe("the issues' other states", () => {
 });
 
 describe("a new issue", () => {
-  test("its list lines become criteria, and it lands on top of its column", async () => {
+  test("human creation keeps Markdown list lines in the description without creating AI criteria, and lands on top of its column", async () => {
     const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New issue" }));
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
@@ -194,14 +194,14 @@ describe("a new issue", () => {
     expect(within(dialog).queryByText(/of 300 characters/) === null).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Fix the guillotine");
     await app.user.click(within(dialog).getByRole("textbox", { name: "Description" }));
-    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done\n- ");
-    expect(within(dialog).getByText(/2 acceptance criteria/)).toBeDefined();
+    await app.user.paste("The blade drifts.\n- Blade aligned\n- [ ] Test cut done");
+    expect(within(dialog).queryByText(/acceptance criteria/) === null).toBe(true);
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
     const created = app.server.work.issues.find((issue) => issue.number === 4);
-    expect([created?.description, created?.criteria.map((c) => c.text), created?.priority]).toEqual([
-      "The blade drifts.",
-      ["Blade aligned", "Test cut done"],
+    expect([created?.description, created?.criteria, created?.priority]).toEqual([
+      "The blade drifts.\n- Blade aligned\n- [ ] Test cut done",
+      [],
       "none",
     ]);
     await waitFor(() => expect(rowNumbers(group("To do"))).toEqual([4, 1]));
@@ -229,14 +229,82 @@ describe("a new issue", () => {
     await app.user.keyboard("{Escape}");
     expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Oil the press");
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
     expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }), "7.5");
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
-    expect(app.server.work.issues.find((issue) => issue.number === 4)?.delegate).toEqual({
+    const created = app.server.work.issues.find((issue) => issue.number === 4);
+    expect(created?.delegate).toEqual({
       type: "agent",
       id: "agt_scout",
     });
+    expect(created?.sessionCapUsd).toBe(7.5);
+  });
+
+  test("new issue hides session cap from a member even when handing to the agent", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+  });
+
+  test("new issue clears invalid or prior session cap when hidden by agent reachability or toggle", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Calibrate cutter");
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+
+    // 1. Typing an invalid cap ("0") disables Create issue; toggling delegation off & on resets clean.
+    const cap1 = within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }) as HTMLInputElement;
+    await app.user.type(cap1, "0");
+    expect(within(dialog).getByRole("alert")).toBeDefined();
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    const cap2 = within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }) as HTMLInputElement;
+    expect(cap2.value).toBe("");
+    expect(within(dialog).queryByRole("alert") === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    // 2. Typing "0" then principal disappears (reachable=false) and returns (reachable=true):
+    // field remounts empty, no error, button is enabled, and submit omits sessionCapUsd.
+    await app.user.type(cap2, "0");
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
+    const isAgentsQuery = (query: { queryKey: readonly unknown[] }) => query.queryKey[2] === "listAgents";
+    const scout = server.agents.find((agent) => agent.id === "agt_scout");
+    if (scout !== undefined) scout.reachable = false;
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isAgentsQuery });
+    });
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true),
+    );
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    if (scout !== undefined) scout.reachable = true;
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({ predicate: isAgentsQuery });
+    });
+    const cap3 = (await within(dialog).findByRole("textbox", {
+      name: "Cap per session (US$)",
+    })) as HTMLInputElement;
+    expect(cap3.value).toBe("");
+    expect(within(dialog).queryByRole("alert") === null).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(false);
+
+    await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
+    expect(await screen.findByText("#4 created")).toBeDefined();
+    const createCall = server.calls.find((call) => call.method === "createIssue");
+    expect(createCall?.params.sessionCapUsd).toBeUndefined();
+    expect(server.work.issues.find((issue) => issue.number === 4)?.sessionCapUsd).toBeNull();
   });
 
   test("the agent is not offered to someone who may not set it to work", async () => {
@@ -478,5 +546,350 @@ describe("web fake projects parity (S7-S10, D5/D6)", () => {
       .sort((a, b) => a.boardPosition - b.boardPosition)
       .map((i) => i.number);
     expect(movedNumbers).toEqual([103, 102, 101]);
+  });
+
+  test("enforces pre-dedupe comment caps, 100-link cap with duplicate 200, and linked base_row dual-ACL (S6/S7)", async () => {
+    const server = newServer();
+    const workspaceId = "workspace_birchwood";
+    const asUser = (userId: string) => {
+      const jar = { session: server.sessionFor(userId) };
+      const fetch = server.fetch(jar);
+      return {
+        jar,
+        fetch,
+        api: createClient({ baseUrl: "http://vanr.test", fetch }).api,
+      };
+    };
+    const ana = asUser("usr_ana");
+    const iris = asUser("usr_iris");
+
+    const task = await ana.api.createIssue({
+      workspaceId,
+      body: { title: "S6/S7 web fake test", projectId: "prj_catalogue" },
+    });
+    const publicPage = server.wiki.pages.find((p) => p.workspaceId === workspaceId && p.deletedAt === null);
+    if (!publicPage) throw new Error("Expected seeded wiki page");
+    const publicPageId = publicPage.id ?? publicPage.slug;
+
+    // S6: pre-dedupe limits on attachedFileIds (>10) and pageRefs (>20) even with duplicate entries
+    await expect(
+      ana.api.createIssueComment({
+        workspaceId,
+        issueId: task.id,
+        body: { text: "Too many files", attachedFileIds: Array.from({ length: 11 }, () => "fil_plan") },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+    await expect(
+      ana.api.createIssueComment({
+        workspaceId,
+        issueId: task.id,
+        body: {
+          text: "Too many pageRefs",
+          pageRefs: Array.from({ length: 21 }, () => ({ pageId: publicPageId, title: publicPage.title })),
+        },
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+    // S7: create a source Base, add a row, then create a linked Base via linkedTableId
+    const srcBase = await ana.api.createBase({ workspaceId, body: { title: "Source Tracker" } });
+    const srcTable = srcBase.tables[0];
+    if (!srcTable) throw new Error("Expected source table");
+    const srcRow = await ana.api.createBaseTableRow({
+      workspaceId,
+      baseId: srcBase.id,
+      tableId: srcTable.id,
+      body: { props: { [srcTable.titlePropId]: "Launch Item" } },
+    });
+
+    const linkedBase = await ana.api.createBase({
+      workspaceId,
+      body: { title: "Linked Launch View", linkedTableId: srcTable.id },
+    });
+    expect(linkedBase.kind).toBe("linked");
+    expect(linkedBase.tableId).toBeNull();
+    expect(linkedBase.tables[0]?.id).toBe(srcTable.id);
+    const listedLinked = (await ana.api.listBases({ workspaceId })).find((b) => b.id === linkedBase.id);
+    expect(listedLinked?.kind).toBe("linked");
+    expect(listedLinked?.tableId).toBeNull();
+
+    // Link source row through the linked base view -> resolves title from source table and succeeds!
+    const linkedRowLink = await ana.api.createIssueLink({
+      workspaceId,
+      issueId: task.id,
+      body: {
+        targetKind: "base_row",
+        targetId: srcRow.id,
+        targetMeta: { databaseId: linkedBase.id },
+      },
+    });
+    expect(linkedRowLink.label).toBe("Launch Item");
+    expect(linkedRowLink.targetMeta).toEqual({ databaseId: linkedBase.id, tableId: srcTable.id });
+
+    // Both Ana and Iris see the linked row while both bases are workspace-readable.
+    expect((await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).map((l) => l.id)).toEqual([
+      linkedRowLink.id,
+    ]);
+
+    // Seed a private wiki page readable only by Ana to test dual-base ACL.
+    server.wiki.pages.push({
+      ...publicPage,
+      id: "kp_ana_only",
+      slug: "ana-only",
+      title: "Ana Only",
+      deletedAt: null,
+      access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+    });
+
+    // Restrict the LINKED base -> Iris sees 0 links while Ana still sees it.
+    const fakeLinked = server.bases.bases.find((b) => b.id === linkedBase.id);
+    const fakeSource = server.bases.bases.find((b) => b.id === srcBase.id);
+    if (!fakeLinked || !fakeSource) throw new Error("Expected fake bases");
+    fakeLinked.pageId = "kp_ana_only";
+    expect(await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).toEqual([]);
+    expect((await ana.api.listIssueLinks({ workspaceId, issueId: task.id })).map((l) => l.id)).toEqual([
+      linkedRowLink.id,
+    ]);
+
+    // Open linked base again, restrict the SOURCE base -> Iris sees 0 links and cannot link via linkedBase!
+    fakeLinked.pageId = null;
+    fakeSource.pageId = "kp_ana_only";
+    expect(await iris.api.listIssueLinks({ workspaceId, issueId: task.id })).toEqual([]);
+    await expect(
+      iris.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: {
+          targetKind: "base_row",
+          targetId: srcRow.id,
+          targetMeta: { databaseId: linkedBase.id },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    fakeSource.pageId = null;
+
+    // S6: 100-link cap (1 existing linkedRowLink + 99 URLs = 100)
+    for (let i = 0; i < 99; i++) {
+      await ana.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: `https://vanr.dev/web/${i}` },
+      });
+    }
+    const dupRes = await ana.fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/web/0" }),
+      },
+    );
+    expect(dupRes.status).toBe(200);
+    await expect(
+      ana.api.createIssueLink({
+        workspaceId,
+        issueId: task.id,
+        body: { targetKind: "url", url: "https://vanr.dev/web/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Deleting the source base permanently prunes the dead base_row link so a new URL succeeds with 201.
+    await ana.api.deleteBase({ workspaceId, baseId: srcBase.id });
+    const afterDeleteRes = await ana.fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/web/after-prune" }),
+      },
+    );
+    expect(afterDeleteRes.status).toBe(201);
+  });
+
+  test("cascades source base deletion to bare linked bases (S6) and resolves multi-source linked views dynamically (S7)", async () => {
+    const server = newServer();
+    const workspaceId = "workspace_birchwood";
+    const jar = { session: server.sessionFor("usr_ana") };
+    const fetch = server.fetch(jar);
+    const { api } = createClient({ baseUrl: "http://vanr.test", fetch });
+
+    // S6: Deleting source A cascade-deletes a bare linked base L (404) and frees both base & base_row link slots.
+    const srcOnly = await api.createBase({ workspaceId, body: { title: "Sole Source" } });
+    const srcOnlyTable = srcOnly.tables[0];
+    if (!srcOnlyTable) throw new Error("Expected table");
+    const srcOnlyRow = await api.createBaseTableRow({
+      workspaceId,
+      baseId: srcOnly.id,
+      tableId: srcOnlyTable.id,
+      body: { props: { [srcOnlyTable.titlePropId]: "Sole Row" } },
+    });
+    const bareLinked = await api.createBase({
+      workspaceId,
+      body: { title: "Bare Linked", linkedTableId: srcOnlyTable.id },
+    });
+
+    const taskS6 = await api.createIssue({
+      workspaceId,
+      body: { title: "S6 cascade task", projectId: "prj_catalogue" },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: taskS6.id,
+      body: { targetKind: "base", targetId: bareLinked.id },
+    });
+    await api.createIssueLink({
+      workspaceId,
+      issueId: taskS6.id,
+      body: { targetKind: "base_row", targetId: srcOnlyRow.id, targetMeta: { databaseId: bareLinked.id } },
+    });
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: `https://vanr.dev/s6/${i}` },
+      });
+    }
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s6/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    await api.deleteBase({ workspaceId, baseId: srcOnly.id });
+
+    // bareLinked had no views left -> cascade-deleted (404 on getBase and absent from listBases).
+    await expect(api.getBase({ workspaceId, baseId: bareLinked.id })).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
+    expect((await api.listBases({ workspaceId })).some((b) => b.id === bareLinked.id)).toBe(false);
+    expect(await api.listIssueLinks({ workspaceId, issueId: taskS6.id })).toHaveLength(98);
+
+    // Both dead links (base link to bareLinked + base_row link via bareLinked) are pruned -> 2 new URLs succeed, 3rd hits 409.
+    for (const suffix of ["slot1", "slot2"]) {
+      const res = await fetch(`http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${taskS6.id}/links`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: `https://vanr.dev/s6/${suffix}` }),
+      });
+      expect(res.status).toBe(201);
+    }
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS6.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s6/slot3" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // S7: Multi-source linked base L with views of both A and B, then remove view of A.
+    const baseA = await api.createBase({ workspaceId, body: { title: "Source A" } });
+    const baseB = await api.createBase({ workspaceId, body: { title: "Source B" } });
+    const tableA = baseA.tables[0];
+    const tableB = baseB.tables[0];
+    if (!tableA || !tableB) throw new Error("Expected tables A and B");
+    const rowA = await api.createBaseTableRow({
+      workspaceId,
+      baseId: baseA.id,
+      tableId: tableA.id,
+      body: { props: { [tableA.titlePropId]: "Alpha Row" } },
+    });
+    const rowB = await api.createBaseTableRow({
+      workspaceId,
+      baseId: baseB.id,
+      tableId: tableB.id,
+      body: { props: { [tableB.titlePropId]: "Beta Row" } },
+    });
+
+    const multiLinked = await api.createBase({
+      workspaceId,
+      body: { title: "Multi Linked", linkedTableId: tableA.id },
+    });
+    const viewA = multiLinked.views[0];
+    if (!viewA) throw new Error("Expected initial view of A");
+    await api.createBaseView({
+      workspaceId,
+      baseId: multiLinked.id,
+      body: { tableId: tableB.id, name: "B Grid", type: "table" },
+    });
+
+    // Both tables and both rows resolve through multiLinked.
+    const multiDetail = await api.getBase({ workspaceId, baseId: multiLinked.id });
+    expect(multiDetail.tables.map((t) => t.id)).toEqual([tableA.id, tableB.id]);
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowA.id })).id).toBe(rowA.id);
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowB.id })).id).toBe(rowB.id);
+
+    const taskS7 = await api.createIssue({
+      workspaceId,
+      body: { title: "S7 multi-view task", projectId: "prj_catalogue" },
+    });
+    const linkA = await api.createIssueLink({
+      workspaceId,
+      issueId: taskS7.id,
+      body: { targetKind: "base_row", targetId: rowA.id, targetMeta: { databaseId: multiLinked.id } },
+    });
+    const linkB = await api.createIssueLink({
+      workspaceId,
+      issueId: taskS7.id,
+      body: { targetKind: "base_row", targetId: rowB.id, targetMeta: { databaseId: multiLinked.id } },
+    });
+    expect(linkA.label).toBe("Alpha Row");
+    expect(linkB.label).toBe("Beta Row");
+    for (let i = 0; i < 98; i++) {
+      await api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "url", url: `https://vanr.dev/s7/${i}` },
+      });
+    }
+
+    // Remove view of A from multiLinked -> A is no longer exposed on multiLinked, while B remains active.
+    await api.deleteBaseView({ workspaceId, baseId: multiLinked.id, viewId: viewA.id });
+    expect((await api.getBase({ workspaceId, baseId: multiLinked.id })).tables.map((t) => t.id)).toEqual([
+      tableB.id,
+    ]);
+    await expect(
+      api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowA.id }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    expect((await api.getBaseRow({ workspaceId, baseId: multiLinked.id, rowId: rowB.id })).id).toBe(rowB.id);
+
+    const linksAfterDropA = await api.listIssueLinks({ workspaceId, issueId: taskS7.id });
+    expect(linksAfterDropA.some((l) => l.id === linkA.id)).toBe(false);
+    expect(linksAfterDropA.some((l) => l.id === linkB.id)).toBe(true);
+    expect(linksAfterDropA).toHaveLength(99);
+
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "base_row", targetId: rowA.id, targetMeta: { databaseId: multiLinked.id } },
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+
+    // The dead linkA (view of A removed) is pruned before the 100-link cap -> 1 new URL succeeds, 2nd hits 409.
+    const prunedRes = await fetch(
+      `http://vanr.test/api/v1/workspaces/${workspaceId}/issues/${taskS7.id}/links`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/s7/after-drop-a" }),
+      },
+    );
+    expect(prunedRes.status).toBe(201);
+    await expect(
+      api.createIssueLink({
+        workspaceId,
+        issueId: taskS7.id,
+        body: { targetKind: "url", url: "https://vanr.dev/s7/over" },
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "issue.too_many_links" });
+
+    // Deleting baseB now leaves multiLinked with 0 views -> multiLinked is cascade-deleted (404).
+    await api.deleteBase({ workspaceId, baseId: baseB.id });
+    await expect(api.getBase({ workspaceId, baseId: multiLinked.id })).rejects.toMatchObject({
+      status: 404,
+      code: "not_found",
+    });
   });
 });

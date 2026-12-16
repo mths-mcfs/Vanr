@@ -300,33 +300,19 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const projects = server.bases.bases[1];
     if (!tasks || !projects) throw new Error("missing seeded bases");
 
-    const multiTableBase: Base = {
-      id: tasks.id,
-      title: tasks.title,
-      icon: null,
-      kind: "database",
-      tableId: tasks.table.id,
-      page: null,
-      rowCount: tasks.rows.length,
-      createdBy: tasks.createdBy,
-      updatedAt: tasks.updatedAt,
-      deletable: true,
-      relationTargets: [],
-      views: tasks.views,
-      tables: [
-        tasks.table,
-        {
-          ...projects.table,
-          databaseId: tasks.id,
-          name: "Linked Projects",
-        },
-      ],
-    };
-
     const { runtime } = newTestRuntime({
       path: `${W}/bases/${tasks.id}`,
       signedInAs: "usr_ana",
       server,
+    });
+    await runtime.api.client.api.createBaseView({
+      workspaceId: "workspace_birchwood",
+      baseId: tasks.id,
+      body: { name: "Linked Projects", type: "table", tableId: projects.table.id },
+    });
+    const multiTableBase: Base = await runtime.api.client.api.getBase({
+      workspaceId: "workspace_birchwood",
+      baseId: tasks.id,
     });
     const user = userEvent.setup();
     render(

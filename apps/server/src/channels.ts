@@ -42,7 +42,7 @@ export async function channelBudgetScope(db: Db, channelId: string): Promise<Bud
 export type ActorType = "person" | "agent";
 
 export async function channelInWorkspace(
-  db: Db,
+  db: Db | Tx,
   workspaceId: string,
   channelId: string,
 ): Promise<ChannelRow | null> {
@@ -175,12 +175,51 @@ const dmKeyOf = ({ userId, other }: DmOf) =>
   [`person:${userId}`, `${other.type}:${other.id}`].sort().join("|");
 
 /** The person's DM with another person or an agent, if it was ever opened. */
-export async function existingDm(db: Db, input: DmOf): Promise<string | null> {
+export async function existingDm(db: Db | Tx, input: DmOf): Promise<string | null> {
   const [row] = await db
     .select({ id: channels.id })
     .from(channels)
     .where(and(eq(channels.workspaceId, input.workspaceId), eq(channels.dmKey, dmKeyOf(input))));
   return row?.id ?? null;
+}
+
+/**
+ * Opens (or finds) the person's DM inside an existing transaction so a rollback of that transaction leaves
+ * zero DM channels and zero channel memberships behind (S1).
+ */
+export async function openDmTx(tx: Tx, input: DmOf): Promise<string> {
+  const { workspaceId, userId, other } = input;
+  const dmKey = dmKeyOf(input);
+  const existing = await existingDm(tx, input);
+  if (existing) return existing;
+  const id = newId("ch");
+  const [inserted] = await tx
+    .insert(channels)
+    .values({
+      id,
+      workspaceId,
+      name: "dm",
+      visibility: "private",
+      kind: "dm",
+      dmKey,
+      createdBy: userId,
+    })
+    .onConflictDoNothing({ target: [channels.workspaceId, channels.dmKey] })
+    .returning({ id: channels.id });
+  if (!inserted) {
+    const raced = await existingDm(tx, input);
+    if (raced) return raced;
+    throw new Error("dm insert conflict with no existing dm");
+  }
+  const rows: (typeof channelMemberships.$inferInsert)[] = [
+    { channelId: id, memberType: "person", memberId: userId },
+  ];
+  // In a DM with an agent it answers without a mention; a DM with oneself has a single row.
+  if (other.type === "agent")
+    rows.push({ channelId: id, memberType: "agent", memberId: other.id, replyMode: "auto" });
+  else if (other.id !== userId) rows.push({ channelId: id, memberType: "person", memberId: other.id });
+  await tx.insert(channelMemberships).values(rows).onConflictDoNothing();
+  return id;
 }
 
 /** Opens (or finds) the person's DM with another person or with an agent. Two opens at once give the same DM. */

@@ -2,6 +2,7 @@
 // Principal Agent, workspace areas and frame actions via MiniSearch, always falling back to full
 // workspace search.
 import { useApiQuery } from "@vanr/client/react";
+import type { Role } from "@vanr/contract";
 import { AgentSigil, Dialog, DialogContent, Icon } from "@vanr/ui";
 import { Bell, Hash, Keyboard, type LucideIcon, Moon, PanelLeft, Search, Sun } from "lucide-react";
 import MiniSearch from "minisearch";
@@ -10,7 +11,7 @@ import { useGo } from "../app/navigation.tsx";
 import { useAppearance } from "../app/theme.tsx";
 import { useMessages } from "../i18n/react.tsx";
 import { useMediaQuery } from "./hooks.ts";
-import { AREA_ROUTES, placeOf } from "./sections.ts";
+import { placeOf, visibleAreaRoutesFor } from "./sections.ts";
 
 type FocusTarget = "content" | "opener" | "dialog";
 type GroupId = "channels" | "agents" | "areas" | "actions";
@@ -111,6 +112,7 @@ export function rankPaletteItems<T extends { id: string; label: string }>(
 
 type PaletteProps = {
   workspaceId: string;
+  role: Role;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   listCollapsed: boolean;
@@ -152,11 +154,12 @@ export function CommandPalette({ open, onOpenChange, focusContent, focusOpener, 
 
 function Commands({
   workspaceId,
+  role,
   listCollapsed,
   onToggleList,
   onOpenShortcuts,
   onPick,
-}: Pick<PaletteProps, "workspaceId" | "listCollapsed" | "onToggleList" | "onOpenShortcuts"> & {
+}: Pick<PaletteProps, "workspaceId" | "role" | "listCollapsed" | "onToggleList" | "onOpenShortcuts"> & {
   onPick: (item: Item) => void;
 }) {
   const t = useMessages("shell");
@@ -201,7 +204,7 @@ function Commands({
         run: () => void go("principal", { workspaceId }),
       }));
 
-    const areaItems: Item[] = AREA_ROUTES.map((route) => ({
+    const areaItems: Item[] = visibleAreaRoutesFor(role).map((route) => ({
       id: `area-${route}`,
       group: "areas" as const,
       label: t(`route.${route}`),
@@ -238,7 +241,20 @@ function Commands({
     ];
 
     return [...channelItems, ...agentItems, ...areaItems, ...actionItems];
-  }, [channels, dms, agents, dark, listCollapsed, t, go, workspaceId, change, onToggleList, onOpenShortcuts]);
+  }, [
+    channels,
+    dms,
+    agents,
+    dark,
+    listCollapsed,
+    role,
+    t,
+    go,
+    workspaceId,
+    change,
+    onToggleList,
+    onOpenShortcuts,
+  ]);
 
   const paletteIndex = useMemo(() => createPaletteIndex(allItems), [allItems]);
 

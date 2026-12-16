@@ -10,10 +10,17 @@ import { z } from "zod";
 import { agentChannelsSql, canReadChannel, readableChannelsSql } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { extractable } from "./drive-extract";
-import { HttpError, notFound } from "./http";
+import { forbidden, HttpError, notFound } from "./http";
 import { confirmBlobs, discardBlob } from "./integrations/storage";
 import { reindex, unindex } from "./search-index";
-import { issueAudience, projectAccess, visibleProjectsSql } from "./work-access";
+import {
+  allowsProjectAction,
+  issueAudience,
+  projectAccess,
+  resolveProjectAccess,
+  visibleProjectsSql,
+  writableProjectIds,
+} from "./work-access";
 
 const { files, fileVersions, uploadSessions, projects } = schema;
 export type FileRow = typeof files.$inferSelect;
@@ -102,12 +109,13 @@ export const titleSchema = z.string().trim().min(1).max(200);
 
 const isPerson = (a: ActorRef, userId: string) => a.type === "person" && a.id === userId;
 
-export function canDeleteFile(row: FileRow, me: WorkspaceMember | null): boolean {
-  if (!me) return false;
+export function canDeleteFile(row: FileRow, me: WorkspaceMember | null, canWriteProject = true): boolean {
+  if (!me || !canWriteProject) return false;
   return isPerson(row.createdBy, me.userId) || can(me.role, "configure");
 }
 
-export function toFile(row: FileRow, me: WorkspaceMember | null): File {
+export function toFile(row: FileRow, me: WorkspaceMember | null, opts?: { canWriteProject?: boolean }): File {
+  const canWrite = opts?.canWriteProject ?? true;
   return {
     id: row.id,
     title: row.title,
@@ -119,7 +127,8 @@ export function toFile(row: FileRow, me: WorkspaceMember | null): File {
     updatedAt: row.updatedAt.toISOString(),
     channelId: row.channelId,
     threadId: row.threadId,
-    deletable: canDeleteFile(row, me),
+    projectId: row.projectId,
+    deletable: canDeleteFile(row, me, canWrite),
   };
 }
 
@@ -150,8 +159,32 @@ export function textOf(v: FileVersionRow): string | null {
   return v.pages.map((p) => `[Page ${p.page}]\n${p.markdown}`).join("\n\n");
 }
 
-export function toFileDetail(row: FileRow, v: FileVersionRow, me: WorkspaceMember | null): FileDetail {
-  return { ...toFile(row, me), content: contentOf(v), viewVersion: v.version, editable: !!me };
+export function toFileDetail(
+  row: FileRow,
+  v: FileVersionRow,
+  me: WorkspaceMember | null,
+  opts?: { canWriteProject?: boolean },
+): FileDetail {
+  const canWrite = Boolean(me) && (opts?.canWriteProject ?? true);
+  return {
+    ...toFile(row, me, { canWriteProject: canWrite }),
+    content: contentOf(v),
+    viewVersion: v.version,
+    editable: canWrite,
+  };
+}
+
+/** Builds a `FileDetail` with live project write capabilities (`editable` and `deletable` are false for viewers). */
+export async function fileDetailFor(
+  db: Db,
+  row: FileRow,
+  v: FileVersionRow,
+  me: WorkspaceMember,
+): Promise<FileDetail> {
+  const canWriteProject = row.projectId
+    ? (await writableProjectIds(db, me, [row.projectId])).has(row.projectId)
+    : true;
+  return toFileDetail(row, v, me, { canWriteProject });
 }
 
 export function toTrashed(row: FileRow): TrashedFile {
@@ -355,6 +388,32 @@ export async function readFormFile(form: Form): Promise<FilePayload> {
 }
 
 type UploadClaim = Pick<typeof uploadSessions.$inferSelect, "id" | "updatedAt">;
+type DriveTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * Locks a project `FOR SHARE` (canonical lock order: `projects` before `drive-quota`/`files`/`upload_sessions`)
+ * and verifies that `actor` can attach or modify files in it (404 when invisible, 403 when read-only).
+ */
+export async function requireLockedProjectComment(
+  tx: DriveTx,
+  workspaceId: string,
+  actor: ActorRef,
+  projectId: string,
+): Promise<void> {
+  const [project] = await tx
+    .select()
+    .from(projects)
+    .where(and(eq(projects.workspaceId, workspaceId), eq(projects.id, projectId)))
+    .for("share");
+  if (!project) throw notFound("Project not found");
+  const viewer =
+    actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
+  const access = await resolveProjectAccess(tx as unknown as Db, viewer, project);
+  if (!access.canView) throw notFound("Project not found");
+  if (!allowsProjectAction(access, "comment")) {
+    throw forbidden("You don't have permission for this project action");
+  }
+}
 
 async function finishUpload(tx: Db, claim: UploadClaim | undefined, row: FileRow, version: FileVersionRow) {
   if (!claim) return;
@@ -407,6 +466,9 @@ export async function createFile(
   if (file) await assertDriveQuota(db, deps, input.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (input.projectId) {
+        await requireLockedProjectComment(tx, input.workspaceId, input.author, input.projectId);
+      }
       if (file) await assertDriveQuota(tx, deps, input.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       const [row] = await tx
@@ -501,6 +563,9 @@ export async function addVersion(
   if (file) await assertDriveQuota(db, deps, row.workspaceId, file.size, false);
   const result = await withBlob(deps, key, file, () =>
     db.transaction(async (tx) => {
+      if (row.projectId) {
+        await requireLockedProjectComment(tx, row.workspaceId, input.author, row.projectId);
+      }
       if (file) await assertDriveQuota(tx, deps, row.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
       // Only goes up if nobody went up first (two saves at once don't become the same version).
@@ -549,8 +614,11 @@ export async function fileBytes(deps: AppDeps, v: FileVersionRow) {
 /** Sends it to the trash; it leaves the lists and is deleted for good after 30 days. */
 export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Promise<FileRow> {
   const at = deps.now();
-  // The trash and leaving the search in the same commit.
+  // Canonical lock order: `projects FOR SHARE` before updating `files` and `search_chunks`.
   const updated = await deps.db.transaction(async (tx) => {
+    if (row.projectId) {
+      await requireLockedProjectComment(tx, row.workspaceId, by, row.projectId);
+    }
     const [r] = await tx
       .update(files)
       .set({
@@ -559,7 +627,7 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
         expungeAt: new Date(at.getTime() + TRASH_DAYS * 86_400_000),
         updatedAt: at,
       })
-      .where(eq(files.id, row.id))
+      .where(and(eq(files.id, row.id), eq(files.workspaceId, row.workspaceId)))
       .returning();
     if (r) await unindex(tx, deps, { kind: "file", id: r.id });
     return r;
@@ -570,10 +638,18 @@ export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Prom
   return updated;
 }
 
-export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow> {
+export async function restoreFile(deps: AppDeps, row: FileRow, by: ActorRef): Promise<FileRow> {
+  // Canonical lock order: `projects FOR SHARE` -> `drive-quota` -> `files`.
   const updated = await deps.db.transaction(async (tx) => {
+    if (row.projectId) {
+      await requireLockedProjectComment(tx, row.workspaceId, by, row.projectId);
+    }
     await lockDriveQuota(tx, row.workspaceId);
-    const [current] = await tx.select().from(files).where(eq(files.id, row.id));
+    const [current] = await tx
+      .select()
+      .from(files)
+      .where(and(eq(files.id, row.id), eq(files.workspaceId, row.workspaceId)))
+      .for("no key update");
     if (!current) throw notFound("File not found");
     if (current.deletedAt !== null) {
       const [fileSum] = await tx
@@ -598,7 +674,7 @@ export async function restoreFile(deps: AppDeps, row: FileRow): Promise<FileRow>
     const [restored] = await tx
       .update(files)
       .set({ deletedAt: null, deletedBy: null, expungeAt: null, updatedAt: deps.now() })
-      .where(eq(files.id, row.id))
+      .where(and(eq(files.id, row.id), eq(files.workspaceId, row.workspaceId)))
       .returning();
     return restored;
   });

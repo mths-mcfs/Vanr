@@ -17,11 +17,17 @@ import { BlockProvider, block } from "@milkdown/kit/plugin/block";
 import { clipboard } from "@milkdown/kit/plugin/clipboard";
 import { cursor } from "@milkdown/kit/plugin/cursor";
 import { indent } from "@milkdown/kit/plugin/indent";
+import type { Node as ProseNode } from "@milkdown/kit/prose/model";
 import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
-import { configureWikiMarkdown, wikiLinkNode, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import {
+  configureWikiMarkdown,
+  linkLabel,
+  wikiLinkNode,
+  wikiMarkdownPlugins,
+} from "@vanr/engine/wiki/milkdown";
 import { Icon } from "@vanr/ui";
 import { FilePlus, FileText, GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
@@ -44,6 +50,7 @@ import {
 import * as Y from "yjs";
 import { useMessages } from "../../../i18n/react.tsx";
 import type { Live } from "../page/collab.ts";
+import { sameTocHeadings, type TocHeading } from "../page/PageToc.tsx";
 import {
   BaseEmbedPortal,
   type BaseEmbedPortalEntry,
@@ -74,6 +81,7 @@ import {
 } from "./blockOps.ts";
 import { callouts } from "./callout.ts";
 import { codeBlocks } from "./code-block.ts";
+import { type CommentHighlights, commentHighlightsKey, commentHighlightsPlugin } from "./comments-plugin.ts";
 import {
   blockTargetKey,
   blockTargetPlugin,
@@ -100,6 +108,10 @@ export type EditorHandle = {
    * share it; false when there is none.
    */
   scrollToHeading: (text: string, nth?: number) => boolean;
+  /** Scrolls to the `index`-th H1–H4 heading in document order (used by PageToc); false when absent. */
+  scrollToTocHeading: (index: number) => boolean;
+  /** Scrolls to an inline comment highlight matching `annotationId`; false when not found. */
+  scrollToComment: (annotationId: string) => boolean;
   focus: () => void;
   /** Whether the mounted editor serializes to empty Markdown; null while Milkdown is still mounting. */
   isEmpty: () => boolean | null;
@@ -139,6 +151,8 @@ type Props = {
   hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links" | "hasSlashMatch">;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
+  /** Optional inline highlights for open anchored comments. */
+  commentHighlights?: CommentHighlights | null;
   /** Optional discrete per-block Human vs Agent provenance overlay. */
   provenance?: ProvenanceOverlay | null;
   /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
@@ -147,6 +161,10 @@ type Props = {
   onPick?: (picked: Picked | null) => void;
   /** Triggered when the person asks to comment on the currently selected passage. */
   onComment?: (picked: Picked) => void;
+  /** Triggered when a person clicks an inline comment highlight in the document. */
+  onSelectComment?: (annotationId: string) => void;
+  /** Triggered when the document's H1–H4 headings change (initial mount and live edits). */
+  onHeadingsChange?: (headings: TocHeading[]) => void;
   /** The editor is made and holds its document: the live one, or the published text read only. */
   onReady?: (kind: EditorSource["kind"]) => void;
 };
@@ -167,6 +185,78 @@ export function trimPicked(raw: string, before: string, after: string): Picked |
 
 const AROUND = 64;
 const BLOCKS = "\n\n";
+
+function visibleHeadingText(heading: ProseNode): string {
+  const parts: string[] = [];
+  heading.descendants((child) => {
+    if (child.isText && child.text !== undefined) {
+      parts.push(child.text);
+      return false;
+    }
+    if (child.type.name === "wiki_link") {
+      parts.push(linkLabel(String(child.attrs.raw ?? "")));
+      return false;
+    }
+    if (child.type.name === "wiki_mention") {
+      const kind = String(child.attrs.kind ?? "");
+      if (kind !== "") parts.push(`@${kind}`);
+      return false;
+    }
+    if (child.type.name === "wiki_raw") {
+      parts.push(String(child.attrs.raw ?? ""));
+      return false;
+    }
+    if (child.type.name === "image") {
+      const alt = String(child.attrs.alt ?? "");
+      if (alt !== "") parts.push(alt);
+      return false;
+    }
+    return true;
+  });
+  return parts.join("").trim();
+}
+
+function extractDocHeadings(doc: ProseNode): TocHeading[] {
+  const items: TocHeading[] = [];
+  const seen = new Map<string, number>();
+  let domIndex = 0;
+  doc.descendants((node) => {
+    if (node.type.name !== "heading") return true;
+    const level = Number(node.attrs.level ?? 1);
+    if (level < 1 || level > 4) return false;
+    const currentIndex = domIndex;
+    domIndex += 1;
+    const text = visibleHeadingText(node);
+    if (text === "") return false;
+    const norm = text.toLowerCase();
+    const nth = seen.get(norm) ?? 0;
+    seen.set(norm, nth + 1);
+    items.push({ level, text, nth, index: currentIndex, id: `${level}:${norm}:${nth}` });
+    return false;
+  });
+  return items;
+}
+
+/** Emits the document's headings on mount and whenever the ProseMirror document changes. */
+const headingsPlugin = (onHeadings: () => ((headings: TocHeading[]) => void) | undefined) =>
+  $prose(
+    () =>
+      new Plugin({
+        view(initialView) {
+          let last = extractDocHeadings(initialView.state.doc);
+          onHeadings()?.(last);
+          return {
+            update(view, previous) {
+              if (previous.doc.eq(view.state.doc)) return;
+              const next = extractDocHeadings(view.state.doc);
+              if (sameTocHeadings(last, next)) return;
+              last = next;
+              onHeadings()?.(next);
+            },
+          };
+        },
+      }),
+  );
 
 type SelectionSnapshot = {
   format: SelectionFormatState;
@@ -441,6 +531,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
   }, []);
 
+  const showComments = useCallback(() => {
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.dispatch(view.state.tr.setMeta(commentHighlightsKey, latest.current.commentHighlights ?? null));
+    });
+  }, []);
+
   const showProvenance = useCallback(() => {
     editorRef.current?.action((ctx) => {
       const view = ctx.get(editorViewCtx);
@@ -544,6 +641,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }),
       )
       .use(proposedChanges(frame, setEdited))
+      .use(commentHighlightsPlugin(() => latest.current.onSelectComment))
+      .use(headingsPlugin(() => latest.current.onHeadingsChange))
       .use(provenanceBlocks())
       .use(taskCheckboxes)
       .use(tables)
@@ -621,6 +720,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       }
       editorRef.current = editor;
       showProposed();
+      showComments();
       showProvenance();
       if (live === null) {
         latest.current.onReady?.("static");
@@ -646,10 +746,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showProvenance, baseEmbedRegistry]);
+  }, [source, frame, showProposed, showComments, showProvenance, baseEmbedRegistry]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: comment highlights are read through `latest`; updates re-apply pure inline decorations.
+  useEffect(() => showComments(), [props.commentHighlights, showComments]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the overlay is read through `latest`; changes re-apply block gutter decorations.
   useEffect(() => showProvenance(), [props.provenance, showProvenance]);
@@ -804,7 +907,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         let seen = 0;
         view.state.doc.descendants((node, position) => {
           if (at !== null) return false;
-          if (node.type.name === "heading" && node.textContent.trim().toLowerCase() === wanted) {
+          if (node.type.name === "heading" && visibleHeadingText(node).toLowerCase() === wanted) {
             if (seen === nth) at = position;
             seen += 1;
           }
@@ -815,6 +918,61 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         if (dom instanceof HTMLElement) {
           dom.scrollIntoView({ block: "start", behavior: "smooth" });
           found = true;
+        }
+      });
+      return found;
+    },
+    scrollToTocHeading(index) {
+      let found = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        let at: number | null = null;
+        let seen = 0;
+        view.state.doc.descendants((node, position) => {
+          if (at !== null) return false;
+          if (node.type.name === "heading") {
+            const level = Number(node.attrs.level ?? 1);
+            if (level >= 1 && level <= 4) {
+              if (seen === index) at = position;
+              seen += 1;
+            }
+            return false;
+          }
+          return true;
+        });
+        if (at === null) return;
+        const dom = view.nodeDOM(at);
+        if (dom instanceof HTMLElement) {
+          dom.scrollIntoView({ block: "start", behavior: "smooth" });
+          found = true;
+        }
+      });
+      return found;
+    },
+    scrollToComment(annotationId) {
+      let found = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        for (const el of view.dom.querySelectorAll<HTMLElement>(
+          "[data-annotation-ids], [data-annotation-id]",
+        )) {
+          const ids = el.getAttribute("data-annotation-ids")?.split(" ") ?? [];
+          if (ids.includes(annotationId) || el.getAttribute("data-annotation-id") === annotationId) {
+            el.scrollIntoView({ block: "center", behavior: "smooth" });
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          const range = commentHighlightsKey.getState(view.state)?.resolved.get(annotationId);
+          if (range !== null && range !== undefined) {
+            const dom = view.domAtPos(range.from).node;
+            const target = dom instanceof HTMLElement ? dom : dom.parentElement;
+            if (target !== null) {
+              target.scrollIntoView({ block: "center", behavior: "smooth" });
+              found = true;
+            }
+          }
         }
       });
       return found;

@@ -176,7 +176,7 @@ function Uploaded({
       </Suspense>
     );
   } else if (excalidrawText !== null) {
-    const canSaveBoard = detail.viewVersion === detail.version;
+    const canSaveBoard = detail.editable && detail.viewVersion === detail.version;
     view = (
       <Suspense fallback={<ScreenLoading />}>
         <WhiteboardView

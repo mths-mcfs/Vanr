@@ -328,6 +328,12 @@ export class FakeWiki {
 
   private detail(page: FakePage, scope: { user: T.User; role: T.Role }): T.WikiPage {
     const admin = scope.role === "owner" || scope.role === "admin";
+    const isGoverned =
+      page.docStatus === "official" ||
+      page.docStatus === "archived" ||
+      (page.officialVersion ?? null) !== null;
+    const isCreator =
+      page.versions[0]?.author.type === "person" && page.versions[0]?.author.id === scope.user.id;
     const inbound = this.live(page.workspaceId).filter(
       (other) => other !== page && (other.versions.at(-1)?.body ?? "").includes(`[[${page.title}`),
     );
@@ -335,11 +341,8 @@ export class FakeWiki {
       ...this.summary(page),
       access: this.accessOf(page),
       // The server's rule (canManageAccess): an admin, or who created the page while it is unlocked.
-      accessEditable:
-        admin ||
-        (!page.locked &&
-          page.versions[0]?.author.type === "person" &&
-          page.versions[0]?.author.id === scope.user.id),
+      accessEditable: admin || (!page.locked && isCreator),
+      agentEditsEditable: admin || (!page.locked && !isGoverned && isCreator),
       authors: [...new Map(page.versions.map((v) => [`${v.author.type}:${v.author.id}`, v.author])).values()],
       body: page.versions.at(-1)?.body ?? "",
       draft: null,
@@ -657,6 +660,21 @@ export class FakeWiki {
         return reply(200, this.detail(page, scope));
       }),
       updateWikiPageMeta: writable((scope, page, params) => {
+        if (params.agentEdits !== undefined) {
+          const isGoverned =
+            page.docStatus === "official" ||
+            page.docStatus === "archived" ||
+            (page.officialVersion ?? null) !== null;
+          const isCreator =
+            page.versions[0]?.author.type === "person" && page.versions[0]?.author.id === scope.user.id;
+          if (!admin(scope) && (isGoverned || !isCreator)) {
+            return fail(
+              403,
+              "wiki.agent_edits.owner",
+              "Only who created the page, the sector's lead or an admin can change how agents edit it",
+            );
+          }
+        }
         if (params.parentVersion !== page.versions.at(-1)?.version)
           return fail(409, "wiki.stale_draft", "Someone saved a newer version", {
             currentVersion: page.versions.at(-1)?.version,

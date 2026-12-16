@@ -248,7 +248,7 @@ async function projectStatusesIn(tx: Db | Tx, workspaceId: string, projectId: st
 }
 
 /** Checks that `sectorId` exists in the workspace, the caller is a member (or admin), and the sector is active. */
-async function requireWritableSector(tx: Tx, me: WorkspaceMember, sectorId: string): Promise<void> {
+export async function requireWritableSector(tx: Tx, me: WorkspaceMember, sectorId: string): Promise<void> {
   const [sector] = await tx
     .select({ id: sectors.id, archivedAt: sectors.archivedAt })
     .from(sectors)
@@ -1040,7 +1040,18 @@ export async function updateProjectStatus(
         );
     }
 
-    if (stageChanged) {
+    if (
+      stageChanged &&
+      ((col.stage !== "done" && nextStage === "done") || (col.stage === "done" && nextStage !== "done"))
+    ) {
+      // Pre-lock affected issue rows in ascending `id` order before updating so non-column bulk edits
+      // (`projects FOR SHARE -> issues asc id FOR NO KEY UPDATE`) cannot form a circular wait (S3).
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.columnId, col.id)))
+        .orderBy(asc(issues.id))
+        .for("no key update");
       if (col.stage !== "done" && nextStage === "done") {
         await tx
           .update(issues)
@@ -1049,7 +1060,7 @@ export async function updateProjectStatus(
             updatedAt: at,
           })
           .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.columnId, col.id)));
-      } else if (col.stage === "done" && nextStage !== "done") {
+      } else {
         await tx
           .update(issues)
           .set({ completedAt: null, updatedAt: at })
@@ -1119,21 +1130,25 @@ export async function deleteProjectStatus(
       throw conflict("issue.column_last_of_stage", "Each stage keeps at least one status");
     }
 
-    const [linked] = await tx
+    // Pre-lock every remapped issue in ascending `id` order (`FOR NO KEY UPDATE`) before running the
+    // board-position-ordered remap UPDATE so concurrent non-column bulk edits cannot deadlock (S3).
+    const linkedRows = await tx
       .select({ id: issues.id })
       .from(issues)
       .where(and(eq(issues.workspaceId, me.workspaceId), eq(issues.columnId, col.id)))
-      .limit(1);
+      .orderBy(asc(issues.id))
+      .for("no key update");
+    const hasLinked = linkedRows.length > 0;
 
     const target = moveTo !== undefined ? cols.find((x) => x.id === moveTo) : undefined;
     if (moveTo !== undefined && (!target || target.id === col.id)) {
       throw new HttpError(400, "issue.column_move_to", "Pick another status of this project");
     }
-    if (linked && !target) {
+    if (hasLinked && !target) {
       throw new HttpError(400, "issue.column_move_to", "Choose a target status for this column's tasks");
     }
 
-    if (linked && target) {
+    if (hasLinked && target) {
       const atIso = at.toISOString();
       const completedExpr =
         col.stage !== "done" && target.stage === "done"

@@ -13,6 +13,7 @@ export interface UploadFileBody {
   title?: string;
   channelId?: string;
   threadId?: string;
+  projectId?: string;
 }
 
 export interface StartUploadBody {
@@ -22,6 +23,7 @@ export interface StartUploadBody {
   title?: string;
   channelId?: string;
   threadId?: string;
+  projectId?: string;
   note?: string;
   /** Uploading a new version of this file instead of a new file. */
   fileId?: string;
@@ -46,6 +48,7 @@ export const files = {
     content: WrittenContent;
     channelId?: string;
     threadId?: string;
+    projectId?: string;
     note?: string;
   }>(),
   createFileVersion: e("POST", "/api/v1/workspaces/:workspaceId/files/:fileId/versions", C.FileDetail).body<{
