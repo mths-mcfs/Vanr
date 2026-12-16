@@ -47,7 +47,12 @@ export interface PromoteWikiPageBody {
   /** What to do with the check's findings: nothing written, promote anyway (with `reason`), or propose fixes. */
   resolution?: "cancel" | "override" | "propose";
   reason?: string;
-  proposals?: { slug: string; note?: string; edits: { oldStr: string; newStr: string }[] }[];
+  proposals?: {
+    slug: string;
+    targetVersion?: number;
+    note?: string;
+    edits: { oldStr: string; newStr: string }[];
+  }[];
   /** What the approval saw: refuses to commit if findings or official neighbors changed since the check. */
   expect?: PromoteWikiPageExpect;
 }

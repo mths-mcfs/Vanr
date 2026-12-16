@@ -1620,11 +1620,13 @@ describe("the migrations", () => {
         insert into sectors (id, workspace_id, name, slug) values
           ('sec_a', 'w1', 'Sales', 'sales'),
           ('sec_b', 'w1', 'Ops', 'ops');
-        -- 1. Playtest bug (no policy_spec_json): promoted at v2 (policy in sec_a), edited at v3 (forged note 'promoted' and changed to doc in sec_b).
+        -- 1. Playtest bug (non-policy): promoted at v2 (faq_external in sec_a), edited at v3 (forged note 'promoted' and changed to doc in sec_b).
         insert into knowledge_pages (id, workspace_id, slug, title, body, version, doc_kind, doc_status, sector_id, policy_spec_json, updated_by) values
           ('pg_diverged', 'w1', 'diverged', 'SLA', '120 hours', 3, 'doc', 'official', 'sec_b', null, '{"type":"person","id":"u1"}'),
           -- 1b. S2: diverged policy with policy_spec_json on tip (unrecoverable spec -> draft, null, locked=true + audit event).
           ('pg_diverged_spec', 'w1', 'diverged-spec', 'Discount', 'Up to 90%', 3, 'policy', 'official', 'sec_a', '{"discountMaxPct":90}', '{"type":"person","id":"u1"}'),
+          -- 1c. S2: diverged policy whose v3 cleared policy_spec_json to NULL (also unrecoverable -> draft, null, locked=true + audit event).
+          ('pg_diverged_cleared', 'w1', 'diverged-cleared', 'Discount cleared', 'Up to 10%', 3, 'policy', 'official', 'sec_a', null, '{"type":"person","id":"u1"}'),
           -- 2. Clean official at tip v2.
           ('pg_clean', 'w1', 'clean', 'Clean', '48 hours', 2, 'policy', 'official', 'sec_a', '{"hours":48}', '{"type":"person","id":"u1"}'),
           -- 2b. S3: official at tip v2 with proven event but no page_revisions row yet (materialized before update).
@@ -1645,6 +1647,8 @@ describe("the migrations", () => {
           ('pg_diverged', 3, 'SLA', '120 hours', '{"type":"person","id":"u2"}', 'promoted'),
           ('pg_diverged_spec', 2, 'Discount', 'Up to 10%', '{"type":"person","id":"u1"}', 'promoted'),
           ('pg_diverged_spec', 3, 'Discount', 'Up to 90%', '{"type":"person","id":"u2"}', 'meta'),
+          ('pg_diverged_cleared', 2, 'Discount cleared', 'Up to 10%', '{"type":"person","id":"u1"}', 'promoted'),
+          ('pg_diverged_cleared', 3, 'Discount cleared', 'Up to 10%', '{"type":"person","id":"u2"}', 'meta'),
           ('pg_clean', 1, 'Clean', 'draft', '{"type":"person","id":"u1"}', null),
           ('pg_clean', 2, 'Clean', '48 hours', '{"type":"person","id":"u1"}', 'promoted'),
           ('pg_created_off', 1, 'Direct', 'Rule', '{"type":"person","id":"u1"}', null),
@@ -1656,11 +1660,13 @@ describe("the migrations", () => {
           ('pg_unproven', 2, 'Unproven', 'v2 body', '{"type":"person","id":"u1"}', 'promoted');
 
         insert into domain_events (id, workspace_id, sector_id, type, subject_kind, subject_id, payload_json) values
-          ('ev_d1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":1,"action":"created","docKind":"policy","docStatus":"draft"}'),
-          ('ev_d2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
+          ('ev_d1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":1,"action":"created","docKind":"faq_external","docStatus":"draft"}'),
+          ('ev_d2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":2,"action":"promoted","docKind":"faq_external","docStatus":"official"}'),
           ('ev_d3', 'w1', 'sec_b', 'wiki.page_updated', 'wiki_page', 'pg_diverged', '{"pageId":"pg_diverged","version":3,"action":"updated","docKind":"doc","docStatus":"official"}'),
           ('ev_ds2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_spec', '{"pageId":"pg_diverged_spec","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
           ('ev_ds3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_spec', '{"pageId":"pg_diverged_spec","version":3,"action":"updated","docKind":"policy","docStatus":"official"}'),
+          ('ev_dc2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_cleared', '{"pageId":"pg_diverged_cleared","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
+          ('ev_dc3', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_diverged_cleared', '{"pageId":"pg_diverged_cleared","version":3,"action":"updated","docKind":"policy","docStatus":"official"}'),
           ('ev_c1', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":1,"action":"created","docKind":"policy","docStatus":"draft"}'),
           ('ev_c2', 'w1', 'sec_a', 'wiki.page_updated', 'wiki_page', 'pg_clean', '{"pageId":"pg_clean","version":2,"action":"promoted","docKind":"policy","docStatus":"official"}'),
           ('ev_nr2', 'w1', null, 'wiki.page_updated', 'wiki_page', 'pg_no_rev', '{"pageId":"pg_no_rev","version":2,"action":"promoted","docKind":"faq_external","docStatus":"official"}'),
@@ -1685,6 +1691,7 @@ describe("the migrations", () => {
         { id: "pg_clean", doc_status: "official", version: 2, official_version: 2, locked: false },
         { id: "pg_created_off", doc_status: "official", version: 1, official_version: 1, locked: false },
         { id: "pg_diverged", doc_status: "draft", version: 3, official_version: 2, locked: false },
+        { id: "pg_diverged_cleared", doc_status: "draft", version: 3, official_version: null, locked: true },
         { id: "pg_diverged_spec", doc_status: "draft", version: 3, official_version: null, locked: true },
         { id: "pg_draft", doc_status: "draft", version: 1, official_version: null, locked: false },
         { id: "pg_no_rev", doc_status: "official", version: 2, official_version: 2, locked: false },
@@ -1732,6 +1739,17 @@ describe("the migrations", () => {
         ).rows,
       ).toEqual([
         {
+          subject_id: "pg_diverged_cleared",
+          status: "delivered",
+          payload_json: {
+            pageId: "pg_diverged_cleared",
+            version: 3,
+            docKind: "policy",
+            reason: "unrecoverable_policy_spec",
+            previousLocked: false,
+          },
+        },
+        {
           subject_id: "pg_diverged_spec",
           status: "delivered",
           payload_json: {
@@ -1763,8 +1781,8 @@ describe("the migrations", () => {
           )
         ).rows,
       ).toEqual([
-        { version: 1, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: null },
-        { version: 2, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: null },
+        { version: 1, doc_kind: "faq_external", sector_id: "sec_a", policy_spec_json: null },
+        { version: 2, doc_kind: "faq_external", sector_id: "sec_a", policy_spec_json: null },
         { version: 3, doc_kind: "doc", sector_id: "sec_b", policy_spec_json: null },
       ]);
 

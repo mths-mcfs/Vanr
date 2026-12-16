@@ -704,7 +704,6 @@ async function neighborsOf(
   const pendingExtra = pending.filter((id) => !seen.has(id));
   const pendingTaken = pendingExtra.slice(0, PROMOTION_NEIGHBORS);
   for (const id of pendingTaken) seen.add(id);
-  const pendingOverflow = Math.max(0, pendingExtra.length - PROMOTION_NEIGHBORS);
 
   // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
   // not the pinned official revision, so compare their pinned revisions directly (excluding IDs already selected
@@ -721,17 +720,28 @@ async function neighborsOf(
     .where(divergedFilter)
     .orderBy(desc(knowledgePages.updatedAt), asc(knowledgePages.id))
     .limit(PROMOTION_NEIGHBORS + 1);
+  const divergedSelected = divergedTop.slice(0, PROMOTION_NEIGHBORS).map((r) => r.id);
+  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedSelected])];
+  const comparedIds = new Set(order);
+  const pendingOverflowIds = [...new Set(pendingExtra.slice(PROMOTION_NEIGHBORS))].filter(
+    (id) => !comparedIds.has(id),
+  );
   let divergedOverflow = 0;
   if (divergedTop.length > PROMOTION_NEIGHBORS) {
-    const [totalDiverged] = await deps.db
+    const excluded = [...new Set([...comparedIds, ...pendingOverflowIds])];
+    const [extraDiverged] = await deps.db
       .select({ n: count() })
       .from(knowledgePages)
       .leftJoin(officialRev, officialRevisionJoinOn())
-      .where(divergedFilter);
-    divergedOverflow = Math.max(0, Number(totalDiverged?.n ?? 0) - PROMOTION_NEIGHBORS);
+      .where(
+        and(
+          meetsSql(page, viewer),
+          divergedOfficialSql(),
+          excluded.length ? notInArray(knowledgePages.id, excluded) : undefined,
+        ),
+      );
+    divergedOverflow = Number(extraDiverged?.n ?? 0);
   }
-  const divergedSelected = divergedTop.slice(0, PROMOTION_NEIGHBORS).map((r) => r.id);
-  const order = [...new Set([...searchTop, ...pendingTaken, ...divergedSelected])];
   const found: OfficialNeighbor[] = order.length
     ? await deps.db
         .select({
@@ -750,7 +760,7 @@ async function neighborsOf(
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  let tipUnsearched = pendingOverflow;
+  let tipUnsearched = pendingOverflowIds.length;
   // A vector search that failed (an embedder that is configured and down) or was skipped leaves every
   // tip-official page it could have found unsearched, unless the words already brought it.
   if (vectorFailed) {
@@ -762,12 +772,7 @@ async function neighborsOf(
         and(
           tipOfficialMeetsSql(page, viewer),
           embeddableSql,
-          rows.length
-            ? notInArray(
-                knowledgePages.id,
-                rows.map((r) => r.id),
-              )
-            : undefined,
+          comparedIds.size ? notInArray(knowledgePages.id, [...comparedIds]) : undefined,
         ),
       );
     tipUnsearched = Math.max(tipUnsearched, Number(eligible?.n ?? 0));

@@ -307,9 +307,15 @@ export async function patchMeta(
 /** A proposal opened on a page in conflict: what to change there, checked like an agent's proposal. */
 export interface ConflictProposal {
   slug: string;
+  targetVersion?: number;
   note: string;
   edits: { oldStr: string; newStr: string }[];
 }
+
+const promotionChanged = () =>
+  new HttpError(409, "wiki.official.changed", "The check found something else than what was approved", {
+    retry: true,
+  });
 
 /** What an approval of a promotion saw: `promotePage` refuses to commit over anything else. */
 export interface PromotionExpectation {
@@ -345,10 +351,6 @@ export async function promotePage(
   },
 ): Promise<PromotionOutcome> {
   const { row, me, expect } = input;
-  const changed = () =>
-    new HttpError(409, "wiki.official.changed", "The check found something else than what was approved", {
-      retry: true,
-    });
   const who: ActorRef = { type: "person", id: me.userId };
   if (isTipOfficial(row)) throw new HttpError(409, "wiki.official.already", "The page is already official");
   // Checked before the model is paid for, and again in the promotion's transaction.
@@ -361,7 +363,7 @@ export async function promotePage(
   const report = await checkWikiPromotion(deps, row, viewerOf(me), {
     model: () => deps.runtime.providerForWorkspace(row.workspaceId),
   });
-  if (expect && report.reportHash !== expect.reportHash) throw changed();
+  if (expect && report.reportHash !== expect.reportHash) throw promotionChanged();
   // Proposals never promote: with no page in conflict left there is nothing to propose to.
   if (input.resolution === "propose") {
     if (!report.contradictions.length)
@@ -406,7 +408,7 @@ export async function promotePage(
       expect &&
       brokenLinksHash(await brokenLinksOf(tx, locked, viewerOf(me))) !== brokenLinksHash(report.brokenLinks)
     )
-      throw changed();
+      throw promotionChanged();
     // A version of its own: what was written before it (an agent's draft, its undo) no longer stands alone.
     const { row: updated } = await writeVersion(
       tx,
@@ -601,11 +603,15 @@ async function openProposals(
       throw new HttpError(409, "wiki.official.already", "The page is already official");
     if ((from.sectorId ?? null) !== (source.sectorId ?? null))
       throw new HttpError(409, "wiki.official.moved", "The page changed sector; check it again");
-    const out: { slug: string; id: string }[] = [];
     for (const { page, p } of targets) {
       const locked = rows.get(page.id) as WikiRow;
       await requireReader(tx, locked, author);
       if (locked.locked) throw pageLocked();
+      if (p.targetVersion !== undefined && locked.version !== p.targetVersion) throw promotionChanged();
+    }
+    const out: { slug: string; id: string }[] = [];
+    for (const { page, p } of targets) {
+      const locked = rows.get(page.id) as WikiRow;
       for (const [index, edit] of p.edits.entries()) {
         const res = applyEdits(locked.body, [edit]);
         if (!res.ok) throw new HttpError(400, "wiki.proposal.invalid", editFailureMessage({ ...res, index }));

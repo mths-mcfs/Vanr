@@ -545,6 +545,10 @@ export default {
     "The new version becomes a {kind} in review. The previous official version remains active in Business CI and the customer FAQ until the new version is made official or official status is removed.",
   "governance.confirm.scopeBody":
     "The new version will belong to {scope} in review. The previous official version remains active in Business CI under its previous scope until the new version is made official or official status is removed.",
+  "governance.confirm.archivedKindBody":
+    "It becomes a {kind}, still archived. Business CI and the customer FAQ only read it again if it is restored and made official.",
+  "governance.confirm.archivedScopeBody":
+    "It will belong to {scope}, still archived. Business CI only reads it again if it is restored and made official.",
   "governance.confirm.change": "Change it",
   "promotion.title": "Make {title} official",
   "promotion.checking": "Checking the page against the official pages…",

@@ -624,6 +624,8 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const ask = within(
       await screen.findByRole("alertdialog", { name: "Change the archived page Press checklist?" }),
     );
+    expect(ask.getByText(/It becomes a Policy, still archived\./)).toBeDefined();
+    expect(ask.queryByText(/remains active|in review/) === null).toBe(true);
     expect(calls.some((call) => call.verb === "PATCH")).toBe(false);
     await app.user.click(ask.getByRole("button", { name: "Change it" }));
     await waitFor(() =>
@@ -631,6 +633,13 @@ describe("where a page stands waits for everyone's unpublished text", () => {
         { parentVersion: 2, docKind: "policy" },
       ]),
     );
+    await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "Operations");
+    const askScope = within(
+      await screen.findByRole("alertdialog", { name: "Change the archived page Press checklist?" }),
+    );
+    expect(askScope.getByText(/It will belong to Operations, still archived\./)).toBeDefined();
+    expect(askScope.queryByText(/remains active|in review/) === null).toBe(true);
+    await app.user.click(askScope.getByRole("button", { name: "Cancel" }));
   });
 
   test("a confirmation open when someone else changes the page closes, and nothing is written", async () => {
@@ -755,6 +764,7 @@ describe("making a page official", () => {
       proposals: [
         {
           slug: "ink-suppliers",
+          targetVersion: 1,
           note: "Matches the press checklist",
           edits: [
             { oldStr: "cleaned weekly", newStr: "cleaned daily" },
@@ -1140,7 +1150,12 @@ describe("official version pinning, simulated Wiki CI and history exception card
         },
       ],
     });
-    const { app, bar } = await open({ check: () => diverged });
+    const { app, bar, calls } = await open({
+      check: () => diverged,
+      promote: () => ({
+        body: { outcome: "proposed", report: diverged, proposals: [{ slug: "ink-suppliers", id: "ann_1" }] },
+      }),
+    });
     const drawer = await startPromotion(app, bar);
     const conflictLink = drawer.getByRole("link", { name: "Ink suppliers" });
     expect(conflictLink.getAttribute("href")).toContain("/wiki/ink-suppliers?about=history&version=2");
@@ -1152,6 +1167,14 @@ describe("official version pinning, simulated Wiki CI and history exception card
     await app.user.click(drawer.getByRole("radio", { name: "Propose fixes to the pages in conflict" }));
     const fix = within(drawer.getByRole("group", { name: "Change to Ink suppliers" }));
     expect(fix.getByText(/Conflict comes from official v2; proposals apply to current v3/)).toBeDefined();
+    await app.user.type(fix.getByRole("textbox", { name: "Passage to replace (1)" }), "48h");
+    await app.user.type(fix.getByRole("textbox", { name: "Replace with (1)" }), "120h");
+    await app.user.click(drawer.getByRole("button", { name: "Propose changes to 1 page" }));
+    expect(await screen.findByText("Changes proposed to 1 page")).toBeDefined();
+    expect(calls.find((call) => call.path.endsWith("/promote"))?.body).toMatchObject({
+      resolution: "propose",
+      proposals: [{ slug: "ink-suppliers", targetVersion: 3 }],
+    });
   });
 
   test("S9: changing scope of an official page clarifies that the previous official version stays active until promoted", async () => {

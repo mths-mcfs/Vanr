@@ -21,6 +21,11 @@ describe("a wiki em português", () => {
     expect(ptBR["governance.confirm.kindBody"]).not.toContain("na hora");
     expect(ptBR["governance.confirm.scopeBody"]).toContain("continua vigente");
     expect(ptBR["governance.confirm.scopeBody"]).not.toContain("na hora");
+    // S13: confirmações de página arquivada nunca afirmam versão oficial vigente ou revisão.
+    expect(ptBR["governance.confirm.archivedKindBody"]).toContain("ainda arquivada");
+    expect(ptBR["governance.confirm.archivedKindBody"]).not.toContain("continua vigente");
+    expect(ptBR["governance.confirm.archivedScopeBody"]).toContain("ainda arquivada");
+    expect(ptBR["governance.confirm.archivedScopeBody"]).not.toContain("continua vigente");
   });
 
   test("o índice marca páginas em revisão sem selo oficial na ponta", async () => {

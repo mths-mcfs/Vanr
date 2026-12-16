@@ -129,6 +129,7 @@ export function PromotionView({
             : [
                 {
                   slug: other.slug,
+                  targetVersion: other.currentVersion ?? other.version,
                   note: fix?.note.trim() ?? "",
                   edits: edits.map(({ oldStr, newStr }) => ({ oldStr, newStr })),
                 },

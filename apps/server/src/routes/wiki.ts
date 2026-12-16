@@ -502,6 +502,7 @@ export function registerWiki(app: Hono<AppEnv>) {
               z
                 .object({
                   slug: z.string().min(1).max(300),
+                  targetVersion: version.optional(),
                   note: z.string().trim().max(2000).default(""),
                   edits: z
                     .array(

@@ -62,7 +62,7 @@ classified AS (
     kp."doc_kind", kp."locked" AS "previous_locked", po."proven_version",
     CASE
       WHEN po."proven_version" IS NULL THEN 'missing_provenance'
-      WHEN po."proven_version" < kp."version" AND kp."policy_spec_json" IS NOT NULL
+      WHEN po."proven_version" < kp."version"
         AND (kp."doc_kind" = 'policy' OR pr."doc_kind" = 'policy') THEN 'unrecoverable_policy_spec'
       ELSE NULL
     END AS "revalidation_reason"

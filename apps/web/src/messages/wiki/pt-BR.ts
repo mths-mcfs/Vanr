@@ -556,6 +556,10 @@ export default {
     "A nova versão passa a ser do tipo {kind} em revisão. A versão oficial anterior continua vigente no Business CI e no FAQ para clientes até que a nova versão seja promovida ou o selo oficial seja removido.",
   "governance.confirm.scopeBody":
     "A nova versão vai pertencer a {scope} em revisão. A versão oficial anterior continua vigente no Business CI no escopo anterior até que a nova versão seja promovida ou o selo oficial seja removido.",
+  "governance.confirm.archivedKindBody":
+    "Ela passa a ser do tipo {kind}, ainda arquivada. O Business CI e o FAQ para clientes só voltam a lê-la se ela for desarquivada e promovida a oficial.",
+  "governance.confirm.archivedScopeBody":
+    "Ela vai pertencer a {scope}, ainda arquivada. O Business CI só volta a lê-la se ela for desarquivada e promovida a oficial.",
   "governance.confirm.change": "Mudar",
   "promotion.title": "Tornar {title} oficial",
   "promotion.checking": "Conferindo a página com as páginas oficiais…",

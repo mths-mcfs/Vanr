@@ -221,13 +221,23 @@ export function GovernanceBar({
             ),
             body:
               change.docKind !== undefined
-                ? t("governance.confirm.kindBody", { kind: t(`governance.kind.${change.docKind}`) })
-                : t("governance.confirm.scopeBody", {
-                    scope:
-                      change.sectorId == null
-                        ? t("governance.global")
-                        : (sectorName(change.sectorId) ?? t("governance.sectorHidden")),
-                  }),
+                ? t(
+                    was === "archived"
+                      ? "governance.confirm.archivedKindBody"
+                      : "governance.confirm.kindBody",
+                    { kind: t(`governance.kind.${change.docKind}`) },
+                  )
+                : t(
+                    was === "archived"
+                      ? "governance.confirm.archivedScopeBody"
+                      : "governance.confirm.scopeBody",
+                    {
+                      scope:
+                        change.sectorId == null
+                          ? t("governance.global")
+                          : (sectorName(change.sectorId) ?? t("governance.sectorHidden")),
+                    },
+                  ),
           };
   const pending = confirming === null ? null : confirmText(confirming);
 
