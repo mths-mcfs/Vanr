@@ -7,7 +7,17 @@ import { useApiQuery } from "@vanr/client/react";
 import type { Agent, Project, Sector, WorkingRun, WorkspaceSummary } from "@vanr/contract";
 import { AgentSigil, Button, Icon, Popover, PopoverContent, PopoverTrigger, type SectorTone } from "@vanr/ui";
 import { ChevronDown, ChevronRight, Lock, Plus } from "lucide-react";
-import { type ComponentType, type ReactNode, Suspense, use, useId, useMemo, useState } from "react";
+import {
+  type ComponentType,
+  lazy,
+  type ReactNode,
+  Suspense,
+  use,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { loadSidebarSlot, type SidebarSlot } from "../app/areas.ts";
 import { AppLink, useGo } from "../app/navigation.tsx";
 import { isArchived, isPaused, toneOf } from "../areas/sectors/shared.ts";
@@ -287,11 +297,19 @@ type ProjectSpaceGroup = {
   readonly projects: readonly Project[];
 };
 
+const LazyNewProjectDialog = lazy(() =>
+  import("../areas/work/projects/NewProjectDialog.tsx").then((module) => ({
+    default: module.NewProjectDialog,
+  })),
+);
+
 function WorkColumn({ workspaceId, onNewProject }: { workspaceId: string; onNewProject?: () => void }) {
   const t = useMessages("shell");
   const projects = useApiQuery("listProjects", { workspaceId });
   const sectors = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const [creatingProject, setCreatingProject] = useState(false);
+  const newProjectTrigger = useRef<HTMLButtonElement>(null);
 
   const { groups, total } = useMemo(() => {
     const liveSectors = new Map<string, Sector>();
@@ -342,16 +360,15 @@ function WorkColumn({ workspaceId, onNewProject }: { workspaceId: string; onNewP
     <>
       <Head
         action={
-          onNewProject === undefined ? undefined : (
-            <Button
-              variant="secondary"
-              size="sm"
-              className="col__add"
-              icon={<Icon icon={Plus} />}
-              aria-label={t("work.newProject")}
-              onClick={onNewProject}
-            />
-          )
+          <Button
+            ref={newProjectTrigger}
+            variant="secondary"
+            size="sm"
+            className="col__add"
+            icon={<Icon icon={Plus} />}
+            aria-label={t("work.newProject")}
+            onClick={onNewProject ?? (() => setCreatingProject(true))}
+          />
         }
       >
         {t("rail.work")}
@@ -392,6 +409,15 @@ function WorkColumn({ workspaceId, onNewProject }: { workspaceId: string; onNewP
           </Item>
         </Items>
       </Group>
+      {creatingProject && onNewProject === undefined && (
+        <Suspense fallback={null}>
+          <LazyNewProjectDialog
+            workspaceId={workspaceId}
+            onClose={() => setCreatingProject(false)}
+            returnFocus={() => newProjectTrigger.current?.focus()}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
