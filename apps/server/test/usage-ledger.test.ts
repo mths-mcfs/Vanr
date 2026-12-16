@@ -1640,5 +1640,72 @@ if (TEST_POSTGRES_URL) {
         await opened.close();
       }
     }, 30_000);
+
+    test("S2 R7: capped sector reserve() over cap vs workspaces FOR UPDATE -> DELETE refuses cleanly (0/10 40P01)", async () => {
+      const opened = await openPg("ul_s2_r7_sec_del");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+
+        for (let i = 0; i < 10; i++) {
+          const wsId = `ws_r7_${i}`;
+          const secId = `sec_r7_${i}`;
+          await db.insert(schema.workspaces).values({ id: wsId, name: wsId });
+          await db.insert(schema.sectors).values({
+            id: secId,
+            workspaceId: wsId,
+            name: "Capped",
+            slug: "capped",
+            budgetPerMonthUsd: 1,
+          });
+          const secCap: BudgetScope = { kind: "sector", id: secId, limitUsd: 1, period: "month" };
+          const first = await ledger.reserve({
+            workspaceId: wsId,
+            scopes: [secCap],
+            estimateUsd: 0.6,
+            at: oct,
+          });
+          expect(first.ok).toBe(true);
+
+          let markWsLocked!: () => void;
+          const wsLocked = new Promise<void>((r) => {
+            markWsLocked = r;
+          });
+
+          const t1 = db.transaction(async (tx) => {
+            await tx
+              .select({ id: schema.workspaces.id })
+              .from(schema.workspaces)
+              .where(eq(schema.workspaces.id, wsId))
+              .for("update");
+            markWsLocked();
+            await Bun.sleep(150);
+            await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, wsId));
+          });
+
+          await wsLocked;
+          const t2 = ledger.reserve({
+            workspaceId: wsId,
+            scopes: [secCap],
+            estimateUsd: 0.6,
+            at: oct,
+          });
+          const [, res] = await Promise.all([t1, t2]);
+          expect(res.ok).toBe(false);
+          if (!res.ok) {
+            expect(res.reservedUsd).toBeCloseTo(0.6, 6);
+            expect(res.limitUsd).toBe(1);
+          }
+          expect(
+            await db
+              .select({ id: schema.workspaces.id })
+              .from(schema.workspaces)
+              .where(eq(schema.workspaces.id, wsId)),
+          ).toEqual([]);
+        }
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
   });
 } else test.skip(`real Postgres (${NO_POSTGRES})`, () => {});

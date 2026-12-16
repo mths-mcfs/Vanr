@@ -539,8 +539,9 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
-        // Lock workspaces after sectors and before budget_counters (sectors -> workspaces -> budget_counters).
-        await lockWorkspaces(tx, [workspaceId]);
+        // Without a sector lock, lock workspaces before budget_counters; locking workspaces after
+        // sectors inverts DELETE FROM workspaces's parent-before-child cascade order.
+        if (!sectorId) await lockWorkspaces(tx, [workspaceId]);
         // Lock every distinct counter once in COLLATE "C" order, then check every requested scope
         // (preserving tighter limits when a caller passes duplicate `(scope, period)` entries).
         const locked = new Map<string, number>();
