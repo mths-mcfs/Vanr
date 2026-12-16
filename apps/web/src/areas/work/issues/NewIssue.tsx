@@ -25,7 +25,7 @@ import { useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { DelegationFields } from "./Delegation.tsx";
+import { DelegationFields, SessionCap } from "./Delegation.tsx";
 import { cleanDelegation } from "./rules.ts";
 import {
   type Actors,
@@ -39,6 +39,7 @@ import {
   TITLE_MAX,
   useColumnName,
   useOutcome,
+  useSeesUsage,
 } from "./shared.tsx";
 
 /** The one agent an issue is handed to. */
@@ -88,6 +89,7 @@ export function NewIssueDialog({
   const go = useGo();
   const columnName = useColumnName();
   const principal = usePrincipal(workspaceId);
+  const seesUsage = useSeesUsage(workspaceId);
   const open = columns.filter((column) => !isClosed(column.stage));
   const [title, setTitle] = useState(initial?.title ?? "");
   const [text, setText] = useState(initial?.text ?? "");
@@ -98,6 +100,8 @@ export function NewIssueDialog({
   const [assignee, setAssignee] = useState(NOBODY);
   const [handed, setHanded] = useState(false);
   const [delegation, setDelegation] = useState<DelegationLimit>({});
+  const [sessionCapUsd, setSessionCapUsd] = useState<number | null>(null);
+  const [sessionCapValid, setSessionCapValid] = useState(true);
   const [priority, setPriority] = useState<IssuePriority>("none");
   const [making, setMaking] = useState(false);
   // What a try already made: sending again after a sub-issue failed doesn't make the issue (or a sub) twice.
@@ -124,7 +128,9 @@ export function NewIssueDialog({
         : split.description.length > DESCRIPTION_MAX
           ? t("new.chars", { count: split.description.length, max: DESCRIPTION_MAX })
           : undefined;
-  const ready = title.trim() !== "" && problem === undefined && !making;
+  const showSessionCap = handed && principal !== null && seesUsage;
+  const ready =
+    title.trim() !== "" && problem === undefined && (!showSessionCap || sessionCapValid) && !making;
 
   const submit = async () => {
     if (!ready) return;
@@ -142,6 +148,7 @@ export function NewIssueDialog({
           assignee: assignee === NOBODY ? null : { type: "person", id: assignee },
           delegate: agent,
           delegation: agent === null ? null : cleanDelegation(delegation),
+          ...(agent !== null && seesUsage && sessionCapUsd !== null && { sessionCapUsd }),
           ...(parent !== undefined && { parentId: parent.id }),
           ...channel,
         },
@@ -313,7 +320,20 @@ export function NewIssueDialog({
                 title={t("new.handTo", { agent: principal.name })}
                 checked={handed}
                 disabled={locked}
-                onCheckedChange={setHanded}
+                onCheckedChange={(next) => {
+                  setHanded(next);
+                  if (!next) setSessionCapValid(true);
+                }}
+              />
+            )}
+            {showSessionCap && (
+              <SessionCap
+                value={sessionCapUsd}
+                busy={locked}
+                onChange={(cap, valid) => {
+                  setSessionCapUsd(cap);
+                  setSessionCapValid(valid);
+                }}
               />
             )}
           </Group>

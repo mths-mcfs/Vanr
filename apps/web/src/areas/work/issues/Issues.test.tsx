@@ -229,14 +229,27 @@ describe("a new issue", () => {
     await app.user.keyboard("{Escape}");
     expect(within(dialog).getByRole("button", { name: "Create issue" }).hasAttribute("disabled")).toBe(true);
     await app.user.type(within(dialog).getByRole("textbox", { name: "Title" }), "Oil the press");
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" })).toBeNull();
     await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
     expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    await app.user.type(within(dialog).getByRole("textbox", { name: "Cap per session (US$)" }), "7.5");
     await app.user.click(within(dialog).getByRole("button", { name: "Create issue" }));
     expect(await screen.findByText("#4 created")).toBeDefined();
-    expect(app.server.work.issues.find((issue) => issue.number === 4)?.delegate).toEqual({
+    const created = app.server.work.issues.find((issue) => issue.number === 4);
+    expect(created?.delegate).toEqual({
       type: "agent",
       id: "agt_scout",
     });
+    expect(created?.sessionCapUsd).toBe(7.5);
+  });
+
+  test("new issue hides session cap from a member even when handing to the agent", async () => {
+    const app = await renderApp({ path: ISSUES, signedInAs: "usr_iris" });
+    await app.user.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    await app.user.click(within(dialog).getByRole("switch", { name: "Hand it to Scout" }));
+    expect(within(dialog).getByRole("group", { name: "Delegation limit" })).toBeDefined();
+    expect(within(dialog).queryByRole("textbox", { name: "Cap per session (US$)" })).toBeNull();
   });
 
   test("the agent is not offered to someone who may not set it to work", async () => {
