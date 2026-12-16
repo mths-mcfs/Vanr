@@ -1,0 +1,9 @@
+{
+  "indexes": [
+    {
+      "table": "search_chunks",
+      "name": "search_chunks_title_trgm_idx",
+      "definition": "CREATE INDEX search_chunks_title_trgm_idx ON public.search_chunks USING gist (title_fold gist_trgm_ops) WHERE (ordinal = 0)"
+    }
+  ]
+}

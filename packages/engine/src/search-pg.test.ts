@@ -4,10 +4,11 @@
 // The real Postgres runs only where a disposable one is available (the CI `postgres` job starts one);
 // each index gets a database of its own, so the tests never see each other's rows.
 import { afterAll, describe, expect, test } from "bun:test";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import postgres from "postgres";
 import { z } from "zod";
-import { type OpenDb, openDb } from "./db";
+import { type Db, type OpenDb, openDb } from "./db";
 import { EMBED_DIMS, fakeEmbedder, localEmbedder } from "./embeddings";
 import type { AccessWorld, ChunkInput, SourceRef, Viewer } from "./search";
 import { searchContract } from "./search-contract";
@@ -693,6 +694,222 @@ describe("search in SQL: beyond the contract", () => {
       { source_id: "doc-a", title: "Alpha2", text: "alpha updated" },
       { source_id: "doc-b", title: "Beta2", text: "beta updated" },
     ]);
+  });
+
+  test("byName trigram KNN matches word_similarity parity across typos, folded accents, threshold, ties, and ordinal=0 only", async () => {
+    const db = await pglite();
+    const index = new PgSearchIndex(db, { access: worldAccess(world) });
+    const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "exact-accent" },
+        chunks: [
+          chunk({ title: "Orçamento Estratégico", text: "conteudo neutro um", ordinal: 0 }),
+          chunk({ title: "Orçamento Estratégico", text: "conteudo neutro dois", ordinal: 1 }),
+        ],
+      },
+      {
+        source: { kind: "wiki", id: "close-title" },
+        chunks: [chunk({ title: "Planejamento Trimestral Financeiro", text: "conteudo neutro tres" })],
+      },
+      {
+        source: { kind: "wiki", id: "weaker-title" },
+        chunks: [chunk({ title: "Planejamento Trimestralizado", text: "conteudo neutro quatro" })],
+      },
+      {
+        source: { kind: "wiki", id: "below-threshold" },
+        chunks: [chunk({ title: "Catalogo Completo", text: "conteudo neutro cinco" })],
+      },
+      {
+        source: { kind: "wiki", id: "tie-a" },
+        chunks: [chunk({ title: "Cronograma Operacional", text: "conteudo neutro seis" })],
+      },
+      {
+        source: { kind: "wiki", id: "tie-b" },
+        chunks: [chunk({ title: "Cronograma Operacional", text: "conteudo neutro sete" })],
+      },
+      {
+        source: { kind: "wiki", id: "ordinal-gt0-only" },
+        chunks: [
+          chunk({ title: "Outro Assunto", text: "cabecalho", ordinal: 0 }),
+          chunk({ title: "Cronograma Operacional", text: "corpo sem termo", ordinal: 1 }),
+        ],
+      },
+    ]);
+
+    const referenceByName = async (name: string) => {
+      const res = (await db.execute(sql`
+        select c.source_id, c.ordinal,
+          word_similarity(${name}, c.title_fold) as ws,
+          c.title_fold <->> ${name} as dist
+        from search_chunks c
+        where c.workspace_id = 'o' and ${name} <% c.title_fold and c.ordinal = 0
+        order by word_similarity(${name}, c.title_fold) desc, c.id asc
+        limit 50`)) as { rows?: unknown };
+      return z
+        .array(
+          z.object({
+            source_id: z.string(),
+            ordinal: z.number(),
+            ws: z.number(),
+            dist: z.number(),
+          }),
+        )
+        .parse(res.rows);
+    };
+
+    for (const [query, expectedIds, checkExactOrder] of [
+      ["orcamneto estrategico", ["exact-accent"], true],
+      ["planejamneto trimestral", ["close-title", "weaker-title"], true],
+      ["cronogrma operacional", ["tie-a", "tie-b"], false],
+    ] as const) {
+      const ref = await referenceByName(query);
+      expect(checkExactOrder ? ref.map((r) => r.source_id) : ref.map((r) => r.source_id).sort()).toEqual(
+        checkExactOrder ? [...expectedIds] : [...expectedIds].sort(),
+      );
+      for (const r of ref) {
+        expect(Math.abs(r.dist - (1 - r.ws))).toBeLessThan(1e-6);
+        expect(r.ordinal).toBe(0);
+      }
+      const hits = await index.search(viewer, query);
+      expect(checkExactOrder ? hits.map((h) => h.source.id) : hits.map((h) => h.source.id).sort()).toEqual(
+        checkExactOrder ? [...expectedIds] : [...expectedIds].sort(),
+      );
+      expect(hits.every((h) => h.ordinal === 0)).toBe(true);
+    }
+
+    // Below threshold title is excluded; ordinal > 0 never matches via title-only trigram.
+    expect(await index.search(viewer, "cronogrma operacional")).not.toContainEqual(
+      expect.objectContaining({ source: { kind: "wiki", id: "ordinal-gt0-only" } }),
+    );
+    expect(await index.search(viewer, "zxqwyk")).toEqual([]);
+  });
+
+  test("lexical leg drops duplicate c.tsv @@ recheck only when phrases.length === 0 and keeps phrase ts_filter for phrases.length > 0", async () => {
+    const rawDb = await pglite();
+    const dialect = new PgDialect();
+    const executedSql: string[] = [];
+    const spyingDb = new Proxy(rawDb, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return (query: SQL) => {
+            executedSql.push(dialect.sqlToQuery(query).sql);
+            return target.execute(query);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as Db;
+
+    const index = new PgSearchIndex(spyingDb, { access: worldAccess(world) });
+    const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "exact-phrase" },
+        chunks: [chunk({ title: "Nota A", text: "alvo hotel eco" })],
+      },
+      {
+        source: { kind: "wiki", id: "reversed-phrase" },
+        chunks: [chunk({ title: "Nota B", text: "eco hotel" })],
+      },
+      {
+        source: { kind: "wiki", id: "other-term" },
+        chunks: [chunk({ title: "Nota C", text: "orçamentação anual" })],
+      },
+    ]);
+
+    // phrases.length === 0: match "all", match "any", and mode "typing" emit a single tsv @@ predicate.
+    for (const [query, opts, want] of [
+      ["alvo hotel", { match: "all" as const }, ["exact-phrase"]],
+      ["alvo orçamentação", { match: "any" as const }, ["exact-phrase", "other-term"]],
+      ["orcamen", { mode: "typing" as const }, ["other-term"]],
+    ] as const) {
+      executedSql.length = 0;
+      const hits = await index.search(viewer, query, opts);
+      expect(hits.map((h) => h.source.id).sort()).toEqual([...want].sort());
+      const lexicalQuery = executedSql.find((s) => s.includes("ts_rank_cd"));
+      expect(lexicalQuery).toBeDefined();
+      expect(lexicalQuery?.match(/tsv @@/g)?.length).toBe(1);
+    }
+
+    // phrases.length > 0: keeps ts_filter(c.tsv, '{A,D}') for both match "all" and match "any".
+    for (const [query, opts, want] of [
+      ['"hotel eco"', { match: "all" as const }, ["exact-phrase"]],
+      ['"eco hotel"', { match: "all" as const }, ["reversed-phrase"]],
+      ['alvo "hotel eco"', { match: "all" as const }, ["exact-phrase"]],
+      ['alvo "eco hotel"', { match: "all" as const }, []],
+      ['alvo "eco hotel"', { match: "any" as const }, ["exact-phrase", "reversed-phrase"]],
+      ['inexistente "hotel eco"', { match: "any" as const }, ["exact-phrase"]],
+    ] as const) {
+      executedSql.length = 0;
+      const hits = await index.search(viewer, query, opts);
+      expect(hits.map((h) => h.source.id).sort()).toEqual([...want].sort());
+      const lexicalQuery = executedSql.find((s) => s.includes("ts_rank_cd"));
+      expect(lexicalQuery).toBeDefined();
+      expect(lexicalQuery).toContain("ts_filter(c.tsv, '{A,D}')");
+    }
+  });
+
+  test("JOIN unnest hydration enforces live channel revocation between legs and hydration with zero duplicate rows", async () => {
+    const db = await pglite();
+    const changing = {
+      publicChannels: new Set(["pub", "revoke-me"]),
+      members: new Map([
+        ["pub", new Set<string>()],
+        ["revoke-me", new Set<string>()],
+      ]),
+      workspaceMembers: new Set(["user:u2"]),
+    } satisfies AccessWorld;
+    const baseAccess = worldAccess(changing);
+    let reads = 0;
+    const index = new PgSearchIndex(db, {
+      access: {
+        ...baseAccess,
+        async readable(workspaceId, principal) {
+          if (++reads === 2) {
+            changing.publicChannels.delete("revoke-me");
+          }
+          return baseAccess.readable(workspaceId, principal);
+        },
+      },
+    });
+
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "stay-doc" },
+        chunks: [
+          chunk({
+            title: "Relatorio Albatroz",
+            text: "albatroz relatorio principal",
+            ordinal: 0,
+            scope: { kind: "channel", channelId: "pub" },
+          }),
+          chunk({
+            title: "Relatorio Albatroz",
+            text: "albatroz secao secundaria",
+            ordinal: 1,
+            scope: { kind: "channel", channelId: "pub" },
+          }),
+        ],
+      },
+      {
+        source: { kind: "wiki", id: "revoked-doc" },
+        chunks: [
+          chunk({
+            title: "Relatorio Albatroz",
+            text: "albatroz confidencial",
+            ordinal: 0,
+            scope: { kind: "channel", channelId: "revoke-me" },
+          }),
+        ],
+      },
+    ]);
+
+    const hits = await index.search({ workspaceId: "o", userId: "u2" }, "relatorio albatroz");
+    expect(reads).toBe(2);
+    expect(hits.map((h) => `${h.source.id}:${h.ordinal}`)).toEqual(["stay-doc:0", "stay-doc:1"]);
+    expect(new Set(hits.map((h) => `${h.source.kind}:${h.source.id}:${h.ordinal}`)).size).toBe(hits.length);
   });
 });
 
@@ -1536,4 +1753,202 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     },
     15_000,
   );
+
+  test("W3B-8: partial GiST trigram KNN, single tsv predicate, and JOIN unnest hydration plans + live revocation on Postgres", async () => {
+    type PlanNode = {
+      "Node Type": string;
+      "Index Name"?: string;
+      Plans?: PlanNode[];
+    };
+    const PlanNodeSchema: z.ZodType<PlanNode> = z.lazy(() =>
+      z.object({
+        "Node Type": z.string(),
+        "Index Name": z.string().optional(),
+        Plans: z.array(PlanNodeSchema).optional(),
+      }),
+    );
+    const ExplainJsonRows = z.array(z.object({ "QUERY PLAN": z.array(z.object({ Plan: PlanNodeSchema })) }));
+    const flattenPlan = (node: PlanNode): PlanNode[] => [
+      node,
+      ...(node.Plans ?? []).flatMap((c) => flattenPlan(c)),
+    ];
+
+    const rawDb = await realPostgres();
+    const dialect = new PgDialect();
+    const captured: { sqlText: string; plan: PlanNode }[] = [];
+    const explainDb = new Proxy(rawDb, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (query: SQL) => {
+            const sqlText = dialect.sqlToQuery(query).sql;
+            if (sqlText.trimStart().toLowerCase().startsWith("select ")) {
+              const planRes = await target.execute(sql`explain (analyze, format json) ${query}`);
+              const parsed = ExplainJsonRows.parse(planRes);
+              captured.push({ sqlText, plan: parsed[0]!["QUERY PLAN"][0]!.Plan });
+            }
+            return target.execute(query);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as Db;
+
+    // Seed 5,000 rows (1,000 sources x 5 ordinals) so Postgres planner chooses real index scans.
+    await rawDb.execute(sql`
+      insert into search_chunks (
+        workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
+        scope_kind, channel_id, principals, created_at, updated_at, embed_state, text_hash
+      )
+      select
+        'o',
+        'wiki',
+        'bulk_' || (i / 5),
+        i % 5,
+        'Documento ' || i,
+        'documento ' || i || ' assunto ' || md5(i::text),
+        'corpo neutro ' || i || ' bloco ' || md5((i + 1)::text),
+        to_tsvector('simple', 'documento ' || i || ' corpo neutro ' || md5(i::text)),
+        '/bulk/' || i,
+        'channel',
+        'pub',
+        '{}'::text[],
+        now(),
+        now(),
+        'none',
+        md5(i::text)
+      from generate_series(0, 4999) as i
+    `);
+
+    const changing = {
+      publicChannels: new Set(["pub", "ephemeral"]),
+      members: new Map([
+        ["pub", new Set(["user:u1"])],
+        ["ephemeral", new Set(["user:u1"])],
+      ]),
+      workspaceMembers: new Set(["user:u1", "user:u2"]),
+    } satisfies AccessWorld;
+    const baseAccess = worldAccess(changing);
+    let revokeOnRead: number | null = null;
+    let reads = 0;
+    const index = new PgSearchIndex(explainDb, {
+      access: {
+        ...baseAccess,
+        async readable(workspaceId, principal) {
+          reads++;
+          if (revokeOnRead !== null && reads === revokeOnRead) {
+            changing.publicChannels.delete("ephemeral");
+          }
+          return baseAccess.readable(workspaceId, principal);
+        },
+      },
+    });
+
+    await index.upsertMany([
+      {
+        source: { kind: "wiki", id: "target-accent" },
+        chunks: [
+          chunk({ title: "Planejamento Estratégico Trimestral", text: "albatroz relatorio principal" }),
+          chunk({
+            title: "Planejamento Estratégico Trimestral",
+            text: "albatroz anexo secundario",
+            ordinal: 1,
+          }),
+        ],
+      },
+      {
+        source: { kind: "wiki", id: "target-weaker" },
+        chunks: [chunk({ title: "Planejamento Estratégico Trimestralizado", text: "conteudo neutro zero" })],
+      },
+      {
+        source: { kind: "wiki", id: "target-tie-1" },
+        chunks: [chunk({ title: "Relatório Orçamentário", text: "conteudo neutro um" })],
+      },
+      {
+        source: { kind: "wiki", id: "target-tie-2" },
+        chunks: [chunk({ title: "Relatório Orçamentário", text: "conteudo neutro dois" })],
+      },
+      {
+        source: { kind: "wiki", id: "target-revoked" },
+        chunks: [
+          chunk({
+            title: "Planejamento Estratégico Trimestral",
+            text: "albatroz confidencial",
+            scope: { kind: "channel", channelId: "ephemeral" },
+          }),
+        ],
+      },
+    ]);
+    await rawDb.execute(sql`analyze search_chunks`);
+
+    // 1. GiST trigram KNN + single tsv @@ + JOIN unnest hydration plans.
+    captured.length = 0;
+    const viewer: Viewer = { workspaceId: "o", userId: "u1" };
+    const hits = await index.search(viewer, "planejamneto estrategico trimestral");
+    expect(
+      hits
+        .map((h) => h.source.id)
+        .slice(0, 2)
+        .sort(),
+    ).toEqual(["target-accent", "target-revoked"]);
+    expect(hits[2]?.source.id).toBe("target-weaker");
+    expect(hits.every((h) => h.ordinal === 0)).toBe(true);
+
+    const lexicalEntry = captured.find((c) => c.sqlText.includes("ts_rank_cd"));
+    const byNameEntry = captured.find((c) => c.sqlText.includes("<->>"));
+    const hydrationEntry = captured.find((c) => c.sqlText.includes("unnest("));
+    expect(lexicalEntry).toBeDefined();
+    expect(byNameEntry).toBeDefined();
+    expect(hydrationEntry).toBeDefined();
+
+    // Lexical leg without phrases emits a single tsv @@ predicate.
+    expect(lexicalEntry?.sqlText.match(/tsv @@/g)?.length).toBe(1);
+
+    // byName leg uses partial GiST KNN Index Scan on search_chunks_title_trgm_idx with 0 Seq Scan and 0 Sort.
+    const byNameNodes = flattenPlan(byNameEntry!.plan);
+    expect(
+      byNameNodes.some(
+        (n) => n["Node Type"] === "Index Scan" && n["Index Name"] === "search_chunks_title_trgm_idx",
+      ),
+    ).toBe(true);
+    expect(byNameNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
+    expect(byNameNodes.some((n) => n["Node Type"] === "Sort")).toBe(false);
+
+    // Hydration uses JOIN unnest + Index Scan on search_chunks_source_uq with 0 Seq Scan.
+    const hydrationNodes = flattenPlan(hydrationEntry!.plan);
+    expect(
+      hydrationNodes.some(
+        (n) =>
+          (n["Node Type"] === "Index Scan" || n["Node Type"] === "Index Only Scan") &&
+          n["Index Name"] === "search_chunks_source_uq",
+      ),
+    ).toBe(true);
+    expect(hydrationNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
+
+    // 2. Parity with word_similarity on ties and accents on Postgres 18.6.
+    const tieHits = await index.search(viewer, "relatrio orcamentario");
+    const refTies = z.array(z.object({ source_id: z.string(), ws: z.number(), dist: z.number() })).parse(
+      await rawDb.execute(sql`
+          select c.source_id,
+            word_similarity('relatrio orcamentario', c.title_fold) as ws,
+            c.title_fold <->> 'relatrio orcamentario' as dist
+          from search_chunks c
+          where c.workspace_id = 'o' and 'relatrio orcamentario' <% c.title_fold and c.ordinal = 0
+          order by word_similarity('relatrio orcamentario', c.title_fold) desc, c.id asc
+          limit 50`),
+    );
+    expect(tieHits.map((h) => h.source.id).sort()).toEqual(refTies.map((r) => r.source_id).sort());
+    for (const r of refTies) {
+      expect(Math.abs(r.dist - (1 - r.ws))).toBeLessThan(1e-6);
+    }
+
+    // 3. Live permission revocation between legs and JOIN unnest hydration hides revoked channel cleanly.
+    reads = 0;
+    revokeOnRead = 2;
+    const revHits = await index.search({ workspaceId: "o", userId: "u2" }, "albatroz");
+    expect(reads).toBe(2);
+    expect(revHits.map((h) => `${h.source.id}:${h.ordinal}`)).toEqual(["target-accent:0", "target-accent:1"]);
+    expect(new Set(revHits.map((h) => `${h.source.kind}:${h.source.id}:${h.ordinal}`)).size).toBe(
+      revHits.length,
+    );
+  }, 20_000);
 });
