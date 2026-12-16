@@ -1032,5 +1032,62 @@ describe("fake server", () => {
     });
     const completed = await api.completeFileUpload({ workspaceId, uploadId: renewedSess.id });
     expect(completed.version).toBe(1);
+
+    // Rejected parts (0 bytes -> 400 upload.empty_part; >remaining -> 413 upload.part_too_large) must NOT renew expiresAt
+    const emptyPartSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "empty-part.bin", size: 4 },
+    });
+    const oversizePartSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "oversize-part.bin", size: 4 },
+    });
+    const emptyInitialExpires = emptyPartSess.expiresAt;
+    const oversizeInitialExpires = oversizePartSess.expiresAt;
+
+    nowMs += 23 * 60 * 60_000;
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: emptyPartSess.id,
+          query: { offset: 0 },
+          body: new Blob([]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 400, code: "upload.empty_part" });
+    expect(
+      await api
+        .replaceFileUpload({
+          workspaceId,
+          uploadId: oversizePartSess.id,
+          query: { offset: 0 },
+          body: new Blob([new Uint8Array([1, 2, 3, 4, 5])]),
+        })
+        .catch((e) => e),
+    ).toMatchObject({ status: 413, code: "upload.part_too_large" });
+
+    // Both sessions still have original offset=0 and original expiresAt at hour 23
+    expect(await api.getFileUpload({ workspaceId, uploadId: emptyPartSess.id })).toMatchObject({
+      offset: 0,
+      expiresAt: emptyInitialExpires,
+    });
+    expect(await api.getFileUpload({ workspaceId, uploadId: oversizePartSess.id })).toMatchObject({
+      offset: 0,
+      expiresAt: oversizeInitialExpires,
+    });
+
+    // At hour 25 (2h later), both sessions have expired and return 404 on GET and complete
+    nowMs += 2 * 60 * 60_000;
+    for (const id of [emptyPartSess.id, oversizePartSess.id]) {
+      expect(await api.getFileUpload({ workspaceId, uploadId: id }).catch((e) => e)).toMatchObject({
+        status: 404,
+        code: "not_found",
+      });
+      expect(await api.completeFileUpload({ workspaceId, uploadId: id }).catch((e) => e)).toMatchObject({
+        status: 404,
+        code: "not_found",
+      });
+    }
   });
 });

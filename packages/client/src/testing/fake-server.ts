@@ -162,6 +162,7 @@ const COMMENT_FILES_MAX = 10;
 const COMMENT_PAGE_REFS_MAX = 20;
 const MAX_ISSUE_LINKS = 100;
 const UPLOAD_SESSION_MS = 24 * 60 * 60_000;
+const MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024;
 
 function isIsoDate(value: string): boolean {
   if (!ISO_DATE_RE.test(value)) return false;
@@ -2283,12 +2284,22 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       const len =
         req.body instanceof Blob
           ? req.body.size
-          : req.body instanceof Uint8Array
+          : req.body instanceof ArrayBuffer
             ? req.body.byteLength
-            : typeof req.body === "string"
-              ? req.body.length
-              : 0;
-      upload.received = Math.min(upload.size, upload.received + len);
+            : ArrayBuffer.isView(req.body)
+              ? req.body.byteLength
+              : typeof req.body === "string"
+                ? new TextEncoder().encode(req.body).byteLength
+                : 0;
+      if (len > MAX_UPLOAD_PART_BYTES || offset + len > upload.size) {
+        throw new Fail(413, "upload.part_too_large", "The part goes past the limit or the file size", {
+          maxBytes: Math.min(MAX_UPLOAD_PART_BYTES, upload.size - offset),
+        });
+      }
+      if (len === 0 && upload.size > 0) {
+        throw new Fail(400, "upload.empty_part", "The part is empty");
+      }
+      upload.received += len;
       upload.expiresAt = new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString();
       return toUploadSession(upload);
     },
