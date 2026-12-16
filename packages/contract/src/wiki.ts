@@ -175,6 +175,13 @@ export type WikiAccess =
       people: { id: string; name: string | null }[];
     };
 
+/** The body of `moveWikiPage`: change folder, parent page (`null` moves to root), and/or sibling sort order. */
+export interface WikiMoveInput {
+  folder?: string;
+  parentId?: string | null;
+  sortOrder?: number | null;
+}
+
 /** The body of `setWikiPageAccess`: null gives the page back to the whole workspace. Who asks is always in `private`. */
 export type WikiAccessInput =
   | null

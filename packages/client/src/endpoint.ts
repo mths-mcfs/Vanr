@@ -46,6 +46,8 @@ export interface Endpoint<P extends string = string, B = never, Q = never, R = u
   readonly reply: Reply<R>;
   /** Statuses that mean "there is none" and resolve to null instead of failing (`getMe` on 401). */
   readonly nullOn: readonly number[];
+  /** Optional client-side validation run before serializing a JSON body. */
+  readonly validateBody?: (body: unknown) => void;
   /** Phantom: carries the body and query types to the call signature. */
   readonly __io?: (body: B, query: Q) => R;
 }
@@ -57,6 +59,7 @@ export interface AnyEndpoint {
   readonly send: Send;
   readonly reply: { kind: "json"; schema: AnySchema } | { kind: "none" } | { kind: "download" };
   readonly nullOn: readonly number[];
+  readonly validateBody?: (body: unknown) => void;
 }
 
 /** The answer has no body worth reading (204, or `{ ok: true }`). */
@@ -72,10 +75,18 @@ class Builder<P extends string, B, Q, R> implements Endpoint<P, B, Q, R> {
     readonly reply: Reply<R>,
     readonly send: Send = "none",
     readonly nullOn: readonly number[] = [],
+    readonly validateBody?: (body: unknown) => void,
   ) {}
   /** Sends `body` as JSON. */
-  body<NB>(): Builder<P, NB, Q, R> {
-    return new Builder<P, NB, Q, R>(this.verb, this.path, this.reply, "json", this.nullOn);
+  body<NB>(validate?: (body: NB) => void): Builder<P, NB, Q, R> {
+    return new Builder<P, NB, Q, R>(
+      this.verb,
+      this.path,
+      this.reply,
+      "json",
+      this.nullOn,
+      validate ? (b) => validate(b as NB) : undefined,
+    );
   }
   /** Sends `body` as multipart/form-data (one field per key). */
   form<NB extends { [K in keyof NB]: FormValue }>(): Builder<P, NB, Q, R> {
@@ -87,14 +98,28 @@ class Builder<P extends string, B, Q, R> implements Endpoint<P, B, Q, R> {
   }
   /** Takes query-string parameters, required when any field is required. */
   query<NQ extends { [K in keyof NQ]: QueryValue }>(): Builder<P, B, NQ, R> {
-    return new Builder<P, B, NQ, R>(this.verb, this.path, this.reply, this.send, this.nullOn);
+    return new Builder<P, B, NQ, R>(
+      this.verb,
+      this.path,
+      this.reply,
+      this.send,
+      this.nullOn,
+      this.validateBody,
+    );
   }
   /** Resolves to null when the server answers one of these statuses. */
   orNullOn(...statuses: number[]): Builder<P, B, Q, R | null> {
     // The reply's schema never sees the null: the transport returns it before reading the body.
     const reply: Reply<R | null> =
       this.reply.kind === "json" ? { kind: "json", schema: s.nullable(this.reply.schema) } : this.reply;
-    return new Builder<P, B, Q, R | null>(this.verb, this.path, reply, this.send, statuses);
+    return new Builder<P, B, Q, R | null>(
+      this.verb,
+      this.path,
+      reply,
+      this.send,
+      statuses,
+      this.validateBody,
+    );
   }
 }
 

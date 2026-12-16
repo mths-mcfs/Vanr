@@ -244,6 +244,7 @@ export function createTransport(options: TransportOptions = {}): Transport {
     const headers: Record<string, string> = { accept: "application/json", ...options.headers?.() };
     let body: RequestInit["body"];
     if (endpoint.send === "json") {
+      endpoint.validateBody?.(args.body);
       headers["content-type"] = "application/json";
       body = JSON.stringify(args.body ?? {});
     } else if (endpoint.send === "form") {

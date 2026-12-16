@@ -7,7 +7,7 @@ import { schema } from "@vanr/engine/db";
 import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wiki/frontmatter";
 import { bodyTags } from "@vanr/engine/wiki/links";
 import { frontmatterToProps, propsToFrontmatter } from "@vanr/engine/wiki/props-vault";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { Unzip, UnzipInflate, Zip, ZipDeflate } from "fflate";
 import type { AppDeps } from "./context";
 import { createFile, MAX_UPLOAD_BYTES } from "./drive";
@@ -20,9 +20,11 @@ import {
   type NewPage,
   normalizeFolder,
   propSchemaOf,
+  readerFilesWhere,
   rejectNul,
   requireWriter,
   TITLE_BREAKS_LINK,
+  viewerOfAuthor,
 } from "./wiki";
 import type { WikiViewer } from "./wiki-access";
 import { checkLinks } from "./wiki-links";
@@ -42,6 +44,8 @@ export const VAULT_LIMITS = {
 
 const CHUNK = 16 * 1024;
 const SKIP = /(^|\/)(\.obsidian|\.trash|\.git|__MACOSX)(\/|$)|(^|\/)\.[^/]*$/;
+
+class AttachmentPathOccupied extends Error {}
 
 export interface VaultEntry {
   path: string;
@@ -217,12 +221,8 @@ export async function importVault(
   rejectNul([input.folder, input.files.map((f) => f.path)]);
   // A note with the title and folder of a page the importer reads is skipped. A restricted page they don't
   // read doesn't count: skipping the note would confirm that page exists.
-  const existing = await allPages(
-    deps.db,
-    input.author.type === "person"
-      ? { workspaceId: input.workspaceId, userId: input.author.id }
-      : { workspaceId: input.workspaceId, agentId: input.author.id },
-  );
+  const importerViewer = viewerOfAuthor(input.workspaceId, input.author);
+  const existing = await allPages(deps.db, importerViewer);
   const key = (f: string, t: string) => `${f}\u0000${t.toLowerCase()}`;
   const taken = new Set(existing.map((p) => key(p.folder, p.title)));
   const schemaNow = await propSchemaOf(deps.db, input.workspaceId);
@@ -297,9 +297,20 @@ export async function importVault(
     result.created = pages.length;
   }
 
-  const liveAttachments = new Set(
-    (await attachmentsOf(deps, input.workspaceId)).map((a) => a.path.toLowerCase()),
-  );
+  // Check all active attachment paths across the workspace (without channel ACL filtering) so importing
+  // a vault never overwrites an existing active attachment link or creates a duplicate file in the Drive.
+  const occupiedRows = await deps.db
+    .select({ pathKey: wikiAttachments.pathKey })
+    .from(wikiAttachments)
+    .innerJoin(files, eq(files.id, wikiAttachments.fileId))
+    .where(
+      and(
+        eq(wikiAttachments.workspaceId, input.workspaceId),
+        eq(files.workspaceId, input.workspaceId),
+        isNull(files.deletedAt),
+      ),
+    );
+  const liveAttachments = new Set(occupiedRows.map((a) => a.pathKey));
   // Each attachment commits with its file only while the author is still a member, read (and held) in the
   // file's own transaction; past a removal, no attachment more is written and the answer says which.
   let removed = false;
@@ -314,9 +325,10 @@ export async function importVault(
     }
     const name = file.path.split("/").pop() ?? file.path;
     const path = normalizeFolder([input.folder ?? "", file.path].join("/"));
+    const pathKey = path.toLowerCase();
     // An attachment already at the same path stays as it is, like the notes: importing the same vault again
     // doesn't duplicate a file in the Drive.
-    if (liveAttachments.has(path.toLowerCase())) {
+    if (liveAttachments.has(pathKey)) {
       result.skipped++;
       continue;
     }
@@ -329,28 +341,78 @@ export async function importVault(
         file: { bytes: file.bytes, fileName: name.slice(0, 255), contentType: contentTypeOf(name) },
         inTx: async (tx, row) => {
           await requireWriter(tx, input.workspaceId, input.author);
-          await tx
-            .insert(wikiAttachments)
-            .values({
-              workspaceId: input.workspaceId,
-              path,
-              pathKey: path.toLowerCase(),
-              fileId: row.id,
-              createdAt: deps.now(),
-            })
-            .onConflictDoUpdate({
-              target: [wikiAttachments.workspaceId, wikiAttachments.pathKey],
-              set: { path, fileId: row.id, createdAt: deps.now() },
-            });
+          // Lock `files` (`FOR SHARE`) before `wiki_attachments` (`FOR UPDATE`) to match `purgeTrash`
+          // (`DELETE FROM files` -> `ON DELETE CASCADE` on `wiki_attachments`) and prevent deadlocks.
+          for (;;) {
+            const [peek] = await tx
+              .select({ fileId: wikiAttachments.fileId })
+              .from(wikiAttachments)
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              );
+            let existingFile: { deletedAt: Date | null } | undefined;
+            if (peek) {
+              [existingFile] = await tx
+                .select({ deletedAt: files.deletedAt })
+                .from(files)
+                .where(and(eq(files.id, peek.fileId), eq(files.workspaceId, input.workspaceId)))
+                .for("share");
+            }
+            await tx.execute(sql`savepoint wiki_att_lock`);
+            const [locked] = await tx
+              .select({ fileId: wikiAttachments.fileId })
+              .from(wikiAttachments)
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              )
+              .for("update");
+            if (!locked) {
+              await tx.execute(sql`release savepoint wiki_att_lock`);
+              const inserted = await tx
+                .insert(wikiAttachments)
+                .values({
+                  workspaceId: input.workspaceId,
+                  path,
+                  pathKey,
+                  fileId: row.id,
+                  createdAt: deps.now(),
+                })
+                .onConflictDoNothing({ target: [wikiAttachments.workspaceId, wikiAttachments.pathKey] })
+                .returning({ fileId: wikiAttachments.fileId });
+              if (inserted.length > 0) break;
+              continue;
+            }
+            if (!peek || locked.fileId !== peek.fileId) {
+              await tx.execute(sql`rollback to savepoint wiki_att_lock`);
+              await tx.execute(sql`release savepoint wiki_att_lock`);
+              continue;
+            }
+            await tx.execute(sql`release savepoint wiki_att_lock`);
+            if (existingFile && existingFile.deletedAt === null) {
+              throw new AttachmentPathOccupied();
+            }
+            await tx
+              .update(wikiAttachments)
+              .set({ path, fileId: row.id, createdAt: deps.now() })
+              .where(
+                and(eq(wikiAttachments.workspaceId, input.workspaceId), eq(wikiAttachments.pathKey, pathKey)),
+              );
+            break;
+          }
         },
       });
     } catch (err) {
+      if (err instanceof AttachmentPathOccupied) {
+        liveAttachments.add(pathKey);
+        result.skipped++;
+        continue;
+      }
       if (!(err instanceof HttpError && err.status === 403)) throw err;
       removed = true;
       result.failed.push({ path: file.path, error: "forbidden" });
       continue;
     }
-    liveAttachments.add(path.toLowerCase());
+    liveAttachments.add(pathKey);
     result.attachments++;
   }
   // Nothing was written: the removed author gets the same answer as for notes.
@@ -359,8 +421,8 @@ export async function importVault(
   return result;
 }
 
-/** Imported attachments (path in the vault → file), for the editor to resolve ![[file]]. */
-export async function attachmentsOf(deps: AppDeps, workspaceId: string): Promise<WikiAttachment[]> {
+/** Imported attachments (path in the vault → file) visible to `viewer`, for the editor to resolve ![[file]]. */
+export async function attachmentsOf(deps: AppDeps, viewer: WikiViewer): Promise<WikiAttachment[]> {
   return deps.db
     .select({
       path: wikiAttachments.path,
@@ -370,7 +432,14 @@ export async function attachmentsOf(deps: AppDeps, workspaceId: string): Promise
     .from(wikiAttachments)
     .innerJoin(files, eq(files.id, wikiAttachments.fileId))
     .innerJoin(fileVersions, and(eq(fileVersions.fileId, files.id), eq(fileVersions.version, files.version)))
-    .where(and(eq(wikiAttachments.workspaceId, workspaceId), isNull(files.deletedAt)))
+    .where(
+      and(
+        eq(wikiAttachments.workspaceId, viewer.workspaceId),
+        eq(files.workspaceId, viewer.workspaceId),
+        isNull(files.deletedAt),
+        readerFilesWhere(viewer),
+      ),
+    )
     .orderBy(wikiAttachments.path);
 }
 
@@ -418,7 +487,7 @@ export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<Re
       },
     });
   }
-  for (const a of await attachmentsOf(deps, workspaceId)) {
+  for (const a of await attachmentsOf(deps, viewer)) {
     const path = `wiki/${a.path.split("/").map(fileSafe).join("/")}`;
     if (used.has(path.toLowerCase())) continue;
     used.add(path.toLowerCase());
@@ -429,7 +498,15 @@ export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<Re
           .select({ blobKey: fileVersions.blobKey })
           .from(fileVersions)
           .innerJoin(files, eq(files.id, fileVersions.fileId))
-          .where(and(eq(fileVersions.fileId, a.fileId), eq(fileVersions.version, files.version)));
+          .where(
+            and(
+              eq(fileVersions.fileId, a.fileId),
+              eq(files.workspaceId, workspaceId),
+              eq(fileVersions.version, files.version),
+              isNull(files.deletedAt),
+              readerFilesWhere(viewer),
+            ),
+          );
         const blob = v?.blobKey ? await deps.blobs.get(v.blobKey).catch(() => null) : null;
         if (!blob) log.warn("wiki.export_attachment_missing", { fileId: a.fileId });
         return blob?.bytes ?? null;
@@ -448,13 +525,17 @@ export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<Re
     },
     // One file per pull: the stream asks again only when its reader took what was there.
     async pull() {
-      const entry = entries[next++];
-      if (!entry) return zip.end();
-      const bytes = await entry.bytes();
-      if (!bytes) return;
-      const file = new ZipDeflate(entry.path, { level: 6 });
-      zip.add(file);
-      file.push(bytes, true);
+      while (next < entries.length) {
+        const entry = entries[next++];
+        if (!entry) break;
+        const bytes = await entry.bytes();
+        if (!bytes) continue;
+        const file = new ZipDeflate(entry.path, { level: 6 });
+        zip.add(file);
+        file.push(bytes, true);
+        return;
+      }
+      zip.end();
     },
   });
 }

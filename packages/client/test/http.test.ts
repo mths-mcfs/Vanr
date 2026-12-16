@@ -376,6 +376,33 @@ describe("path parameters", () => {
     const received = new URL(calls[0]?.url ?? "");
     expect(received.pathname).toBe("/api/v1/workspaces/w/files/a%20b%2B%C3%A7%25");
   });
+
+  test.each([
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["-Infinity", Number.NEGATIVE_INFINITY],
+  ])("moveWikiPage rejects non-finite sortOrder (%s) before JSON serialization", async (_label, value) => {
+    const { client, calls } = clientAnswering(() => json({}));
+    const err = await failure(
+      client.api.moveWikiPage({ workspaceId: "w", pageId: "p", body: { sortOrder: value } }),
+    );
+    expect(err).toMatchObject({
+      status: 0,
+      code: "invalid_request",
+      retryable: false,
+      params: { field: "sortOrder" },
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("moveWikiPage sends explicit sortOrder: null untouched", async () => {
+    const { client, calls } = clientAnswering(() => json({ error: { code: "not_found", message: "" } }, 404));
+    await client.api
+      .moveWikiPage({ workspaceId: "w", pageId: "p", body: { sortOrder: null } })
+      .catch(() => {});
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.init.body).toBe('{"sortOrder":null}');
+  });
 });
 
 describe("download failures", () => {

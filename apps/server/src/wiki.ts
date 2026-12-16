@@ -8,6 +8,7 @@ import type {
   WikiDocKind,
   WikiDocStatus,
   WikiDraft,
+  WikiMoveInput,
   WikiPage,
   WikiPageProvenance,
   WikiPageSummary,
@@ -303,7 +304,7 @@ export function excerptFromPrefix(prefix: string): string | null {
  */
 export type Reader = WikiViewer | { workspaceId: string; system: true };
 const readerWhere = (r: Reader) => ("system" in r ? undefined : readablePagesSql(r));
-function readerFilesWhere(r: Reader): SQL | undefined {
+export function readerFilesWhere(r: Reader): SQL | undefined {
   if ("system" in r) return undefined;
   const parts: SQL[] = [];
   if (r.userId) parts.push(visibleFilesSql({ type: "person", id: r.userId }, r.workspaceId));
@@ -315,6 +316,12 @@ export const viewerOf = (me: WorkspaceMember): WikiViewer => ({
   workspaceId: me.workspaceId,
   userId: me.userId,
 });
+export const viewerOfAuthor = (workspaceId: string, author: Author): WikiViewer => {
+  if (author.type === "person") return { workspaceId, userId: author.id };
+  return author.actingFor
+    ? { workspaceId, userId: author.actingFor, agentId: author.id }
+    : { workspaceId, agentId: author.id };
+};
 
 export const canEditPage = (row: WikiRow, me: WorkspaceMember | null) =>
   !!me && !row.deletedAt && (!row.locked || can(me.role, "configure"));
@@ -1800,6 +1807,148 @@ export async function patchPage(
   // The lock, the folder and the access change who may keep a live connection: checked again now.
   if (set.locked !== undefined || set.folder !== undefined || set.access !== undefined)
     await deps.wikiLive.recheckPage(updated);
+  await reindex(deps, { kind: "wiki", id: updated.id });
+  return updated;
+}
+
+const MAX_ANCESTOR_DEPTH = 1000;
+
+/**
+ * Moves a wiki page's folder, parent page (`null` moves to root), and/or sibling `sortOrder`.
+ * Omitting `parentId` or `sortOrder` leaves that column untouched. When `parentId` is specified,
+ * acquires a workspace-scoped advisory transaction lock before checking direct parent readability
+ * and walking the full ancestor chain (including restricted and trashed ancestors without leaking
+ * them) so concurrent moves can never close a cycle.
+ */
+export async function movePage(
+  deps: AppDeps,
+  row: WikiRow,
+  author: Author,
+  input: WikiMoveInput,
+  opts?: { viewer?: WikiViewer },
+): Promise<WikiRow> {
+  if (input.folder === undefined && input.parentId === undefined && input.sortOrder === undefined) {
+    throw new HttpError(400, "wiki.move.empty", "Provide at least one of folder, parentId, or sortOrder");
+  }
+  rejectNul(input);
+  if (input.sortOrder !== undefined && input.sortOrder !== null && !Number.isFinite(input.sortOrder)) {
+    throw new HttpError(400, "wiki.move.sort_order", "Sort order must be a finite number");
+  }
+  if (typeof input.parentId === "string" && (input.parentId.length === 0 || input.parentId.length > 64)) {
+    throw new HttpError(400, "wiki.move.parent", "Invalid parent page id");
+  }
+  const nextFolder = input.folder !== undefined ? normalizeFolder(input.folder) : undefined;
+  const at = deps.now();
+
+  const updated = await writeTx(deps.db, async (tx) => {
+    if (input.parentId !== undefined) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext('wiki_move'), hashtext(${row.workspaceId}))`,
+      );
+    }
+    const viewer = opts?.viewer ?? viewerOfAuthor(row.workspaceId, author);
+    const parentIdToLock =
+      input.parentId !== undefined && input.parentId !== null && input.parentId !== row.id
+        ? input.parentId
+        : null;
+    const fetchPage = () => pageLock.row(tx, row.id);
+    const fetchParent = async () => {
+      if (!parentIdToLock) return null;
+      const [p] = await tx
+        .select({
+          id: knowledgePages.id,
+          parentId: knowledgePages.parentId,
+        })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, row.workspaceId),
+            eq(knowledgePages.id, parentIdToLock),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(viewer),
+          ),
+        )
+        .for("share");
+      return p ?? null;
+    };
+    const { lockedPage, lockedParent } =
+      parentIdToLock && parentIdToLock < row.id
+        ? { lockedParent: await fetchParent(), lockedPage: await fetchPage() }
+        : { lockedPage: await fetchPage(), lockedParent: await fetchParent() };
+
+    if (!lockedPage || lockedPage.deletedAt || lockedPage.workspaceId !== row.workspaceId) {
+      throw notFound("Page not found");
+    }
+    const page = lockedPage;
+    await unlockedFor(author)(tx, page);
+    if (viewer.agentId && !(await canReadPage(tx, viewer, page))) {
+      throw notFound("Page not found");
+    }
+
+    if (input.parentId !== undefined && input.parentId !== null) {
+      if (input.parentId === page.id) {
+        throw new HttpError(
+          400,
+          "wiki.move.cycle",
+          "A page cannot be moved inside itself or its descendants",
+        );
+      }
+      if (!lockedParent) {
+        throw notFound("Parent page not found");
+      }
+
+      const visited = new Set<string>([page.id, lockedParent.id]);
+      let cursor: string | null = lockedParent.parentId;
+      let steps = 0;
+      while (cursor !== null) {
+        if (cursor === page.id || visited.has(cursor) || ++steps > MAX_ANCESTOR_DEPTH) {
+          throw new HttpError(
+            400,
+            "wiki.move.cycle",
+            "A page cannot be moved inside itself or its descendants",
+          );
+        }
+        visited.add(cursor);
+        const [ancestor] = await tx
+          .select({ parentId: knowledgePages.parentId })
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.workspaceId, page.workspaceId), eq(knowledgePages.id, cursor)));
+        cursor = ancestor?.parentId ?? null;
+      }
+    }
+
+    const set: Partial<typeof knowledgePages.$inferInsert> = {
+      updatedBy: author,
+      updatedAt: at,
+      ...(nextFolder !== undefined ? { folder: nextFolder } : {}),
+      ...(input.parentId !== undefined ? { parentId: input.parentId } : {}),
+      ...(input.sortOrder !== undefined ? { sortOrder: input.sortOrder } : {}),
+    };
+    const [changed] = await tx
+      .update(knowledgePages)
+      .set(set)
+      .where(eq(knowledgePages.id, page.id))
+      .returning();
+    if (!changed) throw notFound("Page not found");
+
+    const folderChanged = nextFolder !== undefined && page.folder !== nextFolder;
+    const parentChanged = input.parentId !== undefined && page.parentId !== input.parentId;
+    if (nextFolder !== undefined) {
+      await reresolveLinks(tx, changed.workspaceId, [...namesOf(page), ...namesOf(changed)]);
+    }
+    if (folderChanged || parentChanged) {
+      await logChange(tx, {
+        page,
+        action: "move",
+        author,
+        at,
+        detail: folderChanged ? nextFolder : null,
+      });
+    }
+    return changed;
+  });
+
+  if (nextFolder !== undefined) await deps.wikiLive.recheckPage(updated);
   await reindex(deps, { kind: "wiki", id: updated.id });
   return updated;
 }

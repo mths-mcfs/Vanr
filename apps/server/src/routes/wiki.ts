@@ -48,7 +48,7 @@ import {
   MAX_BODY,
   MAX_ICON,
   memberOnly,
-  normalizeFolder,
+  movePage,
   pageBySlug,
   patchPage,
   projectCover,
@@ -65,7 +65,6 @@ import {
   toSummary,
   trashPage,
   unfavoritePage,
-  unlockedFor,
   untrashPage,
   viewerOf,
   type WikiRow,
@@ -81,7 +80,7 @@ import {
   MAX_QUOTE,
   resolveComment,
 } from "../wiki-annotations";
-import { CHANGES_PAGE, logChange, readChanges, readIndex } from "../wiki-changes";
+import { CHANGES_PAGE, readChanges, readIndex } from "../wiki-changes";
 import {
   CHECK_NOW_GAP_MS,
   checkWikiPromotion,
@@ -648,22 +647,22 @@ export function registerWiki(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await page(c, me);
-    const input = await readWikiJson(c, z.object({ folder }).strict());
+    const input = await readWikiJson(
+      c,
+      z
+        .object({
+          folder: folder.optional(),
+          parentId: pageIdRef.nullable().optional(),
+          sortOrder: z.number().finite().nullable().optional(),
+        })
+        .strict()
+        .refine(
+          (v) => v.folder !== undefined || v.parentId !== undefined || v.sortOrder !== undefined,
+          "Provide at least one of folder, parentId, or sortOrder",
+        ),
+    );
     if (row.locked && !isAdmin(me)) throw new HttpError(403, "wiki.page_locked", "This page is locked");
-    const target = normalizeFolder(input.folder);
-    const moved = await patchPage(deps, row, { folder: target, updatedBy: me$(me) }, async (tx, locked) => {
-      await unlockedFor(me$(me))(tx, locked);
-      // Logged against the locked row in the move's own transaction: only a real change of folder, and
-      // never a move without its entry.
-      if (locked.folder !== target)
-        await logChange(tx, {
-          page: locked,
-          action: "move",
-          author: me$(me),
-          at: deps.now(),
-          detail: target,
-        });
-    });
+    const moved = await movePage(deps, row, me$(me), input);
     return c.json(await pageView(c, me, moved.slug));
   });
 
@@ -1108,7 +1107,7 @@ export function registerWiki(app: Hono<AppEnv>) {
 
   app.get(`${WORKSPACE}/wiki/attachments`, async (c) => {
     const me = requireMember(c);
-    return c.json({ attachments: await attachmentsOf(c.get("deps"), me.workspaceId) });
+    return c.json({ attachments: await attachmentsOf(c.get("deps"), viewerOf(me)) });
   });
 
   // Who reads the page: the workspace, whoever reads a channel, or a list of people and agents. Only who

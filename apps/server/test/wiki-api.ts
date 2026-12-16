@@ -13,6 +13,7 @@ import type {
   WikiDiff,
   WikiGraph,
   WikiIndex,
+  WikiMoveInput,
   WikiPage,
   WikiPageSummary,
   WikiPanel,
@@ -66,6 +67,8 @@ export interface WikiPageInput {
   tags?: string[];
   altTitles?: string[];
   props?: Record<string, unknown>;
+  parentId?: string | null;
+  sortOrder?: number | null;
 }
 
 const W = (workspaceId: string) => `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/wiki`;
@@ -93,8 +96,8 @@ export function wikiApi(b: Browser) {
       ).toString();
       return json<WikiGraph>(`${W(ws)}/graph${qs ? `?${qs}` : ""}`, "GET");
     },
-    moveWikiPage: (ws: string, slug: string, folder: string) =>
-      json<WikiPage>(`${P(ws, slug)}/move`, "POST", { folder }),
+    moveWikiPage: (ws: string, slug: string, input: string | WikiMoveInput) =>
+      json<WikiPage>(`${P(ws, slug)}/move`, "POST", typeof input === "string" ? { folder: input } : input),
     lockWikiPage: (ws: string, slug: string, locked: boolean) =>
       json<WikiPage>(`${P(ws, slug)}/lock`, "POST", { locked }),
     pinWikiPage: (ws: string, slug: string, pinned: boolean) =>

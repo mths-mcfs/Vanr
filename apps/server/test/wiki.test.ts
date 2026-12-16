@@ -10,6 +10,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import * as Y from "yjs";
 import { channelInWorkspace } from "../src/channels";
+import { createFile, purgeTrash } from "../src/drive";
 import { HttpError } from "../src/http";
 import { postMessage } from "../src/messages";
 import { reindex } from "../src/search-index";
@@ -22,6 +23,7 @@ import {
   listPageSummaries,
   MAX_BODY,
   memberLock,
+  movePage,
   pageBySlug,
   pageLock,
   purgeWikiTrash,
@@ -31,7 +33,7 @@ import {
 } from "../src/wiki";
 import { MAX_LINKS } from "../src/wiki-links";
 import { wikiMarkdown } from "../src/wiki-md";
-import { exportVault, VAULT_LIMITS } from "../src/wiki-vault";
+import { attachmentsOf, exportVault, VAULT_LIMITS } from "../src/wiki-vault";
 import { Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { memberOf, type Person, seedWorkspace } from "./seed";
@@ -1810,6 +1812,217 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki attachments on Postgres"), 
   }, 60_000);
 });
 
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres"), () => {
+  test("concurrent opposite moves wait on the workspace advisory lock and never close a cycle", async () => {
+    const pg = await startTestServer({ env: { DATABASE_URL: await testDatabaseUrl("wikimove") } });
+    const originalRow = pageLock.row;
+    try {
+      const ana = withApi(await signedIn(pg, "Ana", email("ana")));
+      const { workspaceId } = await seedWorkspace(pg, ana, "Postgres Move");
+
+      // 1. Deterministic interleaving: hold A -> B after acquiring the workspace advisory lock and row lock,
+      // verify B -> A waits on the advisory lock, then release and verify B -> A fails with wiki.move.cycle.
+      const a = await ana.api.wiki.createWikiPage(workspaceId, { title: "Lock A", body: "a" });
+      const b = await ana.api.wiki.createWikiPage(workspaceId, { title: "Lock B", body: "b" });
+      const hold = holdFirstRead(originalRow);
+      pageLock.row = hold.row;
+      const moveA = ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: b.id });
+      await hold.reached;
+      const moveB = ana.api.wiki.moveWikiPage(workspaceId, b.slug, { parentId: a.id }).then(
+        () => ({ status: 200, code: "ok" }),
+        (e: { status?: number; code?: string }) => ({ status: e.status ?? 0, code: e.code ?? "" }),
+      );
+      await waitingForLock(pg, "concurrent hierarchy move never waited on pg_advisory_xact_lock");
+      hold.release();
+      expect((await moveA).parentId).toBe(b.id);
+      expect(await moveB).toEqual({ status: 400, code: "wiki.move.cycle" });
+      pageLock.row = originalRow;
+
+      const pairRows = await pg.deps.db
+        .select({ id: schema.knowledgePages.id, parentId: schema.knowledgePages.parentId })
+        .from(schema.knowledgePages)
+        .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+      const byId = new Map(pairRows.map((r) => [r.id, r.parentId]));
+      expect(byId.get(a.id as string)).toBe(b.id as string);
+      expect(byId.get(b.id as string)).toBeNull();
+
+      // 2. Parallel Promise.all bursts (2-way A <-> B and 3-way X -> Y -> Z -> X): never closes a cycle.
+      for (let i = 0; i < 6; i++) {
+        const p1 = await ana.api.wiki.createWikiPage(workspaceId, { title: `Race ${i} A`, body: "1" });
+        const p2 = await ana.api.wiki.createWikiPage(workspaceId, { title: `Race ${i} B`, body: "2" });
+        const settled = await Promise.allSettled([
+          ana.api.wiki.moveWikiPage(workspaceId, p1.slug, { parentId: p2.id }),
+          ana.api.wiki.moveWikiPage(workspaceId, p2.slug, { parentId: p1.id }),
+        ]);
+        const okCount = settled.filter((r) => r.status === "fulfilled").length;
+        const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        expect(okCount).toBe(1);
+        expect(rejected).toHaveLength(1);
+        const reason = rejected[0]?.reason as { status?: number; code?: string } | undefined;
+        expect(reason?.status).toBe(400);
+        expect(reason?.code).toBe("wiki.move.cycle");
+      }
+
+      const x = await ana.api.wiki.createWikiPage(workspaceId, { title: "Tri X", body: "x" });
+      const y = await ana.api.wiki.createWikiPage(workspaceId, { title: "Tri Y", body: "y" });
+      const z = await ana.api.wiki.createWikiPage(workspaceId, { title: "Tri Z", body: "z" });
+      const tri = await Promise.allSettled([
+        ana.api.wiki.moveWikiPage(workspaceId, x.slug, { parentId: y.id }),
+        ana.api.wiki.moveWikiPage(workspaceId, y.slug, { parentId: z.id }),
+        ana.api.wiki.moveWikiPage(workspaceId, z.slug, { parentId: x.id }),
+      ]);
+      expect(tri.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+      const triRej = tri.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(triRej).toHaveLength(1);
+      const triReason = triRej[0]?.reason as { status?: number; code?: string } | undefined;
+      expect(triReason?.code).toBe("wiki.move.cycle");
+
+      // Verify the entire workspace parent graph in Postgres is strictly acyclic.
+      const allRows = await pg.deps.db
+        .select({ id: schema.knowledgePages.id, parentId: schema.knowledgePages.parentId })
+        .from(schema.knowledgePages)
+        .where(eq(schema.knowledgePages.workspaceId, workspaceId));
+      const parentOf = new Map(allRows.map((r) => [r.id, r.parentId]));
+      for (const r of allRows) {
+        const seen = new Set<string>();
+        let cur: string | null = r.id;
+        while (cur !== null) {
+          expect(seen.has(cur)).toBe(false);
+          seen.add(cur);
+          cur = parentOf.get(cur) ?? null;
+        }
+      }
+
+      // 3. Interleave apply-template(A, B) with move(B, { parentId: A.id }) where A.id < B.id:
+      // ascending ID lock order prevents deadlocks and both commit cleanly.
+      const p1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P1", body: "" });
+      const p2 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P2", body: "" });
+      const [low, highInit] = (p1.id as string) < (p2.id as string) ? [p1, p2] : [p2, p1];
+      const high = await ana.api.wiki.replaceWikiPage(workspaceId, highInit.slug, {
+        body: "Template body",
+        parentVersion: 1,
+      });
+      const metaRes = await ana.browser.json(
+        `/api/v1/workspaces/${workspaceId}/wiki/pages/${high.slug}/meta`,
+        "PATCH",
+        { parentVersion: high.version, isTemplate: true },
+      );
+      expect(metaRes.status).toBe(200);
+
+      const tplHold = holdFirstRead(originalRow);
+      pageLock.row = tplHold.row;
+      const applying = ana.browser.json(
+        `/api/v1/workspaces/${workspaceId}/wiki/pages/${low.slug}/apply-template`,
+        "POST",
+        { templateId: high.id },
+      );
+      await tplHold.reached;
+      const movingHigh = ana.api.wiki.moveWikiPage(workspaceId, high.slug, { parentId: low.id });
+      await waitingForLock(pg, "move(B -> A) never waited on A's row lock in ID order");
+      tplHold.release();
+      expect((await applying).status).toBe(200);
+      expect((await movingHigh).parentId).toBe(low.id);
+      expect((await ana.api.wiki.getWikiPage(workspaceId, low.slug)).body).toBe("Template body");
+      pageLock.row = originalRow;
+
+      // 4. Cross-workspace parentId never locks the foreign row (A3): editing a page in workspace B
+      // completes immediately while a move in workspace A targeting it (with foreign.id < local.id) is paused.
+      const otherWs = (await seedWorkspace(pg, ana, "Postgres Move Foreign")).workspaceId;
+      const inWs1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Cross A", body: "a" });
+      const inWs2 = await ana.api.wiki.createWikiPage(otherWs, { title: "Cross B", body: "b" });
+      const [wsA, localPage, wsB, foreignPage] =
+        (inWs1.id as string) > (inWs2.id as string)
+          ? ([workspaceId, inWs1, otherWs, inWs2] as const)
+          : ([otherWs, inWs2, workspaceId, inWs1] as const);
+      const foreignHold = holdFirstRead(originalRow);
+      pageLock.row = foreignHold.row;
+      const badMove = ana.api.wiki.moveWikiPage(wsA, localPage.slug, { parentId: foreignPage.id }).then(
+        () => 200,
+        (e: { status?: number }) => e.status ?? 0,
+      );
+      await foreignHold.reached;
+      const editedForeign = await ana.api.wiki.replaceWikiPage(wsB, foreignPage.slug, {
+        body: "edited while cross-ws move paused",
+        parentVersion: 1,
+      });
+      expect(editedForeign.version).toBe(2);
+      foreignHold.release();
+      expect(await badMove).toBe(404);
+      pageLock.row = originalRow;
+
+      // 5. Interleave importVault with expired trashed attachment purge (S3): files -> wiki_attachments
+      // lock order completes with 0 deadlocks in both forced interleaving and parallel purgeTrash.
+      const past = new Date(pg.deps.now().getTime() - 1000);
+      const seedExpired = async (fileName: string) => {
+        const created = (
+          await createFile(pg.deps, {
+            workspaceId,
+            title: fileName,
+            author: { type: "person", id: ana.user.id },
+            file: { bytes: PNG, fileName, contentType: "image/png" },
+          })
+        ).row;
+        await pg.deps.db.insert(schema.wikiAttachments).values({
+          workspaceId,
+          path: fileName,
+          pathKey: fileName.toLowerCase(),
+          fileId: created.id,
+          createdAt: past,
+        });
+        await pg.deps.db
+          .update(schema.files)
+          .set({ deletedAt: past, expungeAt: past })
+          .where(eq(schema.files.id, created.id));
+        return created.id;
+      };
+
+      const forcedId = await seedExpired("forced-purge.png");
+      let fileLocked!: () => void;
+      const fileLockedP = new Promise<void>((r) => {
+        fileLocked = r;
+      });
+      let proceedDelete!: () => void;
+      const proceedDeleteP = new Promise<void>((r) => {
+        proceedDelete = r;
+      });
+      const purgingTx = pg.deps.db.transaction(async (tx) => {
+        await tx
+          .select({ id: schema.files.id })
+          .from(schema.files)
+          .where(eq(schema.files.id, forcedId))
+          .for("update");
+        fileLocked();
+        await proceedDeleteP;
+        await tx.delete(schema.files).where(eq(schema.files.id, forcedId));
+      });
+      await fileLockedP;
+      const importingForced = ana.api.wiki.importWikiVault(workspaceId, {
+        file: new Blob([zipSync({ "forced-purge.png": PNG })]),
+        fileName: "forced.zip",
+      });
+      await waitingForLock(pg, "importVault never waited on files FOR SHARE before locking wiki_attachments");
+      proceedDelete();
+      await purgingTx;
+      expect((await importingForced).attachments).toBe(1);
+
+      const batchNames = ["race-0.png", "race-1.png", "race-2.png", "race-3.png"];
+      for (const name of batchNames) await seedExpired(name);
+      const [impRes, purgedCount] = await Promise.all([
+        ana.api.wiki.importWikiVault(workspaceId, {
+          file: new Blob([zipSync(Object.fromEntries(batchNames.map((n) => [n, PNG])))]),
+          fileName: "race.zip",
+        }),
+        purgeTrash(pg.deps),
+      ]);
+      expect(impRes.attachments).toBe(batchNames.length);
+      expect(purgedCount).toBe(batchNames.length);
+    } finally {
+      pageLock.row = originalRow;
+      await pg.stop();
+    }
+  }, 60_000);
+});
+
 describe("links that resolve through folders and alternate titles, and the rename's answer", () => {
   async function pair() {
     const ana = await signedIn(server, "Ana", email("ana"));
@@ -2441,4 +2654,326 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
     },
     SERVER_TEST_MS,
   );
+});
+
+describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
+  test("POST /move distinguishes omitted parentId/sortOrder from null, preserves folder, and enforces lock", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const root = await ana.api.wiki.createWikiPage(workspaceId, { title: "Root", body: "root" });
+    const parent = await ana.api.wiki.createWikiPage(workspaceId, { title: "Parent", body: "parent" });
+    const child = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Child",
+      folder: "Docs",
+      body: "child",
+      parentId: parent.id,
+      sortOrder: 10,
+    });
+    expect(child.folder).toBe("Docs");
+    expect(child.parentId).toBe(parent.id);
+    expect(child.sortOrder).toBe(10);
+
+    // Changing only folder leaves parentId and sortOrder intact.
+    const folderOnly = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { folder: "Guides" });
+    expect(folderOnly.folder).toBe("Guides");
+    expect(folderOnly.parentId).toBe(parent.id);
+    expect(folderOnly.sortOrder).toBe(10);
+
+    // Reordering sortOrder leaves folder and parentId intact.
+    const reordered = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { sortOrder: 2.5 });
+    expect(reordered.folder).toBe("Guides");
+    expect(reordered.parentId).toBe(parent.id);
+    expect(reordered.sortOrder).toBe(2.5);
+
+    // Explicitly passing sortOrder: null clears sort_order without touching folder or parentId.
+    const clearedOrder = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { sortOrder: null });
+    expect(clearedOrder.folder).toBe("Guides");
+    expect(clearedOrder.parentId).toBe(parent.id);
+    expect(clearedOrder.sortOrder).toBeNull();
+
+    // Explicitly passing parentId: null moves the page to root while preserving folder.
+    const toRoot = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { parentId: null });
+    expect(toRoot.folder).toBe("Guides");
+    expect(toRoot.parentId).toBeNull();
+    expect(toRoot.sortOrder).toBeNull();
+
+    // Moving under another parent with sortOrder: 0 works and preserves folder.
+    const nested = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, {
+      parentId: root.id,
+      sortOrder: 0,
+    });
+    expect(nested.folder).toBe("Guides");
+    expect(nested.parentId).toBe(root.id);
+    expect(nested.sortOrder).toBe(0);
+
+    // Empty body is rejected with 400; non-finite sortOrder is rejected by movePage.
+    const emptyErr = await apiError(ana.api.wiki.moveWikiPage(workspaceId, child.slug, {}));
+    expect(emptyErr.status).toBe(400);
+    const childRow = await pageBySlug(server.deps.db, { workspaceId, userId: ana.user.id }, child.slug);
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      let thrown: unknown;
+      try {
+        await movePage(server.deps, childRow, { type: "person", id: ana.user.id }, { sortOrder: bad });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(HttpError);
+      expect((thrown as HttpError).status).toBe(400);
+      expect((thrown as HttpError).code).toBe("wiki.move.sort_order");
+    }
+
+    // Lock guard still blocks non-admin hierarchy moves and allows admin moves.
+    await ana.api.wiki.lockWikiPage(workspaceId, child.slug, true);
+    const lockErr = await apiError(
+      beto.api.wiki.moveWikiPage(workspaceId, child.slug, { parentId: null, sortOrder: 1 }),
+    );
+    expect(lockErr.status).toBe(403);
+    expect(lockErr.code).toBe("wiki.page_locked");
+    const adminMoved = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { parentId: null });
+    expect(adminMoved.parentId).toBeNull();
+  });
+
+  test("POST /move rejects self-cycles, indirect cycles (including hidden/trashed ancestors without leaking), and unreadable/trashed/foreign parents", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const otherWs = (await seedWorkspace(server, ana, "OtherMoveWS")).workspaceId;
+
+    const a = await ana.api.wiki.createWikiPage(workspaceId, { title: "Alpha", body: "a" });
+    const b = await ana.api.wiki.createWikiPage(workspaceId, { title: "Beta", body: "b", parentId: a.id });
+    const c = await ana.api.wiki.createWikiPage(workspaceId, { title: "Gamma", body: "c", parentId: b.id });
+
+    // Self-cycle and indirect cycle rejected with 400 wiki.move.cycle.
+    const selfErr = await apiError(ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: a.id }));
+    expect(selfErr.status).toBe(400);
+    expect(selfErr.code).toBe("wiki.move.cycle");
+    const indirectErr = await apiError(ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: c.id }));
+    expect(indirectErr.status).toBe(400);
+    expect(indirectErr.code).toBe("wiki.move.cycle");
+
+    // Indirect cycle through a RESTRICTED ancestor: Beto cannot read SecretMid, yet moving A under PublicLeaf
+    // must fail with 400 wiki.move.cycle without leaking SecretMid's title or slug.
+    const secretMid = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "SecretMidTitle",
+      body: "top secret",
+      parentId: a.id,
+    });
+    const secretMidRestricted = await ana.api.wiki.setWikiPageAccess(workspaceId, secretMid.slug, {
+      kind: "private",
+      userIds: [],
+      agentIds: [],
+    });
+    const publicLeaf = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "PublicLeaf",
+      body: "leaf",
+      parentId: secretMidRestricted.id,
+    });
+    expect((await beto.api.wiki.getWikiPage(workspaceId, publicLeaf.slug)).parentId).toBeNull();
+
+    // Direct move to restricted parent (even though it is a descendant of A) MUST return 404, not 400.
+    const hiddenParentErr = await apiError(
+      beto.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: secretMidRestricted.id }),
+    );
+    expect(hiddenParentErr.status).toBe(404);
+
+    // Indirect move through hidden ancestor returns 400 wiki.move.cycle with no title/slug leak.
+    const hiddenCycleErr = await apiError(
+      beto.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: publicLeaf.id }),
+    );
+    expect(hiddenCycleErr.status).toBe(400);
+    expect(hiddenCycleErr.code).toBe("wiki.move.cycle");
+    expect(hiddenCycleErr.message).not.toContain("SecretMidTitle");
+    expect(hiddenCycleErr.message).not.toContain(secretMidRestricted.slug);
+
+    // Indirect cycle through a TRASHED ancestor: direct trashed parent returns 404; moving A under ActiveLeaf
+    // whose DB parent is TrashedMid fails with 400 wiki.move.cycle without leaking TrashedMid's title or slug.
+    const trashedMid = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "TrashedMidTitle",
+      body: "trash me",
+      parentId: a.id,
+    });
+    const activeLeaf = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "ActiveLeaf",
+      body: "still active",
+      parentId: trashedMid.id,
+    });
+    await ana.api.wiki.deleteWikiPage(workspaceId, trashedMid.slug);
+    expect((await ana.api.wiki.getWikiPage(workspaceId, activeLeaf.slug)).parentId).toBeNull();
+
+    const trashedParentErr = await apiError(
+      ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: trashedMid.id }),
+    );
+    expect(trashedParentErr.status).toBe(404);
+
+    const trashedCycleErr = await apiError(
+      ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: activeLeaf.id }),
+    );
+    expect(trashedCycleErr.status).toBe(400);
+    expect(trashedCycleErr.code).toBe("wiki.move.cycle");
+    expect(trashedCycleErr.message).not.toContain("TrashedMidTitle");
+    expect(trashedCycleErr.message).not.toContain(trashedMid.slug);
+
+    // Cross-workspace parent returns 404.
+    const foreignParent = await ana.api.wiki.createWikiPage(otherWs, { title: "Foreign", body: "other" });
+    const foreignErr = await apiError(
+      ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: foreignParent.id }),
+    );
+    expect(foreignErr.status).toBe(404);
+
+    // Person + agent intersection: agent acting for Ana cannot set parent to a page only Ana can read.
+    const aRow = await pageBySlug(server.deps.db, { workspaceId, userId: ana.user.id }, a.slug);
+    let intersectionErr: unknown;
+    try {
+      await movePage(
+        server.deps,
+        aRow,
+        { type: "agent", id: "ag_no_access", actingFor: ana.user.id },
+        { parentId: secretMidRestricted.id },
+      );
+    } catch (err) {
+      intersectionErr = err;
+    }
+    expect(intersectionErr).toBeInstanceOf(HttpError);
+    expect((intersectionErr as HttpError).status).toBe(404);
+  });
+
+  test("GET /wiki/attachments and GET /wiki/export filter private channel files and trashed files per reader (F5)", async () => {
+    const { workspaceId, ana, beto } = await team();
+
+    // Create a private channel that only Ana belongs to (Beto is not a member).
+    const chRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "exec-attachments",
+      visibility: "private",
+    });
+    expect(chRes.status).toBe(201);
+    const privChannel = (await chRes.json()) as { id: string };
+
+    const openBytes = strToU8("OPEN-ATTACHMENT-PAYLOAD");
+    const secretBytes = strToU8("SECRET-CHANNEL-ATTACHMENT-PAYLOAD");
+    const trashedBytes = strToU8("TRASHED-ATTACHMENT-PAYLOAD");
+
+    const openFile = (
+      await createFile(server.deps, {
+        workspaceId,
+        title: "open.txt",
+        author: { type: "person", id: ana.user.id },
+        file: { bytes: openBytes, fileName: "open.txt", contentType: "text/plain" },
+      })
+    ).row;
+    const secretFile = (
+      await createFile(server.deps, {
+        workspaceId,
+        channelId: privChannel.id,
+        title: "secret.txt",
+        author: { type: "person", id: ana.user.id },
+        file: { bytes: secretBytes, fileName: "secret.txt", contentType: "text/plain" },
+      })
+    ).row;
+    const trashedFile = (
+      await createFile(server.deps, {
+        workspaceId,
+        title: "deleted.txt",
+        author: { type: "person", id: ana.user.id },
+        file: { bytes: trashedBytes, fileName: "deleted.txt", contentType: "text/plain" },
+      })
+    ).row;
+
+    // Link all three files in wiki_attachments, then soft-delete trashedFile.
+    const now = server.deps.now();
+    await server.deps.db.insert(schema.wikiAttachments).values([
+      {
+        workspaceId,
+        path: "assets/open.txt",
+        pathKey: "assets/open.txt",
+        fileId: openFile.id,
+        createdAt: now,
+      },
+      {
+        workspaceId,
+        path: "assets/secret.txt",
+        pathKey: "assets/secret.txt",
+        fileId: secretFile.id,
+        createdAt: now,
+      },
+      {
+        workspaceId,
+        path: "assets/deleted.txt",
+        pathKey: "assets/deleted.txt",
+        fileId: trashedFile.id,
+        createdAt: now,
+      },
+    ]);
+    await server.deps.db
+      .update(schema.files)
+      .set({ deletedAt: now })
+      .where(eq(schema.files.id, trashedFile.id));
+
+    // GET /wiki/attachments: Ana sees open + secret (not trashed); Beto sees ONLY open.
+    const anaAttachments = await ana.api.wiki.listWikiAttachments(workspaceId);
+    expect(anaAttachments.map((a) => a.path)).toEqual(["assets/open.txt", "assets/secret.txt"]);
+    const betoAttachments = await beto.api.wiki.listWikiAttachments(workspaceId);
+    expect(betoAttachments.map((a) => a.path)).toEqual(["assets/open.txt"]);
+
+    // GET /wiki/export (.zip): Ana gets open + secret (not trashed); Beto gets ONLY open (no secret name or bytes).
+    const anaZipBytes = new Uint8Array(await (await ana.api.wiki.exportWiki(workspaceId)).arrayBuffer());
+    const anaFiles = unzipSync(anaZipBytes);
+    expect(Object.keys(anaFiles).sort()).toEqual(["wiki/assets/open.txt", "wiki/assets/secret.txt"]);
+    expect(anaFiles["wiki/assets/open.txt"]).toEqual(openBytes);
+    expect(anaFiles["wiki/assets/secret.txt"]).toEqual(secretBytes);
+
+    const betoZipBytes = new Uint8Array(await (await beto.api.wiki.exportWiki(workspaceId)).arrayBuffer());
+    const betoFiles = unzipSync(betoZipBytes);
+    expect(Object.keys(betoFiles)).toEqual(["wiki/assets/open.txt"]);
+    expect(betoFiles["wiki/assets/open.txt"]).toEqual(openBytes);
+    const betoAllText = Object.values(betoFiles)
+      .map((u) => new TextDecoder().decode(u))
+      .join("\n");
+    expect(betoAllText).not.toContain("SECRET-CHANNEL-ATTACHMENT-PAYLOAD");
+    expect(betoAllText).not.toContain("TRASHED-ATTACHMENT-PAYLOAD");
+
+    // Person + agent intersection: Ana is in privChannel, agent ag_outside is not -> secret.txt hidden from both.
+    const intersectViewer = { workspaceId, userId: ana.user.id, agentId: "ag_outside" };
+    expect((await attachmentsOf(server.deps, intersectViewer)).map((a) => a.path)).toEqual([
+      "assets/open.txt",
+    ]);
+    const intersectZip = unzipSync(
+      new Uint8Array(await new Response(await exportVault(server.deps, intersectViewer)).arrayBuffer()),
+    );
+    expect(Object.keys(intersectZip)).toEqual(["wiki/assets/open.txt"]);
+
+    // Re-importing a vault with a path occupied by a private-channel attachment preserves the active
+    // wiki_attachments fileId and creates no duplicate Drive file (A1).
+    const driveFilesBefore = await server.deps.db
+      .select({ id: schema.files.id })
+      .from(schema.files)
+      .where(eq(schema.files.workspaceId, workspaceId));
+    const reimport = await beto.api.wiki.importWikiVault(workspaceId, {
+      file: new Blob([zipSync({ "Vault/assets/secret.txt": strToU8("OVERWRITE-ATTEMPT") })]),
+      fileName: "overwrite.zip",
+    });
+    expect(reimport.skipped).toBe(1);
+    expect(reimport.attachments).toBe(0);
+    const [secretLinkAfter] = await server.deps.db
+      .select({ fileId: schema.wikiAttachments.fileId })
+      .from(schema.wikiAttachments)
+      .where(
+        and(
+          eq(schema.wikiAttachments.workspaceId, workspaceId),
+          eq(schema.wikiAttachments.pathKey, "assets/secret.txt"),
+        ),
+      );
+    expect(secretLinkAfter?.fileId).toBe(secretFile.id);
+    const driveFilesAfter = await server.deps.db
+      .select({ id: schema.files.id })
+      .from(schema.files)
+      .where(eq(schema.files.workspaceId, workspaceId));
+    expect(driveFilesAfter).toHaveLength(driveFilesBefore.length);
+
+    // Streaming revocation guard: if secretFile is trashed after exportVault opens and before stream is read,
+    // its bytes are never included in the zip.
+    const lazyStream = await exportVault(server.deps, { workspaceId, userId: ana.user.id });
+    await server.deps.db
+      .update(schema.files)
+      .set({ deletedAt: server.deps.now() })
+      .where(eq(schema.files.id, secretFile.id));
+    const lazyZip = unzipSync(new Uint8Array(await new Response(lazyStream).arrayBuffer()));
+    expect(Object.keys(lazyZip)).toEqual(["wiki/assets/open.txt"]);
+  });
 });
