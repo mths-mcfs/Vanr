@@ -197,6 +197,8 @@ interface Session {
   liveSteps: TrackedProvenanceStep[];
   /** A newer version that couldn't be merged into the draft (the changes cross). */
   conflictVersion: number | null;
+  /** True while a legacy v1 dirty draft exceeds MAX_BODY strictly from v2 delimiter escaping on load. */
+  legacyOverflow?: boolean;
   closed: boolean;
   idle?: ReturnType<typeof setTimeout>;
   agentPresence?: ReturnType<typeof setTimeout>;
@@ -701,6 +703,18 @@ export function createWikiCollab(
   }
 
   /**
+   * Saves the draft unless a legacy v1 dirty draft still exceeds MAX_BODY after v2 delimiter escaping,
+   * preserving the original v1 bytes in the database until the author shortens it within MAX_BODY.
+   */
+  async function persistDraft(s: Session, doc: Y.Doc) {
+    if (s.legacyOverflow) {
+      if ((await textOf(s, doc)).length > MAX_BODY) return;
+      s.legacyOverflow = false;
+    }
+    await persist(s, doc);
+  }
+
+  /**
    * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
    * types and oversized history, and upgrades legacy v1 states (lacking `wiki_meta.schemaVersion >= 2`)
    * once on load without touching v2 CRDT history or attributing an edit to the reader.
@@ -741,6 +755,7 @@ export function createWikiCollab(
           const m = await markdown();
           const targetMd =
             legacyV1 && !s.dirty ? s.baseBody : m.serializePreserving(m.fromYDoc(doc), s.baseBody);
+          if (legacyV1 && s.dirty && targetMd.length > MAX_BODY) s.legacyOverflow = true;
           const fresh = m.toYDoc(targetMd);
           out = Y.encodeStateAsUpdate(fresh);
           fresh.destroy();
@@ -755,6 +770,7 @@ export function createWikiCollab(
       if (!reseeded && legacyV1) {
         const m = await markdown();
         const targetMd = !s.dirty ? s.baseBody : m.serializePreserving(m.fromYDoc(doc), s.baseBody);
+        if (s.dirty && targetMd.length > MAX_BODY) s.legacyOverflow = true;
         const upgraded = m.toYDoc(targetMd);
         try {
           out = Y.encodeStateAsUpdate(upgraded);
@@ -834,6 +850,7 @@ export function createWikiCollab(
     s.baseBody = row.body;
     s.dirty = target !== row.body;
     s.conflictVersion = null;
+    s.legacyOverflow = false;
     if (!s.dirty) {
       s.editors = [];
       s.liveSteps = [];
@@ -928,6 +945,7 @@ export function createWikiCollab(
         parentVersion: page.version,
         baseBody: page.body,
         conflictVersion: null,
+        legacyOverflow: false,
       };
       await persist({ ...s, ...clean }, doc, async (tx, locked) => {
         if (locked.locked && !(opts.canBypassLock && (await bypassesLock(tx, locked.workspaceId, by))))
@@ -976,6 +994,7 @@ export function createWikiCollab(
       s.liveSteps = s.liveSteps.filter((st) => st.editSeq > seen);
     }
     s.conflictVersion = null;
+    s.legacyOverflow = false;
     await persist(s, doc);
     broadcast(name, { type: "published", version: saved.version });
     return saved;
@@ -1041,7 +1060,7 @@ export function createWikiCollab(
     later(wait, () => {
       void serial(s.pageId, async () => {
         const open = sessions.get(name) === s ? hocuspocus.documents.get(name) : undefined;
-        if (open && !s.closed) await persist(s, open);
+        if (open && !s.closed) await persistDraft(s, open);
       }).catch((err) => {
         if (err instanceof HttpError && err.code === "wiki.busy") retrySave(name, s, attempt + 1);
         else log.error("wiki.draft_save_failed", { err, pageId: s.pageId });
@@ -1150,7 +1169,7 @@ export function createWikiCollab(
           const m = await markdown();
           Y.applyUpdate(document, Y.encodeStateAsUpdate(m.toYDoc(page.body)));
         }
-        await persist(s, document);
+        await persistDraft(s, document);
         sessions.set(documentName, s);
         for (const done of [...(loading.get(documentName) ?? [])]) done(s);
         loading.delete(documentName);
@@ -1198,7 +1217,7 @@ export function createWikiCollab(
     async onStoreDocument({ documentName, document }) {
       const s = sessions.get(documentName);
       if (!s || s.closed) return;
-      await serial(s.pageId, () => persist(s, document)).catch((err) => {
+      await serial(s.pageId, () => persistDraft(s, document)).catch((err) => {
         if (err instanceof DraftRejected) abandon(documentName, s, err);
         else if (err instanceof HttpError && err.code === "wiki.busy") retrySave(documentName, s, 0);
         else log.error("wiki.draft_save_failed", { err, pageId: s.pageId });
@@ -1265,7 +1284,7 @@ export function createWikiCollab(
       // Rejected: the client's document now differs from the server's and every later update of it depends
       // on this one, so the connection closes after the rejection instead of acknowledging what can't apply.
       // Over a limit: the page's length or links, the encoded state, or content outside the editor's fragment.
-      if (size === "too_large" || size > MAX_BODY) {
+      if (size === "too_large" || (size > MAX_BODY && !s.legacyOverflow)) {
         p.sendNow(syncStatus(head.rawKey, false));
         return p.close(CLOSE.tooLarge);
       }
@@ -1286,6 +1305,8 @@ export function createWikiCollab(
       if (!pendingBefore && hasPending(document)) {
         p.sendNow(syncStatus(head.rawKey, false));
         p.close(CLOSE.outOfSync);
+      } else if (s.legacyOverflow && size <= MAX_BODY) {
+        s.legacyOverflow = false;
       }
     }).catch((err) => {
       if (!stopped) throw err;
@@ -1349,7 +1370,9 @@ export function createWikiCollab(
     try {
       Y.applyUpdate(probe, Y.encodeStateAsUpdate(document));
       let metaTouched = false;
+      let docChanged = false;
       probe.on("afterTransaction", (tr: Y.Transaction) => {
+        if (tr.changed.size > 0) docChanged = true;
         const meta = probe.share.get(YMETA);
         if (meta && tr.changed.has(meta)) metaTouched = true;
       });
@@ -1380,7 +1403,15 @@ export function createWikiCollab(
       const text = await textOf(s, probe);
       checkLinks(text);
       // A NUL can't be published (Postgres text can't hold it): an update that brings one is invalid.
-      return text.includes("\0") ? null : text.length;
+      if (text.includes("\0")) return null;
+      if (text.length > MAX_BODY) {
+        if (!s.legacyOverflow) return "too_large";
+        const prevLen = (await textOf(s, document)).length;
+        if (prevLen <= MAX_BODY) return "too_large";
+        const isNoOpSync = !docChanged && decoded.structs.length === 0;
+        if (!isNoOpSync && text.length >= prevLen) return "too_large";
+      }
+      return text.length;
     } catch (err) {
       return err instanceof HttpError && err.code === "wiki.too_many_links" ? "too_large" : null;
     } finally {
@@ -1401,7 +1432,7 @@ export function createWikiCollab(
     if (loaded && s) {
       const result = await fn(s, loaded, loaded);
       if (save)
-        await persist(s, loaded).catch((err) => {
+        await persistDraft(s, loaded).catch((err) => {
           if (err instanceof DraftRejected) abandon(name, s, err);
           throw err;
         });
@@ -1441,7 +1472,7 @@ export function createWikiCollab(
     try {
       Y.applyUpdate(doc, await loadableState(offline, unb64(saved.state)));
       const result = await fn(offline, doc, null);
-      if (save) await persist(offline, doc);
+      if (save) await persistDraft(offline, doc);
       return result;
     } finally {
       doc.destroy();
@@ -1572,6 +1603,7 @@ export function createWikiCollab(
                 editors: [],
                 liveSteps: [] as TrackedProvenanceStep[],
                 conflictVersion: null,
+                legacyOverflow: false,
               };
               await persist(reset, copy, async (tx, page) => {
                 await requireWriter(tx, page.workspaceId, by);

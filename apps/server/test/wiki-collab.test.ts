@@ -8,7 +8,7 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
-import { pageBySlug, savePage } from "../src/wiki";
+import { MAX_BODY, pageBySlug, savePage } from "../src/wiki";
 import { createProposal } from "../src/wiki-annotations";
 import { COLLAB_PATH, MAX_UPDATE } from "../src/wiki-collab";
 import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
@@ -976,6 +976,162 @@ describe("the live session without a test in the origin", () => {
     expect(v2.body).toContain("Ana edit.");
     expect(v2.history[0]).toMatchObject({ note: "session", author: { type: "person", id: ana.user.id } });
   });
+
+  test("allows opening and shortening a dirty v1 draft pushed past MAX_BODY by v2 escaping (S13)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const betoActor = { type: "person" as const, id: beto.user.id };
+    const editedAt = new Date("2026-10-23T12:00:00Z");
+    const header = "Status ==x=42== for @(vanr:person:usr_1) today.";
+    const escapedHeader = "Status \\==x=42== for \\@(vanr:person:usr_1) today.";
+
+    const buildNearLimitV1State = (padLen: number) => {
+      const ydoc = new Y.Doc();
+      const p1 = new Y.XmlElement("paragraph");
+      p1.insert(0, [new Y.XmlText(header)]);
+      const p2 = new Y.XmlElement("paragraph");
+      p2.insert(0, [new Y.XmlText("a".repeat(padLen))]);
+      ydoc.getXmlFragment(YFRAGMENT).push([p1, p2]);
+      const state = Buffer.from(Y.encodeStateAsUpdate(ydoc)).toString("base64");
+      ydoc.destroy();
+      return state;
+    };
+
+    const padTextOf = (doc: Y.Doc) =>
+      (doc.getXmlFragment(YFRAGMENT).get(1) as Y.XmlElement).get(0) as Y.XmlText;
+
+    // 1. Dirty v1 draft at 500,000 chars whose 2 v2 escapes expand it to 500,002 chars (> MAX_BODY).
+    const overflowPadLen = MAX_BODY - header.length - 3; // header + "\n\n" + pad + "\n" = 500,000
+    const overflowV1State = buildNearLimitV1State(overflowPadLen);
+    const overflowPage = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "S13 overflow",
+      body: "Initial.\n",
+    });
+    const overflowRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, overflowPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: overflowRow.id,
+      state: overflowV1State,
+      parentVersion: overflowRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const overflowName = `wiki/${workspaceId}/${overflowPage.slug}`;
+
+    // Opens cleanly without `auth: too_large`, keeping the original v1 bytes in DB while > MAX_BODY.
+    const first = connect(server, ana.browser, workspaceId, overflowName);
+    await first.synced;
+    expect(readSchemaVersion(first.doc)).toBe(2);
+    expect((await first.md()).length).toBe(MAX_BODY + 2);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    // Publishing before shortening still fails with 400 wiki.too_large and leaves DB intact.
+    const tooLargeErr = await apiError(ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug));
+    expect(tooLargeErr).toMatchObject({ status: 400, code: "wiki.too_large" });
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    // Leaving without shortening does not overwrite DB or break reconnect.
+    first.close();
+    await unloaded(server);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+
+    const editor = connect(server, ana.browser, workspaceId, overflowName);
+    await editor.synced;
+
+    // Growing (> prevLen), same-length editing (= prevLen), and wiki_meta writes are all rejected (4413).
+    const grow = connect(server, beto.browser, workspaceId, overflowName);
+    await grow.synced;
+    padTextOf(grow.doc).insert(padTextOf(grow.doc).length, "b");
+    await until(() => grow.closeCodes.includes(4413));
+    expect(grow.syncStatus).toContain(false);
+    grow.close();
+
+    const sameLen = connect(server, beto.browser, workspaceId, overflowName);
+    await sameLen.synced;
+    sameLen.doc.transact(() => {
+      const t = padTextOf(sameLen.doc);
+      t.delete(t.length - 1, 1);
+      t.insert(t.length, "z");
+    });
+    await until(() => sameLen.closeCodes.includes(4413));
+    expect(sameLen.syncStatus).toContain(false);
+    sameLen.close();
+
+    const metaTamper = connect(server, beto.browser, workspaceId, overflowName);
+    await metaTamper.synced;
+    metaTamper.doc.getMap(YMETA).set("schemaVersion", 2);
+    await until(() => metaTamper.closeCodes.includes(4413));
+    expect(metaTamper.syncStatus).toContain(false);
+    metaTamper.close();
+
+    // Step 1: shorten 500,002 -> 500,001 (accepted, session stays open, DB keeps v1 bytes while > MAX_BODY).
+    const acksBeforeStep1 = editor.syncStatus.length;
+    padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
+    await until(() => editor.syncStatus.length > acksBeforeStep1);
+    expect(editor.syncStatus.at(-1)).toBe(true);
+    await Bun.sleep(100);
+    await server.deps.wikiLive.settled();
+    expect(editor.closeCodes).toEqual([]);
+    expect((await editor.md()).length).toBe(MAX_BODY + 1);
+    expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
+    expect(await apiError(ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug))).toMatchObject({
+      status: 400,
+      code: "wiki.too_large",
+    });
+
+    // Step 2: shorten 500,001 -> 500,000 (accepted, persists v2 bytes in DB, and publishes cleanly).
+    const acksBeforeStep2 = editor.syncStatus.length;
+    padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
+    await until(() => editor.syncStatus.length > acksBeforeStep2);
+    expect(editor.syncStatus.at(-1)).toBe(true);
+    await until(async () => (await docRow(overflowPage.slug, workspaceId))?.state !== overflowV1State);
+    const savedV2 = await docRow(overflowPage.slug, workspaceId);
+    const checkDoc = new Y.Doc();
+    Y.applyUpdate(checkDoc, new Uint8Array(Buffer.from(savedV2?.state ?? "", "base64")));
+    expect(readSchemaVersion(checkDoc)).toBe(2);
+    checkDoc.destroy();
+
+    // Once back within MAX_BODY, growing back past MAX_BODY is rejected again with 4413.
+    const growAfter = connect(server, beto.browser, workspaceId, overflowName);
+    await growAfter.synced;
+    padTextOf(growAfter.doc).insert(padTextOf(growAfter.doc).length, "c");
+    await until(() => growAfter.closeCodes.includes(4413));
+    growAfter.close();
+
+    const publishedOverflow = await ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug);
+    expect(publishedOverflow.body.length).toBe(MAX_BODY);
+    expect(publishedOverflow.body.startsWith(`${escapedHeader}\n\n`)).toBe(true);
+    editor.close();
+    await unloaded(server);
+
+    // 2. Dirty v1 draft at 499,998 chars whose 2 v2 escapes land at exactly 500,000 chars persists and publishes directly.
+    const exactPadLen = MAX_BODY - header.length - 5; // 499,998 -> 500,000 after 2 escapes
+    const exactV1State = buildNearLimitV1State(exactPadLen);
+    const exactPage = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "S13 exact limit",
+      body: "Initial.\n",
+    });
+    const exactRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, exactPage.slug);
+    await server.deps.db.insert(schema.wikiPageDocs).values({
+      pageId: exactRow.id,
+      state: exactV1State,
+      parentVersion: exactRow.version,
+      dirty: true,
+      editors: [betoActor],
+      editedAt,
+      updatedAt: editedAt,
+    });
+    const exactClient = connect(server, ana.browser, workspaceId, `wiki/${workspaceId}/${exactPage.slug}`);
+    await exactClient.synced;
+    expect(readSchemaVersion(exactClient.doc)).toBe(2);
+    expect((await exactClient.md()).length).toBe(MAX_BODY);
+    expect((await docRow(exactPage.slug, workspaceId))?.state).not.toBe(exactV1State);
+    const publishedExact = await ana.api.wiki.publishWikiPageDraft(workspaceId, exactPage.slug);
+    expect(publishedExact.body.length).toBe(MAX_BODY);
+    expect(publishedExact.body.startsWith(`${escapedHeader}\n\n`)).toBe(true);
+    exactClient.close();
+    await unloaded(server);
+  }, 60_000);
 });
 
 describe("live annotation notifications (#111)", () => {
