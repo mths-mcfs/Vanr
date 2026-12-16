@@ -41,6 +41,8 @@ export type StatusManagerDialogProps = {
   projectId: string;
   initialStatuses?: readonly ProjectStatus[];
   onClose: () => void;
+  /** Restores focus to the trigger button when the dialog closes. */
+  returnFocus?: () => void;
 };
 
 export function StatusManagerDialog({
@@ -48,6 +50,7 @@ export function StatusManagerDialog({
   projectId,
   initialStatuses,
   onClose,
+  returnFocus,
 }: StatusManagerDialogProps) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -112,6 +115,7 @@ export function StatusManagerDialog({
   const handleUpdate = (
     statusId: string,
     body: { name?: string; stage?: IssueStage; color?: ProjectTone; index?: number },
+    onError?: () => void,
   ) => {
     if (busy) return;
     setActionError(null);
@@ -119,7 +123,10 @@ export function StatusManagerDialog({
       { workspaceId, projectId, statusId, body },
       {
         onSuccess: () => outcome.done(t("project.statuses.updated")),
-        onError: (error) => setActionError(error),
+        onError: (error) => {
+          setActionError(error);
+          onError?.();
+        },
       },
     );
   };
@@ -153,6 +160,12 @@ export function StatusManagerDialog({
         size="lg"
         title={t("project.statuses.title")}
         closeLabel={common("action.close")}
+        {...(returnFocus !== undefined && {
+          onCloseAutoFocus: (event: Event) => {
+            event.preventDefault();
+            returnFocus();
+          },
+        })}
         footer={
           <Button variant="secondary" disabled={busy} onClick={onClose}>
             {common("action.close")}
@@ -190,7 +203,7 @@ export function StatusManagerDialog({
                     targets={targets}
                     busy={busy}
                     deletingPending={deleteStatus.isPending && deleteStatus.variables?.statusId === status.id}
-                    onRename={(nextName) => handleUpdate(status.id, { name: nextName })}
+                    onRename={(nextName, revert) => handleUpdate(status.id, { name: nextName }, revert)}
                     onStageChange={(stage) => handleUpdate(status.id, { stage })}
                     onColorChange={(color) => handleUpdate(status.id, { color })}
                     onMoveUp={() => handleUpdate(status.id, { index: index - 1 })}
@@ -320,7 +333,7 @@ function StatusRow({
   targets: readonly ProjectStatus[];
   busy: boolean;
   deletingPending: boolean;
-  onRename: (name: string) => void;
+  onRename: (name: string, revert: () => void) => void;
   onStageChange: (stage: IssueStage) => void;
   onColorChange: (color: ProjectTone) => void;
   onMoveUp: () => void;
@@ -346,7 +359,7 @@ function StatusRow({
       setDraftName(displayName);
       return;
     }
-    if (trimmed !== displayName) onRename(trimmed);
+    if (trimmed !== displayName) onRename(trimmed, () => setDraftName(displayName));
   };
 
   return (

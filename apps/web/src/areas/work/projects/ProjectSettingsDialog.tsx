@@ -1,6 +1,8 @@
 // Project settings dialog: edit metadata (name, description, sector, color, visibility, default view),
 // manage explicit members for private projects (D2/D5/D6), archive/restore, and delete with confirmation.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "@tanstack/react-router";
+import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   Project,
   ProjectMember,
@@ -25,10 +27,10 @@ import {
   Textarea,
 } from "@vanr/ui";
 import { Archive, ArchiveRestore, Trash2, UserPlus } from "lucide-react";
-import { type FormEvent, useEffect, useId, useMemo, useState } from "react";
-import { useGo } from "../../../app/navigation.tsx";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { ROUTES } from "../../../routes.ts";
 import { isArchived } from "../../sectors/shared.ts";
 import { useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
@@ -46,22 +48,43 @@ const MEMBER_ROLES = ["viewer", "editor", "manager"] as const satisfies readonly
 const asMemberRole = (value: string): ProjectMemberRole =>
   MEMBER_ROLES.find((each) => each === value) ?? "editor";
 
+const normalizeDescription = (value: string | null): string | null => {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+};
+
 export type ProjectSettingsDialogProps = {
   workspaceId: string;
   project: Project;
   onClose: () => void;
+  /** Called while a visibility transition away from private is in flight, so the parent can suspend member queries. */
+  onLeavingPrivateChange?: (leaving: boolean) => void;
+  /** Restores focus to the trigger button when closed without deleting the project. */
+  returnFocus?: () => void;
 };
 
-export function ProjectSettingsDialog({ workspaceId, project, onClose }: ProjectSettingsDialogProps) {
+export function ProjectSettingsDialog({
+  workspaceId,
+  project,
+  onClose,
+  onLeavingPrivateChange,
+  returnFocus,
+}: ProjectSettingsDialogProps) {
   const t = useMessages("work");
   const common = useMessages("common");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
-  const go = useGo();
+  const router = useRouter();
+  const queryClient = useQueryClient();
+  const client = useVanrClient();
   const detailsHeadingId = useId();
   const lifecycleHeadingId = useId();
 
   const [saved, setSaved] = useState<Project>(project);
+  // S3: baseline tracks the snapshot this form was initialized or last saved from, so background
+  // `project.updated` events (status edits, archiving, etc.) never overwrite unsaved edits.
+  const [baseline, setBaseline] = useState<Project>(project);
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description ?? "");
   const [sectorId, setSectorId] = useState<string | null>(project.sectorId);
@@ -69,15 +92,41 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
   const [visibility, setVisibility] = useState<ProjectVisibility>(project.visibility);
   const [defaultView, setDefaultView] = useState<ProjectViewType>(project.defaultView);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [leavingPrivate, setLeavingPrivate] = useState(false);
+
+  const prevProjectIdRef = useRef(project.id);
+  const savedVisibilityRef = useRef(project.visibility);
+  savedVisibilityRef.current = saved.visibility;
+  const mountedRef = useRef(true);
+  const deletedRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onLeavingPrivateRef = useRef(onLeavingPrivateChange);
+  onLeavingPrivateRef.current = onLeavingPrivateChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (savedVisibilityRef.current === "private") onLeavingPrivateRef.current?.(false);
+    };
+  }, []);
 
   useEffect(() => {
     setSaved(project);
-    setName(project.name);
-    setDescription(project.description ?? "");
-    setSectorId(project.sectorId);
-    setColor(project.color);
-    setVisibility(project.visibility);
-    setDefaultView(project.defaultView);
+    if (prevProjectIdRef.current !== project.id) {
+      prevProjectIdRef.current = project.id;
+      setBaseline(project);
+      setName(project.name);
+      setDescription(project.description ?? "");
+      setSectorId(project.sectorId);
+      setColor(project.color);
+      setVisibility(project.visibility);
+      setDefaultView(project.defaultView);
+      setConfirmingDelete(false);
+      setLeavingPrivate(false);
+      onLeavingPrivateRef.current?.(false);
+    }
   }, [project]);
 
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
@@ -92,31 +141,131 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
     );
   }, [sectorId, sectorsQuery.data]);
 
-  const invalidateProject = () => [
-    { method: "listProjects" as const, args: { workspaceId } },
-    { method: "getProject" as const, args: { workspaceId, projectId: saved.id } },
-    { method: "listProjectMembers" as const, args: { workspaceId, projectId: saved.id } },
-  ];
+  const syncProjectCache = (updated: Project) => {
+    queryClient.setQueryData(queryKey(client, "getProject", { workspaceId, projectId: updated.id }), updated);
+    queryClient.setQueriesData<Project[]>(
+      { queryKey: prefixKey(client, { method: "listProjects", args: { workspaceId } }) },
+      (list) => (Array.isArray(list) ? list.map((each) => (each.id === updated.id ? updated : each)) : list),
+    );
+  };
 
-  const updateMeta = useApiMutation("updateProject", { invalidates: invalidateProject });
-  const toggleArchive = useApiMutation("updateProject", { invalidates: invalidateProject });
+  const updateMeta = useApiMutation("updateProject", {
+    onSuccess: (updated) => {
+      // S2: update getProject cache synchronously before invalidations so ProjectShell drops
+      // private member queries immediately even if the background getProject refetch is slow.
+      syncProjectCache(updated);
+      if (updated.visibility !== "private") {
+        queryClient.removeQueries({
+          queryKey: prefixKey(client, {
+            method: "listProjectMembers",
+            args: { workspaceId, projectId: updated.id },
+          }),
+        });
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: prefixKey(client, {
+            method: "listProjectMembers",
+            args: { workspaceId, projectId: updated.id },
+          }),
+        });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "listProjects", args: { workspaceId } }),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: updated.id } }),
+      });
+      if (mountedRef.current) {
+        savedVisibilityRef.current = updated.visibility;
+        setSaved(updated);
+        setBaseline(updated);
+        setName(updated.name);
+        setDescription(updated.description ?? "");
+        setSectorId(updated.sectorId);
+        setColor(updated.color);
+        setVisibility(updated.visibility);
+        setDefaultView(updated.defaultView);
+        setLeavingPrivate(false);
+      }
+      if (updated.visibility === "private") onLeavingPrivateRef.current?.(false);
+      outcome.done(t("project.settings.saved"));
+    },
+    onError: () => {
+      if (mountedRef.current) setLeavingPrivate(false);
+      onLeavingPrivateRef.current?.(false);
+    },
+  });
+
+  const toggleArchive = useApiMutation("updateProject", {
+    onSuccess: (updated, args) => {
+      syncProjectCache(updated);
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "listProjects", args: { workspaceId } }),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "getProject", args: { workspaceId, projectId: updated.id } }),
+      });
+      if (mountedRef.current) setSaved(updated);
+      outcome.done(t(args.body.archived ? "project.settings.archivedDone" : "project.settings.restoredDone"));
+    },
+  });
+
+  // S4: live on the mutation definition so cleanup and navigation survive dialog unmount when
+  // `project.deleted` arrives over realtime before the 204 response resolves, and never stall
+  // behind a delayed `listProjects` refetch.
   const removeProject = useApiMutation("deleteProject", {
-    invalidates: () => [{ method: "listProjects" as const, args: { workspaceId } }],
+    onSuccess: (_result, { workspaceId: wsId, projectId }) => {
+      deletedRef.current = true;
+      queryClient.removeQueries({
+        queryKey: prefixKey(client, { method: "getProject", args: { workspaceId: wsId, projectId } }),
+      });
+      queryClient.removeQueries({
+        queryKey: prefixKey(client, {
+          method: "listProjectMembers",
+          args: { workspaceId: wsId, projectId },
+        }),
+      });
+      queryClient.removeQueries({
+        queryKey: prefixKey(client, {
+          method: "listProjectStatuses",
+          args: { workspaceId: wsId, projectId },
+        }),
+      });
+      queryClient.setQueriesData<Project[]>(
+        { queryKey: prefixKey(client, { method: "listProjects", args: { workspaceId: wsId } }) },
+        (list) => (Array.isArray(list) ? list.filter((each) => each.id !== projectId) : list),
+      );
+      void queryClient.invalidateQueries({
+        queryKey: prefixKey(client, { method: "listProjects", args: { workspaceId: wsId } }),
+      });
+      outcome.done(t("project.settings.deletedDone"));
+      if (mountedRef.current) onCloseRef.current();
+      const stillOnProject = router.state.matches.some((match) => {
+        const params = match.params as Record<string, unknown>;
+        return params.workspaceId === wsId && params.projectId === projectId;
+      });
+      if (stillOnProject) {
+        void router.navigate({
+          to: ROUTES.issues.path,
+          params: { workspaceId: wsId },
+          replace: true,
+        });
+      }
+    },
   });
 
   const busy = updateMeta.isPending || toggleArchive.isPending || removeProject.isPending;
   const trimmedName = name.trim();
-  const normalizedDescription = description.trim() === "" ? null : description.trim();
-  const savedDescription =
-    saved.description === null || saved.description.trim() === "" ? null : saved.description.trim();
+  const normalizedDescription = normalizeDescription(description);
+  const baselineDescription = normalizeDescription(baseline.description);
 
   const dirty =
-    trimmedName !== saved.name ||
-    normalizedDescription !== savedDescription ||
-    sectorId !== saved.sectorId ||
-    color !== saved.color ||
-    visibility !== saved.visibility ||
-    defaultView !== saved.defaultView;
+    trimmedName !== baseline.name ||
+    normalizedDescription !== baselineDescription ||
+    sectorId !== baseline.sectorId ||
+    color !== baseline.color ||
+    visibility !== baseline.visibility ||
+    defaultView !== baseline.defaultView;
 
   const canSave = trimmedName !== "" && dirty && !busy;
   const transitioningToPrivate = saved.visibility !== "private" && visibility === "private";
@@ -140,51 +289,37 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
     event.preventDefault();
     if (!canSave) return;
     const body: ProjectPatch = {};
-    if (trimmedName !== saved.name) body.name = trimmedName;
-    if (normalizedDescription !== savedDescription) body.description = normalizedDescription;
-    if (sectorId !== saved.sectorId) body.sectorId = sectorId;
-    if (color !== saved.color) body.color = color;
-    if (visibility !== saved.visibility) body.visibility = visibility;
-    if (defaultView !== saved.defaultView) body.defaultView = defaultView;
+    if (trimmedName !== baseline.name) body.name = trimmedName;
+    if (normalizedDescription !== baselineDescription) body.description = normalizedDescription;
+    if (sectorId !== baseline.sectorId) body.sectorId = sectorId;
+    if (color !== baseline.color) body.color = color;
+    if (visibility !== baseline.visibility) body.visibility = visibility;
+    if (defaultView !== baseline.defaultView) body.defaultView = defaultView;
 
-    updateMeta.mutate(
-      { workspaceId, projectId: saved.id, body },
-      {
-        onSuccess: (updated) => {
-          setSaved(updated);
-          outcome.done(t("project.settings.saved"));
-        },
-      },
-    );
+    if (saved.visibility === "private" && body.visibility !== undefined && body.visibility !== "private") {
+      setLeavingPrivate(true);
+      onLeavingPrivateRef.current?.(true);
+      void queryClient.cancelQueries({
+        queryKey: prefixKey(client, {
+          method: "listProjectMembers",
+          args: { workspaceId, projectId: saved.id },
+        }),
+      });
+    }
+
+    updateMeta.mutate({ workspaceId, projectId: saved.id, body });
   };
 
   const handleArchiveToggle = () => {
     if (busy) return;
     removeProject.reset();
-    toggleArchive.mutate(
-      { workspaceId, projectId: saved.id, body: { archived: !archived } },
-      {
-        onSuccess: (updated) => {
-          setSaved(updated);
-          outcome.done(t(archived ? "project.settings.restoredDone" : "project.settings.archivedDone"));
-        },
-      },
-    );
+    toggleArchive.mutate({ workspaceId, projectId: saved.id, body: { archived: !archived } });
   };
 
   const handleDelete = () => {
     if (busy) return;
     toggleArchive.reset();
-    removeProject.mutate(
-      { workspaceId, projectId: saved.id },
-      {
-        onSuccess: () => {
-          outcome.done(t("project.settings.deletedDone"));
-          onClose();
-          void go("issues", { workspaceId });
-        },
-      },
-    );
+    removeProject.mutate({ workspaceId, projectId: saved.id });
   };
 
   return (
@@ -193,6 +328,13 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
         size="lg"
         title={t("project.settings.title")}
         closeLabel={common("action.close")}
+        {...(returnFocus !== undefined && {
+          onCloseAutoFocus: (event: Event) => {
+            if (deletedRef.current) return;
+            event.preventDefault();
+            returnFocus();
+          },
+        })}
         footer={
           <Button variant="secondary" disabled={busy} onClick={onClose}>
             {common("action.close")}
@@ -322,7 +464,11 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
 
           {/* D6: member endpoints are mounted and called only when the saved project is private. */}
           {saved.visibility === "private" && (
-            <ProjectMembersSection workspaceId={workspaceId} projectId={saved.id} />
+            <ProjectMembersSection
+              workspaceId={workspaceId}
+              projectId={saved.id}
+              suspended={leavingPrivate}
+            />
           )}
 
           <section className="project-settings__section" aria-labelledby={lifecycleHeadingId}>
@@ -408,14 +554,22 @@ export function ProjectSettingsDialog({ workspaceId, project, onClose }: Project
   );
 }
 
-function ProjectMembersSection({ workspaceId, projectId }: { workspaceId: string; projectId: string }) {
+function ProjectMembersSection({
+  workspaceId,
+  projectId,
+  suspended,
+}: {
+  workspaceId: string;
+  projectId: string;
+  suspended: boolean;
+}) {
   const t = useMessages("work");
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const headingId = useId();
 
-  const membersQuery = useApiQuery("listProjectMembers", { workspaceId, projectId });
-  const peopleQuery = useApiQuery("listMembers", { workspaceId });
+  const membersQuery = useApiQuery("listProjectMembers", { workspaceId, projectId }, { enabled: !suspended });
+  const peopleQuery = useApiQuery("listMembers", { workspaceId }, { enabled: !suspended });
 
   const [selectedUserId, setSelectedUserId] = useState("");
   // D2: adding a member defaults to "editor".
@@ -459,12 +613,14 @@ function ProjectMembersSection({ workspaceId, projectId }: { workspaceId: string
     };
   };
 
-  const memberBusy = addMember.isPending || updateMember.isPending || removeMember.isPending;
-  const canAdd = candidates.some((person) => person.userId === selectedUserId) && !memberBusy;
+  // S1: never show or allow adding members until both listProjectMembers and listMembers succeed.
+  const readyToAdd = !suspended && membersQuery.isSuccess && peopleQuery.isSuccess;
+  const memberBusy = suspended || addMember.isPending || updateMember.isPending || removeMember.isPending;
+  const canAdd = readyToAdd && candidates.some((person) => person.userId === selectedUserId) && !memberBusy;
 
   const handleAdd = (event: FormEvent) => {
     event.preventDefault();
-    if (!canAdd) return;
+    if (!readyToAdd || !canAdd) return;
     setActionError(null);
     addMember.mutate(
       { workspaceId, projectId, body: { userId: selectedUserId, role: selectedRole } },
@@ -480,7 +636,7 @@ function ProjectMembersSection({ workspaceId, projectId }: { workspaceId: string
   };
 
   const handleRoleChange = (userId: string, role: ProjectMemberRole) => {
-    if (memberBusy) return;
+    if (memberBusy || !membersQuery.isSuccess) return;
     setActionError(null);
     updateMember.mutate(
       { workspaceId, projectId, userId, body: { role } },
@@ -492,7 +648,7 @@ function ProjectMembersSection({ workspaceId, projectId }: { workspaceId: string
   };
 
   const handleRemove = (userId: string) => {
-    if (memberBusy) return;
+    if (memberBusy || !membersQuery.isSuccess) return;
     setActionError(null);
     removeMember.mutate(
       { workspaceId, projectId, userId },
@@ -568,7 +724,7 @@ function ProjectMembersSection({ workspaceId, projectId }: { workspaceId: string
         </Callout>
       )}
 
-      {peopleQuery.data !== undefined &&
+      {readyToAdd &&
         (candidates.length === 0 ? (
           <p className="project-members__empty">{t("project.members.everyone")}</p>
         ) : (

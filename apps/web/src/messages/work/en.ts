@@ -1241,7 +1241,7 @@ export default {
   "project.settings.save": "Save changes",
   "project.settings.saved": "Project settings saved",
   "project.settings.privateNotice":
-    "Changing to private makes you the initial manager and removes other access. You can add members right after saving.",
+    "Changing to private makes you the initial manager and removes other members' access. Workspace admins and owners keep full management access, and you can add other members right after saving.",
   "project.settings.archiveTitle": "Archive project",
   "project.settings.archiveBody": "Archived projects leave the sidebar, while keeping their tasks intact.",
   "project.settings.archive": "Archive",

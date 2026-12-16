@@ -26,7 +26,9 @@ import {
   Suspense,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { z } from "zod";
@@ -417,11 +419,19 @@ export function DefaultProjectHeaderActions({
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
   const [dialog, setDialog] = useState<"settings" | "statuses" | null>(null);
-  // D6: never query project members on workspace/sector projects.
+  const [leavingPrivate, setLeavingPrivate] = useState(false);
+  const statusesTrigger = useRef<HTMLButtonElement>(null);
+  const settingsTrigger = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (project.visibility !== "private") setLeavingPrivate(false);
+  }, [project.visibility]);
+
+  // D6 & S2: never query project members on workspace/sector projects or while leaving private.
   const members = useApiQuery(
     "listProjectMembers",
     { workspaceId, projectId: project.id },
-    { enabled: project.visibility === "private" && !isAdmin },
+    { enabled: project.visibility === "private" && !isAdmin && !leavingPrivate },
   );
 
   // For private projects, non-admins see management actions only when their explicit role is manager.
@@ -429,6 +439,7 @@ export function DefaultProjectHeaderActions({
   // can also manage), so we show the buttons and surface 403 clearly inside the dialogs if denied.
   const canManage =
     isAdmin ||
+    leavingPrivate ||
     project.visibility !== "private" ||
     (members.data?.some((member) => member.userId === myId && member.role === "manager") ?? false);
 
@@ -437,6 +448,7 @@ export function DefaultProjectHeaderActions({
   return (
     <div className="project-head__actions">
       <Button
+        ref={statusesTrigger}
         variant="secondary"
         size="sm"
         icon={<Icon icon={SlidersHorizontal} size="sm" />}
@@ -445,6 +457,7 @@ export function DefaultProjectHeaderActions({
         {t("project.statuses.action")}
       </Button>
       <Button
+        ref={settingsTrigger}
         variant="secondary"
         size="sm"
         icon={<Icon icon={Settings} size="sm" />}
@@ -458,10 +471,20 @@ export function DefaultProjectHeaderActions({
           projectId={project.id}
           {...(project.statuses !== undefined && { initialStatuses: project.statuses })}
           onClose={() => setDialog(null)}
+          returnFocus={() => statusesTrigger.current?.focus()}
         />
       )}
       {dialog === "settings" && (
-        <ProjectSettingsDialog workspaceId={workspaceId} project={project} onClose={() => setDialog(null)} />
+        <ProjectSettingsDialog
+          workspaceId={workspaceId}
+          project={project}
+          onClose={() => {
+            setLeavingPrivate(false);
+            setDialog(null);
+          }}
+          onLeavingPrivateChange={setLeavingPrivate}
+          returnFocus={() => settingsTrigger.current?.focus()}
+        />
       )}
     </div>
   );

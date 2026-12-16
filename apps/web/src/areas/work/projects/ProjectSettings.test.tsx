@@ -1,9 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { type App, newServer, renderApp } from "../../../../test/app.tsx";
 
 const HOME = "/workspace/workspace_birchwood";
 const AT = "2026-11-14T10:00:00.000Z";
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 function withSectors(sectors: { id: string; name: string }[]) {
   const server = newServer();
@@ -172,11 +180,11 @@ describe("ProjectSettingsDialog", () => {
     // Before saving as private, no member calls are made.
     expect(server.calls.filter((call) => call.method === "listProjectMembers")).toHaveLength(0);
 
-    // Switch visibility to Private: shows D5/D6 notice before saving.
+    // Switch visibility to Private: shows D5/D6 notice before saving, including admin/owner access (S6).
     await pickOption(app, within(dialog).getByRole("combobox", { name: "Visibility" }), "Private");
     expect(
       within(dialog).getByText(
-        "Changing to private makes you the initial manager and removes other access. You can add members right after saving.",
+        "Changing to private makes you the initial manager and removes other members' access. Workspace admins and owners keep full management access, and you can add other members right after saving.",
       ),
     ).toBeDefined();
 
@@ -234,6 +242,196 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() => expect(server.calls.some((call) => call.method === "listProjectMembers")).toBe(true));
     expect(screen.queryByRole("button", { name: "Settings" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Statuses" }) === null).toBe(true);
+  });
+
+  test("gates the add-member form until listProjectMembers succeeds and hides it on 403 error (S1)", async () => {
+    const server = newServer();
+    const holdMembers = deferred();
+    const baseFetch = server.fetch.bind(server);
+    let gateNextMembers = true;
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        if (
+          parsed.pathname.endsWith("/projects/prj_roadmap/members") &&
+          (init?.method ?? "GET") === "GET" &&
+          gateNextMembers
+        ) {
+          gateNextMembers = false;
+          await holdMembers.promise;
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+
+    // While listProjectMembers is loading, Add member form must not render.
+    expect(within(dialog).queryByRole("form", { name: "Add member" }) === null).toBe(true);
+    holdMembers.resolve();
+
+    // Once both queries succeed, Add member appears and omits already-enrolled manager Ana.
+    const addForm = await within(dialog).findByRole("form", { name: "Add member" });
+    await openSelect(app, within(addForm).getByRole("combobox", { name: "Person" }));
+    expect(screen.queryByRole("option", { name: /Ana Beatriz Souza/ }) === null).toBe(true);
+    await app.user.keyboard("{Escape}");
+    app.unmount();
+
+    // When listProjectMembers fails with 403, show error state and never render Add member.
+    const serverErr = newServer();
+    serverErr.force("listProjectMembers", { kind: "error", status: 403, code: "forbidden" }, 4);
+    const appErr = await renderApp({
+      path: `${HOME}/projects/prj_roadmap`,
+      signedInAs: "usr_ana",
+      server: serverErr,
+    });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    await appErr.user.click(screen.getByRole("button", { name: "Settings" }));
+    const errDialog = await screen.findByRole("dialog", { name: "Project settings" });
+    expect(await within(errDialog).findByText("The project's members could not be loaded")).toBeDefined();
+    expect(within(errDialog).queryByRole("form", { name: "Add member" }) === null).toBe(true);
+  });
+
+  test("suspends member queries and actions while leaving private even when getProject is delayed, and re-enables on error (S2)", async () => {
+    const server = newServer();
+    server.work.projectMembers.push({
+      workspaceId: "workspace_birchwood",
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "manager",
+      createdAt: AT,
+    });
+
+    // Signed in as non-admin manager Iris so both ProjectShell and ProjectSettingsDialog observe members.
+    const app = await renderApp({ path: `${HOME}/projects/prj_roadmap`, signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Q4 roadmap" });
+    await app.user.click(await screen.findByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const membersList = await within(dialog).findByRole("list", { name: "Members" });
+    expect(within(membersList).getByText("Ana Beatriz Souza")).toBeDefined();
+
+    // First verify failure re-enables member actions.
+    server.force("updateProject", { kind: "error", status: 500, code: "internal" }, 1);
+    await pickOption(app, within(dialog).getByRole("combobox", { name: "Visibility" }), "Workspace");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+    expect(await within(dialog).findByText("The server ran into a problem. Try again.")).toBeDefined();
+    expect(
+      (within(membersList).getByRole("button", { name: "Remove Ana Beatriz Souza" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+
+    // Now leave private with PATCH and background getProject held: Remove disables and zero extra member calls fire.
+    const memberCallsBefore = server.calls.filter((call) => call.method === "listProjectMembers").length;
+    const patchGate = server.hold("updateProject");
+    const getGate = server.hold("getProject");
+    await app.user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(
+        (within(membersList).getByRole("button", { name: "Remove Ana Beatriz Souza" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true),
+    );
+    expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBe(
+      memberCallsBefore,
+    );
+
+    patchGate.release();
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("heading", { name: "Members" }) === null).toBe(true),
+    );
+    expect(dialog.isConnected).toBe(true);
+    expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBe(
+      memberCallsBefore,
+    );
+
+    getGate.release();
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("heading", { name: "Members" }) === null).toBe(true),
+    );
+    expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBe(
+      memberCallsBefore,
+    );
+  });
+
+  test("preserves unsaved metadata edits when background project.updated arrives (S3)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+
+    const nameInput = within(dialog).getByRole("textbox", { name: /Name/ }) as HTMLInputElement;
+    await app.user.clear(nameInput);
+    await app.user.type(nameInput, "Draft name in progress");
+    expect(nameInput.value).toBe("Draft name in progress");
+
+    const getCallsBefore = server.calls.filter((call) => call.method === "getProject").length;
+    await act(async () => {
+      const target = server.work.projects.find((p) => p.id === "prj_catalogue");
+      if (target !== undefined) target.updatedAt = "2026-11-15T12:00:00.000Z";
+      server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_catalogue" });
+    });
+
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "getProject").length).toBeGreaterThan(
+        getCallsBefore,
+      ),
+    );
+    expect(nameInput.value).toBe("Draft name in progress");
+    expect((within(dialog).getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
+  test("navigates to /issues on delete even when project.deleted unmounts the dialog before 204 and listProjects is delayed (S4)", async () => {
+    const server = newServer();
+    const holdDeleteResponse = deferred();
+    const holdListProjects = deferred();
+    let delayListProjects = false;
+    const baseFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const send = baseFetch(jar);
+      return async (url, init) => {
+        const parsed = new URL(url, "http://vanr.test");
+        const method = init?.method ?? "GET";
+        if (parsed.pathname.endsWith("/projects") && method === "GET" && delayListProjects) {
+          await holdListProjects.promise;
+        }
+        if (parsed.pathname.endsWith("/projects/prj_catalogue") && method === "DELETE") {
+          delayListProjects = true;
+          // Execute delete (emitting project.deleted -> getProject 404 -> unmounts dialog), then hold 204.
+          const response = await send(url, init);
+          await holdDeleteResponse.promise;
+          return response;
+        }
+        return send(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Project settings" });
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete project" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Delete permanently" }));
+
+    // Realtime project.deleted triggers 404 and unmounts the dialog before the 204 response resolves.
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+
+    // Resolve the 204 while listProjects refetch is still blocked: must still navigate to /issues immediately.
+    holdDeleteResponse.resolve();
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/issues`));
+
+    const sidebar = await screen.findByRole("complementary", { name: "Workspace sidebar" });
+    expect(within(sidebar).queryByRole("link", { name: /Spring catalogue/ }) === null).toBe(true);
+    holdListProjects.resolve();
   });
 });
 
@@ -339,5 +537,62 @@ describe("StatusManagerDialog", () => {
       expect(within(dialog).queryByRole("textbox", { name: "Name of In review" }) === null).toBe(true),
     );
     expect(server.work.issues.find((each) => each.number === 1)?.columnId).toBe("col_prj_catalogue_approval");
+  });
+
+  test("reverts the status name input when rename fails with 403 (S5)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    await app.user.click(screen.getByRole("button", { name: "Statuses" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manage statuses" });
+
+    server.force("updateProjectStatus", { kind: "error", status: 403, code: "forbidden" }, 1);
+    const todoInput = within(dialog).getByRole("textbox", { name: "Name of To do" }) as HTMLInputElement;
+    await app.user.clear(todoInput);
+    await app.user.type(todoInput, "Denied rename{Enter}");
+
+    expect(await within(dialog).findByText("You don't have permission to do that.")).toBeDefined();
+    await waitFor(() => expect(todoInput.value).toBe("To do"));
+  });
+});
+
+describe("dialog focus restoration (S7)", () => {
+  test("restores focus to opener buttons on Cancel and Escape for all three project dialogs", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
+
+    // NewProjectDialog via WorkColumn + button (Escape and Cancel).
+    const sidebar = await screen.findByRole("complementary", { name: "Workspace sidebar" });
+    const newProjectBtn = within(sidebar).getByRole("button", { name: "New project" });
+    await app.user.click(newProjectBtn);
+    await screen.findByRole("dialog", { name: "New project" });
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await waitFor(() => expect(document.activeElement).toBe(newProjectBtn));
+
+    await app.user.click(newProjectBtn);
+    const newDialog = await screen.findByRole("dialog", { name: "New project" });
+    await app.user.click(within(newDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await waitFor(() => expect(document.activeElement).toBe(newProjectBtn));
+
+    // StatusManagerDialog via ProjectShell Statuses button (Escape).
+    const statusesBtn = screen.getByRole("button", { name: "Statuses" });
+    await app.user.click(statusesBtn);
+    await screen.findByRole("dialog", { name: "Manage statuses" });
+    await app.user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await waitFor(() => expect(document.activeElement).toBe(statusesBtn));
+
+    // ProjectSettingsDialog via ProjectShell Settings button (Close).
+    const settingsBtn = screen.getByRole("button", { name: "Settings" });
+    await app.user.click(settingsBtn);
+    const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const closeButtons = within(settingsDialog).getAllByRole("button", { name: "Close" });
+    await app.user.click(closeButtons[closeButtons.length - 1] as HTMLElement);
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    await waitFor(() => expect(document.activeElement).toBe(settingsBtn));
   });
 });

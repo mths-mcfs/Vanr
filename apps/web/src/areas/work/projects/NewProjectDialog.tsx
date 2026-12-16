@@ -17,7 +17,7 @@ import {
   SelectItem,
   Textarea,
 } from "@vanr/ui";
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { useGo } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
@@ -78,6 +78,8 @@ export type NewProjectDialogProps = {
   initialSectorId?: string | null;
   onClose: () => void;
   onCreated?: (project: Project) => void;
+  /** Restores focus to the trigger button when closed without creating a project. */
+  returnFocus?: () => void;
 };
 
 export function NewProjectDialog({
@@ -85,6 +87,7 @@ export function NewProjectDialog({
   initialSectorId = null,
   onClose,
   onCreated,
+  returnFocus,
 }: NewProjectDialogProps) {
   const t = useMessages("work");
   const common = useMessages("common");
@@ -92,6 +95,7 @@ export function NewProjectDialog({
   const outcome = useOutcome();
   const go = useGo();
   const formId = useId();
+  const createdRef = useRef(false);
 
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   const activeSectors = useMemo(
@@ -155,6 +159,7 @@ export function NewProjectDialog({
       },
       {
         onSuccess: (created) => {
+          createdRef.current = true;
           outcome.done(t("project.created", { name: created.name }));
           onClose();
           if (onCreated !== undefined) onCreated(created);
@@ -170,6 +175,13 @@ export function NewProjectDialog({
         size="md"
         title={t("project.new.title")}
         closeLabel={common("action.close")}
+        {...(returnFocus !== undefined && {
+          onCloseAutoFocus: (event: Event) => {
+            if (createdRef.current) return;
+            event.preventDefault();
+            returnFocus();
+          },
+        })}
         footer={
           <>
             <Button variant="ghost" disabled={busy} onClick={onClose}>
