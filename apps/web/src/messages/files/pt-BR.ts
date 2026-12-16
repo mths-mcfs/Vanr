@@ -431,6 +431,11 @@ export default {
   "row.delete": "Excluir linha",
   "row.deleteTitle": "Excluir esta linha?",
   "row.deleteBody": "Ela some para todos, junto com o texto da página.",
+  "row.unsavedTitle": "Salvar as alterações?",
+  "row.unsavedBody": "Há alterações não salvas nesta linha. Salve antes de sair ou descarte o rascunho.",
+  "row.unsavedSave": "Salvar e continuar",
+  "row.unsavedDiscard": "Descartar alterações",
+  "row.unsavedKeep": "Continuar editando",
 
   "board.needsGroup": "Um quadro precisa de um grupo. Escolha um em Agrupar.",
   "board.none": "Sem {prop}",

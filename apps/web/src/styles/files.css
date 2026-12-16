@@ -712,7 +712,16 @@
   .bases__drawer {
     gap: 0;
     width: min(26rem, calc(100vw - 2 * var(--vr-space-3)));
-    padding: var(--vr-space-4) var(--vr-space-4) var(--vr-space-6);
+    padding: 0;
+  }
+
+  .bases__drawer > .vr-drawer__scroll {
+    padding: 0 var(--vr-space-4) var(--vr-space-6);
+    border-radius: inherit;
+  }
+
+  .bases__panel > .vr-drawer__scroll {
+    padding-bottom: 0;
   }
 
   .bases__drawer .vr-group-label:first-of-type {
@@ -730,26 +739,40 @@
   }
 
   .bases__drawer-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex: 0 0 auto;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--vr-space-3);
+    gap: var(--vr-space-2) var(--vr-space-3);
+    margin-inline: calc(var(--vr-space-4) * -1);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-bottom: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-overlay);
   }
 
   .bases__drawer-title {
+    min-width: 0;
     margin: 0;
     font-size: var(--vr-text-lg);
     line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
+    overflow-wrap: anywhere;
   }
 
   .bases__drawer-link {
     display: inline-flex;
     align-items: center;
     gap: var(--vr-space-2);
+    min-width: 0;
+    max-width: 100%;
     color: var(--vr-fg-muted);
     font-size: var(--vr-text-md);
     text-decoration: none;
+    overflow-wrap: anywhere;
   }
 
   .bases__drawer-link:hover {
@@ -1464,6 +1487,7 @@
   }
 
   .bases__drawer .bases__row {
+    flex: 1 0 auto;
     margin-top: var(--vr-space-4);
   }
 
@@ -1544,6 +1568,10 @@
     text-align: end;
   }
 
+  .bases__row-alert {
+    margin-top: var(--vr-space-3);
+  }
+
   .bases__row-foot {
     display: flex;
     flex-wrap: wrap;
@@ -1551,6 +1579,38 @@
     justify-content: space-between;
     gap: var(--vr-space-2);
     margin: var(--vr-space-3) 4px 0;
+  }
+
+  .bases__panel .bases__row-foot {
+    padding-bottom: var(--vr-space-4);
+  }
+
+  .bases__panel .bases__row-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-2);
+    margin: auto calc(var(--vr-space-4) * -1) 0;
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-top: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-overlay);
+  }
+
+  .bases__panel .bases__row-actions .vr-button {
+    max-width: 100%;
+    height: auto;
+    padding-block: var(--vr-space-2);
+    white-space: normal;
+    text-align: center;
+  }
+
+  .bases__panel .bases__row-actions .vr-button__label {
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 
   /* Local cross-Base BI analytics drawer/panel. */

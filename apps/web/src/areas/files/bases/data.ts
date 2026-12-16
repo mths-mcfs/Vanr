@@ -138,6 +138,8 @@ type Saves = {
    * it wait. A later move among the cards of that column was made on it, and takes it along.
    */
   refused: Map<string, Record<string, unknown>>;
+  /** Confirmed local version intervals per row so pinned drafts advance across this client's own saves. */
+  transitions: Map<string, VersionRange[]>;
 };
 const savesByClient = new WeakMap<object, Saves>();
 /** Kept per client, so another sign-in (a new client) starts with nothing. */
@@ -151,6 +153,7 @@ function savesOf(client: object): Saves {
       open: { rows: new Map(), tables: new Map() },
       confirmed: new Map(),
       refused: new Map(),
+      transitions: new Map(),
     };
     savesByClient.set(client, saves);
   }
@@ -172,6 +175,53 @@ function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   return left;
 }
 
+type VersionRange = { from: number; to: number };
+const MAX_RANGES = 64;
+
+function recordTransition(transitions: Map<string, VersionRange[]>, key: string, from: number, to: number) {
+  if (to <= from) return;
+  const ranges = transitions.get(key) ?? [];
+  const merged: VersionRange[] = [];
+  let nextFrom = from;
+  let nextTo = to;
+  let inserted = false;
+  for (const range of ranges) {
+    if (range.to < nextFrom) {
+      merged.push(range);
+    } else if (nextTo < range.from) {
+      if (!inserted) {
+        merged.push({ from: nextFrom, to: nextTo });
+        inserted = true;
+      }
+      merged.push(range);
+    } else {
+      nextFrom = Math.min(nextFrom, range.from);
+      nextTo = Math.max(nextTo, range.to);
+    }
+  }
+  if (!inserted) merged.push({ from: nextFrom, to: nextTo });
+  if (merged.length > MAX_RANGES) merged.splice(0, merged.length - MAX_RANGES);
+  transitions.set(key, merged);
+}
+
+function resolveLocalChain(ranges: VersionRange[] | undefined, originVersion: number): number {
+  if (ranges === undefined) return originVersion;
+  for (const range of ranges) {
+    if (originVersion >= range.from && originVersion <= range.to) return range.to;
+  }
+  return originVersion;
+}
+
+/** Explicit outcome of saving a row so callers can keep unsaved drafts and abort navigation on failure. */
+export type SaveRowResult = { ok: true; row: BaseRow } | { ok: false; error: unknown; cancelled?: boolean };
+
+export type SaveRowOptions = {
+  /** Immutable draft origin version; advances only across this client's confirmed transition chain. */
+  pinOrigin?: number;
+  /** Checked in the serialized queue right before sending; returning false cancels without calling the API. */
+  shouldSend?: () => boolean;
+};
+
 /**
  * Saves a row: shown at once, replaced by the server's answer; a conflict or failure undoes it and says why.
  * A card moved on a board (`move`) shows at its `position` until the server says where it is. While
@@ -188,8 +238,14 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   const t = useMessages("files");
   const describe = useErrorMessage("files");
   return useCallback(
-    (row: BaseRow, patch: BaseRowBody, move?: { position: string | undefined }): Promise<BaseRow | null> => {
-      const { pending, moves, newest, open, confirmed, refused } = savesOf(client);
+    (
+      row: BaseRow,
+      patch: BaseRowBody,
+      move?: { position: string | undefined },
+      options?: SaveRowOptions,
+    ): Promise<SaveRowResult> => {
+      const { pending, moves, newest, open, confirmed, refused, transitions } = savesOf(client);
+      const rowKey = `${workspaceId}:${baseId}:${row.id}`;
       const rowsKey = prefixKey(client, {
         method: "createBaseTableQuery",
         args: { workspaceId, tableId: row.tableId },
@@ -232,7 +288,11 @@ export function useSaveRow(workspaceId: string, baseId: string) {
         if (tally(open.tables, row.tableId, -1) === 0) void queries.invalidateQueries({ queryKey: rowsKey });
       };
       const moved = patch.afterId != null || patch.beforeId != null;
-      const send = async (): Promise<BaseRow | null> => {
+      const send = async (): Promise<SaveRowResult> => {
+        if (options?.shouldSend?.() === false) {
+          settle();
+          return { ok: false, error: null, cancelled: true };
+        }
         const current = latest();
         // Only what the card showed when it was moved (the row the board gave): a column the server has
         // since changed, or an edit that isn't a move, stays out.
@@ -245,21 +305,26 @@ export function useSaveRow(workspaceId: string, baseId: string) {
             ? patch
             : { ...patch, props: { ...Object.fromEntries(carried), ...patch.props } };
         try {
+          const parentVersion =
+            options?.pinOrigin !== undefined
+              ? resolveLocalChain(transitions.get(rowKey), options.pinOrigin)
+              : current.version;
           const saved = await client.api.updateBaseRow({
             workspaceId,
             baseId,
             rowId: row.id,
-            body: { ...body, parentVersion: current.version },
+            body: { ...body, parentVersion },
           });
           newest.set(row.id, saved);
           confirmed.set(row.id, fresher(saved, confirmed.get(row.id)));
-          return saved;
+          recordTransition(transitions, rowKey, parentVersion, saved.version);
+          return { ok: true, row: saved };
         } catch (error) {
           newest.delete(row.id);
           if (move !== undefined && body.props !== undefined && (open.rows.get(row.id) ?? 0) > 1)
             refused.set(row.id, { ...refused.get(row.id), ...body.props });
           toast.push({ tone: "danger", title: t("base.saveFailed"), description: describe(error) });
-          return null;
+          return { ok: false, error };
         } finally {
           settle();
         }

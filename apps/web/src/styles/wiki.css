@@ -680,6 +680,62 @@
     background-color: var(--vr-bg-overlay);
   }
 
+  /* Promotion keeps its footer outside the scroll area so long actions stay reachable at 320x568. */
+  .wiki-about[data-view="promotion"] {
+    padding: 0;
+    overflow-y: hidden;
+  }
+
+  .wiki-about[data-view="promotion"] > .wiki-about__head {
+    position: static;
+    flex: 0 0 auto;
+    margin-inline: 0;
+  }
+
+  .wiki-about[data-view="promotion"] > .wiki-about__body {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    padding-top: 0;
+  }
+
+  .wiki-about[data-view="promotion"] .wiki-promotion {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .wiki-about[data-view="promotion"] .wiki-promotion__body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: var(--vr-space-2) var(--vr-space-4) var(--vr-space-4);
+    overflow-y: auto;
+  }
+
+  .wiki-about[data-view="promotion"] .wiki-about__foot {
+    position: static;
+    bottom: auto;
+    flex: 0 0 auto;
+    margin: 0;
+    border-top: var(--vr-border) solid var(--vr-line);
+  }
+
+  .wiki-about[data-view="promotion"] .wiki-about__foot .vr-button {
+    max-width: 100%;
+    height: auto;
+    padding-block: var(--vr-space-2);
+    white-space: normal;
+    text-align: center;
+  }
+
+  .wiki-about[data-view="promotion"] .wiki-about__foot .vr-button__label {
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
   .wiki-about__missing {
     padding: 0;
     border: 0;
