@@ -821,23 +821,21 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
   mkdirSync(cwd, { recursive: true });
   const sb = stubSandbox();
   try {
-    const result = await runAcpTurn({
-      cmd: fake.cmd,
-      argv: fake.argv,
+    const baseTurn = {
       cwd,
       prompt: "test permissions",
       mcp: {
         command: testMcpCommand(),
         token: opened.token,
         socketPath: bridge.path,
-        allowedTools: ["remember"],
+        allowedTools: ["remember", "recall"],
       },
       box: baseBox(cwd),
-      sandbox: sb.sandbox,
       policy: basePolicy(),
       timeoutMs: 10_000,
       io: { signal: new AbortController().signal, emit: () => {} },
-    });
+    };
+    const result = await runAcpTurn({ ...baseTurn, cmd: fake.cmd, argv: fake.argv, sandbox: sb.sandbox });
     expect(result.text).toBe("Checked permissions.");
     expect(conflictCalls).toBe(0);
     expect(sb.releasedCount).toBe(1);
@@ -873,6 +871,25 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
       ?.reply as { error?: { code: number } };
     expect(fsReply?.error?.code).toBe(-32601);
     expect(termReply?.error?.code).toBe(-32601);
+
+    // S1 R2: cross-field _meta swaps reject even when both tools are allowed; matching update approves.
+    const tc = { toolCallId: "tc-m" };
+    const metaCases: Array<[Record<string, unknown>, number]> = [
+      [{ toolName: "remember" }, 1],
+      [{ mcpServer: "agent", tool: "recall" }, 0],
+      [{ mcp: { server: "agent", tool: "recall" } }, 0],
+    ];
+    for (const [updMeta, expected] of metaCases) {
+      const before = conflictCalls;
+      const mcpGate = {
+        announce: { ...tc, kind: "other", _meta },
+        updates: [{ ...tc, _meta: updMeta }],
+        toolCall: tc,
+      };
+      const f = createFakeAcp({ mcpToolCall: { name: "remember", arguments: {} }, mcpGate, chunks: ["M"] });
+      await runAcpTurn({ ...baseTurn, cmd: f.cmd, argv: f.argv, sandbox: stubSandbox().sandbox });
+      expect(conflictCalls - before).toBe(expected);
+    }
   } finally {
     opened.close();
   }

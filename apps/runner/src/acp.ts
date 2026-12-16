@@ -325,6 +325,32 @@ export function isAllowedAcpToolCall(
   return resolveAllowedAcpTool(toolCall, opts).tool !== null;
 }
 
+function inspectAcpMeta(meta: Record<string, unknown>, srv: string, under: boolean) {
+  const mcp = isPlainObject(meta.mcp) ? meta.mcp : null;
+  const claude = isPlainObject(meta.claudeCode) ? meta.claudeCode : null;
+  let bad = (meta.mcp != null && !mcp) || (meta.claudeCode != null && !claude);
+  let hasServer = false;
+  const srvs = [meta.mcpServer, meta.serverName, meta.mcp_server, meta.server, mcp?.server, mcp?.serverName];
+  for (const v of srvs) {
+    if (v == null) continue;
+    if (nonEmptyString(v) === srv) hasServer = true;
+    else bad = true;
+  }
+  const tools = new Set<string>();
+  const add = (raw: unknown, fn: typeof normalizeMetaTool) => {
+    if (raw == null) return false;
+    const s = nonEmptyString(raw);
+    const res = s ? fn(s, srv, under) : null;
+    if (res) tools.add(res);
+    else bad = true;
+    return res !== null;
+  };
+  for (const v of [meta.toolName, meta.tool, meta.name, mcp?.tool, mcp?.toolName]) add(v, normalizeMetaTool);
+  const hasClaude = add(claude?.toolName, extractServerTool);
+  const tool = tools.size === 1 ? ([...tools][0] ?? null) : null;
+  return { bad: bad || tools.size > 1, hasServer, hasClaude, tool };
+}
+
 function resolveAllowedAcpTool(
   toolCall: unknown,
   opts: { serverName?: string; allowedTools?: ReadonlySet<string> } = {},
@@ -351,42 +377,36 @@ function resolveAllowedAcpTool(
   }
 
   const meta = isPlainObject(toolCall._meta) ? toolCall._meta : null;
+  let metaTool: string | null = null;
   if (meta) {
-    const metaMcp = isPlainObject(meta.mcp) ? meta.mcp : null;
-    const metaServer =
-      nonEmptyString(meta.mcpServer) ??
-      nonEmptyString(meta.serverName) ??
-      nonEmptyString(meta.mcp_server) ??
-      (metaMcp ? (nonEmptyString(metaMcp.server) ?? nonEmptyString(metaMcp.serverName)) : null);
-    if (metaServer !== null) {
-      if (metaServer !== serverName) return { tool: null, bad: true };
-      const metaTool =
-        nonEmptyString(meta.toolName) ??
-        nonEmptyString(meta.tool) ??
-        nonEmptyString(meta.name) ??
-        (metaMcp ? (nonEmptyString(metaMcp.tool) ?? nonEmptyString(metaMcp.toolName)) : null);
-      if (metaTool !== null) {
-        const normalized = normalizeMetaTool(metaTool, serverName, allowUnderscorePrefix);
-        const explicit = nonEmptyString(toolCall.name);
-        if (explicit && normalizeMetaTool(explicit, serverName, allowUnderscorePrefix) !== normalized)
+    const m = inspectAcpMeta(meta, serverName, allowUnderscorePrefix);
+    if (m.bad) return ok(null);
+    const explicit = nonEmptyString(toolCall.name);
+    if (m.hasServer) {
+      if (m.tool !== null) {
+        if (explicit && normalizeMetaTool(explicit, serverName, allowUnderscorePrefix) !== m.tool)
           return ok(null);
-        return ok(normalized);
+        return ok(m.tool);
       }
-      const explicit = nonEmptyString(toolCall.name);
       if (explicit) return ok(normalizeMetaTool(explicit, serverName, allowUnderscorePrefix));
       if (!titleStr) return { tool: null };
       const normalized = normalizeMetaTool(titleStr, serverName, allowUnderscorePrefix);
       return normalized && toolPermitted(normalized, allowedTools) ? { tool: normalized } : { tool: null };
     }
-
-    const claudeMeta = isPlainObject(meta.claudeCode) ? meta.claudeCode : null;
-    const adapterTool = claudeMeta ? nonEmptyString(claudeMeta.toolName) : null;
-    if (adapterTool !== null) return ok(extractServerTool(adapterTool, serverName, allowUnderscorePrefix));
+    if (m.hasClaude) {
+      if (explicit && extractServerTool(explicit, serverName, allowUnderscorePrefix) !== m.tool)
+        return ok(null);
+      return ok(m.tool);
+    }
+    metaTool = m.tool;
   }
 
   const explicitName = nonEmptyString(toolCall.name);
-  if (explicitName !== null) return ok(extractServerTool(explicitName, serverName, allowUnderscorePrefix));
-  return titleExt !== null ? ok(titleExt) : { tool: null };
+  if (explicitName !== null) {
+    const ext = extractServerTool(explicitName, serverName, allowUnderscorePrefix);
+    return metaTool && ext !== metaTool ? ok(null) : ok(ext);
+  }
+  return titleExt !== null ? (metaTool && titleExt !== metaTool ? ok(null) : ok(titleExt)) : { tool: null };
 }
 
 function mergeTrackedToolCall(
@@ -402,6 +422,13 @@ function mergeTrackedToolCall(
   if (raw._meta != null) {
     if (!isPlainObject(raw._meta)) conflict = true;
     else {
+      const srv = opts.serverName ?? MCP_SERVER_NAME;
+      const inc = inspectAcpMeta(raw._meta, srv, opts.allowedTools !== undefined);
+      const badTool =
+        inc.tool !== null &&
+        (!toolPermitted(inc.tool, opts.allowedTools) ||
+          (prev?.confirmedTool && inc.tool !== prev.confirmedTool));
+      if (inc.bad || badTool) conflict = true;
       const pMcp = meta && isPlainObject(meta.mcp) ? meta.mcp : null;
       const nMcp = isPlainObject(raw._meta.mcp) ? raw._meta.mcp : null;
       meta = { ...meta, ...raw._meta, ...(pMcp && nMcp ? { mcp: { ...pMcp, ...nMcp } } : {}) };
