@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import type { WikiCheckFinding, WikiCheckReport, WikiDocKind, WikiPolicySpec } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { type Embedder, embedderStorageKey } from "@vanr/engine/embeddings";
-import { utilityModel } from "@vanr/engine/models/catalog";
+import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
 import {
@@ -131,7 +131,7 @@ async function askPair(
   const text = (p: PageRow) => stripPageTags(p.body.slice(0, PAIR_CHARS));
   const title = (p: PageRow) => p.title.replace(/[<>"]/g, "");
   const prompt = `<page title="${title(a)}">\n${text(a)}\n</page>\n\n<page title="${title(b)}">\n${text(b)}\n</page>`;
-  const modelId = utilityModel(model.provider.kind, CHECK_MODEL);
+  const modelId = utilityModelFor(model.provider, CHECK_MODEL);
   try {
     // Each pair reserves on the workspace's month budget before it is asked.
     const out = await onWorkspaceBudget(

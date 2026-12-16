@@ -30,7 +30,7 @@ import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
 import { type GateCall, gate } from "@vanr/engine/effects";
-import { DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, utilityModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
 import type { PropDef } from "@vanr/engine/props";
@@ -486,23 +486,33 @@ async function liveSector(deps: AppDeps, workspaceId: string, sectorId: string):
  * The provider that answers the sector: the credential its profile names (null once revoked or gone), else the
  * workspace's (its primary credential, the platform key or the test model). Null: nothing answers.
  */
-async function providerKindOf(deps: AppDeps, sector: SectorRow): Promise<ModelProvider["kind"] | null> {
+async function sectorProviderInfo(
+  deps: AppDeps,
+  sector: SectorRow,
+): Promise<{ kind: ModelProvider["kind"]; defaultModel: (fallback: string) => string } | null> {
   const credentialId = sector.executionProfile.credentialId ?? null;
   if (credentialId) {
     const [cred] = await deps.db
-      .select({ provider: credentials.provider, revokedAt: credentials.revokedAt })
+      .select({ provider: credentials.provider, extra: credentials.extra, revokedAt: credentials.revokedAt })
       .from(credentials)
       .where(and(eq(credentials.workspaceId, sector.workspaceId), eq(credentials.id, credentialId)));
-    return cred && !cred.revokedAt ? cred.provider : null;
+    if (!cred || cred.revokedAt) return null;
+    if (cred.provider === "custom") {
+      const first = cred.extra.customModels?.[0]?.id;
+      return { kind: "custom", defaultModel: (fallback) => first ?? fallback };
+    }
+    const kind = cred.provider;
+    return { kind, defaultModel: (fallback) => utilityModel(kind, fallback) };
   }
   const provider = await deps.runtime.providerForWorkspace(sector.workspaceId);
-  return "error" in provider ? null : provider.kind;
+  if ("error" in provider) return null;
+  return { kind: provider.kind, defaultModel: (fallback) => utilityModelFor(provider, fallback) };
 }
 
 /**
  * The model a sector's call runs on: the step's, else the sector profile's, each as written. With neither, the
  * product's `fallback` (a Claude model) on the provider that answers the sector: its own fast model when that
- * provider isn't Anthropic, so an OpenAI or Google workspace never gets a Claude name it can't run.
+ * provider isn't Anthropic, so an OpenAI, Google, or custom workspace never gets a Claude name it can't run.
  */
 export async function sectorModel(
   deps: AppDeps,
@@ -510,10 +520,10 @@ export async function sectorModel(
   stepModel: string | null | undefined,
   fallback: string,
 ): Promise<{ model: string; providerKind: ModelProvider["kind"] | null }> {
-  const providerKind = await providerKindOf(deps, sector);
+  const info = await sectorProviderInfo(deps, sector);
   const chosen = stepModel ?? sector.executionProfile.model;
-  if (chosen) return { model: chosen, providerKind };
-  return { model: providerKind ? utilityModel(providerKind, fallback) : fallback, providerKind };
+  if (chosen) return { model: chosen, providerKind: info?.kind ?? null };
+  return { model: info ? info.defaultModel(fallback) : fallback, providerKind: info?.kind ?? null };
 }
 
 /** One model call of a step, paid by its sector, on the sector's credential: no agent, `runs.agent_id` stays null. */

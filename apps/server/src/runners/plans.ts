@@ -10,7 +10,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";
 import { forbidden, HttpError } from "../http";
-import { modelProviderOf } from "../models";
+import { answeringTarget } from "../models";
 import { talkBlock } from "../runtime/route";
 import type { RunnerRow } from "./runners";
 
@@ -135,20 +135,38 @@ export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: stri
       ),
     );
   // The test model runs any model: the saved one's provider fills the list. With no key at all, nothing runs.
-  const testModel = await deps.testModelFor(agent.workspaceId);
-  const provider = testModel({ credentialId: agent.credentialId, harnessKind: "model" })
-    ? (findModel(agent.model)?.provider ?? "anthropic")
-    : await modelProviderOf(deps, agent);
+  const target = await answeringTarget(deps, agent);
+  let defaultModel = "";
+  let modelOptions: HarnessOption["models"] = [];
+  if (target.kind === "custom") {
+    defaultModel = target.models[0]?.id ?? "";
+    modelOptions = target.models.map((m, idx) => ({
+      value: m.id,
+      label: m.label?.trim() || m.id,
+      ...(idx === 0 ? { recommended: true } : {}),
+    }));
+  } else if (target.kind === "native") {
+    defaultModel = utilityModel(target.provider, DEFAULT_MODEL);
+    modelOptions = MODELS.filter((m) => m.provider === target.provider).map((m) => ({
+      value: m.id,
+      label: m.label,
+      ...(m.recommended ? { recommended: true } : {}),
+    }));
+  } else if (target.kind === "any") {
+    const provider = findModel(agent.model)?.provider ?? "anthropic";
+    defaultModel = utilityModel(provider, DEFAULT_MODEL);
+    modelOptions = MODELS.filter((m) => m.provider === provider).map((m) => ({
+      value: m.id,
+      label: m.label,
+      ...(m.recommended ? { recommended: true } : {}),
+    }));
+  }
   const model: HarnessOption = {
     kind: "model",
     available: true,
     reason: null,
-    defaultModel: provider ? utilityModel(provider, DEFAULT_MODEL) : "",
-    models: MODELS.filter((m) => m.provider === provider).map((m) => ({
-      value: m.id,
-      label: m.label,
-      ...(m.recommended ? { recommended: true } : {}),
-    })),
+    defaultModel,
+    models: modelOptions,
   };
   return {
     harness: agent.harnessKind,

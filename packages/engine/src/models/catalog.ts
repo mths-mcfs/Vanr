@@ -4,11 +4,13 @@ import { costUsd } from "../usage";
 import { PRICES } from "./prices";
 import type { ModelProvider, Usage } from "./types";
 
+export type NativeCredentialProvider = Exclude<CredentialProvider, "custom">;
+
 export interface CatalogModel {
   id: string;
   label: string;
   /** The credential that runs it. */
-  provider: CredentialProvider;
+  provider: NativeCredentialProvider;
   /** Maximum input + output context window in tokens. */
   contextWindow: number;
   recommended?: boolean;
@@ -78,8 +80,8 @@ export const MODELS: readonly CatalogModel[] = [
 
 export const DEFAULT_MODEL = "claude-haiku-5-5";
 
-/** Each other provider's fast model, for the product's own calls (triage, recap, checks, drafts). */
-const UTILITY_MODELS: Readonly<Record<Exclude<CredentialProvider, "anthropic">, string>> = {
+/** Each other native provider's fast model, for the product's own calls (triage, recap, checks, drafts). */
+const UTILITY_MODELS: Readonly<Record<Exclude<NativeCredentialProvider, "anthropic">, string>> = {
   openai: "gpt-6-luna",
   google: "gemini-3.8-flash",
   openrouter: "openai/gpt-6-luna",
@@ -91,9 +93,15 @@ const UTILITY_MODELS: Readonly<Record<Exclude<CredentialProvider, "anthropic">, 
   muse: "muse-ember-1.0",
 };
 
-/** The model of a product call written for `claudeModel`, on the provider that answers the workspace. */
-export function utilityModel(kind: ModelProvider["kind"], claudeModel: string): string {
+/** The model of a product call written for `claudeModel`, on a native provider that answers the workspace. */
+export function utilityModel(kind: Exclude<ModelProvider["kind"], "custom">, claudeModel: string): string {
   return kind === "anthropic" || kind === "fake" ? claudeModel : UTILITY_MODELS[kind];
+}
+
+/** The utility model for any resolved provider, deferring to credential-scoped resolvers (custom providers). */
+export function utilityModelFor(provider: ModelProvider, claudeModel: string): string {
+  if (provider.utilityModel) return provider.utilityModel(claudeModel);
+  return provider.kind === "custom" ? claudeModel : utilityModel(provider.kind, claudeModel);
 }
 
 /**

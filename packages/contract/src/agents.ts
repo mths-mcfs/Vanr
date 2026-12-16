@@ -137,7 +137,8 @@ export type CredentialProvider =
   | "mistral"
   | "kimi"
   | "inception"
-  | "muse";
+  | "muse"
+  | "custom";
 export const CREDENTIAL_PROVIDERS = [
   "anthropic",
   "openai",
@@ -149,7 +150,17 @@ export const CREDENTIAL_PROVIDERS = [
   "kimi",
   "inception",
   "muse",
+  "custom",
 ] as const satisfies readonly CredentialProvider[];
+
+/** One model declared on a custom OpenAI-compatible credential. */
+export interface CustomModelSpec {
+  id: string;
+  contextWindow?: number;
+  inputPricePerMillion?: number;
+  label?: string;
+  outputPricePerMillion?: number;
+}
 
 export interface Model {
   id: string;
@@ -182,7 +193,9 @@ export interface Team {
 
 export interface Credential {
   id: string;
+  baseUrl?: string | null;
   createdAt: string;
+  customModels?: CustomModelSpec[];
   keyPreview: string;
   label: string;
   provider: CredentialProvider;

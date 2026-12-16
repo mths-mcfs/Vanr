@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fakeEmbedder, voyageEmbedder } from "./embeddings";
 import { MODELS } from "./models/catalog";
-import { PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
+import { customPriceBook, PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
 import type { Usage } from "./models/types";
 import {
   type BudgetScope,
@@ -323,6 +323,51 @@ describe("estimate before the call", () => {
     });
     expect((await ledger.reserve({ workspaceId: "o", scopes: [finance], estimateUsd: 0.5, at })).ok).toBe(
       true,
+    );
+  });
+});
+
+describe("customPriceBook and per-call priceBook override", () => {
+  test("prices $0 custom models cleanly with <id>@custom and overrides global PRICES even on colliding IDs", () => {
+    const freeBook = customPriceBook([{ id: "llama3.2" }]);
+    expect(freeBook.at("llama3.2", at)).toEqual({
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      version: "llama3.2@custom",
+    });
+    expect(estimateUsd(freeBook, { model: "llama3.2", promptBytes: 10_000, maxTokens: 4_000, at })).toBe(0);
+    const freeLines = usageLines(PRICES, {
+      workspaceId: "o",
+      agentId: "a",
+      userId: "u",
+      runId: "r",
+      source: "chat",
+      model: "llama3.2",
+      usage: usage(1_000, 500),
+      priceBook: freeBook,
+      at,
+    });
+    expect(freeLines).toHaveLength(1);
+    expect(freeLines[0]?.costUsd).toBe(0);
+    expect(freeLines[0]?.priceVersion).toBe("llama3.2@custom");
+
+    const credABook = customPriceBook([
+      { id: "gpt-6-luna", inputPricePerMillion: 1, outputPricePerMillion: 2 },
+    ]);
+    const credBBook = customPriceBook([
+      { id: "gpt-6-luna", inputPricePerMillion: 5, outputPricePerMillion: 10 },
+    ]);
+    const tokens = usage(1_000_000, 1_000_000);
+    expect(costUsd(PRICES, { model: "gpt-6-luna", usage: tokens, priceBook: credABook, at })).toBeCloseTo(
+      3,
+      10,
+    );
+    expect(costUsd(PRICES, { model: "gpt-6-luna", usage: tokens, priceBook: credBBook, at })).toBeCloseTo(
+      15,
+      10,
     );
   });
 });

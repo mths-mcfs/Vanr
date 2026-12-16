@@ -38,10 +38,11 @@ export async function onWorkspaceBudget<T>(
 ): Promise<T> {
   if (call.test) return (await run()).value;
   const at = deps.now();
+  const priceBook = call.provider.priceBook ?? PRICES;
   const held = await deps.ledger.reserve({
     workspaceId: call.workspaceId,
     scopes: [await workspaceBudgetScope(deps.db, call.workspaceId)],
-    estimateUsd: estimateUsd(PRICES, {
+    estimateUsd: estimateUsd(priceBook, {
       model: call.model,
       promptBytes: call.promptBytes,
       maxTokens: call.maxTokens,
@@ -65,6 +66,7 @@ export async function onWorkspaceBudget<T>(
     model: call.model,
     usage: done.usage,
     keySource: call.provider.keySource,
+    priceBook: call.provider.priceBook,
     at: deps.now(),
   });
   if ("err" in done) throw done.err;

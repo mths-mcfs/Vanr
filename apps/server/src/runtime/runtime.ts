@@ -18,9 +18,16 @@ import { schema } from "@vanr/engine/db";
 import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { untrustedSources } from "@vanr/engine/memory";
-import { ADVISOR_MAX_TOKENS, advisorPairOk, DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
+import {
+  ADVISOR_MAX_TOKENS,
+  advisorPairOk,
+  contextWindowOf,
+  DEFAULT_MODEL,
+  utilityModelFor,
+} from "@vanr/engine/models/catalog";
 import { COMPUTER_HALTED, COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
 import { PRICES } from "@vanr/engine/models/prices";
+import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import {
   type AdvisorSpec,
   addUsage,
@@ -40,6 +47,7 @@ import { parseMentions } from "@vanr/engine/text";
 import {
   type BudgetScope,
   estimateUsd,
+  type PriceBook,
   type Reservation,
   type UsageSource,
   utf8Bytes,
@@ -217,6 +225,40 @@ type Answer = { answer: string; actorUserId: string } | null;
 const ACTIVE_STATUSES = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
 const MAX_TURNS = 12;
 const MAX_TOKENS = 16_000;
+const turnMaxTokensFor = (w: number) =>
+  w <= MAX_TOKENS * 2 ? Math.min(MAX_TOKENS, Math.max(512, Math.floor(w * 0.25))) : MAX_TOKENS;
+
+const openAiTool = (s: ToolSpec) => ({
+  type: "function",
+  function: { name: s.name, description: s.description, parameters: s.inputSchema },
+});
+
+async function fitSpecsToBudget(
+  specs: readonly ToolSpec[],
+  budget: number,
+  pinned: readonly string[],
+): Promise<{ specs: ToolSpec[]; tokens: number }> {
+  if (!specs.length || budget <= 0) return { specs: [], tokens: 0 };
+  const allTokens = await estimateTokens(JSON.stringify(specs.map(openAiTool)));
+  if (allTokens <= budget) return { specs: [...specs], tokens: allTokens };
+  const rank = new Map(pinned.map((name, i) => [name, i]));
+  const ordered = [...specs].sort((a, b) => (rank.get(a.name) ?? Infinity) - (rank.get(b.name) ?? Infinity));
+  const kept: ToolSpec[] = [];
+  for (let used = 2, i = 0; i < ordered.length; i++) {
+    const spec = ordered[i] as ToolSpec;
+    const cost = (await estimateTokens(JSON.stringify(openAiTool(spec)))) + 1;
+    if (used + cost <= budget) {
+      kept.push(spec);
+      used += cost;
+    }
+  }
+  let tokens = kept.length ? await estimateTokens(JSON.stringify(kept.map(openAiTool))) : 0;
+  while (kept.length && tokens > budget) {
+    kept.pop();
+    tokens = kept.length ? await estimateTokens(JSON.stringify(kept.map(openAiTool))) : 0;
+  }
+  return { specs: kept, tokens };
+}
 const HEARTBEAT_MS = 15_000;
 /** The server gives up on a one-shot completion (`complete`, `completeForSector`) after 15 min. */
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
@@ -929,7 +971,7 @@ export class AgentRuntime implements RuntimePort {
     // A product call runs on the workspace's key and its fast model, whatever the agent chats on.
     const provider = await this.opts.providerFor(input.model ? await utilityPayer(db, agent) : agent);
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
-    const model = input.model ? utilityModel(provider.kind, input.model) : agent.model;
+    const model = input.model ? utilityModelFor(provider, input.model) : agent.model;
     const channelId = input.channelId ?? null;
     const sectorChannel = channelId ?? input.sourceChannelId ?? null;
     const sectorId =
@@ -1025,7 +1067,7 @@ export class AgentRuntime implements RuntimePort {
     const requested = input.model ?? profile.model ?? null;
     const provider = await this.sectorProvider(sector, requested);
     if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
-    const model = requested ?? utilityModel(provider.kind, DEFAULT_MODEL);
+    const model = requested ?? utilityModelFor(provider, DEFAULT_MODEL);
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
     return this.executeBoundedTurn({
       payer: { agent: null, workspaceId: sector.workspaceId, model },
@@ -1089,6 +1131,7 @@ export class AgentRuntime implements RuntimePort {
     const held = await this.reserveCall({
       ...req.payer,
       model: req.model,
+      priceBook: req.provider.priceBook,
       channelId: req.channelId,
       sectorId: req.sectorId,
       scopes: req.scopes,
@@ -1124,7 +1167,7 @@ export class AgentRuntime implements RuntimePort {
           costUsd: 0,
         };
       if (scope === "agent" && req.payer.agent) {
-        await this.budgetCheck(req.payer.agent, true);
+        await this.budgetCheck(req.payer.agent, true, req.provider.priceBook);
         return {
           ok: false,
           code: "budget",
@@ -1192,6 +1235,7 @@ export class AgentRuntime implements RuntimePort {
         source: req.source,
         usage: turn.usage,
         keySource: req.provider.keySource,
+        priceBook: req.provider.priceBook,
         assignmentId: req.assignmentId,
       });
       const end = turn.failed ? {} : { status: "done" as const, finishedAt: this.deps.now() };
@@ -2117,7 +2161,8 @@ export class AgentRuntime implements RuntimePort {
       if ("error" in provider) return true;
       const held = await this.reserveCall({
         agent,
-        model: utilityModel(provider.kind, TRIAGE_MODEL),
+        model: utilityModelFor(provider, TRIAGE_MODEL),
+        priceBook: provider.priceBook,
         channelId: channel.id,
         promptBytes: utf8Bytes(TRIAGE_SYSTEM) + utf8Bytes(prompt),
         maxTokens: TRIAGE_MAX_TOKENS,
@@ -2147,7 +2192,7 @@ export class AgentRuntime implements RuntimePort {
     reservation: Reservation,
     prompt: string,
   ): Promise<boolean | "retry"> {
-    const model = utilityModel(provider.kind, TRIAGE_MODEL);
+    const model = utilityModelFor(provider, TRIAGE_MODEL);
     let answer: Awaited<ReturnType<typeof ask>>;
     try {
       answer = await ask(provider, {
@@ -2177,6 +2222,7 @@ export class AgentRuntime implements RuntimePort {
       model,
       usage: answer.usage,
       keySource: provider.keySource,
+      priceBook: provider.priceBook,
       at,
     });
     if (answer.failed) log.warn("triage.failed", { agentId: agent.id, err: String(answer.failed) });
@@ -3137,20 +3183,41 @@ export class AgentRuntime implements RuntimePort {
           !(draftFor && t.name === "ask_user"),
       );
       // Tools on demand: through the API, only the pinned ones go whole when the definitions are heavy; the
-      // rest goes deferred and the API's search finds them. The harness on the runner gets them all.
-      const specs =
-        claudeApi && this.deps.config.toolSearch === "auto"
-          ? await withLoading(
-              toolSpecs(tools),
-              await pinnedTools(db, live.agent.id, this.deps.now(), { isPrimary: live.agent.isPrimary }),
-            )
-          : toolSpecs(tools);
-      const historyBudget = await computeHistoryBudget({
-        model: live.agent.model,
-        maxOutputTokens: MAX_TOKENS,
-        system,
-        tools: specs,
+      // rest goes deferred and the API's search finds them. Small custom windows trim tools to fit their budget.
+      const baseSpecs = toolSpecs(tools);
+      const pinned = await pinnedTools(db, live.agent.id, this.deps.now(), {
+        isPrimary: live.agent.isPrimary,
       });
+      const systemTokens = await estimateTokens(system);
+      const budgetTurn = async (p: ModelProvider | null) => {
+        const w = p?.contextWindowOf?.(live.agent.model) ?? contextWindowOf(live.agent.model);
+        const turnMaxTokens = turnMaxTokensFor(w);
+        const useClaude = p?.kind === "anthropic" || p?.kind === "fake";
+        const usable = Math.floor(w * 0.85);
+        const toolBudget = Math.max(
+          0,
+          usable - turnMaxTokens - systemTokens - Math.min(2048, Math.max(512, Math.floor(usable * 0.25))),
+        );
+        const turnSpecs =
+          useClaude && this.deps.config.toolSearch === "auto"
+            ? await withLoading(baseSpecs, pinned)
+            : p?.kind === "custom"
+              ? (await fitSpecsToBudget(baseSpecs, toolBudget, pinned)).specs
+              : baseSpecs;
+        return {
+          effectiveWindow: w,
+          turnMaxTokens,
+          specs: turnSpecs,
+          historyBudget: await computeHistoryBudget({
+            model: live.agent.model,
+            contextWindow: w,
+            maxOutputTokens: turnMaxTokens,
+            system,
+            tools: turnSpecs,
+          }),
+        };
+      };
+      let { effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurn(provider);
       // Track tool access scopes and requester-scoped provenance observed across this run so subsequent
       // private assistant text turns, tool calls, and pause frames inherit both live tool grants and
       // requester-restricted archive audience even when compacted into a later span without the original tool_result.
@@ -3577,9 +3644,10 @@ export class AgentRuntime implements RuntimePort {
           invoke,
         });
 
-      // The advisor only through the API, and only with a valid pair; fixed for the run (the API rejects dropping
-      // the tool while its result is in the history).
-      const advisor = remote ? undefined : advisorOf(live.agent);
+      // The advisor only runs on Anthropic's API, and only with a valid pair; fixed for the run.
+      const advisorFor = (p: ModelProvider | null) =>
+        !remote && p?.kind === "anthropic" ? advisorOf(live.agent) : undefined;
+      let advisor = advisorFor(provider);
       const maxTurns = live.limits?.maxTurns ?? MAX_TURNS;
       let finished = false;
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -3603,6 +3671,16 @@ export class AgentRuntime implements RuntimePort {
           await persistCompactionArchive(compacted);
         }
         const history = compacted.messages;
+        let callSpecs = specs;
+        let callMaxTokens = turnMaxTokens;
+        if (!remote && provider?.kind === "custom") {
+          const safety = Math.max(16, Math.ceil(effectiveWindow * 0.02));
+          const remaining = effectiveWindow - (systemTokens + compacted.tokensAfter + safety);
+          const desiredOut = Math.min(turnMaxTokens, Math.max(16, remaining));
+          const fitted = await fitSpecsToBudget(specs, Math.max(0, remaining - desiredOut), pinned);
+          callSpecs = fitted.specs;
+          callMaxTokens = Math.min(turnMaxTokens, Math.max(16, remaining - fitted.tokens));
+        }
         this.emit(live, { type: "run.thinking", turn });
         turnText = "";
         typing = false;
@@ -3620,11 +3698,12 @@ export class AgentRuntime implements RuntimePort {
           ? null
           : await this.reserveCall({
               agent: live.agent,
+              priceBook: provider?.priceBook,
               channelId: live.channel.id,
               scopes: await this.scopesOf(live),
               promptBytes:
-                utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(specs)),
-              maxTokens: MAX_TOKENS,
+                utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(callSpecs)),
+              maxTokens: callMaxTokens,
               advisor,
             });
         if (held && !held.ok) {
@@ -3633,7 +3712,7 @@ export class AgentRuntime implements RuntimePort {
             await this.channelBudgetCheck(live.channel.id, personOf(live.trigger), true);
             throw new BudgetExhausted("channel");
           }
-          if (held.scope.kind === "agent") await this.budgetCheck(live.agent, true);
+          if (held.scope.kind === "agent") await this.budgetCheck(live.agent, true, provider?.priceBook);
           throw new BudgetExhausted(held.scope.kind);
         }
         const reservation = held?.reservation ?? null;
@@ -3643,8 +3722,8 @@ export class AgentRuntime implements RuntimePort {
             model: live.agent.model,
             system,
             messages: history,
-            tools: specs,
-            maxTokens: MAX_TOKENS,
+            tools: callSpecs,
+            maxTokens: callMaxTokens,
             signal: live.controller.signal,
             ...(advisor ? { advisor } : {}),
           })) {
@@ -3671,6 +3750,8 @@ export class AgentRuntime implements RuntimePort {
             usageModel = live.agent.model;
             provider = await modelProvider();
             testModel = provider.kind === "fake";
+            advisor = advisorFor(provider);
+            ({ effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurn(provider));
             turn--;
             continue;
           }
@@ -3697,6 +3778,7 @@ export class AgentRuntime implements RuntimePort {
           source,
           usage: spent,
           keySource: provider?.keySource,
+          priceBook: provider?.priceBook,
           assignmentId: live.assignment?.assignmentId ?? null,
         };
         cost += reservation
@@ -4769,6 +4851,8 @@ export class AgentRuntime implements RuntimePort {
     req: CallPayer & {
       /** Without it, the agent's model. */
       model?: string;
+      /** Credential-scoped price book (custom providers); absent, global PRICES applies. */
+      priceBook?: PriceBook;
       /** The spend's channel: the reservation goes into its scope, capped or only counting. */
       channelId?: string | null;
       /** The spend's sector; without it, the channel's (a paused sector or one past its cap refuses the call). */
@@ -4788,7 +4872,8 @@ export class AgentRuntime implements RuntimePort {
       ...(channel ? [channel] : []),
       ...(req.scopes ?? []),
     ];
-    let estimate = estimateUsd(PRICES, {
+    const book = req.priceBook ?? PRICES;
+    let estimate = estimateUsd(book, {
       model: modelOf(req),
       promptBytes: req.promptBytes,
       maxTokens: req.maxTokens,
@@ -4797,7 +4882,7 @@ export class AgentRuntime implements RuntimePort {
     if (req.advisor)
       estimate +=
         req.advisor.maxUses *
-        estimateUsd(PRICES, {
+        estimateUsd(book, {
           model: req.advisor.model,
           // Reads the prompt and what the executor already wrote (at most its whole output).
           promptBytes: req.promptBytes + req.maxTokens,
@@ -4837,6 +4922,7 @@ export class AgentRuntime implements RuntimePort {
       usage: Usage;
       /** The provider's: whose key paid. */
       keySource: ModelProvider["keySource"];
+      priceBook?: PriceBook;
       assignmentId?: string | null;
     },
   ): Promise<number> {
@@ -4852,6 +4938,7 @@ export class AgentRuntime implements RuntimePort {
       model: modelOf(call),
       usage: call.usage,
       keySource: call.keySource,
+      priceBook: call.priceBook,
       at,
     });
     return costUsd;
@@ -4990,13 +5077,23 @@ export class AgentRuntime implements RuntimePort {
    * "exhausted" when not even one answer fits in the worst case (the whole `MAX_TOKENS` output), or when a
    * reservation was just rejected (`rejected`).
    */
-  private async budgetCheck(agent: AgentRow, rejected = false): Promise<"ok" | "warning" | "exhausted"> {
+  private async budgetCheck(
+    agent: AgentRow,
+    rejected = false,
+    priceBook?: PriceBook,
+  ): Promise<"ok" | "warning" | "exhausted"> {
     const at = this.deps.now();
     const scope = await agentBudgetScope(this.deps.db, agent);
     const spent = await this.deps.ledger.spent(scope, at);
+    const resolved = priceBook ? null : await this.opts.providerFor(agent);
+    const provider = resolved && !("error" in resolved) ? resolved : null;
+    const book = priceBook ?? provider?.priceBook ?? PRICES;
+    const maxTokens = turnMaxTokensFor(
+      provider?.contextWindowOf?.(agent.model) ?? contextWindowOf(agent.model),
+    );
     // A model with no price has no floor: its call is refused on its own, not as a budget that ran out.
-    const floor = PRICES.at(agent.model, at)
-      ? estimateUsd(PRICES, { model: agent.model, promptBytes: 0, maxTokens: MAX_TOKENS, at })
+    const floor = book.at(agent.model, at)
+      ? estimateUsd(book, { model: agent.model, promptBytes: 0, maxTokens, at })
       : 0;
     if (rejected || spent + floor > scope.limitUsd) {
       await this.notifyBudget(agent, "exhausted", spent, scope.limitUsd);

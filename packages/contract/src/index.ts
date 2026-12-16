@@ -33,6 +33,7 @@ export type {
   AgentRole,
   Credential,
   CredentialProvider,
+  CustomModelSpec,
   HarnessKind,
   HarnessOption,
   HarnessUnavailableReason,

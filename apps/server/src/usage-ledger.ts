@@ -67,7 +67,7 @@ function assertUsd(name: string, value: number) {
 
 /** The call's lines, rejected when a count or a cost is negative, non-finite, fractional or absurd. */
 function checkedLines(book: PriceBook, call: ModelCall, ceilingUsd?: number) {
-  const out = usageLines(book, call, ceilingUsd);
+  const out = usageLines(call.priceBook ?? book, call, ceilingUsd);
   for (const line of out) {
     for (const field of TOKEN_FIELDS) {
       const n = line[field];

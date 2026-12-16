@@ -8,7 +8,7 @@
 // policy shows only to whoever both may read. The model is the reviewer's, named in the cache key (`modelId`), so a
 // workspace that changes provider never reuses another model's verdicts.
 import type { GateCall } from "@vanr/engine/effects";
-import { utilityModel } from "@vanr/engine/models/catalog";
+import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { businessCIPorts, evaluateBusinessCI } from "../ci/evaluator";
 import { fromKnowledgeGap } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -50,7 +50,7 @@ export type CiGate = { kind: "pass" } | { kind: "blocked"; text: string } | { ki
 async function reviewerModelId(ctx: ToolContext): Promise<string | null> {
   const provider = await ctx.deps.runtime.providerForWorkspace(ctx.workspaceId);
   if ("error" in provider) return null;
-  return `${provider.kind}:${utilityModel(provider.kind, REVIEWER_MODEL)}`;
+  return `${provider.kind}:${utilityModelFor(provider, REVIEWER_MODEL)}`;
 }
 
 export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<CiGate> {

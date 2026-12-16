@@ -9,6 +9,7 @@ import {
   type AgentInbox,
   CREDENTIAL_PROVIDERS,
   type Credential,
+  type CustomModelSpec,
   can,
   type InstructionVersion,
   type Model,
@@ -67,12 +68,15 @@ import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
 import {
-  answeringProvider,
+  type AnsweringTarget,
+  answeringTarget,
+  credentialOf,
   credentialProvidersOf,
   defaultModelOf,
   holdWorkspaceKeys,
   platformKeyAvailable,
   type TestModelCheck,
+  validateCustomBaseUrl,
 } from "../models";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
@@ -119,10 +123,11 @@ const audience = z
     userIds: z.array(z.string().min(1).max(64)).max(200),
   })
   .strict();
-const modelId = z.string().refine((m) => findModel(m) !== null, "Unknown model");
+const catalogModelId = z.string().refine((m) => findModel(m) !== null, "Unknown model");
+const agentModelId = z.string().trim().min(1).max(120);
 const budget = z.number().min(0).max(100_000).nullable();
 const advisor = z
-  .object({ model: modelId, maxUses: z.number().int().min(1).max(ADVISOR_MAX_USES) })
+  .object({ model: catalogModelId, maxUses: z.number().int().min(1).max(ADVISOR_MAX_USES) })
   .strict()
   .nullable();
 
@@ -134,19 +139,33 @@ function advisorColumns(
   model: string,
   asked: z.infer<typeof advisor> | undefined,
   current: { advisorModel: string | null } | null,
+  supportsAdvisor = true,
 ): { advisorModel?: string | null; advisorMaxUses?: number } {
   if (asked === undefined) {
-    if (current?.advisorModel && !advisorPairOk(model, current.advisorModel)) return { advisorModel: null };
+    if (current?.advisorModel && (!supportsAdvisor || !advisorPairOk(model, current.advisorModel))) {
+      return { advisorModel: null };
+    }
     return {};
   }
   if (asked === null) return { advisorModel: null };
-  if (!advisorPairOk(model, asked.model))
+  if (!supportsAdvisor || !advisorPairOk(model, asked.model))
     throw new HttpError(400, "agent.advisor_pair", "This model can't use that advisor", {
       field: "advisor",
       model,
       advisor: asked.model,
     });
   return { advisorModel: asked.model, advisorMaxUses: asked.maxUses };
+}
+
+async function supportsAdvisorFor(
+  tx: Db,
+  payer: Pick<AgentRow, "workspaceId" | "credentialId">,
+  target: AnsweringTarget,
+) {
+  if (target.kind === "native") return target.provider === "anthropic";
+  if (target.kind !== "any") return false;
+  const cred = await credentialOf(tx, payer);
+  return !(cred && !cred.revokedAt && cred.provider === "custom");
 }
 
 type KeysHeld = { tx: Db; testModel: TestModelCheck };
@@ -169,21 +188,30 @@ async function withKeysHeld<T>(
 }
 
 /**
- * Whose models the agent may take, read with the keys held: the provider that answers it, or, when none does, the one a
- * new agent starts on (Anthropic's), so a key that just went away doesn't let its provider's models in. Null when the
- * test model answers: it runs any.
+ * Whose models the agent may take, read with the keys held: the resolved target, or Anthropic's native catalog
+ * when no key answers so a key that just went away doesn't let its provider's models in.
  */
-async function allowedProvider(
+async function allowedTarget(
   deps: AppDeps,
   payer: Pick<AgentRow, "workspaceId" | "credentialId">,
   held: KeysHeld,
-) {
-  const provider = await answeringProvider(deps, payer, held);
-  return provider === "any" ? null : (provider ?? "anthropic");
+): Promise<AnsweringTarget> {
+  const target = await answeringTarget(deps, payer, held);
+  return target.kind === "none" ? { kind: "native", provider: "anthropic" } : target;
 }
 
-const modelRunsOn = (provider: string | null, model: string) =>
-  provider === null || findModel(model)?.provider === provider;
+function defaultModelForTarget(target: AnsweringTarget): string {
+  if (target.kind === "custom") return target.models[0]?.id ?? DEFAULT_MODEL;
+  if (target.kind === "native") return utilityModel(target.provider, DEFAULT_MODEL);
+  return DEFAULT_MODEL;
+}
+
+function modelRunsOnTarget(target: AnsweringTarget, model: string): boolean {
+  if (target.kind === "any") return findModel(model) !== null;
+  if (target.kind === "custom") return target.models.some((m) => m.id === model);
+  if (target.kind === "native") return findModel(model)?.provider === target.provider;
+  return false;
+}
 
 /** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
 async function requireModelRuns(
@@ -192,9 +220,41 @@ async function requireModelRuns(
   model: string,
   held: KeysHeld,
 ) {
-  const provider = await allowedProvider(deps, payer, held);
-  if (!modelRunsOn(provider, model))
-    throw badRequest("The agent's credential does not run this model", { field: "model", provider });
+  const target = await allowedTarget(deps, payer, held);
+  if (target.kind === "any") {
+    if (findModel(model) !== null) return;
+    const cred = await credentialOf(held.tx, payer);
+    if (
+      cred &&
+      !cred.revokedAt &&
+      cred.provider === "custom" &&
+      (cred.extra.customModels ?? []).some((m) => m.id === model)
+    ) {
+      return;
+    }
+    throw badRequest("Unknown model", { field: "model" });
+  }
+  if (target.kind === "native") {
+    const listed = findModel(model);
+    if (!listed) throw badRequest("Unknown model", { field: "model" });
+    if (listed.provider !== target.provider) {
+      throw badRequest("The agent's credential does not run this model", {
+        field: "model",
+        provider: target.provider,
+      });
+    }
+    return;
+  }
+  if (target.kind === "custom") {
+    if (!target.models.some((m) => m.id === model)) {
+      throw badRequest("The agent's credential does not run this model", {
+        field: "model",
+        provider: "custom",
+      });
+    }
+    return;
+  }
+  throw badRequest("The agent's credential does not run this model", { field: "model" });
 }
 
 /** The agent, if its model, credential and advisor are still the ones that were checked: another edit may have landed. */
@@ -214,7 +274,7 @@ const agentFields = {
   name: z.string().trim().min(1).max(60),
   role: z.enum(AGENT_ROLES),
   instructions: z.string().max(20_000),
-  model: modelId,
+  model: agentModelId,
   ownerUserId: z.string().min(1).max(64),
   audience,
   credentialId: z.string().min(1).max(64).nullable(),
@@ -228,7 +288,7 @@ const createInput = z
     ...agentFields,
     handle: z.string().trim().toLowerCase().regex(HANDLE_RE, "Use 2-32 letters, numbers, - or _"),
     instructions: agentFields.instructions.optional(),
-    model: modelId.optional(),
+    model: agentModelId.optional(),
     ownerUserId: agentFields.ownerUserId.optional(),
     audience: audience.optional(),
     credentialId: agentFields.credentialId.optional(),
@@ -379,9 +439,43 @@ function toCredential(row: typeof credentials.$inferSelect): Credential {
     label: row.label,
     provider: row.provider,
     keyPreview: row.keyPreview,
+    ...(row.provider === "custom"
+      ? {
+          baseUrl: row.extra.baseUrl ?? null,
+          customModels: row.extra.customModels ?? [],
+        }
+      : {}),
     revokedAt: row.revokedAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
   };
+}
+
+function toCustomModelItem(spec: CustomModelSpec): Model {
+  return {
+    id: spec.id,
+    label: spec.label?.trim() || spec.id,
+    provider: "custom",
+    inputPricePerMillion: spec.inputPricePerMillion ?? 0,
+    outputPricePerMillion: spec.outputPricePerMillion ?? 0,
+    advisors: [],
+    available: true,
+  };
+}
+
+function nativeModelsFor(providers: ReadonlySet<string>, at: Date): Model[] {
+  return MODELS.flatMap((m) => {
+    const price = PRICES.at(m.id, at);
+    if (!price || !providers.has(m.provider)) return [];
+    return {
+      id: m.id,
+      label: m.label,
+      provider: m.provider,
+      inputPricePerMillion: price.input,
+      outputPricePerMillion: price.output,
+      advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
+      available: true,
+    };
+  });
 }
 
 const firstSentence = (text: string) => {
@@ -394,22 +488,104 @@ export function registerAgents(app: Hono<AppEnv>) {
   app.get("/api/v1/models", async (c) => {
     const user = requireUser(c);
     const { db, now } = c.get("deps");
-    // Another provider's models only show to whoever sets agents up in a workspace with its key.
-    const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
-    const models: Model[] = MODELS.flatMap((m) => {
-      const price = PRICES.at(m.id, now());
-      if (!price || !providers.has(m.provider)) return [];
-      return {
-        id: m.id,
-        label: m.label,
-        provider: m.provider,
-        inputPricePerMillion: price.input,
-        outputPricePerMillion: price.output,
-        advisors: [...(ADVISOR_PAIRS[m.id] ?? [])],
-        available: true,
-      };
-    });
-    return c.json({ models, defaultModel: await defaultModelOf(db, user.id) });
+    const q = readQuery(
+      c,
+      z.object({
+        workspaceId: z.string().trim().min(1).max(64).optional(),
+        credentialId: z.string().trim().min(1).max(64).optional(),
+      }),
+    );
+    if (q.credentialId && !q.workspaceId) {
+      throw badRequest("workspaceId is required when filtering by credentialId", { field: "workspaceId" });
+    }
+    const at = now();
+    if (!q.workspaceId) {
+      // Another provider's models only show to whoever sets agents up in a workspace with its key.
+      const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
+      const models = nativeModelsFor(providers, at);
+      const rawDefault = await defaultModelOf(db, user.id);
+      return c.json({
+        models,
+        defaultModel: models.some((m) => m.id === rawDefault) ? rawDefault : "",
+      });
+    }
+    const [membership] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.workspaceId, q.workspaceId), eq(members.userId, user.id)));
+    if (!membership) throw forbidden();
+    const canManage = can(membership.role, "manage_agents") || can(membership.role, "manage_credentials");
+    if (!canManage) {
+      if (q.credentialId) throw forbidden();
+      return c.json({
+        models: nativeModelsFor(new Set(["anthropic"]), at),
+        defaultModel: DEFAULT_MODEL,
+      });
+    }
+    if (q.credentialId) {
+      const [cred] = await db
+        .select()
+        .from(credentials)
+        .where(
+          and(
+            eq(credentials.id, q.credentialId),
+            eq(credentials.workspaceId, q.workspaceId),
+            isNull(credentials.revokedAt),
+          ),
+        );
+      if (!cred) throw notFound("Credential not found");
+      if (cred.provider === "custom") {
+        const list = cred.extra.customModels ?? [];
+        return c.json({
+          models: list.map(toCustomModelItem),
+          defaultModel: list[0]?.id ?? "",
+        });
+      }
+      return c.json({
+        models: nativeModelsFor(new Set([cred.provider]), at),
+        defaultModel: utilityModel(cred.provider, DEFAULT_MODEL),
+      });
+    }
+    const active = await db
+      .select()
+      .from(credentials)
+      .where(and(eq(credentials.workspaceId, q.workspaceId), isNull(credentials.revokedAt)))
+      .orderBy(asc(credentials.createdAt));
+    const [ws] = await db
+      .select({ primaryCredentialId: workspaces.primaryCredentialId })
+      .from(workspaces)
+      .where(eq(workspaces.id, q.workspaceId));
+    const primary = ws?.primaryCredentialId
+      ? active.find((cred) => cred.id === ws.primaryCredentialId)
+      : undefined;
+    const providers = new Set<string>(["anthropic"]);
+    for (const cred of active) {
+      if (cred.provider !== "custom") providers.add(cred.provider);
+    }
+    const models: Model[] = [];
+    const seen = new Set<string>();
+    const addCustom = (cred: typeof credentials.$inferSelect) => {
+      for (const spec of cred.extra.customModels ?? []) {
+        if (seen.has(spec.id)) continue;
+        seen.add(spec.id);
+        models.push(toCustomModelItem(spec));
+      }
+    };
+    if (primary?.provider === "custom") addCustom(primary);
+    for (const item of nativeModelsFor(providers, at)) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      models.push(item);
+    }
+    for (const cred of active) {
+      if (cred.provider === "custom" && cred.id !== primary?.id) addCustom(cred);
+    }
+    const defaultModel = !primary
+      ? DEFAULT_MODEL
+      : primary.provider === "custom"
+        ? (primary.extra.customModels?.[0]?.id ?? "")
+        : utilityModel(primary.provider, DEFAULT_MODEL);
+    return c.json({ models, defaultModel });
   });
 
   app.get(`${WORKSPACE}/agents`, async (c) => {
@@ -431,6 +607,18 @@ export function registerAgents(app: Hono<AppEnv>) {
     const me = requirePermission(c, "manage_agents");
     const { db, now } = c.get("deps");
     const input = await readJson(c, createInput);
+    if (input.model !== undefined && findModel(input.model) === null) {
+      const cred = await credentialOf(db, {
+        workspaceId: me.workspaceId,
+        credentialId: input.credentialId ?? null,
+      });
+      const knownCustom =
+        cred !== undefined &&
+        cred.revokedAt === null &&
+        cred.provider === "custom" &&
+        (cred.extra.customModels ?? []).some((m) => m.id === input.model);
+      if (!knownCustom) throw badRequest("Unknown model", { field: "model" });
+    }
     // A workspace has one agent, its Principal Agent: a second one is refused before anything else is checked.
     if (await principalOf(db, me.workspaceId)) throw singleton();
     if ((await takenHandles(db, me.workspaceId)).has(input.handle)) {
@@ -448,11 +636,15 @@ export function registerAgents(app: Hono<AppEnv>) {
         await lockPrincipal(tx, me.workspaceId);
         if (await principalOf(tx, me.workspaceId)) throw singleton();
         await requireCredential(tx, me.workspaceId, input.credentialId);
-        const model =
-          input.model ??
-          utilityModel((await allowedProvider(c.get("deps"), payer, held)) ?? "anthropic", DEFAULT_MODEL);
+        const target = await allowedTarget(c.get("deps"), payer, held);
+        const model = input.model ?? defaultModelForTarget(target);
         await requireModelRuns(c.get("deps"), payer, model, held);
-        const advised = advisorColumns(model, input.advisor, null);
+        const advised = advisorColumns(
+          model,
+          input.advisor,
+          null,
+          await supportsAdvisorFor(tx, payer, target),
+        );
         const [created] = await tx
           .insert(agents)
           .values({
@@ -579,15 +771,20 @@ export function registerAgents(app: Hono<AppEnv>) {
     ]);
     const model = input.model ?? row.model;
     const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
-    const advised = advisorColumns(model, input.advisor, row);
     const binds =
       input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
     // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
     const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
       const { tx } = held;
       await requireCredential(tx, me.workspaceId, input.credentialId);
-      if (model !== row.model || credentialId !== row.credentialId)
-        await requireModelRuns(deps, { workspaceId: me.workspaceId, credentialId }, model, held);
+      const payer = { workspaceId: me.workspaceId, credentialId };
+      let advised: ReturnType<typeof advisorColumns> = {};
+      if (binds) {
+        const target = await allowedTarget(deps, payer, held);
+        if (model !== row.model || credentialId !== row.credentialId)
+          await requireModelRuns(deps, payer, model, held);
+        advised = advisorColumns(model, input.advisor, row, await supportsAdvisorFor(tx, payer, target));
+      }
       // Instructions only change through the versioned writer (author, reason, undo).
       if (input.instructions !== undefined)
         await writeInstructions(tx, now(), {
@@ -756,7 +953,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       z
         .object({
           harness: z.enum(["model", "claude_code", "codex"]),
-          model: z.string().max(100).optional(),
+          model: z.string().max(120).optional(),
           fallback: z.boolean().optional(),
           agreeToPlanTerms: z.boolean().optional(),
         })
@@ -783,15 +980,19 @@ export function registerAgents(app: Hono<AppEnv>) {
     if (remote && input.harness !== row.harnessKind && input.agreeToPlanTerms !== true)
       throw conflict("harness.terms_required", "Accept the plan terms to use this harness");
     if (input.model !== undefined) {
-      const ok = remote ? executorModelOk(input.harness as Executor, input.model) : !!findModel(input.model);
-      if (!ok) throw badRequest("Unknown model", { field: "model" });
+      if (remote) {
+        if (!executorModelOk(input.harness as Executor, input.model))
+          throw badRequest("Unknown model", { field: "model" });
+      } else if (!input.model.trim()) {
+        throw badRequest("Unknown model", { field: "model" });
+      }
     }
     // The model the API will run, when it changes: a new one, or the saved one coming back with the harness.
     const toApi =
       !remote &&
       (input.harness !== row.harnessKind || (input.model !== undefined && input.model !== row.model));
     const fallback = input.fallback !== undefined ? { harnessFallback: input.fallback } : {};
-    const write = async (tx: Db, apiModel?: string) => {
+    const write = async (tx: Db, apiModel?: string, supportsAdvisor = true) => {
       const [saved] = await tx
         .update(agents)
         .set(
@@ -808,8 +1009,8 @@ export function registerAgents(app: Hono<AppEnv>) {
                     : {}),
                 ...(apiModel !== undefined ? { model: apiModel } : {}),
                 ...fallback,
-                // As in PATCH: a new model turns off an advisor that no longer holds for it.
-                ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row)),
+                // As in PATCH: a new model or non-Anthropic credential turns off an advisor that no longer holds.
+                ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row, supportsAdvisor)),
                 updatedAt: now(),
               }
             : { ...fallback, updatedAt: now() },
@@ -825,15 +1026,14 @@ export function registerAgents(app: Hono<AppEnv>) {
     const updated = !toApi
       ? await write(db)
       : await withKeysHeld(deps, me.workspaceId, async (held) => {
+          const target = await allowedTarget(deps, row, held);
+          const supportsAdvisor = await supportsAdvisorFor(held.tx, row, target);
           if (input.model !== undefined) {
             await requireModelRuns(deps, row, input.model, held);
-            return write(held.tx, input.model);
+            return write(held.tx, input.model, supportsAdvisor);
           }
-          const provider = await allowedProvider(deps, row, held);
-          const kept = modelRunsOn(provider, row.model)
-            ? row.model
-            : utilityModel(provider ?? "anthropic", DEFAULT_MODEL);
-          return write(held.tx, kept);
+          const kept = modelRunsOnTarget(target, row.model) ? row.model : defaultModelForTarget(target);
+          return write(held.tx, kept, supportsAdvisor);
         });
     return c.json(await harnessView(deps, updated, me.userId));
   });
@@ -856,26 +1056,95 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json({ available: platformKeyAvailable(c.get("deps")) });
   });
 
-  const apiKey = z.string().trim().min(10).max(400);
+  const nativeApiKey = z.string().trim().min(10).max(400);
+  const customModelInput = z
+    .object({
+      id: z.string().trim().min(1).max(120),
+      label: z.string().trim().max(120).optional(),
+      contextWindow: z.number().int().min(1024).max(2_000_000).optional(),
+      inputPricePerMillion: z.number().finite().min(0).optional(),
+      outputPricePerMillion: z.number().finite().min(0).optional(),
+    })
+    .strict();
+
+  function parseCustomModels(raw: z.infer<typeof customModelInput>[] | undefined): CustomModelSpec[] {
+    if (!raw || raw.length === 0) {
+      throw badRequest("At least one custom model is required", { field: "customModels" });
+    }
+    const seen = new Set<string>();
+    const out: CustomModelSpec[] = [];
+    for (const item of raw) {
+      if (seen.has(item.id)) {
+        throw badRequest(`Duplicate custom model id: ${item.id}`, { field: "customModels" });
+      }
+      seen.add(item.id);
+      const label = item.label?.trim();
+      out.push({
+        id: item.id,
+        ...(label ? { label } : {}),
+        ...(item.contextWindow !== undefined ? { contextWindow: item.contextWindow } : {}),
+        ...(item.inputPricePerMillion !== undefined
+          ? { inputPricePerMillion: item.inputPricePerMillion }
+          : {}),
+        ...(item.outputPricePerMillion !== undefined
+          ? { outputPricePerMillion: item.outputPricePerMillion }
+          : {}),
+      });
+    }
+    return out;
+  }
+
+  function sealNativeKey(raw: string | undefined, sealer: AppDeps["sealer"]) {
+    const parsed = nativeApiKey.safeParse(raw);
+    if (!parsed.success)
+      throw badRequest("API key must be between 10 and 400 characters", { field: "apiKey" });
+    return { secret: sealer.seal(parsed.data), preview: keyPreview(parsed.data) };
+  }
+
+  function sealCustomKey(raw: string | undefined, sealer: AppDeps["sealer"]) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) return { secret: sealer.seal(""), preview: "none" };
+    return { secret: sealer.seal(trimmed), preview: keyPreview(trimmed) };
+  }
+
   app.post(`${WORKSPACE}/credentials`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
-    const { db, sealer } = c.get("deps");
+    const { config, db, sealer } = c.get("deps");
     const input = await readJson(
       c,
       z
         .object({
           label: z.string().trim().min(1).max(60),
           provider: z.enum(CREDENTIAL_PROVIDERS),
-          apiKey,
+          apiKey: z.string().max(400).optional(),
+          baseUrl: z.string().trim().min(1).max(500).optional(),
+          customModels: z.array(customModelInput).max(50).optional(),
           providerAccount: z.string().max(100).optional(),
           providerProject: z.string().max(100).optional(),
         })
         .strict(),
     );
-    const extra: Record<string, string> = {};
+    const extra: schema.CredentialExtra = {};
     for (const k of ["providerAccount", "providerProject"] as const) {
       const v = input[k];
       if (v) extra[k] = v;
+    }
+    let sealed: { secret: string; preview: string };
+    if (input.provider === "custom") {
+      if (!input.baseUrl) {
+        throw badRequest("Base URL is required for custom providers", { field: "baseUrl" });
+      }
+      extra.baseUrl = await validateCustomBaseUrl(input.baseUrl, config.integrations);
+      extra.customModels = parseCustomModels(input.customModels);
+      sealed = sealCustomKey(input.apiKey, sealer);
+    } else {
+      if (input.baseUrl !== undefined) {
+        throw badRequest("Base URL is only allowed for custom providers", { field: "baseUrl" });
+      }
+      if (input.customModels !== undefined) {
+        throw badRequest("Custom models are only allowed for custom providers", { field: "customModels" });
+      }
+      sealed = sealNativeKey(input.apiKey, sealer);
     }
     const [row] = await db
       .insert(credentials)
@@ -884,8 +1153,8 @@ export function registerAgents(app: Hono<AppEnv>) {
         workspaceId: me.workspaceId,
         label: input.label,
         provider: input.provider,
-        secret: sealer.seal(input.apiKey),
-        keyPreview: keyPreview(input.apiKey),
+        secret: sealed.secret,
+        keyPreview: sealed.preview,
         extra,
         createdBy: me.userId,
       })
@@ -896,12 +1165,55 @@ export function registerAgents(app: Hono<AppEnv>) {
 
   app.post(`${WORKSPACE}/credentials/:credentialId/rotate`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
-    const { db, sealer } = c.get("deps");
-    const input = await readJson(c, z.object({ apiKey }).strict());
+    const { config, db, sealer } = c.get("deps");
+    const input = await readJson(
+      c,
+      z
+        .object({
+          apiKey: z.string().max(400).optional(),
+          baseUrl: z.string().trim().min(1).max(500).optional(),
+          customModels: z.array(customModelInput).max(50).optional(),
+        })
+        .strict(),
+    );
+    const id = param(c, "credentialId");
+    const [existing] = await db
+      .select()
+      .from(credentials)
+      .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)));
+    if (!existing) throw notFound("Credential not found");
+    if (existing.provider !== "custom") {
+      if (input.baseUrl !== undefined) {
+        throw badRequest("Base URL is only allowed for custom providers", { field: "baseUrl" });
+      }
+      if (input.customModels !== undefined) {
+        throw badRequest("Custom models are only allowed for custom providers", { field: "customModels" });
+      }
+      const sealed = sealNativeKey(input.apiKey, sealer);
+      const [row] = await db
+        .update(credentials)
+        .set({ secret: sealed.secret, keyPreview: sealed.preview, revokedAt: null })
+        .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)))
+        .returning();
+      if (!row) throw notFound("Credential not found");
+      return c.json(toCredential(row));
+    }
+    const nextExtra: schema.CredentialExtra = { ...existing.extra };
+    if (input.baseUrl !== undefined) {
+      nextExtra.baseUrl = await validateCustomBaseUrl(input.baseUrl, config.integrations);
+    }
+    if (input.customModels !== undefined) {
+      nextExtra.customModels = parseCustomModels(input.customModels);
+    }
+    const sealed = input.apiKey !== undefined ? sealCustomKey(input.apiKey, sealer) : null;
     const [row] = await db
       .update(credentials)
-      .set({ secret: sealer.seal(input.apiKey), keyPreview: keyPreview(input.apiKey), revokedAt: null })
-      .where(and(eq(credentials.id, param(c, "credentialId")), eq(credentials.workspaceId, me.workspaceId)))
+      .set({
+        ...(sealed ? { secret: sealed.secret, keyPreview: sealed.preview } : {}),
+        extra: nextExtra,
+        revokedAt: null,
+      })
+      .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)))
       .returning();
     if (!row) throw notFound("Credential not found");
     return c.json(toCredential(row));

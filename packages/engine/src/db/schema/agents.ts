@@ -1,4 +1,4 @@
-import { type AgentAppearance, CREDENTIAL_PROVIDERS } from "@vanr/contract";
+import { type AgentAppearance, CREDENTIAL_PROVIDERS, type CustomModelSpec } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
@@ -83,6 +83,13 @@ export const agents = pgTable(
   ],
 );
 
+export interface CredentialExtra {
+  providerAccount?: string;
+  providerProject?: string;
+  baseUrl?: string;
+  customModels?: CustomModelSpec[];
+}
+
 export const credentials = pgTable(
   "credentials",
   {
@@ -93,7 +100,7 @@ export const credentials = pgTable(
     /** Encrypted key (AES-256-GCM with a key derived from the server secret). */
     secret: text("secret").notNull(),
     keyPreview: text("key_preview").notNull(),
-    extra: jsonb("extra").$type<Record<string, string>>().notNull().default({}),
+    extra: jsonb("extra").$type<CredentialExtra>().notNull().default({}),
     createdBy: text("created_by"),
     revokedAt: ts("revoked_at"),
     createdAt: createdAt(),

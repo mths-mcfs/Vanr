@@ -4,10 +4,10 @@
 //
 // Both entries call the agent runtime (the workspace's provider, or a completion paid by the agent): until the
 // runtime is there they are rejected at the entry, before the hourly slot or anything else is taken.
-import { type AgentDraft, type BuilderResult, can } from "@vanr/contract";
+import { type AgentDraft, type BuilderResult, type CustomModelSpec, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, MODELS, utilityModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { HANDLE_RE } from "@vanr/engine/text";
 import { utf8Bytes } from "@vanr/engine/usage";
@@ -19,7 +19,7 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { proposalsView, proposalTrail, publishProposal } from "./control";
 import { forbidden, HttpError } from "./http";
 import { takenHandles } from "./members";
-import { modelProviderOf, utilityPayer } from "./models";
+import { answeringTarget, credentialOf, utilityPayer } from "./models";
 import { onWorkspaceBudget } from "./workspace-spend";
 
 const { skills, proposals } = schema;
@@ -40,10 +40,15 @@ export const DRAFT_MODELS: readonly string[] = ["claude-haiku-5-5", "claude-opus
 
 type ProviderKind = ModelProvider["kind"];
 /** What a draft picks from: the models of the provider that will run the agent. */
-const draftModels = (kind: ProviderKind) =>
-  MODELS.filter((m) =>
-    kind === "anthropic" || kind === "fake" ? DRAFT_MODELS.includes(m.id) : m.provider === kind,
-  );
+const draftModels = (kind: ProviderKind, customModels?: readonly CustomModelSpec[]) =>
+  kind === "custom"
+    ? (customModels ?? []).map((m) => ({ id: m.id, label: m.label?.trim() || m.id }))
+    : MODELS.filter((m) =>
+        kind === "anthropic" || kind === "fake" ? DRAFT_MODELS.includes(m.id) : m.provider === kind,
+      );
+
+const draftDefaultModel = (kind: ProviderKind, customModels?: readonly CustomModelSpec[]) =>
+  kind === "custom" ? (customModels?.[0]?.id ?? DEFAULT_MODEL) : utilityModel(kind, DEFAULT_MODEL);
 
 const drafted = new Map<string, number[]>();
 
@@ -75,8 +80,9 @@ function builderSystem(
   workspaceSkills: WorkspaceSkill[],
   current: AgentRow | null,
   kind: ProviderKind,
+  customModels?: readonly CustomModelSpec[],
 ): string {
-  const models = draftModels(kind)
+  const models = draftModels(kind, customModels)
     .map((m) => `- ${m.id}: ${m.label}`)
     .join("\n");
   return [
@@ -86,7 +92,7 @@ function builderSystem(
       `"role": one of ${JSON.stringify(AGENT_ROLES)}, "instructions": string (the full instructions, written to the agent ` +
       'in the second person, in the language of the description, at most 4000 characters), "model": one of the ids below, ' +
       '"skills": [names from the skill list that fit], "why": string (one or two sentences on the choices, in the language of the description)}',
-    `# Models\n${models}\nPick ${utilityModel(kind, DEFAULT_MODEL)} unless the work needs deep reasoning.`,
+    `# Models\n${models}\nPick ${draftDefaultModel(kind, customModels)} unless the work needs deep reasoning.`,
     workspaceSkills.length
       ? `# Skills of the team\n${workspaceSkills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}`
       : "# Skills of the team\nNone yet: return an empty list.",
@@ -136,6 +142,7 @@ export function toDraft(
     current: AgentRow | null;
     testModel: boolean;
     kind: ProviderKind;
+    customModels?: readonly CustomModelSpec[];
   },
 ): AgentDraft {
   const { current } = ctx;
@@ -157,9 +164,9 @@ export function toDraft(
     role,
     instructions: (raw.instructions ?? "").trim().slice(0, 20_000) || current?.instructions || "",
     model:
-      draftModels(ctx.kind).find((m) => m.id === raw.model)?.id ??
+      draftModels(ctx.kind, ctx.customModels).find((m) => m.id === raw.model)?.id ??
       current?.model ??
-      utilityModel(ctx.kind, DEFAULT_MODEL),
+      draftDefaultModel(ctx.kind, ctx.customModels),
     skillIds,
     why: (raw.why ?? "").trim().slice(0, 500),
     testModel: ctx.testModel,
@@ -213,8 +220,12 @@ export async function draftNewAgent(
   if ("error" in provider)
     throw new HttpError(503, "agent_draft.no_model", "No model is available for this workspace");
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
-  const system = builderSystem(workspaceSkills, null, provider.kind);
-  const model = utilityModel(provider.kind, BUILDER_MODEL);
+  const customModels =
+    provider.kind === "custom"
+      ? (await credentialOf(deps.db, { workspaceId: me.workspaceId, credentialId: null }))?.extra.customModels
+      : undefined;
+  const system = builderSystem(workspaceSkills, null, provider.kind, customModels);
+  const model = utilityModelFor(provider, BUILDER_MODEL);
   const viaTest = (await deps.testModelFor(me.workspaceId))({ credentialId: null, harnessKind: "model" });
   // On the workspace's month budget: out of it, 402 workspace.budget before the call.
   let text: string;
@@ -261,6 +272,7 @@ export async function draftNewAgent(
     current: null,
     testModel,
     kind: provider.kind,
+    customModels,
   });
 }
 
@@ -280,11 +292,18 @@ export async function proposeFromDescription(
   takeDraftSlot(me.userId, deps.now());
   const workspaceSkills = await workspaceSkillsOf(deps, me.workspaceId);
   // The drafted model has to run on the agent's own key, not on the workspace's, which pays for the call below.
-  const kind = (await modelProviderOf(deps, agent)) ?? findModel(agent.model)?.provider ?? "anthropic";
+  const target = await answeringTarget(deps, agent);
+  const kind: ProviderKind =
+    target.kind === "custom"
+      ? "custom"
+      : target.kind === "native"
+        ? target.provider
+        : (findModel(agent.model)?.provider ?? "anthropic");
+  const customModels = target.kind === "custom" ? target.models : undefined;
   const res = await deps.runtime.complete({
     agent,
     initiatedBy: me.userId,
-    system: builderSystem(workspaceSkills, agent, kind),
+    system: builderSystem(workspaceSkills, agent, kind, customModels),
     prompt: description,
     what: "Describe and build",
     maxTokens: BUILDER_MAX_TOKENS,
@@ -298,7 +317,14 @@ export async function proposeFromDescription(
   }
   const viaTest = (await deps.testModelFor(me.workspaceId))(await utilityPayer(deps.db, agent));
   const { raw, testModel } = parsed(res.text, viaTest, description, agent);
-  const draft = toDraft(raw, { workspaceSkills, taken: new Set(), current: agent, testModel, kind });
+  const draft = toDraft(raw, {
+    workspaceSkills,
+    taken: new Set(),
+    current: agent,
+    testModel,
+    kind,
+    customModels,
+  });
   if (draft.instructions === agent.instructions) return { draft, proposal: null };
   const [row] = await deps.db
     .insert(proposals)

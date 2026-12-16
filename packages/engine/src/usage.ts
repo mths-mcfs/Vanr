@@ -53,11 +53,13 @@ export interface ModelCall {
   batch?: boolean;
   /** The environment's plan (Claude Code/Codex): costs nothing here. Default: platform. */
   keySource?: KeySource;
+  /** Credential-scoped price book (custom providers); absent, the ledger's default book applies. */
+  priceBook?: PriceBook;
   at: Date;
 }
 
 /** One ledger line: the whole call or one iteration of it (the advisor gets a line of its own). */
-export interface UsageLine extends Omit<ModelCall, "usage"> {
+export interface UsageLine extends Omit<ModelCall, "usage" | "priceBook"> {
   /** Position in the call (0 without iterations): with the reservation, the key that makes settle idempotent. */
   seq: number;
   /** Iteration type (`message` when the API does not split them). */
@@ -229,7 +231,8 @@ function multiplier(price: Price, call: Pick<ModelCall, "usage" | "batch">): num
  * happened (the reservation's estimate): what the priced lines leave of it goes once to the lines nobody priced.
  */
 export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number): UsageLine[] {
-  const { usage, ...rest } = call;
+  const { usage, priceBook, ...rest } = call;
+  const effectiveBook = priceBook ?? book;
   const parts: (UsageIteration & { model: string })[] = usage.iterations?.length
     ? usage.iterations.map((it) => ({ ...it, model: it.model ?? call.model }))
     : [{ ...usage, type: "message", model: call.model }];
@@ -237,7 +240,7 @@ export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number
   const reported = usage.iterations?.length ? undefined : usage.reportedCostUsd;
   const lines = parts.map((part, seq): UsageLine => {
     const detail = { ...usage, ...part };
-    const price = book.at(part.model, call.at);
+    const price = effectiveBook.at(part.model, call.at);
     if (!price && !free && ceilingUsd === undefined)
       throw new ModelError("bad_request", `No price for the model ${part.model}`);
     return {
@@ -262,7 +265,7 @@ export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number
       priceVersion: reported === undefined ? (price?.version ?? null) : `${part.model}@provider`,
     };
   });
-  const unpriced = lines.find((l) => !free && reported === undefined && !book.at(l.model, call.at));
+  const unpriced = lines.find((l) => !free && reported === undefined && !effectiveBook.at(l.model, call.at));
   if (unpriced)
     unpriced.costUsd = Math.max(0, (ceilingUsd ?? 0) - lines.reduce((sum, l) => sum + l.costUsd, 0));
   return lines;
@@ -271,7 +274,7 @@ export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number
 /** A call's cost at the price in force on its date (the sum of its lines). */
 export function costUsd(
   book: PriceBook,
-  call: Pick<ModelCall, "model" | "usage" | "batch" | "at" | "keySource">,
+  call: Pick<ModelCall, "model" | "usage" | "batch" | "at" | "keySource" | "priceBook">,
   ceilingUsd?: number,
 ): number {
   const lines = usageLines(
@@ -398,7 +401,8 @@ export function memoryLedger(book: PriceBook): UsageLedger & { lines: UsageLine[
       return { ok: true, reservation };
     },
     async settle(reservation, call) {
-      if (settled.has(reservation.id)) return { costUsd: costUsd(book, call, reservation.estimateUsd) };
+      if (settled.has(reservation.id))
+        return { costUsd: costUsd(call.priceBook ?? book, call, reservation.estimateUsd) };
       settled.add(reservation.id);
       open.delete(reservation.id);
       return { costUsd: write(call, reservation.scopes, reservation.estimateUsd) };

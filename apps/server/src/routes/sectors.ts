@@ -4,11 +4,13 @@
 import type { SectorExecutionProfile, SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { BROWSER_LEVELS, SITES_MAX, siteRule } from "@vanr/engine/browser-policy";
+import type { Db } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
-import { forbidden, param, readJson, readQuery } from "../http";
+import { badRequest, forbidden, param, readJson, readQuery } from "../http";
+import { credentialOf } from "../models";
 import { sectorChanged } from "../realtime/signals";
 import { commandPolicyInput } from "../runners/approval";
 import {
@@ -52,7 +54,36 @@ const policy = z
   })
   .strict() satisfies z.ZodType<SectorPolicy>;
 
-const modelId = z.string().refine((m) => findModel(m) !== null, "Unknown model");
+const modelId = z.string().trim().min(1).max(120);
+
+async function validateSectorProfileModels(
+  db: Db,
+  workspaceId: string,
+  credentialId: string | null,
+  profile: SectorExecutionProfile | undefined,
+): Promise<void> {
+  if (!profile) return;
+  const entries = (
+    [
+      ["model", profile.model],
+      ["fastModel", profile.fastModel],
+    ] as const
+  ).filter((entry): entry is readonly ["model" | "fastModel", string] => entry[1] !== undefined);
+  if (entries.length === 0) return;
+  const cred = await credentialOf(db, { workspaceId, credentialId });
+  if (cred && !cred.revokedAt && cred.provider === "custom") {
+    const customIds = new Set((cred.extra.customModels ?? []).map((m) => m.id));
+    for (const [field, id] of entries) {
+      if (!customIds.has(id)) {
+        throw badRequest("The sector's credential does not run this model", { field, provider: "custom" });
+      }
+    }
+    return;
+  }
+  for (const [field, id] of entries) {
+    if (findModel(id) === null) throw badRequest("Unknown model", { field });
+  }
+}
 
 /** How the sector's own calls run. Strict: harness fields are refused, not dropped. */
 const executionProfile = z
@@ -113,6 +144,12 @@ export function registerSectors(app: Hono<AppEnv>) {
         .strict() satisfies z.ZodType<SectorInput>,
     );
     const { db, now } = c.get("deps");
+    await validateSectorProfileModels(
+      db,
+      me.workspaceId,
+      input.executionProfile?.credentialId ?? null,
+      input.executionProfile,
+    );
     const row = await createSector(db, { ...input, workspaceId: me.workspaceId, by: me.userId, at: now() });
     sectorChanged(c.get("deps"), row.workspaceId, row.id);
     return c.json(shown(c, row), 201);
@@ -138,6 +175,22 @@ export function registerSectors(app: Hono<AppEnv>) {
         .strict() satisfies z.ZodType<SectorPatch>,
     );
     const { db, now } = c.get("deps");
+    if (patch.executionProfile) {
+      if (!a.manage) throw forbidden();
+      if (patch.executionProfile.credentialId !== undefined && !a.admin) {
+        throw forbidden("Only an admin sets a sector's credential, runner and concurrency limit");
+      }
+      const effectiveCredentialId =
+        patch.executionProfile.credentialId === undefined
+          ? (a.sector.executionProfile.credentialId ?? null)
+          : patch.executionProfile.credentialId;
+      await validateSectorProfileModels(
+        db,
+        a.sector.workspaceId,
+        effectiveCredentialId,
+        patch.executionProfile,
+      );
+    }
     return c.json(shown(c, changed(c, await updateSector(db, a, patch, now()))));
   });
 

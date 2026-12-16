@@ -1,6 +1,7 @@
 // Contract between the agent runtime and whatever generates the answers (a real model or the fake one).
 // The runtime knows only these types; each provider translates them to its own API.
 import type { CredentialProvider } from "@vanr/contract";
+import type { PriceBook } from "../usage";
 
 export interface ToolSpec {
   name: string;
@@ -159,6 +160,12 @@ export interface ModelProvider {
   readonly kind: "fake" | CredentialProvider;
   /** Whose key pays for its calls; absent, the platform's. */
   readonly keySource?: "platform" | "workspace";
+  /** Credential-scoped price book (custom providers); absent, the catalog price book applies. */
+  readonly priceBook?: PriceBook;
+  /** Credential-scoped utility model resolver (custom providers pick their first configured model). */
+  readonly utilityModel?: (claudeModel: string) => string;
+  /** Credential-scoped context window lookup (custom providers read their model spec). */
+  readonly contextWindowOf?: (model: string) => number;
   stream(req: ModelRequest): AsyncIterable<ModelEvent>;
 }
 

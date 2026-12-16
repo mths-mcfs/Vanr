@@ -32,11 +32,11 @@ import {
 import { effectiveFilter, filterKind } from "@vanr/engine/bases/view";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_MODEL, findModel, utilityModel } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, findModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import type { PropDef } from "@vanr/engine/props";
-import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
+import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/engine/usage";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
@@ -358,7 +358,7 @@ const sectorModel = (deps: AppDeps): DeskModelPort => ({
     if ("error" in provider) return { error: provider.error };
     return {
       provider,
-      model: model ?? utilityModel(provider.kind, DEFAULT_MODEL),
+      model: model ?? utilityModelFor(provider, DEFAULT_MODEL),
       test: provider.kind === "fake",
     };
   },
@@ -449,13 +449,16 @@ export async function compileDeskPrefix(
  */
 export const DESK_CACHE_WRITE_FACTOR = 2;
 
-export function deskStepEstimateUsd(req: {
-  model: string;
-  promptBytes: number;
-  maxTokens: number;
-  at: Date;
-}): number {
-  return estimateUsd(PRICES, { ...req, promptBytes: req.promptBytes * DESK_CACHE_WRITE_FACTOR });
+export function deskStepEstimateUsd(
+  req: {
+    model: string;
+    promptBytes: number;
+    maxTokens: number;
+    at: Date;
+  },
+  book: PriceBook = PRICES,
+): number {
+  return estimateUsd(book, { ...req, promptBytes: req.promptBytes * DESK_CACHE_WRITE_FACTOR });
 }
 
 export const requestBytes = (req: Pick<ModelRequest, "system" | "messages" | "tools">) =>
@@ -471,12 +474,15 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveSt
     const at = deps.now();
     const estimate = model.test
       ? 0
-      : deskStepEstimateUsd({
-          model: model.model,
-          promptBytes: requestBytes(req),
-          maxTokens: req.maxTokens,
-          at,
-        });
+      : deskStepEstimateUsd(
+          {
+            model: model.model,
+            promptBytes: requestBytes(req),
+            maxTokens: req.maxTokens,
+            at,
+          },
+          model.provider.priceBook,
+        );
     const check = await ports.sectorBudget.check({
       workspaceId: snap.workspaceId,
       sectorId: snap.sectorId,
@@ -509,6 +515,7 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveSt
           model: model.model,
           usage,
           keySource: model.provider.keySource,
+          priceBook: model.provider.priceBook,
           at: deps.now(),
         });
       },
