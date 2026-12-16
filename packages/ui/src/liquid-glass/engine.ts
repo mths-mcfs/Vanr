@@ -2208,6 +2208,15 @@ export function createGlassEngine(): GlassEngine | null {
     dy: number;
     glance: Uint8ClampedArray | null;
     probe: GlanceProbe | null;
+    pendingMix: {
+      over: number;
+      even: boolean;
+      dx: number;
+      dy: number;
+      left: number;
+      top: number;
+      probe: boolean;
+    } | null;
     w: number;
     h: number;
     at: number;
@@ -2646,6 +2655,7 @@ export function createGlassEngine(): GlassEngine | null {
   /** A fade that has run its time: the new picture is the one the glass reads. */
   const settle = (a: Mirrored) => {
     dropProbe(a);
+    a.pendingMix = null;
     [a.pic, a.next] = [a.next, a.pic];
     a.since = 0;
   };
@@ -3950,6 +3960,16 @@ export function createGlassEngine(): GlassEngine | null {
     let picture: Mirrored | undefined;
     /** That picture shows something new: the rim goes over to it from this frame on (MIRROR.fade). */
     let begun = false;
+    let stagedPendingMix = false;
+    let promotePendingMix: {
+      over: number;
+      even: boolean;
+      dx: number;
+      dy: number;
+      left: number;
+      top: number;
+      probe: boolean;
+    } | null = null;
     let pendingProbe: GlanceProbeInfo | null = null;
     /** The surroundings this view has, and how much of the new picture is in them on this frame (-1 = all of it, as ever). */
     let seen: Mirrored | undefined;
@@ -3976,6 +3996,7 @@ export function createGlassEngine(): GlassEngine | null {
             dy: 0,
             glance: null,
             probe: null,
+            pendingMix: null,
             w: 0,
             h: 0,
             at: 0,
@@ -4037,9 +4058,27 @@ export function createGlassEngine(): GlassEngine | null {
         const same = a.pic.tex !== null && a.w === aw && a.h === ah && a.reach === reach;
         const dx = ((m.left - a.left) * AROUND_SCALE) / aw;
         const dy = (-(m.top - a.top) * AROUND_SCALE) / ah;
-        if (over > 0 && glanceDiffOf()) {
+        const gd = over > 0 ? glanceDiffOf() : null;
+        const mx = over > 0 && same ? mixerOf() : null;
+        if (over > 0 && same && !mx && mixer?.state === "compiling") {
+          // MIX is still compiling asynchronously: stage the capture into `next` without overwriting `pic`.
           dropProbe(a);
-          if (same && mixerOf()) {
+          a.pendingMix = {
+            over,
+            even: !!f.live,
+            dx,
+            dy,
+            left: m.left,
+            top: m.top,
+            probe: gd !== null || glanceDiff?.state === "compiling",
+          };
+          stagedPendingMix = true;
+          a.glance = null;
+          turning.add(v);
+        } else if (over > 0 && gd) {
+          a.pendingMix = null;
+          dropProbe(a);
+          if (same && mx) {
             const redirect = a.since > 0;
             if (!redirect) {
               begun = true;
@@ -4054,12 +4093,25 @@ export function createGlassEngine(): GlassEngine | null {
             a.since = 0;
           }
           a.glance = null;
-        } else if (over > 0 && !same && glanceDiff?.state === "compiling") {
-          a.since = 0;
+        } else if (over > 0 && glanceDiff?.state === "compiling") {
+          a.pendingMix = null;
+          dropProbe(a);
+          if (same && mx) {
+            // Only GLANCE_DIFF is still compiling: start the smooth MIX fade without a GPU probe.
+            begun = true;
+            a.since = now;
+            a.over = over;
+            a.even = !!f.live;
+            a.dx = dx;
+            a.dy = dy;
+          } else if (!same) {
+            a.since = 0;
+          }
           a.glance = null;
         } else {
+          a.pendingMix = null;
           const glanced = over > 0 ? glanceOf(around.canvas) : null;
-          if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
+          if (same && glanced && a.glance && unlike(glanced, a.glance) && mx) {
             begun = true;
             a.since = now;
             a.over = over;
@@ -4072,11 +4124,37 @@ export function createGlassEngine(): GlassEngine | null {
         a.w = aw;
         a.h = ah;
         a.at = now;
-        a.left = m.left;
-        a.top = m.top;
+        if (!stagedPendingMix) {
+          a.left = m.left;
+          a.top = m.top;
+        }
         a.reach = reach;
         pictured.push(a);
         fresh = false;
+      } else if (a.pendingMix) {
+        const mx = mixerOf();
+        if (mx) {
+          promotePendingMix = a.pendingMix;
+          a.pendingMix = null;
+          a.since = now;
+          a.over = promotePendingMix.over;
+          a.even = promotePendingMix.even;
+          a.dx = promotePendingMix.dx;
+          a.dy = promotePendingMix.dy;
+          a.left = promotePendingMix.left;
+          a.top = promotePendingMix.top;
+          fresh = false;
+        } else if (mixer?.state === "compiling") {
+          turning.add(v);
+        } else {
+          const pm = a.pendingMix;
+          a.pendingMix = null;
+          if (a.next.tex) [a.pic, a.next] = [a.next, a.pic];
+          a.left = pm.left;
+          a.top = pm.top;
+          a.since = 0;
+          fresh = false;
+        }
       }
       // On its way to a new picture: this frame is drawn, and the next one too.
       if (a.since) {
@@ -4359,9 +4437,26 @@ export function createGlassEngine(): GlassEngine | null {
         applyRedirect(picture, staged, pendingProbe);
         share = 0;
       }
+    } else if (picture && stagedPendingMix) {
+      gl.activeTexture(gl.TEXTURE5);
+      upload(picture.next, around.canvas, true);
     } else if (picture) {
       gl.activeTexture(picture.since ? gl.TEXTURE5 : gl.TEXTURE2);
       upload(picture.since ? picture.next : picture.pic, around.canvas, true);
+    }
+    if (promotePendingMix && seen) {
+      [seen.pic, seen.was] = [seen.was, seen.pic];
+      if (promotePendingMix.probe && glanceDiffOf() && seen.was.tex && seen.next.tex) {
+        queueGlanceProbe(v, seen, seen.was.tex, seen.next.tex, {
+          redirect: false,
+          staged: null,
+          now: seen.since,
+          over: seen.over,
+          even: seen.even,
+          dx: seen.dx,
+          dy: seen.dy,
+        });
+      }
     }
     if (seen?.since && !seen.probe?.redirect) {
       if (share >= 1) settle(seen);
@@ -4435,17 +4530,30 @@ export function createGlassEngine(): GlassEngine | null {
   // draws, but the hosts still have to get where they were going.
   let coasting = false;
   let coastedAt = 0;
+  let coastRaf = 0;
+  const stopCoast = () => {
+    if (coastRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(coastRaf);
+    coastRaf = 0;
+    coasting = false;
+    coastedAt = 0;
+  };
   const coast = (now: number) => {
+    coastRaf = 0;
+    if (!dead) {
+      coasting = false;
+      coastedAt = 0;
+      return;
+    }
     const dt = coastedAt ? Math.min((now - coastedAt) / 1000, 1 / 30) : 1 / 60;
     coastedAt = now;
     coasting = stepDrivers(dt);
-    if (coasting) requestAnimationFrame(coast);
+    if (coasting && dead) coastRaf = requestAnimationFrame(coast);
     else coastedAt = 0;
   };
   const startCoast = () => {
     if (coasting || !drivers.size) return;
     coasting = true;
-    requestAnimationFrame(coast);
+    coastRaf = requestAnimationFrame(coast);
   };
 
   const releaseAuxPrograms = (deleteGl: boolean) => {
@@ -4480,6 +4588,7 @@ export function createGlassEngine(): GlassEngine | null {
     resetBatch();
     for (const a of mirrored.values()) {
       dropProbe(a);
+      a.pendingMix = null;
       clearTimeout(a.timer);
       a.timer = 0;
     }
@@ -5038,6 +5147,7 @@ export function createGlassEngine(): GlassEngine | null {
       clearTimeout(a.timer);
       a.timer = 0;
       a.probe = null;
+      a.pendingMix = null;
     }
     mirrored.clear();
     turning.clear();
@@ -5079,7 +5189,6 @@ export function createGlassEngine(): GlassEngine | null {
     }
     pulls.clear();
     startCoast();
-    if (engine === inst) engine = undefined;
   });
   glCanvas.addEventListener("webglcontextrestored", () => {
     if (!contextLost) return;
@@ -5090,15 +5199,17 @@ export function createGlassEngine(): GlassEngine | null {
         v.lost();
         v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
       }
+      if (engine === inst) engine = undefined;
       return;
     }
+    stopCoast();
     dead = false;
+    last = 0;
     for (const v of views) {
       v.dirty = true;
       shown.delete(v);
     }
     meltsChanged = true;
-    if (engine === undefined) engine = inst;
     wake();
   });
 
@@ -5140,6 +5251,7 @@ export function createGlassEngine(): GlassEngine | null {
       const a = mirrored.get(v);
       if (a) {
         dropProbe(a);
+        a.pendingMix = null;
         mirrored.delete(v);
         turning.delete(v);
         clearTimeout(a.timer);
