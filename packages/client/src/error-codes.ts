@@ -205,6 +205,7 @@ export const SERVER_ERROR_CODES = [
   "issue.parent_cycle",
   "issue.parent_scope",
   "issue.spec_empty",
+  "issue.too_many_links",
   "issue.triage_closed",
   "last_owner",
   "list_too_long",

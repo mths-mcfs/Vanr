@@ -7,6 +7,7 @@ import * as s from "../schema.ts";
 const W = "/api/v1/workspaces/:workspaceId/projects" as const;
 const P = `${W}/:projectId` as const;
 const IC = "/api/v1/workspaces/:workspaceId/issues/:issueId/checklists" as const;
+const IL = "/api/v1/workspaces/:workspaceId/issues/:issueId/links" as const;
 const WT = "/api/v1/workspaces/:workspaceId/work-tags" as const;
 const WTP = "/api/v1/workspaces/:workspaceId/work-templates" as const;
 const One = s.field("project", C.Project);
@@ -16,6 +17,8 @@ const Statuses = s.field("statuses", s.array(C.ProjectStatus));
 const Checklist = s.field("checklist", C.IssueChecklist);
 const Checklists = s.field("checklists", s.array(C.IssueChecklist));
 const ChecklistItem = s.field("item", C.IssueChecklistItem);
+const Link = s.field("link", C.IssueLink);
+const Links = s.field("links", s.array(C.IssueLink));
 const Tag = s.field("tag", C.WorkTag);
 const Tags = s.field("tags", s.array(C.WorkTag));
 const Template = s.field("template", C.WorkTemplate);
@@ -56,6 +59,10 @@ export const projects = {
     ChecklistItem,
   ).body<T.IssueChecklistItemPatch>(),
   deleteIssueChecklistItem: e("DELETE", `${IC}/:checklistId/items/:itemId`, NOTHING),
+
+  listIssueLinks: e("GET", IL, Links),
+  createIssueLink: e("POST", IL, Link).body<T.IssueLinkInput>(),
+  deleteIssueLink: e("DELETE", `${IL}/:linkId`, NOTHING),
 
   listWorkTags: e("GET", WT, Tags).query<{ projectId?: string }>(),
   createWorkTag: e("POST", WT, Tag).body<T.WorkTagInput>(),

@@ -164,7 +164,11 @@ function Opened({
     },
   });
 
+  const canEdit = latest && detail.editable && detail.content.kind === "document";
+  const canUpload = latest && detail.editable && detail.content.kind === "file";
+
   const submit = (current: Edit) => {
+    if (!canEdit) return;
     setFailure(null);
     save.mutate(
       {
@@ -200,8 +204,6 @@ function Opened({
     uploads.add([file], { fileId: detail.id, parentVersion: detail.version });
   const sending = uploads.items.some((item) => item.state === "sending" || item.state === "queued");
 
-  const canEdit = latest && detail.editable && detail.content.kind === "document";
-  const canUpload = latest && detail.content.kind === "file";
   const startEdit = () => {
     setConflict(false);
     setEdit({
@@ -313,11 +315,13 @@ function Opened({
               <Textarea
                 aria-label={t("preview.content")}
                 rows={14}
-                // While the save is on its way the text stays as sent, so nothing typed meanwhile is lost.
-                readOnly={save.isPending}
+                // While the save is on its way or after edit access is revoked, keep the draft visible to copy without mutating it.
+                readOnly={save.isPending || !canEdit}
                 value={edit.text}
                 maxLength={DOCUMENT_MAX}
-                onChange={(event) => setEdit({ ...edit, text: event.target.value })}
+                onChange={(event) => {
+                  if (canEdit) setEdit({ ...edit, text: event.target.value });
+                }}
               />
               <div className="drive-preview__edit-actions">
                 <Button
@@ -329,7 +333,12 @@ function Opened({
                 >
                   {conflict ? t("preview.discardMine") : common("action.cancel")}
                 </Button>
-                <Button variant="primary" loading={save.isPending} onClick={() => submit(edit)}>
+                <Button
+                  variant="primary"
+                  disabled={!canEdit}
+                  loading={save.isPending}
+                  onClick={() => submit(edit)}
+                >
                   {conflict ? t("preview.saveOver", { version: edit.parentVersion }) : t("preview.save")}
                 </Button>
               </div>

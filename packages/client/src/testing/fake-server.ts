@@ -8,6 +8,7 @@
 // `route_not_found`, like the server.
 import type * as T from "@vanr/contract";
 import { endpoints, type MethodName } from "../api/index.ts";
+import * as C from "../contract-schemas.ts";
 import { pathParamNames } from "../endpoint.ts";
 import type { ServerErrorCode } from "../errors.ts";
 import * as s from "../schema.ts";
@@ -54,11 +55,71 @@ export interface FakeState {
   projectStatuses: (T.ProjectStatus & { workspaceId: string })[];
   issueColumns: (T.IssueColumn & { workspaceId: string })[];
   issues: (T.Issue & { workspaceId: string; parentId: string | null })[];
+  issueActivity: (T.IssueActivity & { workspaceId: string; issueId: string })[];
   issueChecklists: (T.IssueChecklist & { workspaceId: string })[];
+  issueLinks: (T.IssueLink & { workspaceId: string })[];
   workTags: (T.WorkTag & { workspaceId: string })[];
   workTemplates: (T.WorkTemplate & { workspaceId: string })[];
   issueViews: (T.IssueView & { workspaceId: string })[];
-  files: { id: string; workspaceId: string; channelId: string | null; deletedAt: string | null }[];
+  files: {
+    id: string;
+    workspaceId: string;
+    channelId: string | null;
+    threadId?: string | null;
+    projectId?: string | null;
+    title?: string;
+    kind?: T.FileKind;
+    version?: number;
+    createdBy?: T.ActorRef;
+    updatedBy?: T.ActorRef;
+    content?: T.FileContent;
+    fileName?: string;
+    size?: number;
+    contentType?: string;
+    deletedAt: string | null;
+  }[];
+  uploads: {
+    id: string;
+    workspaceId: string;
+    userId: string;
+    fileId: string | null;
+    parentVersion: number | null;
+    fileName: string;
+    size: number;
+    received: number;
+    contentType: string;
+    title: string | null;
+    channelId: string | null;
+    threadId: string | null;
+    projectId: string | null;
+    status: T.UploadSession["status"];
+    expiresAt: string;
+    resultFileId: string | null;
+    resultVersion: number | null;
+  }[];
+  wikiPages: {
+    id: string;
+    workspaceId: string;
+    slug: string;
+    title: string;
+    deletedAt: string | null;
+    access: { kind: "private"; userIds: string[] } | { kind: "channel"; channelId: string } | null;
+  }[];
+  bases: {
+    id: string;
+    workspaceId: string;
+    title: string;
+    pageId: string | null;
+    sourceFileId: string | null;
+  }[];
+  baseRows: {
+    id: string;
+    workspaceId: string;
+    databaseId: string;
+    tableId: string;
+    title: string;
+    linkedDatabaseIds?: string[];
+  }[];
 }
 
 export interface FakeServerOptions {
@@ -100,6 +161,11 @@ const PRIORITY_SCHEMA = s.literal("high", "low", "medium", "none", "urgent");
 const TEMPLATE_KIND_SCHEMA = s.literal("project", "task");
 const ACTOR_SCHEMA = s.object({ type: s.literal("person", "agent"), id: s.string });
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const COMMENT_FILES_MAX = 10;
+const COMMENT_PAGE_REFS_MAX = 20;
+const MAX_ISSUE_LINKS = 100;
+const UPLOAD_SESSION_MS = 24 * 60 * 60_000;
+const MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024;
 const ISO_DATETIME_OFFSET_RE =
   /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/;
 const CALENDAR_MAX_RANGE_DAYS = 400;
@@ -580,7 +646,9 @@ function sampleState(): FakeState {
     ],
     issueColumns: seedWorkspaceColumns(workspaceId),
     issues: [],
+    issueActivity: [],
     issueChecklists: [],
+    issueLinks: [],
     workTags: [],
     workTemplates: [
       {
@@ -649,6 +717,10 @@ function sampleState(): FakeState {
     ],
     issueViews: [],
     files: [],
+    uploads: [],
+    wikiPages: [],
+    bases: [],
+    baseRows: [],
   };
 }
 
@@ -694,11 +766,17 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         projectStatuses: [],
         issueColumns: [],
         issues: [],
+        issueActivity: [],
         issueChecklists: [],
+        issueLinks: [],
         workTags: [],
         workTemplates: [],
         issueViews: [],
         files: [],
+        uploads: [],
+        wikiPages: [],
+        bases: [],
+        baseRows: [],
       }
     : sampleState();
   let me: string | null =
@@ -818,7 +896,219 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
     const f = state.files.find(
       (x) => x.id === fileId && x.workspaceId === m.workspaceId && x.deletedAt === null,
     );
-    return Boolean(f && (f.channelId === null || readsChannel(m, f.channelId)));
+    if (!f) return false;
+    if (f.projectId) {
+      const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === f.projectId);
+      if (!p || projectRoleOf(m, p) === "none") return false;
+    }
+    return f.channelId === null || readsChannel(m, f.channelId);
+  };
+  const canReadWikiPage = (
+    m: FakeState["members"][number],
+    page: FakeState["wikiPages"][number],
+  ): boolean => {
+    if (page.workspaceId !== m.workspaceId || page.deletedAt !== null) return false;
+    if (!page.access) return true;
+    if (page.access.kind === "private") return page.access.userIds.includes(m.userId);
+    return readsChannel(m, page.access.channelId);
+  };
+  const canReadBase = (m: FakeState["members"][number], base: FakeState["bases"][number]): boolean => {
+    if (base.workspaceId !== m.workspaceId) return false;
+    if (base.pageId) {
+      const page = state.wikiPages.find((p) => p.workspaceId === m.workspaceId && p.id === base.pageId);
+      if (!page || !canReadWikiPage(m, page)) return false;
+    }
+    if (base.sourceFileId && !canSeeFile(m, base.sourceFileId)) return false;
+    return true;
+  };
+  const parseHttpUrl = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2000) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  };
+  const canWriteFileProject = (m: FakeState["members"][number], f: FakeState["files"][number]): boolean => {
+    if (!f.projectId) return true;
+    const p = state.projects.find((x) => x.workspaceId === m.workspaceId && x.id === f.projectId);
+    if (!p) return false;
+    const role = projectRoleOf(m, p);
+    return role === "editor" || role === "manager";
+  };
+  const toFileSummary = (f: FakeState["files"][number], m: FakeState["members"][number]): T.File => {
+    const canWrite = canWriteFileProject(m, f);
+    const createdBy = f.createdBy ?? { type: "person", id: m.userId };
+    const mayDelete = isAdmin(m.role) || (createdBy.type === "person" && createdBy.id === m.userId);
+    return {
+      id: f.id,
+      title: f.title ?? f.id,
+      kind: f.kind ?? "file",
+      version: f.version ?? 1,
+      createdBy,
+      updatedBy: f.updatedBy ?? createdBy,
+      createdAt: SAMPLE_TIME,
+      updatedAt: SAMPLE_TIME,
+      channelId: f.channelId,
+      threadId: f.threadId ?? null,
+      projectId: f.projectId ?? null,
+      deletable: canWrite && mayDelete,
+    };
+  };
+  const toFileDetail = (
+    f: FakeState["files"][number],
+    m: FakeState["members"][number],
+    fileName?: string,
+    size?: number,
+    contentType?: string,
+    viewVersion?: number,
+  ): T.FileDetail => {
+    const canWrite = canWriteFileProject(m, f);
+    const resolvedType = contentType ?? f.contentType ?? "application/octet-stream";
+    return {
+      ...toFileSummary(f, m),
+      content: f.content ?? {
+        kind: "file",
+        name: fileName ?? f.fileName ?? f.title ?? f.id,
+        contentType: resolvedType,
+        size: size ?? f.size ?? 0,
+        text: null,
+        detectedType: resolvedType,
+        extract: "none",
+        extractError: null,
+        totalPages: 0,
+        hasThumb: false,
+        hasPreview: false,
+      },
+      viewVersion: viewVersion ?? f.version ?? 1,
+      editable: canWrite,
+    };
+  };
+  const parseOptionalProjectId = (raw: string | undefined): string | null => {
+    if (raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 64) {
+      throw new Fail(400, "invalid_request", "Invalid projectId");
+    }
+    return trimmed;
+  };
+  const activeUploadFor = (m: FakeState["members"][number], uploadId: string | undefined) => {
+    const upload = state.uploads.find(
+      (u) => u.id === uploadId && u.workspaceId === m.workspaceId && u.userId === m.userId,
+    );
+    if (!upload || Date.parse(upload.expiresAt) <= now().getTime()) {
+      throw new Fail(404, "not_found", "Upload not found");
+    }
+    return upload;
+  };
+  const toUploadSession = (upload: FakeState["uploads"][number]): T.UploadSession => ({
+    id: upload.id,
+    offset: upload.received,
+    size: upload.size,
+    partSize: 8 * 1024 * 1024,
+    status: upload.status,
+    expiresAt: upload.expiresAt,
+    fileId: upload.resultFileId,
+  });
+  const linkTargetExists = (link: FakeState["issueLinks"][number]): boolean => {
+    if (link.targetKind === "url") return true;
+    if (link.targetKind === "wiki_page") {
+      return Boolean(
+        link.targetId &&
+          state.wikiPages.some((p) => p.workspaceId === link.workspaceId && p.id === link.targetId),
+      );
+    }
+    if (link.targetKind === "base") {
+      return Boolean(
+        link.targetId &&
+          state.bases.some((b) => b.workspaceId === link.workspaceId && b.id === link.targetId),
+      );
+    }
+    const dbId = link.targetMeta?.databaseId;
+    if (!link.targetId || !dbId) return false;
+    if (!state.bases.some((b) => b.workspaceId === link.workspaceId && b.id === dbId)) return false;
+    const row = state.baseRows.find((r) => r.workspaceId === link.workspaceId && r.id === link.targetId);
+    if (!row) return false;
+    if (!state.bases.some((b) => b.workspaceId === link.workspaceId && b.id === row.databaseId)) return false;
+    if (link.targetMeta?.tableId && link.targetMeta.tableId !== row.tableId) return false;
+    return row.databaseId === dbId || (row.linkedDatabaseIds ?? []).includes(dbId);
+  };
+  const hydrateActivity = (
+    m: FakeState["members"][number],
+    entry: FakeState["issueActivity"][number],
+  ): T.IssueActivity => {
+    const { workspaceId: _w, issueId: _i, ...rest } = entry;
+    const attachments = entry.attachments.filter((id) => canSeeFile(m, id));
+    const pageRefs: T.IssuePageRef[] = [];
+    for (const ref of entry.pageRefs ?? []) {
+      const page = state.wikiPages.find((p) => p.id === ref.pageId && canReadWikiPage(m, p));
+      if (page) pageRefs.push({ pageId: page.id, slug: page.slug, title: page.title });
+    }
+    return {
+      ...rest,
+      attachments,
+      ...(pageRefs.length > 0 ? { pageRefs } : { pageRefs: undefined }),
+    };
+  };
+  const resolveLink = (
+    m: FakeState["members"][number],
+    link: FakeState["issueLinks"][number],
+  ): T.IssueLink | null => {
+    const { workspaceId: _w, ...rest } = link;
+    if (link.targetKind === "wiki_page") {
+      const page = link.targetId
+        ? state.wikiPages.find((p) => p.id === link.targetId && canReadWikiPage(m, p))
+        : undefined;
+      if (!page) return null;
+      return {
+        ...rest,
+        targetId: page.id,
+        targetMeta: { slug: page.slug },
+        label: link.label?.trim() || page.title,
+        url: null,
+      };
+    }
+    if (link.targetKind === "base") {
+      const base = link.targetId
+        ? state.bases.find((b) => b.id === link.targetId && canReadBase(m, b))
+        : undefined;
+      if (!base) return null;
+      return {
+        ...rest,
+        targetId: base.id,
+        targetMeta: null,
+        label: link.label?.trim() || base.title,
+        url: null,
+      };
+    }
+    if (link.targetKind === "base_row") {
+      const databaseId = link.targetMeta?.databaseId;
+      const requestedBase = databaseId
+        ? state.bases.find((b) => b.id === databaseId && canReadBase(m, b))
+        : undefined;
+      if (!requestedBase || !link.targetId) return null;
+      const row = state.baseRows.find((r) => r.workspaceId === m.workspaceId && r.id === link.targetId);
+      if (!row) return null;
+      const ownerBase = state.bases.find((b) => b.id === row.databaseId && canReadBase(m, b));
+      if (!ownerBase) return null;
+      if (link.targetMeta?.tableId && link.targetMeta.tableId !== row.tableId) return null;
+      if (row.databaseId !== requestedBase.id && !(row.linkedDatabaseIds ?? []).includes(requestedBase.id)) {
+        return null;
+      }
+      return {
+        ...rest,
+        targetId: row.id,
+        targetMeta: { databaseId: requestedBase.id, tableId: row.tableId },
+        label: link.label?.trim() || row.title || "Untitled",
+        url: null,
+      };
+    }
+    const safeUrl = link.url ? parseHttpUrl(link.url) : null;
+    if (!safeUrl) return null;
+    return { ...rest, targetId: null, targetMeta: null, url: safeUrl };
   };
   const workspaceColumnsOf = (workspaceId: string) => {
     let cols = state.issueColumns.filter((x) => x.workspaceId === workspaceId);
@@ -2162,6 +2452,501 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       state.workTags = state.workTags.filter((t) => t !== tag);
       return null;
     },
+    listFiles: (req) => {
+      const m = membership(req.params.workspaceId);
+      return {
+        files: state.files
+          .filter((f) => f.workspaceId === m.workspaceId && f.deletedAt === null && canSeeFile(m, f.id))
+          .map((f) => toFileSummary(f, m)),
+      };
+    },
+    getFile: (req) => {
+      const m = membership(req.params.workspaceId);
+      if (!canSeeFile(m, req.params.fileId ?? "")) throw new Fail(404, "not_found", "File not found");
+      const f = state.files.find((x) => x.id === req.params.fileId && x.workspaceId === m.workspaceId);
+      if (!f) throw new Fail(404, "not_found", "File not found");
+      return toFileDetail(f, m);
+    },
+    createFile: (req) => {
+      const m = membership(req.params.workspaceId);
+      const input = bodyOf(
+        s.object({
+          title: s.string,
+          content: C.FileContent,
+          channelId: s.optional(s.string),
+          threadId: s.optional(s.string),
+          projectId: s.optional(s.string),
+          note: s.optional(s.string),
+        }),
+        req.body,
+      );
+      const title = input.title.trim();
+      if (!title || title.length > 200) throw new Fail(400, "invalid_request", "A file needs a title");
+      if (input.content.kind === "file") {
+        throw new Fail(400, "invalid_request", "Use uploadFile for binary files");
+      }
+      if (input.threadId && !input.channelId) {
+        throw new Fail(400, "invalid_request", "threadId needs channelId");
+      }
+      const projectId = parseOptionalProjectId(input.projectId);
+      const channelId = input.channelId?.trim() || null;
+      const threadId = input.threadId?.trim() || null;
+      if (projectId) requireProjectAction(m, projectId, "edit_task");
+      if (channelId && !readsChannel(m, channelId)) throw new Fail(404, "not_found", "Channel not found");
+      const actor: T.ActorRef = { type: "person", id: m.userId };
+      const created: FakeState["files"][number] = {
+        id: newId("file_"),
+        workspaceId: m.workspaceId,
+        channelId,
+        threadId,
+        projectId,
+        title,
+        kind: input.content.kind,
+        version: 1,
+        createdBy: actor,
+        updatedBy: actor,
+        content: input.content,
+        deletedAt: null,
+      };
+      state.files.push(created);
+      return toFileDetail(created, m);
+    },
+    uploadFile: (req) => {
+      const m = membership(req.params.workspaceId);
+      if (!(req.body instanceof FormData)) {
+        throw new Fail(400, "file_required", "Send the file as multipart/form-data");
+      }
+      const entry = req.body.get("file");
+      if (!(entry instanceof Blob)) throw new Fail(400, "file_required", "Attach a file");
+      const fileName =
+        "name" in entry && typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : "file";
+      const titleRaw = req.body.get("title");
+      const title = typeof titleRaw === "string" && titleRaw.trim() ? titleRaw.trim() : fileName;
+      const channelRaw = req.body.get("channelId");
+      const channelId = typeof channelRaw === "string" && channelRaw.trim() ? channelRaw.trim() : null;
+      const threadRaw = req.body.get("threadId");
+      const threadId = typeof threadRaw === "string" && threadRaw.trim() ? threadRaw.trim() : null;
+      const projectRaw = req.body.get("projectId");
+      const projectId = typeof projectRaw === "string" && projectRaw.trim() ? projectRaw.trim() : null;
+      if (threadId && !channelId) throw new Fail(400, "invalid_request", "threadId needs channelId");
+      if (projectId) requireProjectAction(m, projectId, "edit_task");
+      if (channelId && !readsChannel(m, channelId)) throw new Fail(404, "not_found", "Channel not found");
+      const actor: T.ActorRef = { type: "person", id: m.userId };
+      const contentType = entry.type || "application/octet-stream";
+      const created: FakeState["files"][number] = {
+        id: newId("file_"),
+        workspaceId: m.workspaceId,
+        channelId,
+        threadId,
+        projectId,
+        title,
+        kind: "file",
+        version: 1,
+        createdBy: actor,
+        updatedBy: actor,
+        fileName,
+        size: entry.size,
+        contentType,
+        deletedAt: null,
+      };
+      state.files.push(created);
+      return toFileDetail(created, m, fileName, entry.size, contentType);
+    },
+    createFileUpload: (req) => {
+      const m = membership(req.params.workspaceId);
+      const input = bodyOf(
+        s.object({
+          fileName: s.string,
+          size: s.number,
+          contentType: s.optional(s.string),
+          title: s.optional(s.string),
+          channelId: s.optional(s.string),
+          threadId: s.optional(s.string),
+          projectId: s.optional(s.string),
+          note: s.optional(s.string),
+          fileId: s.optional(s.string),
+          parentVersion: s.optional(s.number),
+          sha256: s.optional(s.string),
+        }),
+        req.body,
+      );
+      const fileName = input.fileName.trim();
+      if (!fileName) throw new Fail(400, "invalid_request", "fileName is required");
+      if (!Number.isInteger(input.size) || input.size < 0) {
+        throw new Fail(400, "invalid_request", "size must be a non-negative integer");
+      }
+      const requestedProjectId = parseOptionalProjectId(input.projectId);
+      let sessionProjectId: string | null = null;
+      let targetFileId: string | null = null;
+      if (input.fileId) {
+        if (!canSeeFile(m, input.fileId)) throw new Fail(404, "not_found", "File not found");
+        const target = state.files.find(
+          (f) => f.id === input.fileId && f.workspaceId === m.workspaceId && f.deletedAt === null,
+        );
+        if (!target) throw new Fail(404, "not_found", "File not found");
+        const targetKind = target.kind ?? "file";
+        if (targetKind !== "file") {
+          throw new Fail(400, "file.kind_mismatch", `This file is a ${targetKind}`, { kind: targetKind });
+        }
+        if (input.projectId !== undefined && requestedProjectId !== (target.projectId ?? null)) {
+          throw new Fail(400, "invalid_request", "projectId cannot differ from the target file's project");
+        }
+        if (target.projectId) requireProjectAction(m, target.projectId, "edit_task");
+        sessionProjectId = target.projectId ?? null;
+        targetFileId = target.id;
+      } else {
+        if (input.threadId && !input.channelId) {
+          throw new Fail(400, "invalid_request", "threadId needs channelId");
+        }
+        sessionProjectId = requestedProjectId;
+        if (sessionProjectId) requireProjectAction(m, sessionProjectId, "edit_task");
+        if (input.channelId && !readsChannel(m, input.channelId)) {
+          throw new Fail(404, "not_found", "Channel not found");
+        }
+      }
+      const upload: FakeState["uploads"][number] = {
+        id: newId("upl_"),
+        workspaceId: m.workspaceId,
+        userId: m.userId,
+        fileId: targetFileId,
+        parentVersion: input.parentVersion ?? null,
+        fileName,
+        size: input.size,
+        received: 0,
+        contentType: input.contentType ?? "application/octet-stream",
+        title: input.title ?? null,
+        channelId: input.channelId ?? null,
+        threadId: input.threadId ?? null,
+        projectId: sessionProjectId,
+        status: "open",
+        expiresAt: new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString(),
+        resultFileId: null,
+        resultVersion: null,
+      };
+      state.uploads.push(upload);
+      return toUploadSession(upload);
+    },
+    getFileUpload: (req) => {
+      const m = membership(req.params.workspaceId);
+      const upload = activeUploadFor(m, req.params.uploadId);
+      return toUploadSession(upload);
+    },
+    replaceFileUpload: (req) => {
+      const m = membership(req.params.workspaceId);
+      const upload = activeUploadFor(m, req.params.uploadId);
+      if (upload.status !== "open") throw new Fail(409, "upload.closed", "This upload is already finishing");
+      const offset = Number(req.query.get("offset") ?? "-1");
+      if (offset !== upload.received) {
+        throw new Fail(409, "upload.offset_mismatch", "Wrong offset", { offset: upload.received });
+      }
+      const len =
+        req.body instanceof Blob
+          ? req.body.size
+          : req.body instanceof ArrayBuffer
+            ? req.body.byteLength
+            : ArrayBuffer.isView(req.body)
+              ? req.body.byteLength
+              : typeof req.body === "string"
+                ? new TextEncoder().encode(req.body).byteLength
+                : 0;
+      if (len > MAX_UPLOAD_PART_BYTES || offset + len > upload.size) {
+        throw new Fail(413, "upload.part_too_large", "The part goes past the limit or the file size", {
+          maxBytes: Math.min(MAX_UPLOAD_PART_BYTES, upload.size - offset),
+        });
+      }
+      if (len === 0 && upload.size > 0) {
+        throw new Fail(400, "upload.empty_part", "The part is empty");
+      }
+      upload.received += len;
+      upload.expiresAt = new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString();
+      return toUploadSession(upload);
+    },
+    completeFileUpload: (req) => {
+      const m = membership(req.params.workspaceId);
+      const upload = activeUploadFor(m, req.params.uploadId);
+      if (upload.status === "done" && upload.resultFileId) {
+        if (!canSeeFile(m, upload.resultFileId)) throw new Fail(404, "not_found", "File not found");
+        const done = state.files.find(
+          (f) => f.id === upload.resultFileId && f.workspaceId === m.workspaceId && f.deletedAt === null,
+        );
+        if (!done) throw new Fail(404, "not_found", "File not found");
+        return toFileDetail(
+          done,
+          m,
+          upload.fileName,
+          upload.size,
+          upload.contentType,
+          upload.resultVersion ?? done.version ?? 1,
+        );
+      }
+      if (upload.received < upload.size) {
+        throw new Fail(409, "upload.incomplete", "Parts missing", { offset: upload.received });
+      }
+      const actor: T.ActorRef = { type: "person", id: m.userId };
+      if (upload.fileId) {
+        if (!canSeeFile(m, upload.fileId)) throw new Fail(404, "not_found", "File not found");
+        const target = state.files.find(
+          (f) => f.id === upload.fileId && f.workspaceId === m.workspaceId && f.deletedAt === null,
+        );
+        if (!target) throw new Fail(404, "not_found", "File not found");
+        const targetKind = target.kind ?? "file";
+        if (targetKind !== "file") {
+          throw new Fail(400, "file.kind_mismatch", `This file is a ${targetKind}`, { kind: targetKind });
+        }
+        if (target.projectId) requireProjectAction(m, target.projectId, "edit_task");
+        const currentVersion = target.version ?? 1;
+        if (upload.parentVersion !== null && upload.parentVersion !== currentVersion) {
+          throw new Fail(409, "file.version_conflict", "Someone saved a newer version", {
+            currentVersion,
+          });
+        }
+        const nextVersion = currentVersion + 1;
+        target.version = nextVersion;
+        target.updatedBy = actor;
+        target.fileName = upload.fileName;
+        target.size = upload.size;
+        target.contentType = upload.contentType;
+        upload.status = "done";
+        upload.resultFileId = target.id;
+        upload.resultVersion = nextVersion;
+        return toFileDetail(target, m, upload.fileName, upload.size, upload.contentType, nextVersion);
+      }
+      if (upload.projectId) requireProjectAction(m, upload.projectId, "edit_task");
+      if (upload.channelId && !readsChannel(m, upload.channelId)) {
+        throw new Fail(404, "not_found", "Channel not found");
+      }
+      const created: FakeState["files"][number] = {
+        id: newId("file_"),
+        workspaceId: m.workspaceId,
+        channelId: upload.channelId,
+        threadId: upload.threadId,
+        projectId: upload.projectId,
+        title: upload.title ?? upload.fileName,
+        kind: "file",
+        version: 1,
+        createdBy: actor,
+        updatedBy: actor,
+        fileName: upload.fileName,
+        size: upload.size,
+        contentType: upload.contentType,
+        deletedAt: null,
+      };
+      state.files.push(created);
+      upload.status = "done";
+      upload.resultFileId = created.id;
+      upload.resultVersion = 1;
+      return toFileDetail(created, m, upload.fileName, upload.size, upload.contentType, 1);
+    },
+    getIssueActivity: (req) => {
+      const { m, issue } = requireIssue(req, "view");
+      return {
+        activity: state.issueActivity
+          .filter((a) => a.workspaceId === m.workspaceId && a.issueId === issue.id)
+          .map((a) => hydrateActivity(m, a)),
+      };
+    },
+    createIssueComment: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const input = bodyOf(
+        s.object({
+          text: s.string,
+          attachedFileIds: s.optional(s.array(s.string)),
+          pageRefs: s.optional(
+            s.array(s.object({ pageId: s.string, slug: s.optional(s.string), title: s.string })),
+          ),
+        }),
+        req.body,
+      );
+      const trimmed = input.text.trim();
+      if (!trimmed || trimmed.length > 20_000) {
+        throw new Fail(400, "invalid_request", "A comment needs text");
+      }
+      const rawAttached = input.attachedFileIds ?? [];
+      if (rawAttached.length > COMMENT_FILES_MAX) {
+        throw new Fail(400, "invalid_request", `At most ${COMMENT_FILES_MAX} attachments per comment`);
+      }
+      const rawPageRefs = input.pageRefs ?? [];
+      if (rawPageRefs.length > COMMENT_PAGE_REFS_MAX) {
+        throw new Fail(
+          400,
+          "invalid_request",
+          `At most ${COMMENT_PAGE_REFS_MAX} page references per comment`,
+        );
+      }
+      const attachments = [...new Set(rawAttached)];
+      for (const fileId of attachments) {
+        if (!canSeeFile(m, fileId)) throw new Fail(404, "not_found", "File not found");
+      }
+      const pageRefs: T.IssuePageRef[] = [];
+      for (const pageId of new Set(rawPageRefs.map((p) => p.pageId))) {
+        const page = state.wikiPages.find((p) => p.id === pageId && canReadWikiPage(m, p));
+        if (!page) throw new Fail(404, "not_found", "Page not found");
+        pageRefs.push({ pageId: page.id, slug: page.slug, title: page.title });
+      }
+      const entry: FakeState["issueActivity"][number] = {
+        id: newId("iact_"),
+        workspaceId: m.workspaceId,
+        issueId: issue.id,
+        kind: "comment",
+        event: null,
+        textKey: null,
+        textVars: null,
+        text: trimmed,
+        author: { type: "person", id: m.userId },
+        createdAt: now().toISOString(),
+        auto: false,
+        attachments,
+        ...(pageRefs.length > 0 ? { pageRefs } : {}),
+      };
+      state.issueActivity.push(entry);
+      return hydrateActivity(m, entry);
+    },
+    removeCommentAttachment: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const entry = state.issueActivity.find(
+        (a) =>
+          a.workspaceId === m.workspaceId &&
+          a.issueId === issue.id &&
+          a.id === req.params.activityId &&
+          a.kind === "comment",
+      );
+      if (!entry) throw new Fail(404, "not_found", "Comment not found");
+      const fileId = req.params.fileId ?? "";
+      if (!entry.attachments.includes(fileId) || !canSeeFile(m, fileId)) {
+        throw new Fail(404, "not_found", "Attachment not found");
+      }
+      entry.attachments = entry.attachments.filter((id) => id !== fileId);
+      return hydrateActivity(m, entry);
+    },
+    listIssueLinks: (req) => {
+      const { m, issue } = requireIssue(req, "view");
+      const links = state.issueLinks
+        .filter((l) => l.workspaceId === m.workspaceId && l.issueId === issue.id)
+        .map((l) => resolveLink(m, l))
+        .filter((l): l is T.IssueLink => l !== null);
+      return { links };
+    },
+    createIssueLink: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const input = bodyOf(
+        s.object({
+          targetKind: s.literal("wiki_page", "base", "base_row", "url"),
+          targetId: s.optional(s.nullable(s.string)),
+          targetMeta: s.optional(
+            s.nullable(
+              s.object({
+                slug: s.optional(s.string),
+                databaseId: s.optional(s.string),
+                tableId: s.optional(s.string),
+              }),
+            ),
+          ),
+          label: s.optional(s.nullable(s.string)),
+          url: s.optional(s.nullable(s.string)),
+        }),
+        req.body,
+      );
+      const label = input.label?.trim() || null;
+      let targetId: string | null = null;
+      let targetMeta: T.IssueLinkMeta | null = null;
+      let url: string | null = null;
+      if (input.targetKind === "url") {
+        if (!input.url) throw new Fail(400, "invalid_url", "URL is required");
+        if (input.targetId) throw new Fail(400, "invalid_request", "URL links do not take targetId");
+        const parsed = parseHttpUrl(input.url);
+        if (!parsed) throw new Fail(400, "invalid_url", "URL must use http:// or https://");
+        url = parsed;
+      } else if (input.targetKind === "wiki_page") {
+        if (!input.targetId?.trim() || input.url)
+          throw new Fail(400, "invalid_request", "Invalid wiki_page link");
+        const page = state.wikiPages.find((p) => p.id === input.targetId?.trim() && canReadWikiPage(m, p));
+        if (!page) throw new Fail(404, "not_found", "Page not found");
+        targetId = page.id;
+        targetMeta = { slug: page.slug };
+      } else if (input.targetKind === "base") {
+        if (!input.targetId?.trim() || input.url) throw new Fail(400, "invalid_request", "Invalid base link");
+        const base = state.bases.find((b) => b.id === input.targetId?.trim() && canReadBase(m, b));
+        if (!base) throw new Fail(404, "not_found", "Database not found");
+        targetId = base.id;
+      } else {
+        const dbId = input.targetMeta?.databaseId?.trim();
+        if (!input.targetId?.trim() || !dbId || input.url) {
+          throw new Fail(400, "invalid_request", "base_row requires targetId and targetMeta.databaseId");
+        }
+        const requestedBase = state.bases.find((b) => b.id === dbId && canReadBase(m, b));
+        const row = state.baseRows.find(
+          (r) => r.workspaceId === m.workspaceId && r.id === input.targetId?.trim(),
+        );
+        const ownerBase = row
+          ? state.bases.find((b) => b.id === row.databaseId && canReadBase(m, b))
+          : undefined;
+        if (
+          !requestedBase ||
+          !row ||
+          !ownerBase ||
+          (input.targetMeta?.tableId && input.targetMeta.tableId !== row.tableId) ||
+          (row.databaseId !== requestedBase.id && !(row.linkedDatabaseIds ?? []).includes(requestedBase.id))
+        ) {
+          throw new Fail(404, "not_found", "Row not found");
+        }
+        targetId = row.id;
+        targetMeta = { databaseId: requestedBase.id, tableId: row.tableId };
+      }
+      const dup = state.issueLinks.find(
+        (l) =>
+          l.workspaceId === m.workspaceId &&
+          l.issueId === issue.id &&
+          l.targetKind === input.targetKind &&
+          (input.targetKind === "url"
+            ? l.url === url
+            : input.targetKind === "base_row"
+              ? l.targetId === targetId && l.targetMeta?.databaseId === targetMeta?.databaseId
+              : l.targetId === targetId),
+      );
+      if (dup) {
+        const resolved = resolveLink(m, dup);
+        if (resolved) return json({ link: resolved }, 200);
+      }
+      let existingCount = state.issueLinks.filter(
+        (l) => l.workspaceId === m.workspaceId && l.issueId === issue.id,
+      ).length;
+      if (existingCount >= MAX_ISSUE_LINKS) {
+        state.issueLinks = state.issueLinks.filter(
+          (l) => !(l.workspaceId === m.workspaceId && l.issueId === issue.id) || linkTargetExists(l),
+        );
+        existingCount = state.issueLinks.filter(
+          (l) => l.workspaceId === m.workspaceId && l.issueId === issue.id,
+        ).length;
+      }
+      if (existingCount >= MAX_ISSUE_LINKS) {
+        throw new Fail(409, "issue.too_many_links", `An issue can have at most ${MAX_ISSUE_LINKS} links`);
+      }
+      const created: FakeState["issueLinks"][number] = {
+        id: newId("ilnk_"),
+        workspaceId: m.workspaceId,
+        issueId: issue.id,
+        targetKind: input.targetKind,
+        targetId,
+        targetMeta,
+        label,
+        url,
+        createdBy: m.userId,
+        createdAt: now().toISOString(),
+      };
+      state.issueLinks.push(created);
+      const resolved = resolveLink(m, created);
+      if (!resolved) throw new Fail(404, "not_found", "Link target not found");
+      return json({ link: resolved }, 201);
+    },
+    deleteIssueLink: (req) => {
+      const { m, issue } = requireIssue(req, "edit");
+      const before = state.issueLinks.length;
+      state.issueLinks = state.issueLinks.filter(
+        (l) => !(l.workspaceId === m.workspaceId && l.issueId === issue.id && l.id === req.params.linkId),
+      );
+      if (state.issueLinks.length === before) throw new Fail(404, "not_found", "Link not found");
+      return null;
+    },
     getMyWork: (req) => {
       const m = membership(req.params.workspaceId);
       const rawToday = req.query.get("today");
@@ -2982,10 +3767,20 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       } catch {
         return errorResponse(400, "invalid_request", "Body is not valid JSON");
       }
+    } else if (
+      init.body instanceof FormData ||
+      init.body instanceof Blob ||
+      init.body instanceof Uint8Array
+    ) {
+      body = init.body;
     }
     try {
       const out = handler({ params, query: u.searchParams, body });
-      return out === null || out === undefined ? new Response(null, { status: 204 }) : json(out);
+      return out === null || out === undefined
+        ? new Response(null, { status: 204 })
+        : out instanceof Response
+          ? out
+          : json(out);
     } catch (err) {
       if (err instanceof Fail) return errorResponse(err.status, err.code, err.message, err.params);
       return errorResponse(500, "internal", "The fake server failed");

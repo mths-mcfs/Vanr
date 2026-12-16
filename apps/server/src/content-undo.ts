@@ -399,7 +399,7 @@ export const CONTENT_UNDOERS: Record<
     async redo(deps, row, actorUserId) {
       const file = await seenFile(deps, row, actorUserId, true);
       if (!file.deletedAt) throw changed("The file is not in the trash");
-      await restoreFile(deps, file);
+      await restoreFile(deps, file, person(actorUserId));
     },
   },
   file_updated: {

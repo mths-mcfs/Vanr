@@ -298,7 +298,12 @@ export const work = {
     "POST",
     "/api/v1/workspaces/:workspaceId/issues/:issueId/comments",
     C.IssueActivity,
-  ).body<{ text: string; attachedFileIds?: string[] }>(),
+  ).body<T.IssueCommentInput>(),
+  removeCommentAttachment: e(
+    "DELETE",
+    "/api/v1/workspaces/:workspaceId/issues/:issueId/activity/:activityId/attachments/:fileId",
+    C.IssueActivity,
+  ),
   askIssueAgent: e("POST", "/api/v1/workspaces/:workspaceId/issues/:issueId/ask-agent", C.Issue).body<{
     agentId: string;
     delegation?: T.DelegationLimit | null;

@@ -32,6 +32,7 @@ import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
 import { registerProcesses } from "./routes/processes";
 import { registerProjectExtras } from "./routes/project-extras";
+import { registerProjectLinks } from "./routes/project-links";
 import { registerProjects } from "./routes/projects";
 import { registerPush } from "./routes/push";
 import { registerRoutines } from "./routes/routines";
@@ -182,6 +183,7 @@ export function createApp(
   registerIssueFields(app);
   registerProjects(app);
   registerProjectExtras(app);
+  registerProjectLinks(app);
   registerWorkProductivity(app);
   registerCalendar(app);
   registerDebates(app);

@@ -27,6 +27,19 @@ type Host = FilesHost & {
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   /** Whether the person can open a non-deleted Drive file in the workspace. */
   canSeeFile?: (userId: string, fileId: string, workspaceId: string) => boolean;
+  /** Resolves an active, readable Wiki page for `scope` (null when deleted or inaccessible). */
+  resolveWikiPage?: (scope: Scope, pageId: string) => T.IssuePageRef | null;
+  /** Resolves an active, readable Base for `scope` (null when missing or inaccessible). */
+  resolveBase?: (scope: Scope, baseId: string) => { id: string; title: string } | null;
+  /** Resolves an active, readable Base row for `scope` (null when missing or inaccessible). */
+  resolveBaseRow?: (
+    scope: Scope,
+    databaseId: string,
+    rowId: string,
+    tableId?: string,
+  ) => { id: string; databaseId: string; tableId: string; title: string } | null;
+  /** Whether a link target still exists in storage (regardless of trash/ACL) for orphan pruning. */
+  linkTargetExists?: (link: T.IssueLink & { workspaceId: string }) => boolean;
   /** Every message, for a spec drafted from a conversation. */
   messages: () => T.Message[];
 };
@@ -72,6 +85,9 @@ const fail = (status: number, code: string, message: string) => reply(status, { 
 const missing = () => fail(404, "not_found", "Issue not found");
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const COMMENT_FILES_MAX = 10;
+const COMMENT_PAGE_REFS_MAX = 20;
+const MAX_ISSUE_LINKS = 100;
 const isIsoDate = (value: string) => {
   if (!ISO_DATE_RE.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
@@ -447,6 +463,7 @@ export class FakeWork {
   projectStatuses: FakeColumn[] = [];
   issues: FakeIssue[] = [];
   checklists: (T.IssueChecklist & { workspaceId: string })[] = [];
+  links: (T.IssueLink & { workspaceId: string })[] = [];
   workTags: (T.WorkTag & { workspaceId: string })[] = [];
   workTemplates: (T.WorkTemplate & { workspaceId: string })[] = [];
   activity: FakeActivity[] = [];
@@ -497,6 +514,7 @@ export class FakeWork {
     this.projectStatuses = [];
     this.issues = [];
     this.checklists = [];
+    this.links = [];
     this.workTags = [];
     this.workTemplates = [];
     this.activity = [];
@@ -1242,6 +1260,104 @@ export class FakeWork {
     return (
       project.visibility === "workspace" || (project.visibility === "sector" && project.sectorId !== null)
     );
+  }
+
+  /** Whether `scope` can view a project (for project-scoped Drive files). */
+  canSeeProject(scope: Scope, projectId: string): boolean {
+    const project = this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === projectId);
+    return project !== undefined && this.projectRole(scope, project) !== "none";
+  }
+
+  /** Whether a project is restricted (`private` or `sector`) for search visibility parity. */
+  isProjectRestricted(workspaceId: string, projectId: string): boolean {
+    const project = this.projects.find((p) => p.workspaceId === workspaceId && p.id === projectId);
+    return project === undefined || project.visibility !== "workspace";
+  }
+
+  /** Validates project upload/comment access (404 invisible, 403 viewer, null allowed). */
+  checkProjectUpload(scope: Scope, projectId: string): FilesReply | null {
+    const project = this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === projectId);
+    if (!project) return fail(404, "not_found", "Project not found");
+    const role = this.projectRole(scope, project);
+    if (role === "none") return fail(404, "not_found", "Project not found");
+    if (role === "viewer") return fail(403, "forbidden", "You don't have permission for this project action");
+    return null;
+  }
+
+  private hydrateActivity(scope: Scope, entry: FakeActivity): T.IssueActivity {
+    const { issueId: _, ...rest } = entry;
+    const attachments = this.host.canSeeFile
+      ? entry.attachments.filter((id) => this.host.canSeeFile?.(scope.user.id, id, scope.workspaceId))
+      : entry.attachments;
+    const pageRefs: T.IssuePageRef[] = [];
+    if (entry.pageRefs && entry.pageRefs.length > 0) {
+      for (const ref of entry.pageRefs) {
+        const live = this.host.resolveWikiPage ? this.host.resolveWikiPage(scope, ref.pageId) : ref;
+        if (live) pageRefs.push(live);
+      }
+    }
+    return {
+      ...rest,
+      attachments,
+      ...(pageRefs.length > 0 ? { pageRefs } : { pageRefs: undefined }),
+    };
+  }
+
+  private parseHttpUrl(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2000) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+      return trimmed;
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveLink(scope: Scope, link: T.IssueLink & { workspaceId: string }): T.IssueLink | null {
+    const { workspaceId: _, ...rest } = link;
+    if (link.targetKind === "wiki_page") {
+      if (!link.targetId) return null;
+      const page = this.host.resolveWikiPage?.(scope, link.targetId) ?? null;
+      if (!page) return null;
+      return {
+        ...rest,
+        targetId: page.pageId,
+        targetMeta: page.slug ? { slug: page.slug } : null,
+        label: link.label?.trim() || page.title,
+        url: null,
+      };
+    }
+    if (link.targetKind === "base") {
+      if (!link.targetId) return null;
+      const base = this.host.resolveBase?.(scope, link.targetId) ?? null;
+      if (!base) return null;
+      return {
+        ...rest,
+        targetId: base.id,
+        targetMeta: null,
+        label: link.label?.trim() || base.title,
+        url: null,
+      };
+    }
+    if (link.targetKind === "base_row") {
+      const databaseId = link.targetMeta?.databaseId;
+      if (!link.targetId || !databaseId) return null;
+      const row =
+        this.host.resolveBaseRow?.(scope, databaseId, link.targetId, link.targetMeta?.tableId) ?? null;
+      if (!row) return null;
+      return {
+        ...rest,
+        targetId: row.id,
+        targetMeta: { databaseId: row.databaseId, tableId: row.tableId },
+        label: link.label?.trim() || row.title || "Untitled",
+        url: null,
+      };
+    }
+    const safeUrl = link.url ? this.parseHttpUrl(link.url) : null;
+    if (!safeUrl) return null;
+    return { ...rest, targetId: null, targetMeta: null, url: safeUrl };
   }
 
   /** Whether an issue with `issueId` exists in `workspaceId` regardless of reader visibility (S21). */
@@ -2518,33 +2634,192 @@ export class FakeWork {
         });
         return reply(200, this.view(issue, scope));
       }),
-      getIssueActivity: withIssue((_scope, issue) =>
+      getIssueActivity: withIssue((scope, issue) =>
         reply(200, {
           activity: this.activity
             .filter((each) => each.issueId === issue.id)
-            .map(({ issueId: _, ...rest }) => rest),
+            .map((each) => this.hydrateActivity(scope, each)),
         }),
       ),
       createIssueComment: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
         const said = text(params.text)?.trim() ?? "";
         if (said === "" || said.length > 20_000)
           return fail(400, "invalid_request", "A comment of 1 to 20000 characters");
+        const rawAttached = Array.isArray(params.attachedFileIds) ? params.attachedFileIds : [];
+        if (rawAttached.length > COMMENT_FILES_MAX) {
+          return fail(400, "invalid_request", `At most ${COMMENT_FILES_MAX} attachments per comment`);
+        }
+        const rawPageRefs = Array.isArray(params.pageRefs) ? params.pageRefs : [];
+        if (rawPageRefs.length > COMMENT_PAGE_REFS_MAX) {
+          return fail(400, "invalid_request", `At most ${COMMENT_PAGE_REFS_MAX} page references per comment`);
+        }
+        const attachments = [...new Set(rawAttached.map(String))];
+        if (this.host.canSeeFile) {
+          for (const fileId of attachments) {
+            if (!this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId)) {
+              return fail(404, "not_found", "File not found");
+            }
+          }
+        }
+        const pageRefs: T.IssuePageRef[] = [];
+        if (rawPageRefs.length > 0) {
+          const seen = new Set<string>();
+          for (const rawRef of rawPageRefs as T.IssuePageRef[]) {
+            if (!rawRef || typeof rawRef.pageId !== "string" || seen.has(rawRef.pageId)) continue;
+            seen.add(rawRef.pageId);
+            const live = this.host.resolveWikiPage ? this.host.resolveWikiPage(scope, rawRef.pageId) : rawRef;
+            if (!live) return fail(404, "not_found", "Page not found");
+            pageRefs.push(live);
+          }
+        }
         const entry: FakeActivity = {
           id: this.host.id("iact"),
           issueId: issue.id,
-          attachments: [],
+          attachments,
           author: me(scope),
           auto: false,
           createdAt: this.host.now().toISOString(),
           event: null,
           kind: "comment",
+          ...(pageRefs.length > 0 ? { pageRefs } : {}),
           text: said,
           textKey: null,
           textVars: null,
         };
         this.activity.push(entry);
-        const { issueId: _, ...shown } = entry;
-        return reply(201, shown);
+        this.emitIssueUpdated(issue);
+        return reply(201, this.hydrateActivity(scope, entry));
+      }),
+      removeCommentAttachment: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const entry = this.activity.find(
+          (each) => each.issueId === issue.id && each.id === params.activityId && each.kind === "comment",
+        );
+        if (!entry) return fail(404, "not_found", "Comment not found");
+        const fileId = text(params.fileId) ?? "";
+        if (
+          !entry.attachments.includes(fileId) ||
+          (this.host.canSeeFile && !this.host.canSeeFile(scope.user.id, fileId, scope.workspaceId))
+        ) {
+          return fail(404, "not_found", "Attachment not found");
+        }
+        entry.attachments = entry.attachments.filter((id) => id !== fileId);
+        this.emitIssueUpdated(issue);
+        return reply(200, this.hydrateActivity(scope, entry));
+      }),
+      listIssueLinks: withIssue((scope, issue) =>
+        reply(200, {
+          links: this.links
+            .filter((l) => l.workspaceId === scope.workspaceId && l.issueId === issue.id)
+            .map((l) => this.resolveLink(scope, l))
+            .filter((l): l is T.IssueLink => l !== null),
+        }),
+      ),
+      createIssueLink: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const targetKind = text(params.targetKind) as T.IssueLinkKind | undefined;
+        if (!targetKind || !["wiki_page", "base", "base_row", "url"].includes(targetKind)) {
+          return fail(400, "invalid_request", "Invalid targetKind");
+        }
+        const label = text(params.label)?.trim() || null;
+        const rawTargetId = text(params.targetId)?.trim() || null;
+        const rawUrl = text(params.url)?.trim() || null;
+        const rawMeta =
+          typeof params.targetMeta === "object" && params.targetMeta !== null
+            ? (params.targetMeta as T.IssueLinkMeta)
+            : null;
+        let targetId: string | null = null;
+        let targetMeta: T.IssueLinkMeta | null = null;
+        let url: string | null = null;
+        if (targetKind === "url") {
+          if (!rawUrl) return fail(400, "invalid_url", "URL is required");
+          if (rawTargetId) return fail(400, "invalid_request", "URL links do not take targetId");
+          const parsed = this.parseHttpUrl(rawUrl);
+          if (!parsed) return fail(400, "invalid_url", "URL must use http:// or https://");
+          url = parsed;
+        } else if (targetKind === "wiki_page") {
+          if (!rawTargetId || rawUrl) return fail(400, "invalid_request", "Invalid wiki_page link");
+          const page = this.host.resolveWikiPage?.(scope, rawTargetId) ?? null;
+          if (!page) return fail(404, "not_found", "Page not found");
+          targetId = page.pageId;
+          targetMeta = page.slug ? { slug: page.slug } : null;
+        } else if (targetKind === "base") {
+          if (!rawTargetId || rawUrl) return fail(400, "invalid_request", "Invalid base link");
+          const base = this.host.resolveBase?.(scope, rawTargetId) ?? null;
+          if (!base) return fail(404, "not_found", "Database not found");
+          targetId = base.id;
+        } else {
+          const databaseId = rawMeta?.databaseId?.trim() || null;
+          if (!rawTargetId || !databaseId || rawUrl) {
+            return fail(400, "invalid_request", "base_row requires targetId and targetMeta.databaseId");
+          }
+          const row = this.host.resolveBaseRow?.(scope, databaseId, rawTargetId, rawMeta?.tableId) ?? null;
+          if (!row) return fail(404, "not_found", "Row not found");
+          targetId = row.id;
+          targetMeta = { databaseId: row.databaseId, tableId: row.tableId };
+        }
+        const dup = this.links.find(
+          (l) =>
+            l.workspaceId === scope.workspaceId &&
+            l.issueId === issue.id &&
+            l.targetKind === targetKind &&
+            (targetKind === "url"
+              ? l.url === url
+              : targetKind === "base_row"
+                ? l.targetId === targetId && l.targetMeta?.databaseId === targetMeta?.databaseId
+                : l.targetId === targetId),
+        );
+        if (dup) {
+          const hydrated = this.resolveLink(scope, dup);
+          if (hydrated) return reply(200, { link: hydrated });
+        }
+        let existingCount = this.links.filter(
+          (l) => l.workspaceId === scope.workspaceId && l.issueId === issue.id,
+        ).length;
+        if (existingCount >= MAX_ISSUE_LINKS && this.host.linkTargetExists) {
+          const exists = this.host.linkTargetExists;
+          this.links = this.links.filter(
+            (l) => !(l.workspaceId === scope.workspaceId && l.issueId === issue.id) || exists(l),
+          );
+          existingCount = this.links.filter(
+            (l) => l.workspaceId === scope.workspaceId && l.issueId === issue.id,
+          ).length;
+        }
+        if (existingCount >= MAX_ISSUE_LINKS) {
+          return fail(409, "issue.too_many_links", `An issue can have at most ${MAX_ISSUE_LINKS} links`);
+        }
+        const created: T.IssueLink & { workspaceId: string } = {
+          id: this.host.id("ilnk"),
+          workspaceId: scope.workspaceId,
+          issueId: issue.id,
+          targetKind,
+          targetId,
+          targetMeta,
+          label,
+          url,
+          createdBy: scope.user.id,
+          createdAt: this.host.now().toISOString(),
+        };
+        this.links.push(created);
+        this.emitIssueUpdated(issue);
+        const hydrated = this.resolveLink(scope, created);
+        if (!hydrated) return fail(404, "not_found", "Link target not found");
+        return reply(201, { link: hydrated });
+      }),
+      deleteIssueLink: withIssue((scope, issue, params) => {
+        const editErr = checkIssueEdit(scope, issue);
+        if (editErr !== null) return editErr;
+        const before = this.links.length;
+        this.links = this.links.filter(
+          (l) => !(l.workspaceId === scope.workspaceId && l.issueId === issue.id && l.id === params.linkId),
+        );
+        if (this.links.length === before) return fail(404, "not_found", "Link not found");
+        this.emitIssueUpdated(issue);
+        return reply(204, null);
       }),
       askIssueAgent: withIssue((scope, issue, params) => {
         if (issue.projectId) {

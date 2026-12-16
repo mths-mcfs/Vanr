@@ -6,6 +6,18 @@ import { keyBetween } from "@vanr/engine/bases/position";
 import { biResultToXlsx } from "../src/areas/files/bases/bi-engine.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
+type BaseScope = { workspaceId: string; user: T.User; role: T.Role };
+
+export type BasesHost = FilesHost & {
+  /** Resolves an active, readable Wiki page by id or slug for `pageSlug` binding. */
+  resolveWikiPage?: (
+    scope: BaseScope,
+    pageIdOrSlug: string,
+  ) => { pageId: string; slug: string; title: string } | null;
+  /** Whether `scope` may read `base` (defaults to allowed when omitted). */
+  canReadBase?: (scope: BaseScope, base: FakeBase) => boolean;
+};
+
 type FakeRow = Omit<T.BaseRow, "computed"> & { body: string };
 export type FakeBase = {
   workspaceId: string;
@@ -17,6 +29,8 @@ export type FakeBase = {
   views: T.BaseView[];
   rows: FakeRow[];
   linked?: boolean;
+  pageId?: string | null;
+  sourceFileId?: string | null;
 };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
@@ -90,7 +104,7 @@ export class FakeBases {
   bases: FakeBase[] = [];
   private counter = 0;
 
-  constructor(private readonly host: FilesHost) {}
+  constructor(private readonly host: BasesHost) {}
 
   private nextId(prefix: string) {
     this.counter += 1;
@@ -254,6 +268,57 @@ export class FakeBases {
     return out;
   }
 
+  /** Whether `base` owns its own table (false for linked views created over another base's table). */
+  ownsTable(base: FakeBase): boolean {
+    return base.table.databaseId === base.id;
+  }
+
+  /** Table ids currently exposed by `base`: its own table (if owned) plus every table referenced by its views. */
+  exposedTableIds(base: FakeBase): string[] {
+    const ids = new Set<string>();
+    for (const view of base.views) ids.add(view.tableId);
+    if (this.ownsTable(base)) ids.add(base.table.id);
+    return [...ids];
+  }
+
+  ownerBaseForTable(workspaceId: string, tableId: string): FakeBase | undefined {
+    return this.bases.find(
+      (each) => each.workspaceId === workspaceId && this.ownsTable(each) && each.table.id === tableId,
+    );
+  }
+
+  private targetBaseForTable(
+    scope: BaseScope | undefined,
+    base: FakeBase,
+    tableId?: string,
+  ): FakeBase | undefined {
+    const exposed = this.exposedTableIds(base);
+    const chosen = tableId !== undefined ? (exposed.includes(tableId) ? tableId : undefined) : exposed[0];
+    if (!chosen) return undefined;
+    const owner = this.ownerBaseForTable(base.workspaceId, chosen);
+    if (!owner) return undefined;
+    if (scope && this.host.canReadBase && !this.host.canReadBase(scope, owner)) return undefined;
+    return owner;
+  }
+
+  private targetRowInBase(
+    scope: BaseScope | undefined,
+    base: FakeBase,
+    rowId: unknown,
+  ): { owner: FakeBase; row: FakeRow } | undefined {
+    if (typeof rowId !== "string") return undefined;
+    const exposed = new Set(this.exposedTableIds(base));
+    for (const candidate of this.bases) {
+      if (candidate.workspaceId !== base.workspaceId || !this.ownsTable(candidate)) continue;
+      if (!exposed.has(candidate.table.id)) continue;
+      const row = candidate.rows.find((each) => each.id === rowId);
+      if (!row) continue;
+      if (scope && this.host.canReadBase && !this.host.canReadBase(scope, candidate)) return undefined;
+      return { owner: candidate, row };
+    }
+    return undefined;
+  }
+
   private summary(base: FakeBase): T.BaseSummary {
     return {
       id: base.id,
@@ -262,31 +327,43 @@ export class FakeBases {
       kind: base.linked ? "linked" : "database",
       page: null,
       rowCount: base.linked ? 0 : base.rows.length,
-      tableId: base.table.id,
+      tableId: base.linked ? null : base.table.id,
       title: base.title,
       updatedAt: base.updatedAt,
     };
   }
 
-  private detail(base: FakeBase): T.Base {
-    const relationTargets = base.table.defs.flatMap((def) => {
-      const target = this.bases.find((each) => each.table.id === def.relation?.tableId);
-      return target === undefined
-        ? []
-        : [
-            {
-              databaseId: target.id,
-              databaseTitle: target.title,
-              tableId: target.table.id,
-              titlePropId: target.table.titlePropId,
-            },
-          ];
-    });
+  private detail(base: FakeBase, scope?: BaseScope): T.Base {
+    const tables: T.BaseTable[] = [];
+    for (const tableId of this.exposedTableIds(base)) {
+      const owner = this.ownerBaseForTable(base.workspaceId, tableId);
+      if (!owner) continue;
+      if (scope && this.host.canReadBase && !this.host.canReadBase(scope, owner)) continue;
+      tables.push(owner.table);
+    }
+    const seenRelations = new Set<string>();
+    const relationTargets = tables.flatMap((table) =>
+      table.defs.flatMap((def) => {
+        const relTableId = def.relation?.tableId;
+        if (!relTableId || seenRelations.has(relTableId)) return [];
+        const target = this.ownerBaseForTable(base.workspaceId, relTableId);
+        if (!target) return [];
+        seenRelations.add(relTableId);
+        return [
+          {
+            databaseId: target.id,
+            databaseTitle: target.title,
+            tableId: target.table.id,
+            titlePropId: target.table.titlePropId,
+          },
+        ];
+      }),
+    );
     return {
       ...this.summary(base),
       deletable: true,
       relationTargets,
-      tables: [base.table],
+      tables,
       views: base.views,
     };
   }
@@ -317,9 +394,9 @@ export class FakeBases {
   }
 
   /** The rows a query or a chart keeps. */
-  private kept(base: FakeBase, params: Record<string, unknown>): FakeRow[] {
+  private kept(base: FakeBase, params: Record<string, unknown>, views: T.BaseView[] = base.views): FakeRow[] {
     const search = text(params.search)?.toLowerCase();
-    const view = base.views.find((each) => each.id === params.viewId);
+    const view = views.find((each) => each.id === params.viewId);
     const ordered = base.rows.toSorted((a, b) => (a.position < b.position ? -1 : 1));
     return ordered.filter((stored) => {
       const row = { ...stored, props: this.cells(base, stored) };
@@ -345,53 +422,167 @@ export class FakeBases {
     (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => FilesReply
   > {
     const within =
-      (
-        handler: (
-          scope: { workspaceId: string; user: T.User },
-          params: Record<string, unknown>,
-          raw?: unknown,
-        ) => FilesReply,
-      ) =>
+      (handler: (scope: BaseScope, params: Record<string, unknown>, raw?: unknown) => FilesReply) =>
       (params: Record<string, unknown>, session: string | undefined, raw?: unknown) => {
         const scope = this.host.scope(params, session);
         return "status" in scope ? scope : handler(scope, params, raw);
       };
     const inBase = (
-      handler: (base: FakeBase, params: Record<string, unknown>, user: T.User, raw?: unknown) => FilesReply,
+      handler: (
+        base: FakeBase,
+        params: Record<string, unknown>,
+        user: T.User,
+        raw?: unknown,
+        scope?: BaseScope,
+      ) => FilesReply,
     ) =>
       within((scope, params, raw) => {
         const base = this.find(scope.workspaceId, params.baseId);
-        return base === undefined ? notFound() : handler(base, params, scope.user, raw);
+        if (base === undefined) return notFound();
+        if (this.host.canReadBase && !this.host.canReadBase(scope, base)) return notFound();
+        return handler(base, params, scope.user, raw, scope);
+      });
+    const inTableBase = (
+      handler: (
+        target: FakeBase,
+        requested: FakeBase,
+        params: Record<string, unknown>,
+        user: T.User,
+        raw?: unknown,
+      ) => FilesReply,
+    ) =>
+      inBase((base, params, user, raw, scope) => {
+        const target = this.targetBaseForTable(scope, base, text(params.tableId));
+        return target === undefined ? notFound() : handler(target, base, params, user, raw);
+      });
+    const inRowBase = (
+      handler: (
+        owner: FakeBase,
+        row: FakeRow,
+        requested: FakeBase,
+        params: Record<string, unknown>,
+        user: T.User,
+        raw?: unknown,
+      ) => FilesReply,
+    ) =>
+      inBase((base, params, user, raw, scope) => {
+        const found = this.targetRowInBase(scope, base, params.rowId);
+        return found === undefined ? notFound() : handler(found.owner, found.row, base, params, user, raw);
       });
     const me = (user: T.User): T.ActorRef => ({ type: "person", id: user.id });
     return {
       listBases: within((scope) =>
         reply(200, {
           bases: this.bases
-            .filter((base) => base.workspaceId === scope.workspaceId)
+            .filter(
+              (base) =>
+                base.workspaceId === scope.workspaceId &&
+                (!this.host.canReadBase || this.host.canReadBase(scope, base)),
+            )
             .map((base) => this.summary(base)),
         }),
       ),
-      getBase: inBase((base) => reply(200, this.detail(base))),
+      getBase: inBase((base, _params, _user, _raw, scope) => reply(200, this.detail(base, scope))),
       createBase: within((scope, params) => {
         const title = text(params.title)?.trim();
         if (title === undefined || title === "") return fail(400, "invalid_request", "Invalid body");
+        const pageSlug = text(params.pageSlug)?.trim();
+        let pageId: string | null = null;
+        if (pageSlug) {
+          if (this.host.resolveWikiPage) {
+            const page = this.host.resolveWikiPage(scope, pageSlug);
+            if (!page) return fail(404, "not_found", "Page not found");
+            pageId = page.pageId;
+          } else {
+            pageId = pageSlug;
+          }
+        }
+        const linkedTableId = text(params.linkedTableId)?.trim();
+        if (linkedTableId) {
+          const source = this.ownerBaseForTable(scope.workspaceId, linkedTableId);
+          if (!source || (this.host.canReadBase && !this.host.canReadBase(scope, source))) {
+            return fail(404, "not_found", "Table not found");
+          }
+          const id = this.nextId("db");
+          const linkedBase: FakeBase = {
+            workspaceId: scope.workspaceId,
+            id,
+            title,
+            createdBy: { type: "person", id: scope.user.id },
+            updatedAt: this.host.now().toISOString(),
+            table: source.table,
+            views: [
+              {
+                id: `${id}_v1`,
+                databaseId: id,
+                tableId: source.table.id,
+                name: "Grid",
+                type: "table",
+                position: "a",
+                config: {},
+              },
+            ],
+            rows: [],
+            linked: true,
+            ...(pageId ? { pageId } : {}),
+          };
+          this.bases.push(linkedBase);
+          this.host.emit(scope.workspaceId, { type: "base.created", baseId: linkedBase.id });
+          return reply(201, this.detail(linkedBase, scope));
+        }
         const base = this.make(scope.workspaceId, title, { type: "person", id: scope.user.id });
+        if (pageId) base.pageId = pageId;
         this.host.emit(scope.workspaceId, { type: "base.created", baseId: base.id });
-        return reply(201, this.detail(base));
+        return reply(201, this.detail(base, scope));
       }),
-      updateBase: inBase((base, params) => {
+      updateBase: inBase((base, params, _user, _raw, scope) => {
         const title = text(params.title)?.trim();
         if (title !== undefined && title !== "") base.title = title;
         this.touched(base);
-        return reply(200, this.detail(base));
+        return reply(200, this.detail(base, scope));
       }),
       deleteBase: inBase((base) => {
+        const deletedTableId = this.ownsTable(base) ? base.table.id : null;
         this.bases = this.bases.filter((each) => each !== base);
-        this.host.emit(base.workspaceId, { type: "base.deleted", baseId: base.id });
+        const goneIds: string[] = [];
+        const touchedBases: FakeBase[] = [];
+        if (deletedTableId !== null) {
+          for (const other of this.bases) {
+            if (other.workspaceId !== base.workspaceId) continue;
+            const before = other.views.length;
+            other.views = other.views.filter((v) => v.tableId !== deletedTableId);
+            if (other.views.length === before) continue;
+            if (other.views.length === 0) {
+              if (other.linked && !this.ownsTable(other)) {
+                goneIds.push(other.id);
+              } else if (this.ownsTable(other)) {
+                other.views.push({
+                  id: this.nextId("dbv"),
+                  databaseId: other.id,
+                  tableId: other.table.id,
+                  name: "",
+                  type: "table",
+                  position: keyBetween(null, null),
+                  config: {},
+                });
+                touchedBases.push(other);
+              }
+            } else {
+              touchedBases.push(other);
+            }
+          }
+          if (goneIds.length > 0) {
+            const goneSet = new Set(goneIds);
+            this.bases = this.bases.filter((each) => !goneSet.has(each.id));
+          }
+        }
+        for (const updated of touchedBases) this.touched(updated);
+        for (const id of [base.id, ...goneIds]) {
+          this.host.emit(base.workspaceId, { type: "base.deleted", baseId: id });
+        }
         return reply(204, null);
       }),
-      setBaseTableSchema: inBase((base, params) => {
+      setBaseTableSchema: inTableBase((base, _requested, params) => {
         if (params.parentVersion !== base.table.schemaVersion)
           return fail(409, "base.schema_conflict", "Changed first");
         const defs = Array.isArray(params.defs) ? (params.defs as T.BasePropDef[]) : [];
@@ -410,8 +601,8 @@ export class FakeBases {
         this.touched(base);
         return reply(200, base.table);
       }),
-      createBaseTableQuery: inBase((base, params) => {
-        const rows = this.kept(base, params);
+      createBaseTableQuery: inTableBase((base, requested, params) => {
+        const rows = this.kept(base, params, requested.views);
         const by = (params.groupBy as { prop: string } | null | undefined)?.prop;
         const groups = by === undefined ? undefined : [...this.grouped(base, rows, by)];
         const from = Number(params.cursor ?? 0);
@@ -426,8 +617,8 @@ export class FakeBases {
           linked: this.linked(page, base),
         });
       }),
-      createBaseTableAggregate: inBase((base, params) => {
-        const rows = this.kept(base, params);
+      createBaseTableAggregate: inTableBase((base, requested, params) => {
+        const rows = this.kept(base, params, requested.views);
         const numbers = (each: FakeRow[]) =>
           each.flatMap((row) => {
             const value = this.cells(base, row)[String(params.y)];
@@ -452,19 +643,15 @@ export class FakeBases {
           total: rows.length,
         });
       }),
-      createBaseTableRow: inBase((base, params, user) => {
+      createBaseTableRow: inTableBase((base, _requested, params, user) => {
         const row = this.row(base, record(params.props) ?? {}, me(user));
         this.touched(base, "base.rows");
         return reply(201, this.shown(base, row));
       }),
-      getBaseRow: inBase((base, params) => {
-        const row = base.rows.find((each) => each.id === params.rowId);
-        if (row === undefined) return notFound();
-        return reply(200, { ...this.shown(base, row), body: row.body, linked: this.linked([row], base) });
-      }),
-      updateBaseRow: inBase((base, params, user) => {
-        const row = base.rows.find((each) => each.id === params.rowId);
-        if (row === undefined) return notFound();
+      getBaseRow: inRowBase((base, row) =>
+        reply(200, { ...this.shown(base, row), body: row.body, linked: this.linked([row], base) }),
+      ),
+      updateBaseRow: inRowBase((base, row, _requested, params, user) => {
         if (params.parentVersion !== undefined && params.parentVersion !== row.version) {
           return fail(409, "base.row_conflict", "Changed first");
         }
@@ -484,16 +671,23 @@ export class FakeBases {
         this.host.emit(base.workspaceId, { type: "base.rows", baseId: base.id, tableId: base.table.id });
         return reply(200, this.shown(base, row));
       }),
-      deleteBaseRow: inBase((base, params) => {
-        base.rows = base.rows.filter((each) => each.id !== params.rowId);
+      deleteBaseRow: inRowBase((base, row) => {
+        base.rows = base.rows.filter((each) => each.id !== row.id);
         this.touched(base, "base.rows");
         return reply(204, null);
       }),
-      createBaseView: inBase((base, params) => {
+      createBaseView: inBase((base, params, _user, _raw, scope) => {
+        const requestedTableId = text(params.tableId)?.trim();
+        const fallbackTableId = this.exposedTableIds(base)[0] ?? base.table.id;
+        const targetTableId = requestedTableId || fallbackTableId;
+        const owner = this.ownerBaseForTable(base.workspaceId, targetTableId);
+        if (!owner || (scope && this.host.canReadBase && !this.host.canReadBase(scope, owner))) {
+          return notFound();
+        }
         const view: T.BaseView = {
           id: this.nextId("dbv"),
           databaseId: base.id,
-          tableId: base.table.id,
+          tableId: owner.table.id,
           name: text(params.name) ?? "View",
           type: (text(params.type) ?? "table") as T.BaseViewType,
           position: String(base.views.length),
@@ -512,20 +706,21 @@ export class FakeBases {
         return reply(200, view);
       }),
       deleteBaseView: inBase((base, params) => {
+        if (!base.views.some((each) => each.id === params.viewId)) return notFound();
         if (base.views.length <= 1) return fail(409, "base.last_view", "Keep one view");
         base.views = base.views.filter((each) => each.id !== params.viewId);
         this.touched(base);
         return reply(204, null);
       }),
-      exportBaseTable: inBase((base) =>
+      exportBaseTable: inTableBase((base, requested) =>
         reply(200, {
-          fileName: `${base.title}.csv`,
+          fileName: `${requested.title}.csv`,
           csv: ["Name", ...base.rows.map((row) => String(row.props[base.table.titlePropId] ?? ""))].join(
             "\n",
           ),
         }),
       ),
-      exportBaseTableXlsx: inBase((base) => {
+      exportBaseTableXlsx: inTableBase((base, requested) => {
         const rows = base.rows.map((row) => ({
           name: String(row.props[base.table.titlePropId] ?? ""),
         }));
@@ -542,13 +737,13 @@ export class FakeBases {
                 truncated: false,
                 joinTruncated: false,
               },
-              base.title,
+              requested.title,
             ),
             type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           },
         };
       }),
-      importBaseTable: inBase((base, params, user) => {
+      importBaseTable: inTableBase((base, _requested, params, user) => {
         const csv = text(params.csv)?.trim() ?? "";
         if (csv === "") return fail(400, "base.csv_empty", "Can't read this CSV");
         const lines = csv.split(/\r?\n/).filter((line) => line.trim() !== "");
@@ -570,7 +765,7 @@ export class FakeBases {
         this.host.emit(scope.workspaceId, { type: "base.created", baseId: base.id });
         return reply(201, this.detail(base));
       }),
-      importBaseTableXlsx: inBase((base, _params, user, raw) => {
+      importBaseTableXlsx: inTableBase((base, _requested, _params, user, raw) => {
         const size = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
         if (size === 0) return fail(400, "base.xlsx_empty", "This spreadsheet is empty");
         this.row(base, { [base.table.titlePropId]: "Imported row" }, me(user));

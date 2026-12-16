@@ -14,12 +14,12 @@ import {
   createFile,
   type Form,
   fileContentSchema,
+  fileDetailFor,
   fileFor,
   readFormFile,
   restoreFile,
   titleSchema,
   toFile,
-  toFileDetail,
   toTrashed,
   trashFile,
   versionOf,
@@ -27,6 +27,7 @@ import {
 } from "../drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
+import { requireProjectAccess, writableProjectIds } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { files, fileVersions, threads } = schema;
@@ -100,10 +101,19 @@ async function startStream(body: globalThis.Blob, fileId: string): Promise<Reada
   });
 }
 
-export async function placement(deps: AppDeps, me: WorkspaceMember, channelId?: string, threadId?: string) {
+export async function placement(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  channelId?: string,
+  threadId?: string,
+  projectId?: string,
+) {
+  if (projectId) {
+    await requireProjectAccess(deps.db, me, projectId, "comment");
+  }
   if (!channelId) {
     if (threadId) throw new HttpError(400, "invalid_request", "threadId needs channelId");
-    return { channelId: null, threadId: null };
+    return { channelId: null, threadId: null, projectId: projectId ?? null };
   }
   await writableChannel(deps.db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
   if (threadId) {
@@ -113,7 +123,7 @@ export async function placement(deps: AppDeps, me: WorkspaceMember, channelId?: 
       .where(and(eq(threads.id, threadId), eq(threads.channelId, channelId)));
     if (!t) throw notFound("Thread not found");
   }
-  return { channelId, threadId: threadId ?? null };
+  return { channelId, threadId: threadId ?? null, projectId: projectId ?? null };
 }
 
 function formText(form: Form, key: string, max: number): string | undefined {
@@ -184,8 +194,16 @@ export function registerDrive(app: Hono<AppEnv>) {
           )
       : [];
     const withThumb = new Set(thumbs.map((v) => `${v.id}:${v.version}`));
+    const writableProjects = await writableProjectIds(
+      db,
+      me,
+      rows.flatMap((r) => (r.projectId ? [r.projectId] : [])),
+    );
     return c.json({
-      files: rows.map((r) => ({ ...toFile(r, me), hasThumb: withThumb.has(`${r.id}:${r.version}`) })),
+      files: rows.map((r) => ({
+        ...toFile(r, me, { canWriteProject: !r.projectId || writableProjects.has(r.projectId) }),
+        hasThumb: withThumb.has(`${r.id}:${r.version}`),
+      })),
     });
   });
 
@@ -218,11 +236,12 @@ export function registerDrive(app: Hono<AppEnv>) {
           content: fileContentSchema,
           channelId: z.string().optional(),
           threadId: z.string().optional(),
+          projectId: z.string().trim().min(1).max(64).optional(),
           note: z.string().trim().max(500).optional(),
         })
         .strict(),
     );
-    const where = await placement(deps, me, input.channelId, input.threadId);
+    const where = await placement(deps, me, input.channelId, input.threadId, input.projectId);
     const { row, version } = await createFile(deps, {
       workspaceId: me.workspaceId,
       title: input.title,
@@ -231,7 +250,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       note: input.note,
       ...where,
     });
-    return c.json(toFileDetail(row, version, me));
+    return c.json(await fileDetailFor(deps.db, row, version, me));
   });
 
   app.post(`${WORKSPACE}/files/files`, async (c) => {
@@ -244,6 +263,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       me,
       formText(form, "channelId", 100),
       formText(form, "threadId", 100),
+      formText(form, "projectId", 64),
     );
     const { row, version } = await createFile(deps, {
       workspaceId: me.workspaceId,
@@ -252,7 +272,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       file,
       ...where,
     });
-    return c.json(toFileDetail(row, version, me));
+    return c.json(await fileDetailFor(deps.db, row, version, me));
   });
 
   app.get(`${WORKSPACE}/files/:fileId`, async (c) => {
@@ -260,7 +280,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const { db } = c.get("deps");
     const row = await liveFile(c, me);
     const { version } = readQuery(c, versionQuery);
-    return c.json(toFileDetail(row, await versionOf(db, row, version), me));
+    return c.json(await fileDetailFor(db, row, await versionOf(db, row, version), me));
   });
 
   app.get(`${WORKSPACE}/files/:fileId/text`, async (c) => {
@@ -296,6 +316,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     const input = await readJson(
       c,
       z
@@ -308,13 +329,14 @@ export function registerDrive(app: Hono<AppEnv>) {
         .strict(),
     );
     const saved = await addVersion(deps, { row, author: me$(me), ...input });
-    return c.json(toFileDetail(saved.row, saved.version, me));
+    return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
   });
 
   app.post(`${WORKSPACE}/files/:fileId/files`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await liveFile(c, me);
+    if (row.projectId) await requireProjectAccess(deps.db, me, row.projectId, "comment");
     const form = await readForm(c);
     const file = await readFormFile(form);
     const rawParent = formText(form, "parentVersion", 20) ?? formText(form, "expectedVersion", 20);
@@ -333,7 +355,7 @@ export function registerDrive(app: Hono<AppEnv>) {
       note: formText(form, "note", 500),
       parentVersion,
     });
-    return c.json(toFileDetail(saved.row, saved.version, me));
+    return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
   });
 
   // The link is good while the session is (the cookie authenticates the file route).
@@ -419,7 +441,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     if (!row || !(await canSeeFile(deps.db, row, me$(me)))) throw notFound("File not found");
     if (!row.deletedAt) throw conflict("file.not_deleted", "This file is not in the trash");
     if (!canDeleteFile(row, me)) throw forbidden("Only who created it or an admin can restore it");
-    const restored = await restoreFile(deps, row);
-    return c.json(toFileDetail(restored, await versionOf(deps.db, restored), me));
+    const restored = await restoreFile(deps, row, me$(me));
+    return c.json(await fileDetailFor(deps.db, restored, await versionOf(deps.db, restored), me));
   });
 }
