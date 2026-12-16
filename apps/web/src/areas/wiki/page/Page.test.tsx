@@ -4,7 +4,9 @@
 // and failed states.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../../test/app.tsx";
+import * as Y from "yjs";
+import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
+import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
@@ -507,12 +509,633 @@ describe("a wiki page", () => {
     );
   });
 
-  test("a page that is not there offers to create it", async () => {
+  test("a page that is not there offers to create it immediately in edit mode", async () => {
     const app = await renderApp({ path: `${WIKI}/packing-guide`, signedInAs: "usr_ana" });
     expect(await screen.findByText("No page here")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Create this page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe("packing-guide");
+    await waitFor(() => expect(app.address()).toBe(`${WIKI}/packing-guide?mode=edit`));
+    const field = (await title()) as HTMLInputElement;
+    expect(field.value).toBe("packing-guide");
+    await waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
+  test("breadcrumbs follow the parentId ancestor chain with clickable links", async () => {
+    const server = newServer();
+    const ink = server.wiki.pages.find((each) => each.slug === "ink-suppliers");
+    if (ink !== undefined) ink.parentId = "pg_press-checklist";
+    const app = await renderApp({ path: `${WIKI}/ink-suppliers`, signedInAs: "usr_ana", server });
+    await heading("Ink suppliers");
+    const crumbs = screen.getByRole("navigation", { name: "Where the page is" });
+    const parentLink = await within(crumbs).findByRole("link", { name: "Press checklist" });
+    expect(within(crumbs).getByText("Ink suppliers").getAttribute("aria-current")).toBe("page");
+    await app.user.click(parentLink);
+    await waitFor(() => expect(app.address()).toBe(PAGE));
+  });
+
+  test("icon, preset cover, width toggle, favorites and template flag persist cleanly", async () => {
+    window.localStorage.removeItem("vanr.wiki.pageWidth");
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana" });
+    await title();
+
+    // Add icon and verify persistence.
+    await app.user.click(screen.getByRole("button", { name: "Add icon" }));
+    await app.user.click(await screen.findByRole("button", { name: "📘" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.icon).toBe("📘"));
+
+    // Add preset cover, then remove it.
+    await app.user.click(screen.getByRole("button", { name: "Add cover" }));
+    await app.user.click(await screen.findByRole("button", { name: "Ocean gradient" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toEqual({ kind: "preset", value: "ocean" }));
+    expect((await screen.findByTestId("wiki-page-cover")).getAttribute("data-cover-preset")).toBe("ocean");
+    await app.user.click(screen.getByRole("button", { name: "Remove cover" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toBeNull());
+
+    // Toggle wide width and confirm localStorage persistence.
+    await app.user.click(screen.getByRole("button", { name: "Wide page" }));
+    expect(window.localStorage.getItem("vanr.wiki.pageWidth")).toBe("wide");
+    expect(document.querySelector(".wiki-page__column")?.classList.contains("vr-screen--wide")).toBe(true);
+
+    // Toggle favorite star.
+    await app.user.click(screen.getByRole("button", { name: "Add to favorites" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual(["usr_ana"]));
+    await app.user.click(await screen.findByRole("button", { name: "Remove from favorites" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual([]));
+
+    // Toggle "Save as template" in the actions menu.
+    await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Save as template" }));
+    await waitFor(() => expect(app.server.wiki.pages[0]?.isTemplate).toBe(true));
+    expect(within(await actions(app)).getByRole("menuitem", { name: "Remove from templates" })).toBeDefined();
+    window.localStorage.removeItem("vanr.wiki.pageWidth");
+  });
+
+  test("cover upload passes channelId on channel pages and warns before uploading on private pages", async () => {
+    const server = newServer();
+    const checklist = server.wiki.pages[0];
+    if (checklist !== undefined) checklist.access = { kind: "channel", channelId: "chn_print" };
+    const app = await renderApp({ path: EDIT, signedInAs: "usr_ana", server });
+    await title();
+    await app.user.click(screen.getByRole("button", { name: "Add cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["png"], "banner.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(
+        app.server.files.files.some((file) => file.title === "banner.png" && file.channelId === "chn_print"),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(app.server.wiki.pages[0]?.cover?.kind).toBe("file"));
+    const img = (await screen.findByTestId("wiki-page-cover")).querySelector("img");
+    expect(img?.getAttribute("src")).toContain("/blob?format=inline");
+    app.unmount();
+
+    // Private page: picking a file must warn first and wait for confirmation before uploading.
+    const privateServer = newServer();
+    const salaries = await renderApp({
+      path: `${WIKI}/salaries?mode=edit`,
+      signedInAs: "usr_ana",
+      server: privateServer,
+    });
+    await title();
+    await salaries.user.click(screen.getByRole("button", { name: "Add cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["png"], "secret.png", { type: "image/png" })] },
+    });
+    const warning = await screen.findByRole("alert");
+    expect(within(warning).getByText("Upload image to workspace Drive?")).toBeDefined();
+    expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    await salaries.user.click(within(warning).getByRole("button", { name: "Upload image" }));
+    await waitFor(() => expect(privateServer.calls.some((call) => call.method === "uploadFile")).toBe(true));
+  });
+
+  test("empty page templates apply workspace templates, surface audience errors, and populate starters in live edit", async () => {
+    const server = newServer();
+    server.wiki.pages.push(
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_blank",
+        slug: "blank-page",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_tpl_restricted",
+        slug: "restricted-template",
+        title: "Secret template",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        isTemplate: true,
+        access: { kind: "private", userIds: ["usr_ana"], agentIds: [] },
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Secret template",
+            body: "Private template body.",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_tpl_open",
+        slug: "weekly-template",
+        title: "Weekly sync",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        isTemplate: true,
+        icon: "🗓️",
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Weekly sync",
+            body: "## Updates\n\nAll green.",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+    );
+    const app = await renderApp({ path: `${WIKI}/blank-page?mode=edit`, signedInAs: "usr_ana", server });
+    const strip = await screen.findByRole("region", { name: "Start with a template" });
+    // Applying a restricted template onto a workspace-wide page shows a clear audience error.
+    await app.user.click(within(strip).getByRole("button", { name: "Secret template" }));
+    expect(await screen.findByText("This page reaches more people than the template allows.")).toBeDefined();
+
+    // Applying a workspace-wide template fills body and icon via applyWikiTemplate.
+    await app.user.click(within(strip).getByRole("button", { name: "Weekly sync" }));
+    await waitFor(() =>
+      expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.versions.at(-1)?.body).toBe(
+        "## Updates\n\nAll green.",
+      ),
+    );
+    expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.icon).toBe("🗓️");
+    app.unmount();
+
+    // Built-in starter populates the live Milkdown editor directly.
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = true;
+    const liveServer = newServer();
+    liveServer.wiki.pages.push({
+      workspaceId: "workspace_birchwood",
+      id: "pg_live_blank",
+      slug: "live-blank",
+      title: "Untitled",
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title: "Untitled",
+          body: "",
+          author: { type: "person", id: "usr_ana" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    const liveApp = await renderApp({
+      path: `${WIKI}/live-blank?mode=edit`,
+      signedInAs: "usr_ana",
+      server: liveServer,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Text of Untitled" }).getAttribute("contenteditable")).toBe(
+        "true",
+      ),
+    );
+    const liveStrip = await screen.findByRole("region", { name: "Start with a template" });
+    await liveApp.user.click(within(liveStrip).getByRole("button", { name: "Meeting notes" }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).toContain("Agenda"),
+    );
+  });
+
+  test("pending starter template is cancelled on sync when peer Yjs content exists, preserving the Yjs replica", async () => {
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.failHandshake = false;
+    FakeCollabSocket.autoOpen = false;
+    FakeCollabSocket.seed = seedBlocks([{ type: "paragraph", text: "Peer draft text" }]);
+    try {
+      const server = newServer();
+      server.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_sync_guard",
+        slug: "sync-guard",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const app = await renderApp({
+        path: `${WIKI}/sync-guard?mode=edit`,
+        signedInAs: "usr_ana",
+        server,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      const strip = await screen.findByRole("region", { name: "Start with a template" });
+      await app.user.click(within(strip).getByRole("button", { name: "Meeting notes" }));
+
+      const replica = new Y.Doc();
+      seedBlocks([{ type: "paragraph", text: "Peer draft text" }])(replica);
+      const sock = FakeCollabSocket.instances[0];
+      expect(sock).toBeDefined();
+      const sentSyncUpdates: Uint8Array[] = [];
+      if (sock !== undefined) {
+        const origSend = sock.send.bind(sock);
+        sock.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          // Inspect Hocuspocus Sync (0) + Update (2) packets; none should carry starter content.
+          const text = new TextDecoder().decode(bytes);
+          if (text.includes("Agenda")) sentSyncUpdates.push(bytes);
+          origSend(data);
+        };
+        await act(async () => sock.open());
+      }
+
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).toContain(
+          "Peer draft text",
+        ),
+      );
+      expect(
+        await screen.findByText("This page already has content, so the template was not applied."),
+      ).toBeDefined();
+      expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).not.toContain("Agenda");
+      expect(sentSyncUpdates).toHaveLength(0);
+      expect(replica.getXmlFragment("prosemirror").toString()).toContain("Peer draft text");
+      replica.destroy();
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("pending starter template applies once delayed socket syncs and editor mounts (empty fragment and empty paragraph) and drops silently on readonly", async () => {
+    const cases: { name: string; seed: ((doc: Y.Doc) => void) | null }[] = [
+      { name: "empty-fragment", seed: null },
+      { name: "empty-paragraph", seed: seedBlocks([{ type: "paragraph", text: "" }]) },
+    ];
+    try {
+      for (const item of cases) {
+        FakeCollabSocket.instances = [];
+        FakeCollabSocket.nextScope = "read-write";
+        FakeCollabSocket.failHandshake = false;
+        FakeCollabSocket.autoOpen = false;
+        FakeCollabSocket.seed = item.seed;
+        const server = newServer();
+        server.wiki.pages.push({
+          workspaceId: "workspace_birchwood",
+          id: `pg_${item.name}`,
+          slug: item.name,
+          title: "Untitled",
+          folder: "",
+          tags: [],
+          altTitles: [],
+          props: {},
+          pinned: false,
+          locked: false,
+          deletedAt: null,
+          deletedBy: null,
+          versions: [
+            {
+              version: 1,
+              title: "Untitled",
+              body: "",
+              author: { type: "person", id: "usr_ana" },
+              at: TEST_NOW.toISOString(),
+              note: null,
+            },
+          ],
+        });
+        const app = await renderApp({
+          path: `${WIKI}/${item.name}?mode=edit`,
+          signedInAs: "usr_ana",
+          server,
+          wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+        });
+        const strip = await screen.findByRole("region", { name: "Start with a template" });
+        await app.user.click(within(strip).getByRole("button", { name: "Meeting notes" }));
+
+        const sock = FakeCollabSocket.instances[0];
+        expect(sock).toBeDefined();
+        const sentStarterUpdates: Uint8Array[] = [];
+        if (sock !== undefined) {
+          const origSend = sock.send.bind(sock);
+          sock.send = (data: Uint8Array | ArrayBuffer) => {
+            const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+            if (new TextDecoder().decode(bytes).includes("Agenda")) sentStarterUpdates.push(bytes);
+            origSend(data);
+          };
+          await act(async () => sock.open());
+        }
+
+        await waitFor(() =>
+          expect(screen.getByRole("textbox", { name: "Text of Untitled" }).textContent).toContain("Agenda"),
+        );
+        await waitFor(() => expect(sentStarterUpdates.length).toBeGreaterThan(0));
+        expect(screen.queryByRole("alert")).toBeNull();
+        app.unmount();
+      }
+
+      // Readonly live session discards pending starter silently with no content warning.
+      FakeCollabSocket.instances = [];
+      FakeCollabSocket.nextScope = "readonly";
+      FakeCollabSocket.failHandshake = false;
+      FakeCollabSocket.autoOpen = false;
+      FakeCollabSocket.seed = null;
+      const roServer = newServer();
+      roServer.wiki.pages.push({
+        workspaceId: "workspace_birchwood",
+        id: "pg_ro_starter",
+        slug: "ro-starter",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      });
+      const roApp = await renderApp({
+        path: `${WIKI}/ro-starter?mode=edit`,
+        signedInAs: "usr_ana",
+        server: roServer,
+        wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+      });
+      const roStrip = await screen.findByRole("region", { name: "Start with a template" });
+      await roApp.user.click(within(roStrip).getByRole("button", { name: "Meeting notes" }));
+      const roSock = FakeCollabSocket.instances[0];
+      const roSent: Uint8Array[] = [];
+      if (roSock !== undefined) {
+        const origSend = roSock.send.bind(roSock);
+        roSock.send = (data: Uint8Array | ArrayBuffer) => {
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          if (new TextDecoder().decode(bytes).includes("Agenda")) roSent.push(bytes);
+          origSend(data);
+        };
+        await act(async () => roSock.open());
+      }
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Start with a template" })).toBeNull());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(roSent).toHaveLength(0);
+    } finally {
+      FakeCollabSocket.seed = null;
+      FakeCollabSocket.nextScope = "read-write";
+      FakeCollabSocket.autoOpen = true;
+    }
+  });
+
+  test("governed policy restricts Notion header/template controls to governors while archived docs remain editable", async () => {
+    const server = newServer();
+    const blank = (
+      slug: string,
+      title: string,
+      docKind: "doc" | "policy",
+      docStatus: "official" | "archived",
+    ) => ({
+      workspaceId: "workspace_birchwood",
+      id: `pg_${slug}`,
+      slug,
+      title,
+      docKind,
+      docStatus,
+      folder: "",
+      tags: [],
+      altTitles: [],
+      props: {},
+      pinned: false,
+      locked: false,
+      deletedAt: null,
+      deletedBy: null,
+      versions: [
+        {
+          version: 1,
+          title,
+          body: "",
+          author: { type: "person" as const, id: "usr_iris" },
+          at: TEST_NOW.toISOString(),
+          note: null,
+        },
+      ],
+    });
+    server.wiki.pages.push(
+      blank("official-policy", "Official policy", "policy", "official"),
+      blank("archived-policy", "Archived policy", "policy", "archived"),
+      blank("archived-doc", "Archived doc", "doc", "archived"),
+    );
+
+    for (const slug of ["official-policy", "archived-policy"] as const) {
+      const app = await renderApp({ path: `${WIKI}/${slug}?mode=edit`, signedInAs: "usr_iris", server });
+      await title();
+      expect(screen.queryByRole("button", { name: "Add icon" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Add cover" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Start with a template" })).toBeNull();
+      expect(within(await actions(app)).queryByRole("menuitem", { name: "Save as template" })).toBeNull();
+      app.unmount();
+    }
+
+    const docApp = await renderApp({
+      path: `${WIKI}/archived-doc?mode=edit`,
+      signedInAs: "usr_iris",
+      server,
+    });
+    await title();
+    expect(screen.getByRole("button", { name: "Add icon" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Add cover" })).toBeDefined();
+    expect(screen.getByRole("region", { name: "Start with a template" })).toBeDefined();
+    expect(within(await actions(docApp)).getByRole("menuitem", { name: "Save as template" })).toBeDefined();
+  });
+
+  test("cover upload rejects text/plain before private warning or upload and rejects non-image Drive responses while preserving previous cover", async () => {
+    const server = newServer();
+    const salaries = server.wiki.pages.find((each) => each.slug === "salaries");
+    if (salaries !== undefined) salaries.cover = { kind: "preset", value: "sage" };
+    const app = await renderApp({ path: `${WIKI}/salaries?mode=edit`, signedInAs: "usr_ana", server });
+    await title();
+    await app.user.click(screen.getByRole("button", { name: "Change cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] },
+    });
+    expect(await screen.findByText("Pick a PNG, JPEG, WebP, GIF, or AVIF image.")).toBeDefined();
+    expect(screen.queryByText("Upload image to workspace Drive?")).toBeNull();
+    expect(server.calls.some((call) => call.method === "uploadFile")).toBe(false);
+    expect(salaries?.cover).toEqual({ kind: "preset", value: "sage" });
+
+    // Spoofed image/jpeg that Drive detects as image/heic must be rejected before patching cover.
+    const origFetch = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const fetch = origFetch(jar);
+      return async (url, options) => {
+        const res = await fetch(url, options);
+        if (new URL(String(url), "https://vanr.test").pathname.endsWith("/files/files") && res.ok) {
+          const data = (await res.json()) as { content: { detectedType: string | null } };
+          data.content.detectedType = "image/heic";
+          return Response.json(data, { status: res.status });
+        }
+        return res;
+      };
+    };
+    app.unmount();
+    const app2 = await renderApp({ path: `${WIKI}/salaries?mode=edit`, signedInAs: "usr_ana", server });
+    await title();
+    await app2.user.click(screen.getByRole("button", { name: "Change cover" }));
+    fireEvent.change(await screen.findByTestId("wiki-cover-upload"), {
+      target: { files: [new File(["heic-bytes"], "photo.jpg", { type: "image/jpeg" })] },
+    });
+    const warning = await screen.findByRole("alert");
+    await app2.user.click(within(warning).getByRole("button", { name: "Upload image" }));
+    expect(await screen.findByText("Pick a PNG, JPEG, WebP, GIF, or AVIF image.")).toBeDefined();
+    expect(server.calls.some((call) => call.method === "updateWikiPageMeta")).toBe(false);
+    expect(salaries?.cover).toEqual({ kind: "preset", value: "sage" });
+  });
+
+  test("clicking a workspace template right after typing a title waits for rename and uses its new version even with delayed refetch", async () => {
+    const server = newServer();
+    server.wiki.pages.push(
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_race_blank",
+        slug: "race-blank",
+        title: "Untitled",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Untitled",
+            body: "",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+      {
+        workspaceId: "workspace_birchwood",
+        id: "pg_race_tpl",
+        slug: "weekly-race",
+        title: "Weekly race",
+        folder: "",
+        tags: [],
+        altTitles: [],
+        props: {},
+        pinned: false,
+        locked: false,
+        isTemplate: true,
+        deletedAt: null,
+        deletedBy: null,
+        versions: [
+          {
+            version: 1,
+            title: "Weekly race",
+            body: "## Race ok",
+            author: { type: "person", id: "usr_ana" },
+            at: TEST_NOW.toISOString(),
+            note: null,
+          },
+        ],
+      },
+    );
+    const app = await renderApp({ path: `${WIKI}/race-blank?mode=edit`, signedInAs: "usr_ana", server });
+    const field = await title();
+    await app.user.clear(field);
+    await app.user.type(field, "Sprint plan");
+
+    const heldRename = server.hold("renameWikiPage");
+    const heldRefetch = server.hold("getWikiPage");
+    const strip = await screen.findByRole("region", { name: "Start with a template" });
+    await app.user.click(within(strip).getByRole("button", { name: "Weekly race" }));
+    // Rename is in flight; applyWikiTemplate must not fire prematurely with stale parentVersion 1.
+    expect(server.calls.some((call) => call.method === "renameWikiPage")).toBe(true);
+    expect(server.calls.some((call) => call.method === "applyWikiTemplate")).toBe(false);
+
+    // Release rename while getWikiPage refetch stays delayed (React state still holds version 1).
+    heldRename.release();
+    await waitFor(() =>
+      expect(
+        server.calls.some((call) => call.method === "applyWikiTemplate" && call.params.parentVersion === 2),
+      ).toBe(true),
+    );
+    expect(server.wiki.pages.find((each) => each.slug === "race-blank")?.versions.at(-1)?.body).toBe(
+      "## Race ok",
+    );
+    heldRefetch.release();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
   test("a page that fails to load says so and tries again", async () => {

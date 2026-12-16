@@ -60,6 +60,10 @@ export type EditorHandle = {
    */
   scrollToHeading: (text: string, nth?: number) => boolean;
   focus: () => void;
+  /** Whether the mounted editor serializes to empty Markdown; null while Milkdown is still mounting. */
+  isEmpty: () => boolean | null;
+  /** Replaces the open document with parsed Markdown and focuses it; false when not applied. */
+  setMarkdown: (markdown: string, options?: { onlyIfEmpty?: boolean }) => boolean;
   /**
    * Markdown as the editor's text, read with the editor's own parser and its blocks apart by a blank
    * line, as a picked passage is reported; null while there is no editor.
@@ -400,6 +404,26 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     },
     focus() {
       editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
+    },
+    isEmpty() {
+      let empty: boolean | null = null;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        empty = ctx.get(serializerCtx)(view.state.doc).trim() === "";
+      });
+      return empty;
+    },
+    setMarkdown(markdown, options) {
+      let applied = false;
+      editorRef.current?.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (options?.onlyIfEmpty && ctx.get(serializerCtx)(view.state.doc).trim() !== "") return;
+        const parsed = ctx.get(parserCtx)(markdown);
+        view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, parsed.content));
+        view.focus();
+        applied = true;
+      });
+      return applied;
     },
     textOf(markdown) {
       let text: string | null = null;

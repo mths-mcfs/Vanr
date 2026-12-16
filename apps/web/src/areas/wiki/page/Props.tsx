@@ -4,7 +4,7 @@
 // once more on the fresh version when someone saved in between. A new property is a new definition
 // of the workspace's set (`setWikiProps`), then a value on the page.
 import { useApiQuery } from "@vanr/client/react";
-import type { WikiDocKind, WikiPage, WikiPropDef } from "@vanr/contract";
+import type { WikiCover, WikiDocKind, WikiPage, WikiPropDef } from "@vanr/contract";
 import {
   Button,
   Checkbox,
@@ -53,6 +53,9 @@ export type MetaWrite = {
   /** Official only through the promotion. */
   docStatus?: "draft" | "archived";
   sectorId?: string | null;
+  icon?: string | null;
+  cover?: WikiCover | null;
+  isTemplate?: boolean;
 };
 
 type Props = {

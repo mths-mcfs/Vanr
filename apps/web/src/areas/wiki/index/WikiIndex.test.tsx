@@ -124,67 +124,120 @@ describe("the wiki index", () => {
     await waitFor(async () => expect(await treePages()).toEqual(["Press checklist", "Ink suppliers"]));
   });
 
-  test("a link with no page opens the form with its folder and title, and the new page opens", async () => {
+  test("a link with no page creates it immediately with its folder and title, opening in edit mode with title focused", async () => {
     const app = await renderApp({ path: `${PATH}?new=Guides%2FOnboarding`, signedInAs: "usr_ana" });
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe("Onboarding");
-    expect((within(dialog).getByLabelText(/Folder/) as HTMLInputElement).value).toBe("Guides");
-    await app.user.type(within(dialog).getByLabelText(/First text/), "Welcome aboard.");
-    await app.user.click(within(dialog).getByRole("button", { name: "Create page" }));
-    await waitFor(() => expect(app.address()).toBe(`${PATH}/onboarding`));
-    expect(await screen.findByRole("heading", { level: 1, name: "Onboarding" })).toBeDefined();
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/onboarding?mode=edit`));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const field = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
+    expect(field.value).toBe("Onboarding");
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(app.server.wiki.pages.find((page) => page.slug === "onboarding")?.folder).toBe("Guides");
   });
 
-  test("Enter in any field of the form creates the page", async () => {
+  test("New page creates an untitled page immediately in edit mode without a dialog and guards double-clicks", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
-    await app.user.click(screen.getByRole("button", { name: "New page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    await app.user.type(within(dialog).getByLabelText(/Title/), "Paper stock");
-    await app.user.type(within(dialog).getByLabelText(/Folder/), "Print{Enter}");
-    await waitFor(() => expect(app.address()).toBe(`${PATH}/paper-stock`));
-    expect(app.server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
-  });
-
-  test("a page that answers after the form was closed opens nothing", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await tree();
-    await app.user.click(screen.getByRole("button", { name: "New page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    await app.user.type(within(dialog).getByLabelText(/Title/), "Late page");
     const held = app.server.hold("createWikiPage");
-    await app.user.click(within(dialog).getByRole("button", { name: "Create page" }));
-    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const button = screen.getByRole("button", { name: "New page" });
+    await app.user.click(button);
+    await app.user.click(button);
+    expect(app.server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
     held.release();
-    // The create and what follows it are over before the address is read.
-    await waitFor(() => expect(app.server.wiki.pages.some((page) => page.title === "Late page")).toBe(true));
-    await waitFor(() => expect(app.runtime.queryClient.isMutating()).toBe(0));
-    await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
-    expect(app.address()).toBe(PATH);
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/untitled?mode=edit`));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const field = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
+    expect(field.value).toBe("Untitled");
+    await waitFor(() => expect(document.activeElement).toBe(field));
   });
 
-  test("the Enter that ends an input method's composition does not create the page", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await tree();
-    await app.user.click(screen.getByRole("button", { name: "New page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    await app.user.type(within(dialog).getByLabelText(/Title/), "Papel");
-    fireEvent.keyDown(within(dialog).getByLabelText(/Folder/), { key: "Enter", isComposing: true });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(app.server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+  test("a creation error from ?new= shows an alert and retries cleanly", async () => {
+    const server = newServer();
+    server.force("createWikiPage", { kind: "error", status: 500, code: "internal" }, 1);
+    const app = await renderApp({ path: `${PATH}?new=Guides%2FRetry%20me`, signedInAs: "usr_ana", server });
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("The page could not be created")).toBeDefined();
+    await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/retry-me?mode=edit`));
+    expect(app.server.wiki.pages.find((page) => page.slug === "retry-me")?.folder).toBe("Guides");
   });
 
-  test("a title is needed before a page can be created", async () => {
-    const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
-    await tree();
-    await app.user.click(screen.getByRole("button", { name: "New page" }));
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    const create = within(dialog).getByRole("button", { name: "Create page" });
-    expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.type(within(dialog).getByLabelText(/Title/), "   ");
-    expect(create.hasAttribute("disabled")).toBe(true);
-    await app.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(app.address()).toBe(PATH));
+  test("?new= strips .md before creating and opens the same page in read mode on a second click", async () => {
+    const server = newServer();
+    const first = await renderApp({
+      path: `${PATH}?new=Guides%2FOnboarding.md`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(first.address()).toBe(`${PATH}/onboarding?mode=edit`));
+    const created = server.wiki.pages.find((page) => page.slug === "onboarding");
+    expect(created?.title).toBe("Onboarding");
+    expect(created?.folder).toBe("Guides");
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+    first.unmount();
+
+    const second = await renderApp({
+      path: `${PATH}?new=Guides%2FOnboarding.md`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(second.address()).toBe(`${PATH}/onboarding`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+  });
+
+  test("?new= waits for listWikiPages, opens existing pages in read mode, and retries without creating when list fails", async () => {
+    const server = newServer();
+    const held = server.hold("listWikiPages");
+    const existing = await renderApp({
+      path: `${PATH}?new=Press%20checklist`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    held.release();
+    await waitFor(() => expect(existing.address()).toBe(`${PATH}/press-checklist`));
+    expect(server.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    existing.unmount();
+
+    const failing = newServer();
+    failing.force("listWikiPages", { kind: "error", status: 500, code: "internal" }, 5);
+    const app = await renderApp({
+      path: `${PATH}?new=Guides%2FAfter%20retry`,
+      signedInAs: "usr_ana",
+      server: failing,
+    });
+    expect(await screen.findByText("The wiki could not be loaded")).toBeDefined();
+    expect(failing.calls.some((call) => call.method === "createWikiPage")).toBe(false);
+    failing.unforce("listWikiPages");
+    await app.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(app.address()).toBe(`${PATH}/after-retry?mode=edit`));
+    expect(failing.wiki.pages.find((page) => page.slug === "after-retry")?.folder).toBe("Guides");
+  });
+
+  test("Back and Forward while ?new= creation is in flight never sends a second POST", async () => {
+    const server = newServer();
+    const held = server.hold("createWikiPage");
+    const first = await renderApp({
+      path: `${PATH}?new=Guides%2FDedup`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1),
+    );
+    await waitFor(() => expect(first.address()).toBe(PATH));
+    first.unmount();
+
+    const second = await renderApp({
+      path: `${PATH}?new=Guides%2FDedup`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    await waitFor(() => expect(second.address()).toBe(PATH));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
+    held.release();
+    await waitFor(() => expect(second.address()).toBe(`${PATH}/dedup?mode=edit`));
+    expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
   });
 
   test("the import is in the more menu, and asks for the files", async () => {
@@ -329,16 +382,16 @@ describe("the wiki index", () => {
     expect(screen.queryByText("Only for the founders.") === null).toBe(true);
   });
 
-  test("a link path as long as the server allows (200-character folder and title) opens the form", async () => {
+  test("a link path as long as the server allows (200-character folder and title) creates the page immediately", async () => {
     const folder = "f".repeat(200);
     const name = "t".repeat(200);
-    await renderApp({
+    const app = await renderApp({
       path: `${PATH}?new=${encodeURIComponent(`${folder}/${name}`)}`,
       signedInAs: "usr_ana",
     });
-    const dialog = await screen.findByRole("dialog", { name: "New page" });
-    expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe(name);
-    expect((within(dialog).getByLabelText(/Folder/) as HTMLInputElement).value).toBe(folder);
+    const field = (await screen.findByRole("textbox", { name: "Page title" })) as HTMLInputElement;
+    expect(field.value).toBe(name);
+    expect(app.server.wiki.pages.find((page) => page.title === name)?.folder).toBe(folder);
   });
 
   test("a new search says it is on its way while the last results stay", async () => {

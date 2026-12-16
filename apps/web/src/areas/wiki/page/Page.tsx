@@ -24,6 +24,7 @@ import {
   useToast,
 } from "@vanr/ui";
 import {
+  BookTemplate,
   Check,
   EyeOff,
   History,
@@ -35,6 +36,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Star,
   Trash2,
   Undo2,
   UserRoundCheck,
@@ -42,7 +44,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { AppLink, useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
+import { useGo, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
@@ -50,7 +52,15 @@ import { href } from "../../../routes.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
-import { linkResolver, REFRESH_MS, TITLE_MAX, useActorName, useRole, useWikiRefresh } from "../shared.tsx";
+import {
+  consumeNewlyCreated,
+  linkResolver,
+  REFRESH_MS,
+  TITLE_MAX,
+  useActorName,
+  useRole,
+  useWikiRefresh,
+} from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
 import { ABOUT_VIEWS, AboutDrawer, AboutMain, type AboutView } from "./About.tsx";
 import { AccessView, accessSummary } from "./Access.tsx";
@@ -63,9 +73,11 @@ import {
   useReview,
 } from "./Annotations.tsx";
 import { type LiveEvent, settle, useLive } from "./collab.ts";
-import { GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
+import { EmptyTemplates } from "./EmptyTemplates.tsx";
+import { docKindOf, docStatusOf, GovernanceBar, useGoverns, waitsForDraft } from "./Governance.tsx";
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
+import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
 import { PageVersionChangedError, PromotionView } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { Watchers } from "./Watchers.tsx";
@@ -91,10 +103,31 @@ export function WikiPageScreen() {
   return <PageView key={`${workspaceId}/${pageId}`} workspaceId={workspaceId} slug={pageId} />;
 }
 
+const PAGE_WIDTH_KEY = "vanr.wiki.pageWidth";
+
+function readWidePreference(): boolean {
+  try {
+    return window.localStorage.getItem(PAGE_WIDTH_KEY) === "wide";
+  } catch {
+    return false;
+  }
+}
+
 /** The writes to the page's fields: queued one after another, never dropped as duplicates. */
 const QUEUED: ReadonlySet<string> = new Set(["meta", "move", "rename"]);
 
-type Busy = null | "publish" | "discard" | "rename" | "meta" | "move" | "pin" | "lock" | "delete";
+type Busy =
+  | null
+  | "publish"
+  | "discard"
+  | "rename"
+  | "meta"
+  | "move"
+  | "pin"
+  | "lock"
+  | "delete"
+  | "favorite"
+  | "template";
 
 function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) {
   const t = useMessages("wiki");
@@ -130,7 +163,18 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [showProvenance, setShowProvenance] = useState(false);
   const [syncedDirty, setSyncedDirty] = useState(false);
+  const [liveEditorReady, setLiveEditorReady] = useState(false);
+  const [wide, setWide] = useState<boolean>(readWidePreference);
   const editor = useRef<EditorHandle>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const autoFocusedRef = useRef(false);
+  const pendingStarterRef = useRef<string | null>(null);
+  const liveEditorReadyRef = useRef(false);
+  const liveSyncedRef = useRef(false);
+  const editableRef = useRef(false);
+  const canApplyTemplateRef = useRef(false);
+  const renameInFlightRef = useRef<Promise<number | "failed"> | null>(null);
+  const ownVersionRef = useRef(0);
   const pending = useRef(new Set<Exclude<Busy, null>>());
   const queue = useRef<Promise<void>>(Promise.resolve());
   const mayWrite = useRef(true);
@@ -453,26 +497,105 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [at],
   );
+  const tryApplyStarter = useCallback(
+    (markdown: string): boolean => {
+      if (!canApplyTemplateRef.current) {
+        pendingStarterRef.current = null;
+        return false;
+      }
+      if (!editableRef.current || !liveSyncedRef.current || !liveEditorReadyRef.current) {
+        return false;
+      }
+      const handle = editor.current;
+      if (handle === null) return false;
+      const isEmptyDoc = handle.isEmpty();
+      if (isEmptyDoc === null) return false;
+      const publishedBody = latestBody.current ?? "";
+      const differsFromPublished = handle.liveDiffers(publishedBody);
+      if (publishedBody.trim() !== "" || !isEmptyDoc || differsFromPublished) {
+        pendingStarterRef.current = null;
+        if (differsFromPublished) setSyncedDirty(true);
+        setFailure(new Error(t("templates.notEmpty")));
+        return false;
+      }
+      const applied = handle.setMarkdown(markdown, { onlyIfEmpty: true });
+      pendingStarterRef.current = null;
+      if (!applied) {
+        setFailure(new Error(t("templates.notEmpty")));
+        return false;
+      }
+      setFailure(null);
+      return true;
+    },
+    [t],
+  );
   const onEditorReady = useCallback(
     (readyKind: EditorSource["kind"]) => {
       seekAnchor(readyKind);
-      if (readyKind === "live" && latestBody.current !== undefined) {
-        setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
+      if (readyKind === "live") {
+        liveEditorReadyRef.current = true;
+        setLiveEditorReady(true);
+        if (latestBody.current !== undefined) {
+          setSyncedDirty(editor.current?.liveDiffers(latestBody.current) === true);
+        }
+        if (pendingStarterRef.current !== null && liveSyncedRef.current) {
+          tryApplyStarter(pendingStarterRef.current);
+        }
       }
     },
-    [seekAnchor],
+    [seekAnchor, tryApplyStarter],
   );
   // A new `?at=` on the same page (back, forward, a link) is sought in the editor already open.
   const kind = source?.kind;
   useEffect(() => {
     if (kind !== undefined) seekAnchor(kind);
   }, [kind, seekAnchor]);
+  // Reset live-editor readiness whenever the live document source changes or falls back to static.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `source` identity changes on static/live switch or Y.Doc regeneration.
+  useEffect(() => {
+    liveEditorReadyRef.current = false;
+    setLiveEditorReady(false);
+  }, [source]);
   // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
   // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
   useEffect(() => {
     if (!syncedDirty || body === undefined || source?.kind !== "live" || editor.current === null) return;
     if (!editor.current.liveDiffers(body)) setSyncedDirty(false);
   }, [body, source, syncedDirty]);
+  const canEditNotionMetaNow =
+    p?.editable === true &&
+    live.status !== "denied" &&
+    !live.readOnly &&
+    !restricting &&
+    (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
+  const canApplyTemplateNow = canEditNotionMetaNow && editing;
+  const liveEditableNow = canApplyTemplateNow && source?.kind === "live";
+  const liveSyncedNow = live.status === "synced";
+  editableRef.current = liveEditableNow;
+  canApplyTemplateRef.current = canApplyTemplateNow;
+  liveSyncedRef.current = liveSyncedNow;
+  useEffect(() => {
+    if (!canApplyTemplateNow) {
+      pendingStarterRef.current = null;
+      return;
+    }
+    if (!liveEditableNow || !liveSyncedNow || !liveEditorReady || pendingStarterRef.current === null) return;
+    tryApplyStarter(pendingStarterRef.current);
+  }, [canApplyTemplateNow, liveEditableNow, liveEditorReady, liveSyncedNow, tryApplyStarter]);
+  const canFocusNewTitle =
+    p?.editable === true && live.status !== "denied" && !live.readOnly && !restricting && editing;
+  useEffect(() => {
+    if (!canFocusNewTitle || autoFocusedRef.current || p === undefined) return;
+    const shouldFocus =
+      consumeNewlyCreated(workspaceId, slug) ||
+      (p.title === "Untitled" && p.body.trim() === "" && p.version === 1);
+    autoFocusedRef.current = true;
+    if (!shouldFocus) return;
+    const input = titleRef.current;
+    if (input === null) return;
+    input.focus();
+    if (input.value === "Untitled") input.select();
+  }, [canFocusNewTitle, p, slug, workspaceId]);
 
   if (p === undefined) {
     if (gone || (page.isError && isApiError(page.error) && page.error.status === 404))
@@ -511,7 +634,28 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // controls rest too, but the writes already waiting their turn still go: they are finished first.
   const mayEdit = p.editable && live.status !== "denied" && !live.readOnly;
   const canWrite = mayEdit && !restricting;
+  const canEditMeta = canWrite && (docKindOf(p) !== "policy" || docStatusOf(p) === "draft" || governs);
   const editable = canWrite && editing && source?.kind === "live";
+  if (p.version > ownVersionRef.current) ownVersionRef.current = p.version;
+  const toggleWide = () => {
+    setWide((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(PAGE_WIDTH_KEY, next ? "wide" : "narrow");
+      } catch {
+        // Storage can be blocked in private contexts; keep the in-memory toggle.
+      }
+      return next;
+    });
+  };
+  const applyStarter = (markdown: string) => {
+    if (!canEditMeta || !editing) return;
+    if (editable && liveSyncedNow && liveEditorReadyRef.current && editor.current !== null) {
+      tryApplyStarter(markdown);
+      return;
+    }
+    pendingStarterRef.current = markdown;
+  };
   mayWrite.current = mayEdit;
   const dirty = live.touched || syncedDirty || p.draft?.dirty === true;
   // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
@@ -585,16 +729,35 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       live.clearTouched();
     });
 
-  const rename = (next: string) =>
-    run("rename", async () => {
-      const saved = await api.renameWikiPage({ workspaceId, pageId: slug, body: { title: next } });
-      setTitle(null);
-      const rewritten = saved.relinked?.rewritten.length ?? 0;
-      const skipped = saved.relinked?.skipped.length ?? 0;
-      if (rewritten > 0) toast.push({ tone: "success", title: t("page.relinked", { count: rewritten }) });
-      if (skipped > 0)
-        toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
+  const rename = (next: string) => {
+    let resolveRename: (result: number | "failed") => void = () => {};
+    const inflight = new Promise<number | "failed">((resolve) => {
+      resolveRename = resolve;
     });
+    renameInFlightRef.current = inflight;
+    return run("rename", async () => {
+      try {
+        const saved = await api.renameWikiPage({ workspaceId, pageId: slug, body: { title: next } });
+        if (saved.version > ownVersionRef.current) ownVersionRef.current = saved.version;
+        resolveRename(saved.version);
+        setTitle(null);
+        const rewritten = saved.relinked?.rewritten.length ?? 0;
+        const skipped = saved.relinked?.skipped.length ?? 0;
+        if (rewritten > 0) toast.push({ tone: "success", title: t("page.relinked", { count: rewritten }) });
+        if (skipped > 0)
+          toast.push({ tone: "warning", title: t("page.relinkSkipped", { count: skipped, title: p.title }) });
+      } catch (error) {
+        resolveRename("failed");
+        throw error;
+      } finally {
+        if (renameInFlightRef.current === inflight) renameInFlightRef.current = null;
+      }
+    }).finally(() => {
+      // If queued rename was dropped because write access disappeared, unblock any waiter cleanly.
+      resolveRename("failed");
+      if (renameInFlightRef.current === inflight) renameInFlightRef.current = null;
+    });
+  };
 
   /**
    * Right before a write after which the server keeps only the published text (a promotion, archiving, a policy's
@@ -752,13 +915,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     >
       <div className="wiki-page__main" inert={view !== undefined && overlayPanel}>
         <header className="wiki-page__bar">
-          <nav aria-label={t("page.breadcrumb")} className="wiki-page__crumbs">
-            <AppLink route="wiki" params={{ workspaceId }}>
-              {t("index.title")}
-            </AppLink>
-            {p.folder !== "" && <span aria-hidden="true"> / </span>}
-            {p.folder !== "" && <span>{p.folder.split("/").join(" / ")}</span>}
-          </nav>
+          <PageBreadcrumbs workspaceId={workspaceId} page={p} pages={pages} />
           <ul className="wiki-page__presence" aria-label={t("live.presence")}>
             {live.peers.map((peer) => (
               <li key={peer.clientId} title={peer.name}>
@@ -789,6 +946,23 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             </span>
           )}
           <span className="wiki-page__actions">
+            {!denied && (
+              <Button
+                variant="ghost"
+                className="wiki-page__favorite"
+                data-favorited={p.favorited === true || undefined}
+                aria-pressed={p.favorited === true}
+                aria-label={p.favorited === true ? t("page.unfavorite") : t("page.favorite")}
+                disabled={busy.has("favorite")}
+                icon={<Icon icon={Star} />}
+                onClick={() =>
+                  void run("favorite", async () => {
+                    if (p.favorited === true) await api.unfavoriteWikiPage({ workspaceId, pageId: slug });
+                    else await api.favoriteWikiPage({ workspaceId, pageId: slug });
+                  })
+                }
+              />
+            )}
             {pendingProposals > 0 && (
               <Button
                 variant="ghost"
@@ -903,6 +1077,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     {p.locked ? t("page.unlock") : t("page.lock")}
                   </MenuItem>
                 )}
+                {canEditMeta && (
+                  <MenuItem
+                    icon={<Icon icon={BookTemplate} />}
+                    onSelect={() => void writeMeta({ isTemplate: p.isTemplate !== true })}
+                  >
+                    {p.isTemplate === true ? t("template.unmark") : t("template.mark")}
+                  </MenuItem>
+                )}
                 {canWrite && (
                   <MenuItem
                     icon={<Icon icon={UserRoundCheck} />}
@@ -922,7 +1104,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             </Menu>
           </span>
         </header>
-        <Screen width="narrow" className="wiki-page__column">
+        <PageCover
+          workspaceId={workspaceId}
+          page={p}
+          editable={canEditMeta}
+          busy={busy.has("meta")}
+          onCover={(cover) => writeMeta({ cover })}
+        />
+        <Screen width={wide ? "wide" : "narrow"} className="wiki-page__column">
           <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
             {failure !== null && (
               <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
@@ -993,11 +1182,23 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 ) : null}
               </section>
             )}
+            <PageHeader
+              workspaceId={workspaceId}
+              page={p}
+              editable={canEditMeta}
+              editing={editing}
+              wide={wide}
+              busy={busy.has("meta")}
+              onIcon={(icon) => writeMeta({ icon })}
+              onCover={(cover) => writeMeta({ cover })}
+              onToggleWide={toggleWide}
+            />
             {canWrite && editing ? (
               <>
                 {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
                 <h1 className="vr-visually-hidden">{p.title}</h1>
                 <input
+                  ref={titleRef}
                   className="wiki-doc__title"
                   aria-label={t("page.title")}
                   value={title ?? p.title}
@@ -1013,7 +1214,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                     if (event.nativeEvent.isComposing) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
-                      editor.current?.focus();
+                      if (editor.current !== null) editor.current.focus();
+                      else event.currentTarget.blur();
                     } else if (event.key === "Escape") setTitle(null);
                   }}
                 />
@@ -1049,6 +1251,30 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   onReady={onEditorReady}
                 />
               )
+            )}
+            {canEditMeta && editing && p.body.trim() === "" && !dirty && (
+              <EmptyTemplates
+                page={p}
+                pages={pages}
+                busy={busy.has("template")}
+                onApplyStarter={applyStarter}
+                onApplyWorkspace={async (templateId) => {
+                  await run("template", async () => {
+                    const inflight = renameInFlightRef.current;
+                    let parentVersion = Math.max(p.version, ownVersionRef.current);
+                    if (inflight !== null) {
+                      const renamed = await inflight;
+                      if (renamed === "failed") return;
+                      parentVersion = Math.max(parentVersion, renamed);
+                    }
+                    await api.applyWikiTemplate({
+                      workspaceId,
+                      pageId: slug,
+                      body: { templateId, parentVersion },
+                    });
+                  });
+                }}
+              />
             )}
             {picked !== null && pickedAt !== null && (
               // The selection's one tool, on the raised surface by the passage.

@@ -1,13 +1,16 @@
 // The wiki's index: the pages changed lately, then every page in one tree, a row per page with who
 // owns it and when it changed, folders by indentation. Above them the search on the server (title,
 // body and tags), a filter by tag, the "more" menu and the one primary action, a new page
-// (`?new=Title` opens the form filled in, which is where a [[link]] with no page sends). The menu
+// (clicking creates a blank page immediately and opens it full-screen in edit mode; `?new=Path`
+// does the same with the link's folder and title). The menu
 // imports notes or a vault, exports the wiki, opens the whiteboards, opens the trash as a sub-view of
 // this screen (`?view=trash`) and the Git sync as a dialog over it (`?view=git`). There is no wiki event: the tree is
 // asked again on open and about once a minute.
+import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useApiQuery } from "@vanr/client/react";
+import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type WikiPageSummary } from "@vanr/contract";
+import { stripMd } from "@vanr/engine/wiki/links";
 import {
   Button,
   Callout,
@@ -47,6 +50,7 @@ import {
   type ReactNode,
   useCallback,
   useDeferredValue,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -58,9 +62,18 @@ import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from ".
 import { collator } from "../../../i18n/format.ts";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
-import { FOLDER_MAX, REFRESH_MS, SEARCH_MAX, TITLE_MAX, useActorName, useRole } from "../shared.tsx";
+import {
+  FOLDER_MAX,
+  linkResolver,
+  markNewlyCreated,
+  REFRESH_MS,
+  SEARCH_MAX,
+  splitPath,
+  TITLE_MAX,
+  useActorName,
+  useRole,
+} from "../shared.tsx";
 import { WhiteboardDialog } from "../whiteboard/WhiteboardDialog.tsx";
-import { CreatePageDialog } from "./CreatePage.tsx";
 import { GitSyncDialog } from "./GitSync.tsx";
 import { TrashView } from "./Trash.tsx";
 import { useWikiTransfer } from "./transfer.ts";
@@ -75,6 +88,9 @@ const PAGE_ROW_HEIGHT = 56;
 const FOLDER_ROW_HEIGHT = 50;
 const OVERSCAN = 8;
 const EMPTY_PAGES: readonly WikiPageSummary[] = [];
+
+/** In-flight `?new=` page creations keyed by workspace + normalized target, deduplicated across unmounts. */
+const pendingNewTargets = new Map<string, Promise<{ slug: string }>>();
 
 /** What scrolls the wiki index: the workspace content pane. */
 const scroller = () => document.getElementById("content");
@@ -345,13 +361,123 @@ function PageList({
     { workspaceId, query: { q: needle } },
     { enabled: needle !== "", placeholderData: (previous) => previous },
   );
-  // The form opens from the button, or from the address a [[link]] with no page sends to (`?new=`).
-  const [formOpen, setFormOpen] = useState(false);
-  const creating = address.new ?? (formOpen ? "" : undefined);
-  const setCreating = (title: string | undefined) => {
-    setFormOpen(title !== undefined);
-    if (title === undefined && address.new !== undefined) void go("wiki", { workspaceId }, { search: {} });
-  };
+  const [createError, setCreateError] = useState<unknown>(null);
+  const creatingRef = useRef(false);
+  const attemptedNew = useRef<string | null>(null);
+  const retryTargetRef = useRef<string | undefined>(undefined);
+  const client = useVanrClient();
+  const queries = useQueryClient();
+  const createPage = useApiMutation("createWikiPage", {
+    invalidates: () => [{ method: "listWikiPages", args: { workspaceId } }],
+  });
+  const createMutate = createPage.mutate;
+  const createNow = useCallback(() => {
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    retryTargetRef.current = undefined;
+    setCreateError(null);
+    createMutate(
+      { workspaceId, body: {} },
+      {
+        onSuccess: (page) => {
+          markNewlyCreated(workspaceId, page.slug);
+          void go("wikiPage", { workspaceId, pageId: page.slug }, { search: { mode: "edit" } });
+        },
+        onError: (error) => {
+          setCreateError(error);
+        },
+        onSettled: () => {
+          creatingRef.current = false;
+        },
+      },
+    );
+  }, [createMutate, go, workspaceId]);
+  const createForTarget = useCallback(
+    (initial: string) => {
+      const normalized = stripMd(initial);
+      const targetKey = `${workspaceId}\0${normalized.toLowerCase()}`;
+      setCreateError(null);
+      retryTargetRef.current = initial;
+      const existing = pendingNewTargets.get(targetKey);
+      const promise =
+        existing ??
+        (() => {
+          const start = splitPath(normalized);
+          const created = client.api
+            .createWikiPage({
+              workspaceId,
+              body: {
+                ...(start.title !== "" && { title: start.title }),
+                ...(start.folder !== "" && { folder: start.folder }),
+              },
+            })
+            .then(async (page) => {
+              await queries.invalidateQueries({
+                queryKey: prefixKey(client, { method: "listWikiPages", args: { workspaceId } } as KeyPrefix),
+              });
+              return page;
+            });
+          pendingNewTargets.set(targetKey, created);
+          const clear = () => {
+            if (pendingNewTargets.get(targetKey) === created) pendingNewTargets.delete(targetKey);
+          };
+          void created.then(clear, clear);
+          return created;
+        })();
+      void promise.then(
+        (page) => {
+          retryTargetRef.current = undefined;
+          markNewlyCreated(workspaceId, page.slug);
+          void go(
+            "wikiPage",
+            { workspaceId, pageId: page.slug },
+            { search: { mode: "edit" }, replace: true },
+          );
+        },
+        (error) => {
+          setCreateError(error);
+        },
+      );
+    },
+    [client, go, queries, workspaceId],
+  );
+  useEffect(() => {
+    if (address.new === undefined) {
+      attemptedNew.current = null;
+      return;
+    }
+    const rawTarget = address.new;
+    const normalized = stripMd(rawTarget);
+    const targetKey = `${workspaceId}\0${normalized.toLowerCase()}`;
+    if (pendingNewTargets.has(targetKey)) {
+      if (attemptedNew.current === rawTarget) return;
+      attemptedNew.current = rawTarget;
+      void go("wiki", { workspaceId }, { search: {}, replace: true });
+      createForTarget(rawTarget);
+      return;
+    }
+    if (tree.isPending || tree.isFetching || tree.isError) return;
+    if (attemptedNew.current === rawTarget) return;
+    attemptedNew.current = rawTarget;
+    if (normalized !== "") {
+      const existingSlug = linkResolver(tree.data ?? EMPTY_PAGES)(normalized);
+      if (existingSlug !== null) {
+        void go("wikiPage", { workspaceId, pageId: existingSlug }, { replace: true });
+        return;
+      }
+    }
+    void go("wiki", { workspaceId }, { search: {}, replace: true });
+    createForTarget(rawTarget);
+  }, [
+    address.new,
+    createForTarget,
+    go,
+    tree.data,
+    tree.isError,
+    tree.isFetching,
+    tree.isPending,
+    workspaceId,
+  ]);
   const open = (view: "trash" | "git") => void go("wiki", { workspaceId }, { search: { view } });
 
   const pages = tree.data ?? EMPTY_PAGES;
@@ -480,7 +606,13 @@ function PageList({
           </MenuItem>
         </MenuContent>
       </Menu>
-      <Button variant="primary" icon={<Icon icon={Plus} />} onClick={() => setCreating("")}>
+      <Button
+        variant="primary"
+        icon={<Icon icon={Plus} />}
+        loading={createPage.isPending}
+        disabled={createPage.isPending}
+        onClick={() => createNow()}
+      >
         {t("create.action")}
       </Button>
     </div>
@@ -503,7 +635,12 @@ function PageList({
         title={t("index.empty.title")}
         description={t("index.empty.body")}
         action={
-          <Button variant="primary" onClick={() => setCreating("")}>
+          <Button
+            variant="primary"
+            loading={createPage.isPending}
+            disabled={createPage.isPending}
+            onClick={() => createNow()}
+          >
             {t("create.first")}
           </Button>
         }
@@ -559,6 +696,41 @@ function PageList({
     <Screen className="wiki-index">
       <h1 className="vr-visually-hidden">{t("index.title")}</h1>
       {bar}
+      {address.new !== undefined && tree.isError && tree.data !== undefined && (
+        <Callout
+          tone="danger"
+          role="alert"
+          title={t("index.failed")}
+          actions={
+            <Button size="sm" variant="quiet" onClick={() => void tree.refetch()}>
+              {common("action.retry")}
+            </Button>
+          }
+        >
+          {describe(tree.error)}
+        </Callout>
+      )}
+      {createError !== null && (
+        <Callout
+          tone="danger"
+          role="alert"
+          title={t("create.failed")}
+          actions={
+            <Button
+              size="sm"
+              variant="quiet"
+              onClick={() => {
+                if (retryTargetRef.current !== undefined) createForTarget(retryTargetRef.current);
+                else createNow();
+              }}
+            >
+              {common("action.retry")}
+            </Button>
+          }
+        >
+          {describe(createError)}
+        </Callout>
+      )}
       {transfer.notice !== null && (
         <Callout
           tone={transfer.notice.tone}
@@ -569,14 +741,6 @@ function PageList({
         </Callout>
       )}
       {body}
-      {creating !== undefined && (
-        <CreatePageDialog
-          workspaceId={workspaceId}
-          initial={creating}
-          onClose={() => setCreating(undefined)}
-          onCreated={(slug) => void go("wikiPage", { workspaceId, pageId: slug })}
-        />
-      )}
       {whiteboardOpen && (
         <WhiteboardDialog workspaceId={workspaceId} onClose={() => setWhiteboardOpen(false)} />
       )}
