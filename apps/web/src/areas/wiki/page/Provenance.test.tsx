@@ -1,17 +1,40 @@
 // UI tests for the toggleable Human vs Agent provenance gutter (EN & PT-BR) and
 // admin-only Wiki Git Sync access in the Wiki Index.
 import { describe, expect, test } from "bun:test";
+import { Editor as Milkdown, parserCtx } from "@milkdown/kit/core";
 import { Schema } from "@milkdown/kit/prose/model";
 import { EditorState } from "@milkdown/kit/prose/state";
 import { screen, waitFor, within } from "@testing-library/react";
 import type { WikiProvenanceBlock, WikiProvenanceBlockType } from "@vanr/contract";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
 import { deriveWikiProvenance, provenanceBlockHash } from "@vanr/engine/wiki/provenance";
+import { prosemirrorToYXmlFragment } from "y-prosemirror";
+import * as Y from "yjs";
 import { renderApp } from "../../../../test/app.tsx";
+import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import { alignProvenanceBlocks, collectDocBlocks } from "../editor/provenance.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 /** The page with its drawer open, where authorship is switched on and off. */
 const PAGE = `${WIKI}/press-checklist?about=page`;
+const PRESS_CHECKLIST_V2 =
+  "# Before a run\n\nClean the rollers and check the [[Ink suppliers]].\n\n## After\n\nCover the press.";
+
+async function seedMarkdown(markdown: string): Promise<(doc: Y.Doc) => void> {
+  const editor = await Milkdown.make().config(configureWikiMarkdown).use(wikiMarkdownPlugins).create();
+  const seeded = new Y.Doc();
+  try {
+    editor.action((ctx) => {
+      const parsed = ctx.get(parserCtx)(markdown);
+      prosemirrorToYXmlFragment(parsed, seeded.getXmlFragment("prosemirror"));
+    });
+    const update = Y.encodeStateAsUpdate(seeded);
+    return (doc: Y.Doc) => Y.applyUpdate(doc, update);
+  } finally {
+    seeded.destroy();
+    await editor.destroy();
+  }
+}
 
 describe("wiki page provenance toggle (EN & PT-BR)", () => {
   test("toggles discrete Human vs Agent gutter decorations and summary counts on a mixed-author page", async () => {
@@ -66,6 +89,113 @@ describe("wiki page provenance toggle (EN & PT-BR)", () => {
       expect(editor.querySelector('[data-provenance-label="Humano"]')).not.toBeNull();
       expect(editor.querySelector('[data-provenance-label="Agente"]')).not.toBeNull();
     });
+  });
+
+  test("toggling provenance via PageStatusStrip syncs aria-pressed and emits zero Yjs updates in EN and pt-BR", async () => {
+    const seed = await seedMarkdown(PRESS_CHECKLIST_V2);
+    const locales = [
+      {
+        languages: ["en"],
+        published: "Published (v2)",
+        editorName: "Text of Press checklist",
+        stripName: "Page status",
+        toggleName: "Authorship",
+        regionName: "Block authorship",
+        humanCount: "Human: 1 block",
+        agentCount: "Agent: 3 blocks",
+        draftName: "Draft",
+        historyBtn: /Version history/,
+        historyTitle: "History of Press checklist",
+        v1Btn: /Version 1/,
+        firstVersion: "The first version, as it was written:",
+      },
+      {
+        languages: ["pt-BR"],
+        published: "Publicado (v2)",
+        editorName: "Texto de Press checklist",
+        stripName: "Status da página",
+        toggleName: "Autoria",
+        regionName: "Autoria dos blocos",
+        humanCount: "Humano: 1 bloco",
+        agentCount: "Agente: 3 blocos",
+        draftName: "Rascunho",
+        historyBtn: /Histórico de versões/,
+        historyTitle: "Histórico de Press checklist",
+        v1Btn: /Versão 1/,
+        firstVersion: "A primeira versão, como foi escrita:",
+      },
+    ] as const;
+
+    try {
+      for (const locale of locales) {
+        FakeCollabSocket.instances = [];
+        FakeCollabSocket.nextScope = "read-write";
+        FakeCollabSocket.autoOpen = true;
+        FakeCollabSocket.seed = seed;
+
+        const app = await renderApp({
+          path: `${WIKI}/press-checklist`,
+          signedInAs: "usr_ana",
+          languages: [...locale.languages],
+          wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+        });
+        await waitFor(() => expect(screen.getByRole("status").textContent).toBe(locale.published));
+        const editor = await screen.findByRole("textbox", { name: locale.editorName });
+        await waitFor(() => expect(editor.textContent).toContain("Clean the rollers"));
+
+        const sock = FakeCollabSocket.instances[0];
+        expect(sock).toBeDefined();
+        let syncUpdatesSent = 0;
+        if (sock !== undefined) {
+          const origSend = sock.send.bind(sock);
+          sock.send = (data: Uint8Array | ArrayBuffer) => {
+            const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+            let pos = 0;
+            let nameLen = 0;
+            let shift = 0;
+            while (pos < bytes.length) {
+              const byte = bytes[pos++] ?? 0;
+              nameLen |= (byte & 0x7f) << shift;
+              if ((byte & 0x80) === 0) break;
+              shift += 7;
+            }
+            const msgType = bytes[pos + nameLen];
+            const syncType = bytes[pos + nameLen + 1];
+            if (msgType === 0 && syncType === 2) syncUpdatesSent += 1;
+            origSend(data);
+          };
+        }
+
+        const strip = screen.getByRole("toolbar", { name: locale.stripName });
+        const stripToggle = within(strip).getByRole("button", { name: locale.toggleName });
+        expect(stripToggle.getAttribute("aria-pressed")).toBe("false");
+
+        await app.user.click(stripToggle);
+        expect(stripToggle.getAttribute("aria-pressed")).toBe("true");
+        const bar = await screen.findByRole("region", { name: locale.regionName });
+        await waitFor(() => {
+          expect(within(bar).getByText(locale.humanCount)).toBeDefined();
+          expect(within(bar).getByText(locale.agentCount)).toBeDefined();
+        });
+        await waitFor(() => expect(editor.querySelectorAll("[data-author-kind]").length).toBe(4));
+
+        await app.user.click(within(strip).getByRole("button", { name: locale.draftName }));
+        const aboutSwitch = await screen.findByRole("switch", { name: locale.toggleName });
+        expect(aboutSwitch.getAttribute("aria-checked")).toBe("true");
+        await app.user.click(stripToggle);
+        expect(stripToggle.getAttribute("aria-pressed")).toBe("false");
+        expect(aboutSwitch.getAttribute("aria-checked")).toBe("false");
+
+        await app.user.click(screen.getByRole("button", { name: locale.historyBtn }));
+        const history = await screen.findByRole("dialog", { name: locale.historyTitle });
+        await app.user.click(within(history).getByRole("button", { name: locale.v1Btn }));
+        await within(history).findByText(locale.firstVersion);
+        expect(syncUpdatesSent).toBe(0);
+        app.unmount();
+      }
+    } finally {
+      FakeCollabSocket.seed = null;
+    }
   });
 
   test("aligns gutter blocks by content anchor across setext headings and inserted local paragraphs without shifting", () => {
