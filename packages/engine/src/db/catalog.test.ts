@@ -32,6 +32,7 @@ import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
 import singletonPrincipalCutover from "./fixtures/catalog-singleton-principal-cutover.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
+import wikiNotionMeta from "./fixtures/catalog-wiki-notion-meta.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
 // The fixture is the catalog of the database the product ran on before the port, with every name
@@ -123,6 +124,7 @@ const additions: MigrationDelta[] = [
   singletonPrincipalCutover,
   hotPollingPartialIndexes,
   humanProjectManagement,
+  wikiNotionMeta,
   ledgerCountersAndRunsHasUsageLines,
 ];
 
@@ -1400,7 +1402,7 @@ describe("the migrations", () => {
     }
   });
 
-  test("0024 backfills runs.ledgered and workspace/sector counters (including zero-sum), locks tables, and appends lock-free deltas via triggers", async () => {
+  test("0025 backfills runs.ledgered, usage_lines.counted, and workspace/sector counters (including zero-sum), locks tables, and appends lock-free deltas via triggers", async () => {
     const pg = new PGlite({ extensions: { pg_trgm } });
     try {
       const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
@@ -1418,8 +1420,8 @@ describe("the migrations", () => {
           throw err;
         }
       };
-      const target = tags.find((t) => t.startsWith("0024_")) ?? "";
-      expect(target).toStartWith("0024_");
+      const target = tags.find((t) => t.startsWith("0025_")) ?? "";
+      expect(target).toStartWith("0025_");
       for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
       await pg.exec(`
         insert into workspaces (id, name) values ('w1', 'W1');
@@ -1452,6 +1454,11 @@ describe("the migrations", () => {
         { id: "run_legacy", ledgered: false },
         { id: "run_same", ledgered: true },
       ]);
+      // Pre-existing usage_lines are marked counted = true after backfill into budget_counters.
+      expect(
+        (await pg.query<{ n: number }>("select count(*)::int as n from usage_lines where not counted"))
+          .rows[0]?.n,
+      ).toBe(0);
       expect(
         (await pg.query("select scope, period, spent_micros from budget_counters order by scope, period"))
           .rows,
@@ -1485,22 +1492,19 @@ describe("the migrations", () => {
         { scope: "workspace:w1", total: 500000 },
       ]);
 
-      // Direct insert under vanr.ledger_direct = '1' inserts 0 delta rows.
+      // S9: Direct insert with counted = true inserts 0 delta rows; omitting counted defaults to false and emits deltas.
       const deltasBefore = (
         await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")
       ).rows[0]?.n;
       await pg.exec(`
-        begin;
-        select set_config('vanr.ledger_direct', '1', true);
-        insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
-          ('ul_direct_skip', 'w1', 'u1', null, 'sec1', 'chat', 'm', 100000, '2026-10-08T00:00:00Z');
-        commit;
+        insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at, counted) values
+          ('ul_direct_skip', 'w1', 'u1', null, 'sec1', 'chat', 'm', 100000, '2026-10-08T00:00:00Z', true);
       `);
       expect(
         (await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")).rows[0]?.n,
       ).toBe(deltasBefore);
 
-      // Direct post-0024 insert appends counter deltas; deleting appends negative deltas and enqueues run_id recheck.
+      // Direct post-0025 insert (counted defaults to false) appends counter deltas; deleting appends negative deltas and enqueues run_id recheck.
       await pg.exec(`
         insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
           ('ul_late', 'w1', 'u1', 'run_same', 'sec1', 'search', 'm', 300000, '2026-10-10T00:00:00Z');
@@ -1510,21 +1514,16 @@ describe("the migrations", () => {
         { run_id: "run_same" },
       ]);
 
-      // Cascading workspace delete completes cleanly without appending extra deltas or rechecks for the deleted workspace.
-      const deltasBeforeWsDel = (
-        await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")
-      ).rows[0]?.n;
-      const recheckBeforeWsDel = (
-        await pg.query<{ n: number }>("select count(*)::int as n from usage_run_recheck")
-      ).rows[0]?.n;
+      // S10: Deleting a workspace cleans up its usage_counter_deltas and budget_counters, while still recording run_id rechecks.
       await pg.exec("delete from workspaces where id = 'w1'");
       expect((await pg.query("select 1 from budget_counters")).rows).toHaveLength(0);
       expect(
-        (await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")).rows[0]?.n,
-      ).toBe(deltasBeforeWsDel);
-      expect(
-        (await pg.query<{ n: number }>("select count(*)::int as n from usage_run_recheck")).rows[0]?.n,
-      ).toBe(recheckBeforeWsDel);
+        (await pg.query("select 1 from usage_counter_deltas where workspace_id = 'w1'")).rows,
+      ).toHaveLength(0);
+      expect((await pg.query("select distinct run_id from usage_run_recheck order by run_id")).rows).toEqual([
+        { run_id: "run_cross" },
+        { run_id: "run_same" },
+      ]);
     } finally {
       await pg.close();
     }

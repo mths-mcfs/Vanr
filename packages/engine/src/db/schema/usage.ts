@@ -64,6 +64,8 @@ export const usageLines = pgTable(
     at: ts("at").notNull(),
     /** Sector the call was for. The ledger keeps it: a sector with spend is archived, not deleted. */
     sectorId: text("sector_id"),
+    /** True when the ledger updated `budget_counters` directly; raw SQL inserts default to false and emit a delta. */
+    counted: boolean("counted").notNull().default(false),
     createdAt: createdAt(),
   },
   (t) => [
@@ -132,12 +134,17 @@ export const budgetCounters = pgTable(
 );
 
 /** Lock-free append-only deltas for `workspace:*` and `sector:*` counters from direct SQL writes to `usage_lines`. */
-export const usageCounterDeltas = pgTable("usage_counter_deltas", {
-  id: bigserial("id", { mode: "number" }).primaryKey(),
-  scope: text("scope").notNull(),
-  period: text("period").notNull(),
-  deltaMicros: bigint("delta_micros", { mode: "number" }).notNull(),
-});
+export const usageCounterDeltas = pgTable(
+  "usage_counter_deltas",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    workspaceId: text("workspace_id").notNull(),
+    scope: text("scope").notNull(),
+    period: text("period").notNull(),
+    deltaMicros: bigint("delta_micros", { mode: "number" }).notNull(),
+  },
+  (t) => [index("usage_counter_deltas_workspace_id_idx").on(t.workspaceId)],
+);
 
 /** Lock-free append-only recheck queue for `runs.id` whose `usage_lines` were deleted or reparented. */
 export const usageRunRecheck = pgTable(

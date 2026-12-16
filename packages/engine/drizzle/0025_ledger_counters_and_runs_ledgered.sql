@@ -1,11 +1,14 @@
 ALTER TABLE "runs" ADD COLUMN "ledgered" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+ALTER TABLE "usage_lines" ADD COLUMN "counted" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE TABLE "usage_counter_deltas" (
 	"id" bigserial PRIMARY KEY NOT NULL,
+	"workspace_id" text NOT NULL,
 	"scope" text NOT NULL,
 	"period" text NOT NULL,
 	"delta_micros" bigint NOT NULL
 );
 --> statement-breakpoint
+CREATE INDEX "usage_counter_deltas_workspace_id_idx" ON "usage_counter_deltas" USING btree ("workspace_id");--> statement-breakpoint
 CREATE INDEX "usage_counter_deltas_scope_period_idx" ON "usage_counter_deltas" USING btree ("scope", "period") INCLUDE ("delta_micros");--> statement-breakpoint
 CREATE TABLE "usage_run_recheck" (
 	"id" bigserial PRIMARY KEY NOT NULL,
@@ -14,6 +17,7 @@ CREATE TABLE "usage_run_recheck" (
 --> statement-breakpoint
 CREATE INDEX "usage_run_recheck_run_id_idx" ON "usage_run_recheck" USING btree ("run_id");--> statement-breakpoint
 LOCK TABLE "runs", "usage_lines", "budget_counters" IN SHARE ROW EXCLUSIVE MODE;--> statement-breakpoint
+UPDATE "usage_lines" SET "counted" = true WHERE NOT "counted";--> statement-breakpoint
 UPDATE "runs"
 SET "ledgered" = true
 WHERE EXISTS (SELECT 1 FROM "usage_lines" ul WHERE ul."run_id" = "runs"."id");--> statement-breakpoint
@@ -41,29 +45,28 @@ GROUP BY "workspace_id", "sector_id", to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM'
 ON CONFLICT ("scope", "period") DO UPDATE SET "spent_micros" = EXCLUDED."spent_micros";--> statement-breakpoint
 CREATE FUNCTION "usage_lines_delta_ins"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF current_setting('vanr.ledger_direct', true) = '1' THEN
-    RETURN NULL;
-  END IF;
-
-  INSERT INTO public."usage_counter_deltas" ("scope", "period", "delta_micros")
-  SELECT "scope", "period", sum("delta")::bigint
+  INSERT INTO public."usage_counter_deltas" ("workspace_id", "scope", "period", "delta_micros")
+  SELECT "workspace_id", "scope", "period", sum("delta")::bigint
   FROM (
     SELECT
+      "workspace_id",
       'sector:' || "sector_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       "cost_micros" AS "delta"
     FROM new_rows
-    WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
+    WHERE NOT "counted" AND "sector_id" IS NOT NULL AND "cost_micros" <> 0
     UNION ALL
     SELECT
+      "workspace_id",
       'workspace:' || "workspace_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       "cost_micros" AS "delta"
     FROM new_rows
-    WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
+    WHERE NOT "counted"
+      AND NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
       AND "cost_micros" <> 0
   ) d
-  GROUP BY "scope", "period"
+  GROUP BY "workspace_id", "scope", "period"
   HAVING sum("delta") <> 0;
 
   RETURN NULL;
@@ -75,10 +78,11 @@ CREATE TRIGGER "usage_lines_delta_ins_trg"
   FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_delta_ins"();--> statement-breakpoint
 CREATE FUNCTION "usage_lines_delta_upd"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  INSERT INTO public."usage_counter_deltas" ("scope", "period", "delta_micros")
-  SELECT "scope", "period", sum("delta")::bigint
+  INSERT INTO public."usage_counter_deltas" ("workspace_id", "scope", "period", "delta_micros")
+  SELECT "workspace_id", "scope", "period", sum("delta")::bigint
   FROM (
     SELECT
+      "workspace_id",
       'sector:' || "sector_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       -"cost_micros" AS "delta"
@@ -86,6 +90,7 @@ BEGIN
     WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
     UNION ALL
     SELECT
+      "workspace_id",
       'sector:' || "sector_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       "cost_micros" AS "delta"
@@ -93,6 +98,7 @@ BEGIN
     WHERE "sector_id" IS NOT NULL AND "cost_micros" <> 0
     UNION ALL
     SELECT
+      "workspace_id",
       'workspace:' || "workspace_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       -"cost_micros" AS "delta"
@@ -101,6 +107,7 @@ BEGIN
       AND "cost_micros" <> 0
     UNION ALL
     SELECT
+      "workspace_id",
       'workspace:' || "workspace_id" AS "scope",
       to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       "cost_micros" AS "delta"
@@ -108,7 +115,7 @@ BEGIN
     WHERE NOT ("source" = 'embedding' OR ("source" = 'search' AND "user_id" IS NULL))
       AND "cost_micros" <> 0
   ) d
-  GROUP BY "scope", "period"
+  GROUP BY "workspace_id", "scope", "period"
   HAVING sum("delta") <> 0;
 
   INSERT INTO public."usage_run_recheck" ("run_id")
@@ -128,10 +135,11 @@ CREATE TRIGGER "usage_lines_delta_upd_trg"
   FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_delta_upd"();--> statement-breakpoint
 CREATE FUNCTION "usage_lines_delta_del"() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  INSERT INTO public."usage_counter_deltas" ("scope", "period", "delta_micros")
-  SELECT "scope", "period", sum("delta")::bigint
+  INSERT INTO public."usage_counter_deltas" ("workspace_id", "scope", "period", "delta_micros")
+  SELECT "workspace_id", "scope", "period", sum("delta")::bigint
   FROM (
     SELECT
+      o."workspace_id",
       'sector:' || o."sector_id" AS "scope",
       to_char(o."at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       -o."cost_micros" AS "delta"
@@ -141,6 +149,7 @@ BEGIN
       AND EXISTS (SELECT 1 FROM public."workspaces" w WHERE w."id" = o."workspace_id")
     UNION ALL
     SELECT
+      o."workspace_id",
       'workspace:' || o."workspace_id" AS "scope",
       to_char(o."at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "period",
       -o."cost_micros" AS "delta"
@@ -149,14 +158,13 @@ BEGIN
       AND o."cost_micros" <> 0
       AND EXISTS (SELECT 1 FROM public."workspaces" w WHERE w."id" = o."workspace_id")
   ) d
-  GROUP BY "scope", "period"
+  GROUP BY "workspace_id", "scope", "period"
   HAVING sum("delta") <> 0;
 
   INSERT INTO public."usage_run_recheck" ("run_id")
   SELECT DISTINCT o."run_id"
   FROM old_rows o
-  WHERE o."run_id" IS NOT NULL
-    AND EXISTS (SELECT 1 FROM public."workspaces" w WHERE w."id" = o."workspace_id");
+  WHERE o."run_id" IS NOT NULL;
 
   RETURN NULL;
 END
@@ -164,4 +172,15 @@ $$;--> statement-breakpoint
 CREATE TRIGGER "usage_lines_delta_del_trg"
   AFTER DELETE ON "usage_lines"
   REFERENCING OLD TABLE AS old_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_delta_del"();
+  FOR EACH STATEMENT EXECUTE FUNCTION "usage_lines_delta_del"();--> statement-breakpoint
+CREATE FUNCTION "workspaces_clean_deltas"() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM public."usage_counter_deltas"
+  WHERE "workspace_id" IN (SELECT "id" FROM old_rows);
+  RETURN NULL;
+END
+$$;--> statement-breakpoint
+CREATE TRIGGER "workspaces_clean_deltas_trg"
+  AFTER DELETE ON "workspaces"
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION "workspaces_clean_deltas"();

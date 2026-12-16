@@ -1187,5 +1187,239 @@ if (TEST_POSTGRES_URL) {
         await opened.close();
       }
     }, 30_000);
+
+    test("S2 R4: record(..., []) with existing monthly counter vs DELETE FROM workspaces returns 23503 (never 40P01)", async () => {
+      const opened = await openPg("ul_s2_r4_wsdel");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        // Seed an existing monthly workspace counter row so record(..., []) would otherwise lock it before workspaces FK check.
+        await ledger.record(
+          {
+            workspaceId: "o1",
+            agentId: "ag1",
+            userId: "u1",
+            runId: null,
+            source: "chat",
+            model: "m",
+            usage: { inputTokens: 100_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+            at: oct,
+          },
+          [],
+        );
+
+        let markWsLocked!: () => void;
+        let releaseDelete!: () => void;
+        const wsLocked = new Promise<void>((r) => {
+          markWsLocked = r;
+        });
+        const deleteGate = new Promise<void>((r) => {
+          releaseDelete = r;
+        });
+
+        const t1 = db.transaction(async (tx) => {
+          await tx
+            .select({ id: schema.workspaces.id })
+            .from(schema.workspaces)
+            .where(eq(schema.workspaces.id, "o1"))
+            .for("update");
+          markWsLocked();
+          await deleteGate;
+          await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, "o1"));
+        });
+
+        await wsLocked;
+        let t2Code: string | undefined;
+        const t2 = ledger
+          .record(
+            {
+              workspaceId: "o1",
+              agentId: "ag1",
+              userId: "u1",
+              runId: null,
+              source: "chat",
+              model: "m",
+              usage: { inputTokens: 200_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+              at: oct,
+            },
+            [],
+          )
+          .catch((err: unknown) => {
+            t2Code =
+              (err as { code?: string; cause?: { code?: string } })?.code ??
+              (err as { cause?: { code?: string } })?.cause?.code;
+          });
+
+        await Bun.sleep(60);
+        releaseDelete();
+        await Promise.all([t1, t2]);
+
+        expect(t2Code).toBe("23503");
+        expect(
+          await db
+            .select({ id: schema.workspaces.id })
+            .from(schema.workspaces)
+            .where(eq(schema.workspaces.id, "o1")),
+        ).toEqual([]);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S8 R4: reserve() single-snapshot read rejects 60/60 under $1 cap during alternating line insert/delete", async () => {
+      const opened = await openPg("ul_s8_r4");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
+        await db.insert(schema.runs).values({
+          id: "r_s8",
+          workspaceId: "o1",
+          agentId: "ag1",
+          status: "done",
+          model: "m",
+          costUsd: 0.6,
+          ledgered: false,
+          createdAt: oct,
+        });
+
+        let running = true;
+        const toggler = (async () => {
+          let i = 0;
+          while (running) {
+            const id = `ul_s8_${i++}`;
+            await db.insert(schema.usageLines).values({
+              id,
+              workspaceId: "o1",
+              agentId: "ag1",
+              userId: "u1",
+              runId: "r_s8",
+              source: "chat",
+              model: "m",
+              costMicros: 600_000,
+              at: oct,
+            });
+            await db.delete(schema.usageLines).where(eq(schema.usageLines.id, id));
+          }
+        })();
+
+        const results: Awaited<ReturnType<typeof ledger.reserve>>[] = [];
+        try {
+          for (let i = 0; i < 60; i++) {
+            results.push(
+              await ledger.reserve({
+                workspaceId: "o1",
+                scopes: [wsCap],
+                estimateUsd: 0.5,
+                at: oct,
+              }),
+            );
+          }
+        } finally {
+          running = false;
+          await toggler;
+        }
+
+        expect(results).toHaveLength(60);
+        for (const res of results) {
+          expect(res.ok).toBe(false);
+          if (!res.ok) expect(res.spentUsd).toBeCloseTo(0.6, 6);
+        }
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S9 R4: pipelined raw SQL INSERT inside postgresLedger(tx) counts both record ($0.60) and raw insert ($0.30)", async () => {
+      const opened = await openPg("ul_s9_r4");
+      try {
+        const { db } = opened;
+        const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
+        await db.transaction(async (tx) => {
+          const txLedger = postgresLedger(tx as unknown as Db, CONTRACT_PRICES);
+          await Promise.all([
+            txLedger.record(
+              {
+                workspaceId: "o1",
+                agentId: "ag1",
+                userId: "u1",
+                runId: null,
+                source: "chat",
+                model: "m",
+                usage: { inputTokens: 600_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+                at: oct,
+              },
+              [],
+            ),
+            tx.insert(schema.usageLines).values({
+              id: "ul_s9_pipelined",
+              workspaceId: "o1",
+              userId: "u1",
+              source: "chat",
+              model: "m",
+              costMicros: 300_000,
+              at: oct,
+            }),
+          ]);
+        });
+
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.9, 6);
+        expect(await workspaceSpent(db, wsCap, oct)).toBe(900_000);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
+
+    test("S10 R4: moving usage_lines workspace A -> B then deleting and recreating B restores A ($0.60) and zeroes B ($0.00)", async () => {
+      const opened = await openPg("ul_s10_r4");
+      try {
+        const { db } = opened;
+        const ledger = postgresLedger(db, CONTRACT_PRICES);
+        await db.insert(schema.workspaces).values({ id: "ws_b", name: "Workspace B" });
+        await db.insert(schema.runs).values({
+          id: "r_s10",
+          workspaceId: "o1",
+          agentId: "ag1",
+          status: "done",
+          model: "m",
+          costUsd: 0.6,
+          createdAt: oct,
+        });
+        await ledger.record(
+          {
+            workspaceId: "o1",
+            agentId: "ag1",
+            userId: "u1",
+            runId: "r_s10",
+            source: "chat",
+            model: "m",
+            usage: { inputTokens: 600_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+            at: oct,
+          },
+          [],
+        );
+
+        const wsA: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
+        const wsB: BudgetScope = { kind: "workspace", id: "ws_b", limitUsd: 10, period: "month" };
+        expect(await ledger.spent(wsA, oct)).toBeCloseTo(0.6, 6);
+
+        // Move the run's sole usage_line to workspace B, then delete and recreate workspace B.
+        await db
+          .update(schema.usageLines)
+          .set({ workspaceId: "ws_b" })
+          .where(eq(schema.usageLines.runId, "r_s10"));
+        expect(await ledger.spent(wsA, oct)).toBe(0);
+        expect(await ledger.spent(wsB, oct)).toBeCloseTo(0.6, 6);
+
+        await db.delete(schema.workspaces).where(eq(schema.workspaces.id, "ws_b"));
+        await db.insert(schema.workspaces).values({ id: "ws_b", name: "Workspace B Recreated" });
+
+        expect(await ledger.spent(wsA, oct)).toBeCloseTo(0.6, 6);
+        expect(await ledger.spent(wsB, oct)).toBe(0);
+      } finally {
+        await opened.close();
+      }
+    }, 30_000);
   });
 } else test.skip(`real Postgres (${NO_POSTGRES})`, () => {});

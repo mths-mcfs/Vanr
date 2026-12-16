@@ -18,6 +18,7 @@ import { call, seedAgent } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { seedAgent as seedToolAgent, toolRun } from "./tool-run";
 import { wikiApi } from "./wiki-api";
+import { connect, until } from "./wiki-live";
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -916,6 +917,71 @@ describe("review round 2", () => {
     expect([bad.status, bad.body.error.code]).toEqual([400, "wiki.proposal.invalid"]);
     for (const slug of ["refund-one", "refund-two"])
       expect((await wiki.listWikiPageAnnotations(workspaceId, slug)).proposals).toEqual([]);
+  });
+
+  test("promotion proposals broadcast annotations_changed to each target page after commit and emit nothing on rollback", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const wiki = wikiApi(ana.browser);
+    for (const title of ["Target one", "Target two"]) {
+      await wiki.createWikiPage(workspaceId, {
+        title,
+        body: `Shipping takes 14 days. \`[[reply:${title} disagrees]]\``,
+      });
+      await official(workspaceId, title.toLowerCase().replace(" ", "-"));
+    }
+    const draft = await wiki.createWikiPage(workspaceId, {
+      title: "Shipping speed",
+      body: "Shipping takes 2 days.",
+    });
+
+    const c1 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/target-one`);
+    const c2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/target-two`);
+    await Promise.all([c1.synced, c2.synced]);
+    const annEvents = (c: typeof c1) => c.stateless.filter((e) => e.type === "annotations_changed");
+
+    // First batch fails on the second target -> transaction rolls back -> 0 emissions on both rooms.
+    const failed = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      proposals: [
+        { slug: "target-one", note: "Valid change", edits: [{ oldStr: "14 days", newStr: "2 days" }] },
+        { slug: "target-two", note: "Invalid change", edits: [{ oldStr: "not present", newStr: "2 days" }] },
+      ],
+    });
+    expect([failed.status, failed.body.error.code]).toEqual([400, "wiki.proposal.invalid"]);
+    await Bun.sleep(100);
+    expect(annEvents(c1)).toEqual([]);
+    expect(annEvents(c2)).toEqual([]);
+
+    // Valid multi-target batch commits -> each target room receives its proposal_created event.
+    const ok = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
+      parentVersion: 1,
+      resolution: "propose",
+      proposals: [
+        { slug: "target-one", note: "Align policy one", edits: [{ oldStr: "14 days", newStr: "2 days" }] },
+        { slug: "target-two", note: "Align policy two", edits: [{ oldStr: "14 days", newStr: "2 days" }] },
+      ],
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body.outcome).toBe("proposed");
+    const bySlug = new Map<string, string>(
+      (ok.body.proposals as { slug: string; id: string }[]).map((p) => [p.slug, p.id]),
+    );
+    await until(() =>
+      annEvents(c1).some(
+        (e) => e.action === "proposal_created" && e.annotationId === bySlug.get("target-one"),
+      ),
+    );
+    await until(() =>
+      annEvents(c2).some(
+        (e) => e.action === "proposal_created" && e.annotationId === bySlug.get("target-two"),
+      ),
+    );
+    expect(JSON.stringify(annEvents(c1))).not.toContain("Align policy one");
+    expect(JSON.stringify(annEvents(c2))).not.toContain("Align policy two");
+
+    c1.close();
+    c2.close();
   });
 
   test("document fields are a version: a change after the governor read it is 409; a refused patch writes nothing", async () => {

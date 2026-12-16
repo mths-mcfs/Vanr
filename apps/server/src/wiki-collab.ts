@@ -117,6 +117,11 @@ export interface WikiLive {
   pageSaved(row: WikiRow): void;
   /** The page went to the trash or was deleted: closes the session without publishing. */
   pageClosed(row: Pick<WikiRow, "workspaceId" | "slug">): void;
+  /** A page's comments or proposals changed after commit: notifies connected readers of its room. */
+  annotationsChanged(
+    row: Pick<WikiRow, "workspaceId" | "slug">,
+    detail: { action: string; annotationId?: string },
+  ): void;
   /**
    * The page's access changed (lock, unlock): its connections are checked again now; a member on a locked
    * page is closed (it reconnects read only) and a read-only one on an unlocked page reconnects to write.
@@ -137,6 +142,12 @@ export interface WikiLive {
     row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "version" | "body">,
     db?: Db,
   ): Promise<{ parentVersion: number; steps: LiveProvenanceStep[] } | null>;
+  /**
+   * Serializes a write that requires a clean live draft (`applyTemplate`) through the page's queue,
+   * rejecting with `409 wiki.dirty_draft` if the session is dirty and reconciling the saved version
+   * into the live document before releasing the queue.
+   */
+  runOnClean(row: Pick<WikiRow, "id" | "workspaceId" | "slug">, fn: () => Promise<WikiRow>): Promise<WikiRow>;
   /** Pages held in memory now (a live document with its session). */
   loaded(): number;
   close(): Promise<void>;
@@ -1037,10 +1048,15 @@ export function createWikiCollab(
     onLoadDocument: track(async ({ document, documentName }) => {
       const [, workspaceId = "", slug = ""] = documentName.split("/");
       const deps = getDeps();
-      const page = await pageBySlug(deps.db, { workspaceId, system: true }, slug);
+      const initial = await pageBySlug(deps.db, { workspaceId, system: true }, slug);
       if (closing) throw new Error("wiki live session stopped");
-      return serial(page.id, async () => {
+      return serial(initial.id, async () => {
         if (closing) throw new Error("wiki live session stopped");
+        const [page] = await deps.db
+          .select()
+          .from(knowledgePages)
+          .where(and(eq(knowledgePages.id, initial.id), eq(knowledgePages.workspaceId, workspaceId)));
+        if (!page || page.deletedAt) throw notFound("Page not found");
         const [saved] = await deps.db.select().from(wikiPageDocs).where(eq(wikiPageDocs.pageId, page.id));
         const s: Session = {
           pageId: page.id,
@@ -1423,6 +1439,13 @@ export function createWikiCollab(
       }
       hocuspocus.closeConnections(name);
     },
+    annotationsChanged(row, detail) {
+      broadcast(docName(row.workspaceId, row.slug), {
+        type: "annotations_changed",
+        action: detail.action,
+        ...(detail.annotationId !== undefined ? { annotationId: detail.annotationId } : {}),
+      });
+    },
     async recheckPage(row) {
       const name = docName(row.workspaceId, row.slug);
       await Promise.all([...peers].filter((p) => p.docs.has(name)).map((p) => recheck(p, row.slug)));
@@ -1492,6 +1515,28 @@ export function createWikiCollab(
     },
     async settled() {
       while (queues.size) await Promise.all([...queues.values()]);
+    },
+    async runOnClean(row, fn) {
+      return serial(row.id, async () => {
+        const name = docName(row.workspaceId, row.slug);
+        const s = sessions.get(name);
+        if (s && !s.closed && s.dirty) {
+          throw new HttpError(
+            409,
+            "wiki.dirty_draft",
+            "Cannot apply a template while the page has unsaved live edits",
+          );
+        }
+        const saved = await fn();
+        await withDocument(saved, async (session, doc) => {
+          await reconcile(session, doc, saved);
+          const savedName = docName(saved.workspaceId, saved.slug);
+          if (session.conflictVersion !== null)
+            broadcast(savedName, { type: "conflict", version: session.conflictVersion });
+          else broadcast(savedName, { type: "published", version: saved.version });
+        }).catch((err) => log.error("wiki.live_save_failed", { err, pageId: saved.id }));
+        return saved;
+      });
     },
     async liveProvenance(row, db) {
       if (stopped) return null;

@@ -11,6 +11,11 @@ export type WikiDocStatus = "archived" | "draft" | "official";
 /** Machine-checkable limits of a `policy` page (`{ "discountMaxPct": 15 }`). */
 export type WikiPolicySpec = Record<string, unknown>;
 
+/** A page cover: a built-in preset or an active Drive file the editor can see (no arbitrary URLs). */
+export type WikiCover =
+  | { kind: "preset"; positionY?: number; value: string }
+  | { fileId: string; kind: "file"; positionY?: number };
+
 export type KnowledgeWatcherStatus = "active" | "archived" | "paused";
 
 /** Watches a premise of the wiki against a Base query; a broken condition raises `knowledge.premise_challenged`. */
@@ -35,13 +40,18 @@ export interface WikiPageSummary {
   /** How an agent changes the page: directly or through a proposal a person reviews. */
   agentEdits: "direct" | "propose";
   altTitles: string[];
+  cover?: WikiCover | null;
   docKind?: WikiDocKind;
   docStatus?: WikiDocStatus;
   excerpt: string;
+  favorited?: boolean;
   folder: string;
+  icon?: string | null;
   /** Stable page identifier (immutable across renames and access restrictions). */
   id?: string;
+  isTemplate?: boolean;
   locked: boolean;
+  parentId?: string | null;
   pinned: boolean;
   /** Typed properties (`{ [propId]: value }`), defined by `listWikiProps`. */
   props: Record<string, unknown>;
@@ -50,6 +60,7 @@ export interface WikiPageSummary {
   /** Sector the page belongs to; null = global to the workspace. */
   sectorId?: string | null;
   slug: string;
+  sortOrder?: number | null;
   sourceType: "obsidian" | null;
   tags: string[];
   title: string;

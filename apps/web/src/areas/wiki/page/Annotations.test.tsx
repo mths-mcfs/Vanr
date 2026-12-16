@@ -436,6 +436,65 @@ describe("access, comments and proposals", () => {
     expect(other.value).toBe("Still writing.");
   });
 
+  test("a reply draft survives remote deletion of its parent thread in a recoverable notice with copy and discard", async () => {
+    FakeCollabSocket.instances = [];
+    FakeCollabSocket.nextScope = "read-write";
+    FakeCollabSocket.autoOpen = true;
+    FakeCollabSocket.failHandshake = false;
+    const server = withThreads(1);
+    const app = await renderApp({
+      path: NOTES,
+      signedInAs: "usr_ana",
+      server,
+      wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
+    });
+    const panel = await side();
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Version 2 published"));
+    const list = await within(panel).findByRole("list", { name: "Comments" });
+    await app.user.click(within(list).getByRole("button", { name: "Reply" }));
+    await app.user.type(
+      within(list).getByRole("textbox", { name: "Reply to Jonas Lind" }),
+      "Keep this unsent reply.",
+    );
+
+    // Parent thread is deleted remotely and announced over Hocuspocus.
+    const checklist = server.wiki.pages[0];
+    if (checklist !== undefined) checklist.comments = [];
+    await act(async () =>
+      FakeCollabSocket.instances[0]?.pushStateless("wiki/workspace_birchwood/press-checklist", {
+        type: "annotations_changed",
+        action: "comment_deleted",
+        annotationId: "ann_t0",
+      }),
+    );
+
+    expect(
+      await within(panel).findByText("This comment thread was deleted. Your unsent reply was kept below."),
+    ).toBeDefined();
+    expect(within(panel).getByText("Keep this unsent reply.")).toBeDefined();
+    expect(within(panel).queryByRole("textbox", { name: "Reply to Jonas Lind" }) === null).toBe(true);
+    expect(within(panel).queryByRole("button", { name: "Comment" }) === null).toBe(true);
+
+    let copied = "";
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+    });
+    try {
+      await app.user.click(within(panel).getByRole("button", { name: "Copy reply" }));
+      expect(copied).toBe("Keep this unsent reply.");
+      await app.user.click(within(panel).getByRole("button", { name: "Discard" }));
+      await waitFor(() => expect(within(panel).queryByText("Keep this unsent reply.") === null).toBe(true));
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
+    }
+  });
+
   test("a failed write's alert goes once a later one succeeds", async () => {
     const server = withThreads(2);
     server.force("createWikiPageComment", { kind: "error", status: 500, code: "internal" }, 1);

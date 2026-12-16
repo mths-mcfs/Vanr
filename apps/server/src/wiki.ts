@@ -3,6 +3,8 @@
 // links, the search (seam 5) and the page's live session, if there is one.
 import type {
   ActorRef,
+  WikiAccessInput,
+  WikiCover,
   WikiDocKind,
   WikiDocStatus,
   WikiDraft,
@@ -23,21 +25,32 @@ import {
   type LiveProvenanceStep,
   type RevisionSnapshot,
 } from "@vanr/engine/wiki/provenance";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { pgCode } from "./db-errors";
+import { isUniqueViolation, pgCode, pgConstraint } from "./db-errors";
+import { visibleFilesSql } from "./drive";
 import { forbidden, HttpError, notFound } from "./http";
-import { reindex, unindex } from "./search-index";
-import { accessView, canReadPage, readablePagesSql, type WikiAccess, type WikiViewer } from "./wiki-access";
+import { reindex, reindexMany, unindex } from "./search-index";
+import {
+  accessView,
+  audienceWithin,
+  canReadPage,
+  parseAccess,
+  readablePagesSql,
+  type WikiAccess,
+  type WikiViewer,
+} from "./wiki-access";
 import { logChange } from "./wiki-changes";
 import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./wiki-links";
 
 const {
+  files,
   knowledgePages,
   pageRevisions,
   wikiPageViews,
   wikiPageDocs,
+  wikiPageFavorites,
   wikiPropSchemas,
   members,
   sectorMembers,
@@ -46,6 +59,9 @@ export type WikiRow = typeof knowledgePages.$inferSelect;
 export type Author = ActorRef & { actingFor?: string };
 
 export const MAX_BODY = 500_000;
+export const MAX_ICON = 64;
+export const DEFAULT_UNTITLED_TITLE = "Untitled";
+export const COVER_PRESET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 /** Characters that break a [[link]] by title (Obsidian rejects them too; the vault import strips them). */
 export const TITLE_BREAKS_LINK = /[[\]|#^]/;
 
@@ -68,6 +84,82 @@ export function rejectNul(value: unknown): void {
 function checkTitle(title: string) {
   if (TITLE_BREAKS_LINK.test(title))
     throw new HttpError(400, "wiki.title_chars", "A page title can't have [ ] | # or ^");
+}
+
+export function checkIcon(icon: string | null | undefined): string | null | undefined {
+  if (icon === undefined || icon === null) return icon;
+  rejectNul(icon);
+  const trimmed = icon.trim();
+  if (!trimmed || trimmed.length > MAX_ICON)
+    throw new HttpError(400, "wiki.icon", `Page icon must be 1 to ${MAX_ICON} characters`);
+  return trimmed;
+}
+
+export function checkCoverShape(cover: WikiCover | null | undefined): void {
+  if (cover === undefined || cover === null) return;
+  rejectNul(cover);
+  if (
+    cover.positionY !== undefined &&
+    (!Number.isFinite(cover.positionY) || cover.positionY < 0 || cover.positionY > 100)
+  ) {
+    throw new HttpError(400, "wiki.cover", "Cover positionY must be between 0 and 100");
+  }
+  if (cover.kind === "preset") {
+    if (typeof cover.value !== "string" || !COVER_PRESET_RE.test(cover.value))
+      throw new HttpError(400, "wiki.cover", "Invalid cover preset");
+    return;
+  }
+  if (cover.kind === "file") {
+    if (typeof cover.fileId !== "string" || cover.fileId.length < 1 || cover.fileId.length > 64)
+      throw new HttpError(400, "wiki.cover", "Invalid cover fileId");
+    return;
+  }
+  throw new HttpError(400, "wiki.cover", "Invalid cover");
+}
+
+export async function isVisibleCoverFile(
+  tx: Tx,
+  workspaceId: string,
+  who: ActorRef,
+  fileId: string,
+): Promise<boolean> {
+  const [file] = await tx
+    .select({ id: files.id })
+    .from(files)
+    .where(
+      and(
+        eq(files.id, fileId),
+        eq(files.workspaceId, workspaceId),
+        isNull(files.deletedAt),
+        visibleFilesSql(who, workspaceId),
+      ),
+    )
+    .for("share");
+  return !!file;
+}
+
+export async function requireVisibleCover(
+  tx: Tx,
+  workspaceId: string,
+  who: ActorRef,
+  cover: WikiCover | null | undefined,
+): Promise<void> {
+  if (!cover) return;
+  checkCoverShape(cover);
+  if (cover.kind === "file" && !(await isVisibleCoverFile(tx, workspaceId, who, cover.fileId))) {
+    throw new HttpError(400, "wiki.cover.file", "Pick an active file you can see");
+  }
+}
+
+async function resolveInheritedCover(
+  tx: Tx,
+  workspaceId: string,
+  who: ActorRef,
+  cover: WikiCover | null,
+): Promise<WikiCover | null> {
+  if (!cover) return null;
+  if (cover.kind === "preset") return cover;
+  return (await isVisibleCoverFile(tx, workspaceId, who, cover.fileId)) ? cover : null;
 }
 const EXCERPT = 160;
 export const EXCERPT_PREFIX_LEN = 2048;
@@ -211,6 +303,14 @@ export function excerptFromPrefix(prefix: string): string | null {
  */
 export type Reader = WikiViewer | { workspaceId: string; system: true };
 const readerWhere = (r: Reader) => ("system" in r ? undefined : readablePagesSql(r));
+function readerFilesWhere(r: Reader): SQL | undefined {
+  if ("system" in r) return undefined;
+  const parts: SQL[] = [];
+  if (r.userId) parts.push(visibleFilesSql({ type: "person", id: r.userId }, r.workspaceId));
+  if (r.agentId) parts.push(visibleFilesSql({ type: "agent", id: r.agentId }, r.workspaceId));
+  if (parts.length === 0) return isNull(files.channelId);
+  return parts.length === 1 ? parts[0] : and(...parts);
+}
 export const viewerOf = (me: WorkspaceMember): WikiViewer => ({
   workspaceId: me.workspaceId,
   userId: me.userId,
@@ -219,7 +319,106 @@ export const viewerOf = (me: WorkspaceMember): WikiViewer => ({
 export const canEditPage = (row: WikiRow, me: WorkspaceMember | null) =>
   !!me && !row.deletedAt && (!row.locked || can(me.role, "configure"));
 
-export function toSummary(row: WikiRow): WikiPageSummary {
+export interface ReaderProjection {
+  favorites: Set<string>;
+  readableParents: Set<string>;
+  visibleCoverFiles: Set<string>;
+}
+
+/** Projects a cover for a reader: presets pass through; Drive files pass only if active and visible. */
+export function projectCover(
+  cover: WikiCover | null,
+  visibleCoverFiles?: ReadonlySet<string>,
+): WikiCover | null {
+  if (!cover) return null;
+  if (cover.kind === "preset") return cover;
+  return visibleCoverFiles?.has(cover.fileId) ? cover : null;
+}
+
+/**
+ * Batch reader projection for list, search and detail views: resolves which pages the current user
+ * favorited, which referenced `parentId` rows are active and readable, and which Drive `cover.fileId`
+ * values are active and visible to this reader (preserving person+agent intersection).
+ */
+export async function projectForReader(
+  db: Db | Tx,
+  reader: Reader,
+  rows: readonly { id: string; parentId: string | null; cover: WikiCover | null }[],
+): Promise<ReaderProjection> {
+  const favorites = new Set<string>();
+  const readableParents = new Set<string>();
+  const visibleCoverFiles = new Set<string>();
+  if (rows.length === 0) return { favorites, readableParents, visibleCoverFiles };
+  const pageIds = rows.map((r) => r.id);
+  const parentIds = [...new Set(rows.flatMap((r) => (r.parentId ? [r.parentId] : [])))];
+  const coverFileIds = [...new Set(rows.flatMap((r) => (r.cover?.kind === "file" ? [r.cover.fileId] : [])))];
+  const userId = "system" in reader ? undefined : reader.userId;
+
+  const favTask = async () => {
+    if (!userId) return;
+    for (let i = 0; i < pageIds.length; i += 10_000) {
+      const chunk = pageIds.slice(i, i + 10_000);
+      const favRows = await db
+        .select({ pageId: wikiPageFavorites.pageId })
+        .from(wikiPageFavorites)
+        .where(
+          and(
+            eq(wikiPageFavorites.workspaceId, reader.workspaceId),
+            eq(wikiPageFavorites.userId, userId),
+            inArray(wikiPageFavorites.pageId, chunk),
+          ),
+        );
+      for (const r of favRows) favorites.add(r.pageId);
+    }
+  };
+
+  const parentTask = async () => {
+    if (parentIds.length === 0) return;
+    for (let i = 0; i < parentIds.length; i += 10_000) {
+      const chunk = parentIds.slice(i, i + 10_000);
+      const parentRows = await db
+        .select({ id: knowledgePages.id })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, reader.workspaceId),
+            inArray(knowledgePages.id, chunk),
+            isNull(knowledgePages.deletedAt),
+            readerWhere(reader),
+          ),
+        );
+      for (const r of parentRows) readableParents.add(r.id);
+    }
+  };
+
+  const coverTask = async () => {
+    if (coverFileIds.length === 0) return;
+    const filesWhere = readerFilesWhere(reader);
+    for (let i = 0; i < coverFileIds.length; i += 10_000) {
+      const chunk = coverFileIds.slice(i, i + 10_000);
+      const fileRows = await db
+        .select({ id: files.id })
+        .from(files)
+        .where(
+          and(
+            eq(files.workspaceId, reader.workspaceId),
+            inArray(files.id, chunk),
+            isNull(files.deletedAt),
+            filesWhere,
+          ),
+        );
+      for (const r of fileRows) visibleCoverFiles.add(r.id);
+    }
+  };
+
+  await Promise.all([favTask(), parentTask(), coverTask()]);
+  return { favorites, readableParents, visibleCoverFiles };
+}
+
+export function toSummary(
+  row: WikiRow,
+  projection?: { favorited?: boolean; parentId?: string | null; cover?: WikiCover | null },
+): WikiPageSummary {
   return {
     id: row.id,
     slug: row.slug,
@@ -240,6 +439,12 @@ export function toSummary(row: WikiRow): WikiPageSummary {
     docKind: row.docKind,
     docStatus: row.docStatus,
     sectorId: row.sectorId,
+    parentId: projection ? (projection.parentId ?? null) : null,
+    sortOrder: row.sortOrder ?? null,
+    icon: row.icon ?? null,
+    cover: projection ? (projection.cover ?? null) : projectCover(row.cover),
+    isTemplate: row.isTemplate,
+    favorited: projection?.favorited ?? false,
   };
 }
 
@@ -356,6 +561,11 @@ export async function listPageSummaries(
         docKind: knowledgePages.docKind,
         docStatus: knowledgePages.docStatus,
         sectorId: knowledgePages.sectorId,
+        parentId: knowledgePages.parentId,
+        sortOrder: knowledgePages.sortOrder,
+        icon: knowledgePages.icon,
+        cover: knowledgePages.cover,
+        isTemplate: knowledgePages.isTemplate,
       })
       .from(knowledgePages)
       .where(
@@ -398,6 +608,8 @@ export async function listPageSummaries(
       }
     }
 
+    const proj = await projectForReader(tx, reader, rows);
+
     return rows.map((row) => ({
       id: row.id,
       slug: row.slug,
@@ -418,6 +630,12 @@ export async function listPageSummaries(
       docKind: row.docKind,
       docStatus: row.docStatus,
       sectorId: row.sectorId,
+      parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
+      sortOrder: row.sortOrder ?? null,
+      icon: row.icon ?? null,
+      cover: projectCover(row.cover, proj.visibleCoverFiles),
+      isTemplate: row.isTemplate,
+      favorited: proj.favorites.has(row.id),
     }));
   });
 }
@@ -800,13 +1018,14 @@ async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {
 export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): Promise<WikiPage> {
   // An inbound link from a page the reader doesn't read stays out (not even its title shows).
   const viewer: WikiViewer = me ? viewerOf(me) : { workspaceId: row.workspaceId };
-  const [history, reads, inbound, draft, access, accessEditable] = await Promise.all([
+  const [history, reads, inbound, draft, access, accessEditable, projection] = await Promise.all([
     historyOf(db, row.id),
     db.select().from(wikiPageViews).where(eq(wikiPageViews.pageId, row.id)),
     inboundFor(db, row, viewer),
     draftOf(db, row.id),
     accessView(db, row.access),
     canManageAccess(db, row, me),
+    projectForReader(db, viewer, [row]),
   ]);
   const back: { slug: string; title: string }[] = [];
   for (const l of inbound)
@@ -818,7 +1037,11 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
   }
   const last = reads.reduce<Date | null>((acc, r) => (!acc || r.lastAt > acc ? r.lastAt : acc), null);
   return {
-    ...toSummary(row),
+    ...toSummary(row, {
+      favorited: projection.favorites.has(row.id),
+      parentId: row.parentId && projection.readableParents.has(row.parentId) ? row.parentId : null,
+      cover: projectCover(row.cover, projection.visibleCoverFiles),
+    }),
     body: row.body,
     authors,
     reads: {
@@ -859,6 +1082,31 @@ async function freeSlug(db: Db | Tx, workspaceId: string, title: string): Promis
   );
   if (!taken.has(base)) return base;
   for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
+}
+
+/** Mutable seam for deterministic `23505` slug collision retry tests. */
+export const wikiSlug = {
+  free: freeSlug,
+};
+
+const MAX_SLUG_RETRIES = 8;
+const isSlugCollision = (err: unknown) =>
+  isUniqueViolation(err) && pgConstraint(err) === "knowledge_pages_slug_uq";
+
+/** Retries a page-creation transaction when a concurrent `freeSlug` loses a `23505` slug race. */
+export async function createWithSlugRetry<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await writeTx(db, fn);
+    } catch (err) {
+      if (isSlugCollision(err) && attempt + 1 < MAX_SLUG_RETRIES) continue;
+      if (isSlugCollision(err))
+        throw new HttpError(409, "wiki.busy", "The page is busy with another change; try again", {
+          retry: true,
+        });
+      throw err;
+    }
+  }
 }
 
 /** After a write: search and live session. A failure here doesn't undo the version (it goes to the log). */
@@ -926,6 +1174,11 @@ export interface NewPage {
   access?: WikiAccess | null;
   /** The document fields; the caller checked the sector and who may make the page official. */
   doc?: DocFields;
+  parentId?: string | null;
+  sortOrder?: number | null;
+  icon?: string | null;
+  cover?: WikiCover | null;
+  isTemplate?: boolean;
 }
 
 export async function createPage(
@@ -956,7 +1209,7 @@ export async function createPages(
   }
   if (propSchema) rejectNul(propSchema.defs);
   const at = deps.now();
-  const rows = await writeTx(deps.db, async (tx) => {
+  const rows = await createWithSlugRetry(deps.db, async (tx) => {
     await requireWriter(tx, workspaceId, author);
     if (inTx) await inTx(tx);
     if (propSchema) await writePropSchema(tx, workspaceId, propSchema.defs, propSchema.version, at);
@@ -964,15 +1217,162 @@ export async function createPages(
     for (const input of inputs) out.push(await insertPage(tx, { ...input, workspaceId }, at));
     return out;
   });
-  for (const row of rows) await afterWrite(deps, row, "api");
+  if (rows.length === 1) {
+    await afterWrite(deps, rows[0]!, "api");
+  } else if (rows.length > 1) {
+    await reindexMany(
+      deps,
+      "wiki",
+      rows.map((r) => r.id),
+    );
+    for (const row of rows) deps.wikiLive.pageSaved(row);
+  }
   return rows;
+}
+
+export interface CreateRoutePageInput {
+  title?: string;
+  folder?: string;
+  body?: string;
+  tags?: string[];
+  altTitles?: string[];
+  props?: Props;
+  doc: DocFields;
+  parentId?: string | null;
+  sortOrder?: number | null;
+  icon?: string | null;
+  cover?: WikiCover | null;
+  isTemplate?: boolean;
+  fromTemplateId?: string;
+  access?: WikiAccessInput;
+}
+
+/**
+ * Route page creation: defaults missing/blank title to `"Untitled"`, validates parent, cover file and
+ * template inside the same transaction (inheriting restricted template access or enforcing `audienceWithin`),
+ * and retries safely on `23505` slug collisions.
+ */
+export async function createPageFromRoute(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  input: CreateRoutePageInput,
+  checkDoc: (tx: Tx) => Promise<void>,
+): Promise<WikiRow> {
+  const who: Author = { type: "person", id: me.userId };
+  const pageTitle =
+    input.title && input.title.trim().length > 0 ? input.title.trim() : DEFAULT_UNTITLED_TITLE;
+  checkTitle(pageTitle);
+  const checkedIcon = checkIcon(input.icon);
+  checkCoverShape(input.cover);
+  rejectNul(input);
+  if (input.body !== undefined) checkLinks(input.body);
+
+  const at = deps.now();
+  const row = await createWithSlugRetry(deps.db, async (tx) => {
+    await requireWriter(tx, me.workspaceId, who);
+    await checkDoc(tx);
+    const viewer = viewerOf(me);
+
+    if (input.parentId) {
+      const [parent] = await tx
+        .select({ id: knowledgePages.id })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, me.workspaceId),
+            eq(knowledgePages.id, input.parentId),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(viewer),
+          ),
+        )
+        .for("share");
+      if (!parent) throw notFound("Parent page not found");
+    }
+
+    if (input.cover !== undefined) {
+      await requireVisibleCover(tx, me.workspaceId, who, input.cover);
+    }
+
+    let resolvedAccess: WikiAccess | null = null;
+    let resolvedBody = input.body;
+    let resolvedIcon = checkedIcon;
+    let resolvedCover = input.cover;
+
+    if (input.fromTemplateId) {
+      const [tmpl] = await tx
+        .select()
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, me.workspaceId),
+            eq(knowledgePages.id, input.fromTemplateId),
+            isNull(knowledgePages.deletedAt),
+            readablePagesSql(viewer),
+          ),
+        )
+        .for("share");
+      if (!tmpl) throw notFound("Template not found");
+      if (!tmpl.isTemplate)
+        throw new HttpError(400, "wiki.template.invalid", "The selected page is not a template");
+
+      if (input.access === undefined) {
+        resolvedAccess = tmpl.access;
+      } else {
+        const requested = await parseAccess(tx, me, input.access);
+        if (!audienceWithin(requested, tmpl.access))
+          throw new HttpError(
+            403,
+            "wiki.template.access",
+            "A page created from a restricted template cannot have a wider audience than the template",
+          );
+        resolvedAccess = requested;
+      }
+
+      if (resolvedBody === undefined) {
+        resolvedBody = tmpl.body;
+        checkLinks(resolvedBody);
+      }
+      if (resolvedIcon === undefined) resolvedIcon = tmpl.icon;
+      if (resolvedCover === undefined) {
+        resolvedCover = await resolveInheritedCover(tx, me.workspaceId, who, tmpl.cover);
+      }
+    } else if (input.access !== undefined) {
+      resolvedAccess = await parseAccess(tx, me, input.access);
+    }
+
+    return insertPage(
+      tx,
+      {
+        workspaceId: me.workspaceId,
+        title: pageTitle,
+        folder: input.folder,
+        body: resolvedBody,
+        tags: input.tags,
+        aliases: input.altTitles,
+        props: input.props,
+        author: who,
+        access: resolvedAccess,
+        doc: input.doc,
+        parentId: input.parentId ?? null,
+        sortOrder: input.sortOrder ?? null,
+        icon: resolvedIcon ?? null,
+        cover: resolvedCover ?? null,
+        isTemplate: input.isTemplate ?? false,
+      },
+      at,
+    );
+  });
+  await afterWrite(deps, row, "api");
+  return row;
 }
 
 export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<WikiRow> {
   const access = input.access ?? null;
-  const slug = access ? restrictedSlug(input.title) : await freeSlug(tx, input.workspaceId, input.title);
+  const slug = access ? restrictedSlug(input.title) : await wikiSlug.free(tx, input.workspaceId, input.title);
   const id = newId("wiki");
   const body = input.body ?? "";
+  const icon = checkIcon(input.icon);
+  checkCoverShape(input.cover);
   const [created] = await tx
     .insert(knowledgePages)
     .values({
@@ -992,6 +1392,11 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
       docStatus: input.doc?.docStatus ?? "draft",
       sectorId: input.doc?.sectorId ?? null,
       policySpec: input.doc?.policySpec ?? null,
+      parentId: input.parentId ?? null,
+      sortOrder: input.sortOrder ?? null,
+      icon: icon ?? null,
+      cover: input.cover ?? null,
+      isTemplate: input.isTemplate ?? false,
       updatedBy: input.author,
       createdAt: at,
       updatedAt: at,
@@ -1205,6 +1610,8 @@ export interface VersionInput {
   note?: string | null;
   /** The document fields written with the version; the caller checked who may change them. */
   doc?: DocFields;
+  icon?: string | null;
+  cover?: WikiCover | null;
   inTx?: (tx: Tx, page: WikiRow) => Promise<void>;
   /** Automatic publication may credit a former member for edits accepted before they left. */
   attributionOnly?: boolean;
@@ -1252,7 +1659,11 @@ export function checkVersion(input: VersionInput, row: Pick<WikiRow, "title">) {
     input.props,
     input.note,
     input.doc,
+    input.icon,
+    input.cover,
   ]);
+  checkIcon(input.icon);
+  checkCoverShape(input.cover);
   if (input.body !== undefined) checkLinks(input.body);
 }
 
@@ -1316,6 +1727,8 @@ export async function writeVersion(
       ...(doc.docStatus !== undefined ? { docStatus: doc.docStatus } : {}),
       ...(doc.sectorId !== undefined ? { sectorId: doc.sectorId } : {}),
       ...(doc.policySpec !== undefined ? { policySpec: doc.policySpec } : {}),
+      ...(input.icon !== undefined ? { icon: checkIcon(input.icon) ?? null } : {}),
+      ...(input.cover !== undefined ? { cover: input.cover } : {}),
     })
     .where(eq(knowledgePages.id, row.id))
     .returning();
@@ -1666,4 +2079,149 @@ export function writeProps(defs: PropDef[], current: Props, write: Record<string
       errors: result.errors as PropError[],
     });
   return result.props;
+}
+
+async function setFavorite(deps: AppDeps, me: WorkspaceMember, slug: string, on: boolean): Promise<void> {
+  const who: ActorRef = { type: "person", id: me.userId };
+  const at = deps.now();
+  await writeTx(deps.db, async (tx) => {
+    await requireWriter(tx, me.workspaceId, who);
+    const q = tx
+      .select({ id: knowledgePages.id })
+      .from(knowledgePages)
+      .where(
+        and(
+          eq(knowledgePages.workspaceId, me.workspaceId),
+          eq(knowledgePages.slug, slug),
+          isNull(knowledgePages.deletedAt),
+          readablePagesSql(viewerOf(me)),
+        ),
+      );
+    const [row] = on ? await q.for("share") : await q;
+    if (!row) throw notFound("Page not found");
+    if (on) {
+      await tx
+        .insert(wikiPageFavorites)
+        .values({ workspaceId: me.workspaceId, userId: me.userId, pageId: row.id, createdAt: at })
+        .onConflictDoNothing();
+    } else {
+      await tx
+        .delete(wikiPageFavorites)
+        .where(
+          and(
+            eq(wikiPageFavorites.workspaceId, me.workspaceId),
+            eq(wikiPageFavorites.userId, me.userId),
+            eq(wikiPageFavorites.pageId, row.id),
+          ),
+        );
+    }
+  });
+}
+
+/** Marks a readable, active page as a personal favorite for `me` (idempotent). */
+export const favoritePage = (deps: AppDeps, me: WorkspaceMember, slug: string) =>
+  setFavorite(deps, me, slug, true);
+
+/** Removes a readable, active page from `me`'s personal favorites (idempotent). */
+export const unfavoritePage = (deps: AppDeps, me: WorkspaceMember, slug: string) =>
+  setFavorite(deps, me, slug, false);
+
+/**
+ * Applies an active, readable workspace template (`isTemplate === true`) to an empty page without
+ * concurrent dirty live edits, enforcing `audienceWithin(target, template)` so restricted template
+ * content never leaks to a wider audience.
+ */
+export async function applyTemplate(
+  deps: AppDeps,
+  row: WikiRow,
+  me: WorkspaceMember,
+  input: { templateId: string; parentVersion?: number },
+): Promise<WikiRow> {
+  const who: ActorRef = { type: "person", id: me.userId };
+  if (input.templateId === row.id)
+    throw new HttpError(400, "wiki.template.invalid", "Cannot apply a page as its own template");
+  const at = deps.now();
+  const write = async (tx: Tx): Promise<WikiRow> => {
+    await requireWriter(tx, row.workspaceId, who);
+    const fetchTarget = () => pageLock.row(tx, row.id);
+    const fetchTemplate = async () => {
+      const [t] = await tx
+        .select()
+        .from(knowledgePages)
+        .where(eq(knowledgePages.id, input.templateId))
+        .for("share");
+      return t ?? null;
+    };
+    const { target, tmpl } =
+      row.id < input.templateId
+        ? { target: await fetchTarget(), tmpl: await fetchTemplate() }
+        : { tmpl: await fetchTemplate(), target: await fetchTarget() };
+
+    if (!target || target.workspaceId !== me.workspaceId || target.deletedAt)
+      throw notFound("Page not found");
+    await requireReader(tx, target, who);
+    if (target.locked && !(can(me.role, "configure") && (await bypassesLock(tx, target.workspaceId, who))))
+      throw pageLocked();
+    if (input.parentVersion !== undefined && target.version !== input.parentVersion)
+      throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
+        currentVersion: target.version,
+      });
+    if (target.body.trim().length > 0)
+      throw new HttpError(409, "wiki.not_empty", "Templates can only be applied to an empty page");
+
+    const [draft] = await tx
+      .select({ dirty: wikiPageDocs.dirty })
+      .from(wikiPageDocs)
+      .where(eq(wikiPageDocs.pageId, target.id))
+      .for("share");
+    if (draft?.dirty)
+      throw new HttpError(
+        409,
+        "wiki.dirty_draft",
+        "Cannot apply a template while the page has unsaved live edits",
+      );
+
+    if (
+      !tmpl ||
+      tmpl.workspaceId !== target.workspaceId ||
+      tmpl.deletedAt ||
+      !(await canReadPage(tx, viewerOf(me), tmpl))
+    )
+      throw notFound("Template not found");
+    if (!tmpl.isTemplate)
+      throw new HttpError(400, "wiki.template.invalid", "The selected page is not a template");
+    if (!audienceWithin(target.access, tmpl.access))
+      throw new HttpError(403, "wiki.template.access", "This page has a wider audience than the template");
+
+    checkLinks(tmpl.body);
+    const inheritedCover = await resolveInheritedCover(tx, target.workspaceId, who, tmpl.cover);
+    const nextIcon = tmpl.icon ?? target.icon;
+    const nextCover = inheritedCover ?? target.cover;
+    const metaChanged =
+      nextIcon !== target.icon || JSON.stringify(nextCover) !== JSON.stringify(target.cover);
+    if (
+      (tmpl.body !== target.body || metaChanged) &&
+      governedText(target) &&
+      !(await governs(tx, target.workspaceId, who, target.sectorId))
+    )
+      throw governorOnly(target.sectorId);
+    const saved = await writeVersion(
+      tx,
+      target.id,
+      target.version,
+      {
+        author: who,
+        canBypassLock: can(me.role, "configure"),
+        body: tmpl.body,
+        icon: nextIcon,
+        cover: nextCover,
+        note: `applied template "${tmpl.title}"`,
+      },
+      at,
+    );
+    return saved.row;
+  };
+  const updated = await deps.wikiLive.runOnClean(row, () => writeTx(deps.db, write));
+  await afterWrite(deps, updated, "live");
+  return updated;
 }
