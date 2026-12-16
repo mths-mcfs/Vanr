@@ -2,6 +2,7 @@
 // and the assignments with one assignment's page.
 import "../../styles/work.css";
 import "../../styles/projects.css";
+import "../../styles/projects-calendar.css";
 import type { AreaModule } from "../../app/areas.ts";
 import { AssignmentScreen } from "./assignments/Assignment.tsx";
 import { AssignmentsScreen } from "./assignments/Assignments.tsx";

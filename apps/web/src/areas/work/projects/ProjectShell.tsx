@@ -33,6 +33,7 @@ import { FolderKanban, LayoutTemplate, Lock, Settings, SlidersHorizontal } from 
 import {
   type ComponentType,
   createContext,
+  lazy,
   Suspense,
   useCallback,
   useContext,
@@ -171,8 +172,11 @@ export function useProjectShell(): ProjectViewProps {
   return value;
 }
 
+const ProjectCalendarView = lazy(() => import("./ProjectCalendarView.tsx"));
+
 export const DEFAULT_PROJECT_VIEWS: readonly ProjectViewEntry[] = [
   { id: "list", component: ProjectListView },
+  { id: "calendar", component: ProjectCalendarView },
 ];
 
 function matchesQuickSearch(issue: Issue, rawQuery: string): boolean {
@@ -620,7 +624,7 @@ export function ProjectShell({
       <ProjectFreshnessContext.Provider value={freshness}>
         <Screen
           width={
-            activeView === "board" || activeView === "timeline"
+            activeView === "board" || activeView === "timeline" || activeView === "calendar"
               ? "full"
               : activeView === "list"
                 ? peeking
