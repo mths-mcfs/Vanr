@@ -22,14 +22,16 @@ import { NodeSelection, Plugin, TextSelection } from "@milkdown/kit/prose/state"
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import { collab, collabServiceCtx } from "@milkdown/plugin-collab";
+import type { WikiMentionCandidate, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
 import {
   configureWikiMarkdown,
   linkLabel,
   wikiLinkNode,
   wikiMarkdownPlugins,
+  wikiMentionNode,
 } from "@vanr/engine/wiki/milkdown";
 import { Icon } from "@vanr/ui";
-import { FilePlus, FileText, GripVertical, type LucideIcon, Plus } from "lucide-react";
+import { GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {
   forwardRef,
   type ReactNode,
@@ -42,6 +44,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  absolutePositionToRelativePosition,
   prosemirrorToYXmlFragment,
   relativePositionToAbsolutePosition,
   ySyncPluginKey,
@@ -72,25 +75,41 @@ import {
 import { callouts } from "./callout.ts";
 import { codeBlocks } from "./code-block.ts";
 import { type CommentHighlights, commentHighlightsKey, commentHighlightsPlugin } from "./comments-plugin.ts";
+import { LinkPreview } from "./LinkPreview.tsx";
+import {
+  buildLinkMenuItems,
+  buildMentionMenuItems,
+  formatPageWikiLink,
+  MentionMenu,
+  type MentionMenuAnchor,
+  type MentionMenuItem,
+  type PageSummaryCandidate,
+} from "./MentionMenu.tsx";
 import {
   blockTargetKey,
   blockTargetPlugin,
   type EditorHooks,
+  type LinkHoverPayload,
+  mentionCollectorPlugin,
   openForcedSlashMeta,
+  pendingSubpageKey,
+  pendingSubpagePlugin,
+  type ResolvedMentionState,
   type TrackedBlockTarget,
   type Trigger,
   taskCheckboxes,
   triggerPlugin,
   wikiLinkInputRule,
   wikiLinkView,
+  wikiMentionView,
 } from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
-import { filterSlash, fold, type SlashCategory, type SlashItem } from "./slash.ts";
+import { filterSlash, type SlashCategory, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
 import { toggles } from "./toggle.ts";
 
-export type LinkCandidate = { slug: string; title: string; folder: string; altTitles: readonly string[] };
+export type LinkCandidate = PageSummaryCandidate;
 
 export type EditorHandle = {
   /**
@@ -127,6 +146,8 @@ export type EditorHandle = {
   insertText: (text: string) => boolean;
   /** Returns the current ProseMirror selection offsets and selected text, or null while unmounted. */
   readSelection: () => { from: number; to: number; text: string } | null;
+  /** Synchronously revokes editability (e.g. on collab close 4409/4403 before React re-renders). */
+  lockEditing: () => void;
 };
 
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
@@ -137,7 +158,32 @@ type Props = {
   /** The editor's accessible name. */
   label: string;
   pages: readonly LinkCandidate[];
-  hooks: Omit<EditorHooks, "trigger" | "menuKey" | "links" | "hasSlashMatch">;
+  hooks: Omit<
+    EditorHooks,
+    | "trigger"
+    | "menuKey"
+    | "links"
+    | "hasSlashMatch"
+    | "onLinkHover"
+    | "resolveMention"
+    | "mentionRestrictedLabel"
+    | "mentionLoadingLabel"
+    | "openAddress"
+    | "mentions"
+    | "onMentionsChange"
+  >;
+  /** Searches active, reader-visible `@` mention candidates (`GET /wiki/mentions`). */
+  searchMentions?: (query: string) => Promise<readonly WikiMentionCandidate[]>;
+  /** Resolves a batch of opaque `@(vanr:<kind>:<id>)` mentions (`POST /wiki/mentions/resolve`). */
+  resolveMentions?: (refs: readonly WikiMentionRef[]) => Promise<readonly WikiResolvedMention[]>;
+  /** Navigates to an internal workspace href returned by mention resolution. */
+  openAddress?: (href: string) => void;
+  /** Creates a subpage under the current page inheriting its access, returning its slug and title. */
+  onCreateSubpage?: (title: string) => Promise<{ slug: string; title: string } | null>;
+  /** Whether quick subpage creation is allowed (false when parent page id is unavailable). */
+  allowCreateSubpage?: boolean;
+  /** Optional synchronous write-permission check (e.g. before React flushes a 4409 lock). */
+  canEditNow?: () => boolean;
   /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
   /** Optional inline highlights for open anchored comments. */
@@ -338,12 +384,16 @@ const selectionPlugin = (callbacks: {
       }),
   );
 
-type MenuItem =
-  | { kind: "slash"; item: SlashItem; label: string; description: string; icon: LucideIcon }
-  | { kind: "page"; page: LinkCandidate; label: string; icon: LucideIcon }
-  | { kind: "create"; title: string; label: string; icon: LucideIcon };
+type SlashMenuItem = {
+  kind: "slash";
+  item: SlashItem;
+  label: string;
+  description: string;
+  icon: LucideIcon;
+};
 
-const LINK_HITS = 8;
+const MENTION_DEBOUNCE_MS = 100;
+const MENTION_RESOLVE_BATCH = 200;
 
 /** Lights the block an agent just changed: its presence holds a cursor there for a few seconds. */
 const agentBlocks = (awareness: () => Live["provider"]["awareness"]) =>
@@ -404,12 +454,46 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const preGripSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const editorRef = useRef<Milkdown | null>(null);
   const editable = useRef(props.editable);
+  const canEditRef = useRef(props.editable);
+  const prevEditablePropRef = useRef(props.editable);
+  const editSessionGenRef = useRef(0);
+  if (props.editable !== prevEditablePropRef.current) {
+    prevEditablePropRef.current = props.editable;
+    if (!props.editable) {
+      canEditRef.current = false;
+      editable.current = false;
+      editSessionGenRef.current += 1;
+    } else {
+      canEditRef.current = true;
+      editable.current = true;
+    }
+  }
   const latest = useRef(props);
   latest.current = props;
   const words = useRef(t);
   words.current = t;
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState(0);
+  const [mentionSearch, setMentionSearch] = useState<{
+    query: string | null;
+    items: readonly WikiMentionCandidate[];
+    loading: boolean;
+  }>({ query: null, items: [], loading: false });
+  const [creatingSubpage, setCreatingSubpage] = useState(false);
+  const [linkPreview, setLinkPreview] = useState<LinkHoverPayload | null>(null);
+  const mentionSearchSeqRef = useRef(0);
+  const latestTriggerRef = useRef<Trigger | null>(null);
+  const resolvedMentionQueryRef = useRef<string | null>(null);
+  const creatingSubpageRef = useRef(false);
+  const subpageOpSeqRef = useRef(0);
+  const resolvedMentionsRef = useRef(new Map<string, WikiResolvedMention | "restricted">());
+  const inFlightMentionsRef = useRef(new Set<string>());
+  const failedMentionsRef = useRef(new Set<string>());
+  const mentionKeyGenRef = useRef(new Map<string, number>());
+  const activeMentionKeysRef = useRef(new Set<string>());
+  const docMentionRefsRef = useRef<readonly WikiMentionRef[]>([]);
+  const prevSourceRef = useRef(props.source);
+  const resolveEpochRef = useRef(0);
   const [selectionUi, setSelectionUi] = useState<SelectionSnapshot | null>(null);
   const [dismissedSelection, setDismissedSelection] = useState<{ from: number; to: number } | null>(null);
   const selectionUiRef = useRef<SelectionSnapshot | null>(null);
@@ -420,11 +504,137 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     target: BlockTarget;
     anchor: { left: number; top: number };
   } | null>(null);
-  const menu = useRef<{ items: MenuItem[]; active: number; pick: (item: MenuItem) => void }>({
-    items: [],
+  const menu = useRef<{
+    count: number;
+    active: number;
+    pending: boolean;
+    pickAt: (index: number) => void;
+  }>({
+    count: 0,
     active: 0,
-    pick: () => {},
+    pending: false,
+    pickAt: () => {},
   });
+
+  const isEditableNow = useCallback(
+    () => canEditRef.current && editable.current && (latest.current.canEditNow?.() ?? true),
+    [],
+  );
+
+  const lockEditingSync = useCallback(() => {
+    canEditRef.current = false;
+    editable.current = false;
+    editSessionGenRef.current += 1;
+    mentionSearchSeqRef.current += 1;
+    latestTriggerRef.current = null;
+    resolvedMentionQueryRef.current = null;
+    blockProviderRef.current?.hide();
+    setBlockMenu(null);
+    setTrigger(null);
+    editorRef.current?.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      view.setProps({});
+      const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
+      const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
+      const hasPending = (pendingSubpageKey.getState(view.state) ?? null) !== null;
+      if (hasForced || hasTracked || hasPending) {
+        view.dispatch(
+          view.state.tr
+            .setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close())
+            .setMeta(blockTargetKey, null)
+            .setMeta(pendingSubpageKey, null),
+        );
+      }
+    });
+  }, []);
+
+  const refreshMentionViews = useCallback(() => {
+    for (const refresh of hooks.current.mentions) refresh();
+  }, []);
+
+  const resolveMissingMentions = useCallback(
+    (refs: readonly WikiMentionRef[]) => {
+      docMentionRefsRef.current = refs;
+      const nextKeys = new Set(refs.map((ref) => `${ref.kind}:${ref.id}`));
+      // A3: evict removed mentions and bump their per-key generation so stale in-flight replies are dropped.
+      for (const oldKey of activeMentionKeysRef.current) {
+        if (!nextKeys.has(oldKey)) {
+          resolvedMentionsRef.current.delete(oldKey);
+          inFlightMentionsRef.current.delete(oldKey);
+          failedMentionsRef.current.delete(oldKey);
+          mentionKeyGenRef.current.set(oldKey, (mentionKeyGenRef.current.get(oldKey) ?? 0) + 1);
+        }
+      }
+      activeMentionKeysRef.current = nextKeys;
+
+      const resolver = latest.current.resolveMentions;
+      if (resolver === undefined) {
+        refreshMentionViews();
+        return;
+      }
+      const missing: WikiMentionRef[] = [];
+      for (const ref of refs) {
+        const key = `${ref.kind}:${ref.id}`;
+        if (resolvedMentionsRef.current.has(key) || inFlightMentionsRef.current.has(key)) continue;
+        missing.push(ref);
+      }
+      if (missing.length === 0) return;
+
+      for (const ref of missing) {
+        const key = `${ref.kind}:${ref.id}`;
+        failedMentionsRef.current.delete(key);
+        inFlightMentionsRef.current.add(key);
+      }
+      refreshMentionViews();
+
+      const epoch = resolveEpochRef.current;
+      for (let offset = 0; offset < missing.length; offset += MENTION_RESOLVE_BATCH) {
+        const chunk = missing.slice(offset, offset + MENTION_RESOLVE_BATCH);
+        const chunkGens = new Map(
+          chunk.map((ref) => {
+            const key = `${ref.kind}:${ref.id}`;
+            return [key, mentionKeyGenRef.current.get(key) ?? 0] as const;
+          }),
+        );
+        void resolver(chunk)
+          .then((returned) => {
+            if (resolveEpochRef.current !== epoch) return;
+            const byKey = new Map(returned.map((item) => [`${item.kind}:${item.id}`, item]));
+            let changed = false;
+            for (const ref of chunk) {
+              const key = `${ref.kind}:${ref.id}`;
+              if ((mentionKeyGenRef.current.get(key) ?? 0) !== chunkGens.get(key)) continue;
+              if (!activeMentionKeysRef.current.has(key)) continue;
+              inFlightMentionsRef.current.delete(key);
+              failedMentionsRef.current.delete(key);
+              const hit = byKey.get(key);
+              if (hit?.accessible && hit.label !== null && hit.href !== null) {
+                resolvedMentionsRef.current.set(key, hit);
+              } else {
+                resolvedMentionsRef.current.set(key, "restricted");
+              }
+              changed = true;
+            }
+            if (changed) refreshMentionViews();
+          })
+          .catch(() => {
+            // S5: transport/network failure is never cached as an ACL decision; mark failed so it retries later.
+            if (resolveEpochRef.current !== epoch) return;
+            let changed = false;
+            for (const ref of chunk) {
+              const key = `${ref.kind}:${ref.id}`;
+              if ((mentionKeyGenRef.current.get(key) ?? 0) !== chunkGens.get(key)) continue;
+              if (!activeMentionKeysRef.current.has(key)) continue;
+              inFlightMentionsRef.current.delete(key);
+              failedMentionsRef.current.add(key);
+              changed = true;
+            }
+            if (changed) refreshMentionViews();
+          });
+      }
+    },
+    [refreshMentionViews],
+  );
 
   const hooks = useRef<EditorHooks>({
     resolve: (target) => latest.current.hooks.resolve(target),
@@ -434,6 +644,23 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     imageUrl: (fileId) => latest.current.hooks.imageUrl(fileId),
     href: (resolved, target, anchor) => latest.current.hooks.href(resolved, target, anchor),
     links: new Set(),
+    onLinkHover: (preview) => setLinkPreview(preview),
+    resolveMention: (kind, id): ResolvedMentionState => {
+      const key = `${kind}:${id}`;
+      const cached = resolvedMentionsRef.current.get(key);
+      if (cached === "restricted") return { status: "restricted" };
+      if (cached !== undefined) return { status: "resolved", mention: cached };
+      if (failedMentionsRef.current.has(key)) return { status: "restricted" };
+      if (inFlightMentionsRef.current.has(key) || latest.current.resolveMentions !== undefined) {
+        return { status: "loading" };
+      }
+      return { status: "restricted" };
+    },
+    mentionRestrictedLabel: () => words.current("mention.restricted"),
+    mentionLoadingLabel: () => words.current("mention.loading"),
+    openAddress: (address) => latest.current.openAddress?.(address),
+    mentions: new Set(),
+    onMentionsChange: (refs) => resolveMissingMentions(refs),
     hasSlashMatch: (query, place) =>
       filterSlash(
         query,
@@ -441,7 +668,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         place,
         (item) => words.current(`slash.desc.${item.id}`),
       ).length > 0,
-    trigger: (next) =>
+    trigger: (next) => {
+      latestTriggerRef.current = next;
       setTrigger((current) =>
         current !== null &&
         next !== null &&
@@ -450,19 +678,28 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         current.query === next.query
           ? current
           : next,
-      ),
+      );
+    },
     menuKey: (key) => {
+      if (!isEditableNow()) return false;
       const open = menu.current;
-      if (open.items.length === 0) return false;
+      const liveTrigger = latestTriggerRef.current;
+      const syncPending =
+        open.pending ||
+        (liveTrigger?.kind === "mention" &&
+          latest.current.searchMentions !== undefined &&
+          resolvedMentionQueryRef.current !== liveTrigger.query);
+      // S1/A4: block Enter/Tab selection while `@` search is debouncing, in flight, or stale.
+      if (syncPending) return key === "Enter" || key === "Tab";
+      if (open.count === 0) return false;
       if (key === "ArrowDown") {
         keyboardMenuNavRef.current = true;
-        setActive((index) => (index + 1) % open.items.length);
+        setActive((index) => (index + 1) % open.count);
       } else if (key === "ArrowUp") {
         keyboardMenuNavRef.current = true;
-        setActive((index) => (index - 1 + open.items.length) % open.items.length);
+        setActive((index) => (index - 1 + open.count) % open.count);
       } else {
-        const item = open.items[open.active];
-        if (item !== undefined) open.pick(item);
+        open.pickAt(open.active);
       }
       return true;
     },
@@ -546,7 +783,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         if (source.kind === "static") ctx.set(defaultValueCtx, source.body);
         ctx.update(editorViewOptionsCtx, (options) => ({
           ...options,
-          editable: () => editable.current,
+          editable: () => isEditableNow(),
           // Read on every update, so a renamed page's editor carries the new title.
           attributes: () => ({
             class: "wiki-prose",
@@ -554,7 +791,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             "aria-multiline": "true",
             "aria-label": latest.current.label,
             // Read, not edited: the text box says so, as its contenteditable does.
-            ...(!editable.current && { "aria-readonly": "true" }),
+            ...(!isEditableNow() && { "aria-readonly": "true" }),
             spellcheck: "true",
           }),
         }));
@@ -587,6 +824,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       .use(block)
       .use(wikiLinkInputRule)
       .use(wikiLinkView(hooks))
+      .use(wikiMentionView(hooks))
+      .use(mentionCollectorPlugin(hooks))
+      .use(pendingSubpagePlugin())
       .use(
         selectionPlugin({
           onPick: () => latest.current.onPick,
@@ -677,8 +917,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       });
       latest.current.onReady?.("live");
     });
+    const provider = live?.provider;
+    const onProviderClose = ({ event }: { event?: { code?: number } }) => {
+      if (event?.code === 4409 || event?.code === 4403 || event?.code === 4426) {
+        lockEditingSync();
+      }
+    };
+    if (provider && typeof provider.on === "function") {
+      provider.on("close", onProviderClose);
+    }
     return () => {
       disposed = true;
+      editSessionGenRef.current += 1;
+      if (provider && typeof provider.off === "function") {
+        provider.off("close", onProviderClose);
+      }
       editorRef.current = null;
       blockProviderRef.current = null;
       if (editor.status !== "Created") return;
@@ -687,7 +940,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
-  }, [source, frame, showProposed, showComments, showProvenance]);
+  }, [source, frame, showProposed, showComments, showProvenance, isEditableNow, lockEditingSync]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the changes are read through `latest`; new ones ask the editor to show them.
   useEffect(() => showProposed(), [props.proposed, showProposed]);
@@ -702,6 +955,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   useEffect(() => {
     editable.current = props.editable;
     if (!props.editable) {
+      canEditRef.current = false;
       blockProviderRef.current?.hide();
       setBlockMenu(null);
       setTrigger(null);
@@ -713,11 +967,13 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (!props.editable) {
         const hasForced = openForcedSlashMeta.key.getState(view.state)?.forced !== null;
         const hasTracked = (blockTargetKey.getState(view.state) ?? null) !== null;
-        if (hasForced || hasTracked) {
+        const hasPending = (pendingSubpageKey.getState(view.state) ?? null) !== null;
+        if (hasForced || hasTracked || hasPending) {
           view.dispatch(
             view.state.tr
               .setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close())
-              .setMeta(blockTargetKey, null),
+              .setMeta(blockTargetKey, null)
+              .setMeta(pendingSubpageKey, null),
           );
         }
       }
@@ -836,6 +1092,86 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   useEffect(() => {
     for (const refresh of hooks.current.links) refresh();
   }, [props.pages, props.hooks.resolve]);
+
+  // Reset mention resolution cache and preview when the document source or resolver changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `props.resolveMentions` identity signals a new ACL/workspace resolver.
+  useEffect(() => {
+    const sourceChanged = prevSourceRef.current !== props.source;
+    prevSourceRef.current = props.source;
+    resolveEpochRef.current += 1;
+    resolvedMentionsRef.current.clear();
+    inFlightMentionsRef.current.clear();
+    failedMentionsRef.current.clear();
+    mentionKeyGenRef.current.clear();
+    setLinkPreview(null);
+    if (sourceChanged) {
+      docMentionRefsRef.current = [];
+      activeMentionKeysRef.current.clear();
+    }
+    if (docMentionRefsRef.current.length > 0) {
+      resolveMissingMentions(docMentionRefsRef.current);
+    } else {
+      refreshMentionViews();
+    }
+    return () => {
+      resolveEpochRef.current += 1;
+    };
+  }, [props.source, props.resolveMentions, resolveMissingMentions, refreshMentionViews]);
+
+  // S5: retry mention refs that failed due to transport errors when connectivity returns.
+  useEffect(() => {
+    const retryFailed = () => {
+      if (failedMentionsRef.current.size > 0 && docMentionRefsRef.current.length > 0) {
+        resolveMissingMentions(docMentionRefsRef.current);
+      }
+    };
+    window.addEventListener("online", retryFailed);
+    return () => window.removeEventListener("online", retryFailed);
+  }, [resolveMissingMentions]);
+
+  // Debounced, sequenced `@` mention lookup; cancels immediately on query change, close, or lock/read-only.
+  const triggerKind = trigger?.kind;
+  const triggerQuery = trigger?.query;
+  const searchMentionsFn = props.searchMentions;
+  useEffect(() => {
+    const seq = ++mentionSearchSeqRef.current;
+    if (!props.editable || triggerKind !== "mention" || triggerQuery === undefined) {
+      resolvedMentionQueryRef.current = null;
+      setMentionSearch({ query: null, items: [], loading: false });
+      return;
+    }
+    if (searchMentionsFn === undefined) {
+      resolvedMentionQueryRef.current = triggerQuery;
+      setMentionSearch({ query: triggerQuery, items: [], loading: false });
+      return;
+    }
+    if (resolvedMentionQueryRef.current !== triggerQuery) {
+      resolvedMentionQueryRef.current = null;
+    }
+    setMentionSearch((current) =>
+      current.query === triggerQuery && !current.loading
+        ? current
+        : { query: null, items: [], loading: true },
+    );
+    const timer = window.setTimeout(() => {
+      if (mentionSearchSeqRef.current !== seq || !isEditableNow()) return;
+      void searchMentionsFn(triggerQuery)
+        .then((results) => {
+          if (mentionSearchSeqRef.current !== seq || !isEditableNow()) return;
+          resolvedMentionQueryRef.current = triggerQuery;
+          setMentionSearch({ query: triggerQuery, items: results, loading: false });
+        })
+        .catch(() => {
+          if (mentionSearchSeqRef.current !== seq || !isEditableNow()) return;
+          resolvedMentionQueryRef.current = triggerQuery;
+          setMentionSearch({ query: triggerQuery, items: [], loading: false });
+        });
+    }, MENTION_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      mentionSearchSeqRef.current += 1;
+    };
+  }, [props.editable, searchMentionsFn, triggerKind, triggerQuery, isEditableNow]);
 
   useImperativeHandle(ref, () => ({
     scrollToHeading(text, nth = 0) {
@@ -1007,7 +1343,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       let applied = false;
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
-        if (!editable.current || !view.editable) return;
+        if (!isEditableNow() || !view.editable) return;
         const { from, to } = view.state.selection;
         view.dispatch(view.state.tr.insertText(text, from, to));
         applied = true;
@@ -1023,42 +1359,78 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       });
       return current;
     },
+    lockEditing() {
+      lockEditingSync();
+    },
   }));
 
-  const items = useMemo<MenuItem[]>(() => {
-    if (trigger === null) return [];
+  const slashItems = useMemo<SlashMenuItem[]>(() => {
+    if (trigger === null || trigger.kind !== "slash") return [];
     const slashLabel = (item: SlashItem) => t(`slash.${item.id}`);
     const slashDesc = (item: SlashItem) => t(`slash.desc.${item.id}`);
-    if (trigger.kind === "slash") {
-      return filterSlash(trigger.query, slashLabel, trigger.place, slashDesc).map((item) => ({
-        kind: "slash",
-        item,
-        label: slashLabel(item),
-        description: slashDesc(item),
-        icon: item.icon,
-      }));
-    }
-    const base = (trigger.query.split(/[|#]/)[0] ?? "").trim();
-    const wanted = fold(base);
-    const pages: MenuItem[] = props.pages
+    return filterSlash(trigger.query, slashLabel, trigger.place, slashDesc).map((item) => ({
+      kind: "slash",
+      item,
+      label: slashLabel(item),
+      description: slashDesc(item),
+      icon: item.icon,
+    }));
+  }, [trigger, t]);
+
+  const canCreateSubpage = props.allowCreateSubpage ?? true;
+
+  const mentionPending =
+    trigger?.kind === "mention" &&
+    searchMentionsFn !== undefined &&
+    (mentionSearch.loading || mentionSearch.query !== trigger.query);
+
+  const localMentionCandidates = useMemo<readonly WikiMentionCandidate[]>(() => {
+    if (trigger?.kind !== "mention" || searchMentionsFn !== undefined) return [];
+    const q = trigger.query.trim().toLowerCase();
+    return props.pages
       .filter(
         (page) =>
-          wanted === "" ||
-          [page.title, ...page.altTitles, `${page.folder}/${page.title}`].some((name) =>
-            fold(name).includes(wanted),
-          ),
+          q === "" ||
+          page.title.toLowerCase().includes(q) ||
+          page.slug.toLowerCase().includes(q) ||
+          page.folder.toLowerCase().includes(q),
       )
-      .slice(0, LINK_HITS)
-      .map((page) => ({ kind: "page", page, label: page.title, icon: FileText }));
-    if (base !== "" && !props.pages.some((page) => fold(page.title) === wanted))
-      pages.push({ kind: "create", title: base, label: t("link.create", { title: base }), icon: FilePlus });
-    return pages;
-  }, [trigger, props.pages, t]);
+      .slice(0, 8)
+      .map((page) => ({
+        kind: "page" as const,
+        id: page.id ?? `pg_${page.slug}`,
+        label: page.title,
+        subtitle: page.folder || null,
+        slug: page.slug,
+        folder: page.folder,
+        icon: page.icon ?? null,
+        href: "#",
+      }));
+  }, [trigger?.kind, trigger?.query, searchMentionsFn, props.pages]);
+
+  const activeMentionCandidates =
+    searchMentionsFn === undefined ? localMentionCandidates : mentionPending ? [] : mentionSearch.items;
+
+  const mentionItems = useMemo<MentionMenuItem[]>(() => {
+    if (trigger === null || trigger.kind === "slash") return [];
+    if (trigger.kind === "link") {
+      return buildLinkMenuItems(trigger.query, props.pages, canCreateSubpage);
+    }
+    // S1/A4: expose zero selectable items (including Create subpage) while `@` search is pending/stale.
+    if (mentionPending) return [];
+    return buildMentionMenuItems(trigger.query, activeMentionCandidates, props.pages, canCreateSubpage);
+  }, [trigger, props.pages, canCreateSubpage, mentionPending, activeMentionCandidates]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the menu goes back to its first item when it changes.
   useEffect(() => setActive(0), [trigger?.kind, trigger?.from, trigger?.query]);
 
-  // Keep the keyboard-selected `/` or `[[` menu item scrolled into view without moving focus off the editor.
+  // Keep active index within bounds if async `@` search results shrink.
+  useEffect(() => {
+    const count = trigger?.kind === "slash" ? slashItems.length : mentionItems.length;
+    setActive((index) => (count === 0 ? 0 : Math.min(index, count - 1)));
+  }, [trigger?.kind, slashItems.length, mentionItems.length]);
+
+  // Keep the keyboard-selected `/`, `[[`, or `@` menu item scrolled into view without moving focus off the editor.
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll whenever keyboard navigation updates `active`.
   useEffect(() => {
     if (!keyboardMenuNavRef.current) return;
@@ -1069,39 +1441,238 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
   }, [active, trigger]);
 
-  const pick = (item: MenuItem) => {
+  const pickSlash = (item: SlashMenuItem) => {
     const editor = editorRef.current;
     const open = trigger;
-    if (editor === null || open === null || !editable.current) {
+    if (editor === null || open === null || !isEditableNow()) {
       setTrigger(null);
       return;
     }
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
-      if (!editable.current || !view.editable) return;
-      if (item.kind === "slash") {
-        const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
-        if (open.from !== open.to) tr.delete(open.from, open.to);
-        view.dispatch(tr);
-        item.item.run(ctx);
-      } else {
-        const title = item.kind === "page" ? item.page.title : item.title;
-        // Two pages with this title: the link carries the folder.
-        const twin =
-          item.kind === "page" &&
-          item.page.folder !== "" &&
-          props.pages.filter((page) => fold(page.title) === fold(title)).length > 1;
-        const target = twin && item.kind === "page" ? `${item.page.folder}/${title}` : title;
-        const rest = open.query.slice((open.query.split(/[|#]/)[0] ?? "").length);
-        const raw = `${open.embed ? "!" : ""}[[${target}${rest}]]`;
-        view.dispatch(view.state.tr.replaceWith(open.from, open.to, wikiLinkNode.type(ctx).create({ raw })));
-        if (item.kind === "create") latest.current.hooks.create(item.title);
-      }
+      if (!isEditableNow() || !view.editable) return;
+      const tr = view.state.tr.setMeta(openForcedSlashMeta.key, openForcedSlashMeta.close());
+      if (open.from !== open.to) tr.delete(open.from, open.to);
+      view.dispatch(tr);
+      item.item.run(ctx);
       view.focus();
     });
     setTrigger(null);
   };
-  menu.current = { items, active, pick };
+
+  const pickMention = (item: MentionMenuItem) => {
+    const editor = editorRef.current;
+    const open = trigger;
+    if (editor === null || open === null || open.kind === "slash" || !isEditableNow()) {
+      setTrigger(null);
+      return;
+    }
+    if (
+      open.kind === "mention" &&
+      (mentionPending ||
+        (latest.current.searchMentions !== undefined &&
+          (resolvedMentionQueryRef.current !== open.query || latestTriggerRef.current?.query !== open.query)))
+    ) {
+      return;
+    }
+    const rest = open.kind === "link" ? open.query.slice((open.query.split(/[|#]/)[0] ?? "").length) : "";
+    const extraPages = activeMentionCandidates
+      .filter((each): each is WikiMentionCandidate & { slug: string } => each.kind === "page" && !!each.slug)
+      .map((each) => ({ slug: each.slug, title: each.label, folder: each.folder ?? "" }));
+
+    if (item.kind === "page") {
+      editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (!isEditableNow() || !view.editable) return;
+        const raw = formatPageWikiLink({ slug: item.slug, title: item.title }, latest.current.pages, {
+          embed: open.embed,
+          rest,
+          extraPages,
+        });
+        view.dispatch(view.state.tr.replaceWith(open.from, open.to, wikiLinkNode.type(ctx).create({ raw })));
+        view.focus();
+      });
+      setTrigger(null);
+      return;
+    }
+
+    if (item.kind === "entity") {
+      // A2: never pre-populate `accessible: true` from search; let `POST /wiki/mentions/resolve`
+      // evaluate ACL and determine the chip label and route.
+      const { candidate } = item;
+      editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (!isEditableNow() || !view.editable) return;
+        view.dispatch(
+          view.state.tr.replaceWith(
+            open.from,
+            open.to,
+            wikiMentionNode.type(ctx).create({ kind: candidate.kind, id: candidate.id }),
+          ),
+        );
+        view.focus();
+      });
+      setTrigger(null);
+      return;
+    }
+
+    // Create subpage (from `[[` or `@`): guarded against double click, missing parent id, lock 4409,
+    // editing session switches (S4), and shifted/overwritten Yjs ranges (S2).
+    if (creatingSubpageRef.current || !(latest.current.allowCreateSubpage ?? true)) return;
+    const createSubpage = latest.current.onCreateSubpage;
+    if (createSubpage === undefined) {
+      editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (!isEditableNow() || !view.editable) return;
+        const raw = `${open.embed ? "!" : ""}[[${item.title}${rest}]]`;
+        view.dispatch(view.state.tr.replaceWith(open.from, open.to, wikiLinkNode.type(ctx).create({ raw })));
+        view.focus();
+      });
+      latest.current.hooks.create(item.title);
+      setTrigger(null);
+      return;
+    }
+
+    let expectedText = "";
+    let trackedStarted = false;
+    let yjsSpan: {
+      relFrom: Y.RelativePosition;
+      relLast: Y.RelativePosition;
+    } | null = null;
+    const opId = ++subpageOpSeqRef.current;
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      if (!isEditableNow() || !view.editable) return;
+      if (open.to > view.state.doc.content.size || open.to <= open.from) return;
+      expectedText = view.state.doc.textBetween(open.from, open.to, undefined, "￼");
+      if (expectedText === "") return;
+      const sync = ySyncPluginKey.getState(view.state);
+      if (sync?.binding) {
+        yjsSpan = {
+          relFrom: absolutePositionToRelativePosition(open.from, sync.type, sync.binding.mapping),
+          relLast: absolutePositionToRelativePosition(open.to - 1, sync.type, sync.binding.mapping),
+        };
+      }
+      view.dispatch(
+        view.state.tr.setMeta(pendingSubpageKey, {
+          id: opId,
+          from: open.from,
+          to: open.to,
+          expectedText,
+          valid: true,
+        }),
+      );
+      trackedStarted = true;
+    });
+    if (!trackedStarted || !isEditableNow()) {
+      setTrigger(null);
+      return;
+    }
+
+    const startSource = latest.current.source;
+    const startEditor = editor;
+    const capturedGen = editSessionGenRef.current;
+    const embed = open.embed;
+    creatingSubpageRef.current = true;
+    setCreatingSubpage(true);
+    setTrigger(null);
+
+    void createSubpage(item.title)
+      .then((created) => {
+        if (created === null) return;
+        if (
+          editorRef.current !== startEditor ||
+          latest.current.source !== startSource ||
+          editSessionGenRef.current !== capturedGen ||
+          !isEditableNow()
+        ) {
+          return;
+        }
+        startEditor.action((ctx) => {
+          const view = ctx.get(editorViewCtx);
+          if (editSessionGenRef.current !== capturedGen || !isEditableNow() || !view.editable) return;
+          const doc = view.state.doc;
+          let replaceFrom: number | null = null;
+          let replaceTo: number | null = null;
+          const sync = ySyncPluginKey.getState(view.state);
+          if (yjsSpan !== null && sync?.binding) {
+            // S2: resolve Y.RelativePosition anchors back to current ProseMirror offsets so remote
+            // Yjs edits shifting the paragraph still target the exact original trigger span.
+            const absFrom = relativePositionToAbsolutePosition(
+              sync.doc,
+              sync.type,
+              yjsSpan.relFrom,
+              sync.binding.mapping,
+            );
+            const absLast = relativePositionToAbsolutePosition(
+              sync.doc,
+              sync.type,
+              yjsSpan.relLast,
+              sync.binding.mapping,
+            );
+            if (absFrom !== null && absLast !== null) {
+              replaceFrom = absFrom;
+              replaceTo = absLast + 1;
+            }
+          } else {
+            const tracked = pendingSubpageKey.getState(view.state);
+            if (tracked !== null && tracked !== undefined && tracked.id === opId && tracked.valid) {
+              replaceFrom = tracked.from;
+              replaceTo = tracked.to;
+            }
+          }
+          if (
+            replaceFrom === null ||
+            replaceTo === null ||
+            replaceFrom < 0 ||
+            replaceTo > doc.content.size ||
+            replaceTo - replaceFrom !== expectedText.length ||
+            doc.textBetween(replaceFrom, replaceTo, undefined, "￼") !== expectedText
+          ) {
+            return;
+          }
+          const raw = formatPageWikiLink(created, latest.current.pages, {
+            embed,
+            rest,
+            extraPages: [...extraPages, created],
+          });
+          view.dispatch(
+            view.state.tr
+              .setMeta(pendingSubpageKey, null)
+              .replaceWith(replaceFrom, replaceTo, wikiLinkNode.type(ctx).create({ raw })),
+          );
+          view.focus();
+        });
+      })
+      .finally(() => {
+        creatingSubpageRef.current = false;
+        setCreatingSubpage(false);
+        if (editorRef.current === startEditor) {
+          startEditor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            const tracked = pendingSubpageKey.getState(view.state);
+            if (tracked !== null && tracked !== undefined && tracked.id === opId) {
+              view.dispatch(view.state.tr.setMeta(pendingSubpageKey, null));
+            }
+          });
+        }
+      });
+  };
+
+  menu.current = {
+    count: trigger?.kind === "slash" ? slashItems.length : mentionItems.length,
+    active,
+    pending: mentionPending,
+    pickAt: (index) => {
+      if (trigger?.kind === "slash") {
+        const item = slashItems[index];
+        if (item !== undefined) pickSlash(item);
+      } else {
+        const item = mentionItems[index];
+        if (item !== undefined) pickMention(item);
+      }
+    },
+  };
 
   const focusEditor = useCallback(() => {
     editorRef.current?.action((ctx) => ctx.get(editorViewCtx).focus());
@@ -1333,14 +1904,28 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       ? !selectionUi.format.inCodeBlock
       : selectionUi.picked !== null && props.onComment !== undefined);
 
-  let at: { left: number; top: number } | null = null;
-  if (props.editable && trigger !== null && items.length > 0) {
+  let slashAt: { left: number; top: number } | null = null;
+  let mentionAnchor: MentionMenuAnchor | null = null;
+  if (props.editable && trigger !== null) {
     editorRef.current?.action((ctx) => {
-      const coords = ctx.get(editorViewCtx).coordsAtPos(trigger.from);
-      const box = root.current?.getBoundingClientRect();
-      if (box !== undefined) at = { left: coords.left - box.left, top: coords.bottom - box.top + 6 };
+      try {
+        const coords = ctx.get(editorViewCtx).coordsAtPos(trigger.from);
+        if (trigger.kind === "slash" && slashItems.length > 0) {
+          const box = root.current?.getBoundingClientRect();
+          if (box !== undefined) slashAt = { left: coords.left - box.left, top: coords.bottom - box.top + 6 };
+        } else if (trigger.kind !== "slash") {
+          mentionAnchor = { left: coords.left, top: coords.top, bottom: coords.bottom };
+        }
+      } catch {
+        // Guard against transient coordinates while the editor is re-measuring.
+      }
     });
   }
+
+  const previewPage =
+    linkPreview !== null && trigger === null && blockMenu === null
+      ? props.pages.find((page) => page.slug === linkPreview.slug)
+      : undefined;
 
   return (
     <div
@@ -1418,34 +2003,24 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           onClose={closeBlockMenu}
         />
       )}
-      {props.editable && at !== null && (
+      {props.editable && trigger?.kind === "slash" && slashAt !== null && (
         <div
           ref={menuRef}
           className="wiki-menu"
           role="listbox"
-          aria-label={
-            trigger?.kind !== "slash"
-              ? t("link.label")
-              : t(trigger.place === "text" ? "slash.label" : "slash.table.label")
-          }
-          style={at}
+          aria-label={t(trigger.place === "text" ? "slash.label" : "slash.table.label")}
+          style={slashAt}
         >
           {(() => {
             let lastCategory: SlashCategory | null = null;
-            const showCategories = trigger?.kind === "slash" && trigger.place === "text";
-            return items.map((item, index) => {
+            const showCategories = trigger.place === "text";
+            return slashItems.map((item, index) => {
               const categoryHeading =
-                showCategories && item.kind === "slash" && item.item.category !== lastCategory
-                  ? item.item.category
-                  : null;
-              if (item.kind === "slash") lastCategory = item.item.category;
-              const descId = item.kind === "slash" ? `wiki-slash-desc-${item.item.id}` : undefined;
+                showCategories && item.item.category !== lastCategory ? item.item.category : null;
+              lastCategory = item.item.category;
+              const descId = `wiki-slash-desc-${item.item.id}`;
               return (
-                <div
-                  key={`${item.kind}:${item.kind === "page" ? item.page.slug : item.kind === "slash" ? item.item.id : item.label}`}
-                  className="wiki-menu__entry"
-                  role="presentation"
-                >
+                <div key={`slash:${item.item.id}`} className="wiki-menu__entry" role="presentation">
                   {categoryHeading !== null && (
                     <div className="wiki-menu__group" role="presentation">
                       {t(`slash.group.${categoryHeading}`)}
@@ -1455,37 +2030,51 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
                     type="button"
                     role="option"
                     aria-selected={index === active}
-                    aria-label={item.kind === "slash" ? item.label : undefined}
+                    aria-label={item.label}
                     aria-describedby={descId}
                     className="wiki-menu__item"
                     onMouseDown={(event) => {
                       event.preventDefault();
-                      pick(item);
+                      pickSlash(item);
                     }}
                     onMouseEnter={() => setActive(index)}
                   >
                     <Icon icon={item.icon} />
-                    {item.kind === "slash" ? (
-                      <span className="wiki-menu__text">
-                        <span className="wiki-menu__title">{item.label}</span>
-                        <span id={descId} className="wiki-menu__desc">
-                          {item.description}
-                        </span>
+                    <span className="wiki-menu__text">
+                      <span className="wiki-menu__title">{item.label}</span>
+                      <span id={descId} className="wiki-menu__desc">
+                        {item.description}
                       </span>
-                    ) : (
-                      <>
-                        <span>{item.label}</span>
-                        {item.kind === "page" && item.page.folder !== "" && (
-                          <span className="wiki-menu__hint">{item.page.folder}</span>
-                        )}
-                      </>
-                    )}
+                    </span>
                   </button>
                 </div>
               );
             });
           })()}
         </div>
+      )}
+      {props.editable && trigger !== null && trigger.kind !== "slash" && mentionAnchor !== null && (
+        <MentionMenu
+          mode={trigger.kind}
+          items={mentionItems}
+          active={active}
+          loading={mentionPending}
+          creating={creatingSubpage}
+          anchor={mentionAnchor}
+          containerRef={containerRef}
+          menuRef={menuRef}
+          onActiveChange={setActive}
+          onSelect={pickMention}
+        />
+      )}
+      {linkPreview !== null && previewPage !== undefined && (
+        <LinkPreview
+          page={previewPage}
+          pages={props.pages}
+          anchorRect={linkPreview.anchorRect}
+          containerRef={containerRef}
+          onClose={() => setLinkPreview(null)}
+        />
       )}
     </div>
   );
