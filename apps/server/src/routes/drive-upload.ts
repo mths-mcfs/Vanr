@@ -219,6 +219,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
               channelId: input.channelId ?? null,
               threadId: input.threadId ?? null,
               projectId: sessionProjectId,
+              issueId: input.issueId ?? null,
               title: input.title ?? null,
               note: input.note ?? null,
               fileName: input.fileName,
@@ -382,6 +383,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
           title: row.title ?? row.fileName,
           author: me$(me),
           note: row.note,
+          issueId: row.issueId ?? null,
           file,
           ...(await placement(
             deps,

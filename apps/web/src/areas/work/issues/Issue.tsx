@@ -13,6 +13,7 @@ import type {
   IssueColumn,
   IssuePatch,
   IssuePriority,
+  ProjectMember,
   ProjectVisibility,
   Sector,
 } from "@vanr/contract";
@@ -814,6 +815,13 @@ export function IssueDetail({
           workspaceId={workspaceId}
           issue={issue}
           projectVisibility={currentProject?.visibility ?? null}
+          privateProjectMembers={
+            projectId !== null && currentProject?.visibility === "private" && !isAdmin
+              ? privateMembers.isError
+                ? null
+                : (privateMembers.data ?? null)
+              : undefined
+          }
           actors={actors}
           canEdit={canEdit}
           canComment={canComment}
@@ -915,6 +923,7 @@ function Activity({
   workspaceId,
   issue,
   projectVisibility,
+  privateProjectMembers,
   actors,
   canEdit,
   canComment,
@@ -923,6 +932,7 @@ function Activity({
   workspaceId: string;
   issue: Issue;
   projectVisibility: ProjectVisibility | null;
+  privateProjectMembers?: readonly ProjectMember[] | null;
   actors: Actors;
   canEdit: boolean;
   canComment: boolean;
@@ -1022,6 +1032,7 @@ function Activity({
         workspaceId={workspaceId}
         issue={issue}
         projectVisibility={projectVisibility}
+        privateProjectMembers={privateProjectMembers}
         actors={actors}
         canComment={canComment}
         scopeBusy={scopeBusy}

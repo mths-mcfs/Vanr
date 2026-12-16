@@ -92,6 +92,7 @@ export interface FakeState {
     channelId: string | null;
     threadId: string | null;
     projectId: string | null;
+    issueId?: string | null;
     status: T.UploadSession["status"];
     expiresAt: string;
     resultFileId: string | null;
@@ -2725,6 +2726,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         channelId: input.channelId ?? null,
         threadId: input.threadId ?? null,
         projectId: sessionProjectId,
+        issueId: requestedIssueId,
         status: "open",
         expiresAt: new Date(now().getTime() + UPLOAD_SESSION_MS).toISOString(),
         resultFileId: null,
@@ -2821,6 +2823,23 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       if (upload.projectId) requireProjectAction(m, upload.projectId, "edit_task");
       if (upload.channelId && !readsChannel(m, upload.channelId)) {
         throw new Fail(404, "not_found", "Channel not found");
+      }
+      if (upload.issueId) {
+        const targetIssue = state.issues.find(
+          (iss) => iss.workspaceId === m.workspaceId && iss.id === upload.issueId && seesIssue(m, iss),
+        );
+        if (!targetIssue) throw new Fail(404, "not_found", "Issue not found");
+        if (targetIssue.projectId) requireProjectAction(m, targetIssue.projectId, "edit_task");
+        if (
+          (targetIssue.projectId ?? null) !== upload.projectId ||
+          targetIssue.channelId !== upload.channelId
+        ) {
+          throw new Fail(
+            409,
+            "issue.scope_changed",
+            "This task changed project or channel; retry your upload",
+          );
+        }
       }
       const created: FakeState["files"][number] = {
         id: newId("file_"),

@@ -68,6 +68,7 @@ type Upload = {
   channelId: string | null;
   threadId: string | null;
   projectId: string | null;
+  issueId: string | null;
   fileId: string | null;
   parentVersion: number | null;
   status: T.UploadSession["status"];
@@ -569,6 +570,7 @@ export class FakeFiles {
           channelId,
           threadId: text(params.threadId)?.trim() || null,
           projectId,
+          issueId,
           fileId,
           parentVersion: count(params.parentVersion) ?? null,
           status: "open",
@@ -631,6 +633,13 @@ export class FakeFiles {
         if (effectiveProjectId && this.host.checkProjectUpload) {
           const denied = this.host.checkProjectUpload(scope, effectiveProjectId);
           if (denied) return denied;
+        }
+        if (file === undefined && upload.issueId && this.host.checkIssueUploadScope) {
+          const scopeErr = this.host.checkIssueUploadScope(scope, upload.issueId, {
+            projectId: upload.projectId,
+            channelId: upload.channelId,
+          });
+          if (scopeErr) return scopeErr;
         }
         if (file === undefined) {
           file = {

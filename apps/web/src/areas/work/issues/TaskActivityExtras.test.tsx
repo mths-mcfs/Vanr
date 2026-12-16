@@ -749,6 +749,15 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
     const secondStartedPromise = new Promise<void>((resolve) => {
       secondStarted = resolve;
     });
+    let releasePreviewRefetch: () => void = () => {};
+    const previewRefetchGate = new Promise<void>((resolve) => {
+      releasePreviewRefetch = resolve;
+    });
+    let previewRefetchStarted: () => void = () => {};
+    const previewRefetchStartedPromise = new Promise<void>((resolve) => {
+      previewRefetchStarted = resolve;
+    });
+    let ancientFetches = 0;
 
     const originalFetchFactory = server.fetch;
     server.fetch = ((jar) => {
@@ -762,14 +771,20 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
           });
         }
         if (url.includes("/files/fil_ancient_ok")) {
-          secondStarted();
-          await secondGate;
+          ancientFetches += 1;
+          if (ancientFetches === 1) {
+            secondStarted();
+            await secondGate;
+          } else if (ancientFetches === 2) {
+            previewRefetchStarted();
+            await previewRefetchGate;
+          }
         }
         return inner(input, init);
       };
     }) as typeof server.fetch;
 
-    await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await secondStartedPromise;
 
@@ -777,10 +792,24 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
     releaseSecond();
 
     const section = screen.getByRole("region", { name: "Attachments" });
-    expect(
-      await within(section).findByRole("link", { name: "Open Legacy Blueprint.pdf in Drive" }),
-    ).toBeDefined();
+    const legacyLink = await within(section).findByRole("link", {
+      name: "Open Legacy Blueprint.pdf in Drive",
+    });
     expect(within(section).queryByText("fil_missing_404") === null).toBe(true);
+
+    // S5 (Round 2): 404 probe never wrote null to SDK getFile cache, and opening Drive Preview for
+    // fil_ancient_ok while Drive's refetch is held renders full FileDetail without throwing TypeError.
+    const cached404 = app.runtime.queryClient
+      .getQueryCache()
+      .getAll()
+      .find((q) => q.queryKey[0] !== "vanr-attachment-summary" && q.queryKey.includes("fil_missing_404"));
+    expect(cached404).toBeUndefined();
+
+    await app.user.click(legacyLink);
+    await previewRefetchStartedPromise;
+    expect(await screen.findByText("Blueprint")).toBeDefined();
+    releasePreviewRefetch();
+    await waitFor(() => expect(screen.getByText("Blueprint")).toBeDefined());
   });
 
   test("S6: isError hides stale cached links and activity with Retry on 403/404 revalidation", async () => {
@@ -1110,5 +1139,152 @@ describe("PR-14 Round 1 review fixes (S1–S13)", () => {
     expect((screen.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement).value).toBe(
       "Brand new follow-up draft",
     );
+  });
+
+  test("S2/S3 (Round 2): upload finishing during scopeBusy (getIssueBySeq refetch) attaches once refetch settles without dropping", async () => {
+    const server = newServer();
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = null;
+    task.channelId = null;
+    task.files = [];
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    // Hold completeFileUpload so we can start a background getIssueBySeq refetch (scopeBusy = true)
+    // BEFORE completeFileUpload finishes.
+    const completeHold = server.hold("completeFileUpload");
+    const section = screen.getByRole("region", { name: "Attachments" });
+    await app.user.upload(
+      within(section).getByTestId("task-attachments-upload"),
+      picked("during-refetch.txt", "safe-bytes"),
+    );
+
+    await waitFor(() => expect(server.calls.some((call) => call.method === "completeFileUpload")).toBe(true));
+
+    // Trigger getIssueBySeq refetch and hold it -> scopeBusy becomes true.
+    const issueHold = server.hold("getIssueBySeq");
+    await act(async () => {
+      void app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("getIssueBySeq"),
+      });
+    });
+    await waitFor(() =>
+      expect(within(section).getByRole("button", { name: "Upload file" }).hasAttribute("disabled")).toBe(
+        true,
+      ),
+    );
+
+    // Now release completeFileUpload while scopeBusy is true -> file must NOT be silently dropped!
+    completeHold.release();
+    await waitFor(() =>
+      expect(server.files.files.some((file) => file.title === "during-refetch.txt")).toBe(true),
+    );
+    // While scopeBusy is still true, updateIssue has not been called yet, and pending entry stays visible.
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
+    expect(within(section).getByText("during-refetch.txt")).toBeDefined();
+
+    // Release getIssueBySeq with unchanged scope -> pending link flushes addFileIds ONCE!
+    issueHold.release();
+    expect(
+      await within(section).findByRole("link", { name: "Open during-refetch.txt in Drive" }),
+    ).toBeDefined();
+    expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
+    const created = server.files.files.find((file) => file.title === "during-refetch.txt");
+    expect(created).toBeDefined();
+    expect(task.files).toEqual([created?.id ?? ""]);
+  });
+
+  test("S2 (Round 2): web fake rejects completeFileUpload with 409 issue.scope_changed when task moves mid-upload", async () => {
+    const server = newServer();
+    const api = createClient({
+      baseUrl: "http://vanr.test",
+      fetch: server.fetch({ session: server.sessionFor("usr_ana") }),
+    }).api;
+    const task = await api.createIssue({ workspaceId: WS, body: { title: "Web fake drift" } });
+    const sess = await api.createFileUpload({
+      workspaceId: WS,
+      body: { fileName: "web-drift.txt", size: 4, issueId: task.id },
+    });
+    await api.replaceFileUpload({
+      workspaceId: WS,
+      uploadId: sess.id,
+      query: { offset: 0 },
+      body: new Blob(["data"]),
+    });
+    await api.updateIssue({ workspaceId: WS, issueId: task.id, body: { projectId: "prj_roadmap" } });
+    const before = server.files.files.length;
+    await expect(api.completeFileUpload({ workspaceId: WS, uploadId: sess.id })).rejects.toMatchObject({
+      status: 409,
+      code: "issue.scope_changed",
+    });
+    expect(server.files.files.length).toBe(before);
+  });
+
+  test("S3 (Round 2): typing @ in a private project as a non-admin editor does not refetch listProjectMembers or loop", async () => {
+    const server = newServer();
+    const task = server.work.issues.find((each) => each.number === 1);
+    if (task === undefined) throw new Error("Expected seeded issue #1");
+    task.projectId = "prj_roadmap";
+    task.columnId = "col_prj_roadmap_todo";
+    server.work.projectMembers.push({
+      workspaceId: WS,
+      projectId: "prj_roadmap",
+      userId: "usr_iris",
+      role: "editor",
+      createdAt: AT,
+    });
+    server.slow("listProjectMembers", 65);
+
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    const composer = screen.getByRole("textbox", { name: "Comment" });
+    await waitFor(() => expect(composer.hasAttribute("disabled")).toBe(false));
+    const memberCallsBefore = server.calls.filter((call) => call.method === "listProjectMembers").length;
+    expect(memberCallsBefore).toBe(1);
+
+    await app.user.type(composer, "@");
+    const menu = await screen.findByRole("listbox", { name: "Mention or reference suggestions" });
+    expect(within(menu).getByRole("option", { name: /Ana/i })).toBeDefined();
+
+    // Wait longer than the 65ms listProjectMembers latency to verify zero refetch & zero disable flicker.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(server.calls.filter((call) => call.method === "listProjectMembers")).toHaveLength(
+      memberCallsBefore,
+    );
+    expect(composer.hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("listbox", { name: "Mention or reference suggestions" })).toBeDefined();
+  });
+
+  test("S6 (Round 2): @page / [[ autocomplete hides cached Wiki pages and blocks keyboard selection when listWikiPages fails", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
+
+    // Prime the listWikiPages cache first (`[[[[` types literal `[[` in user-event).
+    const composer = screen.getByRole("textbox", { name: "Comment" });
+    await app.user.type(composer, "[[[[");
+    const primedMenu = await screen.findByRole("listbox", { name: "Mention or reference suggestions" });
+    expect(await within(primedMenu).findByRole("option", { name: /Press checklist/i })).toBeDefined();
+
+    // Now force listWikiPages to fail (403) and revalidate.
+    server.force("listWikiPages", { kind: "error", status: 403, code: "forbidden", message: "Forbidden" });
+    await act(async () => {
+      await app.runtime.queryClient.invalidateQueries({
+        predicate: (query) => query.queryKey.includes("listWikiPages"),
+      });
+    });
+
+    await waitFor(() => {
+      const menu = screen.getByRole("listbox", { name: "Mention or reference suggestions" });
+      expect(within(menu).queryByRole("option", { name: /Press checklist/i }) === null).toBe(true);
+      expect(within(menu).getByText("Wiki pages could not be loaded")).toBeDefined();
+    });
+
+    // Pressing Enter MUST NOT pick any stale cached Wiki page into pageRefs!
+    await app.user.keyboard("{Enter}");
+    expect(screen.queryByRole("list", { name: "Referenced Wiki pages" }) === null).toBe(true);
   });
 });

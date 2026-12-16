@@ -8,6 +8,7 @@ import type {
   Issue,
   IssueCommentInput,
   IssuePageRef,
+  ProjectMember,
   ProjectVisibility,
   WikiPageSummary,
 } from "@vanr/contract";
@@ -85,6 +86,7 @@ export function TaskCommentComposer({
   workspaceId,
   issue,
   projectVisibility,
+  privateProjectMembers,
   actors,
   canComment,
   scopeBusy,
@@ -92,6 +94,7 @@ export function TaskCommentComposer({
   workspaceId: string;
   issue: Issue;
   projectVisibility: ProjectVisibility | null;
+  privateProjectMembers?: readonly ProjectMember[] | null;
   actors: Actors;
   canComment: boolean;
   scopeBusy: boolean;
@@ -218,7 +221,10 @@ export function TaskCommentComposer({
 
   const isPrivateProject = projectVisibility === "private" && issue.projectId != null;
 
-  // Query workspace members and (for private projects) project members on demand while @ menu is open.
+  // Query workspace members and (for private projects where the parent does not already observe
+  // `listProjectMembers`) project members on demand while @ menu is open. Reusing the parent's
+  // `privateProjectMembers` avoids mounting a second observer on the same query key for non-admin
+  // editors, which would otherwise trigger a refetch -> `canComment` drop -> unmount loop.
   const membersQuery = useApiQuery(
     "listMembers",
     { workspaceId },
@@ -227,7 +233,10 @@ export function TaskCommentComposer({
   const privateMembersQuery = useApiQuery(
     "listProjectMembers",
     { workspaceId, projectId: issue.projectId ?? "" },
-    { enabled: canComment && trigger?.kind === "at" && isPrivateProject },
+    {
+      enabled:
+        canComment && trigger?.kind === "at" && isPrivateProject && privateProjectMembers === undefined,
+    },
   );
 
   // Query readable Wiki pages only when the @ or [[ autocomplete is open.
@@ -237,23 +246,24 @@ export function TaskCommentComposer({
     { enabled: canComment && trigger !== null },
   );
 
+  const resolvedPrivateMembers =
+    privateProjectMembers !== undefined
+      ? privateProjectMembers
+      : privateMembersQuery.isError
+        ? null
+        : (privateMembersQuery.data ?? null);
+
   const mentionablePeople = useMemo(() => {
     if (!isPrivateProject) return actors.people;
-    if (privateMembersQuery.isError || privateMembersQuery.data === undefined) return [];
-    const projectUserIds = new Set(privateMembersQuery.data.map((member) => member.userId));
+    if (resolvedPrivateMembers === null) return [];
+    const projectUserIds = new Set(resolvedPrivateMembers.map((member) => member.userId));
     const adminUserIds = new Set(
       (membersQuery.data ?? [])
         .filter((member) => member.role === "admin" || member.role === "owner")
         .map((member) => member.userId),
     );
     return actors.people.filter((person) => projectUserIds.has(person.id) || adminUserIds.has(person.id));
-  }, [
-    actors.people,
-    isPrivateProject,
-    membersQuery.data,
-    privateMembersQuery.data,
-    privateMembersQuery.isError,
-  ]);
+  }, [actors.people, isPrivateProject, membersQuery.data, resolvedPrivateMembers]);
 
   const { peopleMatches, pageMatches, options } = useMemo(() => {
     if (trigger === null) {
@@ -276,18 +286,21 @@ export function TaskCommentComposer({
             .slice(0, 8)
         : [];
 
+    // S6: an error on `listWikiPages` hides cached Wiki suggestions and blocks keyboard selection.
     const selectedPageIds = new Set(pageRefs.map((ref) => ref.pageId));
-    const matchedPages = (wikiPagesQuery.data ?? [])
-      .filter((page): page is IndexedWikiPage => typeof page.id === "string" && page.id !== "")
-      .filter((page) => !selectedPageIds.has(page.id))
-      .filter(
-        (page) =>
-          needle === "" ||
-          page.title.toLowerCase().includes(needle) ||
-          page.slug.toLowerCase().includes(needle) ||
-          page.folder.toLowerCase().includes(needle),
-      )
-      .slice(0, 8);
+    const matchedPages = wikiPagesQuery.isError
+      ? []
+      : (wikiPagesQuery.data ?? [])
+          .filter((page): page is IndexedWikiPage => typeof page.id === "string" && page.id !== "")
+          .filter((page) => !selectedPageIds.has(page.id))
+          .filter(
+            (page) =>
+              needle === "" ||
+              page.title.toLowerCase().includes(needle) ||
+              page.slug.toLowerCase().includes(needle) ||
+              page.folder.toLowerCase().includes(needle),
+          )
+          .slice(0, 8);
 
     const combined: SuggestionOption[] = [
       ...matchedPeople.map((person) => ({
@@ -299,7 +312,7 @@ export function TaskCommentComposer({
       ...matchedPages.map((page) => ({ kind: "page" as const, page })),
     ];
     return { peopleMatches: matchedPeople, pageMatches: matchedPages, options: combined };
-  }, [mentionablePeople, pageRefs, trigger, wikiPagesQuery.data]);
+  }, [mentionablePeople, pageRefs, trigger, wikiPagesQuery.data, wikiPagesQuery.isError]);
 
   const [trackedTrigger, setTrackedTrigger] = useState(triggerKey);
   if (trackedTrigger !== triggerKey) {
@@ -476,7 +489,13 @@ export function TaskCommentComposer({
       {menuOpen && (
         <div className="work-composer__menu" role="listbox" aria-label={t("composer.suggestions")}>
           {options.length === 0 ? (
-            <p className="work-tags__quiet">{t("composer.noMatches")}</p>
+            wikiPagesQuery.isError ? (
+              <p className="work-error" role="alert">
+                {t("links.wikiFailed")}
+              </p>
+            ) : (
+              <p className="work-tags__quiet">{t("composer.noMatches")}</p>
+            )
           ) : (
             <>
               {peopleMatches.length > 0 && (
@@ -536,6 +555,11 @@ export function TaskCommentComposer({
                     );
                   })}
                 </div>
+              )}
+              {wikiPagesQuery.isError && (
+                <p className="work-error" role="alert">
+                  {t("links.wikiFailed")}
+                </p>
               )}
             </>
           )}

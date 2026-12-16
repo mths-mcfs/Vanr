@@ -643,6 +643,33 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 409, code: "issue.scope_changed" });
 
+    // S2 (Round 2): upload started on unscoped task -> part uploaded -> task moved to prj_board -> /complete rejects 409 with zero file created
+    const unscopedTask = await api.createIssue({
+      workspaceId,
+      body: { title: "Unscoped drift" },
+    });
+    const driftSess = await api.createFileUpload({
+      workspaceId,
+      body: { fileName: "drift.txt", size: 5, issueId: unscopedTask.id },
+    });
+    await api.replaceFileUpload({
+      workspaceId,
+      uploadId: driftSess.id,
+      query: { offset: 0 },
+      body: new Blob(["12345"]),
+    });
+    await api.updateIssue({
+      workspaceId,
+      issueId: unscopedTask.id,
+      body: { projectId: "prj_board" },
+    });
+    const filesCountBefore = server.state.files.length;
+    expect(
+      await api.completeFileUpload({ workspaceId, uploadId: driftSess.id }).catch((e) => e),
+    ).toMatchObject({ status: 409, code: "issue.scope_changed" });
+    expect(server.state.files.length).toBe(filesCountBefore);
+    expect(server.state.files.some((f) => f.title === "drift.txt")).toBe(false);
+
     // Links CRUD + URL validation + dedupe
     const badUrl = await api
       .createIssueLink({

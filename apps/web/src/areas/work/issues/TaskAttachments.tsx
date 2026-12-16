@@ -54,6 +54,7 @@ export function useVisibleFiles(
   options: { known?: ReadonlyMap<string, HydratedAttachment> } = {},
 ) {
   const client = useVanrClient();
+  const queryClient = useQueryClient();
   const known = options.known;
   const uniqueIds = useMemo(() => [...new Set(fileIds)], [fileIds]);
   const filesQuery = useApiQuery("listFiles", { workspaceId }, { enabled: uniqueIds.length > 0 });
@@ -69,12 +70,16 @@ export function useVisibleFiles(
     return uniqueIds.filter((id) => !known?.has(id) && !listedById.has(id));
   }, [filesQuery.isError, filesQuery.isPending, known, listedById, uniqueIds]);
 
+  // S5: probe older/unlisted IDs on a dedicated summary key so truncated `{ id, title, kind }` or
+  // 403/404 `null` never overwrites the SDK's `getFile` cache entry expected by Drive's Preview; on
+  // 200 we seed the full `FileDetail` onto `getFile` so opening Preview works even during refetch.
   const probeQueries = useQueries({
     queries: missingIds.map((fileId) => ({
-      queryKey: queryKey(client, "getFile", { workspaceId, fileId }),
+      queryKey: ["vanr-attachment-summary", ...queryKey(client, "getFile", { workspaceId, fileId })],
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
         try {
           const detail = await client.api.getFile({ workspaceId, fileId }, { signal });
+          queryClient.setQueryData(queryKey(client, "getFile", { workspaceId, fileId }), detail);
           return { id: detail.id, title: detail.title, kind: detail.kind } satisfies HydratedAttachment;
         } catch (error) {
           if (isApiError(error) && (error.status === 403 || error.status === 404)) {
@@ -132,6 +137,12 @@ function targetMatchesScope(
   );
 }
 
+type PendingLink = {
+  file: HydratedAttachment;
+  origin: { issueId: string; projectId: string | null; channelId: string | null };
+  failedError: unknown | null;
+};
+
 export function TaskAttachments({
   workspaceId,
   issue,
@@ -159,8 +170,10 @@ export function TaskAttachments({
   const [actionError, setActionError] = useState<unknown>(null);
   const [scopeNotice, setScopeNotice] = useState<string | null>(null);
   const [uploadedMap, setUploadedMap] = useState<ReadonlyMap<string, HydratedAttachment>>(() => new Map());
+  const [pendingLinks, setPendingLinks] = useState<PendingLink[]>([]);
 
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const flushingLinkIdsRef = useRef(new Set<string>());
   const mountedRef = useRef(true);
   const taskProjectId = issue.projectId ?? null;
   const taskChannelId = issue.channelId;
@@ -229,6 +242,9 @@ export function TaskAttachments({
     [onPatchFiles, outcome],
   );
 
+  // S2/S3: keep completed uploads in `pendingLinks` so a background `getIssueBySeq` refetch
+  // (`scopeBusy`) or brief permission revalidation never silently drops a finished Drive file; the
+  // effect below applies `addFileIds` once scope and permissions settle, or reports drift/failure.
   const onUploadDone = useCallback(
     (detail: FileDetail, item: UploadItem) => {
       void queryClient.invalidateQueries({
@@ -239,18 +255,105 @@ export function TaskAttachments({
         if (mountedRef.current) setScopeNotice(t("attachments.scopeChanged"));
         return;
       }
-      if (!live.canEdit || live.scopeBusy) return;
-      setUploadedMap((current) =>
-        new Map(current).set(detail.id, { id: detail.id, title: detail.title, kind: detail.kind }),
-      );
-      enqueueFileDelta(
-        { issueId: live.issueId, projectId: live.projectId, channelId: live.channelId },
-        { addFileIds: [detail.id] },
-        t("attachments.attached", { name: detail.title }),
+      const origin = {
+        issueId: item.target?.issueId ?? live.issueId,
+        projectId: item.target?.projectId ?? null,
+        channelId: item.target?.channelId ?? null,
+      };
+      const summary: HydratedAttachment = { id: detail.id, title: detail.title, kind: detail.kind };
+      setUploadedMap((current) => new Map(current).set(detail.id, summary));
+      setPendingLinks((current) =>
+        current.some((entry) => entry.file.id === detail.id)
+          ? current
+          : [...current, { file: summary, origin, failedError: null }],
       );
     },
-    [client, enqueueFileDelta, queryClient, t, workspaceId],
+    [client, queryClient, t, workspaceId],
   );
+
+  // S2/S3: flush pending post-upload attachments once `scopeBusy` clears and write permission is
+  // confirmed, pruning entries whose scope drifted (with warning) or that are already linked.
+  useEffect(() => {
+    if (pendingLinks.length === 0) return;
+    const attached = new Set(issue.files);
+    let scopeDrifted = false;
+    const kept: PendingLink[] = [];
+    for (const entry of pendingLinks) {
+      if (attached.has(entry.file.id)) continue;
+      const matchesScope =
+        entry.origin.issueId === issue.id &&
+        entry.origin.projectId === taskProjectId &&
+        entry.origin.channelId === taskChannelId;
+      if (!matchesScope) {
+        if (entry.origin.issueId === issue.id) scopeDrifted = true;
+        continue;
+      }
+      kept.push(entry);
+    }
+    if (scopeDrifted) setScopeNotice(t("attachments.scopeChanged"));
+    if (kept.length !== pendingLinks.length) {
+      setPendingLinks(kept);
+      return;
+    }
+    if (scopeBusy || !canEdit) return;
+
+    for (const entry of kept) {
+      if (entry.failedError !== null || flushingLinkIdsRef.current.has(entry.file.id)) continue;
+      flushingLinkIdsRef.current.add(entry.file.id);
+      patchQueueRef.current = patchQueueRef.current.then(async () => {
+        const live = liveRef.current;
+        if (!mountedRef.current) {
+          flushingLinkIdsRef.current.delete(entry.file.id);
+          return;
+        }
+        if (
+          live.issueId !== entry.origin.issueId ||
+          live.projectId !== entry.origin.projectId ||
+          live.channelId !== entry.origin.channelId
+        ) {
+          flushingLinkIdsRef.current.delete(entry.file.id);
+          setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id));
+          if (live.issueId === entry.origin.issueId) {
+            setScopeNotice(t("attachments.scopeChanged"));
+          }
+          return;
+        }
+        if (!live.canEdit || live.scopeBusy) {
+          flushingLinkIdsRef.current.delete(entry.file.id);
+          return;
+        }
+        try {
+          await onPatchFiles({ addFileIds: [entry.file.id] });
+          if (mountedRef.current) {
+            setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id));
+            outcome.done(t("attachments.attached", { name: entry.file.title }));
+          }
+        } catch (error) {
+          if (mountedRef.current) {
+            setActionError(error);
+            setPendingLinks((current) =>
+              current.map((item) =>
+                item.file.id === entry.file.id ? { ...item, failedError: error } : item,
+              ),
+            );
+          }
+        } finally {
+          flushingLinkIdsRef.current.delete(entry.file.id);
+        }
+      });
+    }
+  }, [
+    canEdit,
+    issue.files,
+    issue.id,
+    onPatchFiles,
+    outcome,
+    pendingLinks,
+    scopeBusy,
+    t,
+    taskChannelId,
+    taskProjectId,
+  ]);
 
   const uploads = useUploadQueue(workspaceId, onUploadDone);
 
@@ -282,13 +385,13 @@ export function TaskAttachments({
   }, [issue.id, t, taskChannelId, taskProjectId, uploads.cancel, uploads.items]);
 
   const activeUploads = uploads.items.filter((item) => item.state !== "done");
-  const atLimit = issue.files.length >= TASK_FILES_MAX;
+  const atLimit = issue.files.length + pendingLinks.length >= TASK_FILES_MAX;
 
   const startUpload = (files: readonly File[]) => {
     if (!canEdit || scopeBusy || atLimit || files.length === 0) return;
     setActionError(null);
     setScopeNotice(null);
-    const room = Math.max(0, TASK_FILES_MAX - issue.files.length);
+    const room = Math.max(0, TASK_FILES_MAX - issue.files.length - pendingLinks.length);
     const taken = files.slice(0, room);
     if (taken.length === 0) return;
     uploads.add(taken, {
@@ -492,7 +595,7 @@ export function TaskAttachments({
           )}
         </Group>
 
-        {activeUploads.length > 0 && (
+        {(activeUploads.length > 0 || pendingLinks.length > 0) && (
           <ul className="work-attachments__uploads" aria-label={t("attachments.upload")}>
             {activeUploads.map((item) => {
               const failed = item.state === "failed" || item.state === "tooBig";
@@ -540,6 +643,55 @@ export function TaskAttachments({
                     icon={<X size={14} />}
                     aria-label={t("attachments.cancel", { name: item.file.name })}
                     onClick={() => uploads.cancel(item.id)}
+                  />
+                </li>
+              );
+            })}
+            {pendingLinks.map((entry) => {
+              const failed = entry.failedError !== null;
+              const paused = !failed && !canEdit;
+              const statusText = failed
+                ? describe(entry.failedError)
+                : paused
+                  ? t("attachments.paused")
+                  : t("attachments.uploading");
+              return (
+                <li key={`pending:${entry.file.id}`} className="work-attachments__upload-item">
+                  <span className="work-attachments__upload-name">{entry.file.title}</span>
+                  <span
+                    className={
+                      failed ? "work-attachments__upload-status is-error" : "work-attachments__upload-status"
+                    }
+                    role={failed ? "alert" : "status"}
+                  >
+                    {statusText}
+                  </span>
+                  {failed && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<RotateCw size={14} />}
+                      aria-label={t("attachments.retry", { name: entry.file.title })}
+                      disabled={!canEdit || scopeBusy}
+                      onClick={() => {
+                        if (!canEdit || scopeBusy) return;
+                        setActionError(null);
+                        setPendingLinks((current) =>
+                          current.map((item) =>
+                            item.file.id === entry.file.id ? { ...item, failedError: null } : item,
+                          ),
+                        );
+                      }}
+                    />
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<X size={14} />}
+                    aria-label={t("attachments.cancel", { name: entry.file.title })}
+                    onClick={() =>
+                      setPendingLinks((current) => current.filter((item) => item.file.id !== entry.file.id))
+                    }
                   />
                 </li>
               );

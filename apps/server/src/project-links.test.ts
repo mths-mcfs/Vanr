@@ -1716,6 +1716,83 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
   );
 
   test(
+    "S2 (Round 2): persists issueId on upload_sessions and rejects /complete with 409 issue.scope_changed (zero Drive file) if task moves to private project mid-upload",
+    async () => {
+      // Unscoped task (no projectId, no channelId)
+      const task = await readJson<Issue>(
+        await api(ana, "/issues", jsonInit("POST", { title: "Mid-upload scope drift" })),
+      );
+      expect(task.projectId ?? null).toBeNull();
+      expect(task.channelId).toBeNull();
+
+      // Start resumable upload bound to task.id while task is unscoped, then upload bytes
+      const startRes = await api(
+        ana,
+        "/files/uploads",
+        jsonInit("POST", {
+          fileName: "mid-upload-secret.txt",
+          size: 7,
+          contentType: "text/plain",
+          issueId: task.id,
+        }),
+      );
+      expect(startRes.status).toBe(200);
+      const session = await readJson<UploadSession>(startRes);
+
+      const [storedStart] = await server.deps.db
+        .select()
+        .from(uploadSessions)
+        .where(eq(uploadSessions.id, session.id));
+      expect(storedStart?.issueId).toBe(task.id);
+
+      const partRes = await api(ana, `/files/uploads/${session.id}?offset=0`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: "payload",
+      });
+      expect(partRes.status).toBe(200);
+
+      // Move task to private project BEFORE /complete
+      expect(
+        (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: privProj.project.id }))).status,
+      ).toBe(200);
+
+      // Completing the stale session MUST reject with 409 issue.scope_changed and create ZERO Drive file
+      const completeRes = await api(ana, `/files/uploads/${session.id}/complete`, jsonInit("POST"));
+      expect(completeRes.status).toBe(409);
+      expect((await readJson<{ error: { code: string } }>(completeRes)).error.code).toBe(
+        "issue.scope_changed",
+      );
+
+      const leakedFiles = await server.deps.db
+        .select()
+        .from(files)
+        .where(and(eq(files.workspaceId, workspaceId), eq(files.title, "mid-upload-secret.txt")));
+      expect(leakedFiles).toHaveLength(0);
+
+      const [storedAfter] = await server.deps.db
+        .select()
+        .from(uploadSessions)
+        .where(eq(uploadSessions.id, session.id));
+      expect(storedAfter?.issueId).toBe(task.id);
+      expect(storedAfter?.resultFileId).toBeNull();
+
+      // Linking an already-existing global Drive file to the moved private task still succeeds
+      const existingGlobal = await readJson<FileDetail>(
+        await uploadMultipart(ana, "existing-global.txt", "global"),
+      );
+      const linkRes = await api(
+        ana,
+        `/issues/${task.id}`,
+        jsonInit("PATCH", { addFileIds: [existingGlobal.id] }),
+      );
+      expect(linkRes.status).toBe(200);
+      expect((await readJson<Issue>(linkRes)).files).toContain(existingGlobal.id);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "S4: rejects attaching cross-project or cross-channel Drive files to tasks while allowing global and same-scope files",
     async () => {
       const pubFile = await readJson<FileDetail>(await uploadMultipart(ana, "s4-pub.txt", "pub"));
