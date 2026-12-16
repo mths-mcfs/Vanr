@@ -386,6 +386,9 @@ export default {
 
   "side.label": "Sobre esta página",
   "side.outline": "Nesta página",
+  "toc.label": "Índice da página",
+  "toc.collapse": "Recolher índice",
+  "toc.expand": "Mostrar índice",
   "side.backlinks": { one: "{count} página liga aqui", other: "{count} páginas ligam aqui" },
   "side.noBacklinks": "Nenhuma página liga aqui ainda.",
   "side.mentions": { one: "Citada em {count} página", other: "Citada em {count} páginas" },

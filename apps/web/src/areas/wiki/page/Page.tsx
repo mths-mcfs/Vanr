@@ -49,6 +49,7 @@ import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from ".
 import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { href } from "../../../routes.ts";
+import type { CommentHighlights } from "../editor/comments-plugin.ts";
 import { Editor, type EditorHandle, type EditorSource, type Picked } from "../editor/Editor.tsx";
 import type { ResolvedLink } from "../editor/plugins.ts";
 import type { ProvenanceOverlay } from "../editor/provenance.ts";
@@ -87,6 +88,13 @@ import {
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
 import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
+import {
+  extractTocHeadingsFromMarkdown,
+  PageToc,
+  sameTocHeadings,
+  TOC_MIN_HEADINGS,
+  type TocHeading,
+} from "./PageToc.tsx";
 import { PageVersionChangedError, PromotionView } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { Watchers } from "./Watchers.tsx";
@@ -170,6 +178,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   // "not found" meanwhile is expected, not a loss.
   const [moving, setMoving] = useState(false);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
+  const [selectedCommentId, setSelectedCommentId] = useState<string | null>(null);
+  const [commentFocusSeq, setCommentFocusSeq] = useState(0);
+  const [liveHeadings, setLiveHeadings] = useState<TocHeading[] | null>(null);
+  const [editorReadyCount, setEditorReadyCount] = useState(0);
   const [showProvenance, setShowProvenance] = useState(false);
   const [syncedDirty, setSyncedDirty] = useState(false);
   const [liveEditorReady, setLiveEditorReady] = useState(false);
@@ -211,12 +223,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const openOfficialVersion = useCallback((version: number) => openAbout("history", version), [openAbout]);
   const setMode = (mode: Address["mode"]) => goTo({ mode });
   const sheet = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const actionsButtonRef = useRef<HTMLButtonElement>(null);
   const panelOpenerRef = useRef<HTMLElement | null>(null);
   const menuOpenedPanelRef = useRef(false);
   const [panelFocusRequest, setPanelFocusRequest] = useState(0);
   const [overlayPanel, setOverlayPanel] = useState(false);
+  const [narrowForToc, setNarrowForToc] = useState(false);
   const openAboutFrom = useCallback(
     (nextView: AboutView, opener: HTMLElement | null) => {
       if (opener !== null) panelOpenerRef.current = opener;
@@ -293,25 +307,33 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     if (!hasPage) return;
     const el = pageRef.current;
     if (el === null) return;
-    const thresholdPx = () => {
-      const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize);
-      return (Number.isFinite(rootPx) && rootPx > 0 ? rootPx : 16) * 40;
-    };
+    const media = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 1199px)") : null;
     const update = (width: number) => {
+      const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const rem = Number.isFinite(rootPx) && rootPx > 0 ? rootPx : 16;
       if (width > 0) {
-        setOverlayPanel(width < thresholdPx());
+        setOverlayPanel(width < rem * 40);
+        setNarrowForToc(width < rem * 60 || media?.matches === true);
       } else if (typeof window.matchMedia === "function") {
         setOverlayPanel(window.matchMedia("(max-width: 39.999rem)").matches);
+        setNarrowForToc(media?.matches === true);
       }
     };
+    const onMediaChange = () => update(el.clientWidth);
     update(el.clientWidth);
-    if (typeof ResizeObserver === "undefined") return;
+    media?.addEventListener?.("change", onMediaChange);
+    if (typeof ResizeObserver === "undefined") {
+      return () => media?.removeEventListener?.("change", onMediaChange);
+    }
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? el.clientWidth;
       update(width);
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      media?.removeEventListener?.("change", onMediaChange);
+    };
   }, [hasPage]);
 
   const onEvent = useCallback(
@@ -355,6 +377,59 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
   );
   const proposed = useProposed(review, p?.body ?? "");
+  const reviewComments = review.notes.data?.comments;
+  const publishedBody = p?.body ?? "";
+  const activeCommentInView = about === "notes" ? selectedCommentId : null;
+  const commentHighlights = useMemo<CommentHighlights>(
+    () => ({
+      body: publishedBody,
+      comments: reviewComments ?? [],
+      activeId: activeCommentInView,
+    }),
+    [activeCommentInView, publishedBody, reviewComments],
+  );
+  const fallbackHeadings = useMemo(() => extractTocHeadingsFromMarkdown(publishedBody), [publishedBody]);
+  const fallbackHeadingsRef = useRef(fallbackHeadings);
+  fallbackHeadingsRef.current = fallbackHeadings;
+  const tocHeadings = liveHeadings ?? fallbackHeadings;
+  const handleHeadingsChange = useCallback((next: TocHeading[]) => {
+    setLiveHeadings((current) => {
+      if (current === null && sameTocHeadings(fallbackHeadingsRef.current, next)) return null;
+      if (current !== null && sameTocHeadings(current, next)) return current;
+      return next;
+    });
+  }, []);
+  const handleSelectInlineComment = useCallback(
+    (annotationId: string) => {
+      setSelectedCommentId(annotationId);
+      setCommentFocusSeq((n) => n + 1);
+      if (addressNow.current.about !== "notes") openAbout("notes");
+    },
+    [openAbout],
+  );
+  const overlayPanelRef = useRef(overlayPanel);
+  overlayPanelRef.current = overlayPanel;
+  const pendingScrollCommentRef = useRef<string | null>(null);
+  const handleSelectPanelComment = useCallback(
+    (commentId: string) => {
+      setSelectedCommentId(commentId);
+      if (overlayPanelRef.current) {
+        pendingScrollCommentRef.current = commentId;
+        openAbout(undefined);
+        return;
+      }
+      editor.current?.scrollToComment(commentId);
+    },
+    [openAbout],
+  );
+  useEffect(() => {
+    if (about !== "notes") setSelectedCommentId(null);
+    if (about === undefined && pendingScrollCommentRef.current !== null) {
+      const targetId = pendingScrollCommentRef.current;
+      pendingScrollCommentRef.current = null;
+      editor.current?.scrollToComment(targetId);
+    }
+  }, [about]);
   const provenanceQuery = useApiQuery(
     "getWikiPageProvenance",
     { workspaceId, pageId: slug },
@@ -540,6 +615,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   );
   const onEditorReady = useCallback(
     (readyKind: EditorSource["kind"]) => {
+      setEditorReadyCount((n) => n + 1);
       seekAnchor(readyKind);
       if (readyKind === "live") {
         liveEditorReadyRef.current = true;
@@ -564,6 +640,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   useEffect(() => {
     liveEditorReadyRef.current = false;
     setLiveEditorReady(false);
+    setLiveHeadings(null);
   }, [source]);
   // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
   // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
@@ -912,6 +989,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       : about === "promotion" && !governs
         ? "page"
         : about;
+  const showToc = view === undefined && !narrowForToc && tocHeadings.length >= TOC_MIN_HEADINGS;
   const governance = (
     <GovernanceBar
       workspaceId={workspaceId}
@@ -953,7 +1031,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         view === undefined ? undefined : view === "history" || view === "promotion" ? "wide" : "narrow"
       }
     >
-      <div className="wiki-page__main" inert={view !== undefined && overlayPanel}>
+      <div ref={mainRef} className="wiki-page__main" inert={view !== undefined && overlayPanel}>
         <header className="wiki-page__bar">
           <PageBreadcrumbs workspaceId={workspaceId} page={p} pages={pages} />
           <ul className="wiki-page__presence" aria-label={t("live.presence")}>
@@ -1178,198 +1256,214 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
           busy={busy.has("meta")}
           onCover={(cover) => writeMeta({ cover })}
         />
-        <Screen width={wide ? "wide" : "narrow"} className="wiki-page__column">
-          <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
-            {failure !== null && (
-              <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
-                {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
-              </Callout>
-            )}
-            {conflict !== null && (
-              <Callout
-                tone="warning"
-                role="alert"
-                title={t("draft.conflictTitle")}
-                actions={
-                  <>
-                    <Button
-                      size="sm"
-                      variant="quiet"
-                      onClick={(event) => openAboutFrom("history", event.currentTarget)}
-                    >
-                      {t("draft.seeHistory")}
-                    </Button>
-                    {canWrite && live.status === "synced" && (
+        <div className="wiki-page__body" data-toc={showToc || undefined}>
+          <Screen width={wide ? "wide" : "narrow"} className="wiki-page__column">
+            <article ref={sheet} className="wiki-doc" data-editing={editable || undefined}>
+              {failure !== null && (
+                <Callout tone="danger" role="alert" title={t("page.actionFailed")}>
+                  {failure instanceof Error && !isApiError(failure) ? failure.message : describe(failure)}
+                </Callout>
+              )}
+              {conflict !== null && (
+                <Callout
+                  tone="warning"
+                  role="alert"
+                  title={t("draft.conflictTitle")}
+                  actions={
+                    <>
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        onClick={(event) => openAboutFrom("history", event.currentTarget)}
+                      >
+                        {t("draft.seeHistory")}
+                      </Button>
+                      {canWrite && live.status === "synced" && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="quiet"
+                            loading={busy.has("discard")}
+                            onClick={() => void discard()}
+                          >
+                            {t("draft.discardMine")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={busy.has("publish")}
+                            onClick={() => void publish(true)}
+                          >
+                            {t("draft.publishOver", { version: conflict })}
+                          </Button>
+                        </>
+                      )}
+                    </>
+                  }
+                >
+                  {t("draft.conflictBody", { version: conflict })}
+                </Callout>
+              )}
+              {live.status === "outdated" && (
+                <Callout
+                  tone="warning"
+                  role="alert"
+                  title={t("draft.outdatedTitle")}
+                  actions={
+                    outdatedWithUnsynced ? (
                       <>
-                        <Button
-                          size="sm"
-                          variant="quiet"
-                          loading={busy.has("discard")}
-                          onClick={() => void discard()}
-                        >
-                          {t("draft.discardMine")}
+                        <Button size="sm" variant="primary" onClick={() => void copyLocalDraft()}>
+                          {t("draft.copyLocal")}
                         </Button>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          loading={busy.has("publish")}
-                          onClick={() => void publish(true)}
-                        >
-                          {t("draft.publishOver", { version: conflict })}
+                        <Button size="sm" variant="quiet" onClick={() => window.location.reload()}>
+                          {t("draft.reload")}
                         </Button>
                       </>
-                    )}
-                  </>
-                }
-              >
-                {t("draft.conflictBody", { version: conflict })}
-              </Callout>
-            )}
-            {live.status === "outdated" && (
-              <Callout
-                tone="warning"
-                role="alert"
-                title={t("draft.outdatedTitle")}
-                actions={
-                  outdatedWithUnsynced ? (
-                    <>
-                      <Button size="sm" variant="primary" onClick={() => void copyLocalDraft()}>
-                        {t("draft.copyLocal")}
-                      </Button>
-                      <Button size="sm" variant="quiet" onClick={() => window.location.reload()}>
+                    ) : (
+                      <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
                         {t("draft.reload")}
                       </Button>
+                    )
+                  }
+                >
+                  {outdatedWithUnsynced ? t("draft.outdatedUnsyncedBody") : t("draft.outdatedBody")}
+                </Callout>
+              )}
+              {live.status === "denied" && (
+                <p className="wiki-doc__note" role="note">
+                  {t("draft.readOnlyBody")}
+                </p>
+              )}
+              {showProvenance && (
+                <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
+                  {provenanceQuery.isPending ? (
+                    <span>{common("state.loading")}</span>
+                  ) : provenanceQuery.isError ? (
+                    <span>{t("provenance.failed")}</span>
+                  ) : provenanceCounts !== null ? (
+                    <>
+                      <span className="wiki-provenance__count wiki-provenance__count--person">
+                        {t("provenance.humanCount", { count: provenanceCounts.human })}
+                      </span>
+                      <span className="wiki-provenance__count wiki-provenance__count--agent">
+                        {t("provenance.agentCount", { count: provenanceCounts.agent })}
+                      </span>
+                      {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
                     </>
-                  ) : (
-                    <Button size="sm" variant="primary" onClick={() => window.location.reload()}>
-                      {t("draft.reload")}
-                    </Button>
-                  )
-                }
-              >
-                {outdatedWithUnsynced ? t("draft.outdatedUnsyncedBody") : t("draft.outdatedBody")}
-              </Callout>
-            )}
-            {live.status === "denied" && (
-              <p className="wiki-doc__note" role="note">
-                {t("draft.readOnlyBody")}
-              </p>
-            )}
-            {showProvenance && (
-              <section className="wiki-provenance__bar" aria-label={t("provenance.region")}>
-                {provenanceQuery.isPending ? (
-                  <span>{common("state.loading")}</span>
-                ) : provenanceQuery.isError ? (
-                  <span>{t("provenance.failed")}</span>
-                ) : provenanceCounts !== null ? (
-                  <>
-                    <span className="wiki-provenance__count wiki-provenance__count--person">
-                      {t("provenance.humanCount", { count: provenanceCounts.human })}
-                    </span>
-                    <span className="wiki-provenance__count wiki-provenance__count--agent">
-                      {t("provenance.agentCount", { count: provenanceCounts.agent })}
-                    </span>
-                    {provenanceData?.hasLiveEdits && <span>{t("provenance.liveNote")}</span>}
-                  </>
-                ) : null}
-              </section>
-            )}
-            <PageHeader
-              workspaceId={workspaceId}
-              page={p}
-              editable={canEditMeta}
-              editing={editing}
-              wide={wide}
-              busy={busy.has("meta")}
-              onIcon={(icon) => writeMeta({ icon })}
-              onCover={(cover) => writeMeta({ cover })}
-              onToggleWide={toggleWide}
-            />
-            {canWrite && editing ? (
-              <>
-                {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
-                <h1 className="vr-visually-hidden">{p.title}</h1>
-                <input
-                  ref={titleRef}
-                  className="wiki-doc__title"
-                  aria-label={t("page.title")}
-                  value={title ?? p.title}
-                  maxLength={TITLE_MAX}
-                  onChange={(event) => setTitle(event.target.value)}
-                  onBlur={() => {
-                    const next = (title ?? p.title).trim();
-                    if (next !== "" && next !== p.title) void rename(next);
-                    else setTitle(null);
-                  }}
-                  onKeyDown={(event) => {
-                    // The Enter that ends an input method's composition only picks the text.
-                    if (event.nativeEvent.isComposing) return;
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      if (editor.current !== null) editor.current.focus();
-                      else event.currentTarget.blur();
-                    } else if (event.key === "Escape") setTitle(null);
-                  }}
-                />
-              </>
-            ) : (
-              <h1 className="wiki-doc__title">{p.title}</h1>
-            )}
-            {source !== null && source.kind === "static" && p.body.trim() === "" ? (
-              <p className="wiki-doc__empty">{t("page.empty")}</p>
-            ) : (
-              source !== null && (
-                <Editor
-                  // A new published text, while the live document is away, is a new read-only document.
-                  key={source.kind}
-                  ref={editor}
-                  source={source}
-                  editable={editable}
-                  label={t("page.editor", { title: p.title })}
-                  pages={pages}
-                  hooks={hooks}
-                  proposed={proposed}
-                  provenance={provenanceOverlay}
-                  renderChange={(change, edited) => (
-                    <ProposedChangeCard
-                      workspaceId={workspaceId}
-                      review={review}
-                      change={change}
-                      edited={edited}
-                      editable={canWrite}
-                    />
-                  )}
-                  onComment={comment}
-                  onReady={onEditorReady}
-                />
-              )
-            )}
-            {canEditMeta && editing && p.body.trim() === "" && !dirty && (
-              <EmptyTemplates
+                  ) : null}
+                </section>
+              )}
+              <PageHeader
+                workspaceId={workspaceId}
                 page={p}
-                pages={pages}
-                busy={busy.has("template")}
-                onApplyStarter={applyStarter}
-                onApplyWorkspace={async (templateId) => {
-                  await run("template", async () => {
-                    const inflight = renameInFlightRef.current;
-                    let parentVersion = Math.max(p.version, ownVersionRef.current);
-                    if (inflight !== null) {
-                      const renamed = await inflight;
-                      if (renamed === "failed") return;
-                      parentVersion = Math.max(parentVersion, renamed);
-                    }
-                    await api.applyWikiTemplate({
-                      workspaceId,
-                      pageId: slug,
-                      body: { templateId, parentVersion },
-                    });
-                  });
-                }}
+                editable={canEditMeta}
+                editing={editing}
+                wide={wide}
+                busy={busy.has("meta")}
+                onIcon={(icon) => writeMeta({ icon })}
+                onCover={(cover) => writeMeta({ cover })}
+                onToggleWide={toggleWide}
               />
-            )}
-          </article>
-        </Screen>
+              {canWrite && editing ? (
+                <>
+                  {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
+                  <h1 className="vr-visually-hidden">{p.title}</h1>
+                  <input
+                    ref={titleRef}
+                    className="wiki-doc__title"
+                    aria-label={t("page.title")}
+                    value={title ?? p.title}
+                    maxLength={TITLE_MAX}
+                    onChange={(event) => setTitle(event.target.value)}
+                    onBlur={() => {
+                      const next = (title ?? p.title).trim();
+                      if (next !== "" && next !== p.title) void rename(next);
+                      else setTitle(null);
+                    }}
+                    onKeyDown={(event) => {
+                      // The Enter that ends an input method's composition only picks the text.
+                      if (event.nativeEvent.isComposing) return;
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        if (editor.current !== null) editor.current.focus();
+                        else event.currentTarget.blur();
+                      } else if (event.key === "Escape") setTitle(null);
+                    }}
+                  />
+                </>
+              ) : (
+                <h1 className="wiki-doc__title">{p.title}</h1>
+              )}
+              {source !== null && source.kind === "static" && p.body.trim() === "" ? (
+                <p className="wiki-doc__empty">{t("page.empty")}</p>
+              ) : (
+                source !== null && (
+                  <Editor
+                    // A new published text, while the live document is away, is a new read-only document.
+                    key={source.kind}
+                    ref={editor}
+                    source={source}
+                    editable={editable}
+                    label={t("page.editor", { title: p.title })}
+                    pages={pages}
+                    hooks={hooks}
+                    proposed={proposed}
+                    commentHighlights={commentHighlights}
+                    provenance={provenanceOverlay}
+                    renderChange={(change, edited) => (
+                      <ProposedChangeCard
+                        workspaceId={workspaceId}
+                        review={review}
+                        change={change}
+                        edited={edited}
+                        editable={canWrite}
+                      />
+                    )}
+                    onComment={comment}
+                    onSelectComment={handleSelectInlineComment}
+                    onHeadingsChange={handleHeadingsChange}
+                    onReady={onEditorReady}
+                  />
+                )
+              )}
+              {canEditMeta && editing && p.body.trim() === "" && !dirty && (
+                <EmptyTemplates
+                  page={p}
+                  pages={pages}
+                  busy={busy.has("template")}
+                  onApplyStarter={applyStarter}
+                  onApplyWorkspace={async (templateId) => {
+                    await run("template", async () => {
+                      const inflight = renameInFlightRef.current;
+                      let parentVersion = Math.max(p.version, ownVersionRef.current);
+                      if (inflight !== null) {
+                        const renamed = await inflight;
+                        if (renamed === "failed") return;
+                        parentVersion = Math.max(parentVersion, renamed);
+                      }
+                      await api.applyWikiTemplate({
+                        workspaceId,
+                        pageId: slug,
+                        body: { templateId, parentVersion },
+                      });
+                    });
+                  }}
+                />
+              )}
+            </article>
+          </Screen>
+          {showToc && (
+            <PageToc
+              headings={tocHeadings}
+              scrollContainerRef={mainRef}
+              contentRef={sheet}
+              readyKey={editorReadyCount}
+              onSelect={(item) => {
+                editor.current?.scrollToTocHeading(item.index);
+              }}
+            />
+          )}
+        </div>
       </div>
       {view !== undefined && (
         <AboutDrawer
@@ -1419,6 +1513,9 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               draft={anchor}
               onDraftDone={() => setAnchor(null)}
               review={review}
+              activeCommentId={selectedCommentId}
+              focusSeq={commentFocusSeq}
+              onSelectComment={handleSelectPanelComment}
             />
           ) : view === "watchers" ? (
             <Watchers workspaceId={workspaceId} page={p} role={role} userId={userId} editable={canWrite} />
