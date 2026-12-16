@@ -396,4 +396,63 @@ describe("the workspace's month budget", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "direct usage_lines inserts enforce the workspace budget and cross-month lines suppress earlier legacy runs",
+    async () => {
+      const { ana, me, workspaceId } = await team(1);
+      const agent = await principalIn(server, workspaceId);
+      const now = server.deps.now();
+      const prevMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 28, 23, 55, 0));
+      const scope = { kind: "workspace" as const, id: workspaceId, limitUsd: 1, period: "month" as const };
+
+      // Legacy run in the prior month with costUsd = 0.6.
+      const prevRunId = `run_prev_${n}`;
+      await server.deps.db.insert(schema.runs).values({
+        id: prevRunId,
+        workspaceId,
+        agentId: agent.id,
+        status: "done",
+        model: "claude-haiku-5-5",
+        costUsd: 0.6,
+        createdAt: prevMonth,
+      });
+      expect(await server.deps.ledger.spent(scope, prevMonth)).toBeCloseTo(0.6, 6);
+
+      // Direct SQL usage_lines insert in the current month for that earlier run suppresses prior-month legacy cost
+      // and counts $0.60 toward the current month's workspace cap.
+      await server.deps.db.insert(schema.usageLines).values({
+        id: `use_direct_cross_${n}`,
+        workspaceId,
+        agentId: agent.id,
+        userId: me.userId,
+        runId: prevRunId,
+        source: "chat",
+        model: "claude-haiku-5-5",
+        costMicros: 600_000,
+        at: now,
+      });
+      expect(await server.deps.ledger.spent(scope, prevMonth)).toBe(0);
+      expect(await server.deps.ledger.spent(scope, now)).toBeCloseTo(0.6, 6);
+      expect((await call(ana, "GET", `${ws(workspaceId)}/overview`)).body.budgetSpentPct).toBeCloseTo(60, 0);
+
+      // Another direct SQL insert of $0.40 exhausts the $1 budget and blocks askSources with 402.
+      await server.deps.db.insert(schema.usageLines).values({
+        id: `use_direct_fill_${n}`,
+        workspaceId,
+        agentId: null,
+        userId: me.userId,
+        runId: null,
+        source: "other",
+        model: "claude-haiku-5-5",
+        costMicros: 400_000,
+        at: now,
+      });
+      expect(
+        (await call(ana, "GET", `${ws(workspaceId)}/overview`)).body.budgetSpentPct,
+      ).toBeGreaterThanOrEqual(100);
+      await expect(askSources(paid, me, "where is the onboarding checklist?")).rejects.toMatchObject(refused);
+    },
+    SERVER_TEST_MS,
+  );
 });

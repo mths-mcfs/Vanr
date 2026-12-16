@@ -21,6 +21,7 @@ import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-ind
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
 import issueDelegates from "./fixtures/catalog-issue-delegates-sessions-fields.json";
+import ledgerCountersAndRunsHasUsageLines from "./fixtures/catalog-ledger-counters-and-runs-has-usage-lines.json";
 import mcpTokenScopes from "./fixtures/catalog-mcp-token-scopes.json";
 import memoryBitemporalAndArchives from "./fixtures/catalog-memory-bitemporal-and-archives.json";
 import messageEffects from "./fixtures/catalog-message-effects.json";
@@ -124,6 +125,7 @@ const additions: MigrationDelta[] = [
   hotPollingPartialIndexes,
   humanProjectManagement,
   wikiNotionMeta,
+  ledgerCountersAndRunsHasUsageLines,
 ];
 
 const sections = [
@@ -1395,6 +1397,133 @@ describe("the migrations", () => {
           )
         ).rows,
       ).toEqual([{ id: "iss_2", column_id: "col_w2" }]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  test("0025 backfills runs.ledgered, usage_lines.counted, and workspace/sector counters (including zero-sum), locks tables, and appends lock-free deltas via triggers", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0025_")) ?? "";
+      expect(target).toStartWith("0025_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
+          ('ag1', 'w1', 'Principal', 'principal', 'm', 'u1', '{}', true);
+        insert into sectors (id, workspace_id, name, slug) values
+          ('sec1', 'w1', 'Sales', 'sales'),
+          ('sec_zero', 'w1', 'Zero', 'zero');
+        insert into runs (id, workspace_id, agent_id, model, cost_usd, created_at) values
+          ('run_legacy', 'w1', 'ag1', 'm', 0.5, '2026-09-15T00:00:00Z'),
+          ('run_cross', 'w1', 'ag1', 'm', 0.75, '2026-09-30T23:55:00Z'),
+          ('run_same', 'w1', 'ag1', 'm', 0.25, '2026-10-05T12:00:00Z');
+        insert into usage_lines (id, workspace_id, agent_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
+          ('ul_cross_1', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 500000, '2026-09-30T23:56:00Z'),
+          ('ul_cross_2', 'w1', 'ag1', 'u1', 'run_cross', 'sec1', 'chat', 'm', 250000, '2026-10-01T00:05:00Z'),
+          ('ul_same', 'w1', 'ag1', 'u1', 'run_same', null, 'chat', 'm', 250000, '2026-10-05T12:00:00Z'),
+          ('ul_emb', 'w1', null, null, null, 'sec1', 'embedding', 'm', 900000, '2026-10-06T00:00:00Z'),
+          ('ul_old_search', 'w1', null, null, null, null, 'search', 'm', 400000, '2026-10-07T00:00:00Z'),
+          ('ul_zero_pos', 'w1', 'ag1', 'u1', null, 'sec_zero', 'chat', 'm', 500000, '2026-11-01T00:00:00Z'),
+          ('ul_zero_neg', 'w1', 'ag1', 'u1', null, 'sec_zero', 'chat', 'm', -500000, '2026-11-02T00:00:00Z');
+        insert into budget_counters (scope, period, workspace_id, spent_micros) values
+          ('workspace:w1', '2026-10', 'w1', 123),
+          ('sector:sec1', '2026-10', 'w1', 456),
+          ('agent:ag1', '2026-10', 'w1', 789);
+      `);
+      await run(target);
+
+      expect((await pg.query("select id, ledgered from runs order by id")).rows).toEqual([
+        { id: "run_cross", ledgered: true },
+        { id: "run_legacy", ledgered: false },
+        { id: "run_same", ledgered: true },
+      ]);
+      // Pre-existing usage_lines are marked counted = true after backfill into budget_counters.
+      expect(
+        (await pg.query<{ n: number }>("select count(*)::int as n from usage_lines where not counted"))
+          .rows[0]?.n,
+      ).toBe(0);
+      expect(
+        (await pg.query("select scope, period, spent_micros from budget_counters order by scope, period"))
+          .rows,
+      ).toEqual([
+        { scope: "agent:ag1", period: "2026-10", spent_micros: 789 },
+        { scope: "sector:sec1", period: "2026-09", spent_micros: 500000 },
+        { scope: "sector:sec1", period: "2026-10", spent_micros: 1150000 },
+        { scope: "sector:sec_zero", period: "2026-11", spent_micros: 0 },
+        { scope: "workspace:w1", period: "2026-09", spent_micros: 500000 },
+        { scope: "workspace:w1", period: "2026-10", spent_micros: 500000 },
+        { scope: "workspace:w1", period: "2026-11", spent_micros: 0 },
+      ]);
+
+      // S5: Deleting the negative line from a zero-sum pre-migration month appends +500000 deltas for both scopes.
+      await pg.exec("delete from usage_lines where id = 'ul_zero_neg'");
+      expect(
+        (
+          await pg.query(
+            `select scope, (coalesce(c.spent_micros, 0) + coalesce(d.delta, 0))::int as total
+             from budget_counters c
+             left join (
+               select scope, period, sum(delta_micros) as delta
+               from usage_counter_deltas group by scope, period
+             ) d using (scope, period)
+             where period = '2026-11'
+             order by scope`,
+          )
+        ).rows,
+      ).toEqual([
+        { scope: "sector:sec_zero", total: 500000 },
+        { scope: "workspace:w1", total: 500000 },
+      ]);
+
+      // S9: Direct insert with counted = true inserts 0 delta rows; omitting counted defaults to false and emits deltas.
+      const deltasBefore = (
+        await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")
+      ).rows[0]?.n;
+      await pg.exec(`
+        insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at, counted) values
+          ('ul_direct_skip', 'w1', 'u1', null, 'sec1', 'chat', 'm', 100000, '2026-10-08T00:00:00Z', true);
+      `);
+      expect(
+        (await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")).rows[0]?.n,
+      ).toBe(deltasBefore);
+
+      // Direct post-0025 insert (counted defaults to false) appends counter deltas; deleting appends negative deltas and enqueues run_id recheck.
+      await pg.exec(`
+        insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
+          ('ul_late', 'w1', 'u1', 'run_same', 'sec1', 'search', 'm', 300000, '2026-10-10T00:00:00Z');
+      `);
+      await pg.exec("delete from usage_lines where id = 'ul_late'");
+      expect((await pg.query("select distinct run_id from usage_run_recheck order by run_id")).rows).toEqual([
+        { run_id: "run_same" },
+      ]);
+
+      // S10: Deleting a workspace cleans up its usage_counter_deltas and budget_counters, while still recording run_id rechecks.
+      await pg.exec("delete from workspaces where id = 'w1'");
+      expect((await pg.query("select 1 from budget_counters")).rows).toHaveLength(0);
+      expect(
+        (await pg.query("select 1 from usage_counter_deltas where workspace_id = 'w1'")).rows,
+      ).toHaveLength(0);
+      expect((await pg.query("select distinct run_id from usage_run_recheck order by run_id")).rows).toEqual([
+        { run_id: "run_cross" },
+        { run_id: "run_same" },
+      ]);
     } finally {
       await pg.close();
     }

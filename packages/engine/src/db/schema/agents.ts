@@ -148,6 +148,8 @@ export const runs = pgTable(
     cachedTokens: integer("cached_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
     costUsd: doublePrecision("cost_usd").notNull().default(0),
+    /** Hint: true once a `usage_lines` row has been recorded for this run (checked against `usage_run_recheck`). */
+    ledgered: boolean("ledgered").notNull().default(false),
     createdAt: createdAt(),
     startedAt: ts("started_at"),
     lastPingAt: ts("last_ping_at"),
