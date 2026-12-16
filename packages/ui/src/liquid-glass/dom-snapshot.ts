@@ -932,12 +932,14 @@ function collectSiblingOverlays(
   curLayer: number,
   curZ: number,
   paintsAfter: boolean,
+  seenCur: boolean,
   clip: { left: number; top: number; right: number; bottom: number },
   styleEntryOf: (el: Element) => CachedStyle,
   rectOf: (el: Element) => DOMRect,
   overlays: Element[],
-) {
-  const visit = (el: Element, entry: CachedStyle, trapped: boolean, aboveCur: boolean) => {
+): boolean {
+  if (paintsAfter && rootSibEntry.display === "contents") return true;
+  const visit = (el: Element, entry: CachedStyle, trapped: boolean, aboveCur: boolean): boolean => {
     const inFG = /flex|grid/.test(entry.display);
     for (const child of Array.from(el.children)) {
       if (child.hasAttribute("data-glass-skip")) continue;
@@ -950,23 +952,22 @@ function collectSiblingOverlays(
       let childAbove = aboveCur || isPinned;
       if (!childAbove && !trapped) {
         const [cl, cz] = layerOf(ce.style, inFG);
-        if (cl > curLayer || (cl === curLayer && cz > curZ)) childAbove = true;
+        if (cl > curLayer || (cl === curLayer && (cz > curZ || (cz === curZ && seenCur)))) {
+          childAbove = true;
+        }
       }
-      if (childAbove && visible && ce.display !== "contents" && overlapsClip(rectOf(child), clip)) {
+      if (childAbove && ce.display === "contents") return true;
+      if (childAbove && visible && overlapsClip(rectOf(child), clip)) {
         overlays.push(child);
       }
-      visit(child, ce, trapped || createsStackingContext(ce, inFG), childAbove);
+      if (visit(child, ce, trapped || createsStackingContext(ce, inFG), childAbove)) return true;
     }
+    return false;
   };
-  if (
-    paintsAfter &&
-    rootSibEntry.visibility !== "hidden" &&
-    rootSibEntry.display !== "contents" &&
-    overlapsClip(rectOf(rootSib), clip)
-  ) {
+  if (paintsAfter && rootSibEntry.visibility !== "hidden" && overlapsClip(rectOf(rootSib), clip)) {
     overlays.push(rootSib);
   }
-  visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid), paintsAfter);
+  return visit(rootSib, rootSibEntry, createsStackingContext(rootSibEntry, parentInFlexOrGrid), paintsAfter);
 }
 
 /**
@@ -1050,7 +1051,7 @@ export function inspectScrollbox(
     // that paints above scrollbox and overlaps clip (without pruning subtrees by ancestor rect).
     for (
       let cur: Element | null = scrollbox;
-      cur && cur !== root && cur.parentElement;
+      opaque && cur && cur !== root && cur.parentElement;
       cur = cur.parentElement
     ) {
       const parent: Element = cur.parentElement;
@@ -1077,18 +1078,24 @@ export function inspectScrollbox(
           isPinned ||
           sibLayer > curLayer ||
           (sibLayer === curLayer && (sibZ > curZ || (sibZ === curZ && seenCur)));
-        collectSiblingOverlays(
-          sib,
-          sibEntry,
-          inFlexOrGrid,
-          curLayer,
-          curZ,
-          paintsAfter,
-          clip,
-          styleEntryOf,
-          rectOf,
-          overlays,
-        );
+        if (
+          collectSiblingOverlays(
+            sib,
+            sibEntry,
+            inFlexOrGrid,
+            curLayer,
+            curZ,
+            paintsAfter,
+            seenCur,
+            clip,
+            styleEntryOf,
+            rectOf,
+            overlays,
+          )
+        ) {
+          opaque = false;
+          break;
+        }
       }
     }
   }

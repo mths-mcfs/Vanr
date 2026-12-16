@@ -1325,6 +1325,70 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
     expect(info.overlays).toContain(laterOverflowingChild);
   });
 
+  test("S4: disables opaque scrollbox riding when a paintsAfter sibling or nested child uses display: contents", () => {
+    const resolve = (css: string) => engineMod.parseAbsoluteRgba(css) ?? [1, 1, 1, 1];
+    const rootEl = document.createElement("div");
+    rootEl.getBoundingClientRect = () => makeRect(0, 0, 500, 400);
+
+    const scrollbox = document.createElement("div");
+    scrollbox.style.position = "relative";
+    scrollbox.style.overflowY = "auto";
+    scrollbox.style.backgroundColor = "rgb(255, 255, 255)";
+    scrollbox.getBoundingClientRect = () => makeRect(0, 0, 400, 300);
+
+    // Direct paintsAfter sibling with display: contents and direct text node.
+    const directContents = document.createElement("span");
+    directContents.style.display = "contents";
+    directContents.style.position = "relative";
+    directContents.textContent = "XX";
+    directContents.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+
+    rootEl.append(scrollbox, directContents);
+    document.body.append(rootEl);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+
+    // Nested display: contents inside a later paintsAfter sibling.
+    directContents.remove();
+    const laterWrapper = document.createElement("div");
+    laterWrapper.style.position = "relative";
+    laterWrapper.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+    const nestedContents = document.createElement("span");
+    nestedContents.style.display = "contents";
+    nestedContents.textContent = "YY";
+    nestedContents.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+    laterWrapper.append(nestedContents);
+    rootEl.append(laterWrapper);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+
+    // Nested positioned display: contents inside a later static (non-stacking) wrapper.
+    laterWrapper.style.position = "static";
+    nestedContents.style.position = "relative";
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+
+    // Earlier sibling with higher-z nested display: contents child.
+    laterWrapper.remove();
+    const earlierWrapper = document.createElement("div");
+    earlierWrapper.getBoundingClientRect = () => makeRect(-10, 0, 10, 300);
+    const earlierElevatedContents = document.createElement("span");
+    earlierElevatedContents.style.display = "contents";
+    earlierElevatedContents.style.position = "relative";
+    earlierElevatedContents.style.zIndex = "5";
+    earlierElevatedContents.textContent = "ZZ";
+    earlierElevatedContents.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+    earlierWrapper.append(earlierElevatedContents);
+    rootEl.insertBefore(earlierWrapper, scrollbox);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(false);
+
+    // Earlier non-elevated display: contents sibling does not disable riding.
+    earlierWrapper.remove();
+    const earlierPlainContents = document.createElement("span");
+    earlierPlainContents.style.display = "contents";
+    earlierPlainContents.textContent = "behind";
+    earlierPlainContents.getBoundingClientRect = () => makeRect(0, 0, 0, 0);
+    rootEl.insertBefore(earlierPlainContents, scrollbox);
+    expect(inspectScrollbox(scrollbox, rootEl, resolve).opaque).toBe(true);
+  });
+
   test("S5: suspends scrollbox riding while CSS transitions run, resumes after end, and removes all listeners on unmount", async () => {
     const state = { scrollTop: 0, hostBaseTop: 120 };
     await act(async () => {
