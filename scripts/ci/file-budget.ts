@@ -121,8 +121,15 @@ if (import.meta.main) {
     process.exit(2);
   }
   // A mistyped root has no files to count: --check would pass and --tighten would empty the allowlist.
-  if (!statSync(values.root, { throwIfNoEntry: false })?.isDirectory()) {
-    console.error(`file budget: --root ${values.root} is not a directory`);
+  const isDir = (path: string) => {
+    try {
+      return statSync(path).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  if (!["apps", "packages"].some((dir) => isDir(join(values.root, dir)))) {
+    console.error(`file budget: --root ${values.root} has no apps/ or packages/ directory`);
     process.exit(2);
   }
   const allowlistPath = values.allowlist ?? join(values.root, ALLOWLIST_PATH);
