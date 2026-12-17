@@ -2,7 +2,7 @@
 // `maxLines` lines, and a legacy file in the allowlist may not grow past its cap.
 // Usage: bun scripts/ci/file-budget.ts [--check | --generate | --tighten] [--root <dir>] [--allowlist <path>]
 //        [--max-lines <n>]
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -118,6 +118,11 @@ if (import.meta.main) {
     console.error(
       "usage: file-budget.ts [--check | --generate | --tighten] [--root <dir>] [--allowlist <path>]",
     );
+    process.exit(2);
+  }
+  // A mistyped root has no files to count: --check would pass and --tighten would empty the allowlist.
+  if (!statSync(values.root, { throwIfNoEntry: false })?.isDirectory()) {
+    console.error(`file budget: --root ${values.root} is not a directory`);
     process.exit(2);
   }
   const allowlistPath = values.allowlist ?? join(values.root, ALLOWLIST_PATH);

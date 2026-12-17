@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -110,6 +110,15 @@ describe("allowlist maintenance", () => {
 test("an allowlist cap that isn't an integer is rejected", () => {
   writeFileSync(join(root, "allowlist.json"), '{"apps/server/src/big.ts": "900"}');
   expect(() => readAllowlist(join(root, "allowlist.json"))).toThrow("must be an integer");
+});
+
+test.each(["--check", "--tighten"])("%s rejects a missing --root and keeps the allowlist", (mode) => {
+  const allowlist = join(root, "allowlist.json");
+  writeFileSync(allowlist, "{}");
+  const script = join(import.meta.dir, "file-budget.ts");
+  const run = Bun.spawnSync(["bun", script, mode, "--root", join(root, "missing"), "--allowlist", allowlist]);
+  expect(run.exitCode).toBe(2);
+  expect(readFileSync(allowlist, "utf8")).toBe("{}");
 });
 
 test("the repository stays within its file budget", () => {
