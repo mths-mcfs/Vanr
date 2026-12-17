@@ -128,7 +128,8 @@ if (import.meta.main) {
       return false;
     }
   };
-  if (!["apps", "packages"].some((dir) => isDir(join(values.root, dir)))) {
+  // join("", "apps") is "apps", so a blank root would otherwise count the current directory.
+  if (!values.root || !["apps", "packages"].some((dir) => isDir(join(values.root, dir)))) {
     console.error(`file budget: --root ${values.root} has no apps/ or packages/ directory`);
     process.exit(2);
   }

@@ -112,15 +112,18 @@ test("an allowlist cap that isn't an integer is rejected", () => {
   expect(() => readAllowlist(join(root, "allowlist.json"))).toThrow("must be an integer");
 });
 
-describe.each(["missing", "empty", "a file"])("a --root that is %s", (kind) => {
+describe.each(["missing", "empty", "a file", "blank"])("a --root that is %s", (kind) => {
   test.each(["--check", "--tighten"])("fails %s and keeps the allowlist", (mode) => {
-    const target = join(root, "target");
+    file("apps/example/src/small.ts", 1);
+    const target = kind === "blank" ? "" : join(root, "target");
     if (kind === "empty") mkdirSync(target);
     if (kind === "a file") writeFileSync(target, "");
     const allowlist = join(root, "allowlist.json");
     writeFileSync(allowlist, '{"apps/server/src/big.ts": 900}');
     const script = join(import.meta.dir, "file-budget.ts");
-    const run = Bun.spawnSync(["bun", script, mode, "--root", target, "--allowlist", allowlist]);
+    const run = Bun.spawnSync(["bun", script, mode, "--root", target, "--allowlist", allowlist], {
+      cwd: root,
+    });
     expect(run.exitCode).toBe(2);
     expect(run.stderr.toString()).toContain("has no apps/ or packages/ directory");
     expect(readFileSync(allowlist, "utf8")).toBe('{"apps/server/src/big.ts": 900}');
