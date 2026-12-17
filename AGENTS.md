@@ -20,14 +20,14 @@ A production TypeScript or TSX module in `apps/` or `packages/` has at most 800 
 
 Every transaction that takes more than one lock takes them in the order its module documents. A new lock on the same tables follows that order:
 
-- `apps/server/src/usage-ledger.ts`: `settle`, `record` and a `reserve` without a sector lock `workspaces FOR KEY SHARE` first, then `budget_counters FOR UPDATE`, both sorted with `compareUtf8`, which matches Postgres `COLLATE "C"`. That is the parent-before-child order of the `DELETE FROM workspaces` cascade. A `reserve` with a sector locks the sector `FOR NO KEY UPDATE` before the counters and never locks `workspaces` after `sectors`.
+- `apps/server/src/usage-ledger.ts`: `settle`, `record` and a `reserve` with no sector take `workspaces FOR KEY SHARE` first and `budget_counters FOR UPDATE` second. Both lock their rows in `compareUtf8` order, which matches Postgres `COLLATE "C"`. This is the parent-before-child order of the `DELETE FROM workspaces` cascade, so deleting a workspace never deadlocks with a ledger write. A `reserve` for a sector locks the sector `FOR NO KEY UPDATE` before the counters and never locks `workspaces` after `sectors`.
 - `apps/server/src/processes/service.ts`: the sector `FOR SHARE`, then the process `FOR UPDATE`, then the run a launch inserts. A publish, a restore and an HTTP launch then read the person's roles again `FOR SHARE` (`stillManages`).
 - `apps/server/src/runtime/compaction.ts`: the referenced `messages FOR SHARE`, then the channel advisory locks in JavaScript `.sort()` order, then `thread_compaction_archives`.
 - `apps/server/src/routes/routines.ts`: `reversible_actions` before `routines`, the order of `applyUndo` in `apps/server/src/control.ts`.
 - `apps/server/src/integrations/usage.ts`: `pg_advisory_xact_lock` on the quota's scope before counting and inserting usage rows.
 - Queue workers (`events/bus.ts`, `integrations/connector-tasks.ts`, `notify-delivery.ts`, `drive-extract.ts`) claim due rows with `FOR UPDATE SKIP LOCKED`, so two instances never take the same row. A claim that outlives its transaction carries a lease that returns the row to the queue after a crash: `available_at` in the event bus, `lease_until` in connector tasks, and `extractClaimedAt` plus 10 minutes in the Drive extraction.
 
-A test of a lock runs against a real Postgres (`VANR_TEST_POSTGRES_URL`) and is listed in the `postgres` job of `ci.yml`. PGlite runs one connection, so it can't show one transaction waiting on another.
+Test a lock against a real Postgres (`VANR_TEST_POSTGRES_URL`) and list the test file in the `postgres` job of `ci.yml`. PGlite runs one connection, so it can't show one transaction waiting on another.
 
 ### Access checks
 
@@ -41,4 +41,4 @@ Routes call that function and don't repeat role checks. A new kind of resource g
 
 ### One source of truth
 
-Roles, permissions (`can`) and API types live in `packages/contract`, and tables live in `packages/engine/src/db/schema`. The server, the engine and the web import a rule, constant or status from the module that defines it. Don't copy one into another layer, where the copies drift apart.
+Roles, permissions (`can`) and API types live in `packages/contract`, and tables live in `packages/engine/src/db/schema`. The server, the engine and the web import a rule, constant or status from the module that defines it. Don't copy one into another layer, because copies drift apart.

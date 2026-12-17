@@ -107,6 +107,11 @@ describe("allowlist maintenance", () => {
   });
 });
 
+test("an allowlist cap that isn't an integer is rejected", () => {
+  writeFileSync(join(root, "allowlist.json"), '{"apps/server/src/big.ts": "900"}');
+  expect(() => readAllowlist(join(root, "allowlist.json"))).toThrow("must be an integer");
+});
+
 test("the repository stays within its file budget", () => {
   const repo = join(import.meta.dir, "../..");
   expect(checkFileBudget(repo, readAllowlist(join(repo, ALLOWLIST_PATH)), MAX_LINES)).toEqual([]);

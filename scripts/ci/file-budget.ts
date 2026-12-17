@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 
 export const MAX_LINES = 800;
 /** Room a legacy file gets over its line count when its cap is written. */
-export const SLACK = 50;
+const SLACK = 50;
 export const ALLOWLIST_PATH = "scripts/ci/file-budget-allowlist.json";
 
 export type Allowlist = Record<string, number>;
@@ -88,13 +88,12 @@ export function tightenAllowlist(rootDir: string, allowlist: Allowlist, maxLines
 }
 
 export function readAllowlist(path: string): Allowlist {
-  const data: unknown = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof data !== "object" || data === null || Array.isArray(data))
-    throw new Error(`${path}: expected an object`);
-  for (const [file, cap] of Object.entries(data)) {
+  const allowlist: Allowlist = JSON.parse(readFileSync(path, "utf8"));
+  for (const [file, cap] of Object.entries(allowlist)) {
+    // A cap that isn't a number would compare false both ways and let its file grow unchecked.
     if (!Number.isInteger(cap)) throw new Error(`${path}: the cap of ${file} must be an integer`);
   }
-  return data as Allowlist;
+  return allowlist;
 }
 
 function writeAllowlist(path: string, allowlist: Allowlist) {
