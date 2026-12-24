@@ -11,7 +11,7 @@ import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { trailEntry } from "../src/control";
-import { closeCloud, cloudCall, cloudUsageOf, reconcileCloudNetwork } from "../src/runners/cloud";
+import { closeCloud, cloudCall, cloudUsageOf, reconcileCloudNetwork, splitByDay } from "../src/runners/cloud";
 import { cloudProviderFor, E2BProvider, type E2BSdk } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
 import * as runtimeTools from "../src/runtime/tools";
@@ -2087,6 +2087,257 @@ describe("the cloud environment, review attacks", () => {
         .from(cloudUsage)
         .where(eq(cloudUsage.agentId, r.lia.id));
       expect(finalUsed?.seconds).toBe(600);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 BLOCKER 2: uncertain setNetwork with failed DB invalidation and refused kill fails closed in both reconcileCloudNetwork and withCloud",
+    async () => {
+      const makeInvalidateFailDb = (times: number) => {
+        const realDb = server.deps.db;
+        let remaining = times;
+        return new Proxy(realDb, {
+          get(target, prop) {
+            if (prop === "update") {
+              return (...args: Parameters<typeof realDb.update>) => {
+                const q = Reflect.apply(target.update, target, args) as {
+                  set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+                };
+                const origSet = q.set.bind(q);
+                q.set = (vals: Record<string, unknown>) => {
+                  const sQ = origSet(vals);
+                  if (
+                    remaining > 0 &&
+                    vals &&
+                    "cloudNetwork" in vals &&
+                    vals.cloudNetwork === null &&
+                    !("cloudSandboxId" in vals)
+                  ) {
+                    sQ.where = async () => {
+                      remaining--;
+                      throw new Error("db invalidate failed");
+                    };
+                  }
+                  return sQ;
+                };
+                return q;
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+      };
+
+      const origSetNet = cloud.setNetwork.bind(cloud);
+
+      // (a) reconcileCloudNetwork: off -> ambiguous open + DB invalidation fails twice (DB keeps "off") + kill returns false.
+      const t1 = await setup();
+      await t1.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await t1.toCloud();
+      await exec(t1, "echo initial-off-r4");
+      const id1 = await machineOf(t1.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t1.workspaceId));
+      const spy1 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous reconcile failure r4");
+      });
+      cloud.refusing.add("kill");
+      try {
+        expect(
+          await reconcileCloudNetwork(
+            { ...server.deps, db: makeInvalidateFailDb(2) },
+            t1.workspaceId,
+            t1.lia.id,
+          ),
+        ).toBe(false);
+        // DB still holds stale `off` even though the sandbox is live in `open`.
+        const [stale1] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, t1.lia.id));
+        expect(stale1?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+        expect(cloud.stateOf(id1)).toBe("running");
+        expect(cloud.vms.get(id1)?.network).toEqual({ mode: "open", domains: [] });
+        // Restoring `off` while kill is still refused must NOT return 200.
+        expect((await t1.settings({ network: "off" })).status).toBe(502);
+        expect(cloud.stateOf(id1)).toBe("running");
+      } finally {
+        spy1.mockRestore();
+        cloud.refusing.delete("kill");
+      }
+      // Once provider recovers, restoring `off` (even after idle expiry) kills the unsafe sandbox.
+      clock += 20 * MIN;
+      await t1.usage();
+      const beforeRestore1 = cloud.log.length;
+      expect((await t1.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.log.slice(beforeRestore1)).toContain(`kill ${id1}`);
+      expect(cloud.stateOf(id1)).toBe("gone");
+      const beforeRe1 = cloud.log.length;
+      await exec(t1, "echo safe-off-r4");
+      const id1Next = await machineOf(t1.lia.id);
+      expect(id1Next).not.toBe(id1);
+      expect(cloud.log.slice(beforeRe1)).not.toContain(`resume ${id1}`);
+      expect(cloud.vms.get(id1Next)?.network).toEqual({ mode: "off", domains: [] });
+
+      // (b) withCloud: off -> ambiguous open + DB invalidation fails twice (DB keeps "off") + kill returns false.
+      const t2 = await setup();
+      await t2.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await t2.toCloud();
+      await exec(t2, "echo initial-off-r4-wc");
+      const id2 = await machineOf(t2.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t2.workspaceId));
+      const spy2 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous withCloud failure r4");
+      });
+      cloud.refusing.add("kill");
+      try {
+        await expect(
+          cloudCall(
+            { ...server.deps, db: makeInvalidateFailDb(2) },
+            {
+              workspaceId: t2.workspaceId,
+              agentId: t2.lia.id,
+              op: "exec",
+              args: { command: "echo blocked" },
+            },
+          ),
+        ).rejects.toThrow("ambiguous withCloud failure r4");
+        const [stale2] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, t2.lia.id));
+        expect(stale2?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+        expect(cloud.stateOf(id2)).toBe("running");
+        expect(cloud.vms.get(id2)?.network).toEqual({ mode: "open", domains: [] });
+        expect((await t2.settings({ network: "off" })).status).toBe(502);
+      } finally {
+        spy2.mockRestore();
+        cloud.refusing.delete("kill");
+      }
+      // After recovery and idle expiry, restoring `off` destroys the unsafe sandbox and never resumes it.
+      clock += 20 * MIN;
+      await t2.usage();
+      const beforeRestore2 = cloud.log.length;
+      expect((await t2.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.log.slice(beforeRestore2)).toContain(`kill ${id2}`);
+      expect(cloud.stateOf(id2)).toBe("gone");
+      const beforeRe2 = cloud.log.length;
+      await exec(t2, "echo safe-off-r4-wc");
+      const id2Next = await machineOf(t2.lia.id);
+      expect(id2Next).not.toBe(id2);
+      expect(cloud.log.slice(beforeRe2)).not.toContain(`resume ${id2}`);
+      expect(cloud.vms.get(id2Next)?.network).toEqual({ mode: "off", domains: [] });
+
+      // (c) withCloud direct admission after idle expiry (no reconcileCloudNetwork call) also kills the stale sandbox.
+      const t3 = await setup();
+      await t3.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await t3.toCloud();
+      await exec(t3, "echo initial-off-r4-direct");
+      const id3 = await machineOf(t3.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t3.workspaceId));
+      const spy3 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous direct failure r4");
+      });
+      cloud.refusing.add("kill");
+      try {
+        await expect(
+          cloudCall(
+            { ...server.deps, db: makeInvalidateFailDb(2) },
+            {
+              workspaceId: t3.workspaceId,
+              agentId: t3.lia.id,
+              op: "exec",
+              args: { command: "echo blocked" },
+            },
+          ),
+        ).rejects.toThrow("ambiguous direct failure r4");
+      } finally {
+        spy3.mockRestore();
+        cloud.refusing.delete("kill");
+      }
+      clock += 20 * MIN;
+      await t3.usage();
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "off" })
+        .where(eq(sandboxPolicies.workspaceId, t3.workspaceId));
+      const beforeRe3 = cloud.log.length;
+      await exec(t3, "echo safe-off-r4-direct");
+      const id3Next = await machineOf(t3.lia.id);
+      expect(id3Next).not.toBe(id3);
+      expect(cloud.log.slice(beforeRe3)).toContain(`kill ${id3}`);
+      expect(cloud.log.slice(beforeRe3)).not.toContain(`resume ${id3}`);
+      expect(cloud.vms.get(id3Next)?.network).toEqual({ mode: "off", domains: [] });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 SHOULD FIX 4: splitByDay uses largest-remainder rounding so crossing UTC midnight sums to exactly 600s",
+    async () => {
+      // Pure helper check on the exact Codex boundary (149.5s + 150.5s = 300.0s -> 150 + 150, never 150 + 151).
+      expect(splitByDay(new Date("2026-10-22T23:57:30.500Z"), new Date("2026-10-23T00:02:30.500Z"))).toEqual([
+        { day: "2026-10-22", seconds: 150 },
+        { day: "2026-10-23", seconds: 150 },
+      ]);
+      // Sub-second ties break toward the earlier UTC day.
+      expect(splitByDay(new Date("2026-10-22T23:59:59.700Z"), new Date("2026-10-23T00:00:00.300Z"))).toEqual([
+        { day: "2026-10-22", seconds: 1 },
+      ]);
+
+      // Full flow: 600s budget, start at 23:52:30.500Z, replace after 300s, close at replacement deadline 00:02:30.500Z.
+      const r = await setup();
+      await r.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
+      await r.toCloud();
+      await call(r.ana, "PUT", `${r.env}/cloud`, { monthlyMinutes: 10 });
+      const t0 = Date.parse("2026-10-22T23:52:30.500Z");
+      clock = t0;
+      await exec(r, "echo day-one");
+      const oldId = await machineOf(r.lia.id);
+
+      clock = t0 + 300_000; // 2026-10-22T23:57:30.500Z
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "off" })
+        .where(eq(sandboxPolicies.workspaceId, r.workspaceId));
+      const origCall = cloud.call.bind(cloud);
+      let midVmPauseAt: number | undefined;
+      const callSpy = spyOn(cloud, "call").mockImplementationOnce(async (sbxId, op, args, opts) => {
+        midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
+        const res = await origCall(sbxId, op, args, opts);
+        clock = midVmPauseAt ?? t0 + 600_000; // 2026-10-23T00:02:30.500Z
+        return res;
+      });
+      try {
+        await exec(r, "echo cross-midnight");
+      } finally {
+        callSpy.mockRestore();
+      }
+      expect(await machineOf(r.lia.id)).not.toBe(oldId);
+      expect(midVmPauseAt).toBe(Date.parse("2026-10-23T00:02:30.500Z"));
+      const rows = await server.deps.db
+        .select()
+        .from(cloudUsage)
+        .where(eq(cloudUsage.agentId, r.lia.id))
+        .orderBy(asc(cloudUsage.day));
+      expect(rows.map((row) => ({ day: row.day, seconds: row.seconds }))).toEqual([
+        { day: "2026-10-22", seconds: 450 },
+        { day: "2026-10-23", seconds: 150 },
+      ]);
+      expect(rows.reduce((sum, row) => sum + row.seconds, 0)).toBe(600);
     },
     SERVER_TEST_MS,
   );

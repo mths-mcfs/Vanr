@@ -354,6 +354,7 @@ export interface E2BSdk {
 interface E2BRunOpts {
   cwd?: string;
   timeoutMs?: number;
+  requestTimeoutMs?: number;
   envs?: Record<string, string>;
   onStdout?: (d: string) => void;
   onStderr?: (d: string) => void;
@@ -616,22 +617,44 @@ export class E2BProvider implements ComputerProvider {
       }
       return false;
     };
-    if (!(await up(`xdpyinfo -display ${DISPLAY}`))) {
-      this.remainingTimeout(deadlineAt);
-      const x = await sbx.commands.run(
-        `Xvfb ${DISPLAY} -ac -screen 0 ${SCREEN.width}x${SCREEN.height}x24 -retro -dpi 96 -nolisten tcp -nolisten unix`,
-        { background: true, timeoutMs: 0 },
+    const startBg = async (cmd: string, envs?: Record<string, string>) => {
+      const leftMs = this.remainingTimeout(deadlineAt);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const runPromise = sbx.commands.run(cmd, {
+        background: true,
+        timeoutMs: 0,
+        requestTimeoutMs: leftMs,
+        ...(envs ? { envs } : {}),
+      });
+      // Prevent unhandledRejection and disconnect late handles if the deadline timer wins.
+      runPromise.then(
+        (late) => {
+          if (timedOut) void late.disconnect().catch(() => {});
+        },
+        () => {},
       );
-      await x.disconnect();
+      const handle = await new Promise<E2BCommandHandle>((resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new ToolInputError("Your cloud environment has no time left."));
+        }, leftMs);
+        runPromise.then(resolve, reject);
+      }).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      await handle.disconnect();
       this.remainingTimeout(deadlineAt);
+    };
+    if (!(await up(`xdpyinfo -display ${DISPLAY}`))) {
+      await startBg(
+        `Xvfb ${DISPLAY} -ac -screen 0 ${SCREEN.width}x${SCREEN.height}x24 -retro -dpi 96 -nolisten tcp -nolisten unix`,
+      );
       if (!(await waitFor(`xdpyinfo -display ${DISPLAY}`, 10)))
         throw new Error("The screen did not start on the cloud computer (Xvfb).");
     }
     if (!(await up("pgrep -x xfce4-session"))) {
-      this.remainingTimeout(deadlineAt);
-      const desk = await sbx.commands.run("startxfce4", { background: true, timeoutMs: 0, envs: SCREEN_ENV });
-      await desk.disconnect();
-      this.remainingTimeout(deadlineAt);
+      await startBg("startxfce4", SCREEN_ENV);
       if (!(await waitFor("pgrep -x xfce4-session && pgrep -x xfwm4", 60)))
         throw new Error("The desktop did not start on the cloud computer (XFCE).");
     }

@@ -80,23 +80,47 @@ async function readCloudLimits(
   };
 }
 
+/** Splits `[from, to]` into UTC day buckets whose integer seconds sum to `round((to - from) / 1000)`. */
+export function splitByDay(from: Date, to: Date): { day: string; seconds: number }[] {
+  const startMs = from.getTime();
+  const endMs = to.getTime();
+  if (endMs <= startMs) return [];
+  const totalSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
+  const slices: { day: string; whole: number; fracMs: number; index: number }[] = [];
+  let at = startMs;
+  let index = 0;
+  let wholeSum = 0;
+  while (at < endMs) {
+    const day = dayOf(new Date(at));
+    const next = Math.min(endMs, Date.parse(`${day}T00:00:00.000Z`) + 24 * 60 * MIN);
+    const ms = next - at;
+    const whole = Math.floor(ms / 1000);
+    slices.push({ day, whole, fracMs: ms % 1000, index });
+    wholeSum += whole;
+    index++;
+    at = next;
+  }
+  const remainder = totalSeconds - wholeSum;
+  if (remainder > 0) {
+    const order = [...slices].sort((a, b) => b.fracMs - a.fracMs || a.index - b.index);
+    for (let i = 0; i < remainder && i < order.length; i++) {
+      const target = order[i];
+      if (target) target.whole += 1;
+    }
+  }
+  return slices.filter((s) => s.whole > 0).map((s) => ({ day: s.day, seconds: s.whole }));
+}
+
 /** Adds `from`..`to` to the days (UTC) it fell on. */
 async function charge(db: Db | Tx, workspaceId: string, agentId: string, from: Date, to: Date) {
-  let at = from.getTime();
-  const end = to.getTime();
-  while (at < end) {
-    const day = dayOf(new Date(at));
-    const next = Math.min(end, Date.parse(`${day}T00:00:00.000Z`) + 24 * 60 * MIN);
-    const seconds = Math.round((next - at) / 1000);
-    if (seconds > 0)
-      await db
-        .insert(cloudUsage)
-        .values({ agentId, workspaceId, day, seconds })
-        .onConflictDoUpdate({
-          target: [cloudUsage.agentId, cloudUsage.day],
-          set: { seconds: sql`${cloudUsage.seconds} + ${seconds}` },
-        });
-    at = next;
+  for (const { day, seconds } of splitByDay(from, to)) {
+    await db
+      .insert(cloudUsage)
+      .values({ agentId, workspaceId, day, seconds })
+      .onConflictDoUpdate({
+        target: [cloudUsage.agentId, cloudUsage.day],
+        set: { seconds: sql`${cloudUsage.seconds} + ${seconds}` },
+      });
   }
 }
 
@@ -105,6 +129,10 @@ const inflight = new Map<string, number>();
 const busy = (agentId: string) => (inflight.get(agentId) ?? 0) > 0;
 /** The furthest pause deadline an op in progress was given, per agent: a later, shorter op doesn't move it closer. */
 const deadlines = new Map<string, number>();
+/** Sandboxes whose last `setNetwork` failed ambiguously before confirmed destruction in DB. */
+const uncertainNetworkSandboxes = new Set<string>();
+const effectiveCloudNetwork = (row: EnvironmentRow): NetworkPolicyFrame | null =>
+  row.cloudSandboxId && uncertainNetworkSandboxes.has(row.cloudSandboxId) ? null : row.cloudNetwork;
 
 /** Confirmed persisted deadline when present; legacy rows (`cloudPauseAt IS NULL`) fall back to `cloudSeenAt + idleMs`. */
 const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) =>
@@ -269,6 +297,7 @@ async function closeNow(
       updatedAt: now,
     })
     .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+  if (how === "kill") uncertainNetworkSandboxes.delete(id);
   onClosed?.(now);
   return true;
 }
@@ -288,56 +317,77 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
       .from(agentEnvironments)
       .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.workspaceId, workspaceId)));
     if (!row?.cloud || !row.cloudSandboxId) return true;
+    const id = row.cloudSandboxId;
+    const uncertain = uncertainNetworkSandboxes.has(id);
+    const storedNetwork = effectiveCloudNetwork(row);
     const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
-    if (sameNetworkPolicy(row.cloudNetwork, network)) return true;
+    if (sameNetworkPolicy(storedNetwork, network)) return true;
+    if (uncertain) {
+      // Previous widening failed ambiguously without confirmed destruction: always kill (even if paused/idle-settled).
+      const killed = await closeNow(deps, row, "kill");
+      if (!killed) {
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudNetwork: null, updatedAt: deps.now() })
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)))
+          .catch((retryDbErr) => {
+            log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
+          });
+        return false;
+      }
+      return true;
+    }
     if (!row.cloudSince) return true;
-    if (isNetworkTightened(row.cloudNetwork, network)) {
+    if (isNetworkTightened(storedNetwork, network)) {
       return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
     }
     if (!deps.cloud) return false;
     try {
-      await deps.cloud.setNetwork(row.cloudSandboxId, network);
+      await deps.cloud.setNetwork(id, network);
       await deps.db
         .update(agentEnvironments)
         .set({ cloudNetwork: network, updatedAt: deps.now() })
-        .where(
-          and(
-            eq(agentEnvironments.agentId, agentId),
-            eq(agentEnvironments.cloudSandboxId, row.cloudSandboxId),
-          ),
-        );
+        .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
       return true;
     } catch (err) {
       log.warn("cloud.reconcile_network_failed", { err, agentId });
-      // Invalidate cloudNetwork even on an ambiguous widening failure so a later switch back cannot reuse it.
+      // Invalidate immediately in memory and DB so a later switch back cannot trust the stale DB policy.
+      uncertainNetworkSandboxes.add(id);
       let cleared = false;
       try {
         await deps.db
           .update(agentEnvironments)
           .set({ cloudNetwork: null, updatedAt: deps.now() })
-          .where(
-            and(
-              eq(agentEnvironments.agentId, agentId),
-              eq(agentEnvironments.cloudSandboxId, row.cloudSandboxId),
-            ),
-          );
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
         cleared = true;
       } catch (dbErr) {
         log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
       }
       if (!cleared) {
+        let killed = false;
         try {
-          await closeNow(deps, row, "kill");
+          killed = await closeNow(deps, row, "kill");
         } catch (killErr) {
           log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
-          await deps.cloud.kill(row.cloudSandboxId).catch((directErr) => {
+          await deps.cloud.kill(id).catch((directErr) => {
             if (!isNotFoundError(directErr))
               log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
           });
         }
+        if (!killed) {
+          await deps.db
+            .update(agentEnvironments)
+            .set({ cloudNetwork: null, updatedAt: deps.now() })
+            .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)))
+            .catch((retryDbErr) => {
+              log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
+            });
+        }
         return false;
       }
-      return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
+      const closed = (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
+      if (closed) uncertainNetworkSandboxes.delete(id);
+      return closed;
     }
   });
 }
@@ -517,8 +567,9 @@ async function withCloud<T>(
         return freshId;
       };
 
+      const storedNetwork = effectiveCloudNetwork(row);
       if (!row.cloudSince) {
-        if (id && isNetworkTightened(row.cloudNetwork, network)) {
+        if (id && isNetworkTightened(storedNetwork, network)) {
           // Never resume processes under a previously more permissive (or unknown) network policy.
           await provider.kill(id).catch((err) => {
             if (!isNotFoundError(err)) throw err;
@@ -533,6 +584,7 @@ async function withCloud<T>(
               updatedAt: now,
             })
             .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+          uncertainNetworkSandboxes.delete(id);
           id = null;
           note =
             "Your cloud environment was made again with the new network policy: the files from before are gone.";
@@ -618,7 +670,7 @@ async function withCloud<T>(
             throw dbErr;
           }
         }
-      } else if (id && isNetworkTightened(row.cloudNetwork, network)) {
+      } else if (id && isNetworkTightened(storedNetwork, network)) {
         // Active sandbox with tighter or unknown policy: close/kill immediately and create a clean one.
         if (!(await closeNow(deps, row, "kill", markClosed))) {
           throw new Error("Could not replace the cloud sandbox after a network policy restriction.");
@@ -647,6 +699,7 @@ async function withCloud<T>(
               .update(agentEnvironments)
               .set({ cloudSandboxId: null, cloudNetwork: null, updatedAt: now })
               .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+            uncertainNetworkSandboxes.delete(id);
             note = "Your cloud environment was made again: the files from before are gone.";
             id = await createFresh(network);
           } else {
@@ -673,7 +726,7 @@ async function withCloud<T>(
       if (!id) throw new Error("cloud sandbox missing");
       // Re-read network policy after create/resume/keepAlive so a concurrent tightening never admits under old rules.
       let latestNetwork = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
-      const baseNetwork = createdUnderNetwork ?? row.cloudNetwork;
+      const baseNetwork = createdUnderNetwork ?? storedNetwork;
       if (isNetworkTightened(baseNetwork, latestNetwork)) {
         const [createdRow] = await deps.db
           .select()
@@ -710,6 +763,7 @@ async function withCloud<T>(
           .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
       } catch (err) {
         // Fail closed even when another op is in flight: never let processes continue under stale rules.
+        uncertainNetworkSandboxes.add(id);
         let invalidated = false;
         try {
           await deps.db
@@ -722,18 +776,23 @@ async function withCloud<T>(
         }
         if (!invalidated) {
           // Never pause when cloudNetwork could not be invalidated: kill so it can never be resumed.
+          let killed = false;
           try {
             const [fresh] = await deps.db
               .select()
               .from(agentEnvironments)
               .where(eq(agentEnvironments.agentId, agentId));
             if (fresh && fresh.cloudSandboxId === id) {
-              await closeNow(deps, fresh, "kill");
+              killed = await closeNow(deps, fresh, "kill");
             } else {
-              await provider.kill(id).catch((directErr) => {
-                if (!isNotFoundError(directErr))
+              killed = await provider.kill(id).then(
+                () => true,
+                (directErr) => {
+                  if (isNotFoundError(directErr)) return true;
                   log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
-              });
+                  return false;
+                },
+              );
             }
           } catch (killErr) {
             log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
@@ -742,14 +801,23 @@ async function withCloud<T>(
                 log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
             });
           }
+          if (!killed) {
+            await deps.db
+              .update(agentEnvironments)
+              .set({ cloudNetwork: null, updatedAt: deps.now() })
+              .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)))
+              .catch((retryDbErr) => {
+                log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
+              });
+          }
         } else {
           const [fresh] = await deps.db
             .select()
             .from(agentEnvironments)
             .where(eq(agentEnvironments.agentId, agentId));
           if (fresh && fresh.cloudSandboxId === id) {
-            const paused = await closeNow(deps, fresh, "pause");
-            if (!paused) await closeNow(deps, fresh, "kill");
+            const closed = (await closeNow(deps, fresh, "pause")) || (await closeNow(deps, fresh, "kill"));
+            if (closed) uncertainNetworkSandboxes.delete(id);
           }
         }
         throw err;
@@ -850,6 +918,7 @@ async function endOp(
           .update(agentEnvironments)
           .set({ cloudSandboxId: null, cloudNetwork: null, updatedAt: new Date(keepAt) })
           .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+        uncertainNetworkSandboxes.delete(id);
       } else {
         // Ambiguous failure: preserve worst-case deadline rather than shrinking below what may have applied.
         const worstCase = new Date(Math.max(row.cloudPauseAt?.getTime() ?? 0, keepAt + idleMs));

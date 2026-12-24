@@ -898,3 +898,82 @@ test("R3 SF5: display init checks deadlineAt and propagates remaining timeoutMs 
   );
   expect(ran.some((r) => r.cmd.startsWith("Xvfb"))).toBe(false);
 });
+
+test("R4 SF5: Xvfb and startxfce4 pass bounded requestTimeoutMs and reject before slow RPC finishes", async () => {
+  for (const stage of ["xvfb", "xfce"] as const) {
+    let fakeNow = 40_000;
+    const bgCalls: { cmd: string; opts: Record<string, unknown> }[] = [];
+    let lateDisconnected = false;
+    const sbx: E2BSandbox = {
+      sandboxId: `sbx_${stage}`,
+      commands: {
+        run: (async (
+          cmd: string,
+          opts: {
+            timeoutMs?: number;
+            requestTimeoutMs?: number;
+            background?: boolean;
+            envs?: Record<string, string>;
+          },
+        ) => {
+          if (opts.background) {
+            bgCalls.push({ cmd, opts: { ...opts } });
+            await Bun.sleep(500);
+            return {
+              disconnect: async () => {
+                lateDisconnected = true;
+              },
+              kill: async () => true,
+              wait: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+            };
+          }
+          if (cmd.includes("xdpyinfo")) {
+            if (stage === "xvfb") {
+              fakeNow += 990; // Leave 10ms remaining.
+              return { exitCode: 0, stdout: "down\n", stderr: "" };
+            }
+            return { exitCode: 0, stdout: "up\n", stderr: "" };
+          }
+          if (cmd.includes("pgrep")) {
+            fakeNow += 990; // Leave 10ms remaining.
+            return { exitCode: 0, stdout: "down\n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }) as E2BSandbox["commands"]["run"],
+      },
+      files: {
+        read: async () => new ReadableStream(),
+        getInfo: async () => ({ size: 0 }),
+        write: async () => {},
+        list: async () => [],
+        exists: async () => false,
+      },
+    };
+    const sdk: E2BSdk = {
+      ALL_TRAFFIC: "0.0.0.0/0",
+      Sandbox: {
+        create: async () => sbx,
+        connect: async () => sbx,
+        setTimeout: async () => {},
+        updateNetwork: async () => {},
+        betaPause: async () => true,
+        kill: async () => true,
+      },
+    };
+    const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop", now: () => fakeNow });
+    const started = performance.now();
+    await expect(
+      p.screen(`sbx_${stage}`, { action: "screenshot" }, { connectTimeoutMs: 1000 }),
+    ).rejects.toThrow("no time left");
+    const elapsedMs = performance.now() - started;
+    expect(elapsedMs).toBeLessThan(250);
+    expect(bgCalls).toHaveLength(1);
+    expect(bgCalls[0]?.cmd).toContain(stage === "xvfb" ? "Xvfb" : "startxfce4");
+    expect(bgCalls[0]?.opts.background).toBe(true);
+    expect(bgCalls[0]?.opts.timeoutMs).toBe(0);
+    expect(bgCalls[0]?.opts.requestTimeoutMs).toBe(10);
+    if (stage === "xfce") expect(bgCalls[0]?.opts.envs).toEqual({ DISPLAY: ":0" });
+    await Bun.sleep(520);
+    expect(lateDisconnected).toBe(true);
+  }
+});
