@@ -236,7 +236,9 @@ export async function pollComposio(
   for (const item of batch) {
     if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
   }
-  const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
+  const nextPendingList = (tail: readonly string[] = []) => [
+    ...new Set([...pendingFailures, ...tail, ...pendingCarry]),
+  ];
   if (batch.length === 0) {
     await saveCursor(
       cursorWithMeta(
@@ -326,7 +328,11 @@ export async function pollComposio(
   }
   const firstFire = steps.findIndex((s) => s.kind === "fire");
   let cursor: ComposioCursor = existing;
-  const applyStepCursor = (step: (typeof steps)[number], isFinalStep: boolean): ComposioCursor => {
+  const applyStepCursor = (
+    step: (typeof steps)[number],
+    isFinalStep: boolean,
+    tailIds: readonly string[] = [],
+  ): ComposioCursor => {
     pendingCarry.delete(step.id);
     pendingFailures.delete(step.id);
     const remainingFailures = pendingFailures.size > 0 || fetchFailed;
@@ -336,19 +342,27 @@ export async function pollComposio(
         hasPendingFailures: remainingFailures,
         hasPendingCarry: pendingCarry.size > 0,
         isFinalStep,
-        pendingIds: nextPendingList(),
+        pendingIds: nextPendingList(tailIds),
       }),
     });
   };
   if (firstFire === -1) {
     for (let i = 0; i < steps.length; i++) {
-      cursor = applyStepCursor(steps[i] as (typeof steps)[number], i === steps.length - 1);
+      cursor = applyStepCursor(
+        steps[i] as (typeof steps)[number],
+        i === steps.length - 1,
+        steps.slice(i + 1).map((s) => s.id),
+      );
     }
     await saveCursor(cursor);
     return 0;
   }
   for (let i = 0; i < firstFire; i++) {
-    cursor = applyStepCursor(steps[i] as (typeof steps)[number], false);
+    cursor = applyStepCursor(
+      steps[i] as (typeof steps)[number],
+      false,
+      steps.slice(i + 1).map((s) => s.id),
+    );
     if (!(await saveCursor(cursor))) return 0;
   }
   const queue = steps
@@ -362,8 +376,9 @@ export async function pollComposio(
         for (let i = firstFire; i < steps.length; i++) {
           const step = steps[i] as (typeof steps)[number];
           const isFinal = i === steps.length - 1;
+          const tailIds = steps.slice(i + 1).map((s) => s.id);
           if (step.kind === "drop") {
-            cursor = applyStepCursor(step, isFinal);
+            cursor = applyStepCursor(step, isFinal, tailIds);
             if (!(await saveCursor(cursor))) return;
             continue;
           }
@@ -390,7 +405,7 @@ export async function pollComposio(
           ) {
             return;
           }
-          cursor = applyStepCursor(step, isFinal);
+          cursor = applyStepCursor(step, isFinal, tailIds);
           if (!(await saveCursor(cursor))) return;
         }
       } finally {

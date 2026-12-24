@@ -35,7 +35,7 @@ import {
   MAX_PENDING_IDS,
   MAX_POLL_ITEMS,
   MAX_POLL_PAGES,
-  MAX_SEEN_AT_WATERMARK,
+  MAX_RECENT_DELIVERED,
   OPERATION_TIMEOUT_MS,
   PAGE_SIZE,
 } from "./mail-composio-wire";
@@ -290,14 +290,13 @@ async function pollGmailFolder(
   const failedIds: string[] = [];
   const seenAtWatermarkSet = new Set(snapshot.seenAtWatermark);
   const recentDeliveredSet = new Set(prevRecentDelivered);
-  const prevPendingSet = new Set(prevPending);
   for (const id of polledIds) {
     try {
       const summary = await readGmailMetadata(deps, account, id, label.id, signal);
       const accept = usedHistory
         ? !ignoredSet.has(summary.id) &&
           !seenAtWatermarkSet.has(summary.id) &&
-          !(recentDeliveredSet.has(summary.id) && !prevPendingSet.has(summary.id))
+          !recentDeliveredSet.has(summary.id)
         : isNewAfterCursor(summary, filterCursor, ignoredSet);
       if (accept) items.push(summary);
     } catch (err) {
@@ -326,12 +325,13 @@ async function pollGmailFolder(
   }
   sortSummaries(items);
   const outRecentDeliveredIds = inFallbackList
-    ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(-MAX_SEEN_AT_WATERMARK)
+    ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(0, MAX_RECENT_DELIVERED)
     : hasRemainingPagination || hasPendingWork
       ? prevRecentDelivered
       : [];
   return {
     ...EMPTY_BATCH_FIELDS,
+    gmailMode: usedHistory ? "history" : "list",
     items,
     failedIds,
     overflowIds,
@@ -518,6 +518,7 @@ async function pollGraphFolder(
   }
   return {
     ...EMPTY_BATCH_FIELDS,
+    gmailMode: null,
     items: items.slice(0, maxItems),
     failedIds,
     overflowIds,

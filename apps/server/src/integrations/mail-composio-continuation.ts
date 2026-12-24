@@ -149,10 +149,18 @@ function planPartialContinuation(
     !hasList &&
     !batchResult.listMaxHistoryId &&
     batchResult.historyId &&
-    batchResult.historyId !== existing?.historyId
+    (batchResult.gmailMode === "list" || batchResult.historyId !== existing?.historyId)
       ? batchResult.historyId
       : null);
   if (deferredTarget) {
+    if (batchResult.gmailMode === "list") {
+      return {
+        ...EMPTY_BATCH_FIELDS,
+        historyId: null,
+        listPendingTargetId: deferredTarget,
+        ...gmailSnap,
+      };
+    }
     return {
       ...EMPTY_BATCH_FIELDS,
       historyId: existing?.historyId ?? null,
@@ -216,7 +224,14 @@ export function planComposioContinuation(
     recentDeliveredIds: batchResult.recentDeliveredIds,
     ...(hasFailures ? { ignoredIds: batchResult.failedIds } : {}),
   };
-  const { items: _i, failedIds: _f, overflowIds: _o, truncated: _t, ...batchMeta } = batchResult;
+  const {
+    items: _i,
+    failedIds: _f,
+    overflowIds: _o,
+    truncated: _t,
+    gmailMode: _gm,
+    ...batchMeta
+  } = batchResult;
   const partialContinuation = planPartialContinuation(existing, batchResult, holdContinuation);
   const continuationMeta: ComposioCursorMeta = hasFailures ? partialContinuation : batchMeta;
   return {

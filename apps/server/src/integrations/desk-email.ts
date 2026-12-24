@@ -1594,7 +1594,9 @@ async function pollOneComposio(
   for (const item of fresh) {
     if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
   }
-  const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
+  const nextPendingList = (tail: readonly string[] = []) => [
+    ...new Set([...pendingFailures, ...tail, ...pendingCarry]),
+  ];
   if (fresh.length === 0) {
     await save(
       cursorWithMeta(
@@ -1615,6 +1617,7 @@ async function pollOneComposio(
   let cursor: ComposioCursor = existing;
   for (let i = 0; i < fresh.length; i++) {
     const item = fresh[i] as (typeof fresh)[number];
+    const tailIds = fresh.slice(i + 1).map((x) => x.id);
     let msg: Awaited<ReturnType<typeof readMessage>>;
     try {
       msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
@@ -1634,7 +1637,7 @@ async function pollOneComposio(
               hasPendingFailures: pendingFailures.size > 0,
               hasPendingCarry: pendingCarry.size > 0,
               isFinalStep: i === fresh.length - 1,
-              pendingIds: nextPendingList(),
+              pendingIds: nextPendingList(tailIds),
             }),
           },
         );
@@ -1680,7 +1683,7 @@ async function pollOneComposio(
           hasPendingFailures: pendingFailures.size > 0,
           hasPendingCarry: pendingCarry.size > 0,
           isFinalStep: i === fresh.length - 1,
-          pendingIds: nextPendingList(),
+          pendingIds: nextPendingList(tailIds),
         }),
       },
     );

@@ -19,6 +19,7 @@ export const MAX_POLL_PAGES = 10;
 export const MAX_POLL_ITEMS = 500;
 export const PAGE_SIZE = 100;
 export const MAX_SEEN_AT_WATERMARK = 500;
+export const MAX_RECENT_DELIVERED = 10_000;
 export const MAX_PENDING_IDS = 500;
 
 export interface ComposioCursor {
@@ -84,6 +85,7 @@ export interface ComposioPollBatch {
   deltaNextLink: string | null;
   deltaPageOffset: number;
   deltaSnapshotWatermarkMs: number | null;
+  gmailMode: "history" | "list" | null;
 }
 
 const optIdList = (v: unknown) =>
@@ -98,6 +100,15 @@ const optSeenList = (v: unknown) =>
   Array.isArray(v)
     ? [...new Set(v.filter((id): id is string => typeof id === "string" && id.length > 0))].slice(
         -MAX_SEEN_AT_WATERMARK,
+      )
+    : [];
+
+// Keep the head (page 1 / newest messages from newest-first fallback enumeration) when capping.
+const optRecentDeliveredList = (v: unknown) =>
+  Array.isArray(v)
+    ? [...new Set(v.filter((id): id is string => typeof id === "string" && id.length > 0))].slice(
+        0,
+        MAX_RECENT_DELIVERED,
       )
     : [];
 
@@ -146,7 +157,7 @@ export function parseComposioCursor(
   const deltaPageOffset = optNonNegInt(raw.deltaPageOffset);
   const snapshotWatermarkMs = optNonNegNum(raw.snapshotWatermarkMs);
   const snapshotSeenAtWatermark = optSeenList(raw.snapshotSeenAtWatermark);
-  const recentDeliveredIds = optSeenList(raw.recentDeliveredIds);
+  const recentDeliveredIds = optRecentDeliveredList(raw.recentDeliveredIds);
   const deltaSnapshotWatermarkMs = optNonNegNum(raw.deltaSnapshotWatermarkMs);
   const optStr = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
   return {
@@ -239,8 +250,8 @@ export function advanceComposioCursor(
       : optSeenList(prev?.snapshotSeenAtWatermark);
   const recentDeliveredIds =
     meta && Object.hasOwn(meta, "recentDeliveredIds")
-      ? optSeenList(meta.recentDeliveredIds)
-      : optSeenList(prev?.recentDeliveredIds);
+      ? optRecentDeliveredList(meta.recentDeliveredIds)
+      : optRecentDeliveredList(prev?.recentDeliveredIds);
   const deltaSnapshotWatermarkMs =
     meta && Object.hasOwn(meta, "deltaSnapshotWatermarkMs")
       ? optNonNegNum(meta.deltaSnapshotWatermarkMs)
