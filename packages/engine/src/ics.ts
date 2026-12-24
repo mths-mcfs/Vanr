@@ -183,7 +183,7 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
   let totalCount: number | undefined;
   const count = parts.get("COUNT");
   if (count !== undefined) {
-    if (!/^\d+$/.test(count)) return null;
+    if (!/^[1-9]\d*$/.test(count)) return null;
     totalCount = Number(count);
     base.count = totalCount;
   }
@@ -218,7 +218,11 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
     return null;
   if (byMonthDay) base.byMonthDay = byMonthDay;
   if (byMonth) base.byMonth = byMonth;
-  if (bySetPos) base.bySetPos = bySetPos;
+  if (bySetPos) {
+    // `recurrence.ts` applies `bySetPos` only at day granularity on monthly/yearly rules.
+    if (byHour || byMinute || freq === "daily" || freq === "weekly") return null;
+    base.bySetPos = bySetPos;
+  }
   if (byHour || byMinute) {
     // `RecurrenceRule.times` only applies to daily and coarser frequencies.
     if (freq === "minutely" || freq === "hourly") return null;
@@ -256,6 +260,10 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
     base.weekdays = days;
     return { rules: [base], secOffsetMs };
   }
+  // Reject positional BYDAY when combined with BYSETPOS (avoid silently overwriting it) or outside monthly
+  // and yearly-with-BYMONTH (`recurrence.ts` restricts yearly without BYMONTH to the anchor month and ignores
+  // `bySetPos` on daily/weekly rules).
+  if (bySetPos || (freq !== "monthly" && !(freq === "yearly" && Boolean(byMonth?.length)))) return null;
   // Single weekday with all items positioned (e.g. "2MO,4MO") fits directly in one RecurrenceRule.
   if (days.length === 1 && unpositioned.size === 0) {
     const wd = days[0] as Weekday;
@@ -264,8 +272,7 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
     return { rules: [base], secOffsetMs };
   }
   // Multiple weekdays with positional items (e.g. "1MO,2TU" or "1MO,-1FR") split into one sub-rule per
-  // weekday/group. Guard yearly without BYMONTH because `recurrence.ts` restricts yearly to the anchor month.
-  if (bySetPos || (freq !== "monthly" && !(freq === "yearly" && byMonth))) return null;
+  // weekday/group.
   const rules: RecurrenceRule[] = [];
   const { count: _c, ...withoutCount } = base;
   for (const wd of days) {
@@ -587,6 +594,8 @@ function fold(line: string): string {
   return parts.join("\r\n ");
 }
 
+const RRULE_RE = /^[A-Za-z]+=[A-Za-z0-9+,-]+(?:;[A-Za-z]+=[A-Za-z0-9+,-]+)*$/;
+
 export function toIcs(input: { name: string; now: Date; events: readonly IcsEvent[] }): string {
   const lines = [
     "BEGIN:VCALENDAR",
@@ -603,12 +612,8 @@ export function toIcs(input: { name: string; now: Date; events: readonly IcsEven
       lines.push(`DTEND;VALUE=DATE:${dateOnly(nextDay(e.allDay.endDate))}`);
     } else lines.push(`DTSTART:${stamp(e.start)}`, `DTEND:${stamp(e.end)}`);
     if (e.rrule) {
-      const rule = e.rrule
-        .trim()
-        .replace(/^RRULE:/i, "")
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: dropping control bytes prevents line injection
-        .replace(/[\u0000-\u001f\u007f]/g, "");
-      if (rule) lines.push(`RRULE:${rule}`);
+      const rule = e.rrule.trim().replace(/^RRULE:/i, "");
+      if (RRULE_RE.test(rule)) lines.push(`RRULE:${rule}`);
     }
     lines.push(`SUMMARY:${icsText(e.title)}`);
     if (e.description) lines.push(`DESCRIPTION:${icsText(e.description)}`);

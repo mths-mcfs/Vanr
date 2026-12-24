@@ -159,9 +159,49 @@ describe("incoming ICS: busy time only", () => {
       "2026-11-02T10:00:00.000Z",
       "2026-11-16T10:00:00.000Z",
     ]);
-    // Yearly without BYMONTH stays unsupported for multi-day positional BYDAY.
-    const yearlyPos = cal("UID:yp\r\nDTSTART:20261102T100000Z\r\nRRULE:FREQ=YEARLY;BYDAY=1MO,2TU");
-    expect(readBusyFromIcs(yearlyPos, wide).skipped).toEqual([{ uid: "yp", reason: "unsupported_rrule" }]);
+    // Yearly without BYMONTH stays unsupported for positional BYDAY (single and multi-day), as do weekly/daily.
+    for (const [uid, rule] of [
+      ["yp", "FREQ=YEARLY;BYDAY=1MO,2TU"],
+      ["ys", "FREQ=YEARLY;BYDAY=1MO"],
+      ["yms", "FREQ=YEARLY;BYDAY=1MO,3MO"],
+      ["ws", "FREQ=WEEKLY;BYDAY=1MO"],
+      ["ds", "FREQ=DAILY;BYDAY=1MO"],
+      ["bsp-pos", "FREQ=MONTHLY;BYDAY=2MO;BYSETPOS=1"],
+    ] as const) {
+      expect(ruleFromRrule(rule, new Date("2026-11-02T10:00:00Z"), "UTC")).toBeNull();
+      const ev = cal(`UID:${uid}\r\nDTSTART:20261102T100000Z\r\nRRULE:${rule}`);
+      expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
+      expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
+    }
+    // Yearly WITH BYMONTH and positional BYDAY is accepted (Nov 2026: 1st Monday = Nov 2).
+    const yearlyWithMonth = "FREQ=YEARLY;BYMONTH=11;BYDAY=1MO";
+    expect(ruleFromRrule(yearlyWithMonth, new Date("2026-11-02T10:00:00Z"), "UTC")).toMatchObject({
+      freq: "yearly",
+      byMonth: [11],
+      weekdays: ["MO"],
+      bySetPos: [1],
+    });
+    expect(
+      iso(
+        busyFromIcs(
+          cal(`UID:ym\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:${yearlyWithMonth}`),
+          wide,
+        ),
+      ).map(([s]) => s),
+    ).toEqual(["2026-11-02T10:00:00.000Z"]);
+    // BYSETPOS combined with BYHOUR/BYMINUTE or daily/weekly is rejected in strict mode and skipped when resilient.
+    for (const [uid, rule] of [
+      ["bsp-h", "FREQ=MONTHLY;BYDAY=MO;BYHOUR=9;BYSETPOS=1"],
+      ["bsp-m", "FREQ=MONTHLY;BYDAY=MO;BYMINUTE=30;BYSETPOS=1"],
+      ["bsp-d", "FREQ=DAILY;BYSETPOS=1"],
+      ["bsp-w", "FREQ=WEEKLY;BYDAY=MO,WE;BYSETPOS=1"],
+      ["cnt-0", "FREQ=DAILY;COUNT=0"],
+    ] as const) {
+      expect(ruleFromRrule(rule, new Date("2026-11-02T10:00:00Z"), "UTC")).toBeNull();
+      const ev = cal(`UID:${uid}\r\nDTSTART:20261102T100000Z\r\nRRULE:${rule}`);
+      expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
+      expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
+    }
     // DTSTART with non-zero seconds preserves the exact second offset and respects UNTIL.
     const secs = cal(
       "UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY;UNTIL=20261104T090029Z",
@@ -419,7 +459,7 @@ describe("outgoing ICS", () => {
     expect(icsText("a\u0007b")).toBe("ab");
   });
 
-  test("serializes optional RRULE cleanly, strips CRLF injection, and round-trips through busyFromIcs", () => {
+  test("serializes optional RRULE cleanly, omits invalid or injected RRULE values, and round-trips through busyFromIcs", () => {
     const out = toIcs({
       name: "Recurring",
       now: new Date("2026-10-22T00:00:00Z"),
@@ -432,6 +472,20 @@ describe("outgoing ICS", () => {
           title: "Standup",
         },
         {
+          uid: "dup_1@vanr",
+          start: new Date("2026-11-03T10:00:00Z"),
+          end: new Date("2026-11-03T11:00:00Z"),
+          rrule: "RRULE:RRULE:FREQ=WEEKLY;COUNT=2",
+          title: "Double prefix",
+        },
+        {
+          uid: "space_1@vanr",
+          start: new Date("2026-11-04T10:00:00Z"),
+          end: new Date("2026-11-04T11:00:00Z"),
+          rrule: "FREQ=WEEKLY; BYDAY=MO",
+          title: "Malformed space",
+        },
+        {
           uid: "plain_1@vanr",
           start: new Date("2026-11-05T15:00:00Z"),
           end: new Date("2026-11-05T16:00:00Z"),
@@ -439,8 +493,8 @@ describe("outgoing ICS", () => {
         },
       ],
     });
-    expect(out).toContain("RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3SUMMARY:Injected\r\n");
-    expect(out).not.toContain("RRULE:RRULE:");
+    expect(out).not.toContain("RRULE:");
+    expect(out).not.toContain("SUMMARY:Injected");
     const clean = toIcs({
       name: "Clean",
       now: new Date("2026-10-22T00:00:00Z"),

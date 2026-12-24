@@ -1184,6 +1184,46 @@ describe("anchored comments", () => {
       expect(revStored?.agentId).toBe(lia);
       expect(revStored?.messageId).toBeNull();
 
+      // 8b. Post-commit workspace membership removal on a public page skips sending the DM message.
+      let removeMemberAfterTx = true;
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origDb.transaction>) => {
+              const out = await target.transaction(...args);
+              if (removeMemberAfterTx) {
+                removeMemberAfterTx = false;
+                await origDb
+                  .delete(schema.members)
+                  .where(
+                    and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)),
+                  );
+              }
+              return out;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      let removedMemberCommentId = "";
+      try {
+        const removedComment = await beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+          body: "Should not dispatch after leaving workspace.",
+          agentId: lia,
+        });
+        removedMemberCommentId = removedComment.id;
+      } finally {
+        server.deps.db = origDb;
+      }
+      expect(routed.length).toBe(2);
+      const [removedStored] = await db()
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.id, removedMemberCommentId));
+      expect(removedStored?.agentId).toBe(lia);
+      expect(removedStored?.messageId).toBeNull();
+
       // 9. Post-commit runtime failure does not fail the comment request and leaves messageId linked.
       server.deps.runtime.onPersonMessage = async () => {
         throw new Error("runtime temporarily down");

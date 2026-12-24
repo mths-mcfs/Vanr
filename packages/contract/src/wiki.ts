@@ -288,8 +288,8 @@ export interface WikiAnnotations {
 /** The body of `createWikiPageComment`. */
 export interface WikiCommentInput {
   /**
-   * "Act on this comment": the agent gets the request in the commenter's DM with it. Reserved: until the chat
-   * and runtime slices land the route answers 503 `not_available` and writes nothing, so leave it out.
+   * "Act on this comment": validates that the agent is active in the workspace and both the commenter and the
+   * agent can read the page, persists `agentId`, and sends the request in the commenter's DM with it after commit.
    */
   agentId?: string;
   anchor?: WikiAnchor;

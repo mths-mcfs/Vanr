@@ -38,7 +38,7 @@ import {
 import { canReadPage, type WikiViewer } from "./wiki-access";
 import { logChange } from "./wiki-changes";
 
-const { agents, pageAnnotations, knowledgePages } = schema;
+const { agents, members, pageAnnotations, knowledgePages } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type AnnotationRow = typeof pageAnnotations.$inferSelect;
 type Anchor = NonNullable<AnnotationRow["anchor"]>;
@@ -195,6 +195,19 @@ async function dispatchCommentToAgent(
       );
     if (!current) {
       log.warn("wiki.comment_agent_skipped", { commentId: comment.id, pageId, agentId, reason: "missing" });
+      return;
+    }
+    const [member] = await deps.db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)));
+    if (!member) {
+      log.warn("wiki.comment_agent_skipped", {
+        commentId: comment.id,
+        pageId,
+        agentId,
+        reason: "author_not_member",
+      });
       return;
     }
     try {
