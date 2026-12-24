@@ -90,6 +90,7 @@ import {
 } from "../durable";
 import type { BusEvent, Subscriber, WakeTarget } from "../events/bus";
 import { conflict } from "../http";
+import { ProjectLockRetryError } from "../issues";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import {
@@ -389,6 +390,7 @@ export interface WorkspaceMutationPort {
       operation: string;
       input: Record<string, unknown>;
       idempotencyKey: string;
+      lockProjectIds?: readonly string[];
     },
   ): Promise<StepResult & { afterCommit?: () => Promise<void> }>;
 }
@@ -2694,41 +2696,57 @@ async function workspaceEffect(
   const key = effectKeyOf(run, step);
   const tool = `workspace.${step.config.target}.${step.config.operation}`;
   if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit");
+  const lockProjectIds = new Set<string>();
   let afterCommit: (() => Promise<void>) | undefined;
-  await deps.db.transaction(async (tx) => {
-    const [claimed] = await tx
-      .insert(effectKeys)
-      .values({ key, workspaceId: run.workspaceId, tool, runId: run.id, status: "pending" })
-      .onConflictDoNothing()
-      .returning({ key: effectKeys.key });
-    let result: StepResult;
-    if (claimed) {
-      const applied = await port.apply(tx, {
-        ...ctx,
-        target: step.config.target,
-        operation: step.config.operation,
-        input: step.config.input ?? {},
-        idempotencyKey: key,
+  for (let attempt = 0; ; attempt++) {
+    try {
+      afterCommit = await deps.db.transaction(async (tx) => {
+        const [claimed] = await tx
+          .insert(effectKeys)
+          .values({ key, workspaceId: run.workspaceId, tool, runId: run.id, status: "pending" })
+          .onConflictDoNothing()
+          .returning({ key: effectKeys.key });
+        let result: StepResult;
+        let commit: (() => Promise<void>) | undefined;
+        if (claimed) {
+          const applied = await port.apply(tx, {
+            ...ctx,
+            target: step.config.target,
+            operation: step.config.operation,
+            input: step.config.input ?? {},
+            idempotencyKey: key,
+            lockProjectIds: [...lockProjectIds].sort(),
+          });
+          commit = applied.afterCommit;
+          result = {
+            output: applied.output,
+            ...(applied.costUsd !== undefined ? { costUsd: applied.costUsd } : {}),
+          };
+          // Too big rolls the write back with the key: nothing happened, and nothing will on a retry either.
+          tooLarge(result.output);
+          await tx
+            .update(effectKeys)
+            .set({ status: "done", output: keyOutput(result.output) })
+            .where(eq(effectKeys.key, key));
+        } else {
+          const [prior] = await tx.select().from(effectKeys).where(eq(effectKeys.key, key));
+          if (prior?.status !== "done") throw effectUnknown();
+          result = { output: fromKey(prior.output) };
+        }
+        await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
+        await writeSuccess(tx, deps, run, row, result);
+        return commit;
       });
-      afterCommit = applied.afterCommit;
-      result = {
-        output: applied.output,
-        ...(applied.costUsd !== undefined ? { costUsd: applied.costUsd } : {}),
-      };
-      // Too big rolls the write back with the key: nothing happened, and nothing will on a retry either.
-      tooLarge(result.output);
-      await tx
-        .update(effectKeys)
-        .set({ status: "done", output: keyOutput(result.output) })
-        .where(eq(effectKeys.key, key));
-    } else {
-      const [prior] = await tx.select().from(effectKeys).where(eq(effectKeys.key, key));
-      if (prior?.status !== "done") throw effectUnknown();
-      result = { output: fromKey(prior.output) };
+      break;
+    } catch (err) {
+      if (err instanceof ProjectLockRetryError) {
+        for (const projectId of err.projectIds) lockProjectIds.add(projectId);
+        if (attempt >= 4) throw conflict("version.stale", "This issue changed concurrently; try again");
+        continue;
+      }
+      throw err;
     }
-    await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
-    await writeSuccess(tx, deps, run, row, result);
-  });
+  }
   // Committed: the search index and the live editors catch up. A failure there leaves the write standing.
   await afterCommit?.().catch((err) => log.error("process.after_commit_failed", { runId: run.id, err }));
   return "recorded";

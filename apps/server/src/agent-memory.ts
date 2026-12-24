@@ -975,6 +975,12 @@ export async function changeMemory(
     now?: () => Date;
     /** Where an archive ends the item's validity (default `at`): a supersession ends it at the successor's start. */
     endsAt?: Date;
+    /**
+     * Process mutations always pass `editorUserId` and `verified` alongside an explicit `text`. When `text`
+     * repeats the locked row, treat it as a no-op: drop `text`, `editorUserId` and `verified` instead of
+     * rewriting them. Other callers keep them (e.g. a review approval verifying unchanged text).
+     */
+    dropNoopText?: boolean;
   },
 ): Promise<MemoryRow> {
   if (change.text !== undefined && utf8Bytes(change.text) > MEMORY_ITEM_MAX_BYTES) throw memoryTooBig();
@@ -1034,6 +1040,16 @@ export async function changeMemory(
       if (meta.expectedPath !== undefined && row.path !== meta.expectedPath) throw memoryChanged();
       if (isPrecedentScope(row.scope)) refusePrecedentReshape(row, change);
       const effectiveChange: MemoryChange = { ...change };
+      if (effectiveChange.text !== undefined && effectiveChange.text !== row.text) {
+        effectiveChange.textBefore = row.text;
+      } else {
+        delete effectiveChange.textBefore;
+        if (effectiveChange.text !== undefined && meta.dropNoopText) {
+          delete effectiveChange.text;
+          delete effectiveChange.editorUserId;
+          delete effectiveChange.verified;
+        }
+      }
       if (effectiveChange.archived === true && effectiveChange.validUntil === undefined) {
         // Compute archive validity closure from the locked row so `asOf`/`recordedAt` queries after archiving
         // never return the archived note and `memories_valid_window_chk` always holds.

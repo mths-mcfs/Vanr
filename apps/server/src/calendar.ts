@@ -287,6 +287,7 @@ export async function recordChange(
     before?: EventRow | null;
     after?: EventRow | null;
     actionId?: string | null;
+    processRunId?: string;
   },
   opts: { emit?: boolean } = {},
 ) {
@@ -314,6 +315,7 @@ export async function recordChange(
       changeId: id,
       seriesId: row ? (ruleOf(row) ? row.id : row.seriesId) : null,
       actionId: input.actionId ?? null,
+      ...(input.processRunId ? { processRunId: input.processRunId } : {}),
     },
     dedupeKey: `calendar.change:${id}`,
   });

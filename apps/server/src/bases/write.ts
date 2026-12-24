@@ -641,7 +641,7 @@ export interface RowWrite {
 }
 
 /** Who writes, the names for the formulas and the time: read before the transaction. */
-interface WriteCtx {
+export interface WriteCtx {
   actor: ActorRef;
   names: Names;
   at: Date;
@@ -805,11 +805,11 @@ export async function createRowTx(
 }
 
 /** Edits a row inside the caller's transaction (no event or search). */
-async function updateRowTx(
+export async function updateRowTx(
   tx: Tx,
   table: TableRow,
   rowId: string,
-  input: RowWrite & { parentVersion?: number },
+  input: RowWrite & { parentVersion?: number; processRunId?: string },
   w: WriteCtx,
 ): Promise<{ row: RowRow; before: RowRow }> {
   checkBody(input.body);
@@ -874,6 +874,7 @@ async function updateRowTx(
     "base.row_updated",
     [{ row: saved as RowRow, props: [...new Set(changed)].sort() }],
     w.actor,
+    input.processRunId ?? w.processRunId,
   );
   return { row: saved as RowRow, before: current };
 }
@@ -897,7 +898,13 @@ export async function updateRow(
 }
 
 /** Deletes rows inside the caller's transaction and takes them out of the search in the same commit. */
-async function deleteRowsTx(tx: Tx, table: TableRow, rowIds: string[], actor: ActorRef): Promise<RowRow[]> {
+export async function deleteRowsTx(
+  tx: Tx,
+  table: TableRow,
+  rowIds: string[],
+  actor: ActorRef,
+  processRunId?: string,
+): Promise<RowRow[]> {
   if (!rowIds.length) return [];
   const gone = await tx
     .delete(dbRows)
@@ -919,6 +926,7 @@ async function deleteRowsTx(tx: Tx, table: TableRow, rowIds: string[], actor: Ac
     "base.row_deleted",
     gone.map((row) => ({ row })),
     actor,
+    processRunId,
   );
   return gone;
 }
