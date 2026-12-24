@@ -51,23 +51,47 @@ const draftDefaultModel = (kind: ProviderKind, customModels?: readonly CustomMod
   kind === "custom" ? (customModels?.[0]?.id ?? DEFAULT_MODEL) : utilityModel(kind, DEFAULT_MODEL);
 
 const DRAFT_WINDOW_MS = 3_600_000;
-export const DRAFTED_PRUNE_AT = 10_000;
+export const DRAFTED_MAX = 10_000;
+export const DRAFT_PRUNE_INTERVAL_MS = 60_000;
 const drafted = new Map<string, number[]>();
+let lastPruneAt: number | null = null;
+
+/** Clears the in-memory draft rate-limit table (tests only). */
+export function resetDraftSlots() {
+  drafted.clear();
+  lastPruneAt = null;
+}
+
+function pruneDrafted(nowMs: number, since: number) {
+  for (const [k, ts] of drafted) {
+    const live = ts.filter((t) => t > since);
+    if (live.length === 0) drafted.delete(k);
+    else if (live.length !== ts.length) drafted.set(k, live);
+  }
+  lastPruneAt = nowMs;
+}
 
 /** Counts one draft of the person; past the hour's limit, rejects. */
 export function takeDraftSlot(userId: string, now: Date) {
-  const since = now.getTime() - DRAFT_WINDOW_MS;
-  const recent = (drafted.get(userId) ?? []).filter((t) => t > since);
-  if (drafted.size > DRAFTED_PRUNE_AT) {
-    for (const [k, ts] of drafted) if (!ts.some((t) => t > since)) drafted.delete(k);
+  const nowMs = now.getTime();
+  const since = nowMs - DRAFT_WINDOW_MS;
+  const shouldPrune =
+    lastPruneAt === null || nowMs < lastPruneAt || nowMs - lastPruneAt >= DRAFT_PRUNE_INTERVAL_MS;
+  if (drafted.size >= DRAFTED_MAX && shouldPrune) pruneDrafted(nowMs, since);
+  const existing = drafted.get(userId);
+  if (!existing && drafted.size >= DRAFTED_MAX) {
+    throw new HttpError(429, "agent_draft.rate_limited", "Too many drafts in the last hour", {
+      limit: DRAFTS_PER_HOUR,
+    });
   }
+  const recent = existing ? existing.filter((t) => t > since) : [];
   if (recent.length >= DRAFTS_PER_HOUR) {
     drafted.set(userId, recent);
     throw new HttpError(429, "agent_draft.rate_limited", "Too many drafts in the last hour", {
       limit: DRAFTS_PER_HOUR,
     });
   }
-  recent.push(now.getTime());
+  recent.push(nowMs);
   drafted.set(userId, recent);
 }
 

@@ -69,7 +69,7 @@ const toSettings = (o: typeof workspaces.$inferSelect, showBudget: boolean): Wor
   context: o.context,
   timezone: o.timezone,
   primaryCredentialId: o.primaryCredentialId,
-  agentBudgetDefaultUsd: showBudget ? o.agentBudgetDefaultUsd : 0,
+  agentBudgetDefaultUsd: showBudget ? o.agentBudgetDefaultUsd : null,
   approvalReviewer: o.approvalReviewer,
 });
 

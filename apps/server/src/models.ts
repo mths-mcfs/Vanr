@@ -278,22 +278,38 @@ export function createProviderLookup(
   const customFetch = guardedCustomFetch(deps.fetchExternal ?? fetch, () => deps.config.integrations);
   // Keyed by credential id with a secret/extra fingerprint so rotations replace and evictions delete in O(1).
   const byCredential = new Map<string, { fingerprint: string; provider: ModelProvider }>();
-  const maxEntries = opts.maxEntries ?? CREDENTIAL_CACHE_MAX;
-  const cachedProvider = (id: string, fingerprint: string, build: () => ModelProvider | null) => {
-    const existing = byCredential.get(id);
-    if (existing?.fingerprint === fingerprint) {
-      byCredential.delete(id);
-      byCredential.set(id, existing);
-      return existing.provider;
-    }
+  // Incremented on every eviction so an in-flight DB read cannot re-cache a stale secret after evict().
+  let evictGen = 0;
+  const evictEntry = (id: string) => {
+    evictGen++;
     byCredential.delete(id);
+  };
+  const maxEntries = opts.maxEntries ?? CREDENTIAL_CACHE_MAX;
+  const cachedProvider = (
+    id: string,
+    fingerprint: string,
+    startGen: number,
+    build: () => ModelProvider | null,
+  ) => {
+    const stale = startGen !== evictGen;
+    if (!stale) {
+      const existing = byCredential.get(id);
+      if (existing?.fingerprint === fingerprint) {
+        byCredential.delete(id);
+        byCredential.set(id, existing);
+        return existing.provider;
+      }
+      byCredential.delete(id);
+    }
     const provider = build();
     if (!provider) return null;
-    byCredential.set(id, { fingerprint, provider });
-    while (byCredential.size > maxEntries) {
-      const oldest = byCredential.keys().next().value;
-      if (oldest === undefined) break;
-      byCredential.delete(oldest);
+    if (!stale) {
+      byCredential.set(id, { fingerprint, provider });
+      while (byCredential.size > maxEntries) {
+        const oldest = byCredential.keys().next().value;
+        if (oldest === undefined) break;
+        byCredential.delete(oldest);
+      }
     }
     return provider;
   };
@@ -302,16 +318,17 @@ export function createProviderLookup(
     if (opts.forceFake || (config.model.provider === "fake" && config.model.forced)) return fake;
     const runsNative = (kind: NativeCredentialProvider) =>
       agent.model === undefined || findModel(agent.model)?.provider === kind;
+    const startGen = evictGen;
     const cred = await credentialOf(deps.db, agent);
     // A revoked credential stops the run: falling back to the platform key would spend the installation's
     // money on a workspace that turned its own key off.
     if (cred?.revokedAt) {
-      byCredential.delete(cred.id);
+      evictEntry(cred.id);
       return { error: "no_credential" };
     }
     // A key named but gone (purged) stops it the same way.
     if (agent.credentialId && !cred) {
-      byCredential.delete(agent.credentialId);
+      evictEntry(agent.credentialId);
       return { error: "no_credential" };
     }
     if (cred) {
@@ -319,26 +336,30 @@ export function createProviderLookup(
         const baseUrl = cred.extra.baseUrl?.trim();
         const customModels = cred.extra.customModels ?? [];
         if (!baseUrl || customModels.length === 0) {
-          byCredential.delete(cred.id);
+          evictEntry(cred.id);
           return { error: "no_credential" };
         }
         if (agent.model !== undefined && !customModels.some((m) => m.id === agent.model)) {
           return { error: "unsupported_provider" };
         }
-        const provider = cachedProvider(cred.id, `${cred.secret}:${JSON.stringify(cred.extra)}`, () =>
-          customProvider({
-            baseUrl,
-            apiKey: deps.sealer.open(cred.secret),
-            models: customModels,
-            fetch: customFetch,
-          }),
+        const provider = cachedProvider(
+          cred.id,
+          `${cred.secret}:${JSON.stringify(cred.extra)}`,
+          startGen,
+          () =>
+            customProvider({
+              baseUrl,
+              apiKey: deps.sealer.open(cred.secret),
+              models: customModels,
+              fetch: customFetch,
+            }),
         );
         if (!provider) return { error: "no_credential" };
         return { ...provider, keySource: "workspace" };
       }
       const nativeKind = cred.provider;
       if (!runsNative(nativeKind)) return { error: "unsupported_provider" };
-      const provider = cachedProvider(cred.id, cred.secret, () => {
+      const provider = cachedProvider(cred.id, cred.secret, startGen, () => {
         const key = deps.sealer.open(cred.secret);
         if (!key.trim()) return null;
         return nativeKind === "anthropic"
@@ -355,7 +376,7 @@ export function createProviderLookup(
 
   return Object.assign(lookup, {
     evict(credentialId: string) {
-      byCredential.delete(credentialId);
+      evictEntry(credentialId);
     },
   });
 }

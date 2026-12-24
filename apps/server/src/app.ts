@@ -77,7 +77,7 @@ function sanitizeAuthRequest(c: Ctx): Request {
   const headers = new Headers(c.req.raw.headers);
   const clientIp = resolveVerifiedClientAddress(
     c.env?.remoteAddress,
-    { xForwardedFor: headers.get("x-forwarded-for"), xRealIp: headers.get("x-real-ip") },
+    { xForwardedFor: headers.get("x-forwarded-for"), xRealIp: null },
     c.get("deps").config.trustedProxies,
   );
   headers.delete("x-forwarded-for");

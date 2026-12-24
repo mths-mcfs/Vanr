@@ -878,7 +878,15 @@ describe("workspace route rules", () => {
     expect(await memberSettings.json()).toMatchObject({
       name: "Members only",
       approvalReviewer: false,
+      agentBudgetDefaultUsd: null,
+    });
+    // An explicit $0 budget stays distinguishable from a redacted (null) budget.
+    await call(xavi.browser, "PATCH", `${ws(id)}/settings`, { agentBudgetDefaultUsd: 0 });
+    expect(await (await xavi.browser.fetch(`${ws(id)}/settings`)).json()).toMatchObject({
       agentBudgetDefaultUsd: 0,
+    });
+    expect(await (await yara.browser.fetch(`${ws(id)}/settings`)).json()).toMatchObject({
+      agentBudgetDefaultUsd: null,
     });
     // Anyone can leave on their own.
     expect((await call(yara.browser, "DELETE", `${ws(id)}/members/${yara.user.id}`)).status).toBe(204);

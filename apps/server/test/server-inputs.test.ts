@@ -386,6 +386,21 @@ describe("auth rate limits", () => {
       ).status,
     ).toBe(401);
 
+    // Trusted proxy without X-Forwarded-For ignores X-Real-IP and rate-limits on the proxy peer IP.
+    const xRealIpApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
+    const xRealIpStatuses: number[] = [];
+    for (let i = 0; i < max + 1; i++) {
+      const res = await postAuth(
+        xRealIpApp,
+        "/api/auth/sign-in/email",
+        "10.0.0.1",
+        { "x-real-ip": `192.0.2.${i + 1}` },
+        { email: "nobody@example.com", password: "wrong-password" },
+      );
+      xRealIpStatuses.push(res.status);
+    }
+    expect(xRealIpStatuses).toEqual([...Array(max).fill(401), 429]);
+
     // Trusted proxy forwarding a non-IP value is stripped fail-closed into the shared fallback bucket.
     const badHopApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
     const resetMax = AUTH_RATE_LIMITS.rules["/reset-password"].max;

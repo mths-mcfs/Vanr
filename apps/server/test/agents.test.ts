@@ -854,6 +854,82 @@ describe("agent registry", () => {
   );
 
   test(
+    "provider lookup does not re-cache a credential read that was in flight across evict()",
+    async () => {
+      const { workspaceId, ana, lia } = await team();
+      const creds = `${ws(workspaceId)}/credentials`;
+      const c1 = await ok<{ id: string }>(
+        call(ana, "POST", creds, { label: "Race", provider: "anthropic", apiKey: "sk-ant-api03-race-1111" }),
+        201,
+      );
+      const [liaRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!liaRow) throw new Error("agent row missing");
+      let opens = 0;
+      const countingSealer = {
+        ...server.deps.sealer,
+        open: (sealed: string) => {
+          opens++;
+          return server.deps.sealer.open(sealed);
+        },
+      };
+      let holdNextRead = true;
+      let signalReadStarted!: () => void;
+      const readStarted = new Promise<void>((resolve) => {
+        signalReadStarted = resolve;
+      });
+      let releaseRead!: () => void;
+      const canFinish = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      const delayedDb = Object.create(server.deps.db) as typeof server.deps.db;
+      delayedDb.select = ((...args: Parameters<typeof server.deps.db.select>) => {
+        const q = server.deps.db.select(...args);
+        if (!holdNextRead) return q;
+        holdNextRead = false;
+        const origFrom = q.from.bind(q);
+        q.from = ((...fromArgs: Parameters<typeof origFrom>) => {
+          const fq = origFrom(...fromArgs);
+          const origWhere = fq.where.bind(fq);
+          fq.where = ((...whereArgs: Parameters<typeof origWhere>) =>
+            origWhere(...whereArgs).then(async (rows) => {
+              signalReadStarted();
+              await canFinish;
+              return rows;
+            })) as unknown as typeof fq.where;
+          return fq;
+        }) as unknown as typeof q.from;
+        return q;
+      }) as typeof server.deps.db.select;
+
+      const lookup = createProviderLookup(
+        {
+          ...server.deps,
+          db: delayedDb,
+          sealer: countingSealer,
+          config: loadConfig({ DATA_DIR: "memory", PORT: "0", WEB_DIST: "/nonexistent" }),
+        },
+        {},
+      );
+
+      // Start DB read before evict(), pause after reading row, then evict while in flight.
+      const inFlight = lookup({ ...liaRow, credentialId: c1.id });
+      await readStarted;
+      lookup.evict(c1.id);
+      releaseRead();
+      expect(await inFlight).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(1);
+
+      // Stale read must not have re-inserted c1 into the cache.
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(2);
+      // Fresh read at the current generation caches normally.
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "import instructions from GitHub (github.com only)",
     async () => {
       const { workspaceId, ana, beto } = await team();
