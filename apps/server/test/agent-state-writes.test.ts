@@ -230,6 +230,9 @@ const WRITES: Record<string, How> = {
   "runners/cloud.ts endOp: update(agentEnvironments)": {
     books: "the machine's last use, at the end of an op runTool let through",
   },
+  "runners/cloud.ts reconcileCloudNetwork: update(agentEnvironments)": {
+    ends: "updates or invalidates cloudNetwork on an existing cloud sandbox without changing agent or environment status",
+  },
   "runners/cloud.ts withCloud: update(agentEnvironments)": {
     books: "the machine and its session, from a tool runTool let through",
   },

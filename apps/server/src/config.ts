@@ -89,7 +89,7 @@ const EnvSchema = z.object({
   LOCAL_RERANK_MODEL: z.string().trim().min(1).optional(),
   /** Local reranker wire protocol: `cohere` (`/v1/rerank`, `{ query, documents }`) or `tei` (`/rerank`, `{ query, texts }`). */
   LOCAL_RERANK_PROTOCOL: z.enum(["cohere", "tei"]).default("cohere"),
-  /** The cloud machine's E2B key. The cloud computer stays locked off until #180, even with it (`cloudProviderFor`). */
+  /** The cloud machine: with the key, agents can work on an E2B machine. Without it, only paired runners. */
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
   E2B_TEMPLATE: z.string().min(1).default("desktop"),

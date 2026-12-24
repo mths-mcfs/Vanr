@@ -42,6 +42,7 @@ import {
   type ToolSpec,
   type Usage,
 } from "@vanr/engine/models/types";
+import { storableText } from "@vanr/engine/props";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { parseMentions } from "@vanr/engine/text";
 import {
@@ -3316,17 +3317,20 @@ export class AgentRuntime implements RuntimePort {
         postCard,
         toolTerminal: (chunk) => {
           const call = currentCall;
-          if (!call || !chunk) return;
+          // PostgreSQL jsonb rejects NUL bytes (22P05) and lone surrogates; normalize before emitting or persisting.
+          const clean = storableText(chunk);
+          if (!call || !clean) return;
           // `offset` says where the piece goes: whoever opened the conversation midway knows they missed the start.
           const offset = call.streamed;
-          call.streamed += chunk.length;
-          call.terminal = (call.terminal + chunk).slice(-TERMINAL_MAX);
+          call.streamed += clean.length;
+          // Normalize after slicing so cutting on a surrogate pair boundary never leaves a lone half.
+          call.terminal = storableText((call.terminal + clean).slice(-TERMINAL_MAX));
           this.emit(live, {
             type: "run.tool_terminal",
             toolUseId: call.toolUseId,
             tool: call.tool,
             offset,
-            chunk,
+            chunk: clean,
             turn: call.turn,
           });
         },
@@ -3459,15 +3463,16 @@ export class AgentRuntime implements RuntimePort {
             assignmentId: live.assignment?.assignmentId,
           }),
         settleApproval: async (id, result) => {
+          const clean = { ok: result.ok, text: storableText(result.text) };
           const done = this.deps.now();
-          const entry = result.ok
+          const entry = clean.ok
             ? trailEntry(done, "executed", "Done")
-            : trailEntry(done, "failed", "Failed", { error: result.text.slice(0, 200) });
+            : trailEntry(done, "failed", "Failed", { error: storableText(clean.text.slice(0, 200)) });
           const [row] = await db
             .update(approvals)
             .set({
               appliedAt: done,
-              result,
+              result: clean,
               trail: sql`${approvals.trail} || ${JSON.stringify([entry])}::jsonb`,
             })
             .where(eq(approvals.id, id))
@@ -3582,6 +3587,8 @@ export class AgentRuntime implements RuntimePort {
               });
         currentCall = null;
         live.controller.signal.throwIfAborted();
+        // PostgreSQL jsonb rejects NUL bytes (22P05) and lone surrogates; normalize before persisting run_events.
+        out.content = storableText(out.content);
         await step("tool_result", {
           toolUseId: call.id,
           content: out.content,
@@ -4165,7 +4172,7 @@ export class AgentRuntime implements RuntimePort {
                 ? err.code
                 : "internal";
       if (code === "internal") log.error("runtime.run_failed", { runId: live.runId, err });
-      const errorText = err instanceof Error ? err.message : String(err);
+      const errorText = storableText(err instanceof Error ? err.message : String(err));
       await post(
         assignmentOut
           ? "I stopped: this assignment's budget ran out."

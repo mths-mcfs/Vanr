@@ -24,7 +24,12 @@ import { log } from "../logger";
 import { readableRun } from "../run-access";
 import { commandPolicyInput, storedPolicy, workspaceRequiresApproval } from "../runners/approval";
 import { endLiveView, endLiveViewsOf, updateRunnerAccess } from "../runners/browser-live";
-import { closeCloud, cloudUsageOf } from "../runners/cloud";
+import {
+  closeCloud,
+  cloudUsageOf,
+  reconcileCloudNetwork,
+  reconcileWorkspaceCloudNetwork,
+} from "../runners/cloud";
 import { mintSession, revokeRunner } from "../runners/credentials";
 import {
   RunnerCallError,
@@ -126,7 +131,10 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
     // agent_environments insert takes on the agent (its foreign key), so a first lend racing a stop can't deadlock.
     const [agent] = await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
     // Choosing the cloud is a write an archived agent refuses, the same as lending a runner.
-    if ((runnerId || cloud) && agent) requireActiveAgent(agent);
+    if (runnerId || cloud) {
+      if (!agent) throw notFound("Agent not found");
+      requireActiveAgent(agent);
+    }
     const previous = agent?.environmentId ?? null;
     await tx
       .update(agents)
@@ -779,6 +787,9 @@ export function registerRunners(app: Hono<AppEnv>) {
     if (decision === "allowed") requireActiveAgent(agent);
     const updated = await decideNetwork(deps, row, decision, me.userId);
     if (!updated) throw conflict("network.decided", "Someone already decided this request");
+    if (decision === "removed" && row.status === "allowed" && row.sectorId === null) {
+      if (!(await reconcileCloudNetwork(deps, me.workspaceId, row.agentId))) throw notClosed("paused");
+    }
     return c.json(toNetworkRequest(updated));
   };
   app.post(`${WORKSPACE}/network-requests/:networkRequestId/allow`, decide("allowed"));
@@ -839,6 +850,9 @@ export function registerRunners(app: Hono<AppEnv>) {
           set: { ...values, updatedAt: deps.now() },
         });
     });
+    if (input.network !== undefined || input.permittedDomains !== undefined) {
+      if (!(await reconcileWorkspaceCloudNetwork(deps, me.workspaceId))) throw notClosed("paused");
+    }
     return c.json(await sandboxOf(deps, me.workspaceId));
   });
 
