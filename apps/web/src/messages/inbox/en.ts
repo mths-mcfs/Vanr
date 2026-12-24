@@ -107,6 +107,10 @@ export default {
   "prefs.back": "All notification preferences",
   "prefs.delivery": "How you are reached",
   "prefs.push": "Push to my devices when something needs me",
+  "prefs.pushUnsupported": "This browser does not support push notifications.",
+  "prefs.pushDenied":
+    "Push notifications are blocked in this browser. Allow them in your browser settings and try again.",
+  "prefs.pushFailed": "Push notifications could not be enabled on this device. Try again.",
   "prefs.email": "Email me when a request waits unseen",
   "prefs.emailDelay": "Send that email",
   "prefs.emailNow": "Right away",

@@ -2,7 +2,7 @@
 // quiet (do not disturb and daily quiet hours), muted channels and the rules that sort notices. Push
 // and email by kind live in a sub-view (`?view=kinds`), one group per kind. "Do not disturb" saves at
 // once; the rest is a draft until Save, kept across both views.
-import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   NotificationKind,
   NotificationRule,
@@ -33,6 +33,7 @@ import { AppLink, useRouteParams, useSearch } from "../../../app/navigation.tsx"
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useClock } from "../../../platform/clock.tsx";
+import { disableBrowserPush, enableBrowserPush, type PushSubscribeResult } from "../../../platform/push.ts";
 import { useSession } from "../../../session/react.tsx";
 import { useOutcome } from "../settings/shared.tsx";
 
@@ -74,6 +75,15 @@ const TABS: readonly NotificationTab[] = ["action_needed", "fyi"];
 
 const View = z.object({ view: z.enum(["kinds"]).optional() });
 const NO_VIEW: z.infer<typeof View> = {};
+type PushErrorReason = Extract<PushSubscribeResult, { ok: false }>["reason"];
+const PUSH_ERROR_KEY = {
+  unsupported: "prefs.pushUnsupported",
+  denied: "prefs.pushDenied",
+  failed: "prefs.pushFailed",
+} as const satisfies Record<
+  PushErrorReason,
+  "prefs.pushUnsupported" | "prefs.pushDenied" | "prefs.pushFailed"
+>;
 
 export function PreferencesScreen() {
   const t = useMessages("inbox");
@@ -107,12 +117,15 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const clock = useClock();
   const outcome = useOutcome("inbox");
   const describe = useErrorMessage("inbox");
+  const client = useVanrClient();
   const { me } = useSession();
   const { view } = useSearch(View, NO_VIEW);
   const channels = useApiQuery("listChannels", { workspaceId });
   const people = useApiQuery("getPeople", { workspaceId });
   const workspace = useApiQuery("getSettings", { workspaceId });
   const [draft, setDraft] = useState<NotificationSettings | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushError, setPushError] = useState<PushErrorReason | null>(null);
   const invalidates = () => [{ method: "getNotificationSettings" as const, args: { workspaceId } }];
   const save = useApiMutation("setNotificationSettings", { invalidates });
   const quiet = useApiMutation("setNotificationSettings", { invalidates });
@@ -254,10 +267,32 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   morning.setDate(morning.getDate() + 1);
   morning.setHours(8, 0, 0, 0);
 
+  const onPushToggle = async (push: boolean) => {
+    setPushError(null);
+    if (!push) {
+      set({ push: false });
+      void disableBrowserPush(client);
+      return;
+    }
+    setPushBusy(true);
+    const result = await enableBrowserPush(client);
+    setPushBusy(false);
+    if (!result.ok) {
+      setPushError(result.reason);
+      return;
+    }
+    setDraft((current) => ({ ...(current ?? confirmed.current), push: true }));
+  };
+
   return (
     <Screen width="narrow" className="prefs">
       <Group label={t("prefs.delivery")}>
-        <SwitchRow title={t("prefs.push")} checked={s.push} onCheckedChange={(push) => set({ push })} />
+        <SwitchRow
+          title={t("prefs.push")}
+          checked={s.push}
+          disabled={pushBusy}
+          onCheckedChange={(push) => void onPushToggle(push)}
+        />
         <SwitchRow title={t("prefs.email")} checked={s.email} onCheckedChange={(email) => set({ email })} />
         <Row
           kind="property"
@@ -286,6 +321,9 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
           link={<AppLink route="notificationSettings" params={{ workspaceId }} search={{ view: "kinds" }} />}
         />
       </Group>
+      {pushError !== null && (
+        <Callout tone="danger" role="alert" title={t(PUSH_ERROR_KEY[pushError])} className="prefs__alert" />
+      )}
 
       <Group label={t("prefs.quiet")}>
         <Row
