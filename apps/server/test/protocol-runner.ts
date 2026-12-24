@@ -2,6 +2,7 @@
 // told to do: claim a browser, send a malformed frame, stream live view frames. Every frame the server sends it is
 // checked against the protocol's schema (`serverFrame`), so a frame the server builds wrong fails the test.
 import {
+  BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
   type HelloFrame,
   RUNNER_PROTOCOL,
@@ -50,6 +51,8 @@ export async function connectProtocolRunner(
     browser?: boolean;
     /** More features to announce (the browser guard comes with `browser`). */
     features?: string[];
+    /** Announce only BROWSER_GUARD_FEATURE (without BROWSER_FILL_EXPECT_FEATURE) to simulate an older runner. */
+    legacyBrowser?: boolean;
     answer?: (req: Request) => Answer | Promise<Answer>;
   } = {},
 ): Promise<ProtocolRunner> {
@@ -125,7 +128,14 @@ export async function connectProtocolRunner(
     executors: [],
     cli: {},
     jobs: [],
-    features: [...(browser ? [BROWSER_GUARD_FEATURE] : []), ...(opts.features ?? [])],
+    features: [
+      ...(browser
+        ? opts.legacyBrowser
+          ? [BROWSER_GUARD_FEATURE]
+          : [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE]
+        : []),
+      ...(opts.features ?? []),
+    ],
     sandbox: { state: "off", engine: null, reason: null },
   };
   send(hello);

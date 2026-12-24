@@ -1590,6 +1590,15 @@ export class FakeServer {
     return this.notificationSettings.get(`${workspaceId}/${userId}`) ?? DEFAULT_NOTIFICATION_SETTINGS;
   }
 
+  private preferencesVersion(settings: T.NotificationSettings): string {
+    const { version: _v, ...plain } = settings as T.NotificationSettingsView;
+    return JSON.stringify(plain, (_key, each: unknown) =>
+      each !== null && typeof each === "object" && !Array.isArray(each)
+        ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => (a < b ? -1 : 1)))
+        : each,
+    );
+  }
+
   private storageOf(workspaceId: string): FakeStorage {
     let stored = this.storage.get(workspaceId);
     if (stored === undefined) {
@@ -1899,16 +1908,31 @@ export class FakeServer {
     getNotificationSettings: (params, session) => {
       const scope = this.scope(params, session);
       if ("status" in scope) return scope;
-      return reply(200, this.preferencesOf(scope.workspaceId, scope.user.id));
+      const current = this.preferencesOf(scope.workspaceId, scope.user.id);
+      return reply(200, { ...current, version: this.preferencesVersion(current) });
     },
     setNotificationSettings: (params, session) => {
       const scope = this.scope(params, session);
       if ("status" in scope) return scope;
-      const { workspaceId: _w, ...body } = params;
-      const settings = { ...DEFAULT_NOTIFICATION_SETTINGS, ...body } as T.NotificationSettings;
+      const { workspaceId: _w, expectedVersion, ...body } = params;
+      const current = this.preferencesOf(scope.workspaceId, scope.user.id);
+      const currentVersion = this.preferencesVersion(current);
+      const replacesCollection =
+        body.channels !== undefined || body.kinds !== undefined || body.rules !== undefined;
+      if (replacesCollection && typeof expectedVersion !== "string") {
+        return envelope(
+          400,
+          "invalid_request",
+          "expectedVersion is required when updating channels, kinds, or rules",
+        );
+      }
+      if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+        return envelope(409, "version.stale", "Someone else changed this since you read it");
+      }
+      const settings = { ...current, ...body } as T.NotificationSettings;
       if (!Array.isArray(settings.rules) || settings.rules.length > 50) return invalid();
       this.notificationSettings.set(`${scope.workspaceId}/${scope.user.id}`, settings);
-      return reply(200, settings);
+      return reply(200, { ...settings, version: this.preferencesVersion(settings) });
     },
     getPushKey: (_params, session) => {
       if (this.userOf(session) === undefined) return unauthorized();

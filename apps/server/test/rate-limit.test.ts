@@ -16,15 +16,26 @@ describe("createSlidingWindowLimiter", () => {
     expect(limiter.take("a", 10_500)).toEqual({ ok: false, retryAfterSeconds: 2 });
   });
 
-  test("evicts oldest buckets when distinct keys exceed maxBuckets inside the window", () => {
+  test("fails closed instead of evicting active buckets when maxBuckets is saturated", () => {
     const limiter = createSlidingWindowLimiter({ max: 1, windowMs: 60_000, maxBuckets: 2 });
     expect(limiter.take("k1", 0)).toEqual({ ok: true });
-    expect(limiter.take("k2", 1)).toEqual({ ok: true });
-    // k3 evicts oldest active key k1, keeping total buckets bounded.
-    expect(limiter.take("k3", 2)).toEqual({ ok: true });
-    expect(limiter.check("k2", 3)).toEqual({ ok: false, retryAfterSeconds: 60 });
-    expect(limiter.check("k3", 3)).toEqual({ ok: false, retryAfterSeconds: 60 });
-    expect(limiter.check("k1", 3)).toEqual({ ok: true });
+    expect(limiter.take("k2", 10_000)).toEqual({ ok: true });
+    expect(limiter.take("k3", 20_000)).toEqual({ ok: false, retryAfterSeconds: 40 });
+    expect(limiter.check("k1", 20_000)).toEqual({ ok: false, retryAfterSeconds: 40 });
+    expect(limiter.check("k2", 20_000)).toEqual({ ok: false, retryAfterSeconds: 50 });
+    expect(limiter.take("k3", 60_000)).toEqual({ ok: true });
+    expect(limiter.check("k2", 60_000)).toEqual({ ok: false, retryAfterSeconds: 10 });
+  });
+
+  test("preserves chronological order and window boundaries on out-of-order completion timestamps", () => {
+    const limiter = createSlidingWindowLimiter({ max: 2, windowMs: 10_000 });
+    expect(limiter.take("k", 5_000)).toEqual({ ok: true });
+    expect(limiter.take("k", 2_000)).toEqual({ ok: true });
+    expect(limiter.check("k", 6_000)).toEqual({ ok: false, retryAfterSeconds: 6 });
+    expect(limiter.take("k", 11_999)).toEqual({ ok: false, retryAfterSeconds: 1 });
+    expect(limiter.take("k", 12_000)).toEqual({ ok: true });
+    expect(limiter.check("k", 12_500)).toEqual({ ok: false, retryAfterSeconds: 3 });
+    expect(limiter.check("k", 15_000)).toEqual({ ok: true });
   });
 
   test("check does not consume a slot", () => {

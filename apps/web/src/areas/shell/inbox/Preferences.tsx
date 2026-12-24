@@ -2,11 +2,14 @@
 // quiet (do not disturb and daily quiet hours), muted channels and the rules that sort notices. Push
 // and email by kind live in a sub-view (`?view=kinds`), one group per kind. "Do not disturb" saves at
 // once; the rest is a draft until Save, kept across both views.
-import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import { useQueryClient } from "@tanstack/react-query";
+import { isApiError } from "@vanr/client";
+import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   NotificationKind,
   NotificationRule,
   NotificationSettings,
+  NotificationSettingsView,
   NotificationTab,
 } from "@vanr/contract";
 import {
@@ -123,7 +126,12 @@ export function PreferencesScreen() {
   );
 }
 
-function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: NotificationSettings }) {
+function withoutVersion(settings: NotificationSettings | NotificationSettingsView): NotificationSettings {
+  const { version: _v, ...plain } = settings as NotificationSettingsView;
+  return plain;
+}
+
+function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: NotificationSettingsView }) {
   const t = useMessages("inbox");
   const common = useMessages("common");
   const { locale } = useLocale();
@@ -131,6 +139,7 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const outcome = useOutcome("inbox");
   const describe = useErrorMessage("inbox");
   const client = useVanrClient();
+  const queryClient = useQueryClient();
   const { me } = useSession();
   const { view } = useSearch(View, NO_VIEW);
   const channels = useApiQuery("listChannels", { workspaceId });
@@ -193,17 +202,18 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const save = useApiMutation("setNotificationSettings", { invalidates });
   const quiet = useApiMutation("setNotificationSettings", { invalidates });
 
-  // The last settings the server confirmed: a refetch, or the answer of this page's own save.
-  // Do not disturb sends these with its one change, so it never writes back a field it did not touch.
-  const confirmed = useRef(saved);
+  // The version the server last confirmed; sent back as expectedVersion on full preference saves.
+  const savedPlain = withoutVersion(saved);
+  const confirmed = useRef(savedPlain);
+  const confirmedVersion = useRef(saved.version);
   useEffect(() => {
-    confirmed.current = saved;
+    confirmed.current = withoutVersion(saved);
+    confirmedVersion.current = saved.version;
   }, [saved]);
   const busy = save.isPending || quiet.isPending;
-
-  const s = draft ?? saved;
+  const s = draft ?? savedPlain;
   const set = (patch: Partial<NotificationSettings>) => setDraft({ ...s, ...patch });
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(saved);
+  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(savedPlain);
   const time = (iso: string) =>
     new Intl.DateTimeFormat(locale, { weekday: "short", hour: "2-digit", minute: "2-digit" }).format(
       new Date(iso),
@@ -230,13 +240,24 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
             const sent = draft;
             save.mutate(
               // The emails follow the interface language.
-              { workspaceId, body: { ...s, locale } },
+              { workspaceId, body: { ...s, locale, expectedVersion: confirmedVersion.current } },
               {
                 onSuccess: (next) => {
-                  confirmed.current = next;
+                  confirmed.current = withoutVersion(next);
+                  confirmedVersion.current = next.version;
                   // An edit made while this was saving stays a draft.
                   setDraft((current) => (current === sent ? null : current));
                   outcome.done(t("prefs.saved"));
+                },
+                onError: (error) => {
+                  if (isApiError(error) && error.status === 409) {
+                    void queryClient.invalidateQueries({
+                      queryKey: prefixKey(client, {
+                        method: "getNotificationSettings",
+                        args: { workspaceId },
+                      }),
+                    });
+                  }
                 },
               },
             );
@@ -313,10 +334,11 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const setDnd = (until: Date | null) => {
     const dndUntil = until === null ? null : until.toISOString();
     quiet.mutate(
-      { workspaceId, body: { ...confirmed.current, dndUntil } },
+      { workspaceId, body: { dndUntil } },
       {
         onSuccess: (next) => {
-          confirmed.current = next;
+          confirmed.current = withoutVersion(next);
+          confirmedVersion.current = next.version;
           setDraft((current) => (current === null ? null : { ...current, dndUntil: next.dndUntil }));
           outcome.done(
             until === null ? t("prefs.dndOffDone") : t("prefs.dndOnDone", { time: time(dndUntil ?? "") }),

@@ -217,7 +217,7 @@ export class FakeConnections {
   /** Each agent's mailboxes, databases and GitHub repositories. */
   mailboxes = new Map<string, FakeMailbox[]>();
   agentDatabases = new Map<string, FakeAgentDatabase[]>();
-  repositories = new Map<string, string[]>();
+  repositories = new Map<string, string[] | null>();
   /** The tables a database lists, by connection id. */
   tables = new Map<string, T.DatabaseTable[]>();
   databases: FakeDatabase[] = [];
@@ -552,9 +552,13 @@ export class FakeConnections {
         return reply(200, agentDatabaseView(link));
       }, true),
       listAgentRepositories: withAgent((_scope, agent) =>
-        reply(200, { repositories: this.repositories.get(agent.id) ?? [] }),
+        reply(200, { repositories: this.repositories.get(agent.id) ?? null }),
       ),
       setAgentRepositories: withAgent((_scope, agent, params) => {
+        if (params.repositories === null) {
+          this.repositories.set(agent.id, null);
+          return reply(200, { repositories: null });
+        }
         // As the server: up to 200 entries, each trimmed, `owner/repo` or `owner/*` with parts of up to 100
         // characters (github-app.ts isRepoPattern), each kept once.
         const asked = Array.isArray(params.repositories)
@@ -592,6 +596,13 @@ export class FakeConnections {
         return reply(200, { scopes, version: versionOf(scopes) });
       }, true),
       setAgentAccess: withAgent((scope, agent, params) => {
+        if (params.tools !== undefined || params.scopes !== undefined) {
+          if (typeof params.version !== "string") {
+            return fail(400, "validation", "version is required when updating scopes or tools");
+          }
+          const refused = checkVersion(params.version, versionOf(this.grants.get(agent.id) ?? []));
+          if (refused) return refused;
+        }
         let next = [...(this.grants.get(agent.id) ?? [])];
         if (typeof params.all === "boolean") {
           next = next.filter((g) => !(g.connectionId === "" && g.scope === "*"));

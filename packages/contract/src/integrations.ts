@@ -133,6 +133,8 @@ export interface AccessInput {
   connectors?: Record<string, boolean>;
   scopes?: ScopeGrant[];
   tools?: { allow: string[]; deny: string[] };
+  /** Required when replacing `scopes` or `tools`; 409 when stale. */
+  version?: string;
 }
 
 export interface GitHubAppInstallation {

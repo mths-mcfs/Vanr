@@ -88,8 +88,9 @@ export async function pollEmailRoutines(deps: AppDeps): Promise<number> {
 }
 
 /**
- * Checks sender allowlists and, when a sender filter is active on a trusted mail provider, requires an aligned
- * DMARC/DKIM pass from the receiving service's Authentication-Results header (reusing desk-email.ts as SSOT).
+ * Checks sender allowlists and, when a sender filter is active, fails closed unless the mail provider has a
+ * trusted auth profile and carries an aligned DMARC/DKIM pass from the receiving service's
+ * Authentication-Results header (reusing desk-email.ts as SSOT).
  */
 export function senderAllowed(
   raw: string,
@@ -103,7 +104,7 @@ export function senderAllowed(
   if (filterFrom?.length && !allowedBy(filterFrom, from)) return false;
   if (policyAllowlist.length === 0 && !filterFrom?.length) return true;
   const trust = resolveMailAuthTrust({ accountRef: null }, account, imapHost);
-  return trust === null || isSenderAuthenticated(parseRawHeaders(raw), from, trust);
+  return trust !== null && isSenderAuthenticated(parseRawHeaders(raw), from, trust);
 }
 
 /**
@@ -152,6 +153,11 @@ export const routineFireSnapshot = (row: RoutineRow): FireSnapshot => ({
   policy: row.policy,
 });
 
+export interface RoutineMailAuthContext {
+  raw: string;
+  imapHost: string | null;
+}
+
 async function verifyRoutineMailInTx(
   db: Db,
   deps: AppDeps,
@@ -160,12 +166,18 @@ async function verifyRoutineMailInTx(
   accountId: string,
   folder: string,
   mail: ParsedMail,
+  auth?: RoutineMailAuthContext,
 ): Promise<boolean> {
   const [live] = await db
     .select()
     .from(routines)
     .where(routineSnapshotWhere(row, agentId, accountId, folder));
   if (!live) return false;
+  const liveTrigger = triggersOf(live).find(
+    (t): t is Extract<ReturnType<typeof triggersOf>[number], { kind: "email" }> =>
+      t.kind === "email" && t.accountId === accountId && t.folder === folder,
+  );
+  if (!liveTrigger) return false;
   const [agent] = await db
     .select({ archivedAt: agents.archivedAt })
     .from(agents)
@@ -179,10 +191,27 @@ async function verifyRoutineMailInTx(
   const box = (await mailboxesOf(db, agentId)).find((b) => b.accountId === accountId);
   if (!box || box.level === "none") return false;
   if (box.policy.folders.length > 0 && !box.policy.folders.includes(folder)) return false;
-  return visible(box.policy, mail, deps.now());
+  const from = mail.fromAddress;
+  if (!from) return false;
+  if (!visible(box.policy, mail, deps.now())) return false;
+  if (box.policy.senderAllowlist.length > 0 || liveTrigger.filter?.from?.length) {
+    if (!auth) return false;
+    if (
+      !senderAllowed(
+        auth.raw,
+        from,
+        account,
+        auth.imapHost,
+        box.policy.senderAllowlist,
+        liveTrigger.filter?.from,
+      )
+    )
+      return false;
+  }
+  return true;
 }
 
-/** Revalidates routine state, agent status, mail connection, and mailbox policy right before each fire. */
+/** Revalidates routine state, agent status, mail connection, mailbox policy, and sender auth right before each fire. */
 export async function revalidateRoutineMailAccess(
   deps: AppDeps,
   row: RoutineRow,
@@ -190,8 +219,9 @@ export async function revalidateRoutineMailAccess(
   accountId: string,
   folder: string,
   mail: ParsedMail,
+  auth?: RoutineMailAuthContext,
 ): Promise<boolean> {
-  return verifyRoutineMailInTx(deps.db, deps, row, agentId, accountId, folder, mail);
+  return verifyRoutineMailInTx(deps.db, deps, row, agentId, accountId, folder, mail, auth);
 }
 
 export async function pollComposio(
@@ -279,7 +309,13 @@ export async function pollComposio(
   const now = deps.now();
   const steps: (
     | { kind: "drop"; id: string; timestampMs: number; holdWatermark?: boolean }
-    | { kind: "fire"; id: string; timestampMs: number; mail: ParsedMail; context: RoutineContext }
+    | {
+        kind: "fire";
+        id: string;
+        timestampMs: number;
+        mail: Awaited<ReturnType<typeof readMessage>>;
+        context: RoutineContext;
+      }
   )[] = [];
   const imapHost = account.provider === "gmail" ? "imap.gmail.com" : "outlook.office365.com";
   let fetchFailed = false;
@@ -424,6 +460,7 @@ export async function pollComposio(
                 account.id,
                 trigger.folder,
                 step.mail,
+                { raw: step.mail.raw, imapHost },
               ),
           });
           if (
@@ -523,7 +560,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   };
 
   const now = deps.now();
-  const queue: { uid: number; mail: ParsedMail; context: RoutineContext }[] = [];
+  const queue: { uid: number; raw: string; mail: ParsedMail; context: RoutineContext }[] = [];
   for (const { uid, raw, mail } of found.messages) {
     // Only a message with one unambiguous sender inside the mailbox policy (including lookbackDays) fires.
     const from = mail.fromAddress;
@@ -533,6 +570,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
       continue;
     queue.push({
       uid,
+      raw,
       mail,
       context: {
         untrusted: `e-mail from ${from || "?"} (${account.address}/${trigger.folder})`,
@@ -575,6 +613,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
                 account.id,
                 trigger.folder,
                 item.mail,
+                { raw: item.raw, imapHost: found.imapHost },
               ),
           });
           if (!run || (run.status === "skipped" && run.reason === "changed")) return;

@@ -38,7 +38,7 @@ export async function pairFake(
   server: RunningServer,
   owner: Person,
   workspaceId: string,
-  opts: { answer?: Answerer; browser?: boolean; open: ProtocolRunner[] },
+  opts: { answer?: Answerer; browser?: boolean; legacyBrowser?: boolean; open: ProtocolRunner[] },
 ) {
   const post = async (path: string, payload: unknown) =>
     body(
@@ -70,6 +70,7 @@ export async function pairFake(
     let self: ProtocolRunner | null = null;
     const runner = await connectProtocolRunner(server.url, minted.body.session, {
       browser,
+      legacyBrowser: opts.legacyBrowser,
       answer: (req) => answer(req, self as ProtocolRunner),
     });
     self = runner;

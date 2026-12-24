@@ -64,3 +64,9 @@ test("fill types when expect matches the current page and element fingerprint", 
   await expect(act({ expect: "fp-ok" })).resolves.toMatchObject({ url: "https://evil.test/" });
   expect(filled()).toBe("secret");
 });
+
+test("new runner still allows legacy fill without expect (undefined)", async () => {
+  const { act, filled } = fakeBrowserForFill("fp-legacy");
+  await expect(act({})).resolves.toMatchObject({ url: "https://evil.test/" });
+  expect(filled()).toBe("secret");
+});

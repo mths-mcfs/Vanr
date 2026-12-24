@@ -28,6 +28,8 @@ export const RUNNER_PROTOCOL = 2;
  * load, secrets bound to a site). A runner without it has no browser: the server does not send `browser.*`.
  */
 export const BROWSER_GUARD_FEATURE = "browser.guard.1";
+/** Runner whose `browser.inspect` supports `action: "fill"` and checks `expect` on `browser.act` fill. */
+export const BROWSER_FILL_EXPECT_FEATURE = "browser.fill_expect.1";
 /** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
 export const JOB_DENY_FEATURE = "job.deny.1";
 /** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */

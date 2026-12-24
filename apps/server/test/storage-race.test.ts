@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { migrationDone, saveStorage, startMigration } from "../src/integrations/storage";
+import { migrationDone, saveStorage, startMigration, storageSealer } from "../src/integrations/storage";
 import type { RunningServer } from "../src/server";
 import { type FakeS3, startFakeS3 } from "./fake-s3";
 import { body, signedIn, startTestServer } from "./harness";
@@ -197,6 +197,98 @@ describe("stale storage writes (#93)", () => {
         .from(schema.workspaceStorage)
         .where(eq(schema.workspaceStorage.workspaceId, workspaceId));
       expect(row?.s3?.prefix).toBe("winner");
+    } finally {
+      slow.stop();
+    }
+  });
+
+  test("saveStorage rotating before initial FOR UPDATE lock never restores stale inherited credentials (#93)", async () => {
+    const ana = await signedIn(server, "Ana", `ana${++n}@storage-race.test`);
+    const { workspaceId } = await seedWorkspace(server, ana, "RotateBeforeLock");
+    const initial = {
+      ...dest("rotate-pre"),
+      accessKeyId: "old-access-id",
+      secretAccessKey: "old-secret-val",
+    };
+    const rotated = {
+      ...dest("rotate-pre"),
+      accessKeyId: "new-access-id",
+      secretAccessKey: "new-secret-val",
+    };
+    await saveStorage(server.deps, workspaceId, { kind: "s3", s3: initial });
+    const { accessKeyId: _a, secretAccessKey: _s, ...withoutKeys } = initial;
+    let rotatedBeforeLock = false;
+    const raceDb = new Proxy(server.deps.db, {
+      get(t, prop) {
+        if (prop === "transaction") {
+          return async (...args: unknown[]) => {
+            if (!rotatedBeforeLock) {
+              rotatedBeforeLock = true;
+              await saveStorage(server.deps, workspaceId, { kind: "s3", s3: rotated });
+            }
+            return (t.transaction as (...a: unknown[]) => unknown).apply(t, args);
+          };
+        }
+        return Reflect.get(t, prop, t);
+      },
+    });
+    await saveStorage({ ...server.deps, db: raceDb }, workspaceId, {
+      kind: "s3",
+      s3: withoutKeys,
+    });
+    const [row] = await server.deps.db
+      .select()
+      .from(schema.workspaceStorage)
+      .where(eq(schema.workspaceStorage.workspaceId, workspaceId));
+    expect(row?.secret).toBeTruthy();
+    const savedKeys = JSON.parse(storageSealer(server.deps.config.authSecret).open(row?.secret ?? "")) as {
+      accessKeyId: string;
+      secretAccessKey: string;
+    };
+    expect(savedKeys).toEqual({
+      accessKeyId: "new-access-id",
+      secretAccessKey: "new-secret-val",
+    });
+  });
+
+  test("concurrent saveStorage inheriting old credentials rejects with 409 when rotation commits during probe (#93)", async () => {
+    const ana = await signedIn(server, "Ana", `ana${++n}@storage-race.test`);
+    const { workspaceId } = await seedWorkspace(server, ana, "RotateDuringProbe");
+    const initial = {
+      ...dest("rotate-mid"),
+      accessKeyId: "old-access-id",
+      secretAccessKey: "old-secret-val",
+    };
+    const rotated = {
+      ...dest("rotate-mid"),
+      accessKeyId: "new-access-id",
+      secretAccessKey: "new-secret-val",
+    };
+    await saveStorage(server.deps, workspaceId, { kind: "s3", s3: initial });
+    const slow = slowProbeProxy();
+    try {
+      const { accessKeyId: _a, secretAccessKey: _s, ...withoutKeys } = initial;
+      const saveA = saveStorage(server.deps, workspaceId, {
+        kind: "s3",
+        s3: { ...withoutKeys, endpoint: slow.endpoint },
+      });
+      await slow.hit;
+      await saveStorage(server.deps, workspaceId, { kind: "s3", s3: rotated });
+      slow.release();
+      await expect(saveA).rejects.toMatchObject({ status: 409, code: "storage.changed" });
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.workspaceStorage)
+        .where(eq(schema.workspaceStorage.workspaceId, workspaceId));
+      expect(row?.secret).toBeTruthy();
+      const savedKeys = JSON.parse(storageSealer(server.deps.config.authSecret).open(row?.secret ?? "")) as {
+        accessKeyId: string;
+        secretAccessKey: string;
+      };
+      expect(savedKeys).toEqual({
+        accessKeyId: "new-access-id",
+        secretAccessKey: "new-secret-val",
+      });
     } finally {
       slow.stop();
     }

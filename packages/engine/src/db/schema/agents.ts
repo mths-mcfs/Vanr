@@ -61,8 +61,8 @@ export const agents = pgTable(
     assignmentCommandPolicy: text("assignment_command_policy", { enum: ["always", "when_safe", "never"] })
       .notNull()
       .default("when_safe"),
-    /** GitHub repositories the agent uses ("owner/repo" or "owner/*"); empty = all. */
-    repositories: jsonb("repositories").$type<string[]>().notNull().default([]),
+    /** GitHub repositories the agent uses ("owner/repo" or "owner/*"); null = all, [] = none. */
+    repositories: jsonb("repositories").$type<string[] | null>(),
     credentialId: text("credential_id"),
     /** null = the workspace's default budget. */
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),

@@ -5,7 +5,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { HttpError, notFound, param, readJson, readQuery } from "../http";
+import { badRequest, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { expectedVersion, versionOf } from "../integrations/versions";
 import {
   accessibleSourceSql,
@@ -111,8 +111,9 @@ export function registerNotifications(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/notifications/settings`, async (c) => {
     const me = requireMember(c);
     const settings = await settingsFor(c.get("deps").db, me.workspaceId, me.userId);
-    c.header("etag", `"${versionOf(settings)}"`);
-    return c.json(settings);
+    const version = versionOf(settings);
+    c.header("etag", `"${version}"`);
+    return c.json({ ...settings, version });
   });
 
   const settingsPatchSchema = settingsSchema
@@ -124,6 +125,14 @@ export function registerNotifications(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const { expectedVersion: expected, ...patch } = await readJson(c, settingsPatchSchema);
+    if (
+      (patch.channels !== undefined || patch.kinds !== undefined || patch.rules !== undefined) &&
+      expected === undefined
+    ) {
+      throw badRequest("expectedVersion is required when updating channels, kinds, or rules", {
+        field: "expectedVersion",
+      });
+    }
     const next = await saveSettings(deps.db, me.workspaceId, me.userId, patch, deps.now(), {
       expectedVersion: expected,
       validate: async (candidate, tx) => {
@@ -133,8 +142,9 @@ export function registerNotifications(app: Hono<AppEnv>) {
       },
     });
     await reclassify(deps, me.workspaceId, me.userId, next);
-    c.header("etag", `"${versionOf(next)}"`);
-    return c.json(next);
+    const version = versionOf(next);
+    c.header("etag", `"${version}"`);
+    return c.json({ ...next, version });
   };
 
   app.put(`${WORKSPACE}/notifications/settings`, updateSettings);

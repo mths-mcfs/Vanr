@@ -173,6 +173,22 @@ const uploadSessionsIssueId: MigrationDelta = {
   ],
 };
 
+const agentRepositoriesNullable: MigrationDelta = {
+  columns: [
+    {
+      table: "agents",
+      name: "repositories",
+      type: "jsonb",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+  removed: {
+    constraints: [{ table: "agents", name: "agents_repositories_not_null" }],
+  },
+};
+
 const cloudPauseAt: MigrationDelta = {
   columns: [
     {
@@ -226,6 +242,7 @@ const additions: MigrationDelta[] = [
   wikiOfficialVersionPinning,
   uploadSessionsIssueId,
   cloudPauseAt,
+  agentRepositoriesNullable,
 ];
 
 const sections = [
@@ -1923,6 +1940,53 @@ describe("the migrations", () => {
       ).toEqual([
         { id: "upl_rolling", issue_id: null },
         { id: "upl_task", issue_id: "iss_1" },
+      ]);
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0030 makes agents.repositories nullable, maps legacy [] to NULL, and preserves explicit []", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0030_")) ?? "";
+      expect(target).toStartWith("0030_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary, repositories)
+          values ('agt_legacy', 'w1', 'L', 'l', 'm', 'u1', '{}'::jsonb, true, '[]'::jsonb);
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary, archived_at, repositories)
+          values ('agt_list', 'w1', 'A', 'a', 'm', 'u1', '{}'::jsonb, false, now(), '["org/a"]'::jsonb);
+      `);
+      await run(target);
+      await pg.exec(`
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary, archived_at)
+          values ('agt_default', 'w1', 'D', 'd', 'm', 'u1', '{}'::jsonb, false, now());
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary, archived_at, repositories)
+          values ('agt_none', 'w1', 'N', 'n', 'm', 'u1', '{}'::jsonb, false, now(), '[]'::jsonb);
+      `);
+      const rows = (await pg.query("select id, repositories from agents order by id")).rows;
+      expect(rows).toEqual([
+        { id: "agt_default", repositories: null },
+        { id: "agt_legacy", repositories: null },
+        { id: "agt_list", repositories: ["org/a"] },
+        { id: "agt_none", repositories: [] },
       ]);
     } finally {
       await pg.close();

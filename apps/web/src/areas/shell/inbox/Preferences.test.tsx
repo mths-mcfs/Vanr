@@ -115,6 +115,23 @@ describe("notification preferences", () => {
     expect(saved(app.server)?.push).toBe(false);
   });
 
+  test("do not disturb sends only dndUntil so concurrent tab changes to push are preserved (#93)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await screen.findByRole("heading", { level: 2, name: "How you are reached" });
+    // Simulate another tab turning push off after this tab loaded.
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      push: false,
+    });
+    await app.user.click(screen.getByRole("button", { name: "Turn on" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
+    await waitFor(() => expect(saved(server)?.dndUntil).not.toBeNull());
+    expect(saved(server)?.push).toBe(false);
+    const quietCall = server.calls.findLast((c) => c.method === "setNotificationSettings");
+    expect(Object.keys(quietCall?.params ?? {}).sort()).toEqual(["dndUntil", "workspaceId"]);
+  });
+
   test("an edit made while Save is on its way stays a draft", async () => {
     const server = newServer();
     const held = server.hold("setNotificationSettings");

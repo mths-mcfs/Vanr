@@ -225,7 +225,7 @@ describe("an archived agent", () => {
       const after = (await call(t.ana, "GET", base)).body;
       expect(after.model).toBe("claude-haiku-5-5");
       expect(after.channels.map((ch: { id: string }) => ch.id)).toEqual([t.general]);
-      expect((await call(t.ana, "GET", `${base}/repositories`)).body.repositories).toEqual([]);
+      expect((await call(t.ana, "GET", `${base}/repositories`)).body.repositories).toBeNull();
       const skills = (await call(t.ana, "GET", `${base}/skills`)).body.skills;
       expect(skills.find((s: { id: string }) => s.id === skill.body.id)?.enabled).toBe(false);
     },

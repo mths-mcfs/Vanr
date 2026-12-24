@@ -108,12 +108,8 @@ function settingsOf(cfg: S3ConfigRow, keys: S3Keys): S3Settings {
   return { ...cfg, prefix: cleanPrefix(cfg.prefix), ...keys };
 }
 
-/** The form's configuration plus the keys (the new ones or the ones already saved). */
-async function resolveInput(
-  deps: AppDeps,
-  workspaceId: string,
-  input: S3Input,
-): Promise<{ cfg: S3ConfigRow; keys: S3Keys }> {
+/** Validates the endpoint and normalizes the form's S3 configuration. */
+async function buildS3Config(deps: AppDeps, input: S3Input): Promise<S3ConfigRow> {
   const endpoint = (
     await checkServerUrl(
       input.endpoint,
@@ -124,22 +120,24 @@ async function resolveInput(
   )
     .toString()
     .replace(/\/$/, "");
-  const cfg: S3ConfigRow = {
+  return {
     endpoint,
     region: input.region.trim(),
     bucket: input.bucket.trim(),
     prefix: cleanPrefix(input.prefix) || null,
     pathAddressing: input.pathAddressing,
   };
-  if (input.accessKeyId && input.secretAccessKey)
-    return {
-      cfg,
-      keys: { accessKeyId: input.accessKeyId.trim(), secretAccessKey: input.secretAccessKey.trim() },
-    };
-  const row = await storageRow(deps.db, workspaceId);
-  if (!row?.secret)
+}
+
+/** Uses the keys submitted in the form, or opens the saved ones from the provided row snapshot. */
+function resolveKeys(deps: AppDeps, input: S3Input, row: StorageRow | null): S3Keys {
+  if (input.accessKeyId && input.secretAccessKey) {
+    return { accessKeyId: input.accessKeyId.trim(), secretAccessKey: input.secretAccessKey.trim() };
+  }
+  if (!row?.secret) {
     throw new HttpError(400, "storage.credentials_missing", "Enter the access key and the secret");
-  return { cfg, keys: JSON.parse(storageSealer(deps.config.authSecret).open(row.secret)) as S3Keys };
+  }
+  return JSON.parse(storageSealer(deps.config.authSecret).open(row.secret)) as S3Keys;
 }
 
 export async function testStorage(
@@ -147,8 +145,9 @@ export async function testStorage(
   workspaceId: string,
   input: S3Input,
 ): Promise<StorageTestResult> {
-  const { cfg, keys } = await resolveInput(deps, workspaceId, input);
-  return probe(deps, cfg, keys);
+  const cfg = await buildS3Config(deps, input);
+  const row = input.accessKeyId && input.secretAccessKey ? null : await storageRow(deps.db, workspaceId);
+  return probe(deps, cfg, resolveKeys(deps, input, row));
 }
 
 const envOf = (deps: AppDeps): BucketEnv => ({
@@ -177,13 +176,13 @@ export async function saveStorage(
     storageCache.delete(workspaceId);
     return row;
   }
-  const { cfg, keys } = await resolveInput(deps, workspaceId, input.s3);
-  // Before the bucket test (no network for a change that can't be accepted anyway); capture the row version so a
-  // concurrent save finishing during the probe is rejected under lock instead of silently overwritten.
-  const seen = await deps.db.transaction(async (tx) => {
+  const cfg = await buildS3Config(deps, input.s3);
+  // Resolve inherited credentials and capture seenVersion from the exact same locked row so a concurrent
+  // credential rotation cannot make this save probe or write stale credentials.
+  const { seen, keys } = await deps.db.transaction(async (tx) => {
     const current = await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
     verifyExpected(input.expectedVersion, current);
-    return current;
+    return { seen: current, keys: resolveKeys(deps, input.s3, current) };
   });
   const seenVersion = storageVersionOf(seen);
   const test = await probe(deps, cfg, keys);

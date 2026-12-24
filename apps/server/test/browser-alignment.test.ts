@@ -9,7 +9,13 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
-import type { ApprovalRequest, ReviewRequest, ToolContext } from "../src/runtime/tools";
+import {
+  type ApprovalRequest,
+  hashOf,
+  planOf,
+  type ReviewRequest,
+  type ToolContext,
+} from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { type Answerer, pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -444,6 +450,108 @@ describe("the prompt-injection detector and the alignment critic", () => {
         text: "hello",
         expect: "fp-fill-1",
       });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "browser_fill payload hash binds input.text and rejects substituted text (#183)",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillHash");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        open,
+        answer: (req) => {
+          if (req.op === "browser.inspect") {
+            return {
+              ok: true,
+              data: {
+                url: "https://shop.test/form",
+                allowed: true,
+                element: {
+                  tag: "input",
+                  type: "text",
+                  label: "Query",
+                  role: null,
+                  href: null,
+                  form: null,
+                  submits: false,
+                  editable: true,
+                  control: true,
+                },
+                fingerprint: "fp-same",
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const fill = tools.find((t) => t.name === "browser_fill");
+      if (!fill) throw new Error("browser_fill missing");
+      const ctx = {
+        deps: server.deps,
+        workspaceId,
+        agent,
+        channel: { id: general },
+        runId: newId("run"),
+        flags: [],
+        asker: { id: ana.user.id, role: "owner", name: "Ana" },
+      } as unknown as ToolContext;
+      const planA = await planOf(ctx, fill, { target: "#q", text: "safe" });
+      const planB = await planOf(ctx, fill, { target: "#q", text: "tampered" });
+      expect(hashOf("browser_fill", planA, { target: "#q", text: "safe" })).not.toBe(
+        hashOf("browser_fill", planB, { target: "#q", text: "tampered" }),
+      );
+      expect(planA.payload).toMatchObject({ effect: { text: "safe", fingerprint: "fp-same" } });
+      expect(planB.payload).toMatchObject({ effect: { text: "tampered", fingerprint: "fp-same" } });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "legacy runner without browser.fill_expect.1 is refused before sending browser.inspect fill (#183)",
+    async () => {
+      const seenOps: string[] = [];
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillLegacy");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        legacyBrowser: true,
+        open,
+        answer: (req) => {
+          seenOps.push(req.op);
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: ana, tools });
+      const res = await run.call("browser_fill", { target: "#q", text: "hello" }, { runId: newId("run") });
+      expect(res.isError).toBe(true);
+      expect(res.content).toContain("too old");
+      expect(seenOps).not.toContain("browser.inspect");
+      expect(seenOps).not.toContain("browser.act");
     },
     SERVER_TEST_MS,
   );

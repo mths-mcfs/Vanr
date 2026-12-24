@@ -1,6 +1,10 @@
 // Routine webhook rate limiting (#60): per hook id and per verified client IP on 401 failures.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { WEBHOOK_AUTH_FAIL_LIMIT, WEBHOOK_HOOK_LIMIT } from "../src/routes/routines";
+import {
+  WEBHOOK_AUTH_FAIL_LIMIT,
+  WEBHOOK_HOOK_LIMIT,
+  WEBHOOK_UNKNOWN_HOOK_LIMIT,
+} from "../src/routes/routines";
 import type { RunningServer } from "../src/server";
 import { signWebhook } from "../src/webhook-signature";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -111,12 +115,12 @@ describe("routine webhook rate limits (#60)", () => {
     "limits 401 failures per verified client IP and ignores spoofed X-Forwarded-For from untrusted peer",
     async () => {
       const hook = await createHook(server, "auth");
+      const hookB = await createHook(server, "auth-b");
       const attackerIp = "203.0.113.5";
       const goodIp = "203.0.113.6";
       for (let i = 0; i < WEBHOOK_AUTH_FAIL_LIMIT.max; i++) {
         expect((await sendBad(server, hook.path, attackerIp)).status).toBe(401);
       }
-      // Same verified client IP is throttled before accepting even another request (including a signed one).
       const throttled = await sendBad(server, hook.path, attackerIp);
       expect(throttled.status).toBe(429);
       const body = (await throttled.json()) as { error: { params: { retryAfterSeconds: number } } };
@@ -124,7 +128,9 @@ describe("routine webhook rate limits (#60)", () => {
       expect((await sendSigned(server, hook.path, hook.secret, "blocked-signed", attackerIp)).status).toBe(
         429,
       );
-      // A different verified client IP behind the trusted proxy still succeeds.
+      // A legitimately signed delivery to hook B from the same NAT IP still succeeds.
+      expect((await sendSigned(server, hookB.path, hookB.secret, "nat-ok-b", attackerIp)).status).toBe(202);
+      // A different verified client IP behind the trusted proxy still succeeds on hook A.
       expect((await sendSigned(server, hook.path, hook.secret, "good-1", goodIp)).status).toBe(202);
 
       // Untrusted peer spoofing different X-Forwarded-For values shares one peer bucket and still hits 429.
@@ -134,6 +140,25 @@ describe("routine webhook rate limits (#60)", () => {
       }
       expect((await sendBad(untrustedServer, untrustedHook.path, "192.0.2.250")).status).toBe(429);
       await Promise.all([server.deps.runtime.settle(), untrustedServer.deps.runtime.settle()]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "unknown and malformed hook IDs are isolated and throttled without affecting active hooks",
+    async () => {
+      const active = await createHook(server, "active");
+      const spammerIp = "198.51.100.77";
+      for (let i = 0; i < WEBHOOK_UNKNOWN_HOOK_LIMIT.max; i++) {
+        const path =
+          i % 2 === 0 ? `/api/v1/hooks/routines/not-a-hook-${i}` : `/api/v1/hooks/routines/hook_missing_${i}`;
+        expect((await sendBad(server, path, spammerIp)).status).toBe(404);
+      }
+      expect((await sendBad(server, "/api/v1/hooks/routines/hook_missing_overflow", spammerIp)).status).toBe(
+        429,
+      );
+      expect((await sendSigned(server, active.path, active.secret, "still-ok", spammerIp)).status).toBe(202);
+      await server.deps.runtime.settle();
     },
     SERVER_TEST_MS,
   );

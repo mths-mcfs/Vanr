@@ -154,6 +154,82 @@ describe("visibility filter before LIMIT (#54)", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "cross-workspace agent link does not grant approval visibility, and non-accepted/cross-workspace actions do not grant proposal visibility",
+    async () => {
+      const wsA = await team();
+      const wsB = await team();
+      // Move Beto into workspace B as owner of an agent in workspace B, and point a workspace A approval at wsB.lia.id.
+      const { id: crossApv } = await pendingIn(wsA.workspaceId, wsB.lia.id, wsA.secret, wsA.ana.user.id);
+      const carlaApvs = await call(wsA.carla, "GET", `${wsA.w}/approvals`);
+      expect(carlaApvs.status).toBe(200);
+      expect((carlaApvs.body.approvals as { id: string }[]).some((a) => a.id === crossApv)).toBe(false);
+      await server.deps.db.insert(members).values({
+        workspaceId: wsA.workspaceId,
+        userId: wsB.beto.user.id,
+        role: "member",
+        handle: "betob",
+      });
+      const betoRes = await call(wsB.beto, "GET", `${wsA.w}/approvals`);
+      expect(betoRes.status).toBe(200);
+      expect((betoRes.body.approvals as { id: string }[]).some((a) => a.id === crossApv)).toBe(false);
+
+      // Rejected proposal in #secret with a stray revertible proposal_applied action (same or other workspace) stays hidden from non-readers.
+      const rejProp = newId("prp");
+      const crossAccProp = newId("prp");
+      await server.deps.db.insert(proposals).values([
+        {
+          id: rejProp,
+          workspaceId: wsA.workspaceId,
+          agentId: wsA.lia.id,
+          recipientAgentId: wsA.lia.id,
+          targetKind: "agent_prompt",
+          title: "Rejected secret",
+          before: "a",
+          after: "b",
+          status: "rejected",
+          channelId: wsA.secret,
+        },
+        {
+          id: crossAccProp,
+          workspaceId: wsA.workspaceId,
+          agentId: wsA.lia.id,
+          recipientAgentId: wsA.lia.id,
+          targetKind: "agent_prompt",
+          title: "Cross action secret",
+          before: "a",
+          after: "b",
+          status: "accepted",
+          channelId: wsA.secret,
+        },
+      ]);
+      await server.deps.db.insert(schema.reversibleActions).values([
+        {
+          id: newId("act"),
+          workspaceId: wsA.workspaceId,
+          agentId: wsA.lia.id,
+          kind: "proposal_applied",
+          target: { type: "proposal", id: rejProp },
+          revertibleUntil: new Date(Date.now() + 60_000),
+        },
+        {
+          id: newId("act"),
+          workspaceId: wsB.workspaceId,
+          agentId: wsB.lia.id,
+          kind: "proposal_applied",
+          target: { type: "proposal", id: crossAccProp },
+          revertibleUntil: new Date(Date.now() + 60_000),
+        },
+      ]);
+      const anaProps = await call(wsA.ana, "GET", `${wsA.w}/proposals`);
+      expect(anaProps.status).toBe(200);
+      const anaPropIds = (anaProps.body.proposals as { id: string }[]).map((p) => p.id);
+      expect(anaPropIds).not.toContain(rejProp);
+      expect(anaPropIds).not.toContain(crossAccProp);
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("edit and approve", () => {});

@@ -438,6 +438,8 @@ export type {
   NotificationReason,
   NotificationRule,
   NotificationSettings,
+  NotificationSettingsPatch,
+  NotificationSettingsView,
   NotificationTab,
   NotifyToggle,
 } from "./notifications.ts";

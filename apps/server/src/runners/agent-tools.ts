@@ -28,6 +28,7 @@ import { storableText } from "@vanr/engine/props";
 import {
   type AgentRef,
   type BlockedLoad,
+  BROWSER_FILL_EXPECT_FEATURE,
   type BrowserActResult,
   type BrowserInspectResult,
   CODE_EVAL_FEATURE,
@@ -1678,6 +1679,11 @@ async function fillPlan(
   checked: RunnerRow,
 ): Promise<ToolPlan> {
   const runner = browserOf(await ready(ctx, checked));
+  if (!ctx.deps.runners.has(runner.id, BROWSER_FILL_EXPECT_FEATURE)) {
+    throw new ToolInputError(
+      "This runner is too old to guard browser_fill against page changes. Ask whoever paired it to update it.",
+    );
+  }
   const r = await inspect(ctx, runner, { action: "fill", selector: input.target });
   const site = hostOf(r.url);
   return alignmentCheck(
@@ -1690,6 +1696,7 @@ async function fillPlan(
         tool: "browser_fill",
         action: "fill",
         selector: input.target,
+        text: input.text,
         url: r.url,
         element: r.element,
         fingerprint: r.fingerprint,

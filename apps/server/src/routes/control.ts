@@ -266,7 +266,7 @@ function visibleApprovalsSql(me: WorkspaceMember): SQL {
   const ownerLeft = can(me.role, "manage_agents")
     ? sql`or (${approvals.status} = 'pending' and not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId}))`
     : sql``;
-  const deciderOrOwner = sql`coalesce(case when ${agents.isPrimary} then ${approvals.requesterUserId} = ${me.userId} else (${agents.ownerUserId} = ${me.userId} ${ownerLeft}) end, false)`;
+  const deciderOrOwner = sql`(${agents.id} is not null and coalesce(case when ${agents.isPrimary} then ${approvals.requesterUserId} = ${me.userId} else (${agents.ownerUserId} = ${me.userId} ${ownerLeft}) end, false))`;
   const noChannel = can(me.role, "configure")
     ? sql`${approvals.channelId} is null`
     : sql`(${approvals.channelId} is null and (${approvals.sectorId} is null or ${approvals.sectorId} in (select ${schema.sectorMembers.sectorId} from ${schema.sectorMembers} where ${schema.sectorMembers.workspaceId} = ${me.workspaceId} and ${schema.sectorMembers.userId} = ${me.userId})))`;
@@ -283,7 +283,7 @@ function visibleProposalsSql(me: WorkspaceMember, at: Date): SQL {
     when 'agent_prompt' then ${canManage ? sql`true` : sql`exists (select 1 from ${agents} where ${agents.id} = ${proposals.recipientAgentId} and ${agents.workspaceId} = ${me.workspaceId} and ${agents.ownerUserId} = ${me.userId})`}
     else false
   end`;
-  const activeDecision = sql`(${proposals.status} = 'pending' or exists (select 1 from ${reversibleActions} where ${reversibleActions.kind} = 'proposal_applied' and ${reversibleActions.target}->>'id' = ${proposals.id} and ${reversibleActions.revertibleUntil} > ${at.toISOString()}::timestamptz))`;
+  const activeDecision = sql`(${proposals.status} = 'pending' or (${proposals.status} = 'accepted' and exists (select 1 from ${reversibleActions} where ${reversibleActions.workspaceId} = ${me.workspaceId} and ${reversibleActions.kind} = 'proposal_applied' and ${reversibleActions.target}->>'id' = ${proposals.id} and ${reversibleActions.revertibleUntil} > ${at.toISOString()}::timestamptz)))`;
   return sql`(${proposals.channelId} is null or ${proposals.decidedBy} = ${me.userId} or (${activeDecision} and (${decidesTarget})) or ${proposals.channelId} in ${readableChannelsSql(me)})`;
 }
 
@@ -298,7 +298,10 @@ export function registerControl(app: Hono<AppEnv>) {
       await db
         .select({ row: approvals })
         .from(approvals)
-        .leftJoin(agents, eq(agents.id, approvals.agentId))
+        .leftJoin(
+          agents,
+          and(eq(agents.id, approvals.agentId), eq(agents.workspaceId, approvals.workspaceId)),
+        )
         .where(
           and(
             eq(approvals.workspaceId, me.workspaceId),
