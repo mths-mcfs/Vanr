@@ -2,7 +2,7 @@
 // connection. The envelope goes as it was approved: nothing parses it, and either every recipient is accepted or
 // nothing is sent.
 import { once } from "node:events";
-import { connect } from "node:net";
+import { connect, isIP } from "node:net";
 import { Readable } from "node:stream";
 import { PRODUCT } from "@vanr/product";
 import SMTPConnection from "nodemailer/lib/smtp-connection";
@@ -81,6 +81,7 @@ export async function smtpSend(
   const from = envelopeAddress("from", envelope.from);
   const to = envelope.to.map((a) => envelopeAddress("to", a));
   const { host, port, security, timeoutMs = 15_000 } = opts;
+  const bareHost = host.replace(/^\[|\]$/g, "");
   const socket = connect({ host: await socketAddress(host, security !== "none", opts.policy), port });
   try {
     await once(socket, "connect", { signal: AbortSignal.timeout(timeoutMs) });
@@ -90,8 +91,9 @@ export async function smtpSend(
   }
   const smtp = new SMTPConnection({
     connection: socket,
-    host,
-    servername: host,
+    host: bareHost,
+    // RFC 6066 §3: an IP literal is never a TLS server name; Nodemailer omits SNI when servername is unset.
+    servername: isIP(bareHost) ? undefined : host,
     secure: security === "tls",
     requireTLS: security === "starttls",
     ignoreTLS: security === "none",

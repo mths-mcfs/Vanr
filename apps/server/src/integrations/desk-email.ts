@@ -11,6 +11,7 @@ import type { AppDeps } from "../context";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
+import { listMessages, readMessage } from "./mail-composio";
 import { isAddress } from "./mail-rules";
 import { buildMail, type ParsedMail, parseMail } from "./mime";
 import { outsideText } from "./outside-text";
@@ -82,7 +83,7 @@ const SINGLE_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const isValidHostname = (v: string) => v.length <= 253 && DOMAIN_RE.test(v) && !isIPv4(v);
 
-export type MailAuthProfile = "custom" | "gmail" | "fastmail" | "outlook";
+export type MailAuthProfile = "custom" | "gmail" | "fastmail" | "outlook" | "icloud" | "yahoo" | "zoho";
 
 export interface MailAuthTrust {
   profile: MailAuthProfile;
@@ -96,6 +97,21 @@ const PRESET_AUTH_TRUST: Readonly<Record<string, PresetTrust>> = {
   gmail: { profile: "gmail", exactAuthServIds: ["mx.google.com"], authServSuffixes: [] },
   fastmail: { profile: "fastmail", exactAuthServIds: [], authServSuffixes: ["messagingengine.com"] },
   outlook: { profile: "outlook", exactAuthServIds: [], authServSuffixes: ["protection.outlook.com"] },
+  icloud: {
+    profile: "icloud",
+    exactAuthServIds: ["mx.mail.icloud.com"],
+    authServSuffixes: ["mail.icloud.com", "icloud.com", "me.com"],
+  },
+  yahoo: {
+    profile: "yahoo",
+    exactAuthServIds: [],
+    authServSuffixes: ["yahoo.com", "yahoodns.net", "yahoo-inc.com"],
+  },
+  zoho: {
+    profile: "zoho",
+    exactAuthServIds: ["mx.zoho.com"],
+    authServSuffixes: ["zoho.com", "zoho.eu", "zoho.in", "zohomail.com", "zohocorp.com"],
+  },
 };
 
 export function normalizeEmailAuthServId(raw?: string | null): string | null {
@@ -125,7 +141,7 @@ function normalizeHopHost(raw: string): string | null {
 
 export function resolveMailAuthTrust(
   bridge: Pick<BridgeRow, "accountRef">,
-  account: Pick<MailAccountRow, "preset">,
+  account: Pick<MailAccountRow, "preset"> & { provider?: string | null },
   imapHost?: string | null,
 ): MailAuthTrust | null {
   const normImap = imapHost ? normalizeHopHost(imapHost) : null;
@@ -140,7 +156,7 @@ export function resolveMailAuthTrust(
       internalHosts,
     };
   }
-  const preset = PRESET_AUTH_TRUST[account.preset?.trim().toLowerCase() ?? ""];
+  const preset = PRESET_AUTH_TRUST[(account.preset ?? account.provider ?? "").trim().toLowerCase()];
   if (!preset) return null;
   return {
     ...preset,
@@ -841,6 +857,7 @@ function inspectFromComments(
 interface ReceivedWalkState {
   gmailIngressCrossed: boolean;
   fastmailMilterHost: string | null;
+  providerIngressCrossed?: boolean;
 }
 
 function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: ReceivedWalkState): boolean {
@@ -923,6 +940,21 @@ function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: Receive
     );
   }
 
+  if (trust.profile === "icloud" || trust.profile === "yahoo" || trust.profile === "zoho") {
+    if (state.providerIngressCrossed) return false;
+    const trusted = (h: string) =>
+      trust.authServSuffixes.some((suf) => domainAligned(h, suf, true)) ||
+      trust.exactAuthServIds.includes(h) ||
+      trust.internalHosts.includes(h);
+    if (!trusted(by)) return false;
+    if (hop.from === null) return true;
+    const from = normalizeHopHost(hop.from);
+    if (!from) return false;
+    if (trusted(from)) return true;
+    state.providerIngressCrossed = true;
+    return true;
+  }
+
   // Explicit accountRef: strictly local no-from delivery or verified loopback-only handoff.
   const isCustomBy = (h: string) => isLoopbackName(h) || isLoopbackIp(h) || trust.internalHosts.includes(h);
   const isCustomFrom = (h: string) =>
@@ -944,7 +976,11 @@ export function isSenderAuthenticated(
   const normFrom = from.trim().toLowerCase();
   const fromDom = normFrom.slice(normFrom.lastIndexOf("@") + 1);
   if (!isValidHostname(fromDom)) return false;
-  const walkState: ReceivedWalkState = { gmailIngressCrossed: false, fastmailMilterHost: null };
+  const walkState: ReceivedWalkState = {
+    gmailIngressCrossed: false,
+    fastmailMilterHost: null,
+    providerIngressCrossed: false,
+  };
   let [hasPass, dmarcFailed] = [false, false];
   for (const h of headers) {
     if (h.name === "received") {
@@ -1076,7 +1112,7 @@ export async function activeImapConn(
     .from(mc)
     .where(and(eq(mc.id, id), eq(mc.workspaceId, wsId)));
   const [row] = lock ? await q.for("share") : await q;
-  return row?.via === "imap" && row.status === "active" ? row : null;
+  return row?.status === "active" && (row.via === "imap" || row.via === "composio") ? row : null;
 }
 
 export async function requireActiveImapConn(db: Db, wsId: string, rawId?: string | null) {
@@ -1087,8 +1123,10 @@ export async function requireActiveImapConn(db: Db, wsId: string, rawId?: string
     .from(mc)
     .where(and(eq(mc.id, id), eq(mc.workspaceId, wsId)));
   if (!row) throw notFound("Mail connection not found");
-  if (row.via !== "imap")
-    throw badRequest("Email bridge requires an IMAP mail connection", { field: "mailConnectionId" });
+  if (row.via !== "imap" && row.via !== "composio")
+    throw badRequest("Email bridge requires an IMAP or Composio mail connection", {
+      field: "mailConnectionId",
+    });
   if (row.status !== "active")
     throw badRequest("Linked mail connection must be active", { field: "mailConnectionId" });
   return row;
@@ -1100,8 +1138,12 @@ export async function testDeskEmailBridge(
   bridge: BridgeRow,
 ): Promise<T.DeskBridgeTestResult> {
   const account = await activeImapConn(deps.db, wsId, bridge.mailConnectionId);
-  if (!account) return { ok: false, status: null, message: "Linked IMAP mail connection is unavailable" };
+  if (!account) return { ok: false, status: null, message: "Linked mail connection is unavailable" };
   try {
+    if (account.via === "composio") {
+      const messages = await listMessages(deps, account, { folder: "INBOX", limit: 100 });
+      return { ok: true, status: 200, message: `INBOX verified (${messages.length} messages)` };
+    }
     const box = await withImap(deps, account, (imap) => imap.open("INBOX", true));
     return { ok: true, status: 200, message: `INBOX verified (${box.exists} messages)` };
   } catch (err) {
@@ -1271,7 +1313,7 @@ async function ingestEmail(
   account: MailAccountRow,
   uidValidity: number | null,
   imapHost: string,
-  item: { uid: number; raw: string; mail: ParsedMail },
+  item: { uid: number | string; raw: string; mail: ParsedMail },
   hooks: EmailPollHooks,
 ): Promise<"created" | "duplicate" | "skipped" | "stopped"> {
   const { uid, raw, mail } = item;
@@ -1496,7 +1538,75 @@ function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
   return copy ?? buf;
 }
 
+async function pollOneComposio(
+  deps: AppDeps,
+  bridge: BridgeRow,
+  account: MailAccountRow,
+  hooks: EmailPollHooks,
+): Promise<number> {
+  const summaries = await listMessages(deps, account, { folder: "INBOX", limit: 100 });
+  const ordered = [...summaries].sort(
+    (a, b) => (Date.parse(a.date ?? "") || 0) - (Date.parse(b.date ?? "") || 0),
+  );
+  const raw = bridge.mailCursorJson;
+  const same = raw?.accountId === account.id && raw.folder === "INBOX" && raw.uidValidity === null;
+  const rawSeen = raw?.seen;
+  const seen = new Set<string>(
+    same && Array.isArray(rawSeen) ? rawSeen.filter((id): id is string => typeof id === "string") : [],
+  );
+  const save = (lastUid: number, ids: Iterable<string>) =>
+    deps.db
+      .update(bridges)
+      .set({
+        mailCursorJson: {
+          accountId: account.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid,
+          seen: [...ids].slice(-200),
+        },
+      })
+      .where(
+        and(
+          eq(bridges.id, bridge.id),
+          eq(bridges.enabled, true),
+          eq(bridges.mailConnectionId, account.id),
+          eq(bridges.destinationEpoch, bridge.destinationEpoch),
+        ),
+      );
+  const newest = ordered.reduce((max, m) => Math.max(max, Date.parse(m.date ?? "") || 0), 0);
+  if (!same) {
+    await save(
+      newest,
+      ordered.map((m) => m.id),
+    );
+    return 0;
+  }
+  const fresh = ordered.filter((m) => !seen.has(m.id)).slice(0, Math.max(1, hooks.maxPerPoll));
+  let ingested = 0;
+  let lastUid = typeof raw?.lastUid === "number" ? raw.lastUid : 0;
+  for (const item of fresh) {
+    const msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
+    const res = await ingestEmail(
+      deps,
+      bridge,
+      account,
+      null,
+      account.provider === "gmail" ? "imap.gmail.com" : "outlook.office365.com",
+      { uid: msg.id, raw: msg.raw, mail: msg },
+      hooks,
+    );
+    if (res === "stopped") return ingested;
+    if (res === "created") ingested++;
+    seen.add(msg.id);
+    lastUid = Math.max(lastUid, Date.parse(msg.date ?? "") || 0);
+    await save(lastUid, seen);
+  }
+  return ingested;
+}
+
 async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow, hooks: EmailPollHooks) {
+  if (account.via === "composio") return pollOneComposio(deps, bridge, account, hooks);
   const found = await withImap(deps, account, async (imap, secret) => {
     const { uidValidity } = await imap.open("INBOX", true);
     const p = parseCursor(bridge.mailCursorJson);
@@ -1570,7 +1680,7 @@ export async function pollDeskEmailBridgesInternal(
   const cond = and(
     eq(bridges.provider, "email_imap"),
     eq(bridges.enabled, true),
-    eq(mc.via, "imap"),
+    inArray(mc.via, ["imap", "composio"]),
     eq(mc.status, "active"),
   );
   const rows = await deps.db

@@ -319,6 +319,43 @@ test.each(["imap", "tls", "starttls"] as const)(
   },
 );
 
+test.each(["imap", "smtp"] as const)(
+  "%s: connects over TLS to an IP literal without setting SNI to the IP (RFC 6066)",
+  async (kind) => {
+    const received: Buffer[] = [];
+    const server = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.on("data", (chunk) => {
+        received.push(Buffer.from(chunk));
+        socket.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      const opts = { host: "127.0.0.1", port, policy: LOCAL, user: "u", password: "p", timeoutMs: 1_500 };
+      const err =
+        kind === "imap"
+          ? await ImapClient.open({ ...opts, secure: true }).catch((e: unknown) => e)
+          : await smtpSend(
+              { ...opts, security: "tls" },
+              { from: "a@b.test", to: ["c@d.test"] },
+              "Subject: x\r\n\r\nhi",
+            ).catch((e: unknown) => e);
+      const hello = Buffer.concat(received);
+      expect([hello[0], ErrMsg(err)]).toEqual([
+        0x16,
+        expect.not.stringMatching(/ServerName|IP address|SNI/i),
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
+
+const ErrMsg = (err: unknown) => String(err instanceof Error ? err.message : err);
+
 describe("MIME: what postal-mime would accept and the sender check doesn't", () => {
   test.each([
     ["two From headers", "From: boss@client.test\r\nFrom: evil@bad.test"],

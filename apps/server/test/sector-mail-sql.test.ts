@@ -8,7 +8,7 @@ import { newId } from "@vanr/engine/ids";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { and, eq, isNull } from "drizzle-orm";
 import { sectorDataSource } from "../src/integrations/databases";
-import { buildMail } from "../src/integrations/mime";
+import { buildMail, parseMail } from "../src/integrations/mime";
 import { sectorMailbox } from "../src/integrations/sector-mail";
 import { pgliteGuardedConnector } from "../src/integrations/sql-identity";
 import { recordUsage, releaseUsage, reserveUsage } from "../src/integrations/usage";
@@ -458,7 +458,7 @@ describe("mail:<id> in a process (G9)", () => {
 });
 
 describe("the effect policy of a sector resource", () => {
-  test("reads are K0, a send K2 and always asked, any other name (a reply too) K3", async () => {
+  test("reads are K0, a send or reply K2 and always asked, any other name K3", async () => {
     const policy = processEffectPolicy(() => server.deps);
     const sectorId = await newSector("Policy");
     const classify = (service: string, action: string) =>
@@ -468,7 +468,7 @@ describe("the effect policy of a sector resource", () => {
     expect(await classify(`data_source:${sourceId}`, "insert")).toBe("K3");
     expect(await classify(`mail:${mailboxId}`, "search")).toBe("K0");
     expect(await classify(`mail:${mailboxId}`, "read")).toBe("K0");
-    expect(await classify(`mail:${mailboxId}`, "reply")).toBe("K3");
+    expect(await classify(`mail:${mailboxId}`, "reply")).toBe("K2");
     expect(await classify(`mail:${mailboxId}`, "send")).toBe("K2");
     expect(await classify(`mail:${mailboxId}`, "delete")).toBe("K3");
     const approval = (tool: string) => policy.approval?.({ workspaceId, sectorId, tool });
@@ -581,18 +581,65 @@ describe("mail:<id>: reply, recipients, quota and the server's failures", () => 
   const send = (input: Record<string, unknown>) =>
     mailStep("send", { to: ["buyer@partner.test"], subject: "Quote", text: "Here it is", ...input }, "K2");
 
-  test("a reply is refused, even approved, and nothing goes out", async () => {
+  test("a reply shows its recipient before approval and threads the original message", async () => {
     const sector = await newSector("Reply");
     await grant(sector, "mail_connection", mailboxId, mailPolicy({ sendsPerDay: 5 }));
     const uid = deliver("Please reply");
+    const original = await parseMail(
+      mail.folders.get("INBOX")?.messages.find((m) => m.uid === uid)?.raw ?? "",
+    );
     const sentBefore = mail.sent.length;
-    const asked = await runSteps(sector, [mailStep("reply", { uid, text: "Sure" }, "K2")]);
+    const asked = await runSteps(sector, [
+      mailStep("reply", { uid, to: ["buyer@partner.test"], text: "Sure" }, "K2"),
+    ]);
     expect(asked.run?.status).toBe("waiting");
+    const card = JSON.stringify((await decisionOf(asked.runId))?.payload);
+    expect(card).toContain("buyer@partner.test");
     const after = await approve(asked.runId);
-    expect(after.run?.status).toBe("failed");
-    expect(after.steps[0]?.error).toContain('can\'t "reply" yet');
-    expect(mail.sent.length).toBe(sentBefore);
-    expect(await usageOf(sector, "mail_send")).toHaveLength(0);
+    expect(after.run?.status).toBe("succeeded");
+    expect(mail.sent.length).toBe(sentBefore + 1);
+    expect(mail.sent.at(-1)?.to).toEqual(["buyer@partner.test"]);
+    const sent = await parseMail(mail.sent.at(-1)?.raw ?? "");
+    expect([sent.subject, sent.inReplyTo, sent.references, sent.text]).toEqual([
+      "Re: Please reply",
+      original.messageId,
+      original.messageId,
+      "Sure",
+    ]);
+    expect(await usageOf(sector, "mail_send")).toHaveLength(1);
+  });
+
+  test("a reply resolves Reply-To and refuses a recipient that is not the real sender", async () => {
+    const sector = await newSector("ReplyTo");
+    await grant(
+      sector,
+      "mail_connection",
+      mailboxId,
+      mailPolicy({ sendsPerDay: 5, recipientAllowlist: ["@partner.test"] }),
+    );
+    const uid = mail.deliver(
+      "INBOX",
+      `Reply-To: support@partner.test\r\n${buildMail({
+        from: "buyer@partner.test",
+        to: [mail.user],
+        subject: "Ticket",
+        text: "Help",
+        date: new Date(),
+        messageId: `<rt-${++n}@partner.test>`,
+      })}`,
+    );
+    const wrong = await runSteps(sector, [
+      mailStep("reply", { uid, to: ["buyer@partner.test"], text: "No" }, "K2"),
+    ]);
+    const refused = await approve(wrong.runId);
+    expect(refused.run?.status).toBe("failed");
+    expect(refused.steps[0]?.error).toContain("goes to support@partner.test");
+    const ok = await runSteps(sector, [
+      mailStep("reply", { uid, to: ["support@partner.test"], text: "Hi" }, "K2"),
+    ]);
+    const after = await approve(ok.runId);
+    expect(after.run?.status).toBe("succeeded");
+    expect(mail.sent.at(-1)?.to).toEqual(["support@partner.test"]);
   });
 
   test("the approval shows every recipient; a cc outside the grant's list is refused", async () => {

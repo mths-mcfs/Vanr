@@ -1434,7 +1434,7 @@ function makeRecallToolAccessChecker(ctx: ToolContext): RecallToolAccessChecker 
                 boxes.map((b) => b.accountId),
               ),
               eq(mailConnections.status, "active"),
-              eq(mailConnections.via, "imap"),
+              inArray(mailConnections.via, ["imap", "composio"]),
             ),
           );
         const rules = await channelRulesOf(ctx.deps.db, ctx.workspaceId, ctx.agent.id);

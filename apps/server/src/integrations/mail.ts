@@ -20,6 +20,7 @@ import { conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { backTo, type Starter, saveState, takeState, type Viewer } from "./connectors";
 import { ImapClient, ImapError, type ImapFolder } from "./imap";
+import { listFolders, transmitComposioMail } from "./mail-composio";
 import { defaultPolicy, isAddress, MAIL_ACTIONS, normalizePolicy, policyInput } from "./mail-rules";
 import { assertReachableHost, type NetPolicy, netPolicy } from "./net";
 import { outsideText } from "./outside-text";
@@ -294,6 +295,10 @@ export async function transmitMail(
   envelope: { from: string; to: string[] },
   raw: string,
 ): Promise<void> {
+  if (account.via === "composio") {
+    await transmitComposioMail(deps, account, envelope, raw);
+    return;
+  }
   let sentOut = false;
   let ambiguous = false;
   try {
@@ -600,6 +605,7 @@ const toFolder = (f: ImapFolder): MailFolder => ({
 });
 
 export async function foldersOf(deps: AppDeps, row: MailAccountRow): Promise<MailFolder[]> {
+  if (row.via === "composio") return (await listFolders(deps, row)).map(toFolder);
   return withImap(deps, row, async (imap) => (await imap.folders()).map(toFolder));
 }
 

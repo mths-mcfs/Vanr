@@ -1,7 +1,7 @@
 // IMAP over ImapFlow: only what an agent's mailbox uses (list folders, search, read, flag and move). Direct TLS
 // (993) or plain text in the tests. ImapFlow speaks the protocol; what it doesn't bound is kept here: where the
 // connection goes, and how many bytes and how long one call may take.
-import { connect as netConnect } from "node:net";
+import { isIP, connect as netConnect } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { PRODUCT } from "@vanr/product";
 import { ImapFlow, type ImapFlowError, type SearchObject } from "imapflow";
@@ -99,8 +99,10 @@ export class ImapClient {
       auth: { user: opts.user, pass: opts.password },
       transport: {
         connect: (_to, onConnect) => {
+          // RFC 6066 §3: an IP literal is never a TLS server name; send no SNI for it.
+          const bareHost = host.replace(/^\[|\]$/g, "");
           const socket = secure
-            ? tlsConnect({ ...to, servername: host }, onConnect)
+            ? tlsConnect({ ...to, ...(isIP(bareHost) ? {} : { servername: host }) }, onConnect)
             : netConnect(to, onConnect);
           // ImapFlow's own limits are per reply; a call answered with many small ones is only bounded here.
           socket.on("data", (chunk: Buffer) => {
