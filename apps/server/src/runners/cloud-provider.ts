@@ -591,34 +591,51 @@ export class E2BProvider implements ComputerProvider {
   }
 
   /** Starts Xvfb and XFCE on the first screen action (the same commands as E2B's desktop SDK). */
-  private async display(id: string, sbx: E2BSandbox) {
-    if (this.displays.has(id)) return;
-    const up = async (check: string) =>
-      (
-        await sbx.commands.run(`${check} >/dev/null 2>&1 && echo up || echo down`, { envs: SCREEN_ENV })
-      ).stdout.trim() === "up";
+  private async display(id: string, sbx: E2BSandbox, deadlineAt: number) {
+    if (this.displays.has(id)) {
+      this.remainingTimeout(deadlineAt);
+      return;
+    }
+    const up = async (check: string) => {
+      const timeoutMs = this.remainingTimeout(deadlineAt);
+      return (
+        (
+          await sbx.commands.run(`${check} >/dev/null 2>&1 && echo up || echo down`, {
+            envs: SCREEN_ENV,
+            timeoutMs,
+          })
+        ).stdout.trim() === "up"
+      );
+    };
     const waitFor = async (check: string, seconds: number) => {
       for (let i = 0; i < seconds * 2; i++) {
         if (await up(check)) return true;
-        await Bun.sleep(500);
+        const leftMs = this.remainingTimeout(deadlineAt);
+        await Bun.sleep(Math.min(500, leftMs));
+        this.remainingTimeout(deadlineAt);
       }
       return false;
     };
     if (!(await up(`xdpyinfo -display ${DISPLAY}`))) {
+      this.remainingTimeout(deadlineAt);
       const x = await sbx.commands.run(
         `Xvfb ${DISPLAY} -ac -screen 0 ${SCREEN.width}x${SCREEN.height}x24 -retro -dpi 96 -nolisten tcp -nolisten unix`,
         { background: true, timeoutMs: 0 },
       );
       await x.disconnect();
+      this.remainingTimeout(deadlineAt);
       if (!(await waitFor(`xdpyinfo -display ${DISPLAY}`, 10)))
         throw new Error("The screen did not start on the cloud computer (Xvfb).");
     }
     if (!(await up("pgrep -x xfce4-session"))) {
+      this.remainingTimeout(deadlineAt);
       const desk = await sbx.commands.run("startxfce4", { background: true, timeoutMs: 0, envs: SCREEN_ENV });
       await desk.disconnect();
+      this.remainingTimeout(deadlineAt);
       if (!(await waitFor("pgrep -x xfce4-session && pgrep -x xfwm4", 60)))
         throw new Error("The desktop did not start on the cloud computer (XFCE).");
     }
+    this.remainingTimeout(deadlineAt);
     this.displays.add(id);
   }
 
@@ -630,14 +647,14 @@ export class E2BProvider implements ComputerProvider {
     return this.guard(async () => {
       const fallbackMs = Math.min(((a.duration ?? 0) + 30) * 1000, DEFAULT_CONNECT_MS);
       const { sbx, deadlineAt } = await this.handle(id, opts?.connectTimeoutMs ?? fallbackMs);
-      await this.display(id, sbx);
-      const remainingMs =
-        opts?.connectTimeoutMs !== undefined ? this.remainingTimeout(deadlineAt) : undefined;
+      await this.display(id, sbx, deadlineAt);
+      const remainingMs = this.remainingTimeout(deadlineAt);
       if (a.action === "screenshot") {
         await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, {
           envs: SCREEN_ENV,
-          ...(remainingMs !== undefined ? { timeoutMs: remainingMs } : {}),
+          timeoutMs: remainingMs,
         });
+        this.remainingTimeout(deadlineAt);
         const bytes = await readUpTo(await sbx.files.read(SHOT_PATH, { format: "stream" }), SHOT_MAX + 1);
         if (bytes.length > SHOT_MAX) throw new ScreenActionError("The screenshot is too large to send.");
         const size = pngSize(bytes);
@@ -648,7 +665,7 @@ export class E2BProvider implements ComputerProvider {
         };
       }
       const requestedMs = ((a.duration ?? 0) + 30) * 1000;
-      const timeoutMs = remainingMs !== undefined ? Math.min(requestedMs, remainingMs) : requestedMs;
+      const timeoutMs = Math.min(requestedMs, remainingMs);
       try {
         const out = await sbx.commands.run(screenCommand(a), { envs: SCREEN_ENV, timeoutMs });
         return { text: a.action === "cursor_position" ? cursorText(out.stdout) : "OK" };

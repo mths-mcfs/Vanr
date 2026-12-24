@@ -325,8 +325,19 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
       } catch (dbErr) {
         log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
       }
-      const closed = (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
-      return closed && cleared;
+      if (!cleared) {
+        try {
+          await closeNow(deps, row, "kill");
+        } catch (killErr) {
+          log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
+          await deps.cloud.kill(row.cloudSandboxId).catch((directErr) => {
+            if (!isNotFoundError(directErr))
+              log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
+          });
+        }
+        return false;
+      }
+      return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
     }
   });
 }
@@ -442,7 +453,6 @@ async function withCloud<T>(
     // progress was promised.
     const leftMs =
       Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
-    const budgetEnd = now.getTime() + leftMs;
     const promised = Math.max(0, (deadlines.get(agentId) ?? 0) - now.getTime());
     const awake = Math.min(Math.max(idleMs, input.opMs, promised), leftMs);
     if (awake <= 0)
@@ -458,9 +468,23 @@ async function withCloud<T>(
     deadlines.set(agentId, activeDeadlineAt);
     try {
       const createFresh = async (createNetwork: NetworkPolicyFrame) => {
+        let freshAwake = awake;
+        if (closedAt > 0) {
+          // Re-read the ledger after closing the previous session so rounding never exceeds the budget.
+          const postSnap = await usageSnapshot(deps, workspaceId, agentId);
+          const postLeftMs =
+            Math.min(
+              postSnap.limits.monthlyMinutes * 60 - postSnap.month,
+              postSnap.limits.dailyMinutes * 60 - postSnap.day,
+            ) * 1000;
+          if (postLeftMs <= 0)
+            throw new ToolInputError(
+              "Your cloud environment has no time left under its daily or monthly budget.",
+            );
+          freshAwake = Math.min(Math.max(idleMs, input.opMs, promised), postLeftMs);
+        }
         const startedAtMs = Math.max(deps.now().getTime(), closedAt);
         const startedAt = new Date(startedAtMs);
-        const freshAwake = closedAt > 0 ? Math.min(awake, budgetEnd - startedAtMs) : awake;
         if (freshAwake <= 0)
           throw new ToolInputError(
             "Your cloud environment has no time left under its daily or monthly budget.",
@@ -557,15 +581,39 @@ async function withCloud<T>(
               .where(eq(agentEnvironments.agentId, agentId));
           } catch (dbErr) {
             // Sandbox is already running on the provider; pause (or kill) so it never runs unbilled.
-            const paused = await provider.pause(id).then(
+            let stopped = await provider.pause(id).then(
               () => true,
               (pauseErr) => isNotFoundError(pauseErr),
             );
-            if (!paused) {
-              await provider.kill(id).catch((killErr) => {
-                if (!isNotFoundError(killErr))
+            if (!stopped) {
+              stopped = await provider.kill(id).then(
+                () => true,
+                (killErr) => {
+                  if (isNotFoundError(killErr)) return true;
                   log.warn("cloud.resume_rollback_kill_failed", { err: killErr, agentId });
-              });
+                  return false;
+                },
+              );
+            }
+            if (!stopped) {
+              // Both pause and kill failed: persist the worst-case billing window and invalidate cloudNetwork.
+              log.warn("cloud.resume_rollback_ambiguous", { err: dbErr, agentId });
+              try {
+                await deps.db
+                  .update(agentEnvironments)
+                  .set({
+                    cloudSince: now,
+                    cloudSeenAt: now,
+                    cloudPauseAt: new Date(activeDeadlineAt),
+                    cloudNetwork: null,
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)),
+                  );
+              } catch (fallbackErr) {
+                log.warn("cloud.resume_rollback_persist_failed", { err: fallbackErr, agentId });
+              }
             }
             throw dbErr;
           }
@@ -662,23 +710,63 @@ async function withCloud<T>(
           .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
       } catch (err) {
         // Fail closed even when another op is in flight: never let processes continue under stale rules.
+        let invalidated = false;
         try {
           await deps.db
             .update(agentEnvironments)
             .set({ cloudNetwork: null, updatedAt: deps.now() })
             .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+          invalidated = true;
         } catch (dbErr) {
           log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
         }
+        if (!invalidated) {
+          // Never pause when cloudNetwork could not be invalidated: kill so it can never be resumed.
+          try {
+            const [fresh] = await deps.db
+              .select()
+              .from(agentEnvironments)
+              .where(eq(agentEnvironments.agentId, agentId));
+            if (fresh && fresh.cloudSandboxId === id) {
+              await closeNow(deps, fresh, "kill");
+            } else {
+              await provider.kill(id).catch((directErr) => {
+                if (!isNotFoundError(directErr))
+                  log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
+              });
+            }
+          } catch (killErr) {
+            log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
+            await provider.kill(id).catch((directErr) => {
+              if (!isNotFoundError(directErr))
+                log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
+            });
+          }
+        } else {
+          const [fresh] = await deps.db
+            .select()
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, agentId));
+          if (fresh && fresh.cloudSandboxId === id) {
+            const paused = await closeNow(deps, fresh, "pause");
+            if (!paused) await closeNow(deps, fresh, "kill");
+          }
+        }
+        throw err;
+      }
+      // Re-read network policy after setNetwork so a concurrent tightening never admits under old rules.
+      const postNetwork = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
+      if (isNetworkTightened(network, postNetwork)) {
         const [fresh] = await deps.db
           .select()
           .from(agentEnvironments)
           .where(eq(agentEnvironments.agentId, agentId));
-        if (fresh && fresh.cloudSandboxId === id) {
-          const paused = await closeNow(deps, fresh, "pause");
-          if (!paused) await closeNow(deps, fresh, "kill");
+        if (fresh?.cloudSandboxId === id && !(await closeNow(deps, fresh, "kill", markClosed))) {
+          throw new Error("Could not destroy the cloud sandbox after a network policy restriction.");
         }
-        throw err;
+        throw new ToolInputError(
+          "The network policy changed while starting your cloud environment. Try again.",
+        );
       }
       if (signal?.aborted) {
         if (!busy(agentId)) {

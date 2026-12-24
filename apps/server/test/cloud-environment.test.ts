@@ -11,7 +11,7 @@ import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { trailEntry } from "../src/control";
-import { closeCloud, cloudCall, cloudUsageOf } from "../src/runners/cloud";
+import { closeCloud, cloudCall, cloudUsageOf, reconcileCloudNetwork } from "../src/runners/cloud";
 import { cloudProviderFor, E2BProvider, type E2BSdk } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
 import * as runtimeTools from "../src/runtime/tools";
@@ -1055,18 +1055,18 @@ describe("the cloud environment, review attacks", () => {
       };
 
       // Fresh provider (simulating restart with empty handle cache) and 1 minute remaining budget.
-      const p1 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      const p1 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       await p1.call("sbx_cap", "exec", { command: "echo hi" }, { connectTimeoutMs: 60_000 });
       expect(connectCalls[0]).toEqual({ id: "sbx_cap", opts: { apiKey: "e2b_cap_key", timeoutMs: 60_000 } });
       expect(setTimeoutCalls[0]).toEqual({ id: "sbx_cap", ms: 60_000 });
 
       // Direct read without connectTimeoutMs still passes an explicit bounded timeoutMs (never undefined).
-      const p2 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      const p2 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       await p2.call("sbx_cap", "read", { path: "a.txt" }, {});
       expect(connectCalls[1]?.opts.timeoutMs).toBe(60_000);
 
       // Exhausted budget refuses before calling Sandbox.connect.
-      const p3 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      const p3 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       const beforeExhausted = connectCalls.length;
       await expect(
         p3.call(
@@ -1081,7 +1081,7 @@ describe("the cloud environment, review attacks", () => {
       expect(connectCalls.length).toBe(beforeExhausted);
 
       // resume also caps an already-running sandbox via setTimeout.
-      const p4 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      const p4 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       expect(await p4.resume("sbx_cap", 45_000)).toBe(true);
       expect(connectCalls.at(-1)?.opts.timeoutMs).toBe(45_000);
       expect(setTimeoutCalls.at(-1)).toEqual({ id: "sbx_cap", ms: 45_000 });
@@ -1740,6 +1740,353 @@ describe("the cloud environment, review attacks", () => {
       expect(trailErr.length).toBe(200);
       expect(isStorable(trailErr)).toBe(true);
       expect(trailErr.endsWith("\uFFFD")).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 BLOCKER 1: tightening network during provider.setNetwork fails closed, kills sandbox, and never executes under open",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, network: "open" });
+      await t.toCloud();
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const origSetNetwork = cloud.setNetwork.bind(cloud);
+      const setNetSpy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        entered.resolve();
+        await gate.promise;
+        return origSetNetwork(id, net);
+      });
+      const beforeLog = cloud.log.length;
+      try {
+        const opPromise = exec(t, "echo never-open");
+        await entered.promise;
+        let settingsSettled = false;
+        const settingsPromise = t.settings({ network: "off" }).then((res) => {
+          settingsSettled = true;
+          return res;
+        });
+        await waitFor(async () => {
+          const [p] = await server.deps.db
+            .select({ network: sandboxPolicies.network })
+            .from(sandboxPolicies)
+            .where(eq(sandboxPolicies.workspaceId, t.workspaceId));
+          return p?.network === "off";
+        });
+        await Bun.sleep(30);
+        expect(settingsSettled).toBe(false);
+        gate.resolve();
+        await expect(opPromise).rejects.toThrow("network policy changed");
+        expect((await settingsPromise).status).toBe(200);
+      } finally {
+        gate.resolve();
+        setNetSpy.mockRestore();
+      }
+      const delta = cloud.log.slice(beforeLog);
+      const createdId = delta.find((l) => l.startsWith("create "))?.slice("create ".length) ?? "";
+      expect(createdId).not.toBe("");
+      expect(delta).toContain(`kill ${createdId}`);
+      expect(delta).not.toContain(`exec ${createdId}`);
+      expect(cloud.stateOf(createdId)).toBe("gone");
+      const [row] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(row?.cloudSandboxId).toBeNull();
+      expect(row?.cloudNetwork).toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 BLOCKER 2: failed cloudNetwork invalidation forces kill (never pause) in both reconcileCloudNetwork and withCloud",
+    async () => {
+      const makeInvalidateFailDb = (times: number) => {
+        const realDb = server.deps.db;
+        let remaining = times;
+        return new Proxy(realDb, {
+          get(target, prop) {
+            if (prop === "update") {
+              return (...args: Parameters<typeof realDb.update>) => {
+                const q = Reflect.apply(target.update, target, args) as {
+                  set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+                };
+                const origSet = q.set.bind(q);
+                q.set = (vals: Record<string, unknown>) => {
+                  const sQ = origSet(vals);
+                  if (
+                    remaining > 0 &&
+                    vals &&
+                    "cloudNetwork" in vals &&
+                    vals.cloudNetwork === null &&
+                    !("cloudSandboxId" in vals)
+                  ) {
+                    sQ.where = async () => {
+                      remaining--;
+                      throw new Error("db invalidate failed");
+                    };
+                  }
+                  return sQ;
+                };
+                return q;
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+      };
+
+      // (a) reconcileCloudNetwork: off -> ambiguous widening to open + 1 invalidation DB failure -> killed, never paused.
+      const t1 = await setup();
+      await t1.settings({ enabled: true, network: "off" });
+      await t1.toCloud();
+      await exec(t1, "echo initial-off");
+      const id1 = await machineOf(t1.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t1.workspaceId));
+      const origSetNet = cloud.setNetwork.bind(cloud);
+      const spy1 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous reconcile failure");
+      });
+      const before1 = cloud.log.length;
+      try {
+        expect(
+          await reconcileCloudNetwork(
+            { ...server.deps, db: makeInvalidateFailDb(1) },
+            t1.workspaceId,
+            t1.lia.id,
+          ),
+        ).toBe(false);
+      } finally {
+        spy1.mockRestore();
+      }
+      const delta1 = cloud.log.slice(before1);
+      expect(delta1).not.toContain(`pause ${id1}`);
+      expect(delta1).toContain(`kill ${id1}`);
+      expect(cloud.stateOf(id1)).toBe("gone");
+      // Switching back to `off` creates a brand-new sandbox; the unsafe `open` machine is never resumed.
+      await t1.settings({ network: "off" });
+      const beforeRe1 = cloud.log.length;
+      await exec(t1, "echo fresh-off");
+      const id1Next = await machineOf(t1.lia.id);
+      expect(id1Next).not.toBe(id1);
+      expect(cloud.log.slice(beforeRe1)).not.toContain(`resume ${id1}`);
+      expect(cloud.vms.get(id1Next)?.network).toEqual({ mode: "off", domains: [] });
+
+      // (b) withCloud: off -> ambiguous widening to open + 1 invalidation DB failure -> killed, never paused.
+      const t2 = await setup();
+      await t2.settings({ enabled: true, network: "off" });
+      await t2.toCloud();
+      await exec(t2, "echo initial-off-2");
+      const id2 = await machineOf(t2.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t2.workspaceId));
+      const spy2 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous setNetwork failure");
+      });
+      const before2 = cloud.log.length;
+      try {
+        await expect(
+          cloudCall(
+            { ...server.deps, db: makeInvalidateFailDb(1) },
+            { workspaceId: t2.workspaceId, agentId: t2.lia.id, op: "exec", args: { command: "echo risky" } },
+          ),
+        ).rejects.toThrow("ambiguous setNetwork failure");
+      } finally {
+        spy2.mockRestore();
+      }
+      const delta2 = cloud.log.slice(before2);
+      expect(delta2).not.toContain(`pause ${id2}`);
+      expect(delta2).toContain(`kill ${id2}`);
+      expect(delta2).not.toContain(`exec ${id2}`);
+      expect(cloud.stateOf(id2)).toBe("gone");
+      await t2.settings({ network: "off" });
+      const beforeRe2 = cloud.log.length;
+      await exec(t2, "echo fresh-off-2");
+      const id2Next = await machineOf(t2.lia.id);
+      expect(id2Next).not.toBe(id2);
+      expect(cloud.log.slice(beforeRe2)).not.toContain(`resume ${id2}`);
+      expect(cloud.vms.get(id2Next)?.network).toEqual({ mode: "off", domains: [] });
+
+      // (c) Persistent DB failure during invalidation still kills directly on the provider.
+      const t3 = await setup();
+      await t3.settings({ enabled: true, network: "off" });
+      await t3.toCloud();
+      await exec(t3, "echo initial-off-3");
+      const id3 = await machineOf(t3.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, t3.workspaceId));
+      const spy3 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        await origSetNet(id, net);
+        throw new Error("ambiguous persistent failure");
+      });
+      const failAllUpdates = makeInvalidateFailDb(10);
+      const before3 = cloud.log.length;
+      try {
+        expect(
+          await reconcileCloudNetwork({ ...server.deps, db: failAllUpdates }, t3.workspaceId, t3.lia.id),
+        ).toBe(false);
+      } finally {
+        spy3.mockRestore();
+      }
+      expect(cloud.log.slice(before3)).not.toContain(`pause ${id3}`);
+      expect(cloud.log.slice(before3)).toContain(`kill ${id3}`);
+      expect(cloud.stateOf(id3)).toBe("gone");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 BLOCKER 3: when post-resume DB write and both pause and kill fail, worst-case billing window is persisted",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await exec(t, "echo seed");
+      const id = await machineOf(t.lia.id);
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ status: "stopped" })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      await closeCloud(server.deps, t.lia.id, "pause");
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ status: "running" })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(cloud.stateOf(id)).toBe("paused");
+
+      const realDb = server.deps.db;
+      let failedOnce = false;
+      const failFirstUpdateDb = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "update") {
+            return (...args: Parameters<typeof realDb.update>) => {
+              const q = Reflect.apply(target.update, target, args) as {
+                set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+              };
+              const origSet = q.set.bind(q);
+              q.set = (vals: Record<string, unknown>) => {
+                const sQ = origSet(vals);
+                if (!failedOnce) {
+                  failedOnce = true;
+                  sQ.where = async () => {
+                    throw new Error("db persist failed once after resume");
+                  };
+                }
+                return sQ;
+              };
+              return q;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+
+      const tResume = clock;
+      cloud.refusing.add("pause");
+      cloud.refusing.add("kill");
+      try {
+        await expect(
+          cloudCall(
+            { ...server.deps, db: failFirstUpdateDb },
+            {
+              workspaceId: t.workspaceId,
+              agentId: t.lia.id,
+              op: "exec",
+              args: { command: "echo running-unbilled" },
+              timeoutMs: 15 * MIN,
+            },
+          ),
+        ).rejects.toThrow("db persist failed once after resume");
+      } finally {
+        cloud.refusing.delete("pause");
+        cloud.refusing.delete("kill");
+      }
+      expect(failedOnce).toBe(true);
+      expect(cloud.stateOf(id)).toBe("running");
+
+      const [row] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(row?.cloudSince?.getTime()).toBe(tResume);
+      expect(row?.cloudSeenAt?.getTime()).toBe(tResume);
+      expect(row?.cloudPauseAt?.getTime()).toBe(tResume + 16 * MIN);
+      expect(row?.cloudNetwork).toBeNull();
+
+      clock = tResume + 5 * MIN;
+      expect(await t.usage()).toMatchObject({ state: "running", usedMonthMinutes: 5 });
+      clock = tResume + 20 * MIN;
+      expect(await t.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 16 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 SHOULD FIX 4: sandbox replacement recomputes remaining budget after settlement so rounding never exceeds 600s",
+    async () => {
+      const r = await setup();
+      await r.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
+      await r.toCloud();
+      await call(r.ana, "PUT", `${r.env}/cloud`, { monthlyMinutes: 10 });
+      const t0 = clock;
+      await exec(r, "echo open");
+      const oldId = await machineOf(r.lia.id);
+
+      // Start replacement at 300.490s (rounds to 300s open); kill finishes at 300.510s (charges 301s, leaving 299s).
+      clock = t0 + 300_490;
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "off" })
+        .where(eq(sandboxPolicies.workspaceId, r.workspaceId));
+      const origKill = cloud.kill.bind(cloud);
+      const origCall = cloud.call.bind(cloud);
+      let midRow: typeof agentEnvironments.$inferSelect | undefined;
+      let midVmPauseAt: number | undefined;
+      const killSpy = spyOn(cloud, "kill").mockImplementationOnce(async (sbxId) => {
+        clock = t0 + 300_510;
+        return origKill(sbxId);
+      });
+      const callSpy = spyOn(cloud, "call").mockImplementationOnce(async (sbxId, op, args, opts) => {
+        [midRow] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, r.lia.id));
+        midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
+        const res = await origCall(sbxId, op, args, opts);
+        // Close at the replacement deadline (capped at 599.510s when fixed; 600.400s reproduces the 601s overrun).
+        clock = Math.min(midVmPauseAt ?? t0 + 600_400, t0 + 600_400);
+        return res;
+      });
+      try {
+        await exec(r, "echo replaced-round");
+      } finally {
+        killSpy.mockRestore();
+        callSpy.mockRestore();
+      }
+      const newIdVal = await machineOf(r.lia.id);
+      expect(newIdVal).not.toBe(oldId);
+      expect(midRow?.cloudSince?.getTime()).toBe(t0 + 300_510);
+      expect(midRow?.cloudPauseAt?.getTime()).toBe(t0 + 599_510);
+      expect(midVmPauseAt).toBe(t0 + 599_510);
+
+      // Total billed in cloud_usage must be 301 + 299 = 600s (never 601s).
+      const [finalUsed] = await server.deps.db
+        .select()
+        .from(cloudUsage)
+        .where(eq(cloudUsage.agentId, r.lia.id));
+      expect(finalUsed?.seconds).toBe(600);
     },
     SERVER_TEST_MS,
   );

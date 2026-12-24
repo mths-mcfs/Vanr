@@ -792,3 +792,109 @@ test("R2 SF3: ScreenActionError redacts the configured apiKey from stderr and pr
   expect(err2.message).toContain("[redacted]");
   expect(err2.message).not.toContain(fixtureCred);
 });
+
+test("R3 SF5: display init checks deadlineAt and propagates remaining timeoutMs across probes and actions", async () => {
+  // (a) Clock advances past deadline during xdpyinfo -> pgrep and subsequent calls never execute.
+  let fakeNow = 10_000;
+  const ran: { cmd: string; timeoutMs: number | undefined }[] = [];
+  const makeSdk = (onRun: (cmd: string) => { exitCode: number; stdout: string; stderr: string }): E2BSdk => {
+    const sbx: E2BSandbox = {
+      sandboxId: "sbx_disp",
+      commands: {
+        run: (async (cmd: string, opts: { timeoutMs?: number; background?: boolean }) => {
+          ran.push({ cmd, timeoutMs: opts.timeoutMs });
+          if (opts.background) {
+            return {
+              disconnect: async () => {},
+              kill: async () => true,
+              wait: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+            };
+          }
+          return onRun(cmd);
+        }) as E2BSandbox["commands"]["run"],
+      },
+      files: {
+        read: async () =>
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(solidPng(1280, 800));
+              c.close();
+            },
+          }),
+        getInfo: async () => ({ size: 0 }),
+        write: async () => {},
+        list: async () => [],
+        exists: async () => false,
+      },
+    };
+    return {
+      ALL_TRAFFIC: "0.0.0.0/0",
+      Sandbox: {
+        create: async () => sbx,
+        connect: async () => sbx,
+        setTimeout: async () => {},
+        updateNetwork: async () => {},
+        betaPause: async () => true,
+        kill: async () => true,
+      },
+    };
+  };
+
+  const p1 = new E2BProvider(
+    makeSdk((cmd) => {
+      if (cmd.includes("xdpyinfo")) {
+        fakeNow += 1100;
+        return { exitCode: 0, stdout: "up\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "up\n", stderr: "" };
+    }),
+    { apiKey: "k", template: "desktop", now: () => fakeNow },
+  );
+  await expect(p1.screen("sbx_disp", { action: "screenshot" }, { connectTimeoutMs: 1000 })).rejects.toThrow(
+    "no time left",
+  );
+  expect(ran.map((r) => r.cmd)).toEqual([expect.stringContaining("xdpyinfo")]);
+  expect(ran[0]?.timeoutMs).toBe(1000);
+  expect(ran.some((r) => r.cmd.includes("pgrep"))).toBe(false);
+
+  // (b) Remaining timeoutMs shrinks across xdpyinfo -> pgrep -> scrot, and expires before xdotool when exceeded.
+  ran.length = 0;
+  fakeNow = 20_000;
+  const p2 = new E2BProvider(
+    makeSdk((cmd) => {
+      if (cmd.includes("xdpyinfo")) {
+        fakeNow += 300;
+        return { exitCode: 0, stdout: "up\n", stderr: "" };
+      }
+      if (cmd.includes("pgrep")) {
+        fakeNow += 400;
+        return { exitCode: 0, stdout: "up\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }),
+    { apiKey: "k", template: "desktop", now: () => fakeNow },
+  );
+  const shot = await p2.screen("sbx_disp", { action: "screenshot" }, { connectTimeoutMs: 1000 });
+  expect(shot.text).toBe("Screenshot 1280x800");
+  expect(ran[0]?.timeoutMs).toBe(1000);
+  expect(ran[1]?.timeoutMs).toBe(700);
+  expect(ran[2]?.timeoutMs).toBe(300);
+
+  // (c) Clock advances past deadline during xdpyinfo when Xvfb is down -> Xvfb never spawns.
+  ran.length = 0;
+  fakeNow = 30_000;
+  const p3 = new E2BProvider(
+    makeSdk((cmd) => {
+      if (cmd.includes("xdpyinfo")) {
+        fakeNow += 1100;
+        return { exitCode: 0, stdout: "down\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "down\n", stderr: "" };
+    }),
+    { apiKey: "k", template: "desktop", now: () => fakeNow },
+  );
+  await expect(p3.screen("sbx_disp", { action: "screenshot" }, { connectTimeoutMs: 1000 })).rejects.toThrow(
+    "no time left",
+  );
+  expect(ran.some((r) => r.cmd.startsWith("Xvfb"))).toBe(false);
+});
