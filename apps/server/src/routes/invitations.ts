@@ -409,6 +409,8 @@ export function registerInvitations(app: Hono<AppEnv>) {
   // Global routes of the invitation (by its token, the `:invitationId` of the path). The preview needs no
   // session: the page shows it before the login.
   app.get("/api/v1/invitations/:invitationId", async (c) => {
+    c.header("cache-control", "no-store");
+    c.header("vary", "Cookie");
     const deps = c.get("deps");
     const token = param(c, "invitationId");
     const valid = await findValid(deps, token);

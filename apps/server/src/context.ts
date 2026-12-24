@@ -61,6 +61,8 @@ export interface AppDeps {
   ledger: UsageLedger;
   /** Cipher of the API keys kept in the database. */
   sealer: Sealer;
+  /** Drops a credential's cached decrypted provider client after rotation, revocation or purge. */
+  evictCredential?: (credentialId: string) => void;
   /** Outgoing requests (GitHub). Tests replace it with a fake one. */
   fetchExternal: typeof fetch;
   /** Google Calendar, with the OAuth client of the Google sign-in; null without one (the sync stays off). */

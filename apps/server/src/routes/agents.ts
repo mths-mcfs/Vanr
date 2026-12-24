@@ -1175,7 +1175,7 @@ export function registerAgents(app: Hono<AppEnv>) {
 
   app.post(`${WORKSPACE}/credentials/:credentialId/rotate`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
-    const { config, db, sealer } = c.get("deps");
+    const { config, db, evictCredential, sealer } = c.get("deps");
     const input = await readJson(
       c,
       z
@@ -1206,6 +1206,7 @@ export function registerAgents(app: Hono<AppEnv>) {
         .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)))
         .returning();
       if (!row) throw notFound("Credential not found");
+      evictCredential?.(id);
       return c.json(toCredential(row));
     }
     const nextExtra: schema.CredentialExtra = { ...existing.extra };
@@ -1226,13 +1227,14 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)))
       .returning();
     if (!row) throw notFound("Credential not found");
+    evictCredential?.(id);
     return c.json(toCredential(row));
   });
 
   // Without purge the key is revoked (out of use, still in the list); with purge, it leaves the database.
   app.delete(`${WORKSPACE}/credentials/:credentialId`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
-    const { db, now } = c.get("deps");
+    const { db, evictCredential, now } = c.get("deps");
     const { purge } = readQuery(c, z.object({ purge: z.enum(["true", "false"]).optional() }));
     const id = param(c, "credentialId");
     const [row] = await db
@@ -1254,6 +1256,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       if (purge === "true") await tx.delete(credentials).where(eq(credentials.id, id));
       else await tx.update(credentials).set({ revokedAt: now() }).where(eq(credentials.id, id));
     });
+    evictCredential?.(id);
     return c.body(null, 204);
   });
 

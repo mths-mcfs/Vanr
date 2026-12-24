@@ -702,33 +702,153 @@ describe("agent registry", () => {
       expect((await call(ana, "PATCH", settings, { primaryCredentialId: "nope" })).status).toBe(400);
       await ok(call(ana, "PATCH", settings, { primaryCredentialId: cred.id }));
       expect(await answersWithTest({}, { ...liaRow, credentialId: null })).toBe(false);
-      const rotated = await ok<{ keyPreview: string }>(
-        call(ana, "POST", `${creds}/${cred.id}/rotate`, { apiKey: "sk-ant-api03-new-9876" }),
-      );
-      expect(rotated.keyPreview).toBe("sk-ant-…9876");
+      const evicted: string[] = [];
+      const prevEvict = server.deps.evictCredential;
+      server.deps.evictCredential = (id) => {
+        evicted.push(id);
+        prevEvict?.(id);
+      };
+      try {
+        const rotated = await ok<{ keyPreview: string }>(
+          call(ana, "POST", `${creds}/${cred.id}/rotate`, { apiKey: "sk-ant-api03-new-9876" }),
+        );
+        expect(rotated.keyPreview).toBe("sk-ant-…9876");
+        expect(evicted).toEqual([cred.id]);
 
-      expect((await call(ana, "DELETE", `${creds}/${cred.id}`)).status).toBe(204);
-      expect(
-        (await ok<{ credentials: { revokedAt: string | null }[] }>(call(ana, "GET", creds))).credentials[0]
-          ?.revokedAt,
-      ).not.toBeNull();
-      // Whoever used the credential goes back to the primary one, and the workspace is left without one.
-      expect(
-        (await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).credentialId,
-      ).toBeNull();
-      expect(
-        (await ok<{ primaryCredentialId: string | null }>(call(ana, "GET", settings))).primaryCredentialId,
-      ).toBeNull();
-      expect(await answersWithTest({})).toBe(true);
-      expect(
-        (await call(ana, "PATCH", agentPath(workspaceId, lia.id), { credentialId: cred.id })).status,
-      ).toBe(400);
-      expect((await call(ana, "DELETE", `${creds}/${cred.id}?purge=true`)).status).toBe(204);
-      expect((await ok<{ credentials: unknown[] }>(call(ana, "GET", creds))).credentials).toEqual([]);
-      // A payer that still names the purged key stops; it never falls back to the platform's key.
-      expect(await lookup({ ANTHROPIC_API_KEY: "sk-ant-platform" })(liaRow)).toEqual({
-        error: "no_credential",
-      });
+        const customCred = await ok<{ id: string }>(
+          call(ana, "POST", creds, {
+            label: "Local vLLM",
+            provider: "custom",
+            apiKey: "custom-key-1",
+            baseUrl: "http://127.0.0.1:9/v1",
+            customModels: [{ id: "m1", label: "M1" }],
+          }),
+          201,
+        );
+        await ok(
+          call(ana, "POST", `${creds}/${customCred.id}/rotate`, {
+            customModels: [{ id: "m2", label: "M2" }],
+          }),
+        );
+        expect(evicted).toEqual([cred.id, customCred.id]);
+
+        expect((await call(ana, "DELETE", `${creds}/${cred.id}`)).status).toBe(204);
+        expect(evicted).toEqual([cred.id, customCred.id, cred.id]);
+        expect(
+          (await ok<{ credentials: { revokedAt: string | null }[] }>(call(ana, "GET", creds))).credentials[0]
+            ?.revokedAt,
+        ).not.toBeNull();
+        // Whoever used the credential goes back to the primary one, and the workspace is left without one.
+        expect(
+          (await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).credentialId,
+        ).toBeNull();
+        expect(
+          (await ok<{ primaryCredentialId: string | null }>(call(ana, "GET", settings))).primaryCredentialId,
+        ).toBeNull();
+        expect(await answersWithTest({})).toBe(true);
+        expect(
+          (await call(ana, "PATCH", agentPath(workspaceId, lia.id), { credentialId: cred.id })).status,
+        ).toBe(400);
+        expect((await call(ana, "DELETE", `${creds}/${cred.id}?purge=true`)).status).toBe(204);
+        expect(evicted).toEqual([cred.id, customCred.id, cred.id, cred.id]);
+        expect(
+          (await ok<{ credentials: { id: string }[] }>(call(ana, "GET", creds))).credentials.map((c) => c.id),
+        ).toEqual([customCred.id]);
+        // A payer that still names the purged key stops; it never falls back to the platform's key.
+        expect(await lookup({ ANTHROPIC_API_KEY: "sk-ant-platform" })(liaRow)).toEqual({
+          error: "no_credential",
+        });
+      } finally {
+        server.deps.evictCredential = prevEvict;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "provider lookup evicts cached decrypted keys on explicit evict, rotation, revocation, purge and LRU cap",
+    async () => {
+      const { workspaceId, ana, lia } = await team();
+      const creds = `${ws(workspaceId)}/credentials`;
+      const makeCred = async (label: string, key: string) =>
+        ok<{ id: string }>(call(ana, "POST", creds, { label, provider: "anthropic", apiKey: key }), 201);
+      const c1 = await makeCred("C1", "sk-ant-api03-key-one-1111");
+      const c2 = await makeCred("C2", "sk-ant-api03-key-two-2222");
+      const c3 = await makeCred("C3", "sk-ant-api03-key-three-3333");
+      const [liaRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!liaRow) throw new Error("agent row missing");
+      let opens = 0;
+      const countingSealer = {
+        ...server.deps.sealer,
+        open: (sealed: string) => {
+          opens++;
+          return server.deps.sealer.open(sealed);
+        },
+      };
+      const lookup = createProviderLookup(
+        {
+          ...server.deps,
+          sealer: countingSealer,
+          config: loadConfig({ DATA_DIR: "memory", PORT: "0", WEB_DIST: "/nonexistent" }),
+        },
+        { maxEntries: 2 },
+      );
+
+      // Hit reuses cached entry; explicit evict forces decrypt on next lookup.
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(1);
+      lookup.evict(c1.id);
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(2);
+
+      // Revocation drops cached entry so re-activating the same secret decrypts again.
+      const [c1Row] = await server.deps.db
+        .select()
+        .from(schema.credentials)
+        .where(eq(schema.credentials.id, c1.id));
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ revokedAt: new Date() })
+        .where(eq(schema.credentials.id, c1.id));
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toEqual({ error: "no_credential" });
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ revokedAt: null })
+        .where(eq(schema.credentials.id, c1.id));
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(3);
+
+      // Rotation replaces entry when fingerprint changes.
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ secret: server.deps.sealer.seal("sk-ant-api03-key-one-rotated") })
+        .where(eq(schema.credentials.id, c1.id));
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(4);
+      // Restore original secret to verify LRU eviction cleanly.
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ secret: c1Row?.secret ?? "" })
+        .where(eq(schema.credentials.id, c1.id));
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(5);
+
+      // LRU cap = 2: load c2 -> [c1, c2]; hit c1 -> [c2, c1]; load c3 -> evicts c2 -> [c1, c3].
+      await lookup({ ...liaRow, credentialId: c2.id });
+      expect(opens).toBe(6);
+      await lookup({ ...liaRow, credentialId: c1.id });
+      expect(opens).toBe(6);
+      await lookup({ ...liaRow, credentialId: c3.id });
+      expect(opens).toBe(7);
+      await lookup({ ...liaRow, credentialId: c1.id });
+      expect(opens).toBe(7);
+      await lookup({ ...liaRow, credentialId: c2.id });
+      expect(opens).toBe(8);
+
+      // Purged credential evicts cached entry.
+      await server.deps.db.delete(schema.credentials).where(eq(schema.credentials.id, c2.id));
+      expect(await lookup({ ...liaRow, credentialId: c2.id })).toEqual({ error: "no_credential" });
     },
     SERVER_TEST_MS,
   );

@@ -256,68 +256,108 @@ export async function utilityPayer(
   return { workspaceId, credentialId: workspace?.id ?? credentialId, harnessKind };
 }
 
+/** Max credential-backed provider clients kept in memory (LRU eviction beyond this cap). */
+export const CREDENTIAL_CACHE_MAX = 256;
+
+export type CachedProviderLookup = ProviderLookup & {
+  evict: (credentialId: string) => void;
+};
+
 /** `baseUrls`: tests only, a local server in place of a provider's API. */
 export function createProviderLookup(
   deps: Pick<AppDeps, "config" | "db" | "sealer"> & Partial<Pick<AppDeps, "fetchExternal">>,
-  opts: { forceFake?: boolean; baseUrls?: Partial<Record<PiProviderKind, string>> },
-): ProviderLookup {
+  opts: {
+    forceFake?: boolean;
+    baseUrls?: Partial<Record<PiProviderKind, string>>;
+    maxEntries?: number;
+  },
+): CachedProviderLookup {
   const { config } = deps;
   const fake = fakeProvider({ chunkDelayMs: config.model.provider === "fake" ? config.model.delayMs : 0 });
   const platform = config.model.provider === "anthropic" ? anthropicProvider(config.model.apiKey) : null;
   const customFetch = guardedCustomFetch(deps.fetchExternal ?? fetch, () => deps.config.integrations);
-  // One client per credential; key and extra are part of the cache key so rotations apply at once.
-  const byCredential = new Map<string, ModelProvider>();
+  // Keyed by credential id with a secret/extra fingerprint so rotations replace and evictions delete in O(1).
+  const byCredential = new Map<string, { fingerprint: string; provider: ModelProvider }>();
+  const maxEntries = opts.maxEntries ?? CREDENTIAL_CACHE_MAX;
+  const cachedProvider = (id: string, fingerprint: string, build: () => ModelProvider | null) => {
+    const existing = byCredential.get(id);
+    if (existing?.fingerprint === fingerprint) {
+      byCredential.delete(id);
+      byCredential.set(id, existing);
+      return existing.provider;
+    }
+    byCredential.delete(id);
+    const provider = build();
+    if (!provider) return null;
+    byCredential.set(id, { fingerprint, provider });
+    while (byCredential.size > maxEntries) {
+      const oldest = byCredential.keys().next().value;
+      if (oldest === undefined) break;
+      byCredential.delete(oldest);
+    }
+    return provider;
+  };
 
-  return async (agent) => {
+  const lookup: ProviderLookup = async (agent) => {
     if (opts.forceFake || (config.model.provider === "fake" && config.model.forced)) return fake;
     const runsNative = (kind: NativeCredentialProvider) =>
       agent.model === undefined || findModel(agent.model)?.provider === kind;
     const cred = await credentialOf(deps.db, agent);
     // A revoked credential stops the run: falling back to the platform key would spend the installation's
     // money on a workspace that turned its own key off.
-    if (cred?.revokedAt) return { error: "no_credential" };
+    if (cred?.revokedAt) {
+      byCredential.delete(cred.id);
+      return { error: "no_credential" };
+    }
     // A key named but gone (purged) stops it the same way.
-    if (agent.credentialId && !cred) return { error: "no_credential" };
+    if (agent.credentialId && !cred) {
+      byCredential.delete(agent.credentialId);
+      return { error: "no_credential" };
+    }
     if (cred) {
       if (cred.provider === "custom") {
         const baseUrl = cred.extra.baseUrl?.trim();
         const customModels = cred.extra.customModels ?? [];
-        if (!baseUrl || customModels.length === 0) return { error: "no_credential" };
+        if (!baseUrl || customModels.length === 0) {
+          byCredential.delete(cred.id);
+          return { error: "no_credential" };
+        }
         if (agent.model !== undefined && !customModels.some((m) => m.id === agent.model)) {
           return { error: "unsupported_provider" };
         }
-        const cacheKey = `${cred.id}:${cred.secret}:${JSON.stringify(cred.extra)}`;
-        let provider = byCredential.get(cacheKey);
-        if (!provider) {
-          const key = deps.sealer.open(cred.secret);
-          provider = customProvider({
+        const provider = cachedProvider(cred.id, `${cred.secret}:${JSON.stringify(cred.extra)}`, () =>
+          customProvider({
             baseUrl,
-            apiKey: key,
+            apiKey: deps.sealer.open(cred.secret),
             models: customModels,
             fetch: customFetch,
-          });
-          byCredential.set(cacheKey, provider);
-        }
+          }),
+        );
+        if (!provider) return { error: "no_credential" };
         return { ...provider, keySource: "workspace" };
       }
-      if (!runsNative(cred.provider)) return { error: "unsupported_provider" };
-      const cacheKey = `${cred.id}:${cred.secret}`;
-      let provider = byCredential.get(cacheKey);
-      if (!provider) {
+      const nativeKind = cred.provider;
+      if (!runsNative(nativeKind)) return { error: "unsupported_provider" };
+      const provider = cachedProvider(cred.id, cred.secret, () => {
         const key = deps.sealer.open(cred.secret);
-        if (!key.trim()) return { error: "no_credential" };
-        provider =
-          cred.provider === "anthropic"
-            ? anthropicProvider(key)
-            : piProvider(cred.provider, key, { baseUrl: opts.baseUrls?.[cred.provider] });
-        byCredential.set(cacheKey, provider);
-      }
+        if (!key.trim()) return null;
+        return nativeKind === "anthropic"
+          ? anthropicProvider(key)
+          : piProvider(nativeKind, key, { baseUrl: opts.baseUrls?.[nativeKind] });
+      });
+      if (!provider) return { error: "no_credential" };
       return { ...provider, keySource: "workspace" };
     }
     if (platform) return runsNative("anthropic") ? platform : { error: "unsupported_provider" };
     if (config.model.provider === "fake") return fake;
     return { error: "no_credential" };
   };
+
+  return Object.assign(lookup, {
+    evict(credentialId: string) {
+      byCredential.delete(credentialId);
+    },
+  });
 }
 
 export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provider === "anthropic";

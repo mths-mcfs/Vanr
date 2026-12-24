@@ -32,9 +32,9 @@ export interface AuthDeps {
 }
 
 /**
- * Requests per IP (the first `x-forwarded-for` address) in each window, in seconds, on the routes that guess
- * passwords, create accounts or send email. The rest of /api/auth gets the global limit. The counters live in
- * the process: the server is a single instance per database.
+ * Requests per IP (the verified client address resolved against TRUSTED_PROXIES by app.ts) in each window,
+ * in seconds, on the routes that guess passwords, create accounts or send email. The rest of /api/auth gets
+ * the global limit. The counters live in the process: the server is a single instance per database.
  */
 export const AUTH_RATE_LIMITS = {
   global: { window: 60, max: 100 },

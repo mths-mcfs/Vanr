@@ -272,18 +272,22 @@ describe("invitations", () => {
     expect(mail?.link).toBe(url);
 
     const anon = new Browser(server.url);
-    const shown = await preview(anon, tokenOf(url));
-    expect(shown.status).toBe(200);
-    expect(shown.body).toMatchObject({
+    const shownRes = await anon.fetch(`/api/v1/invitations/${tokenOf(url)}`);
+    expect(shownRes.status).toBe(200);
+    expect(shownRes.headers.get("cache-control")).toBe("no-store");
+    expect(shownRes.headers.get("vary")).toBe("Cookie");
+    expect(await shownRes.json()).toMatchObject({
       workspaceId: ivo.workspaceId,
       workspaceName: "Invitations",
       email: "joana@ws.test",
       role: "admin",
       invitedByName: "Ivo",
     });
-    expect((await preview(anon, "token-that-does-not-exist")).status).toBe(404);
-    const raw = await new Browser(server.url).fetch("/api/v1/invitations/does-not-exist");
-    expect(await raw.json()).toEqual({
+    const missingRes = await anon.fetch("/api/v1/invitations/does-not-exist");
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.headers.get("cache-control")).toBe("no-store");
+    expect(missingRes.headers.get("vary")).toBe("Cookie");
+    expect(await missingRes.json()).toEqual({
       error: { code: "not_found", message: "Invitation not found or expired" },
     });
 
@@ -305,10 +309,17 @@ describe("invitations", () => {
     expect((await accept(joana.browser, tokenOf(url))).body).toEqual({ workspaceId: ivo.workspaceId });
     // Invitation already accepted: a member still sees the preview (and reaches the workspace); everyone else
     // gets `invitation.used` (410), not the 404 of an expired invitation, because asking for a new one doesn't apply.
-    expect((await preview(joana.browser, tokenOf(url))).body).toMatchObject({ workspaceId: ivo.workspaceId });
+    const memberPreview = await joana.browser.fetch(`/api/v1/invitations/${tokenOf(url)}`);
+    expect(memberPreview.status).toBe(200);
+    expect(memberPreview.headers.get("cache-control")).toBe("no-store");
+    expect(memberPreview.headers.get("vary")).toBe("Cookie");
+    expect(await memberPreview.json()).toMatchObject({ workspaceId: ivo.workspaceId });
     for (const who of [anon, wrong.browser]) {
-      const used = await preview(who, tokenOf(url));
-      expect([used.status, used.body.error.code]).toEqual([410, "invitation.used"]);
+      const usedRes = await who.fetch(`/api/v1/invitations/${tokenOf(url)}`);
+      expect(usedRes.headers.get("cache-control")).toBe("no-store");
+      expect(usedRes.headers.get("vary")).toBe("Cookie");
+      const usedBody = (await usedRes.json()) as { error: { code: string } };
+      expect([usedRes.status, usedBody.error.code]).toEqual([410, "invitation.used"]);
     }
     expect((await call(anon, "POST", `/api/v1/invitations/${tokenOf(url)}/request-new`)).status).toBe(404);
     const all = await call(ivo.browser, "GET", `${ws(ivo.workspaceId)}/invitations?scope=all`);
@@ -854,9 +865,20 @@ describe("workspace route rules", () => {
     for (const path of [ws(id), `${ws(id)}/settings`, `${ws(id)}/overview`, `${ws(id)}/people`]) {
       expect([path, (await call(yara.browser, "GET", path)).status]).toEqual([path, 200]);
     }
-    expect((await call(xavi.browser, "GET", `${ws(id)}/settings`)).body).toMatchObject({
+    await call(xavi.browser, "PATCH", `${ws(id)}/settings`, { agentBudgetDefaultUsd: 35 });
+    const ownerSettings = await xavi.browser.fetch(`${ws(id)}/settings`);
+    expect(ownerSettings.headers.get("cache-control")).toBe("no-store");
+    expect(await ownerSettings.json()).toMatchObject({
       name: "Members only",
       approvalReviewer: false,
+      agentBudgetDefaultUsd: 35,
+    });
+    const memberSettings = await yara.browser.fetch(`${ws(id)}/settings`);
+    expect(memberSettings.headers.get("cache-control")).toBe("no-store");
+    expect(await memberSettings.json()).toMatchObject({
+      name: "Members only",
+      approvalReviewer: false,
+      agentBudgetDefaultUsd: 0,
     });
     // Anyone can leave on their own.
     expect((await call(yara.browser, "DELETE", `${ws(id)}/members/${yara.user.id}`)).status).toBe(204);

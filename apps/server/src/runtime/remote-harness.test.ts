@@ -255,6 +255,7 @@ describe("a turn on the runner", () => {
       {
         runId: "run_1",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row, "claude-opus-5-5"),
         invoke: async (name) => ({ content: `ran ${name}`, isError: false }),
       },
@@ -295,6 +296,69 @@ describe("a turn on the runner", () => {
     runner.close();
   });
 
+  test("propagates sectorId to networkPolicyFor so remote turns only receive that sector's allowed domains", async () => {
+    const runner = await pairedRunner();
+    const secA = newId("sec");
+    const secB = newId("sec");
+    await server.deps.db.insert(schema.sectors).values([
+      { id: secA, workspaceId, name: "Finance", slug: `fin-${secA}` },
+      { id: secB, workspaceId, name: "Sales", slug: `sal-${secB}` },
+    ]);
+    await server.deps.db
+      .insert(schema.sandboxPolicies)
+      .values({ workspaceId, network: "allowlist", permittedDomains: ["docs.example.com"] })
+      .onConflictDoNothing();
+    await server.deps.db.insert(schema.networkRequests).values([
+      {
+        id: newId("nr"),
+        workspaceId,
+        agentId,
+        sectorId: secA,
+        domain: "sec-a.example.com",
+        status: "allowed",
+      },
+      {
+        id: newId("nr"),
+        workspaceId,
+        agentId,
+        sectorId: secB,
+        domain: "sec-b.example.com",
+        status: "allowed",
+      },
+      {
+        id: newId("nr"),
+        workspaceId,
+        agentId,
+        sectorId: null,
+        domain: "agent-only.example.com",
+        status: "allowed",
+      },
+    ]);
+    const provider = remoteProvider(
+      { ...server.deps, runners: hub },
+      {
+        runId: "run_sector_a",
+        agent: { id: agentId, handle: "lia" },
+        sectorId: secA,
+        harness: harnessOf(runner.row, "claude-opus-5-5"),
+        invoke: async () => ({ content: "", isError: false }),
+      },
+    );
+    const done = drain(provider.stream(request([say("user", "Hi")])));
+    const turn = await runner.next();
+    expect(turn.args.network).toEqual({
+      mode: "allowlist",
+      domains: ["docs.example.com", "sec-a.example.com"],
+    });
+    hub.onResult(runner.socket, {
+      id: turn.id,
+      ok: true,
+      data: { text: "ok", usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 }, model: null },
+    });
+    expect((await done).error).toBeNull();
+    runner.close();
+  });
+
   test("without a model it asks for none, and a blank answer is an empty turn", async () => {
     const runner = await pairedRunner();
     const provider = remoteProvider(
@@ -302,6 +366,7 @@ describe("a turn on the runner", () => {
       {
         runId: "run_2",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },
@@ -326,6 +391,7 @@ describe("a turn on the runner", () => {
       {
         runId: "run_3",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },
@@ -358,6 +424,7 @@ describe("a turn on the runner", () => {
       {
         runId: "run_4",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },
@@ -398,6 +465,7 @@ describe("a turn on the runner", () => {
       {
         runId: "run_5",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },
@@ -415,6 +483,7 @@ describe("a turn on the runner", () => {
         {
           runId,
           agent: { id: agentId, handle: "lia" },
+          sectorId: null,
           harness: harnessOf(runner.row, null, executor),
           invoke: async () => ({ content: "", isError: false }),
         },
@@ -458,6 +527,7 @@ describe("a turn on the runner", () => {
         {
           runId: `run_old_${executor}`,
           agent: { id: agentId, handle: "lia" },
+          sectorId: null,
           harness: harnessOf(runner.row, null, executor),
           invoke: async () => ({ content: "", isError: false }),
         },
@@ -478,6 +548,7 @@ describe("a canceled turn", () => {
       {
         runId,
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },
@@ -528,6 +599,7 @@ describe("a canceled turn", () => {
       {
         runId: "run_r1",
         agent: { id: agentId, handle: "lia" },
+        sectorId: null,
         harness: harnessOf(runner.row),
         invoke: async () => ({ content: "", isError: false }),
       },

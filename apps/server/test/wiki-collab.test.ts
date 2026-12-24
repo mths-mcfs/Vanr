@@ -1311,6 +1311,60 @@ describe("live annotation notifications (#111)", () => {
     b.close();
   });
 
+  test("self-leaving a private channel and retrying after departure recheck live wiki sockets (#176)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const createdCh = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "self-leave-wiki",
+      visibility: "private",
+    });
+    expect(createdCh.status).toBe(201);
+    const { id: channelId } = (await createdCh.json()) as { id: string };
+    expect(
+      (
+        await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels/${channelId}/members`, "POST", {
+          userId: beto.user.id,
+        })
+      ).status,
+    ).toBe(204);
+
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Self leave private doc",
+      body: "Private channel body.",
+    });
+    const scoped = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "channel",
+      channelId,
+    });
+    const b1 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+    await b1.synced;
+
+    const left = await beto.browser.fetch(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+      { method: "DELETE" },
+    );
+    expect(left.status).toBe(204);
+    await until(() => b1.closeCodes.includes(4403));
+    b1.close();
+
+    // Retry path (404 after membership row was already removed) still calls wikiLive.recheckUser.
+    const rechecked: string[] = [];
+    const origRecheckUser = server.deps.wikiLive.recheckUser;
+    server.deps.wikiLive.recheckUser = async (wsId, uid) => {
+      rechecked.push(`${wsId}:${uid}`);
+      return origRecheckUser(wsId, uid);
+    };
+    try {
+      const retry = await beto.browser.fetch(
+        `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+        { method: "DELETE" },
+      );
+      expect(retry.status).toBe(404);
+      expect(rechecked).toEqual([`${workspaceId}:${beto.user.id}`]);
+    } finally {
+      server.deps.wikiLive.recheckUser = origRecheckUser;
+    }
+  });
+
   test("an official policy in review keeps blocking non-governor live writes until explicitly demoted (F5)", async () => {
     const { workspaceId, ana, beto } = await team();
     const W = `/api/v1/workspaces/${workspaceId}/wiki`;
