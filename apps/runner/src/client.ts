@@ -12,6 +12,7 @@ import type { HarnessExecutor, RunnerAccess } from "@vanr/contract";
 import {
   ACP_HARNESS_FEATURE,
   type AgentRef,
+  BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
   type CliStates,
   CODE_EVAL_FEATURE,
@@ -185,7 +186,7 @@ const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
 const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
-  ...(hasBrowser ? [BROWSER_GUARD_FEATURE] : []),
+  ...(hasBrowser ? [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE] : []),
   ...FEATURES,
   ...(codeMode ? [CODE_MODE_FEATURE] : []),
   ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),

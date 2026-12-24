@@ -7,9 +7,22 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { EffectPreview } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import {
+  BROWSER_FILL_EXPECT_FEATURE,
+  BROWSER_GUARD_FEATURE,
+  MAX_INFLIGHT,
+} from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
-import type { ApprovalRequest, ReviewRequest, ToolContext } from "../src/runtime/tools";
+import { RunnerCallError, RunnerHub, type RunnerSocket } from "../src/runners/hub";
+import {
+  type ApprovalRequest,
+  hashOf,
+  planOf,
+  type ReviewRequest,
+  type ToolContext,
+  ToolInputError,
+} from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { type Answerer, pairFake } from "./fake-runner";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
@@ -394,4 +407,302 @@ describe("the prompt-injection detector and the alignment critic", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "browser_fill inspects the target and forwards expect fingerprint to browser.act (#183)",
+    async () => {
+      const seen: { op: string; args: Record<string, unknown> }[] = [];
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillExpect");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        open,
+        answer: (req) => {
+          const args = req.args as Record<string, unknown>;
+          seen.push({ op: req.op, args });
+          if (req.op === "browser.open")
+            return {
+              ok: true,
+              data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+            };
+          if (req.op === "browser.inspect")
+            return {
+              ok: true,
+              data: { url: "https://shop.test/form", allowed: true, element: null, fingerprint: "fp-fill-1" },
+            };
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: ana, tools });
+      const res = await run.call("browser_fill", { target: "#q", text: "hello" }, { runId: newId("run") });
+      expect(res.isError).toBe(false);
+      expect(seen.find((r) => r.op === "browser.inspect")?.args).toMatchObject({
+        action: "fill",
+        selector: "#q",
+      });
+      expect(seen.find((r) => r.op === "browser.act")?.args).toMatchObject({
+        action: "fill",
+        selector: "#q",
+        text: "hello",
+        expect: "fp-fill-1",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "browser_fill payload hash binds input.text and rejects substituted text (#183)",
+    async () => {
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillHash");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        open,
+        answer: (req) => {
+          if (req.op === "browser.inspect") {
+            return {
+              ok: true,
+              data: {
+                url: "https://shop.test/form",
+                allowed: true,
+                element: {
+                  tag: "input",
+                  type: "text",
+                  label: "Query",
+                  role: null,
+                  href: null,
+                  form: null,
+                  submits: false,
+                  editable: true,
+                  control: true,
+                },
+                fingerprint: "fp-same",
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const fill = tools.find((t) => t.name === "browser_fill");
+      if (!fill) throw new Error("browser_fill missing");
+      const ctx = {
+        deps: server.deps,
+        workspaceId,
+        agent,
+        channel: { id: general },
+        runId: newId("run"),
+        flags: [],
+        asker: { id: ana.user.id, role: "owner", name: "Ana" },
+      } as unknown as ToolContext;
+      const planA = await planOf(ctx, fill, { target: "#q", text: "safe" });
+      const planB = await planOf(ctx, fill, { target: "#q", text: "tampered" });
+      expect(hashOf("browser_fill", planA, { target: "#q", text: "safe" })).not.toBe(
+        hashOf("browser_fill", planB, { target: "#q", text: "tampered" }),
+      );
+      expect(planA.payload).toMatchObject({ effect: { text: "safe", fingerprint: "fp-same" } });
+      expect(planB.payload).toMatchObject({ effect: { text: "tampered", fingerprint: "fp-same" } });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "legacy runner without browser.fill_expect.1 is refused before sending browser.inspect fill (#183)",
+    async () => {
+      const seenOps: string[] = [];
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillLegacy");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        legacyBrowser: true,
+        open,
+        answer: (req) => {
+          seenOps.push(req.op);
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: ana, tools });
+      const res = await run.call("browser_fill", { target: "#q", text: "hello" }, { runId: newId("run") });
+      expect(res.isError).toBe(true);
+      expect(res.content).toContain("too old");
+      expect(seenOps).not.toContain("browser.inspect");
+      expect(seenOps).not.toContain("browser.act");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "approved browser_fill planned on a capable runner fails closed when the same runnerId reconnects without browser.fill_expect.1 (#183)",
+    async () => {
+      let actCalls = 0;
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillReconnect");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        open,
+        answer: (req) => {
+          if (req.op === "browser.inspect") {
+            return {
+              ok: true,
+              data: {
+                url: "https://shop.test/form",
+                allowed: true,
+                element: null,
+                fingerprint: "fp-fill-guard",
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const fill = tools.find((t) => t.name === "browser_fill");
+      if (!fill) throw new Error("browser_fill missing");
+      const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: ana, tools });
+      const ctx = run.ctx({ runId: newId("run") });
+      const input = { target: "#q", text: "sensitive-value" };
+      const planned = await planOf(ctx, fill, input);
+
+      // Reconnect the exact same runnerId without browser.fill_expect.1 (legacy runner).
+      await fake.connect(
+        (req) => {
+          if (req.op === "browser.act") actCalls += 1;
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+        { legacyBrowser: true },
+      );
+
+      let caught: unknown;
+      try {
+        await fill.run(ctx, input, { ...planned, payload: planned.payload });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ToolInputError);
+      expect((caught as Error).message).toContain(BROWSER_FILL_EXPECT_FEATURE);
+      expect((caught as Error).message).toContain("update it");
+      expect(actCalls).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("hub rechecks browser.fill_expect.1 after waiting for a slot before sending browser.act or browser.inspect fill (#183)", async () => {
+    const hub = new RunnerHub();
+    const sentFrames: { type: string; id?: string; op?: string }[] = [];
+    const runnerId = "rnr_wait_downgrade";
+    const ws = {
+      data: {
+        kind: "runner",
+        runnerId,
+        workspaceId: "ws_1",
+        lastFrameAt: Date.now(),
+        helloTimer: null,
+        pingTimer: null,
+        closed: false,
+      },
+      send(raw: string) {
+        sentFrames.push(JSON.parse(raw) as { type: string; id?: string; op?: string });
+      },
+      close() {},
+    } as unknown as RunnerSocket;
+    hub.register(runnerId, ws, [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE]);
+
+    const policy = {
+      driver: "agent" as const,
+      level: "balanced" as const,
+      sites: [],
+      privateRanges: [],
+    };
+    const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+      hub.call(runnerId, "exec", { command: `echo ${i}` }),
+    );
+    const queuedAct = hub
+      .call(runnerId, "browser.act", {
+        action: "fill",
+        selector: "#q",
+        text: "secret",
+        expect: "fp-1",
+        policy,
+      })
+      .catch((err: unknown) => err);
+    const queuedInspect = hub
+      .call(runnerId, "browser.inspect", {
+        action: "fill",
+        selector: "#q",
+        policy,
+      })
+      .catch((err: unknown) => err);
+
+    // Wait until all MAX_INFLIGHT filler requests have been sent and queued requests are waiting for a slot.
+    while (sentFrames.length < MAX_INFLIGHT) {
+      await Promise.resolve();
+    }
+
+    // Simulate losing browser.fill_expect.1 while queued behind MAX_INFLIGHT requests.
+    (hub as unknown as { features: Map<string, readonly string[]> }).features.set(runnerId, [
+      BROWSER_GUARD_FEATURE,
+    ]);
+
+    for (const frame of [...sentFrames]) {
+      if (frame.type === "request" && frame.id) {
+        hub.onResult(ws, { id: frame.id, ok: true, data: {} });
+      }
+    }
+    await Promise.all(fillers);
+    const [actErr, inspectErr] = await Promise.all([queuedAct, queuedInspect]);
+
+    for (const err of [actErr, inspectErr]) {
+      expect(err).toBeInstanceOf(RunnerCallError);
+      expect((err as RunnerCallError).code).toBe("not_allowed");
+      expect((err as RunnerCallError).message).toContain(BROWSER_FILL_EXPECT_FEATURE);
+      expect((err as RunnerCallError).message).toContain("update it");
+    }
+    expect(sentFrames.filter((f) => f.op === "browser.act")).toEqual([]);
+    expect(sentFrames.filter((f) => f.op === "browser.inspect")).toEqual([]);
+  });
 });

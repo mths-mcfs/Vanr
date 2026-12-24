@@ -273,10 +273,16 @@ export async function gmailMessageOf(data: z.infer<typeof gmailMessage>): Promis
   const unread = data.labelIds?.includes("UNREAD") ?? false;
   if (data.raw) return gmailToMessage(decodeB64(data.raw), data.id, data.threadId ?? null, unread);
   if (!data.payload) throw new HttpError(502, "mail.unreachable", "Gmail returned no message content");
-  const all = gmailHeaderEntries(data.payload.headers);
+  const rawHeaders = data.payload.headers ?? [];
+  const all = gmailHeaderEntries(rawHeaders);
   const first = (key: string) => all.get(key)?.[0] ?? "";
   const { text, attachments } = payloadContent(data.payload);
   const headers: [string, string][] = [];
+  // Preserve Received and Authentication-Results in their original wire order for sender auth checks.
+  for (const h of rawHeaders) {
+    const lower = h.name.toLowerCase();
+    if (lower === "received" || lower === "authentication-results") headers.push([h.name, h.value]);
+  }
   // Preserve every From and Reply-To occurrence so ambiguous/duplicate headers fail closed.
   for (const v of all.get("from") ?? []) headers.push(["From", v]);
   for (const v of all.get("reply-to") ?? []) headers.push(["Reply-To", v]);

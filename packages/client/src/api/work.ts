@@ -370,13 +370,13 @@ export const work = {
   getNotificationSettings: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/notifications/settings",
-    C.NotificationSettings,
+    C.NotificationSettingsView,
   ),
   setNotificationSettings: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/notifications/settings",
-    C.NotificationSettings,
-  ).body<T.NotificationSettings>(),
+    C.NotificationSettingsView,
+  ).body<T.NotificationSettingsPatch>(),
 
   getPushKey: e("GET", "/api/v1/push/key", s.object({ publicKey: s.string })),
   createPushSubscription: e("POST", "/api/v1/push/subscriptions", s.object({ id: s.string })).body<{

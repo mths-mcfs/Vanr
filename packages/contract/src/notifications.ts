@@ -102,6 +102,25 @@ export interface NotificationSettings {
   rules: NotificationRule[];
 }
 
+export interface NotificationSettingsView extends NotificationSettings {
+  /** Opaque version of the saved settings; send back as `expectedVersion` when replacing channels, kinds, or rules. */
+  version: string;
+}
+
+export interface NotificationSettingsPatch {
+  channels?: Record<string, NotifyToggle>;
+  dndUntil?: string | null;
+  email?: boolean;
+  emailDelayMinutes?: number;
+  /** Required when replacing `channels`, `kinds`, or `rules`; 409 when stale. */
+  expectedVersion?: string;
+  kinds?: Partial<Record<NotificationKind, NotifyToggle>>;
+  locale?: "en" | "pt-BR";
+  push?: boolean;
+  quietHours?: { enabled: boolean; end: string; start: string };
+  rules?: NotificationRule[];
+}
+
 export interface AppNotification {
   id: string;
   actors: ActorRef[];

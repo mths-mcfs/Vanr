@@ -19,7 +19,16 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { agentInWorkspace, channelViewer, requireActiveAgent, requireAgentEditor } from "../agents";
 import { type AppDeps, type AppEnv, type Ctx, requireUser, type WorkspaceMember } from "../context";
-import { errorBody, forbidden, notFound, param, readBodyText, readJson, unauthorized } from "../http";
+import {
+  badRequest,
+  errorBody,
+  forbidden,
+  notFound,
+  param,
+  readBodyText,
+  readJson,
+  unauthorized,
+} from "../http";
 import {
   accessView,
   activeConnections,
@@ -128,6 +137,7 @@ const accessInput = z
       allow: z.array(z.string().max(96)).max(200),
       deny: z.array(z.string().max(96)).max(200),
     }),
+    version: expectedVersion,
   })
   .partial()
   .strict() satisfies z.ZodType<AccessInput>;
@@ -401,10 +411,11 @@ export function registerConnectors(app: Hono<AppEnv>) {
       z.object({
         repositories: z
           .array(z.string().trim().refine(isRepoPattern, { message: "Use owner/repo or owner/*" }))
-          .max(200),
+          .max(200)
+          .nullable(),
       }),
     );
-    const repositories = [...new Set(input.repositories)];
+    const repositories = input.repositories === null ? null : [...new Set(input.repositories)];
     await db.update(agents).set({ repositories }).where(eq(agents.id, agent.id));
     return c.json({ repositories });
   });
@@ -478,9 +489,16 @@ export function registerConnectors(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireActiveAgent(agent);
     const input = await readJson(c, accessInput);
+    if ((input.tools !== undefined || input.scopes !== undefined) && input.version === undefined) {
+      throw badRequest("version is required when updating scopes or tools", { field: "version" });
+    }
     const active = await liveConnections(deps, me.workspaceId);
-    await replaceGrants(deps.db, me.workspaceId, agent.id, (current) =>
-      validateGrants(applyAccessInput(current, input, active), active),
+    await replaceGrants(
+      deps.db,
+      me.workspaceId,
+      agent.id,
+      (current) => validateGrants(applyAccessInput(current, input, active), active),
+      input.version,
     );
     return c.json(await accessOf(deps, me.workspaceId, agent.id));
   });

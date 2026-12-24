@@ -144,14 +144,17 @@ describe("the Principal Agent's review gaps", () => {
       const api = w.api(w.ana);
       const base = `/agents/${lia.id}`;
       const shown = await body(await api("GET", `${base}/scopes`));
-      expect(
-        (await api("PUT", `${base}/scopes`, { scopes: shown.scopes, version: shown.version })).status,
-      ).toBe(200);
+      const savedScopes = await api("PUT", `${base}/scopes`, {
+        scopes: shown.scopes,
+        version: shown.version,
+      });
+      expect(savedScopes.status).toBe(200);
+      const { version: accessVersion } = await body(await api("GET", `${base}/access`));
       const off = BUILTIN_SCOPES.filter((s) => s.id !== "wiki:write").map((s) => ({
         connectionId: "",
         scope: s.id,
       }));
-      expect((await api("PUT", `${base}/access`, { scopes: off })).status).toBe(200);
+      expect((await api("PUT", `${base}/access`, { scopes: off, version: accessVersion })).status).toBe(200);
       const access = await body(await api("GET", `${base}/access`));
       expect(access.builtins.find((b: { scope: string }) => b.scope === "wiki:write")?.enabled).toBe(false);
 

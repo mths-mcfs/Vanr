@@ -97,7 +97,12 @@ const settingsWith = (patch: Partial<NotificationSettings>): NotificationSetting
   ...patch,
 });
 async function setSettings(t: Team, p: { browser: Browser }, patch: Partial<NotificationSettings>) {
-  const res = await call(p.browser, "PUT", `${t.base}/notifications/settings`, settingsWith(patch));
+  const cur = await p.browser.json(`${t.base}/notifications/settings`, "GET");
+  const expectedVersion = cur.headers.get("etag")?.replaceAll('"', "") ?? "";
+  const res = await call(p.browser, "PUT", `${t.base}/notifications/settings`, {
+    ...settingsWith(patch),
+    expectedVersion,
+  });
   expect(res.status).toBe(200);
 }
 
@@ -570,7 +575,7 @@ describe("inbox routes", () => {
       ["GET", `${t.base}/notifications`],
       ["GET", `${t.base}/notifications/counts`],
       ["GET", `${t.base}/notifications/settings`],
-      ["PUT", `${t.base}/notifications/settings`, settingsWith({})],
+      ["PUT", `${t.base}/notifications/settings`, { push: true }],
       ["POST", `${t.base}/notifications/read-all`, {}],
       ["POST", `${t.base}/notifications/${item?.id}/read`, { read: true }],
       ["POST", `${t.base}/notifications/${item?.id}/complete`, { done: true }],
@@ -605,8 +610,11 @@ describe("inbox routes", () => {
     const t = await team();
     const other = await team();
     await mention(t, t.beto.user, t.ana.user, "in general");
-    const put = (s: NotificationSettings) =>
-      call(t.beto.browser, "PUT", `${t.base}/notifications/settings`, s);
+    const put = async (s: NotificationSettings) => {
+      const cur = await t.beto.browser.json(`${t.base}/notifications/settings`, "GET");
+      const expectedVersion = cur.headers.get("etag")?.replaceAll('"', "") ?? "";
+      return call(t.beto.browser, "PUT", `${t.base}/notifications/settings`, { ...s, expectedVersion });
+    };
     const rule = { id: "r1", channelId: t.general, tab: "fyi" as const };
     for (const [s, code] of [
       [settingsWith({ rules: [{ ...rule, channelId: other.general }] }), "notification.unknown_channel"],
@@ -627,6 +635,63 @@ describe("inbox routes", () => {
     expect((await call(t.beto.browser, "GET", `${t.base}/notifications/settings`)).body.rules).toEqual([
       rule,
     ]);
+  });
+
+  test("settings: partial PUT/PATCH keeps unsent fields and expectedVersion rejects stale writes with 409 (#93)", async () => {
+    const t = await team();
+    const path = `${t.base}/notifications/settings`;
+    const pre = await t.beto.browser.json(path, "GET");
+    const preVersion = pre.headers.get("etag")?.replaceAll('"', "") ?? "";
+    const initial = await t.beto.browser.json(path, "PUT", {
+      ...settingsWith({ push: true, email: false, locale: "pt-BR" }),
+      expectedVersion: preVersion,
+    });
+    expect(initial.status).toBe(200);
+    const v0 = initial.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(v0).not.toBe("");
+
+    // Partial PUT preserves email and locale.
+    const partialPut = await t.beto.browser.json(path, "PUT", { push: false, expectedVersion: v0 });
+    expect(partialPut.status).toBe(200);
+    const v1 = partialPut.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(v1).not.toBe(v0);
+    expect(await partialPut.json()).toMatchObject({ push: false, email: false, locale: "pt-BR" });
+
+    // Stale expectedVersion on PATCH and PUT returns 409 without overwriting.
+    const stalePatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v0 });
+    expect(stalePatch.status).toBe(409);
+    expect(((await stalePatch.json()) as { error: { code: string } }).error.code).toBe("version.stale");
+    const stalePut = await t.beto.browser.json(path, "PUT", { email: true, expectedVersion: v0 });
+    expect(stalePut.status).toBe(409);
+
+    // Partial PATCH with fresh version preserves push and locale.
+    const freshPatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v1 });
+    expect(freshPatch.status).toBe(200);
+    expect(await freshPatch.json()).toMatchObject({ push: false, email: true, locale: "pt-BR" });
+
+    // Replacing channels, kinds, or rules without expectedVersion fails with 400.
+    for (const missingBody of [{ channels: {} }, { kinds: {} }, { rules: [] }]) {
+      expect((await t.beto.browser.json(path, "PUT", missingBody)).status).toBe(400);
+      expect((await t.beto.browser.json(path, "PATCH", missingBody)).status).toBe(400);
+    }
+
+    // Partial update with unknown channel fails with 400 and leaves saved settings untouched.
+    const v2 = freshPatch.headers.get("etag")?.replaceAll('"', "") ?? "";
+    const bad = await t.beto.browser.json(path, "PATCH", {
+      channels: { ch_missing: { push: false } },
+      expectedVersion: v2,
+    });
+    expect(bad.status).toBe(400);
+    // Concurrent scalar updates: tab A changes push, tab B changes dndUntil alone -> both preserved.
+    const tabA = await t.beto.browser.json(path, "PATCH", { push: true });
+    expect(tabA.status).toBe(200);
+    const dnd = new Date(Date.now() + 3_600_000).toISOString();
+    const tabB = await t.beto.browser.json(path, "PUT", { dndUntil: dnd });
+    expect(tabB.status).toBe(200);
+    const after = await t.beto.browser.json(path, "GET");
+    const afterJson = (await after.json()) as NotificationSettings & { version: string };
+    expect(afterJson).toMatchObject({ push: true, email: true, locale: "pt-BR", dndUntil: dnd });
+    expect(after.headers.get("etag")?.replaceAll('"', "")).toBe(afterJson.version);
   });
 });
 

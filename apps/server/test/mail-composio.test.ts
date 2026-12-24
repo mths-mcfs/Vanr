@@ -6006,4 +6006,120 @@ describe("Composio mail runtime", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "B3 (#65): enabling senderAllowlist before fireRoutine revalidation blocks unsigned Composio message",
+    async () => {
+      const t = await team();
+      const address = `b3-${++n}@gmail.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address);
+      const routineId = newId("rtn");
+      const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
+      const startCursor = {
+        accountId: account.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: Date.parse("2026-11-14T00:00:00Z"),
+        watermarkMs: Date.parse("2026-11-14T00:00:00Z"),
+        seenAtWatermark: [] as string[],
+      };
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId: t.workspaceId,
+        name: "B3 Auth Watch",
+        prompt: "Check",
+        agentId: t.agent.id,
+        target: { kind: "channel", channelId: t.general },
+        trigger,
+        extraTriggers: [],
+        active: true,
+        cursor: startCursor,
+        policy: {},
+        version: 1,
+        createdBy: t.admin.user.id,
+      });
+      await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"], senderAllowlist: [] },
+      });
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.routines)
+        .where(eq(schema.routines.id, routineId));
+      if (!row) throw new Error("routine missing");
+      gmail.messages = [
+        {
+          id: "m_unsigned_b3",
+          threadId: "t_unsigned_b3",
+          labelIds: ["INBOX"],
+          raw: rawFrom({
+            from: "buyer@partner.test",
+            to: address,
+            subject: "Unsigned",
+            text: "No auth header",
+            messageId: "<b3@partner.test>",
+          }),
+        },
+      ];
+      // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for deterministic tx interleaving test
+      const wrapDb = (db: any, inTx: boolean): any =>
+        new Proxy(db, {
+          get(target, prop) {
+            if (prop === "transaction") {
+              return (fn: (tx: unknown) => Promise<unknown>) =>
+                target.transaction((tx: unknown) => fn(wrapDb(tx, true)));
+            }
+            if (prop !== "select") return Reflect.get(target, prop, target);
+            // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle select builder
+            return (fields: any) => {
+              const query = target.select(fields);
+              return {
+                // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle from builder
+                from(table: any) {
+                  const q = query.from(table);
+                  if (table !== schema.agentMailboxes) return q;
+                  return {
+                    // biome-ignore lint/suspicious/noExplicitAny: wraps innerJoin builder
+                    innerJoin: (...j: any[]) => ({
+                      // biome-ignore lint/suspicious/noExplicitAny: wraps where execution
+                      where: async (...w: any[]) =>
+                        (await q.innerJoin(...j).where(...w)).map(
+                          (r: { box: { policy: Record<string, unknown> } }) => ({
+                            ...r,
+                            isPrimary: false,
+                            box: inTx
+                              ? {
+                                  ...r.box,
+                                  policy: { ...r.box.policy, senderAllowlist: ["buyer@partner.test"] },
+                                }
+                              : r.box,
+                          }),
+                        ),
+                    }),
+                  };
+                },
+              };
+            };
+          },
+        });
+      const testDeps = { ...server.deps, db: wrapDb(server.deps.db, false) } as AppDeps;
+      await pollComposio(testDeps, row, t.agent.id, account, trigger, {
+        folders: ["INBOX"],
+        senderAllowlist: [],
+        lookbackDays: null,
+        recipientAllowlist: [],
+        sendsPerDay: 5,
+        autoSend: false,
+        senderAddress: null,
+      });
+      await settle(server);
+      expect(
+        await server.deps.db
+          .select()
+          .from(schema.routineExecutions)
+          .where(eq(schema.routineExecutions.routineId, routineId)),
+      ).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
 });

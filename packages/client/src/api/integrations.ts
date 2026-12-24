@@ -158,13 +158,13 @@ export const integrations = {
   listAgentRepositories: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/repositories",
-    s.field("repositories", s.array(s.string)),
+    s.field("repositories", s.nullable(s.array(s.string))),
   ),
   setAgentRepositories: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/repositories",
-    s.field("repositories", s.array(s.string)),
-  ).body<{ repositories: string[] }>(),
+    s.field("repositories", s.nullable(s.array(s.string))),
+  ).body<{ repositories: string[] | null }>(),
 
   listMailProviders: e("GET", "/api/v1/workspaces/:workspaceId/mail/providers", C.MailProviders),
   listMailAccounts: e(

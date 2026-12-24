@@ -22,6 +22,7 @@ import {
   type RoutineRow,
   triggersOf,
 } from "../routines";
+import { isSenderAuthenticated, parseRawHeaders, resolveMailAuthTrust } from "./desk-email";
 import { mailboxesOf, withImap } from "./mail";
 import {
   advanceComposioCursor,
@@ -87,6 +88,26 @@ export async function pollEmailRoutines(deps: AppDeps): Promise<number> {
 }
 
 /**
+ * Checks sender allowlists and, when a sender filter is active, fails closed unless the mail provider has a
+ * trusted auth profile and carries an aligned DMARC/DKIM pass from the receiving service's
+ * Authentication-Results header (reusing desk-email.ts as SSOT).
+ */
+export function senderAllowed(
+  raw: string,
+  from: string,
+  account: typeof mailConnections.$inferSelect,
+  imapHost: string | null,
+  policyAllowlist: readonly string[],
+  filterFrom: readonly string[] | undefined,
+): boolean {
+  if (!allowedBy(policyAllowlist, from)) return false;
+  if (filterFrom?.length && !allowedBy(filterFrom, from)) return false;
+  if (policyAllowlist.length === 0 && !filterFrom?.length) return true;
+  const trust = resolveMailAuthTrust({ accountRef: null }, account, imapHost);
+  return trust !== null && isSenderAuthenticated(parseRawHeaders(raw), from, trust);
+}
+
+/**
  * One email, one execution: a UID only means something inside its folder and its UIDVALIDITY, so the key carries
  * the account, the folder (encoded: a folder name can hold ":"), the UIDVALIDITY and the UID.
  */
@@ -132,6 +153,11 @@ export const routineFireSnapshot = (row: RoutineRow): FireSnapshot => ({
   policy: row.policy,
 });
 
+export interface RoutineMailAuthContext {
+  raw: string;
+  imapHost: string | null;
+}
+
 async function verifyRoutineMailInTx(
   db: Db,
   deps: AppDeps,
@@ -140,12 +166,18 @@ async function verifyRoutineMailInTx(
   accountId: string,
   folder: string,
   mail: ParsedMail,
+  auth?: RoutineMailAuthContext,
 ): Promise<boolean> {
   const [live] = await db
     .select()
     .from(routines)
     .where(routineSnapshotWhere(row, agentId, accountId, folder));
   if (!live) return false;
+  const liveTrigger = triggersOf(live).find(
+    (t): t is Extract<ReturnType<typeof triggersOf>[number], { kind: "email" }> =>
+      t.kind === "email" && t.accountId === accountId && t.folder === folder,
+  );
+  if (!liveTrigger) return false;
   const [agent] = await db
     .select({ archivedAt: agents.archivedAt })
     .from(agents)
@@ -159,10 +191,27 @@ async function verifyRoutineMailInTx(
   const box = (await mailboxesOf(db, agentId)).find((b) => b.accountId === accountId);
   if (!box || box.level === "none") return false;
   if (box.policy.folders.length > 0 && !box.policy.folders.includes(folder)) return false;
-  return visible(box.policy, mail, deps.now());
+  const from = mail.fromAddress;
+  if (!from) return false;
+  if (!visible(box.policy, mail, deps.now())) return false;
+  if (box.policy.senderAllowlist.length > 0 || liveTrigger.filter?.from?.length) {
+    if (!auth) return false;
+    if (
+      !senderAllowed(
+        auth.raw,
+        from,
+        account,
+        auth.imapHost,
+        box.policy.senderAllowlist,
+        liveTrigger.filter?.from,
+      )
+    )
+      return false;
+  }
+  return true;
 }
 
-/** Revalidates routine state, agent status, mail connection, and mailbox policy right before each fire. */
+/** Revalidates routine state, agent status, mail connection, mailbox policy, and sender auth right before each fire. */
 export async function revalidateRoutineMailAccess(
   deps: AppDeps,
   row: RoutineRow,
@@ -170,8 +219,9 @@ export async function revalidateRoutineMailAccess(
   accountId: string,
   folder: string,
   mail: ParsedMail,
+  auth?: RoutineMailAuthContext,
 ): Promise<boolean> {
-  return verifyRoutineMailInTx(deps.db, deps, row, agentId, accountId, folder, mail);
+  return verifyRoutineMailInTx(deps.db, deps, row, agentId, accountId, folder, mail, auth);
 }
 
 export async function pollComposio(
@@ -259,8 +309,15 @@ export async function pollComposio(
   const now = deps.now();
   const steps: (
     | { kind: "drop"; id: string; timestampMs: number; holdWatermark?: boolean }
-    | { kind: "fire"; id: string; timestampMs: number; mail: ParsedMail; context: RoutineContext }
+    | {
+        kind: "fire";
+        id: string;
+        timestampMs: number;
+        mail: Awaited<ReturnType<typeof readMessage>>;
+        context: RoutineContext;
+      }
   )[] = [];
+  const imapHost = account.provider === "gmail" ? "imap.gmail.com" : "outlook.office365.com";
   let fetchFailed = false;
   for (let j = 0; j < batch.length; j++) {
     const summary = batch[j] as (typeof batch)[number];
@@ -288,9 +345,9 @@ export async function pollComposio(
     const from = mail.fromAddress;
     const timestampMs = summary.timestampMs ?? (Date.parse(mail.date ?? "") || 0);
     const matches =
-      Boolean(from) &&
+      from !== null &&
       visible(policy, mail, now) &&
-      (!filter?.from?.length || (from ? allowedBy(filter.from, from) : false)) &&
+      senderAllowed(mail.raw, from, account, imapHost, policy.senderAllowlist, filter?.from) &&
       (!filter?.subject || mail.subject.toLowerCase().includes(filter.subject.toLowerCase())) &&
       (!filter?.text || mail.text.toLowerCase().includes(filter.text.toLowerCase()));
     if (!matches) {
@@ -403,6 +460,7 @@ export async function pollComposio(
                 account.id,
                 trigger.folder,
                 step.mail,
+                { raw: step.mail.raw, imapHost },
               ),
           });
           if (
@@ -449,7 +507,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
     return pollComposio(deps, row, agentId, account, trigger, policy);
   }
 
-  const found = await withImap(deps, account, async (imap) => {
+  const found = await withImap(deps, account, async (imap, secret) => {
     const { uidValidity } = await imap.open(trigger.folder, true);
     // The cursor belongs to one account's folder: after the routine moves to another one, UIDs and UIDVALIDITY are
     // those of another folder (they can even repeat), so the new folder starts as a first check does. A cursor
@@ -462,9 +520,11 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
         : null;
     const all = await imap.search({ all: true });
     const top = all.at(-1) ?? 0;
-    if (!cursor || cursor.uidValidity !== uidValidity) return { uidValidity, end: top, messages: [] };
+    if (!cursor || cursor.uidValidity !== uidValidity)
+      return { uidValidity, end: top, imapHost: secret.imap.host, messages: [] };
     const fresh = all.filter((u) => u > cursor.lastUid);
-    if (fresh.length === 0) return { uidValidity, end: cursor.lastUid, messages: [] };
+    if (fresh.length === 0)
+      return { uidValidity, end: cursor.lastUid, imapHost: secret.imap.host, messages: [] };
     const filter = trigger.filter;
     const matching = (
       await imap.search({
@@ -478,9 +538,13 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
     const end = matching.length > batch.length ? (batch.at(-1) ?? cursor.lastUid) : top;
     const fetched = await imap.fetch(batch, 65_536);
     const messages = await Promise.all(
-      fetched.map(async (m) => ({ uid: m.uid, mail: await parseMail(m.raw) })),
+      fetched.map(async (m) => ({
+        uid: m.uid,
+        raw: m.raw.toString("latin1"),
+        mail: await parseMail(m.raw),
+      })),
     );
-    return { uidValidity, end, messages };
+    return { uidValidity, end, imapHost: secret.imap.host, messages };
   });
 
   // Only while the routine still holds the same snapshot and watches this account's folder.
@@ -496,15 +560,17 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   };
 
   const now = deps.now();
-  const queue: { uid: number; mail: ParsedMail; context: RoutineContext }[] = [];
-  for (const { uid, mail } of found.messages) {
+  const queue: { uid: number; raw: string; mail: ParsedMail; context: RoutineContext }[] = [];
+  for (const { uid, raw, mail } of found.messages) {
     // Only a message with one unambiguous sender inside the mailbox policy (including lookbackDays) fires.
     const from = mail.fromAddress;
     if (!from) continue;
     if (!visible(policy, mail, now)) continue;
-    if (trigger.filter?.from?.length && !allowedBy(trigger.filter.from, from)) continue;
+    if (!senderAllowed(raw, from, account, found.imapHost, policy.senderAllowlist, trigger.filter?.from))
+      continue;
     queue.push({
       uid,
+      raw,
       mail,
       context: {
         untrusted: `e-mail from ${from || "?"} (${account.address}/${trigger.folder})`,
@@ -547,6 +613,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
                 account.id,
                 trigger.folder,
                 item.mail,
+                { raw: item.raw, imapHost: found.imapHost },
               ),
           });
           if (!run || (run.status === "skipped" && run.reason === "changed")) return;

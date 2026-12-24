@@ -18,7 +18,7 @@ import type {
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { createMemory } from "../agent-memory";
@@ -261,6 +261,32 @@ function actionOut(row: ActionRow): AgentAction {
   return out;
 }
 
+/** SQL parity with `visibleApprovals`, applied before LIMIT so unreadable channels don't crowd out visible rows. */
+function visibleApprovalsSql(me: WorkspaceMember): SQL {
+  const ownerLeft = can(me.role, "manage_agents")
+    ? sql`or (${approvals.status} = 'pending' and not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId}))`
+    : sql``;
+  const deciderOrOwner = sql`(${agents.id} is not null and coalesce(case when ${agents.isPrimary} then ${approvals.requesterUserId} = ${me.userId} else (${agents.ownerUserId} = ${me.userId} ${ownerLeft}) end, false))`;
+  const noChannel = can(me.role, "configure")
+    ? sql`${approvals.channelId} is null`
+    : sql`(${approvals.channelId} is null and (${approvals.sectorId} is null or ${approvals.sectorId} in (select ${schema.sectorMembers.sectorId} from ${schema.sectorMembers} where ${schema.sectorMembers.workspaceId} = ${me.workspaceId} and ${schema.sectorMembers.userId} = ${me.userId})))`;
+  return sql`(${deciderOrOwner} or ${noChannel} or ${approvals.channelId} in ${readableChannelsSql(me)})`;
+}
+
+/** SQL parity with `visibleProposals`, applied before LIMIT so unreadable channels don't crowd out visible rows. */
+function visibleProposalsSql(me: WorkspaceMember, at: Date): SQL {
+  const canConfigure = can(me.role, "configure");
+  const canManage = can(me.role, "manage_agents");
+  const decidesTarget = sql`case ${proposals.targetKind}
+    when 'workspace_context' then ${canConfigure ? sql`true` : sql`false`}
+    when 'workspace_memory' then ${canManage ? sql`true` : sql`false`}
+    when 'agent_prompt' then ${canManage ? sql`true` : sql`exists (select 1 from ${agents} where ${agents.id} = ${proposals.recipientAgentId} and ${agents.workspaceId} = ${me.workspaceId} and ${agents.ownerUserId} = ${me.userId})`}
+    else false
+  end`;
+  const activeDecision = sql`(${proposals.status} = 'pending' or (${proposals.status} = 'accepted' and exists (select 1 from ${reversibleActions} where ${reversibleActions.workspaceId} = ${me.workspaceId} and ${reversibleActions.kind} = 'proposal_applied' and ${reversibleActions.target}->>'id' = ${proposals.id} and ${reversibleActions.revertibleUntil} > ${at.toISOString()}::timestamptz)))`;
+  return sql`(${proposals.channelId} is null or ${proposals.decidedBy} = ${me.userId} or (${activeDecision} and (${decidesTarget})) or ${proposals.channelId} in ${readableChannelsSql(me)})`;
+}
+
 export function registerControl(app: Hono<AppEnv>) {
   // ---- approvals ----
 
@@ -268,18 +294,25 @@ export function registerControl(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const { db } = c.get("deps");
     const { status } = readQuery(c, z.object({ status: z.enum(["pending", "decided"]).optional() }));
-    const rows = await db
-      .select()
-      .from(approvals)
-      .where(
-        and(
-          eq(approvals.workspaceId, me.workspaceId),
-          status === "pending" ? eq(approvals.status, "pending") : undefined,
-          status === "decided" ? ne(approvals.status, "pending") : undefined,
-        ),
-      )
-      .orderBy(desc(approvals.createdAt))
-      .limit(300);
+    const rows = (
+      await db
+        .select({ row: approvals })
+        .from(approvals)
+        .leftJoin(
+          agents,
+          and(eq(agents.id, approvals.agentId), eq(agents.workspaceId, approvals.workspaceId)),
+        )
+        .where(
+          and(
+            eq(approvals.workspaceId, me.workspaceId),
+            status === "pending" ? eq(approvals.status, "pending") : undefined,
+            status === "decided" ? ne(approvals.status, "pending") : undefined,
+            visibleApprovalsSql(me),
+          ),
+        )
+        .orderBy(desc(approvals.createdAt))
+        .limit(300)
+    ).map((r) => r.row);
     return c.json({
       approvals: await visibleApprovals(db, me, rows, await approvalsView(db, me, rows)),
     } satisfies ApprovalList);
@@ -534,14 +567,15 @@ export function registerControl(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/proposals`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const at = deps.now();
     const rows = await deps.db
       .select()
       .from(proposals)
-      .where(eq(proposals.workspaceId, me.workspaceId))
+      .where(and(eq(proposals.workspaceId, me.workspaceId), visibleProposalsSql(me, at)))
       .orderBy(desc(proposals.createdAt))
       .limit(300);
     return c.json({
-      proposals: await visibleProposals(deps.db, me, rows, deps.now()),
+      proposals: await visibleProposals(deps.db, me, rows, at),
     } satisfies ProposalList);
   });
 

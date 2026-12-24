@@ -28,6 +28,8 @@ export const RUNNER_PROTOCOL = 2;
  * load, secrets bound to a site). A runner without it has no browser: the server does not send `browser.*`.
  */
 export const BROWSER_GUARD_FEATURE = "browser.guard.1";
+/** Runner whose `browser.inspect` supports `action: "fill"` and checks `expect` on `browser.act` fill. */
+export const BROWSER_FILL_EXPECT_FEATURE = "browser.fill_expect.1";
 /** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
 export const JOB_DENY_FEATURE = "job.deny.1";
 /** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */
@@ -655,18 +657,18 @@ export const opArgs = {
     /** `tabs`: the tab that becomes active. `upload`: the file path goes in `text`. */
     index: z.number().int().min(0).max(50).optional(),
     /**
-     * Click, key, upload, check and select: the `fingerprint` that `browser.inspect` returned when the server
-     * classified the action. If the page or the element changed, the runner does not act (`page_changed`).
+     * Click, fill, key, upload, check and select: the `fingerprint` that `browser.inspect` returned when the
+     * server classified the action. If the page or the element changed, the runner does not act (`page_changed`).
      */
     expect: z.string().max(100).optional(),
     policy: browserPolicy,
   }),
   /**
-   * The element a click, upload, check or select (`selector`) or a key (the focus) would hit, without acting:
-   * the server classifies the action before the gate. It does not open the browser nor consume what was blocked.
+   * The element a click, fill, upload, check or select (`selector`) or a key (the focus) would hit, without
+   * acting: the server classifies the action before the gate. It does not open the browser nor consume what was blocked.
    */
   "browser.inspect": z.object({
-    action: z.enum(["click", "press", "upload", "check", "select"]),
+    action: z.enum(["click", "fill", "press", "upload", "check", "select"]),
     selector: z.string().max(2000).optional(),
     policy: browserPolicy,
   }),

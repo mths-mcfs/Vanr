@@ -4,6 +4,7 @@
 // stays is that an archived agent's routine opens nothing.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import type { WorkspaceMember } from "../src/context";
 import { connectImap, setAgentMailbox } from "../src/integrations/mail";
@@ -144,4 +145,100 @@ describe("routine by email", () => {
   );
 });
 
-describe("routine by email without loss", () => {});
+describe("routine by email without loss", () => {
+  test(
+    "enabling senderAllowlist before fireRoutine revalidation blocks unsigned IMAP message (#65)",
+    async () => {
+      const { workspaceId, ana, lia, connect, debateTarget } = await team();
+      const account = await connect();
+      // Mark provider as gmail so a trusted auth profile exists once senderAllowlist turns on.
+      await server.deps.db
+        .update(schema.mailConnections)
+        .set({ preset: "gmail" })
+        .where(eq(schema.mailConnections.id, account.id));
+      await setAgentMailbox(server.deps, workspaceId, lia.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"], senderAllowlist: [] },
+      });
+      const routineId = newId("rtn");
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId,
+        name: "IMAP B3 Watch",
+        prompt: "Summarize the order",
+        agentId: lia.id,
+        target: debateTarget,
+        trigger: { kind: "email", accountId: account.id, folder: "INBOX" },
+        extraTriggers: [],
+        active: true,
+        policy: {},
+        version: 1,
+        createdBy: ana.user.id,
+      });
+      const routine = { id: routineId };
+      mail.deliver("INBOX", incoming("baseline@acme.test", "Baseline", "Before allowlist"));
+      // Simulate senderAllowlist turning on after the message passed the outer poll filter, before fireRoutine tx.
+      let flipAllowlist = false;
+      let sawTxCheck = false;
+      // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for deterministic tx interleaving test
+      const wrapDb = (db: any, inTx: boolean): any =>
+        new Proxy(db, {
+          get(target, prop) {
+            if (prop === "transaction") {
+              return (fn: (tx: unknown) => Promise<unknown>) =>
+                target.transaction((tx: unknown) => fn(wrapDb(tx, true)));
+            }
+            if (prop !== "select") return Reflect.get(target, prop, target);
+            // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle select builder
+            return (fields: any) => {
+              const query = target.select(fields);
+              return {
+                // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle from builder
+                from(table: any) {
+                  const q = query.from(table);
+                  if (table !== schema.agentMailboxes) return q;
+                  return {
+                    // biome-ignore lint/suspicious/noExplicitAny: wraps innerJoin builder
+                    innerJoin: (...j: any[]) => ({
+                      // biome-ignore lint/suspicious/noExplicitAny: wraps where execution
+                      where: async (...w: any[]) =>
+                        (await q.innerJoin(...j).where(...w)).map(
+                          (r: { box: { policy: Record<string, unknown> } }) => ({
+                            ...r,
+                            isPrimary: false,
+                            box:
+                              inTx && flipAllowlist
+                                ? (() => {
+                                    sawTxCheck = true;
+                                    return {
+                                      ...r.box,
+                                      policy: { ...r.box.policy, senderAllowlist: ["boss@acme.test"] },
+                                    };
+                                  })()
+                                : r.box,
+                          }),
+                        ),
+                    }),
+                  };
+                },
+              };
+            };
+          },
+        });
+      const wrappedDeps = { ...server.deps, db: wrapDb(server.deps.db, false) };
+      // First poll baselines the folder cursor while allowlist is off.
+      skewMs += 61_000;
+      await pollEmailRoutines(wrappedDeps);
+      await server.deps.runtime.settle();
+      // Now deliver an unsigned message and flip senderAllowlist inside fireRoutine's transaction.
+      mail.deliver("INBOX", incoming("boss@acme.test", "Order 81", "No auth header"));
+      flipAllowlist = true;
+      skewMs += 61_000;
+      await pollEmailRoutines(wrappedDeps);
+      await server.deps.runtime.settle();
+      expect(sawTxCheck).toBe(true);
+      expect(await executions(routine.id)).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+});

@@ -970,12 +970,16 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
           rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
         };
 
+        const v0 =
+          (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
         // Start PUT A: saves A, acquires FOR SHARE on notification_settings, then blocks on reactionId.
-        const putA = ana.browser.json(settingsPath, "PUT", settingsA);
+        const putA = ana.browser.json(settingsPath, "PUT", { ...settingsA, expectedVersion: v0 });
         await waitForLockWait(locker, '%update "notifications"%');
+        const v1 =
+          (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
 
         // Start PUT B: blocks on A's FOR SHARE lock on notification_settings instead of racing ahead.
-        const putB = ana.browser.json(settingsPath, "PUT", settingsB);
+        const putB = ana.browser.json(settingsPath, "PUT", { ...settingsB, expectedVersion: v1 });
         await waitForLockWait(locker, "%notification_settings%");
 
         // Release the reaction row lock; A commits first, then B saves and reclassifies cleanly to B.
@@ -1129,8 +1133,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
           rules: [{ id: "rule_fyi", kind: "mention", tab: "fyi" }],
         };
 
+        const v0 =
+          (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
         // Start PUT: SELECT reads #1..#1,000 into chunk 1 and #1,001 into chunk 2, then chunk 1 blocks on #1.
-        const putPromise = ana.browser.json(settingsPath, "PUT", settingsFyi);
+        const putPromise = ana.browser.json(settingsPath, "PUT", { ...settingsFyi, expectedVersion: v0 });
         await waitBlockedBy(l1.pid, '%update "notifications"%');
 
         // Move #1 after #1,001 in heap scan order (same effect as /save after SELECT) and release #1;

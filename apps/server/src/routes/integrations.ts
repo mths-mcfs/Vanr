@@ -51,6 +51,7 @@ import {
   saveStorage,
   startMigration,
   storageRow,
+  storageVersionOf,
   testStorage,
   toStorageConfig,
 } from "../integrations/storage";
@@ -84,9 +85,13 @@ const s3Input = z.object({
 }) satisfies z.ZodType<S3Input>;
 
 const storageInput = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("builtin") }),
-  z.object({ kind: z.literal("s3"), s3: s3Input }),
-]) satisfies z.ZodType<StorageInput>;
+  z.object({ kind: z.literal("builtin"), expectedVersion: expectedVersion.nullable().optional() }),
+  z.object({
+    kind: z.literal("s3"),
+    s3: s3Input,
+    expectedVersion: expectedVersion.nullable().optional(),
+  }),
+]) satisfies z.ZodType<StorageInput & { expectedVersion?: string | null }>;
 
 const dbInput = z.object({
   provider,
@@ -284,7 +289,10 @@ export function registerIntegrations(app: Hono<AppEnv>) {
 
   app.get(`${WORKSPACE}/storage`, async (c) => {
     const me = requirePermission(c, "configure");
-    return c.json(toStorageConfig(await storageRow(c.get("deps").db, me.workspaceId)));
+    const row = await storageRow(c.get("deps").db, me.workspaceId);
+    const version = storageVersionOf(row);
+    if (version) c.header("etag", `"${version}"`);
+    return c.json(toStorageConfig(row));
   });
 
   app.post(`${WORKSPACE}/storage/test`, async (c) => {
@@ -295,7 +303,10 @@ export function registerIntegrations(app: Hono<AppEnv>) {
   app.put(`${WORKSPACE}/storage`, async (c) => {
     const me = requirePermission(c, "configure");
     const input = await readJson(c, storageInput);
-    return c.json(toStorageConfig(await saveStorage(c.get("deps"), me.workspaceId, input)));
+    const saved = await saveStorage(c.get("deps"), me.workspaceId, input);
+    const version = storageVersionOf(saved);
+    if (version) c.header("etag", `"${version}"`);
+    return c.json(toStorageConfig(saved));
   });
 
   app.post(`${WORKSPACE}/storage/migrate`, async (c) => {

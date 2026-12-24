@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { asc, eq } from "drizzle-orm";
 import { integrationSealer, mcpFor, secretsSentBy } from "../src/integrations/connectors";
-import { argsValidator } from "../src/integrations/tools";
+import { argsValidator, connectionTools } from "../src/integrations/tools";
 import type { RunningServer } from "../src/server";
 import { startFakeMcp } from "./fake-mcp";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
@@ -477,12 +477,122 @@ describe("the agent's access", () => {
         call(t.ana, "PUT", path, { scopes: [...first.scopes, beta], version: first.version }),
       );
       expect(again.scopes).toEqual(expect.arrayContaining([alpha, beta]));
+
+      // PUT /access requires version for scopes and tools (including empty lists) (#167); incremental keys stay free.
+      const accessPath = `${t.w}/agents/${t.lia.id}/access`;
+      const acc0 = await ok(call(t.ana, "GET", accessPath));
+      for (const body of [
+        { tools: { allow: ["gamma"], deny: [] } },
+        { tools: { allow: [], deny: [] } },
+        { scopes: [] },
+      ]) {
+        const missing = await call(t.ana, "PUT", accessPath, body);
+        expect(missing.status).toBe(400);
+      }
+      const staleScopes = await call(t.ana, "PUT", accessPath, {
+        scopes: [{ connectionId: "", scope: "chat:read" }],
+        version: read.version,
+      });
+      expect([staleScopes.status, staleScopes.body.error.code]).toEqual([409, "version.stale"]);
+      const staleTools = await call(t.ana, "PUT", accessPath, {
+        tools: { allow: ["gamma"], deny: [] },
+        version: read.version,
+      });
+      expect([staleTools.status, staleTools.body.error.code]).toEqual([409, "version.stale"]);
+      // Two concurrent whole-list writes from the same version produce exactly 200 + 409 (no lost update).
+      const [raceA, raceB] = await Promise.all([
+        call(t.ana, "PUT", accessPath, {
+          tools: { allow: ["alpha", "delta"], deny: [] },
+          version: acc0.version,
+        }),
+        call(t.ana, "PUT", accessPath, {
+          tools: { allow: ["alpha", "gamma"], deny: [] },
+          version: acc0.version,
+        }),
+      ]);
+      expect([raceA.status, raceB.status].sort()).toEqual([200, 409]);
+      const winner = raceA.status === 200 ? raceA : raceB;
+      const loser = raceA.status === 200 ? raceB : raceA;
+      expect(loser.body.error.code).toBe("version.stale");
+      const expectedWinner = raceA.status === 200 ? ["alpha", "delta"] : ["alpha", "gamma"];
+      expect(winner.body.tools.allow).toEqual(expectedWinner);
+      expect((await ok(call(t.ana, "GET", accessPath))).tools.allow).toEqual(expectedWinner);
+      // Incremental keys still work without version.
+      const toggled = await ok(call(t.ana, "PUT", accessPath, { all: false }));
+      expect(toggled.all).toBe(false);
+      expect((await ok(call(t.ana, "PUT", accessPath, { connectors: {} }))).all).toBe(false);
     },
     SERVER_TEST_MS,
   );
 });
 
 describe("GitHub", () => {
+  test(
+    "connectionTools enforces repositories null (all), [] (none), and allowlist end-to-end (#151)",
+    async () => {
+      const t = await team();
+      const reposUrl = `${t.w}/agents/${t.lia.id}/repositories`;
+      const fakeConn = {
+        id: "con_gh_test",
+        workspaceId: t.workspaceId,
+        agentId: null,
+        connector: "github",
+        custom: false,
+        label: "GitHub",
+        status: "active",
+        tools: [
+          {
+            name: "get_file_contents",
+            label: "Get issue",
+            description: "Read an issue",
+            access: "read",
+            confirmed: true,
+            inputSchema: {
+              type: "object",
+              properties: { owner: { type: "string" }, repo: { type: "string" } },
+            },
+          },
+        ],
+      } as unknown as Parameters<typeof connectionTools>[2];
+      const planFor = async (owner: string, repo: string) => {
+        const [agent] = await server.deps.db
+          .select()
+          .from(schema.agents)
+          .where(eq(schema.agents.id, t.lia.id));
+        if (!agent) throw new Error("agent missing");
+        const tools = connectionTools(
+          server.deps,
+          agent,
+          fakeConn,
+          "read",
+          new Set(),
+          new Map(),
+          () => false,
+        );
+        const tool = tools[0];
+        if (!tool?.plan) throw new Error("tool missing");
+        return tool.plan({} as Parameters<NonNullable<typeof tool.plan>>[0], { owner, repo });
+      };
+
+      expect((await ok(call(t.ana, "GET", reposUrl))).repositories).toBeNull();
+      await expect(planFor("org", "a")).resolves.toBeDefined();
+      await expect(planFor("org", "b")).resolves.toBeDefined();
+
+      expect((await ok(call(t.ana, "PUT", reposUrl, { repositories: [] }))).repositories).toEqual([]);
+      await expect(planFor("org", "a")).rejects.toThrow("can't use any GitHub repositories");
+
+      expect((await ok(call(t.ana, "PUT", reposUrl, { repositories: ["org/a"] }))).repositories).toEqual([
+        "org/a",
+      ]);
+      await expect(planFor("org", "a")).resolves.toBeDefined();
+      await expect(planFor("org", "b")).rejects.toThrow("can't use org/b");
+
+      expect((await ok(call(t.ana, "PUT", reposUrl, { repositories: null }))).repositories).toBeNull();
+      await expect(planFor("org", "b")).resolves.toBeDefined();
+    },
+    SERVER_TEST_MS,
+  );
+
   test(
     "the agent's repositories and the GitHub App screens: who reads, who changes",
     async () => {
@@ -499,7 +609,7 @@ describe("GitHub", () => {
       expect(await status(call(t.beto, "DELETE", `${t.w}/github-app/installations/42`))).toBe(403);
 
       const repos = `${t.w}/agents/${t.lia.id}/repositories`;
-      expect((await ok(call(t.ana, "GET", repos))).repositories).toEqual([]);
+      expect((await ok(call(t.ana, "GET", repos))).repositories).toBeNull();
       expect(
         (await ok(call(t.ana, "PUT", repos, { repositories: ["acme/site", "acme/*", "acme/site"] })))
           .repositories,
@@ -507,6 +617,8 @@ describe("GitHub", () => {
       expect((await ok(call(t.beto, "GET", repos))).repositories).toEqual(["acme/site", "acme/*"]);
       expect(await status(call(t.ana, "PUT", repos, { repositories: ["no-slash"] }))).toBe(400);
       expect(await status(call(t.beto, "PUT", repos, { repositories: [] }))).toBe(403);
+      expect((await ok(call(t.ana, "PUT", repos, { repositories: [] }))).repositories).toEqual([]);
+      expect((await ok(call(t.ana, "PUT", repos, { repositories: null }))).repositories).toBeNull();
     },
     SERVER_TEST_MS,
   );
