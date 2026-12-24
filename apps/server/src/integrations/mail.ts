@@ -20,10 +20,11 @@ import { conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { backTo, type Starter, saveState, takeState, type Viewer } from "./connectors";
 import { ImapClient, ImapError, type ImapFolder } from "./imap";
+import { listFolders, transmitComposioMail } from "./mail-composio";
 import { defaultPolicy, isAddress, MAIL_ACTIONS, normalizePolicy, policyInput } from "./mail-rules";
 import { assertReachableHost, type NetPolicy, netPolicy } from "./net";
 import { outsideText } from "./outside-text";
-import { markSmtpAmbiguous, SmtpError, type SmtpOptions, smtpAmbiguousOf, smtpSend } from "./smtp";
+import { isMailSendUncertain, markSmtpAmbiguous, SmtpError, type SmtpOptions, smtpSend } from "./smtp";
 import { checkVersion, expectedVersion, versionOf } from "./versions";
 
 const { mailConnections, agentMailboxes, agents } = schema;
@@ -251,7 +252,7 @@ export async function withImap<T>(
     }
     if (err instanceof ImapError || err instanceof SmtpError || netRefusal(err)) {
       const wrapped = mailUnreachable(err, secret);
-      if (smtpAmbiguousOf(err)) markSmtpAmbiguous(wrapped);
+      if (isMailSendUncertain(err)) markSmtpAmbiguous(wrapped);
       throw wrapped;
     }
     throw err;
@@ -293,7 +294,12 @@ export async function transmitMail(
   account: MailAccountRow,
   envelope: { from: string; to: string[] },
   raw: string,
+  opts?: { threadId?: string | null },
 ): Promise<void> {
+  if (account.via === "composio") {
+    await transmitComposioMail(deps, account, envelope, raw, opts);
+    return;
+  }
   let sentOut = false;
   let ambiguous = false;
   try {
@@ -301,7 +307,7 @@ export async function transmitMail(
       try {
         await smtpSend(smtpOf(deps, secret), envelope, raw);
       } catch (err) {
-        if (smtpAmbiguousOf(err)) ambiguous = true;
+        if (isMailSendUncertain(err)) ambiguous = true;
         throw err;
       }
       sentOut = true;
@@ -600,6 +606,7 @@ const toFolder = (f: ImapFolder): MailFolder => ({
 });
 
 export async function foldersOf(deps: AppDeps, row: MailAccountRow): Promise<MailFolder[]> {
+  if (row.via === "composio") return (await listFolders(deps, row)).map(toFolder);
   return withImap(deps, row, async (imap) => (await imap.folders()).map(toFolder));
 }
 

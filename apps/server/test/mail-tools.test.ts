@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { createSealer } from "@vanr/engine/seal";
 import { eq } from "drizzle-orm";
 import type { AgentRow } from "../src/agents";
 import { type ChannelRow, channelInWorkspace } from "../src/channels";
@@ -287,6 +288,46 @@ describe("whose mailbox and which channel", () => {
       expect(mail.folders.get("Drafts")?.messages ?? []).toEqual([]);
       await deliverDue(server.deps);
       expect(mail.sent).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+});
+describe("Composio mailboxes", () => {
+  test(
+    "an active Composio account gives the agent the mail tools like an IMAP account",
+    async () => {
+      const t = await team();
+      const address = `composio${n}@gmail.com`;
+      const id = newId("mail");
+      const now = new Date();
+      const secret = createSealer(server.deps.config.authSecret, "mail").seal(
+        JSON.stringify({ via: "composio", connectedAccountId: "ca_tools" }),
+      );
+      await server.deps.db.insert(schema.mailConnections).values({
+        id,
+        workspaceId: t.workspaceId,
+        provider: "gmail",
+        preset: null,
+        via: "composio",
+        address,
+        label: "Composio Gmail",
+        status: "active",
+        secret,
+        createdBy: t.ana.user.id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const saved = await putSetting(t.ana, t.url(`/agents/${t.lia.id}/mail/${id}`), {
+        level: "read_write",
+        policy: { recipientAllowlist: ["@partner.test"], sendsPerDay: 5 },
+      });
+      expect(saved.status).toBe(200);
+      // The fixture's first agent becomes non-Principal when another exists; only then does it own a mailbox.
+      await seedAgent(server, t.workspaceId, t.ana, `kai${n}`, []);
+      const tools = names((await t.runOf()).tools);
+      expect(tools).toEqual(
+        expect.arrayContaining(["mail_folders", "mail_search", "mail_read", "mail_send", "mail_reply"]),
+      );
     },
     SERVER_TEST_MS,
   );

@@ -516,13 +516,11 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         },
       ]);
 
-      const badMk = [
-        await t.mkMail(),
-        await t.mkMail(otherAcct.id),
-        await t.mkMail(compId),
-        await t.mkMail(staleId),
-      ];
-      expect(badMk.map((r) => r.status)).toEqual([400, 404, 400, 400]);
+      const compMk = await t.mkMail(compId);
+      expect(compMk.status).toBe(201);
+      await t.patchBr(compMk.body.bridge.id, { enabled: false });
+      const badMk = [await t.mkMail(), await t.mkMail(otherAcct.id), await t.mkMail(staleId)];
+      expect(badMk.map((r) => r.status)).toEqual([400, 404, 400]);
 
       const cr = await t.mkMail(acct.id);
       const bid: string = cr.body.bridge.id;
@@ -1211,7 +1209,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
     SERVER_TEST_MS,
   );
 
-  test("verified hosted IMAP presets match real-world Gmail, Fastmail, and Outlook layouts and fail closed on unverified presets", () => {
+  test("verified hosted IMAP presets match real-world Gmail, Fastmail, Outlook, iCloud, Yahoo and Zoho layouts and fail closed on unknown presets", () => {
     const check = (
       preset: string,
       rawHdrs: string,
@@ -1223,13 +1221,46 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), from, trust);
     };
 
-    // Unconfigured "other" and unverified presets (icloud, yahoo, zoho) fail closed without explicit accountRef.
-    for (const preset of ["other", "icloud", "yahoo", "zoho"]) {
-      expect(resolveMailAuthTrust({ accountRef: null }, { preset })).toBeNull();
+    // Unconfigured "other" fails closed without explicit accountRef; the hosted presets have automatic trust.
+    expect(resolveMailAuthTrust({ accountRef: null }, { preset: "other" })).toBeNull();
+    expect(
+      check("other", "Authentication-Results: mx.provider.example; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
+    for (const [preset, authServId] of [
+      ["icloud", "mx01.mail.icloud.com"],
+      ["yahoo", "mta5.am0.yahoodns.net"],
+      ["zoho", "mx.zoho.com"],
+    ] as const) {
+      expect(resolveMailAuthTrust({ accountRef: null }, { preset })?.profile).toBe(preset);
+      expect(
+        check(preset, `Authentication-Results: ${authServId}; dmarc=pass header.from=customer.example`),
+      ).toBe(true);
       expect(
         check(preset, "Authentication-Results: mx.provider.example; dmarc=pass header.from=customer.example"),
       ).toBe(false);
+      expect(
+        check(preset, `Authentication-Results: ${authServId}; dmarc=fail header.from=customer.example`),
+      ).toBe(false);
     }
+    expect(
+      check(
+        "icloud",
+        [
+          "Received: from mail.customer.example ([198.51.100.1]) by mx01.mail.icloud.com with ESMTPS; Sat, 14 Nov 2026 12:00:00 +0000",
+          "Authentication-Results: mx01.mail.icloud.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(true);
+    expect(
+      check(
+        "icloud",
+        [
+          "Received: from relay.evil.example (198.51.100.2) by mx01.mail.icloud.com with ESMTPS; Sat, 14 Nov 2026 12:00:00 +0000",
+          "Received: from origin.evil.example (198.51.100.3) by relay.evil.example with ESMTPS; Sat, 14 Nov 2026 11:59:59 +0000",
+          "Authentication-Results: mx01.mail.icloud.com; dmarc=pass header.from=customer.example",
+        ].join("\r\n"),
+      ),
+    ).toBe(false);
     // Explicit accountRef still works on any preset.
     expect(
       check(

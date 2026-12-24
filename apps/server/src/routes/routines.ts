@@ -343,8 +343,8 @@ async function checkTrigger(
     if (!agent)
       throw new HttpError(400, "routine.email_no_agent", "A routine with no agent can't read an inbox");
     const account = await mailAccountById(deps.db, me.workspaceId, trigger.accountId);
-    if (account.via !== "imap")
-      throw new HttpError(400, "routine.email_unsupported", "Use an inbox connected by IMAP", {
+    if (account.via !== "imap" && account.via !== "composio")
+      throw new HttpError(400, "routine.email_unsupported", "Use an inbox connected by IMAP or Composio", {
         accountId: account.id,
       });
     const box = (await mailboxesOf(deps.db, agent.id)).find((b) => b.accountId === account.id);

@@ -319,6 +319,120 @@ test.each(["imap", "tls", "starttls"] as const)(
   },
 );
 
+/** Extracts the DNS hostname from TLS ClientHello SNI extension (type 0x0000), or null if absent. */
+function parseClientHelloSni(record: Buffer): string | null {
+  if (record.length < 43 || record[0] !== 0x16 || record[5] !== 0x01) return null;
+  let offset = 5 + 4 + 2 + 32; // record(5) + handshake(4) + legacy_version(2) + random(32)
+  if (offset + 1 > record.length) return null;
+  offset += 1 + (record[offset] ?? 0); // session_id
+  if (offset + 2 > record.length) return null;
+  offset += 2 + record.readUInt16BE(offset); // cipher_suites
+  if (offset + 1 > record.length) return null;
+  offset += 1 + (record[offset] ?? 0); // compression_methods
+  if (offset + 2 > record.length) return null;
+  const extsEnd = offset + 2 + record.readUInt16BE(offset);
+  offset += 2;
+  while (offset + 4 <= extsEnd && offset + 4 <= record.length) {
+    const type = record.readUInt16BE(offset);
+    const len = record.readUInt16BE(offset + 2);
+    offset += 4;
+    if (type === 0x0000) {
+      if (offset + 2 > record.length) return null;
+      const listLen = record.readUInt16BE(offset);
+      let pos = offset + 2;
+      const listEnd = Math.min(record.length, pos + listLen);
+      while (pos + 3 <= listEnd) {
+        const nameType = record[pos] ?? -1;
+        const nameLen = record.readUInt16BE(pos + 1);
+        pos += 3;
+        if (nameType === 0x00 && pos + nameLen <= listEnd) {
+          return record.subarray(pos, pos + nameLen).toString("ascii");
+        }
+        pos += nameLen;
+      }
+      return null;
+    }
+    offset += len;
+  }
+  return null;
+}
+
+test.each([
+  ["imap", "127.0.0.1", "none"],
+  ["imap", "127.0.0.1.", "none"],
+  ["imap", "::1", "none"],
+  ["imap", "[::1]", "none"],
+  ["imap", "MAIL.example.", "mail.example"],
+  ["tls", "127.0.0.1", "none"],
+  ["tls", "127.0.0.1.", "none"],
+  ["tls", "::1", "none"],
+  ["tls", "[::1]", "none"],
+  ["tls", "MAIL.example.", "mail.example"],
+  ["starttls", "127.0.0.1", "none"],
+  ["starttls", "127.0.0.1.", "none"],
+  ["starttls", "::1", "none"],
+  ["starttls", "[::1]", "none"],
+  ["starttls", "MAIL.example.", "mail.example"],
+] as const)("%s: ClientHello SNI for %s is %s (RFC 6066 §3)", async (kind, host, expected) => {
+  const expectedSni = expected === "none" ? null : expected;
+  const hello = Promise.withResolvers<Buffer>();
+  const server = createServer((socket) => {
+    socket.on("error", () => {});
+    if (kind === "starttls") socket.write("220 ready\r\n");
+    socket.on("data", (chunk) => {
+      if (chunk[0] === 0x16) {
+        hello.resolve(Buffer.from(chunk));
+        socket.destroy();
+        return;
+      }
+      const text = chunk.toString("latin1");
+      if (text.startsWith("EHLO")) socket.write("250-fake\r\n250 STARTTLS\r\n");
+      else if (text.startsWith("STARTTLS")) socket.write("220 go\r\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const isHostname = expectedSni !== null;
+  const policy = isHostname
+    ? { allowPrivate: false, allowPlaintext: false, resolve: async () => ["93.184.216.34"] }
+    : {
+        allowPrivate: false,
+        allowPlaintext: false,
+        resolve: async () => [],
+      };
+  const localPolicy = isHostname ? policy : LOCAL;
+  const connect = Socket.prototype.connect as (...args: unknown[]) => Socket;
+  const spy = spyOn(Socket.prototype, "connect").mockImplementation(function (
+    this: Socket,
+    ...args: unknown[]
+  ) {
+    const [to] = args.flat() as [{ host?: string; socket?: Socket }];
+    if (!to.socket) to.host = "127.0.0.1";
+    return connect.apply(this, args);
+  });
+  try {
+    const opts = { host, port, policy: localPolicy, user: "u", password: "p", timeoutMs: 1_500 };
+    const err =
+      kind === "imap"
+        ? await ImapClient.open({ ...opts, secure: true }).catch((e: unknown) => e)
+        : await smtpSend(
+            { ...opts, security: kind },
+            { from: "a@b.test", to: ["c@d.test"] },
+            "Subject: x\r\n\r\nhi",
+          ).catch((e: unknown) => e);
+    const record = await hello.promise;
+    expect(record[0]).toBe(0x16);
+    expect(parseClientHelloSni(record)).toBe(expectedSni);
+    expect(ErrMsg(err)).not.toMatch(/ServerName|IP address|SNI/i);
+  } finally {
+    spy.mockRestore();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+const ErrMsg = (err: unknown) => String(err instanceof Error ? err.message : err);
+
 describe("MIME: what postal-mime would accept and the sender check doesn't", () => {
   test.each([
     ["two From headers", "From: boss@client.test\r\nFrom: evil@bad.test"],

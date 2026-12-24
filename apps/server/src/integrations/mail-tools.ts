@@ -21,12 +21,27 @@ import { channelRulesOf } from "./access";
 import { classifyRecipients, workspaceDomains } from "./destinations";
 import type { ImapClient } from "./imap";
 import { folderByRole, type MailAccountRow, mailboxesOf, withImap } from "./mail";
+import {
+  listFolders,
+  modifyMessage,
+  moveMessage,
+  readMessage,
+  replyToOfRaw,
+  resolveFolderTarget,
+  saveDraft,
+  searchMessages as searchComposioMessages,
+} from "./mail-composio";
+import { normalizeFolderKey, TRASH_ALIASES } from "./mail-composio-wire";
 import { actionMode, allowedBy, isAddress, type MailAction, WRITE_ACTIONS } from "./mail-rules";
 import { buildMail, type ParsedMail, parseMail } from "./mime";
+import { isBareAddress } from "./smtp";
 import { releaseUsage, reserveUsage } from "./usage";
 
 const { mailConnections, outbox } = schema;
 type MailboxRow = Awaited<ReturnType<typeof mailboxesOf>>[number];
+
+/** IMAP uids are numbers; Composio message ids are opaque strings. */
+const UID = z.union([z.number().int().positive(), z.string().min(1).max(1024)]);
 
 export const FOLDER = z
   .string()
@@ -38,7 +53,11 @@ const SEARCH_TEXT = z
   .trim()
   .max(200)
   .transform((s) => s.replace(/[\r\n\0]/g, " "));
-const ADDRESS = z.string().trim().toLowerCase().refine(isAddress, { message: "Use a full email address" });
+const ADDRESS = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .refine((s) => isBareAddress(s) && isAddress(s), { message: "Use a full email address" });
 /** A subject is one header line: a line break would start a header of its own (a hidden Bcc). */
 const SUBJECT = z
   .string()
@@ -56,8 +75,8 @@ interface Box {
 }
 
 /**
- * The agent's own mailboxes, of the run's workspace, active and by IMAP, as the run's channel leaves them: a
- * channel can turn a mailbox off or leave it read-only, never widen it.
+ * The agent's own mailboxes, of the run's workspace, active and by IMAP or Composio, as the run's channel leaves
+ * them: a channel can turn a mailbox off or leave it read-only, never widen it.
  */
 async function boxesOf(ctx: MailRun): Promise<Box[]> {
   const boxes = (await mailboxesOf(ctx.deps.db, ctx.agent.id)).filter(
@@ -75,7 +94,7 @@ async function boxesOf(ctx: MailRun): Promise<Box[]> {
           boxes.map((b) => b.accountId),
         ),
         eq(mailConnections.status, "active"),
-        eq(mailConnections.via, "imap"),
+        inArray(mailConnections.via, ["imap", "composio"]),
       ),
     );
   const rules = await channelRulesOf(ctx.deps.db, ctx.workspaceId, ctx.agent.id);
@@ -125,7 +144,7 @@ function folderAllowed(policy: schema.MailPolicyRow, folder: string) {
  * A message inside the policy: its sender allowed (the strict one: a From that isn't one unambiguous mailbox
  * matches no list) and inside the day window.
  */
-function visible(policy: schema.MailPolicyRow, mail: ParsedMail, now: Date): boolean {
+export function visible(policy: schema.MailPolicyRow, mail: ParsedMail, now: Date): boolean {
   if (
     policy.senderAllowlist.length > 0 &&
     !(mail.fromAddress && allowedBy(policy.senderAllowlist, mail.fromAddress))
@@ -154,7 +173,31 @@ export async function readOne(
   if (!msg) throw new ToolInputError(`No message ${uid} in ${folder}.`);
   const mail = await parseMail(msg.raw);
   if (!visible(policy, mail, now)) throw new ToolInputError("That message is outside what you can read.");
-  return { mail, flags: msg.flags };
+  return {
+    mail,
+    flags: msg.flags,
+    replyTo: replyToOfRaw(msg.raw.toString("utf8")),
+    threadId: null as string | null,
+  };
+}
+
+/** A message by uid / Composio id from either backend; `writable` only matters to IMAP's open. */
+export async function readOneFor(
+  deps: AppDeps,
+  account: MailAccountRow,
+  policy: schema.MailPolicyRow,
+  folder: string,
+  uid: number | string,
+  now: Date,
+  writable = false,
+) {
+  if (account.via === "composio") {
+    folderAllowed(policy, folder);
+    const msg = await readMessage(deps, account, String(uid), { folder });
+    if (!visible(policy, msg, now)) throw new ToolInputError("That message is outside what you can read.");
+    return { mail: msg, flags: msg.unread ? [] : ["\\Seen"], replyTo: msg.replyTo, threadId: msg.threadId };
+  }
+  return withImap(deps, account, (imap) => readOne(imap, policy, folder, Number(uid), now, writable));
 }
 
 export interface OutgoingMail {
@@ -285,10 +328,27 @@ const READ_UNTRUSTED = (what: string) => [{ flag: "A" as const, source: what }];
 
 /** The mailbox's folders the policy leaves open. */
 export async function allowedFolders(deps: AppDeps, account: MailAccountRow, policy: schema.MailPolicyRow) {
-  const folders = await withImap(deps, account, (imap) => imap.folders());
+  const folders =
+    account.via === "composio"
+      ? await listFolders(deps, account)
+      : await withImap(deps, account, (imap) => imap.folders());
   return folders
     .filter((f) => policy.folders.length === 0 || policy.folders.includes(f.name))
     .map((f) => ({ name: f.name, special: f.special }));
+}
+
+/** The folder of a role (`sent`, `drafts`, `trash`) in either backend. */
+async function folderOfRole(
+  deps: AppDeps,
+  account: MailAccountRow,
+  role: "sent" | "drafts" | "trash",
+  fallback: string,
+) {
+  if (account.via === "composio") {
+    const folders = await listFolders(deps, account);
+    return folders.find((f) => f.roles.includes(role))?.name ?? fallback;
+  }
+  return withImap(deps, account, (imap) => folderByRole(imap, role, fallback));
 }
 
 export const searchQuery = z.object({
@@ -311,6 +371,30 @@ export async function searchMailbox(
   folderAllowed(policy, input.folder);
   const now = deps.now();
   const days = [input.sinceDays, policy.lookbackDays].filter((d): d is number => typeof d === "number");
+  if (account.via === "composio") {
+    const since = days.length ? new Date(now.getTime() - Math.min(...days) * 86_400_000) : null;
+    const entries = await searchComposioMessages(deps, account, {
+      folder: input.folder,
+      from: input.from,
+      subject: input.subject,
+      text: input.text,
+      unreadOnly: input.unreadOnly,
+      since,
+      limit: input.limit,
+    });
+    return entries.flatMap((e) => {
+      if (
+        policy.senderAllowlist.length > 0 &&
+        !(e.fromAddress && allowedBy(policy.senderAllowlist, e.fromAddress))
+      )
+        return [];
+      if (policy.lookbackDays !== null) {
+        const at = e.date ? Date.parse(e.date) : Number.NaN;
+        if (Number.isNaN(at) || now.getTime() - at > policy.lookbackDays * 86_400_000) return [];
+      }
+      return [{ uid: e.id, date: e.date, from: e.from, subject: e.subject, unread: e.unread }];
+    });
+  }
   const query = {
     all: true,
     from: input.from || undefined,
@@ -396,14 +480,19 @@ const mailRead = define({
   name: "mail_read",
   description: "Read one message (text, sender, recipients, attachments by name).",
   effect: "K0",
-  input: z.object({ account, folder: FOLDER.default("INBOX"), uid: z.number().int().positive() }),
+  input: z.object({ account, folder: FOLDER.default("INBOX"), uid: UID }),
   async plan(_ctx, input) {
     return { raises: READ_UNTRUSTED(`mail_read ${input.account}/${input.folder}/${input.uid}`) };
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "read");
-    const { mail } = await withImap(ctx.deps, b.account, (imap) =>
-      readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
+    const { mail } = await readOneFor(
+      ctx.deps,
+      b.account,
+      b.box.policy,
+      input.folder,
+      input.uid,
+      ctx.deps.now(),
     );
     const text = messageText(mail);
     const notice = injectionNotice("email", text);
@@ -426,14 +515,25 @@ const mailDraft = define({
     const b = await pick(ctx, input.account, "draft");
     // With a folder list, the drafts folder must be in it: checked here, before a person is asked.
     if (b.box.policy.folders.length > 0)
-      await withImap(ctx.deps, b.account, async (imap) =>
-        folderAllowed(b.box.policy, await folderByRole(imap, "drafts", "Drafts")),
-      );
+      folderAllowed(b.box.policy, await folderOfRole(ctx.deps, b.account, "drafts", "Drafts"));
     return askedBy(b);
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "draft");
     const from = b.box.policy.senderAddress ?? b.account.address;
+    if (b.account.via === "composio") {
+      const drafts = await folderOfRole(ctx.deps, b.account, "drafts", "Drafts");
+      folderAllowed(b.box.policy, drafts);
+      await saveDraft(ctx.deps, b.account, {
+        from,
+        to: input.to,
+        cc: input.cc,
+        subject: input.subject,
+        text: input.text,
+        date: ctx.deps.now(),
+      });
+      return `Draft saved in ${drafts}.`;
+    }
     const raw = buildMail({
       from,
       to: input.to,
@@ -460,7 +560,7 @@ const mailOrganize = define({
   input: z.object({
     account,
     folder: FOLDER.default("INBOX"),
-    uid: z.number().int().positive(),
+    uid: UID,
     markRead: z.boolean().optional(),
     flag: z.boolean().optional(),
     moveTo: FOLDER.optional(),
@@ -468,10 +568,26 @@ const mailOrganize = define({
   async plan(ctx, input) {
     const b = await pick(ctx, input.account, "organize");
     if (!input.moveTo) return askedBy(b);
-    folderAllowed(b.box.policy, input.moveTo);
     const moveTo = input.moveTo;
-    const trash = await withImap(ctx.deps, b.account, (imap) => trashFolders(imap));
-    if (!isTrash(trash, moveTo)) {
+    let moveIsTrash: boolean;
+    let displayTarget = moveTo;
+    if (b.account.via === "composio") {
+      const target = await resolveFolderTarget(ctx.deps, b.account, moveTo);
+      moveIsTrash = target.isTrash;
+      displayTarget = target.canonicalName;
+      if (b.box.policy.folders.length > 0) {
+        const policyAllows =
+          b.box.policy.folders.includes(moveTo) ||
+          b.box.policy.folders.includes(target.canonicalName) ||
+          b.box.policy.folders.includes(target.id);
+        if (!policyAllows) folderAllowed(b.box.policy, target.canonicalName);
+      }
+    } else {
+      folderAllowed(b.box.policy, moveTo);
+      const trash = await withImap(ctx.deps, b.account, (imap) => trashFolders(imap));
+      moveIsTrash = isTrash(trash, moveTo);
+    }
+    if (!moveIsTrash) {
       plannedTrash.delete(input);
       return askedBy(b);
     }
@@ -481,7 +597,10 @@ const mailOrganize = define({
     return {
       effect: "K3",
       policy: "ask",
-      preview: { title: `Delete message ${input.uid} from ${input.folder}`, body: `Move to ${moveTo}` },
+      preview: {
+        title: `Delete message ${input.uid} from ${input.folder}`,
+        body: `Move to ${displayTarget}`,
+      },
       card: {
         scope: `mail:${b.account.id}:delete`,
         params: { account: b.account.address, folder: input.folder, uid: input.uid },
@@ -490,6 +609,33 @@ const mailOrganize = define({
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "organize");
+    if (b.account.via === "composio") {
+      let resolvedMoveTo: string | null = null;
+      if (input.moveTo) {
+        const target = await resolveFolderTarget(ctx.deps, b.account, input.moveTo);
+        if (b.box.policy.folders.length > 0) {
+          const policyAllows =
+            b.box.policy.folders.includes(input.moveTo) ||
+            b.box.policy.folders.includes(target.canonicalName) ||
+            b.box.policy.folders.includes(target.id);
+          if (!policyAllows) folderAllowed(b.box.policy, target.canonicalName);
+        }
+        if (target.isTrash) {
+          if (!plannedTrash.has(input))
+            throw new ToolInputError(
+              `${input.moveTo} is a trash folder now: call mail_organize again so a person approves it as a delete.`,
+            );
+          assertDeletable(b);
+        }
+        resolvedMoveTo = target.id;
+      }
+      await readOneFor(ctx.deps, b.account, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
+      const id = String(input.uid);
+      if (input.markRead) await modifyMessage(ctx.deps, b.account, id, { markRead: true });
+      if (input.flag) await modifyMessage(ctx.deps, b.account, id, { flag: true });
+      if (resolvedMoveTo) await moveMessage(ctx.deps, b.account, id, resolvedMoveTo);
+      return "Done.";
+    }
     if (input.moveTo) folderAllowed(b.box.policy, input.moveTo);
     await withImap(ctx.deps, b.account, async (imap) => {
       // Classified again in the session that moves: a folder that became a trash after the plan was not approved
@@ -501,10 +647,11 @@ const mailOrganize = define({
           );
         assertDeletable(b);
       }
-      await readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
-      if (input.markRead) await imap.addFlag(input.uid, "\\Seen");
-      if (input.flag) await imap.addFlag(input.uid, "\\Flagged");
-      if (input.moveTo) await imap.move(input.uid, input.moveTo);
+      const uid = Number(input.uid);
+      await readOne(imap, b.box.policy, input.folder, uid, ctx.deps.now(), true);
+      if (input.markRead) await imap.addFlag(uid, "\\Seen");
+      if (input.flag) await imap.addFlag(uid, "\\Flagged");
+      if (input.moveTo) await imap.move(uid, input.moveTo);
     });
     return "Done.";
   },
@@ -520,9 +667,11 @@ async function trashFolders(imap: ImapClient): Promise<string[]> {
   return marked.length > 0 ? marked : ["Trash"];
 }
 
-/** Folder names compared as the server may: without case. */
-const isTrash = (trash: readonly string[], folder: string) =>
-  trash.some((t) => t.toLowerCase() === folder.toLowerCase());
+/** Folder names normalized (trim, collapse spaces, case-fold) plus canonical trash aliases. */
+const isTrash = (trash: readonly string[], folder: string) => {
+  const key = normalizeFolderKey(folder);
+  return TRASH_ALIASES.has(key) || trash.some((t) => normalizeFolderKey(t) === key);
+};
 
 /**
  * The mail_organize calls whose plan classified the move as a trash move (K3, a person decides). `runTool` plans
@@ -569,7 +718,7 @@ const mailSend = define({
 const replyInput = z.object({
   account,
   folder: FOLDER.default("INBOX"),
-  uid: z.number().int().positive(),
+  uid: UID,
   text: z.string().min(1).max(50_000),
   replyAll: z.boolean().default(false),
 });
@@ -587,13 +736,12 @@ async function replyTarget(
   policy: schema.MailPolicyRow,
   input: Pick<z.infer<typeof replyInput>, "folder" | "uid" | "replyAll">,
 ) {
-  const { mail } = await withImap(deps, account, (imap) =>
-    readOne(imap, policy, input.folder, input.uid, deps.now()),
-  );
-  // The reply goes to the one unambiguous sender: a From that hides another address gets no reply.
-  if (!mail.fromAddress) throw new ToolInputError("That message has no single sender to reply to.");
-  const self = account.address;
-  const to = [mail.fromAddress].filter((a) => a !== self);
+  const { mail, replyTo } = await readOneFor(deps, account, policy, input.folder, input.uid, deps.now());
+  // The reply goes to Reply-To when it names one address, else the one unambiguous sender.
+  const target = (replyTo ?? mail.fromAddress)?.trim().toLowerCase() ?? null;
+  if (!target) throw new ToolInputError("That message has no single sender to reply to.");
+  const self = account.address.trim().toLowerCase();
+  const to = [target].filter((a) => a !== self);
   if (to.length === 0)
     throw new ToolInputError("That message is from this mailbox; send a new email instead.");
   const cc = input.replyAll ? [...mail.to, ...mail.cc].filter((a) => a !== self && !to.includes(a)) : [];
@@ -639,7 +787,7 @@ const mailReply = define({
 const forwardInput = z.object({
   account,
   folder: FOLDER.default("INBOX"),
-  uid: z.number().int().positive(),
+  uid: UID,
   to: z.array(ADDRESS).min(1).max(50),
   text: z.string().max(50_000).default(""),
 });
@@ -668,8 +816,13 @@ const mailForward = define({
   input: forwardInput,
   async plan(ctx, input) {
     const b = await pick(ctx, input.account, "forward", input.to);
-    const { mail } = await withImap(ctx.deps, b.account, (imap) =>
-      readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
+    const { mail } = await readOneFor(
+      ctx.deps,
+      b.account,
+      b.box.policy,
+      input.folder,
+      input.uid,
+      ctx.deps.now(),
     );
     return {
       ...(await outgoing(
@@ -693,8 +846,13 @@ const mailForward = define({
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "forward", input.to);
-    const { mail } = await withImap(ctx.deps, b.account, (imap) =>
-      readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now()),
+    const { mail } = await readOneFor(
+      ctx.deps,
+      b.account,
+      b.box.policy,
+      input.folder,
+      input.uid,
+      ctx.deps.now(),
     );
     return send(ctx, b, {
       to: input.to,
@@ -709,14 +867,19 @@ const mailDelete = define({
   name: "mail_delete",
   description: "Move a message to the trash. A person always approves it first.",
   effect: "K3",
-  input: z.object({ account, folder: FOLDER.default("INBOX"), uid: z.number().int().positive() }),
+  input: z.object({ account, folder: FOLDER.default("INBOX"), uid: UID }),
   async plan(ctx, input) {
     const b = await pick(ctx, input.account, "delete");
     // The trash must be in the folder list too: checked here, before a person is asked.
-    const { mail } = await withImap(ctx.deps, b.account, async (imap) => {
-      folderAllowed(b.box.policy, await folderByRole(imap, "trash", "Trash"));
-      return readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now());
-    });
+    folderAllowed(b.box.policy, await folderOfRole(ctx.deps, b.account, "trash", "Trash"));
+    const { mail } = await readOneFor(
+      ctx.deps,
+      b.account,
+      b.box.policy,
+      input.folder,
+      input.uid,
+      ctx.deps.now(),
+    );
     return {
       payload: {
         account: b.account.address,
@@ -736,11 +899,19 @@ const mailDelete = define({
   },
   async run(ctx, input) {
     const b = await pick(ctx, input.account, "delete");
+    if (b.account.via === "composio") {
+      const trash = await folderOfRole(ctx.deps, b.account, "trash", "Trash");
+      folderAllowed(b.box.policy, trash);
+      await readOneFor(ctx.deps, b.account, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
+      await moveMessage(ctx.deps, b.account, String(input.uid), trash);
+      return "Moved to the trash.";
+    }
     await withImap(ctx.deps, b.account, async (imap) => {
       const trash = await folderByRole(imap, "trash", "Trash");
       folderAllowed(b.box.policy, trash);
-      await readOne(imap, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
-      await imap.move(input.uid, trash);
+      const uid = Number(input.uid);
+      await readOne(imap, b.box.policy, input.folder, uid, ctx.deps.now(), true);
+      await imap.move(uid, trash);
     });
     return "Moved to the trash.";
   },
