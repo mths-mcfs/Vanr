@@ -626,6 +626,7 @@ test.skipIf(!chrome)(
         () => "result",
         (e: { code?: string }) => e.code,
       );
+      gate.resolve();
       expect(result).toBe("canceled");
       const after = await act(a, { action: "read" });
       expect(after.title).toBe("stay");
