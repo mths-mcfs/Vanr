@@ -306,6 +306,60 @@ describe("notification preferences", () => {
     expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(false);
   });
 
+  test("undoing an edit while Save is in flight keeps the undo as a draft (#93)", async () => {
+    const server = newServer();
+    const held = server.hold("setNotificationSettings");
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    // Disable quiet hours while the save of enabled=true is still in flight.
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    held.release();
+    await screen.findByText("Preferences saved.");
+    expect(screen.getByRole("switch", { name: "Quiet hours every day" }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(false);
+    // Saving the follow-up undo succeeds against the newly saved version without 409.
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() => expect(saved(server)?.quietHours.enabled).toBe(false));
+    expect(screen.queryByRole("alert") === null).toBe(true);
+  });
+
+  test("returning to submitted values during Save clears the draft by value so later refetches apply cleanly (#93)", async () => {
+    const server = newServer();
+    const held = server.hold("setNotificationSettings");
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    // Toggle quiet hours off and back on while Save is in flight (new object reference, same value).
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    held.release();
+    await screen.findByText("Preferences saved.");
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
+    // Another tab mutes #print-queue; refetch must surface it and next edit must save without 409.
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      quietHours: { ...DEFAULT_NOTIFICATION_SETTINGS.quietHours, enabled: true },
+      channels: { ch_print: { push: false, email: false } },
+    });
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({ type: "active" });
+    });
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Muted channels" })).getByText("#print-queue"),
+      ).toBeDefined(),
+    );
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() => expect(saved(server)?.quietHours.enabled).toBe(false));
+    expect(saved(server)?.channels).toEqual({ ch_print: { push: false, email: false } });
+    expect(screen.queryByRole("alert") === null).toBe(true);
+  });
+
   test("channels that fail to load say so and can be loaded again", async () => {
     const server = newServer();
     server.force("listChannels", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);

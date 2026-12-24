@@ -230,6 +230,7 @@ function PreferencesForm({
   const confirmedRef = useRef<NotificationSettingsView>(saved);
   const draftBaseRef = useRef<NotificationSettingsView>(saved);
   const draftRef = useRef<NotificationSettings | null>(null);
+  const savingRef = useRef(false);
   const reconcileOnSyncRef = useRef(false);
   const replaceDraft = useCallback((next: NotificationSettings | null) => {
     draftRef.current = next;
@@ -254,14 +255,14 @@ function PreferencesForm({
       draftBaseRef.current = confirmedRef.current;
     }
     const next = { ...s, ...patch };
-    if (sameNonDndSettings(next, draftBaseRef.current)) {
+    if (!savingRef.current && sameNonDndSettings(next, draftBaseRef.current)) {
       draftBaseRef.current = confirmedRef.current;
       replaceDraft(null);
       return;
     }
     replaceDraft(next);
   };
-  const dirty = draft !== null && stableJson(draft) !== stableJson(withoutVersion(draftBaseRef.current));
+  const dirty = draft !== null && !sameNonDndSettings(draft, draftBaseRef.current);
   const time = (iso: string) =>
     new Intl.DateTimeFormat(locale, { weekday: "short", hour: "2-digit", minute: "2-digit" }).format(
       new Date(iso),
@@ -292,21 +293,24 @@ function PreferencesForm({
           disabled={!dirty || quiet.isPending}
           loading={save.isPending}
           onClick={() => {
-            const sent = draft;
+            savingRef.current = true;
             save.mutate(
               // The emails follow the interface language.
               { workspaceId, body: { ...s, locale, expectedVersion: draftBaseRef.current.version } },
               {
                 onSuccess: (next) => {
+                  savingRef.current = false;
                   confirmedRef.current = next;
                   draftBaseRef.current = next;
                   reconcileOnSyncRef.current = false;
-                  // An edit made while this was saving stays a draft.
-                  if (draftRef.current === sent) draftRef.current = null;
-                  setDraft((current) => (current === sent ? null : current));
+                  // Reconcile edits made during Save by value so equivalent drafts clear and real edits stay.
+                  if (draftRef.current === null || sameNonDndSettings(draftRef.current, next)) {
+                    replaceDraft(null);
+                  }
                   outcome.done(t("prefs.saved"));
                 },
                 onError: (error) => {
+                  savingRef.current = false;
                   if (isApiError(error) && error.status === 409) {
                     reconcileOnSyncRef.current = true;
                     void refetchSaved().then((result) => {
@@ -317,6 +321,12 @@ function PreferencesForm({
                       draftBaseRef.current = result.data;
                       replaceDraft(null);
                     });
+                  } else if (
+                    draftRef.current !== null &&
+                    sameNonDndSettings(draftRef.current, draftBaseRef.current)
+                  ) {
+                    draftBaseRef.current = confirmedRef.current;
+                    replaceDraft(null);
                   }
                 },
               },
@@ -441,7 +451,7 @@ function PreferencesForm({
       draftBaseRef.current = confirmedRef.current;
     }
     const next = { ...(draftRef.current ?? withoutVersion(confirmedRef.current)), push: true };
-    if (sameNonDndSettings(next, draftBaseRef.current)) {
+    if (!savingRef.current && sameNonDndSettings(next, draftBaseRef.current)) {
       draftBaseRef.current = confirmedRef.current;
       replaceDraft(null);
       return;
