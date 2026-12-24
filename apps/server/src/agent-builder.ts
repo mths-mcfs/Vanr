@@ -50,19 +50,53 @@ const draftModels = (kind: ProviderKind, customModels?: readonly CustomModelSpec
 const draftDefaultModel = (kind: ProviderKind, customModels?: readonly CustomModelSpec[]) =>
   kind === "custom" ? (customModels?.[0]?.id ?? DEFAULT_MODEL) : utilityModel(kind, DEFAULT_MODEL);
 
+const DRAFT_WINDOW_MS = 3_600_000;
+export const DRAFTED_MAX = 10_000;
+export const DRAFT_PRUNE_INTERVAL_MS = 60_000;
 const drafted = new Map<string, number[]>();
+let lastPruneAt: number | null = null;
+
+/** Clears the in-memory draft rate-limit table (tests only). */
+export function resetDraftSlots() {
+  drafted.clear();
+  lastPruneAt = null;
+}
+
+function pruneDrafted(nowMs: number, since: number) {
+  for (const [k, ts] of drafted) {
+    const live = ts.filter((t) => t > since);
+    if (live.length === 0) drafted.delete(k);
+    else if (live.length !== ts.length) drafted.set(k, live);
+  }
+  lastPruneAt = nowMs;
+}
 
 /** Counts one draft of the person; past the hour's limit, rejects. */
-function takeDraftSlot(userId: string, now: Date) {
-  const since = now.getTime() - 3_600_000;
-  const recent = (drafted.get(userId) ?? []).filter((t) => t > since);
-  if (recent.length >= DRAFTS_PER_HOUR)
+export function takeDraftSlot(userId: string, now: Date) {
+  const nowMs = now.getTime();
+  const since = nowMs - DRAFT_WINDOW_MS;
+  const shouldPrune =
+    lastPruneAt === null || nowMs < lastPruneAt || nowMs - lastPruneAt >= DRAFT_PRUNE_INTERVAL_MS;
+  if (drafted.size >= DRAFTED_MAX && shouldPrune) pruneDrafted(nowMs, since);
+  const existing = drafted.get(userId);
+  if (!existing && drafted.size >= DRAFTED_MAX) {
     throw new HttpError(429, "agent_draft.rate_limited", "Too many drafts in the last hour", {
       limit: DRAFTS_PER_HOUR,
     });
-  recent.push(now.getTime());
+  }
+  const recent = existing ? existing.filter((t) => t > since) : [];
+  if (recent.length >= DRAFTS_PER_HOUR) {
+    drafted.set(userId, recent);
+    throw new HttpError(429, "agent_draft.rate_limited", "Too many drafts in the last hour", {
+      limit: DRAFTS_PER_HOUR,
+    });
+  }
+  recent.push(nowMs);
   drafted.set(userId, recent);
 }
+
+/** Number of users currently tracked in the hourly draft window. */
+export const draftedUserCount = () => drafted.size;
 
 const reply = z.object({
   name: z.string().optional(),

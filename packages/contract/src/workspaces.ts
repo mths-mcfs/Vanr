@@ -29,7 +29,8 @@ export interface Workspace {
 }
 
 export interface WorkspaceSettings {
-  agentBudgetDefaultUsd: number;
+  /** Default monthly budget per agent in USD; null for whoever can't `view_usage`. */
+  agentBudgetDefaultUsd: number | null;
   /**
    * Model reviewer for approvals: decides risk-flagged requests between K1 and K2 reading only what the
    * person wrote; K3 and workspace rules stay with the person. Off by default.

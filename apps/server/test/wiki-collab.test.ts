@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { schema } from "@vanr/engine/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { MAX_BODY, pageBySlug, savePage } from "../src/wiki";
@@ -1309,6 +1309,137 @@ describe("live annotation notifications (#111)", () => {
     await Bun.sleep(100);
     expect(b.stateless.filter((e) => e.type === "annotations_changed")).toEqual([]);
     b.close();
+  });
+
+  test("self-leaving a private channel and retrying after departure recheck live wiki sockets (#176)", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const createdCh = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "self-leave-wiki",
+      visibility: "private",
+    });
+    expect(createdCh.status).toBe(201);
+    const { id: channelId } = (await createdCh.json()) as { id: string };
+    expect(
+      (
+        await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels/${channelId}/members`, "POST", {
+          userId: beto.user.id,
+        })
+      ).status,
+    ).toBe(204);
+
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Self leave private doc",
+      body: "Private channel body.",
+    });
+    const scoped = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "channel",
+      channelId,
+    });
+    const b1 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+    await b1.synced;
+
+    const left = await beto.browser.fetch(
+      `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+      { method: "DELETE" },
+    );
+    expect(left.status).toBe(204);
+    await until(() => b1.closeCodes.includes(4403));
+    b1.close();
+
+    // Retry path (404 after membership row was already removed) still calls wikiLive.recheckUser.
+    const rechecked: string[] = [];
+    const origRecheckUser = server.deps.wikiLive.recheckUser;
+    server.deps.wikiLive.recheckUser = async (wsId, uid) => {
+      rechecked.push(`${wsId}:${uid}`);
+      return origRecheckUser(wsId, uid);
+    };
+    try {
+      const retry = await beto.browser.fetch(
+        `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+        { method: "DELETE" },
+      );
+      expect(retry.status).toBe(404);
+      expect(rechecked).toEqual([`${workspaceId}:${beto.user.id}`]);
+    } finally {
+      server.deps.wikiLive.recheckUser = origRecheckUser;
+    }
+  });
+
+  test("concurrent channel removal between readableChannel and removeChannelMember closes the live wiki socket and rejects subsequent edits", async () => {
+    const { workspaceId, ana, beto } = await team();
+    const createdCh = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
+      name: "racy-private-wiki",
+      visibility: "private",
+    });
+    expect(createdCh.status).toBe(201);
+    const { id: channelId } = (await createdCh.json()) as { id: string };
+    expect(
+      (
+        await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels/${channelId}/members`, "POST", {
+          userId: beto.user.id,
+        })
+      ).status,
+    ).toBe(204);
+
+    const page = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Racy private channel doc",
+      body: "Original private body.",
+    });
+    const scoped = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, {
+      kind: "channel",
+      channelId,
+    });
+    const b = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+    await b.synced;
+
+    // Simulate another request removing Beto after readableChannel() passes and before
+    // removeChannelMember() runs its transaction, so removeChannelMember() returns false.
+    const origTransaction = server.deps.db.transaction.bind(server.deps.db);
+    let injectedRace = false;
+    server.deps.db.transaction = (async (...args: Parameters<typeof origTransaction>) => {
+      if (!injectedRace) {
+        injectedRace = true;
+        await server.deps.db
+          .delete(schema.channelMemberships)
+          .where(
+            and(
+              eq(schema.channelMemberships.channelId, channelId),
+              eq(schema.channelMemberships.memberType, "person"),
+              eq(schema.channelMemberships.memberId, beto.user.id),
+            ),
+          );
+      }
+      return origTransaction(...args);
+    }) as typeof server.deps.db.transaction;
+
+    let bRetry: ReturnType<typeof connect> | undefined;
+    try {
+      const removed = await ana.browser.fetch(
+        `/api/v1/workspaces/${workspaceId}/channels/${channelId}/members/people/${beto.user.id}`,
+        { method: "DELETE" },
+      );
+      expect(injectedRace).toBe(true);
+      expect(removed.status).toBe(404);
+      // Must close well before RIGHT_TTL_MS (5_000 ms), proving recheckUser ran even when removed === false.
+      await until(() => b.closeCodes.includes(4403), 2_000);
+
+      await b.edit((md) => md.replace("Original", "INTRUSION"));
+      await server.deps.wikiLive.settled();
+      expect((await docRow(scoped.slug, workspaceId))?.dirty).toBe(false);
+
+      bRetry = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
+      await expect(bRetry.synced).rejects.toThrow();
+
+      await ana.api.wiki.createWikiPageComment(workspaceId, scoped.slug, {
+        body: "After racy eviction",
+      });
+      await Bun.sleep(100);
+      expect(b.stateless.filter((e) => e.type === "annotations_changed")).toEqual([]);
+    } finally {
+      server.deps.db.transaction = origTransaction;
+      bRetry?.close();
+      b.close();
+    }
   });
 
   test("an official policy in review keeps blocking non-governor live writes until explicitly demoted (F5)", async () => {

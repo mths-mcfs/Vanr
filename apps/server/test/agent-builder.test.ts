@@ -7,9 +7,14 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import {
   DRAFT_MODELS,
+  DRAFT_PRUNE_INTERVAL_MS,
+  DRAFTED_MAX,
   DRAFTS_PER_HOUR,
+  draftedUserCount,
   draftNewAgent,
   proposeFromDescription,
+  resetDraftSlots,
+  takeDraftSlot,
   toDraft,
 } from "../src/agent-builder";
 import type { AgentRow } from "../src/agents";
@@ -179,4 +184,73 @@ describe("on the runtime", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test("expired user slots are pruned from memory once reaching the cap", () => {
+    resetDraftSlots();
+    try {
+      const t0 = new Date("2026-12-01T10:00:00.000Z");
+      const t1 = new Date(t0.getTime() + 3_600_001);
+      for (let i = 0; i < DRAFTED_MAX; i++) {
+        takeDraftSlot(`expired_${i}`, t0);
+      }
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+      takeDraftSlot("usr_active", t1);
+      expect(draftedUserCount()).toBe(1);
+      takeDraftSlot("usr_next", new Date(t1.getTime() + 1_000));
+      expect(draftedUserCount()).toBe(2);
+    } finally {
+      resetDraftSlots();
+    }
+  });
+
+  test("active saturation caps memory, preserves existing user limits, and cools down pruning", () => {
+    resetDraftSlots();
+    try {
+      const t0 = new Date("2026-12-01T10:00:00.000Z");
+      // Fill u_0 to DRAFTS_PER_HOUR - 1 so we verify its limit is preserved under saturation.
+      for (let i = 0; i < DRAFTS_PER_HOUR - 1; i++) takeDraftSlot("u_0", t0);
+      for (let i = 1; i < DRAFTED_MAX; i++) takeDraftSlot(`u_${i}`, t0);
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // New user cannot grow the map past DRAFTED_MAX.
+      expect(() => takeDraftSlot("u_overflow", new Date(t0.getTime() + 1_000))).toThrow(
+        expect.objectContaining({ status: 429 }),
+      );
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // Existing user keeps its exact remaining quota (1 allowed, next rejected).
+      takeDraftSlot("u_0", new Date(t0.getTime() + 2_000));
+      expect(() => takeDraftSlot("u_0", new Date(t0.getTime() + 3_000))).toThrow(
+        expect.objectContaining({ status: 429 }),
+      );
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // Mixed active + expired: prune cooldown avoids rescanning before DRAFT_PRUNE_INTERVAL_MS elapses.
+      resetDraftSlots();
+      const half = DRAFTED_MAX / 2;
+      for (let i = 0; i < half; i++) takeDraftSlot(`old_${i}`, t0);
+      const later = new Date(t0.getTime() + 3_590_000);
+      for (let i = 0; i < half; i++) takeDraftSlot(`live_${i}`, later);
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // Trigger a prune while all entries are still active.
+      const pruneAt = t0.getTime() + 3_595_000;
+      expect(() => takeDraftSlot("overflow_1", new Date(pruneAt))).toThrow(
+        expect.objectContaining({ status: 429 }),
+      );
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // First half is now expired, but prune cooldown has not elapsed yet: reject in O(1) without growing.
+      expect(() => takeDraftSlot("overflow_2", new Date(t0.getTime() + 3_600_001))).toThrow(
+        expect.objectContaining({ status: 429 }),
+      );
+      expect(draftedUserCount()).toBe(DRAFTED_MAX);
+
+      // Once DRAFT_PRUNE_INTERVAL_MS elapses, prune frees expired half and accepts the new user.
+      takeDraftSlot("after_cooldown", new Date(pruneAt + DRAFT_PRUNE_INTERVAL_MS));
+      expect(draftedUserCount()).toBe(half + 1);
+    } finally {
+      resetDraftSlots();
+    }
+  });
 });

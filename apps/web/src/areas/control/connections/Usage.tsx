@@ -344,7 +344,9 @@ function DefaultBudget({ workspaceId, settings }: { workspaceId: string; setting
   const mark = decimalMark(locale);
   const dollars = useDollars();
   const may = can(useMe(workspaceId).role, "configure");
-  const [text, setText] = useState(formatLimit(settings.agentBudgetDefaultUsd, mark));
+  const [text, setText] = useState(
+    settings.agentBudgetDefaultUsd === null ? "" : formatLimit(settings.agentBudgetDefaultUsd, mark),
+  );
   const save = useApiMutation("updateSettings", {
     invalidates: () => [
       { method: "getSettings" as const, args: { workspaceId } },

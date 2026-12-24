@@ -597,12 +597,15 @@ export function registerChat(app: Hono<AppEnv>) {
     }).catch(async (err: unknown) => {
       // Leaving again a private channel one already left (a retry after the seats weren't let go): it is a 404 as
       // for anyone outside it, and the rounds of its debates that still wait on them go on.
-      if (err instanceof HttpError && err.status === 404 && type === "person" && id === me.userId)
+      if (err instanceof HttpError && err.status === 404 && type === "person" && id === me.userId) {
+        hub.dropUser(me.workspaceId, id, channelId);
+        await wikiLive.recheckUser(me.workspaceId, id);
         await releaseSeats(c.get("deps"), {
           workspaceId: me.workspaceId,
           userId: id,
           channelIds: [channelId],
         });
+      }
       throw err;
     });
     if (channel.kind === "dm") throw forbidden("Direct messages have fixed members");
@@ -612,7 +615,7 @@ export function registerChat(app: Hono<AppEnv>) {
       throw conflict("channel.general", "Everyone stays in #general");
     }
     const removed = await removeChannelMember(db, { channelId: channel.id, member: { type, id }, at: now() });
-    if (removed && type === "person" && channel.visibility === "private") {
+    if (type === "person" && channel.visibility === "private") {
       hub.dropUser(me.workspaceId, id, channel.id);
       await wikiLive.recheckUser(me.workspaceId, id);
     }

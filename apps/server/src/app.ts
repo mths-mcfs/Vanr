@@ -1,10 +1,11 @@
+import { isIP } from "node:net";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { memoryTxWriter } from "./agent-memory";
 import { registerArchivedAgentGuard } from "./agents";
-import type { AppDeps, AppEnv } from "./context";
+import type { AppDeps, AppEnv, Ctx } from "./context";
 import { errorBody, HttpError } from "./http";
-import { redactDeskWebhookPath } from "./integrations/desk-bridges";
+import { redactDeskWebhookPath, resolveVerifiedClientAddress } from "./integrations/desk-bridges";
 import { log } from "./logger";
 import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
@@ -72,6 +73,19 @@ const isRawXlsxType = (type: string) =>
  */
 const SIGNED_HOOK = /^\/api\/v1\/(?:hooks|webhooks\/bridges)\//;
 
+function sanitizeAuthRequest(c: Ctx): Request {
+  const headers = new Headers(c.req.raw.headers);
+  const clientIp = resolveVerifiedClientAddress(
+    c.env?.remoteAddress,
+    { xForwardedFor: headers.get("x-forwarded-for"), xRealIp: null },
+    c.get("deps").config.trustedProxies,
+  );
+  headers.delete("x-forwarded-for");
+  headers.delete("x-real-ip");
+  if (isIP(clientIp)) headers.set("x-forwarded-for", clientIp);
+  return new Request(c.req.raw, { headers });
+}
+
 export function createApp(
   deps: AppDeps,
   opts: { firstUser: FirstUserPlace; signupQueue: SignupQueueLimits },
@@ -97,9 +111,10 @@ export function createApp(
   // create a user pass the sign-up gate (signup-queue.ts): on a new installation, deciding that a person is
   // the first user and creating them is one step. With open sign-up, and for a sign-in, nothing waits.
   const gate = signupGate(deps, opts.signupQueue, opts.firstUser);
-  app.on(["GET", "POST"], "/api/auth/*", (c) =>
-    !deps.config.signupOpen && CREATES_USER.test(c.req.path) ? gate(c.req.raw) : deps.auth.handler(c.req.raw),
-  );
+  app.on(["GET", "POST"], "/api/auth/*", (c) => {
+    const req = sanitizeAuthRequest(c);
+    return !deps.config.signupOpen && CREATES_USER.test(c.req.path) ? gate(req) : deps.auth.handler(req);
+  });
 
   app.get("/api/v1/health", async (c) => {
     let database = "ok";

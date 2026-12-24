@@ -50,7 +50,7 @@ import { type ComputerProvider, cloudProviderFor } from "./runners/cloud-provide
 import { RunnerHub, type RunnerSocketData } from "./runners/hub";
 import { revalidateInterventions } from "./runners/requests";
 import { runnerClose, runnerMessage, runnerOpen, runnerSocketData } from "./runners/socket";
-import { AgentRuntime } from "./runtime/runtime";
+import { AgentRuntime, type ProviderLookup } from "./runtime/runtime";
 import { backfillSearch, createSearchIndex, searchTick } from "./search-index";
 import { sectorBudget } from "./sectors";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS, type SignupQueueLimits, signupDecision } from "./signup-queue";
@@ -458,8 +458,9 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     forceFake: opts.forceFakeModels,
     baseUrls: opts.modelBaseUrls,
   });
+  deps.evictCredential = lookup.evict;
   const injected = opts.modelProvider;
-  const providerFor: typeof lookup = injected ? async () => injected : lookup;
+  const providerFor: ProviderLookup = injected ? async () => injected : lookup;
   await revalidateBrowsers(deps);
   // A session that expires, or a membership or channel lost outside this server's routes, is caught here. It
   // comes before the recalculations so that their halt is the first step of the stop, in the same tick.

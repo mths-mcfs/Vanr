@@ -681,6 +681,7 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           const provider = remoteProvider(server.deps, {
             runId: `run_live_${executor}`,
             agent: { id: principal.id, handle: principal.handle },
+            sectorId: null,
             harness: picked,
             invoke: async () => ({ content: "", isError: false }),
           });

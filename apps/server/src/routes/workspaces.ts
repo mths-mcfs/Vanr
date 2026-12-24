@@ -64,12 +64,12 @@ async function loadWorkspace(c: Ctx) {
 /** An update body with no field set (`{}`, which the client allows) changes nothing. */
 const hasChanges = (input: Record<string, unknown>) => Object.values(input).some((v) => v !== undefined);
 
-const toSettings = (o: typeof workspaces.$inferSelect): WorkspaceSettings => ({
+const toSettings = (o: typeof workspaces.$inferSelect, showBudget: boolean): WorkspaceSettings => ({
   name: o.name,
   context: o.context,
   timezone: o.timezone,
   primaryCredentialId: o.primaryCredentialId,
-  agentBudgetDefaultUsd: o.agentBudgetDefaultUsd,
+  agentBudgetDefaultUsd: showBudget ? o.agentBudgetDefaultUsd : null,
   approvalReviewer: o.approvalReviewer,
 });
 
@@ -110,10 +110,14 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  app.get(`${WORKSPACE}/settings`, async (c) => c.json(toSettings(await loadWorkspace(c))));
+  app.get(`${WORKSPACE}/settings`, async (c) => {
+    const me = requireMember(c);
+    return c.json(toSettings(await loadWorkspace(c), seesSpend(me)), 200, { "cache-control": "no-store" });
+  });
 
   app.patch(`${WORKSPACE}/settings`, async (c) => {
-    const { workspaceId } = requirePermission(c, "configure");
+    const me = requirePermission(c, "configure");
+    const { workspaceId } = me;
     const input = await readJson(
       c,
       z.object({
@@ -128,7 +132,7 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     const { db } = c.get("deps");
     await requireCredential(db, workspaceId, input.primaryCredentialId);
     if (hasChanges(input)) await db.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
-    return c.json(toSettings(await loadWorkspace(c)));
+    return c.json(toSettings(await loadWorkspace(c), seesSpend(me)), 200, { "cache-control": "no-store" });
   });
 
   app.get(`${WORKSPACE}/overview`, async (c) => {
