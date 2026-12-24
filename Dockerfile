@@ -54,5 +54,5 @@ RUN install -d -o bun -g bun -m 0700 /data
 USER bun
 EXPOSE 4400
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["bun", "-e", "const port = process.env.PORT ?? '4400'; try { const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`); process.exit(res.ok ? 0 : 1); } catch { process.exit(1); }"]
+  CMD ["bun", "-e", "const port = process.env.PORT ?? '4400'; try { const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`); const data = await res.json(); process.exit(res.ok && data?.database === 'ok' ? 0 : 1); } catch { process.exit(1); }"]
 CMD ["bun", "apps/server/src/index.ts"]

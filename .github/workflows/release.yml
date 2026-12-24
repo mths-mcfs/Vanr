@@ -10,7 +10,79 @@ permissions:
   contents: read
 
 jobs:
-  runner-bundle:
+  build-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2.1.3
+        with:
+          bun-version: 1.4.3
+          no-cache: true
+      - run: bun install --frozen-lockfile
+      - name: Build runner bundle
+        run: bun run --cwd apps/runner build
+      - name: Write checksum and unsigned manifest
+        run: |
+          bun - <<'EOF'
+          import { createHash } from "node:crypto";
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { RUNNER_VERSION } from "./apps/runner/src/config.ts";
+
+          const pkg = JSON.parse(readFileSync("apps/runner/package.json", "utf8"));
+          if (pkg.version !== RUNNER_VERSION) {
+            throw new Error(
+              `apps/runner/package.json (${pkg.version}) does not match RUNNER_VERSION (${RUNNER_VERSION})`,
+            );
+          }
+          const bundlePath = "apps/runner/dist/vanr-runner.mjs";
+          const bytes = readFileSync(bundlePath);
+          const sha256 = createHash("sha256").update(bytes).digest("hex");
+          writeFileSync(`${bundlePath}.sha256`, `${sha256}  vanr-runner.mjs\n`);
+          const manifest = {
+            version: RUNNER_VERSION,
+            sha256,
+            size: bytes.byteLength,
+            url: "/runner/vanr-runner.mjs",
+          };
+          writeFileSync("apps/runner/dist/vanr-runner.json", `${JSON.stringify(manifest, null, 2)}\n`);
+          console.log(`runner ${RUNNER_VERSION} sha256=${sha256}`);
+          EOF
+      - name: Smoke test the runner bundle and verify its version
+        run: |
+          version="$(node apps/runner/dist/vanr-runner.mjs version)"
+          manifest_version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/runner/dist/vanr-runner.json", "utf8")).version)')"
+          package_version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/runner/package.json", "utf8")).version)')"
+          if [ "$version" != "$manifest_version" ] || [ "$version" != "$package_version" ]; then
+            echo "::error::runner version mismatch: bundle=$version manifest=$manifest_version package=$package_version"
+            exit 1
+          fi
+          echo "runner bundle version $version matches manifest and package.json"
+      - name: Require the release tag to match the runner version
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          package_version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/runner/package.json", "utf8")).version)')"
+          if [ "$GITHUB_REF_NAME" != "v$package_version" ]; then
+            echo "::error::release tag $GITHUB_REF_NAME must equal v$package_version before publishing the runner"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vanr-runner
+          path: |
+            apps/runner/dist/vanr-runner.mjs
+            apps/runner/dist/vanr-runner.mjs.sha256
+            apps/runner/dist/vanr-runner.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-runner-release:
+    needs: [build-runner]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -24,63 +96,89 @@ jobs:
           bun-version: 1.4.3
           no-cache: true
       - run: bun install --frozen-lockfile
-      - name: Build runner bundle
-        run: bun run --cwd apps/runner build
-      - name: Write SHA-256 and signed update manifest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vanr-runner
+          path: dist/runner
+      - name: Sign the runner update manifest
         run: |
           bun - <<'EOF'
           import { createHash } from "node:crypto";
           import { readFileSync, writeFileSync } from "node:fs";
-          import { signManifest } from "./packages/engine/src/runner-update.ts";
           import { RUNNER_VERSION } from "./apps/runner/src/config.ts";
+          import { publicKeyFor, signManifest, verifyManifest } from "./packages/engine/src/runner-update.ts";
 
-          const bundlePath = "apps/runner/dist/vanr-runner.mjs";
+          const pkg = JSON.parse(readFileSync("apps/runner/package.json", "utf8"));
+          if (pkg.version !== RUNNER_VERSION) {
+            throw new Error(
+              `apps/runner/package.json (${pkg.version}) does not match RUNNER_VERSION (${RUNNER_VERSION})`,
+            );
+          }
+          const tag = process.env.TAG ?? "";
+          const expectedTag = `v${RUNNER_VERSION}`;
+          if (tag !== expectedTag) {
+            throw new Error(`release tag ${tag} does not match runner version ${expectedTag}`);
+          }
+          const bundlePath = "dist/runner/vanr-runner.mjs";
           const bytes = readFileSync(bundlePath);
           const sha256 = createHash("sha256").update(bytes).digest("hex");
-          writeFileSync(`${bundlePath}.sha256`, `${sha256}  vanr-runner.mjs\n`);
+          const manifestPath = "dist/runner/vanr-runner.json";
+          const unsigned = JSON.parse(readFileSync(manifestPath, "utf8"));
+          if (
+            unsigned.version !== RUNNER_VERSION ||
+            unsigned.sha256 !== sha256 ||
+            unsigned.size !== bytes.byteLength ||
+            unsigned.url !== "/runner/vanr-runner.mjs"
+          ) {
+            throw new Error("runner artifact manifest does not match the downloaded bundle");
+          }
           const signingKey = process.env.RUNNER_SIGNING_KEY?.trim();
+          if (!signingKey) throw new Error("RUNNER_SIGNING_KEY is required to sign a runner release");
           const signed = { version: RUNNER_VERSION, sha256, size: bytes.byteLength };
           const manifest = {
             ...signed,
             url: "/runner/vanr-runner.mjs",
-            ...(signingKey ? { signature: signManifest(signed, signingKey) } : {}),
+            signature: signManifest(signed, signingKey),
           };
-          writeFileSync("apps/runner/dist/vanr-runner.json", `${JSON.stringify(manifest, null, 2)}\n`);
-          console.log(`runner ${RUNNER_VERSION} sha256=${sha256} signed=${Boolean(signingKey)}`);
+          if (!verifyManifest(manifest, publicKeyFor(signingKey))) {
+            throw new Error("signed runner manifest failed verification");
+          }
+          writeFileSync("dist/runner/vanr-runner.mjs.sha256", `${sha256}  vanr-runner.mjs\n`);
+          writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+          console.log(`runner ${RUNNER_VERSION} sha256=${sha256} signed=true`);
           EOF
         env:
+          TAG: ${{ github.ref_name }}
           RUNNER_SIGNING_KEY: ${{ secrets.RUNNER_SIGNING_KEY }}
-      - name: Smoke test the runner bundle
-        run: node apps/runner/dist/vanr-runner.mjs version
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vanr-runner
-          path: |
-            apps/runner/dist/vanr-runner.mjs
-            apps/runner/dist/vanr-runner.mjs.sha256
-            apps/runner/dist/vanr-runner.json
-          if-no-files-found: error
-          retention-days: 30
+      - name: Verify the signed runner artifact
+        run: |
+          version="$(node dist/runner/vanr-runner.mjs version)"
+          manifest_version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("dist/runner/vanr-runner.json", "utf8")).version)')"
+          package_version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/runner/package.json", "utf8")).version)')"
+          has_signature="$(node -e 'console.log(Boolean(JSON.parse(require("node:fs").readFileSync("dist/runner/vanr-runner.json", "utf8")).signature))')"
+          if [ "$version" != "$manifest_version" ] || [ "$version" != "$package_version" ] || [ "$has_signature" != "true" ]; then
+            echo "::error::signed runner mismatch: bundle=$version manifest=$manifest_version package=$package_version signed=$has_signature"
+            exit 1
+          fi
       - name: Upload runner release assets
-        if: ${{ github.ref_type == 'tag' }}
         run: |
           tag="$TAG"
-          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --generate-notes --verify-tag
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --generate-notes --verify-tag
+          fi
           gh release upload "$tag" \
-            apps/runner/dist/vanr-runner.mjs \
-            apps/runner/dist/vanr-runner.mjs.sha256 \
-            apps/runner/dist/vanr-runner.json \
-            --clobber
+            dist/runner/vanr-runner.mjs \
+            dist/runner/vanr-runner.mjs.sha256 \
+            dist/runner/vanr-runner.json
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
 
-  docker-image:
+  build-docker:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,29 +187,59 @@ jobs:
         run: docker build --pull --tag "$LOCAL_IMAGE" .
         env:
           LOCAL_IMAGE: vanr:ci
+      - name: Save the image for publishing
+        run: docker save "$LOCAL_IMAGE" | gzip > vanr-image.tar.gz
+        env:
+          LOCAL_IMAGE: vanr:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vanr-docker-image
+          path: vanr-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-docker:
+    needs: [build-docker]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vanr-docker-image
+          path: .
+      - name: Load the built image
+        run: docker load -i vanr-image.tar.gz
       - name: Log in to GHCR
-        if: ${{ github.ref_type == 'tag' }}
         run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
         env:
           ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
       - name: Push image to GHCR
-        if: ${{ github.ref_type == 'tag' }}
         run: |
           repo="${REPOSITORY,,}"
           image="ghcr.io/$repo"
           docker tag "$LOCAL_IMAGE" "$image:$TAG"
-          docker tag "$LOCAL_IMAGE" "$image:latest"
           docker push "$image:$TAG"
-          docker push "$image:latest"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            docker tag "$LOCAL_IMAGE" "$image:latest"
+            docker push "$image:latest"
+          else
+            echo "Not updating :latest for non-stable tag $TAG"
+          fi
         env:
           LOCAL_IMAGE: vanr:ci
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
 
-  desktop:
+  build-desktop:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -126,15 +254,18 @@ jobs:
           no-cache: true
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Build desktop app
-        run: bun run --cwd apps/desktop build
+      - name: Build runner bundle for desktop packaging
+        run: bun run --cwd apps/runner build
+      - name: Build desktop app (stable)
+        working-directory: apps/desktop
+        run: bunx electrobun build --env=stable
         env:
-          VANR_DESKTOP_CODESIGN: ${{ secrets.VANR_DESKTOP_CODESIGN }}
-          VANR_DESKTOP_NOTARIZE: ${{ secrets.VANR_DESKTOP_NOTARIZE }}
-          VANR_DESKTOP_UPDATE_URL: ${{ secrets.VANR_DESKTOP_UPDATE_URL }}
+          VANR_DESKTOP_CODESIGN: "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.VANR_DESKTOP_CODESIGN || '' }}"
+          VANR_DESKTOP_NOTARIZE: "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.VANR_DESKTOP_NOTARIZE || '' }}"
+          VANR_DESKTOP_UPDATE_URL: "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.VANR_DESKTOP_UPDATE_URL || '' }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vanr-desktop-${{ matrix.os }}
-          path: apps/desktop/build
+          path: apps/desktop/artifacts
           if-no-files-found: error
           retention-days: 14

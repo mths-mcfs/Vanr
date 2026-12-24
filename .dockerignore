@@ -17,9 +17,22 @@ coverage
 .coverage
 *.log
 *.tsbuildinfo
-.env
-.env.*
-!.env.example
+# Never copy local environment files, local data, keys, certificates, databases or backups.
+**/.env
+**/.env.*
+**/.envrc
+**/.data
+**/vapid.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.sqlite*
+**/*.db
+**/*.sql
+**/*.dump
+**/backup*
+**/backups
 *.test.*
 **/*.test.*
 docker

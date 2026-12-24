@@ -81,7 +81,7 @@ The full test suite, web build/tests (`apps/web`), Playwright end-to-end journey
 
 ## Self-hosted deployment (Docker Compose)
 
-Prerequisites: Docker with Compose v2 and a TLS reverse proxy (Caddy, nginx, Traefik) that terminates HTTPS for `PUBLIC_URL`. The production server requires an `https://` `PUBLIC_URL` (session cookies are `Secure`) and a matching `TRUSTED_ORIGINS` list.
+Prerequisites: Docker with Docker Compose **2.24.0+** (required for `env_file.required: false`) and a TLS reverse proxy (Caddy, nginx, Traefik) that terminates HTTPS for `PUBLIC_URL`. The production server requires an `https://` `PUBLIC_URL` (session cookies are `Secure`) and a matching `TRUSTED_ORIGINS` list.
 
 1. Create the environment file from `.env.example` and fill in the required values:
 
@@ -107,6 +107,8 @@ Prerequisites: Docker with Compose v2 and a TLS reverse proxy (Caddy, nginx, Tra
 
 3. Put your reverse proxy in front of `127.0.0.1:4400` (the host port is configurable with `VANR_PORT`; it is bound to loopback only). If the proxy runs in another container or has a non-loopback peer address, set `TRUSTED_PROXIES` to the comma-separated proxy peer IPs so `X-Forwarded-For`/`X-Real-IP` are trusted.
 
+4. Create the first account before opening public access. With `SIGNUP_OPEN=false` (the default), an empty installation still allows the **first** account to be created. Keep the reverse proxy restricted (bound to loopback/VPN or an IP allowlist) until you have created that first admin account, then expose it publicly. Leave `SIGNUP_OPEN=false` unless you want people to self-register afterwards.
+
 What runs:
 
 - `postgres` — pinned `pgvector/pgvector:0.8.6-pg18` image (same tag/digest as CI), persistent volume `vanr_data`/`postgres_data`, `pg_isready` healthcheck, password required from `.env`, no published port.
@@ -116,8 +118,21 @@ Server settings from `apps/server/src/config.ts` can be passed through `.env` (A
 
 ### Backups
 
-- **PostgreSQL:** `docker/pgbackrest.conf.example` contains a complete pgBackRest setup (full/incremental backups, WAL archiving/PITR, and a restore drill). It runs where PostgreSQL runs; install pgBackRest there and copy the file to `/etc/pgbackrest/pgbackrest.conf` owned by `postgres` (mode `640`), adjusting `pg1-path` to the actual `PGDATA` (`/var/lib/postgresql/18/docker` in the Compose image). For a quick logical backup use `docker compose exec postgres pg_dump -U vanr -d vanr > vanr.sql`.
-- **`DATA_DIR`:** back up the `vanr_data` volume (for example `docker run --rm -v vanr_vanr_data:/data -v "$PWD":/backup alpine tar czf /backup/vanr-data.tar.gz -C /data .`). It contains mail written by the `file` provider, generated VAPID keys and other local files; the database is not inside it.
+- **PostgreSQL:** `docker/pgbackrest.conf.example` contains a complete pgBackRest setup (full/incremental backups, WAL archiving/PITR, and a restore drill). It runs where PostgreSQL runs; install pgBackRest there and copy the file to `/etc/pgbackrest/pgbackrest.conf` owned by `postgres` (mode `640`), adjusting `pg1-path` to the actual `PGDATA` (`/var/lib/postgresql/18/docker` in the Compose image). For a quick logical backup, write it outside the repository checkout:
+
+  ```sh
+  install -d -m 700 "$HOME/vanr-backups"
+  docker compose exec postgres pg_dump -U vanr -d vanr > "$HOME/vanr-backups/vanr.sql"
+  ```
+- **`DATA_DIR`:** back up the `vanr_data` volume to a path outside the repository checkout (for example `$HOME/vanr-backups` or `/var/backups/vanr/`):
+
+  ```sh
+  docker run --rm -v vanr_vanr_data:/data -v "$HOME/vanr-backups":/backup alpine tar czf /backup/vanr-data.tar.gz -C /data .
+  ```
+
+  It contains mail written by the `file` provider, generated VAPID keys and other local files; the database is not inside it.
+
+Never store database dumps, backups, keys or `.env` files inside the repository checkout: `.dockerignore` excludes common backup, database, key and environment patterns from the build context, but keeping them outside the checkout avoids accidental inclusion by local tooling or git.
 
 ### Optional sidecars
 
@@ -141,9 +156,24 @@ Pair a computer through the server's runner pairing flow or run the installer sc
 curl -fsSL "https://vanr.example.com/api/v1/runners/install.sh" | sh -s -- --name my-runner
 ```
 
-The script downloads the single-file bundle (`/api/v1/runners/vanr-runner.mjs`), verifies its SHA-256, installs a launcher under `$VANR_RUNNER_HOME` (default `~/.vanr-runner`), pairs the runner, and installs a systemd user service on Linux or a launchd agent on macOS. Options: `--name NAME`, `--dir FOLDER`, `--no-exec`, `--no-service`, `--no-pair`.
+The script downloads the single-file bundle (`/runner/vanr-runner.mjs`), verifies its SHA-256, installs a launcher under `$VANR_RUNNER_HOME` (default `~/.vanr-runner`), pairs the runner, and installs a systemd user service on Linux or a launchd agent on macOS. Options: `--name NAME`, `--dir FOLDER`, `--no-exec`, `--no-service`, `--no-pair`.
 
-Prerequisites: Node.js 22+ or Bun on the computer. Agent commands run isolated on Linux, so install `bubblewrap` (`bwrap`) and `socat` (`sudo apt install bubblewrap socat` or your distro's packages). On Ubuntu 23.10+ unprivileged user namespaces may also need enabling (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`).
+Prerequisites: Node.js 22+ or Bun on the computer. Agent commands run isolated on Linux, so install `bubblewrap` (`bwrap`) and `socat` (`sudo apt install bubblewrap socat` or your distro's packages). On Ubuntu 24.04+ AppArmor restricts unprivileged user namespaces by default; allow `bwrap` with a dedicated AppArmor profile scoped to the `bwrap` binary instead of weakening the host-wide setting. For example, create `/etc/apparmor.d/bwrap` (adjust the path to match `command -v bwrap` if needed) and reload it:
+
+```sh
+sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
+Do not disable `kernel.apparmor_restrict_unprivileged_userns` host-wide: that weakens the OS-wide user-namespace mitigation for every application on the machine. Keep the exception scoped to the `bwrap` binary and review it when `bubblewrap` is updated.
 
 ### Windows (`install.ps1`)
 
