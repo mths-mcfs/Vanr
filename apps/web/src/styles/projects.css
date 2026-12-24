@@ -1257,8 +1257,9 @@
       gap: var(--vr-space-2);
     }
 
+    .project-form__group .vr-row__title,
     .project-form__group .vr-row__value {
-      flex: 1 1 auto;
+      flex: 0 0 auto;
     }
 
     .project-bulk__popover {

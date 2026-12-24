@@ -795,7 +795,10 @@
 
     .process-run__why .vr-row__value {
       flex: 1 1 auto;
+      min-width: 0;
       text-align: start;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .process-run__drawer.vr-drawer--floating {
