@@ -10,7 +10,10 @@ function safeUrl(raw, origin) {
     const parsed = new URL(raw, base);
     if (parsed.origin !== base.origin) return "/";
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "/";
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) return "/";
+    const relative = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (new URL(relative, base).origin !== base.origin) return "/";
+    return relative;
   } catch {
     return "/";
   }
@@ -54,7 +57,14 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const path = safeUrl(event.notification.data?.url, self.location.origin);
-  const target = new URL(path, self.location.origin).href;
+  const fallback = new URL("/", self.location.origin).href;
+  let target = fallback;
+  try {
+    const resolved = new URL(path, self.location.origin);
+    if (resolved.origin === self.location.origin) target = resolved.href;
+  } catch {
+    target = fallback;
+  }
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (windows) => {
       const sameOrigin = windows.filter((client) => {
@@ -66,7 +76,10 @@ self.addEventListener("notificationclick", (event) => {
       });
       const existing = sameOrigin.find((client) => client.url === target) ?? sameOrigin[0];
       if (existing) {
-        if (existing.url !== target && typeof existing.navigate === "function") {
+        if (existing.url !== target) {
+          if (typeof existing.navigate !== "function") {
+            return self.clients.openWindow(target);
+          }
           await existing.navigate(target).catch(() => {});
         }
         return existing.focus();

@@ -205,32 +205,109 @@ describe("notification preferences", () => {
     );
   });
 
-  test("turning push on subscribes the device and turning it off unsubscribes without blocking save", async () => {
-    const endpoint = "https://fcm.googleapis.com/fcm/send/pref-1";
-    let currentSub: {
-      endpoint: string;
-      toJSON: () => PushSubscriptionJSON;
-      unsubscribe: () => Promise<boolean>;
-    } | null = null;
-    const registration = {
-      pushManager: {
-        subscribe: async () => {
-          currentSub = {
-            endpoint,
-            toJSON: () => ({ endpoint, keys: { p256dh: "p256dh-pref", auth: "auth-pref" } }),
-            unsubscribe: async () => {
-              currentSub = null;
-              return true;
-            },
-          };
-          return currentSub;
-        },
-        getSubscription: async () => currentSub,
-      },
-    };
+  test("turning push on shows a neutral message when the prompt is dismissed", async () => {
     await withBrowserPush(
       {
-        serviceWorker: { register: async () => registration, getRegistration: async () => registration },
+        serviceWorker: {
+          register: async () => {
+            throw new Error("must not register when dismissed");
+          },
+          getRegistration: async () => undefined,
+        },
+        notification: { permission: "default", requestPermission: async () => "default" },
+      },
+      async () => {
+        const server = newServer();
+        server.notificationSettings.set("workspace_birchwood/usr_ana", {
+          ...DEFAULT_NOTIFICATION_SETTINGS,
+          push: false,
+        });
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        const toggle = await screen.findByRole("switch", {
+          name: "Push to my devices when something needs me",
+        });
+        await app.user.click(toggle);
+        expect(
+          await screen.findByText(
+            "Notification permission was not granted. You can try again whenever you want.",
+          ),
+        ).toBeDefined();
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+        expect(server.pushSubscriptions.size).toBe(0);
+      },
+    );
+  });
+
+  test("initial user with push enabled and permission granted auto-syncs silently", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-auto");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
+        notification: {
+          permission: "granted",
+          requestPermission: async () => {
+            throw new Error("must not prompt when already granted");
+          },
+        },
+      },
+      async () => {
+        const server = newServer();
+        await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        expect(await screen.findByText("On for this device")).toBeDefined();
+        expect(pushMock.registers()).toBe(1);
+        expect(pushMock.subscribes()).toBe(1);
+        expect(server.pushSubscriptions.size).toBe(1);
+      },
+    );
+  });
+
+  test("initial user with push enabled and default permission can enable on this device", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-device");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
+        notification: { permission: "default", requestPermission: async () => "granted" },
+      },
+      async () => {
+        const server = newServer();
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        expect(await screen.findByText("Off on this device")).toBeDefined();
+        const toggle = screen.getByRole("switch", {
+          name: "Push to my devices when something needs me",
+        });
+        expect(toggle.getAttribute("aria-checked")).toBe("true");
+        await app.user.click(screen.getByRole("button", { name: "Enable on this device" }));
+        expect(await screen.findByText("On for this device")).toBeDefined();
+        expect(toggle.getAttribute("aria-checked")).toBe("true");
+        expect(pushMock.subscribes()).toBe(1);
+        expect(server.pushSubscriptions.size).toBe(1);
+      },
+    );
+  });
+
+  test("initial user with push enabled and denied permission sees blocked status", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-denied");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
+        notification: { permission: "denied", requestPermission: async () => "denied" },
+      },
+      async () => {
+        const server = newServer();
+        await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        expect(await screen.findByText("Blocked in this browser")).toBeDefined();
+        expect(screen.queryByRole("button", { name: "Enable on this device" })).toBeNull();
+        expect(server.pushSubscriptions.size).toBe(0);
+      },
+    );
+  });
+
+  test("turning push on subscribes, toggling workspace switch off keeps device subscription, and disabling on this device unsubscribes", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-1");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
         notification: { permission: "default", requestPermission: async () => "granted" },
       },
       async () => {
@@ -245,14 +322,132 @@ describe("notification preferences", () => {
         });
         await app.user.click(toggle);
         await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+        expect(await screen.findByText("On for this device")).toBeDefined();
         expect(server.pushSubscriptions.size).toBe(1);
+
+        // Turning off the workspace switch is only a draft change and keeps the global subscription.
         await app.user.click(toggle);
-        await waitFor(() => expect(server.pushSubscriptions.size).toBe(0));
         expect(toggle.getAttribute("aria-checked")).toBe("false");
+        expect(server.pushSubscriptions.size).toBe(1);
+        expect(pushMock.unsubscribes()).toBe(0);
+
+        // Explicitly disabling on this device calls DELETE and subscription.unsubscribe().
+        await app.user.click(screen.getByRole("button", { name: "Disable on this device" }));
+        await waitFor(() => expect(pushMock.unsubscribes()).toBe(1));
+        expect(server.pushSubscriptions.size).toBe(0);
+        expect(screen.queryByText("On for this device")).toBeNull();
+      },
+    );
+  });
+
+  test("disabling on this device shows an error and keeps subscription when server delete fails", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-err");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
+        notification: { permission: "granted", requestPermission: async () => "granted" },
+      },
+      async () => {
+        const server = newServer();
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        expect(await screen.findByText("On for this device")).toBeDefined();
+        expect(server.pushSubscriptions.size).toBe(1);
+
+        server.force("clearPushSubscriptions", { kind: "error", status: 500, code: "internal" }, 1);
+        await app.user.click(screen.getByRole("button", { name: "Disable on this device" }));
+        expect(
+          await screen.findByText("Push notifications could not be disabled on this device. Try again."),
+        ).toBeDefined();
+        expect(pushMock.unsubscribes()).toBe(0);
+        expect(server.pushSubscriptions.size).toBe(1);
+        expect(screen.getByText("On for this device")).toBeDefined();
+      },
+    );
+  });
+
+  test("concurrent push clicks are blocked while a push operation is in flight", async () => {
+    const pushMock = createPushMock("https://fcm.googleapis.com/fcm/send/pref-busy");
+    await withBrowserPush(
+      {
+        serviceWorker: pushMock.serviceWorker,
+        notification: { permission: "default", requestPermission: async () => "granted" },
+      },
+      async () => {
+        const server = newServer();
+        const held = server.hold("createPushSubscription");
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        const enable = await screen.findByRole("button", { name: "Enable on this device" });
+        const toggle = screen.getByRole("switch", {
+          name: "Push to my devices when something needs me",
+        });
+        await app.user.click(enable);
+        await waitFor(() => expect(enable.hasAttribute("disabled")).toBe(true));
+        expect(toggle.hasAttribute("disabled")).toBe(true);
+        await app.user.click(enable);
+        await app.user.click(toggle);
+        expect(pushMock.subscribes()).toBe(1);
+        held.release();
+        expect(await screen.findByText("On for this device")).toBeDefined();
+        expect(server.pushSubscriptions.size).toBe(1);
       },
     );
   });
 });
+
+function createPushMock(endpoint: string) {
+  const p256dh = Buffer.from([0x04, ...new Uint8Array(64).fill(2)]).toString("base64url");
+  const auth = Buffer.from(new Uint8Array(16).fill(3)).toString("base64url");
+  let registers = 0;
+  let subscribes = 0;
+  let unsubscribes = 0;
+  let currentSub: {
+    endpoint: string;
+    options: { userVisibleOnly: boolean; applicationServerKey: ArrayBuffer | null };
+    toJSON: () => PushSubscriptionJSON;
+    unsubscribe: () => Promise<boolean>;
+  } | null = null;
+  const registration = {
+    pushManager: {
+      subscribe: async (opts: PushSubscriptionOptionsInit) => {
+        subscribes += 1;
+        const raw = opts.applicationServerKey;
+        const keyCopy =
+          raw instanceof ArrayBuffer
+            ? raw.slice(0)
+            : raw && ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer
+              : null;
+        if (currentSub) {
+          throw new DOMException("Already subscribed", "InvalidStateError");
+        }
+        currentSub = {
+          endpoint,
+          options: { userVisibleOnly: true, applicationServerKey: keyCopy },
+          toJSON: () => ({ endpoint, keys: { p256dh, auth } }),
+          unsubscribe: async () => {
+            unsubscribes += 1;
+            currentSub = null;
+            return true;
+          },
+        };
+        return currentSub;
+      },
+      getSubscription: async () => currentSub,
+    },
+  };
+  return {
+    serviceWorker: {
+      register: async () => {
+        registers += 1;
+        return registration;
+      },
+      getRegistration: async () => registration,
+    },
+    registers: () => registers,
+    subscribes: () => subscribes,
+    unsubscribes: () => unsubscribes,
+  };
+}
 
 async function withBrowserPush(
   env: { serviceWorker: unknown; notification: unknown },

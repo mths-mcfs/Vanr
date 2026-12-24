@@ -27,13 +27,20 @@ import {
   SwitchRow,
 } from "@vanr/ui";
 import { ChevronLeft, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useRouteParams, useSearch } from "../../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../../app/screens.tsx";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useClock } from "../../../platform/clock.tsx";
-import { disableBrowserPush, enableBrowserPush, type PushSubscribeResult } from "../../../platform/push.ts";
+import {
+  type BrowserPushStatus,
+  disableBrowserPush,
+  enableBrowserPush,
+  getBrowserPushStatus,
+  type PushSubscribeResult,
+  syncBrowserPush,
+} from "../../../platform/push.ts";
 import { useSession } from "../../../session/react.tsx";
 import { useOutcome } from "../settings/shared.tsx";
 
@@ -75,14 +82,20 @@ const TABS: readonly NotificationTab[] = ["action_needed", "fyi"];
 
 const View = z.object({ view: z.enum(["kinds"]).optional() });
 const NO_VIEW: z.infer<typeof View> = {};
-type PushErrorReason = Extract<PushSubscribeResult, { ok: false }>["reason"];
+type PushFeedbackReason = Extract<PushSubscribeResult, { ok: false }>["reason"] | "disableFailed";
 const PUSH_ERROR_KEY = {
   unsupported: "prefs.pushUnsupported",
   denied: "prefs.pushDenied",
+  dismissed: "prefs.pushDismissed",
   failed: "prefs.pushFailed",
+  disableFailed: "prefs.pushDisableFailed",
 } as const satisfies Record<
-  PushErrorReason,
-  "prefs.pushUnsupported" | "prefs.pushDenied" | "prefs.pushFailed"
+  PushFeedbackReason,
+  | "prefs.pushUnsupported"
+  | "prefs.pushDenied"
+  | "prefs.pushDismissed"
+  | "prefs.pushFailed"
+  | "prefs.pushDisableFailed"
 >;
 
 export function PreferencesScreen() {
@@ -124,8 +137,58 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const people = useApiQuery("getPeople", { workspaceId });
   const workspace = useApiQuery("getSettings", { workspaceId });
   const [draft, setDraft] = useState<NotificationSettings | null>(null);
+  const [devicePush, setDevicePush] = useState<BrowserPushStatus | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
-  const [pushError, setPushError] = useState<PushErrorReason | null>(null);
+  const [pushError, setPushError] = useState<PushFeedbackReason | null>(null);
+  const mountedRef = useRef(true);
+  const pushBusyRef = useRef(false);
+  const syncedOnceRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const setBusy = useCallback((next: boolean) => {
+    pushBusyRef.current = next;
+    if (mountedRef.current) setPushBusy(next);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      const status = await getBrowserPushStatus();
+      if (!active || !mountedRef.current) return;
+      setDevicePush(status);
+      if (
+        saved.push &&
+        !syncedOnceRef.current &&
+        (status === "subscribed" || status === "unsubscribed") &&
+        !pushBusyRef.current
+      ) {
+        syncedOnceRef.current = true;
+        setBusy(true);
+        const result = await syncBrowserPush(client);
+        if (!active || !mountedRef.current) {
+          pushBusyRef.current = false;
+          return;
+        }
+        setBusy(false);
+        if (result.ok) {
+          setDevicePush("subscribed");
+        } else {
+          const nextStatus = await getBrowserPushStatus();
+          if (active && mountedRef.current) {
+            setDevicePush(nextStatus);
+            setPushError(result.reason);
+          }
+        }
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [client, saved.push, setBusy]);
   const invalidates = () => [{ method: "getNotificationSettings" as const, args: { workspaceId } }];
   const save = useApiMutation("setNotificationSettings", { invalidates });
   const quiet = useApiMutation("setNotificationSettings", { invalidates });
@@ -268,21 +331,109 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   morning.setHours(8, 0, 0, 0);
 
   const onPushToggle = async (push: boolean) => {
+    if (pushBusyRef.current) return;
     setPushError(null);
     if (!push) {
       set({ push: false });
-      void disableBrowserPush(client);
       return;
     }
-    setPushBusy(true);
+    setBusy(true);
     const result = await enableBrowserPush(client);
-    setPushBusy(false);
+    setBusy(false);
+    if (!mountedRef.current) return;
     if (!result.ok) {
       setPushError(result.reason);
+      if (result.reason === "denied" || result.reason === "unsupported") {
+        setDevicePush(result.reason);
+      }
       return;
     }
+    syncedOnceRef.current = true;
+    setDevicePush("subscribed");
     setDraft((current) => ({ ...(current ?? confirmed.current), push: true }));
   };
+
+  const onEnableDevice = async () => {
+    if (pushBusyRef.current) return;
+    setPushError(null);
+    setBusy(true);
+    const result = await enableBrowserPush(client);
+    setBusy(false);
+    if (!mountedRef.current) return;
+    if (!result.ok) {
+      setPushError(result.reason);
+      if (result.reason === "denied" || result.reason === "unsupported") {
+        setDevicePush(result.reason);
+      }
+      return;
+    }
+    syncedOnceRef.current = true;
+    setDevicePush("subscribed");
+  };
+
+  const onDisableDevice = async () => {
+    if (pushBusyRef.current) return;
+    setPushError(null);
+    setBusy(true);
+    const result = await disableBrowserPush(client);
+    setBusy(false);
+    if (!mountedRef.current) return;
+    if (!result.ok) {
+      setPushError(result.reason === "unsupported" ? "unsupported" : "disableFailed");
+      if (result.reason === "unsupported") setDevicePush("unsupported");
+      return;
+    }
+    setDevicePush("unsubscribed");
+  };
+
+  const pushDeviceRow =
+    devicePush === "subscribed" ? (
+      <Row
+        kind="property"
+        title={t("prefs.pushDevice")}
+        value={<span role="status">{t("prefs.pushDeviceOn")}</span>}
+        trailing={
+          <Button
+            size="sm"
+            variant="quiet"
+            loading={pushBusy}
+            disabled={pushBusy}
+            onClick={() => void onDisableDevice()}
+          >
+            {t("prefs.pushDisableDevice")}
+          </Button>
+        }
+      />
+    ) : s.push && (devicePush === "prompt" || devicePush === "unsubscribed") ? (
+      <Row
+        kind="property"
+        title={t("prefs.pushDevice")}
+        value={<span role="status">{t("prefs.pushDeviceOff")}</span>}
+        trailing={
+          <Button
+            size="sm"
+            variant="quiet"
+            loading={pushBusy}
+            disabled={pushBusy}
+            onClick={() => void onEnableDevice()}
+          >
+            {t("prefs.pushEnableDevice")}
+          </Button>
+        }
+      />
+    ) : s.push && devicePush === "denied" ? (
+      <Row
+        kind="property"
+        title={t("prefs.pushDevice")}
+        value={<span role="status">{t("prefs.pushDeviceDenied")}</span>}
+      />
+    ) : s.push && devicePush === "unsupported" ? (
+      <Row
+        kind="property"
+        title={t("prefs.pushDevice")}
+        value={<span role="status">{t("prefs.pushDeviceUnsupported")}</span>}
+      />
+    ) : null;
 
   return (
     <Screen width="narrow" className="prefs">
@@ -293,6 +444,7 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
           disabled={pushBusy}
           onCheckedChange={(push) => void onPushToggle(push)}
         />
+        {pushDeviceRow}
         <SwitchRow title={t("prefs.email")} checked={s.email} onCheckedChange={(email) => set({ email })} />
         <Row
           kind="property"
@@ -322,7 +474,12 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
         />
       </Group>
       {pushError !== null && (
-        <Callout tone="danger" role="alert" title={t(PUSH_ERROR_KEY[pushError])} className="prefs__alert" />
+        <Callout
+          tone={pushError === "dismissed" ? "info" : "danger"}
+          role={pushError === "dismissed" ? "status" : "alert"}
+          title={t(PUSH_ERROR_KEY[pushError])}
+          className="prefs__alert"
+        />
       )}
 
       <Group label={t("prefs.quiet")}>

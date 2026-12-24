@@ -285,6 +285,51 @@ export const FAKE_PUSH_PUBLIC_KEY = btoa(String.fromCharCode(4, ...new Uint8Arra
   .replace(/\//g, "_")
   .replace(/=+$/, "");
 
+/** Push service hosts accepted by the server (mirrors apps/server/src/push.ts). */
+const PUSH_HOSTS: readonly RegExp[] = [
+  /^fcm\.googleapis\.com$/,
+  /^android\.googleapis\.com$/,
+  /^updates\.push\.services\.mozilla\.com$/,
+  /^(?:[a-z0-9-]+\.)*push\.apple\.com$/,
+  /^[a-z0-9-]+\.notify\.windows\.com$/,
+];
+
+function pushEndpointProblem(endpoint: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return "invalid_url";
+  }
+  if (url.protocol !== "https:") return "not_https";
+  if (url.username || url.password) return "credentials";
+  if (url.port) return "port";
+  if (!PUSH_HOSTS.some((re) => re.test(url.hostname))) return "unknown_push_service";
+  return null;
+}
+
+function decodeBase64Url(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+  const clean = value.replace(/=+$/, "");
+  const padded = clean + "=".repeat((4 - (clean.length % 4)) % 4);
+  try {
+    const raw = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function pushKeysProblem(keys: { p256dh: string; auth: string }): string | null {
+  const p = decodeBase64Url(keys.p256dh);
+  if (p?.length !== 65 || p[0] !== 0x04) return "bad_p256dh";
+  const a = decodeBase64Url(keys.auth);
+  if (a?.length !== 16) return "bad_auth";
+  return null;
+}
+
 export type FakeServerOptions = {
   seed?: SeedName;
   now?: () => Date;
@@ -1874,6 +1919,11 @@ export class FakeServer {
       if (user === undefined) return unauthorized();
       const body = Bodies.pushSubscription.safeParse(params);
       if (!body.success) return invalid();
+      const endpointProblem = pushEndpointProblem(body.data.endpoint);
+      if (endpointProblem)
+        return envelope(400, "push.endpoint", `Push endpoint rejected: ${endpointProblem}`);
+      const keysProblem = pushKeysProblem(body.data.keys);
+      if (keysProblem) return envelope(400, "push.keys", `Push keys rejected: ${keysProblem}`);
       const key = `${user.id}\0${body.data.endpoint}`;
       const existing = this.pushSubscriptions.get(key);
       const id = existing?.id ?? this.id("psub");
