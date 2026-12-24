@@ -394,9 +394,14 @@ export function connectionTools(
     // read access by itself, and a `delete_page` marked read-only must not run without a person.
     const effect: EffectClass = SENSITIVE_TOOL.test(tool.name) ? "K3" : tool.access === "read" ? "K0" : "K2";
     // The catalog's GitHub connector: only the repositories allowed for the agent (Access › Repositories).
+    // The DB column `agents.repositories` is NOT NULL DEFAULT '[]' where empty means unrestricted until made nullable.
     const repoCheck = (input: Record<string, unknown>) => {
       if (conn.custom || conn.connector !== "github") return;
-      const refusal = repoRefusal(agent.repositories, tool.name, input);
+      const refusal = repoRefusal(
+        agent.repositories.length > 0 ? agent.repositories : null,
+        tool.name,
+        input,
+      );
       if (refusal) throw new ToolInputError(refusal);
     };
     out.push(

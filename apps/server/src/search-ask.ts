@@ -9,6 +9,7 @@ import { emptyUsage } from "@vanr/engine/models/types";
 import { utf8Bytes } from "@vanr/engine/usage";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError } from "./http";
+import { createSlidingWindowLimiter } from "./rate-limit";
 import { searchAs, toApiHit } from "./routes/search";
 import { onWorkspaceBudget } from "./workspace-spend";
 
@@ -17,26 +18,20 @@ const ASK_SOURCES = 8;
 const ASK_MAX_TOKENS = 1024;
 /** Questions per person in the window: the key may be the platform's, and the ledger has no cap per person. */
 export const ASK_LIMIT = { max: 20, windowMs: 10 * 60_000 };
-const asked = new Map<string, number[]>();
+const askLimiter = createSlidingWindowLimiter(ASK_LIMIT);
 
 /**
  * Counts the question in the asker's window, adding up all of the person's workspaces (a new workspace
  * doesn't reset the count); past it, 429. Per process, like the rest of the tick.
  */
 function takeAsk(me: WorkspaceMember, now: number): void {
-  const key = me.userId;
-  const recent = (asked.get(key) ?? []).filter((t) => now - t < ASK_LIMIT.windowMs);
-  if (recent.length >= ASK_LIMIT.max) {
-    asked.set(key, recent);
+  const verdict = askLimiter.take(me.userId, now);
+  if (!verdict.ok) {
     throw new HttpError(429, "search.ask_limit", "Too many questions; try again in a few minutes", {
       max: ASK_LIMIT.max,
-      retryAfterSeconds: Math.ceil((ASK_LIMIT.windowMs - (now - (recent[0] ?? now))) / 1000),
+      retryAfterSeconds: verdict.retryAfterSeconds,
     });
   }
-  recent.push(now);
-  asked.set(key, recent);
-  if (asked.size > 10_000)
-    for (const [k, ts] of asked) if (!ts.some((t) => now - t < ASK_LIMIT.windowMs)) asked.delete(k);
 }
 
 const SYSTEM = [

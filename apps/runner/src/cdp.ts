@@ -2192,7 +2192,7 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   /**
-   * Click, key and upload only happen on the element the server checked (`expect`): the one the action holds. It
+   * Click, fill, key and upload only happen on the element the server checked (`expect`): the one the action holds. It
    * returns what was compared; without `expect`, nothing was.
    */
   private async expectSame(
@@ -2288,6 +2288,7 @@ export class CdpBrowser implements BrowserDriver {
         await this.settle(s, 5000);
         return (await this.here(s)).info;
       case "fill":
+        await this.expectSame(s, a, "fill", t);
         await this.fill(s, target(), a.text);
         return this.info(s);
       case "type_secret":

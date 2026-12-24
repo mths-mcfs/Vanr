@@ -23,7 +23,7 @@ afterAll(async () => {
   mail.stop();
 }, SERVER_TEST_MS);
 
-const { approvals, gateDecisions, members } = schema;
+const { approvals, gateDecisions, members, proposals } = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@control-access.test`;
 
@@ -65,6 +65,96 @@ async function pendingIn(workspaceId: string, agentId: string, channelId: string
   if (!row) throw new Error("no approval");
   return row;
 }
+
+describe("visibility filter before LIMIT (#54)", () => {
+  test(
+    "301 newer approvals in #secret do not hide an older visible approval in #general",
+    async () => {
+      const { workspaceId, w, secret, general, ana, beto, carla, lia } = await team();
+      const baseMs = Date.now() - 10 * 60_000;
+      const oldGeneral = await pendingIn(workspaceId, lia.id, general, beto.user.id);
+      await server.deps.db
+        .update(approvals)
+        .set({ createdAt: new Date(baseMs) })
+        .where(eq(approvals.id, oldGeneral.id));
+      await server.deps.db.insert(approvals).values(
+        Array.from({ length: 301 }, (_, i) => ({
+          id: newId("apv"),
+          workspaceId,
+          agentId: lia.id,
+          channelId: secret,
+          tool: "post_message",
+          scope: "chat:post_message",
+          title: `Secret ${i}`,
+          detail: "Hidden",
+          payloadHash: `hs${i}`,
+          effect: "K2" as const,
+          requesterUserId: beto.user.id,
+          createdAt: new Date(baseMs + (i + 1) * 1000),
+          expiresAt: new Date(Date.now() + DECISION_TTL_MS),
+          trail: [trailEntry(new Date(), "requested", "Lia asked")],
+        })),
+      );
+
+      // Carla and Ana cannot read #secret; filtering in SQL before LIMIT(300) preserves the older #general row.
+      for (const viewer of [carla, ana]) {
+        const res = await call(viewer, "GET", `${w}/approvals`);
+        expect(res.status).toBe(200);
+        expect((res.body.approvals as { id: string }[]).map((a) => a.id)).toEqual([oldGeneral.id]);
+      }
+      // Beto owns Lia and reads #secret, so he receives the 300 newest rows.
+      const betoRes = await call(beto, "GET", `${w}/approvals`);
+      expect(betoRes.status).toBe(200);
+      expect(betoRes.body.approvals as { id: string }[]).toHaveLength(300);
+      expect((betoRes.body.approvals as { id: string }[]).some((a) => a.id === oldGeneral.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "301 newer proposals in #secret do not hide an older visible proposal in #general",
+    async () => {
+      const { workspaceId, w, secret, general, beto, carla, lia } = await team();
+      const baseMs = Date.now() - 10 * 60_000;
+      const oldId = newId("prp");
+      await server.deps.db.insert(proposals).values([
+        {
+          id: oldId,
+          workspaceId,
+          agentId: lia.id,
+          recipientAgentId: lia.id,
+          targetKind: "agent_prompt",
+          title: "General proposal",
+          before: "a",
+          after: "b",
+          channelId: general,
+          createdAt: new Date(baseMs),
+        },
+        ...Array.from({ length: 301 }, (_, i) => ({
+          id: newId("prp"),
+          workspaceId,
+          agentId: lia.id,
+          recipientAgentId: lia.id,
+          targetKind: "agent_prompt" as const,
+          title: `Secret proposal ${i}`,
+          before: "a",
+          after: "b",
+          channelId: secret,
+          createdAt: new Date(baseMs + (i + 1) * 1000),
+        })),
+      ]);
+
+      const carlaRes = await call(carla, "GET", `${w}/proposals`);
+      expect(carlaRes.status).toBe(200);
+      expect((carlaRes.body.proposals as { id: string }[]).map((p) => p.id)).toEqual([oldId]);
+
+      const betoRes = await call(beto, "GET", `${w}/proposals`);
+      expect(betoRes.status).toBe(200);
+      expect(betoRes.body.proposals as { id: string }[]).toHaveLength(300);
+    },
+    SERVER_TEST_MS,
+  );
+});
 
 describe("edit and approve", () => {});
 

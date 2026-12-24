@@ -344,7 +344,11 @@ describe("GitHub App installation", () => {
 
   test("a restricted agent only reaches the repositories it names", () => {
     const allowed = ["acme/site", "tools/*"];
-    expect(repoRefusal([], "search_code", { q: "x" })).toBeNull();
+    expect(repoRefusal(null, "search_code", { q: "x" })).toBeNull();
+    expect(repoRefusal(undefined, "search_code", { q: "x" })).toBeNull();
+    expect(repoRefusal([], "search_code", { q: "x" })).not.toBeNull();
+    expect(repoRefusal([], "get_file_contents", { owner: "acme", repo: "site" })).not.toBeNull();
+    expect(repoRefusal([], "get_me", {})).toBeNull();
     expect(repoRefusal(allowed, "get_me", {})).toBeNull();
     expect(repoRefusal(allowed, "get_file_contents", { owner: "Acme", repo: "Site" })).toBeNull();
     expect(repoRefusal(allowed, "get_file_contents", { owner: "tools", repo: "cli" })).toBeNull();
@@ -379,6 +383,7 @@ describe("GitHub App installation", () => {
       expect(repoRefusal(["acme/site"], "issue_read", { ...args, method })).not.toBeNull();
     for (const method of ["get_comments", "get_labels"])
       expect(repoRefusal(["acme/site"], "issue_read", { ...args, method })).toBeNull();
-    expect(repoRefusal([], "issue_read", { ...args, method: "get_parent" })).toBeNull();
+    expect(repoRefusal(null, "issue_read", { ...args, method: "get_parent" })).toBeNull();
+    expect(repoRefusal([], "issue_read", { ...args, method: "get_parent" })).not.toBeNull();
   });
 });

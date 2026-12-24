@@ -142,3 +142,113 @@ describe("a destination change racing a Drive write", () => {
     expect(await (await ana.browser.fetch(`${W(workspaceId)}/files/${local.id}/blob`)).text()).toBe("local");
   });
 });
+
+describe("stale storage writes (#93)", () => {
+  /** Proxy in front of fake S3 that pauses the first PUT probe until released. */
+  function slowProbeProxy() {
+    let entered!: () => void;
+    let release!: () => void;
+    const hit = new Promise<void>((r) => {
+      entered = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let held = false;
+    const proxy = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (!held && req.method === "PUT") {
+          held = true;
+          entered();
+          await gate;
+        }
+        const url = new URL(req.url);
+        return fetch(`${s3.endpoint}${url.pathname}${url.search}`, {
+          method: req.method,
+          headers: req.headers,
+          body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+        });
+      },
+    });
+    return {
+      endpoint: `http://127.0.0.1:${proxy.port}`,
+      hit,
+      release,
+      stop: () => proxy.stop(true),
+    };
+  }
+
+  test("a slow bucket probe rejects with 409 when another saveStorage commits meanwhile", async () => {
+    const { workspaceId } = await team("initial");
+    const slow = slowProbeProxy();
+    try {
+      const slowSave = saveStorage(server.deps, workspaceId, {
+        kind: "s3",
+        s3: { ...dest("slow-dest"), endpoint: slow.endpoint },
+      });
+      await slow.hit;
+      const winner = await saveStorage(server.deps, workspaceId, { kind: "s3", s3: dest("winner") });
+      expect(winner.s3?.prefix).toBe("winner");
+      slow.release();
+      await expect(slowSave).rejects.toMatchObject({ status: 409, code: "storage.changed" });
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.workspaceStorage)
+        .where(eq(schema.workspaceStorage.workspaceId, workspaceId));
+      expect(row?.s3?.prefix).toBe("winner");
+    } finally {
+      slow.stop();
+    }
+  });
+
+  test("first-time concurrent saveStorage rejects the loser with 409 instead of overwriting", async () => {
+    const ana = await signedIn(server, "Ana", `ana${++n}@storage-race.test`);
+    const { workspaceId } = await seedWorkspace(server, ana, "First");
+    const slow = slowProbeProxy();
+    try {
+      const slowSave = saveStorage(server.deps, workspaceId, {
+        kind: "s3",
+        s3: { ...dest("first-loser"), endpoint: slow.endpoint },
+      });
+      await slow.hit;
+      const winner = await saveStorage(server.deps, workspaceId, { kind: "s3", s3: dest("first-winner") });
+      expect(winner.s3?.prefix).toBe("first-winner");
+      slow.release();
+      await expect(slowSave).rejects.toMatchObject({ status: 409, code: "storage.changed" });
+    } finally {
+      slow.stop();
+    }
+  });
+
+  test("PUT /storage honors optional expectedVersion via ETag and returns 409 when stale", async () => {
+    const { workspaceId, ana } = await team("ver-a");
+    const first = await ana.browser.fetch(`${W(workspaceId)}/storage`);
+    const etagA = first.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(etagA).not.toBe("");
+
+    const updated = await ana.browser.json(`${W(workspaceId)}/storage`, "PUT", {
+      kind: "s3",
+      s3: dest("ver-b"),
+      expectedVersion: etagA,
+    });
+    expect(updated.status).toBe(200);
+    const etagB = updated.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(etagB).not.toBe(etagA);
+
+    const staleS3 = await ana.browser.json(`${W(workspaceId)}/storage`, "PUT", {
+      kind: "s3",
+      s3: dest("ver-c"),
+      expectedVersion: etagA,
+    });
+    expect(staleS3.status).toBe(409);
+    expect((await body(staleS3)).error.code).toBe("version.stale");
+
+    const staleBuiltin = await ana.browser.json(`${W(workspaceId)}/storage`, "PUT", {
+      kind: "builtin",
+      expectedVersion: etagA,
+    });
+    expect(staleBuiltin.status).toBe(409);
+    expect((await body(staleBuiltin)).error.code).toBe("version.stale");
+  });
+});

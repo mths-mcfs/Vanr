@@ -628,6 +628,47 @@ describe("inbox routes", () => {
       rule,
     ]);
   });
+
+  test("settings: partial PUT/PATCH keeps unsent fields and expectedVersion rejects stale writes with 409 (#93)", async () => {
+    const t = await team();
+    const path = `${t.base}/notifications/settings`;
+    const initial = await t.beto.browser.json(
+      path,
+      "PUT",
+      settingsWith({ push: true, email: false, locale: "pt-BR" }),
+    );
+    expect(initial.status).toBe(200);
+    const v0 = initial.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(v0).not.toBe("");
+
+    // Partial PUT preserves email and locale.
+    const partialPut = await t.beto.browser.json(path, "PUT", { push: false, expectedVersion: v0 });
+    expect(partialPut.status).toBe(200);
+    const v1 = partialPut.headers.get("etag")?.replaceAll('"', "") ?? "";
+    expect(v1).not.toBe(v0);
+    expect(await partialPut.json()).toMatchObject({ push: false, email: false, locale: "pt-BR" });
+
+    // Stale expectedVersion on PATCH and PUT returns 409 without overwriting.
+    const stalePatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v0 });
+    expect(stalePatch.status).toBe(409);
+    expect(((await stalePatch.json()) as { error: { code: string } }).error.code).toBe("version.stale");
+    const stalePut = await t.beto.browser.json(path, "PUT", { email: true, expectedVersion: v0 });
+    expect(stalePut.status).toBe(409);
+
+    // Partial PATCH with fresh version preserves push and locale.
+    const freshPatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v1 });
+    expect(freshPatch.status).toBe(200);
+    expect(await freshPatch.json()).toMatchObject({ push: false, email: true, locale: "pt-BR" });
+
+    // Partial update with unknown channel fails with 400 and leaves saved settings untouched.
+    const bad = await t.beto.browser.json(path, "PATCH", { channels: { ch_missing: { push: false } } });
+    expect(bad.status).toBe(400);
+    const after = await t.beto.browser.json(path, "GET");
+    expect(await after.json()).toMatchObject({ push: false, email: true, locale: "pt-BR" });
+    expect(after.headers.get("etag")?.replaceAll('"', "")).toBe(
+      freshPatch.headers.get("etag")?.replaceAll('"', ""),
+    );
+  });
 });
 
 describe("one person in two workspaces", () => {

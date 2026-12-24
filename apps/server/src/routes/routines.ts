@@ -40,7 +40,9 @@ import { writableChannel } from "../channels";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { estimateRoutine, recentRoutineCosts } from "../estimates";
 import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../http";
+import { resolveVerifiedClientAddress } from "../integrations/desk-bridges";
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
+import { createSlidingWindowLimiter } from "../rate-limit";
 import {
   canSeeRoutine,
   canSeeRoutineWithAccess,
@@ -104,6 +106,16 @@ const { routines, routineExecutions, agents, channelMemberships, reversibleActio
  * (up to this) before it is checked; past it the read stops and nothing is written.
  */
 export const MAX_WEBHOOK_BODY = 10_000;
+/** Per-hook request ceiling and per-IP 401 failure ceiling (per process, sliding 1-minute window). */
+export const WEBHOOK_HOOK_LIMIT = { max: 60, windowMs: 60_000 };
+export const WEBHOOK_AUTH_FAIL_LIMIT = { max: 15, windowMs: 60_000 };
+const webhookHookLimiter = createSlidingWindowLimiter(WEBHOOK_HOOK_LIMIT);
+const webhookAuthFailLimiter = createSlidingWindowLimiter(WEBHOOK_AUTH_FAIL_LIMIT);
+
+function webhookRateLimited(c: Ctx, retryAfterSeconds: number) {
+  c.header("retry-after", String(retryAfterSeconds));
+  return c.json(errorBody("rate_limited", "Too many webhook requests", { retryAfterSeconds }), 429);
+}
 
 const routineFields = {
   name: z.string().trim().max(120).optional(),
@@ -1023,10 +1035,23 @@ export function registerRoutines(app: Hono<AppEnv>) {
   app.post("/api/v1/hooks/routines/:routineId", async (c) => {
     const deps = c.get("deps");
     const hookId = param(c, "routineId");
+    const now = deps.now().getTime();
+    const clientIp = resolveVerifiedClientAddress(
+      c.env?.remoteAddress,
+      { xForwardedFor: c.req.header("x-forwarded-for"), xRealIp: c.req.header("x-real-ip") },
+      deps.config.trustedProxies,
+    );
+    const blocked = webhookAuthFailLimiter.check(clientIp, now);
+    if (!blocked.ok) return webhookRateLimited(c, blocked.retryAfterSeconds);
+    const hookHit = webhookHookLimiter.take(hookId, now);
+    if (!hookHit.ok) return webhookRateLimited(c, hookHit.retryAfterSeconds);
     const [row] = await deps.db.select().from(routines).where(eq(routines.hookId, hookId));
     if (!row || !hasWebhook(triggersOf(row))) return c.json(errorBody("not_found", "Unknown webhook"), 404);
-    if (!row.webhookSecret)
+    if (!row.webhookSecret) {
+      const failed = webhookAuthFailLimiter.take(clientIp, now);
+      if (!failed.ok) return webhookRateLimited(c, failed.retryAfterSeconds);
       return c.json(errorBody("webhook.no_secret", "Generate the webhook secret first"), 401);
+    }
     const length = Number(c.req.header("content-length") ?? "0");
     if (length > MAX_WEBHOOK_BODY) return c.json(errorBody("payload_too_large", "Body is too large"), 413);
     // Without content-length (a chunked body), it reads only up to the limit and stops.
@@ -1042,7 +1067,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
       raw,
       deps.now(),
     );
-    if (!check.ok) return c.json(errorBody(check.code, "Invalid webhook signature"), 401);
+    if (!check.ok) {
+      const failed = webhookAuthFailLimiter.take(clientIp, now);
+      if (!failed.ok) return webhookRateLimited(c, failed.retryAfterSeconds);
+      return c.json(errorBody(check.code, "Invalid webhook signature"), 401);
+    }
     if (!row.active) return c.json(errorBody("routine.inactive", "This routine is paused"), 409);
     // The sender keeps the message and delivers it again once the sector resumes.
     if (await sectorStop(deps.db, row.workspaceId, row.sectorId))
