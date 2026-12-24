@@ -9,6 +9,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type WikiAnchor, type WikiMentionRef, type WikiPropDef } from "@vanr/contract";
+import { PRODUCT } from "@vanr/product";
 import {
   AgentSigil,
   Avatar,
@@ -124,7 +125,7 @@ export function WikiPageScreen() {
   return <PageView key={`${workspaceId}/${pageId}`} workspaceId={workspaceId} slug={pageId} />;
 }
 
-const PAGE_WIDTH_KEY = "vanr.wiki.pageWidth";
+const PAGE_WIDTH_KEY = `${PRODUCT.storagePrefix}wiki.pageWidth`;
 
 function readWidePreference(): boolean {
   try {

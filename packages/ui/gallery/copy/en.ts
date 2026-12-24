@@ -71,6 +71,10 @@ export const en: Copy = {
       title: "Surfaces",
       note: "The four planes, grain only on the desk and the chrome, then cards, panels and list rows.",
     },
+    glass: {
+      title: "Liquid glass",
+      note: "Clear and tinted layers plus a sliding lens, falling back to plain CSS surfaces without WebGL2.",
+    },
     blocks: {
       title: "Blocks",
       note: "The block language every screen is built with: groups of rows, an identity row, switches, a meter and a group's actions, on the light and the dark sheet.",
@@ -152,6 +156,19 @@ export const en: Copy = {
   copyIdTooltip: {
     buttonName: "Copy run id",
     hint: "Copies run_01JD8Q2W4X",
+  },
+  popoverSample: {
+    trigger: "Open popover",
+    heading: "Run filter",
+    body: "Popovers hold lightweight controls anchored to a trigger.",
+    closeButton: "Close",
+  },
+  floatingPanelSample: {
+    trigger: "Toggle inline panel",
+    label: "Inline run details",
+    heading: "Inline panel",
+    body: "Stays docked to its parent while the page behind stays interactive. Press Escape to close.",
+    closeButton: "Close",
   },
   workspaceTabs: {
     labels: {
@@ -248,6 +265,7 @@ export const en: Copy = {
     eyes: "Eyes",
     ink: "Ink",
   },
+  providerCaption: "Faces resolved from AgentLookProvider using AGENT_COLORS and AGENT_EYES.",
   followCaption: "Eyes that follow the pointer.",
   initialsCaption: "Initials in place of the body.",
   frameParts: {
@@ -261,6 +279,7 @@ export const en: Copy = {
     drawerTrigger: "Open navigation",
     floatingDrawerTrigger: "Open floating panel",
     drawerName: "Workspace navigation",
+    drawerCloseButton: "Close",
     drawerLinks: ["Home", "Inbox", "Approvals", "Threads"],
     themeTrigger: "Theme",
     themeChoices: { system: "Same as the system", light: "Light", dark: "Dark" },
@@ -279,6 +298,7 @@ export const en: Copy = {
     pausedLabel: "Paused",
     coverageLabel: "Knowledge coverage, last 7 days",
     coverageLegend: { auto: "Settled alone", blocked: "Blocked by a rule", gap: "Knowledge gap" },
+    coverageKindsHeading: "Coverage kinds",
     effectLabel: "Effect",
     effectMeanings: {
       K0: "Only reads",
@@ -356,10 +376,18 @@ export const en: Copy = {
         { title: "Go over a sector's budget", on: false },
       ],
     },
-    composer: { label: "Reply to Scout", placeholder: "Reply to Scout" },
+    composer: { heading: "Reply", label: "Reply to Scout", placeholder: "Reply to Scout" },
   },
   loadingSample: {
     threadsLoading: "Loading threads",
+    tickerLine: "Syncing workspace events",
+  },
+  glassSamples: {
+    clearLabel: "Clear glass",
+    tintedLabel: "Tinted glass",
+    fallbackNote: "Without WebGL2 or with glass turned off, each host keeps its CSS surface.",
+    lensLabel: "Glass lens range",
+    lensOptions: { day: "Day", week: "Week", month: "Month" },
   },
   stateMatrix: {
     columnNames: {

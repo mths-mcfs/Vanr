@@ -4,6 +4,7 @@ import {
   Button,
   Group,
   GroupActions,
+  GroupLabel,
   IdentityRow,
   Input,
   Meter,
@@ -122,6 +123,7 @@ function Sheet({ t }: { t: Copy }) {
       </Group>
 
       <div className="g-sheet__composer">
+        <GroupLabel as="h3">{b.composer.heading}</GroupLabel>
         <Input aria-label={b.composer.label} placeholder={b.composer.placeholder} size="lg" />
       </div>
     </Screen>

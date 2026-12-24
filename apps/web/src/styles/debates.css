@@ -389,6 +389,54 @@
     background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
   }
+
+  /* ---------- narrow screens ---------- */
+
+  @media (max-width: 720px) {
+    .debate-grid {
+      min-width: 28rem;
+    }
+
+    .debate-graph .work-graph__frame {
+      height: 24rem;
+    }
+  }
+
+  @media (max-width: 40rem) {
+    .debates-bar {
+      flex-wrap: wrap;
+    }
+
+    .debates-bar__search {
+      flex: 1 1 100%;
+      max-width: none;
+      margin-inline-end: 0;
+    }
+
+    .debate-text[role="alert"] {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--vr-space-2);
+    }
+
+    .vr-row__value > .vr-select {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .debate-new__estimate {
+      flex-basis: 100%;
+    }
+
+    .debate-post {
+      gap: var(--vr-space-2);
+      padding: var(--vr-space-3) var(--vr-space-4);
+    }
+
+    .debate-post__when {
+      flex-basis: 100%;
+      margin-inline-start: 0;
+    }
+  }
 }
 
 /* Outside @layer vanr.app, as work.css's own override of the graph library is: the graph's canvas takes

@@ -19,6 +19,7 @@ export type SectionId =
   | "status"
   | "sectors"
   | "surfaces"
+  | "glass"
   | "blocks"
   | "loading"
   | "empty";
@@ -99,6 +100,8 @@ export type Copy = {
     openEveryOverlay: string;
   };
   copyIdTooltip: { buttonName: string; hint: string };
+  popoverSample: { trigger: string; heading: string; body: string; closeButton: string };
+  floatingPanelSample: { trigger: string; label: string; heading: string; body: string; closeButton: string };
   /** Tabs section. */
   workspaceTabs: { labels: Record<WorkspaceTab, string>; panels: Record<WorkspaceTab, string> };
   /** Feedback section. */
@@ -127,6 +130,7 @@ export type Copy = {
     pausedLabel: string;
     coverageLabel: string;
     coverageLegend: Record<CoverageKind, string>;
+    coverageKindsHeading: string;
     effectLabel: string;
     effectMeanings: Record<EffectClass, string>;
     decision: {
@@ -153,6 +157,7 @@ export type Copy = {
   emptyRoutines: { heading: string; explanation: string; createButton: string };
   /** Faces section: the name of each part of a look, and what the rows under them show. */
   faceParts: Record<"body" | "color" | "eyes" | "ink", string>;
+  providerCaption: string;
   followCaption: string;
   initialsCaption: string;
   /** The parts the app frame is built from: working sigil, failed view, banner, drawer, choice menu. */
@@ -167,6 +172,7 @@ export type Copy = {
     drawerTrigger: string;
     floatingDrawerTrigger: string;
     drawerName: string;
+    drawerCloseButton: string;
     drawerLinks: string[];
     themeTrigger: string;
     themeChoices: { system: string; light: string; dark: string };
@@ -198,10 +204,18 @@ export type Copy = {
     };
     agent: { name: string; description: string; facts: Array<{ key: string; value: string }> };
     settings: { label: string; rows: Array<{ title: string; on: boolean }> };
-    composer: { label: string; placeholder: string };
+    composer: { heading: string; label: string; placeholder: string };
   };
   /** Loading section. */
-  loadingSample: { threadsLoading: string };
+  loadingSample: { threadsLoading: string; tickerLine: string };
+  /** Glass section: WebGL2 surfaces and sliding lens with CSS fallback. */
+  glassSamples: {
+    clearLabel: string;
+    tintedLabel: string;
+    fallbackNote: string;
+    lensLabel: string;
+    lensOptions: Record<"day" | "week" | "month", string>;
+  };
   /** States page. */
   stateMatrix: {
     columnNames: Record<MatrixColumn, string>;

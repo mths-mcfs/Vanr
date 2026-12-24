@@ -75,6 +75,10 @@ export const ptBR: Copy = {
       title: "Superfícies",
       note: "Os quatro planos, com textura só na mesa e no cromo, depois cartões, painéis e linhas de lista.",
     },
+    glass: {
+      title: "Vidro líquido",
+      note: "Camadas transparente e colorida mais a lente deslizante, com alternativa em CSS puro sem WebGL2.",
+    },
     blocks: {
       title: "Blocos",
       note: "A linguagem de blocos com que toda tela é feita: grupos de linhas, a linha de identidade, chaves, o medidor e as ações de um grupo, na folha clara e na escura.",
@@ -157,6 +161,19 @@ export const ptBR: Copy = {
   copyIdTooltip: {
     buttonName: "Copiar id da execução",
     hint: "Copia run_01JD8Q2W4X",
+  },
+  popoverSample: {
+    trigger: "Abrir painel",
+    heading: "Filtro de execução",
+    body: "Painéis rápidos guardam controles leves presos ao botão que os abriu.",
+    closeButton: "Fechar",
+  },
+  floatingPanelSample: {
+    trigger: "Alternar painel embutido",
+    label: "Detalhes da execução embutidos",
+    heading: "Painel embutido",
+    body: "Fica encaixado ao lado do conteúdo sem travar a página atrás. Pressione Escape para fechar.",
+    closeButton: "Fechar",
   },
   workspaceTabs: {
     labels: {
@@ -257,6 +274,7 @@ export const ptBR: Copy = {
     eyes: "Olhos",
     ink: "Tinta",
   },
+  providerCaption: "Rostos resolvidos por AgentLookProvider com AGENT_COLORS e AGENT_EYES.",
   followCaption: "Olhos que seguem o cursor.",
   initialsCaption: "Iniciais no lugar do corpo.",
   frameParts: {
@@ -270,6 +288,7 @@ export const ptBR: Copy = {
     drawerTrigger: "Abrir navegação",
     floatingDrawerTrigger: "Abrir painel flutuante",
     drawerName: "Navegação do espaço de trabalho",
+    drawerCloseButton: "Fechar",
     drawerLinks: ["Início", "Caixa de entrada", "Aprovações", "Conversas"],
     themeTrigger: "Tema",
     themeChoices: { system: "Igual ao do sistema", light: "Claro", dark: "Escuro" },
@@ -292,6 +311,7 @@ export const ptBR: Copy = {
       blocked: "Barrado por uma regra",
       gap: "Lacuna de conhecimento",
     },
+    coverageKindsHeading: "Tipos de cobertura",
     effectLabel: "Efeito",
     effectMeanings: {
       K0: "Só lê",
@@ -369,10 +389,18 @@ export const ptBR: Copy = {
         { title: "Passar do orçamento de um setor", on: false },
       ],
     },
-    composer: { label: "Responder ao Scout", placeholder: "Responder ao Scout" },
+    composer: { heading: "Responder", label: "Responder ao Scout", placeholder: "Responder ao Scout" },
   },
   loadingSample: {
     threadsLoading: "Carregando conversas",
+    tickerLine: "Sincronizando eventos do espaço de trabalho",
+  },
+  glassSamples: {
+    clearLabel: "Vidro claro",
+    tintedLabel: "Vidro tingido",
+    fallbackNote: "Sem WebGL2 ou com vidro desligado, cada elemento mantém sua superfície em CSS.",
+    lensLabel: "Período da lente de vidro",
+    lensOptions: { day: "Dia", week: "Semana", month: "Mês" },
   },
   stateMatrix: {
     columnNames: {

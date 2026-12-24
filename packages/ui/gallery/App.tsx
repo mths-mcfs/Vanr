@@ -1,6 +1,9 @@
 import type { AgentAppearance } from "@vanr/contract";
 import {
+  AGENT_COLORS,
+  AGENT_EYES,
   type AgentLook,
+  AgentLookProvider,
   AgentSigil,
   Avatar,
   Banner,
@@ -12,6 +15,7 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuLabel,
   ContextMenuSeparator,
   ContextMenuTrigger,
   Dialog,
@@ -19,11 +23,15 @@ import {
   DialogContent,
   DialogTrigger,
   Drawer,
+  DrawerClose,
   DrawerContent,
   DrawerTrigger,
   EmptyState,
   ErrorState,
   Field,
+  FloatingPanel,
+  GlassLayer,
+  GlassLens,
   Icon,
   Input,
   Kbd,
@@ -37,6 +45,10 @@ import {
   MenuRadioItem,
   MenuSeparator,
   MenuTrigger,
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTrigger,
   Radio,
   RadioGroup,
   Select,
@@ -51,6 +63,7 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
+  Ticker,
   ToastProvider,
   type Tone,
   Tooltip,
@@ -238,6 +251,7 @@ function ComponentsPage({ t }: { t: Copy }) {
       <StatusSection t={t} />
       <SectorsSection t={t} />
       <SurfacesSection t={t} />
+      <GlassSection t={t} />
       <LoadingSection t={t} />
       <EmptySection t={t} />
     </>
@@ -407,6 +421,7 @@ function OverlaysSection({ t }: { t: Copy }) {
   const [all, setAll] = useState(() => readParam("overlays") === "open");
   const [confirming, setConfirming] = useState(false);
   const [theme, setTheme] = useState("system");
+  const [inlineOpen, setInlineOpen] = useState(false);
   return (
     <Section id="overlays" t={t}>
       <div className="g-row">
@@ -510,9 +525,29 @@ function OverlaysSection({ t }: { t: Copy }) {
             <div className="g-drawer-links">
               <strong>{t.surfaceSamples.digestName}</strong>
               <p className="g-muted">{t.surfaceSamples.digestCadence}</p>
+              <DrawerClose asChild>
+                <Button size="sm">{t.frameParts.drawerCloseButton}</Button>
+              </DrawerClose>
             </div>
           </DrawerContent>
         </Drawer>
+        <Popover>
+          <PopoverTrigger asChild>
+            <Button>{t.popoverSample.trigger}</Button>
+          </PopoverTrigger>
+          <PopoverContent aria-label={t.popoverSample.heading}>
+            <div className="g-stack">
+              <strong>{t.popoverSample.heading}</strong>
+              <p className="g-muted">{t.popoverSample.body}</p>
+              <div>
+                <PopoverClose asChild>
+                  <Button size="sm">{t.popoverSample.closeButton}</Button>
+                </PopoverClose>
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
+        <Button onClick={() => setInlineOpen((open) => !open)}>{t.floatingPanelSample.trigger}</Button>
         <Tooltip content={t.copyIdTooltip.hint} {...(all && { open: true })} side="bottom">
           <Button variant="ghost" icon={<Icon icon={CopyIcon} />} aria-label={t.copyIdTooltip.buttonName} />
         </Tooltip>
@@ -525,6 +560,7 @@ function OverlaysSection({ t }: { t: Copy }) {
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent>
+          <ContextMenuLabel>{t.threadMenu.groupName}</ContextMenuLabel>
           <ContextMenuItem icon={<Icon icon={Pencil} />}>{t.threadMenu.renameThread}</ContextMenuItem>
           <ContextMenuItem icon={<Icon icon={CopyIcon} />}>{t.threadMenu.duplicateThread}</ContextMenuItem>
           <ContextMenuSeparator />
@@ -533,6 +569,20 @@ function OverlaysSection({ t }: { t: Copy }) {
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
+      <div className="g-floating-stage">
+        <p className="g-caption">{t.floatingPanelSample.body}</p>
+        {inlineOpen && (
+          <FloatingPanel label={t.floatingPanelSample.label} onClose={() => setInlineOpen(false)}>
+            <div className="g-drawer-links">
+              <strong>{t.floatingPanelSample.heading}</strong>
+              <p className="g-muted">{t.floatingPanelSample.body}</p>
+              <Button size="sm" onClick={() => setInlineOpen(false)}>
+                {t.floatingPanelSample.closeButton}
+              </Button>
+            </div>
+          </FloatingPanel>
+        )}
+      </div>
       <Switch label={t.threadMenu.openEveryOverlay} checked={all} onCheckedChange={setAll} />
     </Section>
   );
@@ -672,6 +722,16 @@ const FACE_SIZES = [
   ["lg", 36],
   ["xl", 64],
 ] as const;
+const PROVIDER_AGENTS = AGENTS.slice(0, 4).map((agent, index) => ({
+  id: agent.id,
+  name: agent.name,
+  appearance: {
+    ...BASE_LOOK,
+    color: AGENT_COLORS[index % AGENT_COLORS.length] ?? "lavanda",
+    eyes: AGENT_EYES[index % AGENT_EYES.length] ?? "oval",
+  },
+}));
+const lookupProviderAgent = (agentId: string) => PROVIDER_AGENTS.find((agent) => agent.id === agentId);
 
 function FacesSection({ t }: { t: Copy }) {
   const parts = Object.keys(LOOK_PARTS) as LookPart[];
@@ -735,6 +795,17 @@ function FacesSection({ t }: { t: Copy }) {
         ))}
         <span className="g-caption">{t.initialsCaption}</span>
       </div>
+      <AgentLookProvider agentOf={lookupProviderAgent}>
+        <div className="g-row">
+          {PROVIDER_AGENTS.map((agent) => (
+            <span key={agent.id} className="g-identity">
+              <AgentSigil agentId={agent.id} name={agent.name} size="md" />
+              {agent.name}
+            </span>
+          ))}
+          <span className="g-caption">{t.providerCaption}</span>
+        </div>
+      </AgentLookProvider>
     </Section>
   );
 }
@@ -826,6 +897,48 @@ function SurfacesSection({ t }: { t: Copy }) {
   );
 }
 
+const LENS_OPTIONS = ["day", "week", "month"] as const;
+
+function GlassSection({ t }: { t: Copy }) {
+  const [range, setRange] = useState<(typeof LENS_OPTIONS)[number]>("week");
+  return (
+    <Section id="glass" t={t}>
+      <div className="g-glass-stage">
+        <div className="g-glass-sample" data-glass-host="">
+          <GlassLayer material="clear" blur={8} tint={0.68} swell={false} pull={false} />
+          <span className="g-glass-sample__label">{t.glassSamples.clearLabel}</span>
+        </div>
+        <div className="g-glass-sample g-glass-sample--tinted" data-glass-host="">
+          <GlassLayer material="tinted" swell={false} pull={false} />
+          <span className="g-glass-sample__label">{t.glassSamples.tintedLabel}</span>
+        </div>
+      </div>
+      <div className="g-row">
+        <div role="tablist" aria-label={t.glassSamples.lensLabel} data-glass-host="" className="g-lens">
+          <GlassLens value={range} />
+          {LENS_OPTIONS.map((option) => {
+            const active = range === option;
+            return (
+              <button
+                key={option}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className="g-lens__option"
+                onClick={() => setRange(option)}
+              >
+                {active && <span aria-hidden="true" data-glass-highlight="" className="g-lens__highlight" />}
+                <span className="g-lens__label">{t.glassSamples.lensOptions[option]}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <p className="g-caption">{t.glassSamples.fallbackNote}</p>
+    </Section>
+  );
+}
+
 function LoadingSection({ t }: { t: Copy }) {
   return (
     <Section id="loading" t={t}>
@@ -833,6 +946,10 @@ function LoadingSection({ t }: { t: Copy }) {
         <Spinner size="sm" />
         <Spinner />
         <Spinner size="lg" label={t.loadingSample.threadsLoading} />
+      </div>
+      <div className="g-row">
+        <Ticker />
+        <span className="g-muted">{t.loadingSample.tickerLine}</span>
       </div>
       <div className="g-skeleton" aria-busy="true">
         <span className="vr-visually-hidden">{t.loadingSample.threadsLoading}</span>

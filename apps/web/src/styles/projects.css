@@ -1199,4 +1199,105 @@
     align-items: center;
     gap: var(--vr-space-2);
   }
+
+  /* ---------- narrow screens ---------- */
+
+  @media (max-width: 720px) {
+    .project-head__count {
+      margin-inline-start: 0;
+    }
+
+    .project-bar {
+      flex-direction: column;
+      align-items: stretch;
+      gap: var(--vr-space-2);
+    }
+
+    .project-toolbar__search {
+      flex: 1 1 100%;
+      min-width: 0;
+    }
+
+    .project-toolbar__controls {
+      width: 100%;
+    }
+
+    .project-toolbar__select {
+      flex: 1 1 8rem;
+      min-width: 0;
+    }
+
+    .project-list__quick-add {
+      flex-wrap: wrap;
+    }
+
+    .project-list__quick-add-input {
+      flex: 1 1 12rem;
+    }
+
+    .project-bulk {
+      padding: var(--vr-space-3);
+    }
+
+    .project-bulk__controls {
+      width: 100%;
+      margin-inline-start: 0;
+    }
+
+    .project-bulk__select {
+      flex: 1 1 7.5rem;
+      min-width: 0;
+    }
+  }
+
+  @media (max-width: 40rem) {
+    .project-form__group .vr-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: var(--vr-space-2);
+    }
+
+    .project-form__group .vr-row__value {
+      flex: 1 1 auto;
+    }
+
+    .project-bulk__popover {
+      min-width: 0;
+    }
+
+    .my-work__head {
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+
+    .my-work__item-controls {
+      width: 100%;
+    }
+
+    .my-work__due,
+    .my-work__priority {
+      flex: 1 1 7rem;
+      width: auto;
+      min-width: 0;
+    }
+
+    .project-members__controls {
+      width: 100%;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .project-status-item__name,
+    .project-status-item__stage,
+    .project-status-item__color,
+    .project-status-add__name,
+    .project-status-add__stage,
+    .project-status-add__color {
+      flex: 1 1 100%;
+    }
+
+    .templates-dialog__card-actions {
+      flex-wrap: wrap;
+    }
+  }
 }
