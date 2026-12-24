@@ -247,7 +247,7 @@ export const DeskAutoReplyOverride: Schema<C.DeskAutoReplyOverride> = s.literal(
 export const DeskMessageDirection: Schema<C.DeskMessageDirection> = s.literal("inbound", "outbound", "internal_note");
 export const DeskSenderType: Schema<C.DeskSenderType> = s.literal("contact", "person", "agent", "system");
 export const DeskDeliveryStatus: Schema<C.DeskDeliveryStatus> = s.literal("received", "pending", "sending", "sent", "failed", "ambiguous", "revoked", "internal");
-export const DeskAttachment: Schema<C.DeskAttachment> = s.object({ kind: s.string, name: s.optional(s.string), mimeType: s.optional(s.string), url: s.optional(s.string), size: s.optional(s.number) });
+export const DeskAttachment: Schema<C.DeskAttachment> = s.object({ kind: s.string, id: s.optional(s.string), name: s.optional(s.string), mimeType: s.optional(s.string), url: s.optional(s.string), size: s.optional(s.number) });
 export const DeskUntrustedMeta: Schema<C.DeskUntrustedMeta> = s.object({ source: s.string, injectionSignals: s.optional(s.array(s.lazy(() => InjectionSignal))), notice: s.optional(s.string), isGroup: s.optional(s.boolean) });
 export const DeskOutboundPersona: Schema<C.DeskOutboundPersona> = s.object({ name: s.string, signature: s.optional(s.nullable(s.string)), tone: s.optional(s.nullable(s.string)) });
 export const DeskBaseGrant: Schema<C.DeskBaseGrant> = s.object({ columns: s.array(s.string), databaseId: s.string, viewIds: s.array(s.string) });

@@ -36,6 +36,7 @@ export type DeskDeliveryStatus =
 
 export interface DeskAttachment {
   kind: string;
+  id?: string;
   name?: string;
   mimeType?: string;
   url?: string;

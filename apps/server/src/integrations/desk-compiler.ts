@@ -50,6 +50,7 @@ import { badRequest } from "../http";
 import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki-official";
+import { attachmentSummary } from "./desk-media";
 
 const {
   calendarEntries,
@@ -1355,7 +1356,7 @@ async function runTurn(
   ).reverse();
   const history: DeskHistoryEntry[] = earlier.map((m) => ({
     from: isInbound(m) ? "customer" : "support",
-    text: m.body,
+    text: m.body || attachmentSummary(m.attachmentsJson),
   }));
   const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
 
@@ -1394,7 +1395,11 @@ async function runTurn(
         prefix,
         tools: toolset,
         history,
-        batch: inbound.map((m) => ({ id: m.id, text: m.body, at: m.createdAt })),
+        batch: inbound.map((m) => ({
+          id: m.id,
+          text: m.body || attachmentSummary(m.attachmentsJson),
+          at: m.createdAt,
+        })),
         stage,
         known: await knownLeadFields(deps.db, snap),
         reserve: reserveStep(deps, snap, model),

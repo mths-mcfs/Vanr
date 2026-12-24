@@ -104,4 +104,69 @@ describe("buildMail attachments", () => {
     expect(raw).toContain('filename="invoice_evil.pdf"');
     expect(raw).toContain('Content-Type: application/octet-stream; name="invoice_evil.pdf"');
   });
+
+  test("emits an ASCII fallback plus RFC 2231 for non-ASCII filenames and roundtrips with parseMail", async () => {
+    const filename = "nota-fiscal-ação.pdf";
+    const raw = buildMail({
+      ...MAIL,
+      attachments: [{ filename, contentType: "application/pdf", content: "x" }],
+    });
+    expect(raw).toContain('filename="nota-fiscal-a__o.pdf"');
+    expect(raw).toContain("filename*=UTF-8''nota-fiscal-a%C3%A7%C3%A3o.pdf");
+    expect(raw).toContain('name="nota-fiscal-a__o.pdf"');
+    expect(raw).toContain("name*=UTF-8''nota-fiscal-a%C3%A7%C3%A3o.pdf");
+    const parsed = await parseMail(raw);
+    expect(parsed.attachments).toEqual([filename]);
+  });
+
+  test("reduces attachment filenames to their last path part", async () => {
+    for (const [filename, expected] of [
+      ["../../etc/passwd", "passwd"],
+      ["..\\win.ini", "win.ini"],
+      ["/tmp/folder/", "attachment"],
+      ["..", "attachment"],
+    ] as const) {
+      const raw = buildMail({
+        ...MAIL,
+        attachments: [{ filename, contentType: "application/pdf", content: "x" }],
+      });
+      const parsed = await parseMail(raw);
+      expect(parsed.attachments).toEqual([expected]);
+    }
+  });
+
+  test("encodes empty content and a Uint8Array subarray view without leaking surrounding bytes", async () => {
+    const backing = new Uint8Array([1, 2, 3, 4, 5]);
+    const view = backing.subarray(1, 4);
+    const empty = buildMail({
+      ...MAIL,
+      attachments: [{ filename: "empty.bin", contentType: "application/octet-stream", content: "" }],
+    });
+    expect((await parseMail(empty)).attachments).toEqual(["empty.bin"]);
+    const raw = buildMail({
+      ...MAIL,
+      attachments: [{ filename: "view.bin", contentType: "application/octet-stream", content: view }],
+    });
+    const encoded = Buffer.from(view).toString("base64");
+    expect(raw).toContain(encoded);
+    expect(raw).not.toContain(Buffer.from(backing).toString("base64"));
+    expect((await parseMail(raw)).attachments).toEqual(["view.bin"]);
+  });
+
+  test("falls back to application/octet-stream for multipart, message and oversized types", async () => {
+    for (const contentType of [
+      "multipart/mixed; boundary=evil",
+      "message/rfc822",
+      `text/${"a".repeat(128)}`,
+      `${"a".repeat(128)}/plain`,
+    ]) {
+      const raw = buildMail({
+        ...MAIL,
+        attachments: [{ filename: "file.bin", contentType, content: "x" }],
+      });
+      expect(raw).toContain('Content-Type: application/octet-stream; name="file.bin"');
+      expect(raw).not.toContain(`${contentType.split(";")[0]}; name="file.bin"`);
+      expect((await parseMail(raw)).attachments).toEqual(["file.bin"]);
+    }
+  });
 });

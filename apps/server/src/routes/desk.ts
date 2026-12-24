@@ -19,6 +19,7 @@ const s = (max: number, min = 1) => z.string().trim().min(min).max(max);
 const attach = z
   .object({
     kind: s(40),
+    id: s(200, 0).optional(),
     name: s(200, 0).optional(),
     mimeType: s(120, 0).optional(),
     url: s(2000, 0).optional(),
@@ -75,10 +76,14 @@ const updateConvBody = z
 const createMsgBody = z
   .object({
     direction: z.enum(["outbound", "internal_note"]),
-    body: s(16_000),
+    body: s(16_000, 0),
     attachments: z.array(attach).max(10).optional(),
   })
-  .strict() satisfies z.ZodType<T.CreateDeskMessageInput>;
+  .strict()
+  .refine((v) => v.body.length > 0 || (v.attachments?.length ?? 0) > 0, {
+    message: "Message body or at least one attachment is required",
+    path: ["body"],
+  }) satisfies z.ZodType<T.CreateDeskMessageInput>;
 const listMsgsQuery = z.object({
   before: z.string().trim().min(1).max(80).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),

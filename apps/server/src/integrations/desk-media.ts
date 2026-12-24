@@ -4,20 +4,49 @@
 // become structured attachments and are accepted even without a caption.
 import type * as T from "@vanr/contract";
 import { badRequest, HttpError } from "../http";
-import { checkServerUrl, type NetPolicy } from "./net";
+import { checkServerUrl, type NetPolicy, raceSignal } from "./net";
 
 export const MAX_TEXT = 16_000;
 const MAX_ATTACHMENTS = 10;
+const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
+
+const hasControlChars = (value: string): boolean => {
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+};
+const stripControlChars = (value: string): string => {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code >= 32 && code !== 127) out += ch;
+  }
+  return out;
+};
 
 export const rec = (v: unknown) =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 export const str = (v: unknown) =>
   typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-export const safeHttpUrl = (raw: string) => (/^https?:\/\//i.test(raw) ? raw.slice(0, 2000) : undefined);
+export const safeHttpUrl = (raw: string): string | undefined => {
+  const value = raw.trim();
+  if (!value || value.length > 2000 || hasControlChars(value)) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+  if (url.username || url.password) return undefined;
+  url.hash = "";
+  const out = url.toString();
+  return out.length <= 2000 ? out : undefined;
+};
 
-export interface DeskMediaAttachment extends T.DeskAttachment {
-  id?: string;
-}
+export type DeskMediaAttachment = T.DeskAttachment;
 export interface InboundEvent {
   externalMessageId: string;
   senderId: string;
@@ -41,8 +70,8 @@ export interface OutboundRequest {
   body: unknown;
 }
 
-type MediaKind = "image" | "audio" | "video" | "document";
-const normalizeKind = (raw: string): MediaKind => {
+export type MediaKind = "image" | "audio" | "video" | "document";
+export const normalizeKind = (raw: string): MediaKind => {
   const k = raw.trim().toLowerCase();
   if (k === "image" || k === "photo" || k === "picture" || k === "sticker") return "image";
   if (k === "audio" || k === "voice") return "audio";
@@ -56,24 +85,52 @@ const cleanName = (raw: string | undefined): string | undefined => {
     const code = ch.charCodeAt(0);
     out += code < 32 || code === 127 ? " " : ch;
   }
-  return out.trim().slice(0, 200) || undefined;
+  const base = out.split(/[/\\]/).pop()?.trim() ?? "";
+  if (!base || base === "." || base === "..") return undefined;
+  return base.slice(0, 200) || undefined;
+};
+const cleanId = (raw: string): string | undefined => {
+  const clean = stripControlChars(raw).trim().slice(0, 200);
+  return clean || undefined;
+};
+const cleanMimeType = (raw: string | undefined): string | undefined => {
+  if (!raw) return undefined;
+  const clean = stripControlChars(raw).trim();
+  const base = clean.split(";")[0]?.trim() ?? "";
+  const [type, subtype, ...rest] = base.split("/");
+  if (rest.length !== 0 || !type || !subtype) return undefined;
+  if (type.length > 127 || subtype.length > 127) return undefined;
+  if (!MIME_TOKEN.test(type) || !MIME_TOKEN.test(subtype)) return undefined;
+  const out = `${type}/${subtype}`;
+  return out.length <= 120 ? out : undefined;
 };
 
+export function attachmentSummary(attachments: readonly T.DeskAttachment[] | null | undefined): string {
+  return (attachments ?? []).map((a) => (a.name ? `[${a.kind}: ${a.name}]` : `[${a.kind}]`)).join(" ");
+}
+
 /** Fail closed on an outbound attachment URL: control characters, non-https or an internal host are rejected. */
-export async function validateAttachmentUrl(raw: string | undefined, policy: NetPolicy): Promise<string> {
+export async function validateAttachmentUrl(
+  raw: string | undefined,
+  policy: NetPolicy,
+  signal?: AbortSignal,
+): Promise<string> {
   if (typeof raw !== "string")
     throw new HttpError(400, "invalid_url", "Attachment URL is required", { field: "attachments" });
   const value = raw.trim();
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is rejected
-  if (!value || /[\u0000-\u001f\u007f]/.test(value))
+  if (!value || hasControlChars(value))
     throw new HttpError(400, "invalid_url", "That is not a valid address", { field: "attachments" });
-  const url = await checkServerUrl(value, policy.allowPrivate, policy.resolve, policy.allowPlaintext);
+  const url = await raceSignal(
+    checkServerUrl(value, policy.allowPrivate, policy.resolve, policy.allowPlaintext),
+    signal,
+  );
   if (url.protocol !== "https:" && !(policy.allowPlaintext && url.protocol === "http:"))
     throw new HttpError(400, "invalid_url", "Use an https:// address", { field: "attachments" });
   url.hash = "";
   return url.toString();
 }
 
+const MIME_EXT: Record<string, string> = { plain: "txt", jpeg: "jpg" };
 function extensionOf(name: string | undefined, mimeType: string | undefined, url: string): string {
   const ext = (value: string | undefined) =>
     value && /^[A-Za-z0-9]{1,12}$/.test(value) ? value.toLowerCase() : "";
@@ -81,12 +138,12 @@ function extensionOf(name: string | undefined, mimeType: string | undefined, url
   if (fromName) return fromName;
   const fromUrl = ext(new URL(url).pathname.match(/\.([A-Za-z0-9]{1,12})$/)?.[1]);
   if (fromUrl) return fromUrl;
-  const fromMime = ext(
-    mimeType
-      ?.split("/")[1]
-      ?.split(";")[0]
-      ?.replace(/[^A-Za-z0-9]/g, ""),
-  );
+  const rawMime = mimeType
+    ?.split("/")[1]
+    ?.split(";")[0]
+    ?.replace(/[^A-Za-z0-9]/g, "")
+    .toLowerCase();
+  const fromMime = ext(rawMime ? (MIME_EXT[rawMime] ?? rawMime) : undefined);
   return fromMime || "bin";
 }
 
@@ -100,6 +157,7 @@ export interface ProviderSendInput {
   text: string;
   attachments?: readonly T.DeskAttachment[];
   policy: NetPolicy;
+  signal?: AbortSignal;
 }
 
 /** Builds every HTTP request for one outbound Desk message (caption/text and each attachment in order). */
@@ -107,14 +165,17 @@ export async function buildProviderSendRequests(input: ProviderSendInput): Promi
   const text = input.text.trim();
   const rawAttachments = input.attachments ?? [];
   if (!text && rawAttachments.length === 0) throw badRequest("Empty message");
+  if (rawAttachments.length > MAX_ATTACHMENTS)
+    throw badRequest("Too many attachments", { field: "attachments" });
   const media: Array<{ kind: MediaKind; url: string; name?: string; mimeType?: string }> = [];
   for (const a of rawAttachments) {
     const name = cleanName(a.name);
+    const mimeType = cleanMimeType(a.mimeType);
     media.push({
       kind: normalizeKind(a.kind),
-      url: await validateAttachmentUrl(a.url, input.policy),
+      url: await validateAttachmentUrl(a.url, input.policy, input.signal),
       ...(name ? { name } : {}),
-      ...(a.mimeType?.trim() ? { mimeType: a.mimeType.trim().slice(0, 120) } : {}),
+      ...(mimeType ? { mimeType } : {}),
     });
   }
   const base = (input.baseUrl ?? "").replace(/\/+$/, "");
@@ -124,25 +185,25 @@ export async function buildProviderSendRequests(input: ProviderSendInput): Promi
   if (input.provider === "whatsapp_cloud") {
     headers.authorization = `Bearer ${input.apiToken}`;
     const url = `${base}/${encodeURIComponent(input.accountRef ?? "")}/messages`;
-    if (media.length === 0)
-      return [
-        {
-          url,
-          headers,
-          body: {
-            messaging_product: "whatsapp",
-            recipient_type: "individual",
-            to: target,
-            type: "text",
-            text: { body: text },
-          },
-        },
-      ];
-    return media.map((m, i) => {
+    const textPayload = {
+      url,
+      headers,
+      body: {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: target,
+        type: "text",
+        text: { body: text },
+      },
+    };
+    if (media.length === 0) return [textPayload];
+    const canCaption = Boolean(text) && media[0]?.kind !== "audio" && text.length <= 1024;
+    const out: OutboundRequest[] = text && !canCaption ? [textPayload] : [];
+    for (const [i, m] of media.entries()) {
       const payload: Record<string, unknown> = { link: m.url };
-      if (i === 0 && text) payload.caption = text;
-      if (m.name) payload.filename = m.name;
-      return {
+      if (i === 0 && canCaption) payload.caption = text;
+      if (m.kind === "document" && m.name) payload.filename = m.name;
+      out.push({
         url,
         headers,
         body: {
@@ -152,11 +213,14 @@ export async function buildProviderSendRequests(input: ProviderSendInput): Promi
           type: m.kind,
           [m.kind]: payload,
         },
-      };
-    });
+      });
+    }
+    return out;
   }
 
   if (input.provider === "messenger_meta" || input.provider === "instagram_meta") {
+    if (input.provider === "instagram_meta" && media.some((m) => m.kind === "document"))
+      throw badRequest("Instagram attachments must be image, audio or video", { field: "attachments" });
     headers.authorization = `Bearer ${input.apiToken}`;
     const url = `${base}/${encodeURIComponent(input.accountRef ?? "")}/messages`;
     const wrap = (message: unknown) => ({
@@ -184,16 +248,23 @@ export async function buildProviderSendRequests(input: ProviderSendInput): Promi
   if (input.provider === "uazapi") {
     headers.token = input.apiToken;
     if (media.length === 0) return [{ url: `${base}/send/text`, headers, body: { number: target, text } }];
-    return media.map((m, i) => ({
-      url: `${base}/send/media`,
-      headers,
-      body: {
-        number: target,
-        type: m.kind,
-        file: m.url,
-        ...(i === 0 && text ? { text } : {}),
-      },
-    }));
+    const canCaption = Boolean(text) && media[0]?.kind !== "audio" && text.length <= 1024;
+    const out: OutboundRequest[] =
+      text && !canCaption ? [{ url: `${base}/send/text`, headers, body: { number: target, text } }] : [];
+    for (const [i, m] of media.entries()) {
+      out.push({
+        url: `${base}/send/media`,
+        headers,
+        body: {
+          number: target,
+          type: m.kind,
+          file: m.url,
+          ...(m.kind === "document" && m.name ? { docName: m.name } : {}),
+          ...(i === 0 && canCaption ? { text } : {}),
+        },
+      });
+    }
+    return out;
   }
 
   if (!input.accountRef || !input.apiToken)
@@ -201,38 +272,44 @@ export async function buildProviderSendRequests(input: ProviderSendInput): Promi
   headers["client-token"] = input.clientToken || input.apiToken;
   const z = `${base}/instances/${encodeURIComponent(input.accountRef)}/token/${encodeURIComponent(input.apiToken)}`;
   if (media.length === 0) return [{ url: `${z}/send-text`, headers, body: { phone: target, message: text } }];
-  return media.map((m, i) => {
-    const caption = i === 0 && text ? { caption: text } : {};
+  const canCaption = Boolean(text) && media[0]?.kind !== "audio" && text.length <= 1024;
+  const zOut: OutboundRequest[] =
+    text && !canCaption ? [{ url: `${z}/send-text`, headers, body: { phone: target, message: text } }] : [];
+  for (const [i, m] of media.entries()) {
+    const caption = i === 0 && canCaption ? { caption: text } : {};
     if (m.kind === "image")
-      return {
+      zOut.push({
         url: `${z}/send-image`,
         headers,
         body: { phone: target, image: m.url, ...caption },
-      };
-    if (m.kind === "audio")
-      return {
+      });
+    else if (m.kind === "audio")
+      zOut.push({
         url: `${z}/send-audio`,
         headers,
         body: { phone: target, audio: m.url, ...caption },
-      };
-    if (m.kind === "video")
-      return {
+      });
+    else if (m.kind === "video")
+      zOut.push({
         url: `${z}/send-video`,
         headers,
         body: { phone: target, video: m.url, ...caption },
-      };
-    const ext = extensionOf(m.name, m.mimeType, m.url);
-    return {
-      url: `${z}/send-document/${ext}`,
-      headers,
-      body: {
-        phone: target,
-        document: m.url,
-        ...(m.name ? { fileName: m.name } : {}),
-        ...caption,
-      },
-    };
-  });
+      });
+    else {
+      const ext = extensionOf(m.name, m.mimeType, m.url);
+      zOut.push({
+        url: `${z}/send-document/${ext}`,
+        headers,
+        body: {
+          phone: target,
+          document: m.url,
+          ...(m.name ? { fileName: m.name } : {}),
+          ...caption,
+        },
+      });
+    }
+  }
+  return zOut;
 }
 
 function numberField(v: unknown): number | undefined {
@@ -244,16 +321,18 @@ function mediaAttachment(
   kind: string,
   block: Record<string, unknown>,
 ): { attachment: DeskMediaAttachment; caption: string } | null {
-  const id = str(
-    block.id ?? block.mediaId ?? block.media_id ?? block.fileId ?? block.file_id ?? block[`${kind}Id`],
+  const id = cleanId(
+    str(block.id ?? block.mediaId ?? block.media_id ?? block.fileId ?? block.file_id ?? block[`${kind}Id`]),
   );
   const url = safeHttpUrl(
     str(
       block.url ??
+        block.URL ??
         block.link ??
         block.mediaUrl ??
         block.media_url ??
         block.fileUrl ??
+        block.fileURL ??
         block.file_url ??
         block.downloadUrl ??
         block.download_url ??
@@ -269,11 +348,7 @@ function mediaAttachment(
   const rawMime = str(
     block.mimeType ?? block.mimetype ?? block.mime_type ?? block.contentType ?? block.content_type,
   );
-  const mimeType = rawMime.includes("/")
-    ? rawMime.slice(0, 120)
-    : typeField.includes("/")
-      ? typeField.slice(0, 120)
-      : undefined;
+  const mimeType = cleanMimeType(rawMime) ?? cleanMimeType(typeField);
   const size = numberField(block.size ?? block.fileSize ?? block.file_size ?? block.fileLength);
   const caption = str(block.caption ?? block.text ?? block.message).slice(0, MAX_TEXT);
   if (!id && !url && !name && !mimeType) return null;
@@ -331,6 +406,22 @@ function collectMedia(sources: Record<string, unknown>[]): {
       const parsed = mediaAttachment(kindFromHint(hint, mime), media);
       if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
     }
+    const content = rec(source.content);
+    if (content) {
+      const hint = str(source.mediaType ?? source.messageType ?? content.mediaType ?? content.kind);
+      const mime = str(content.mimeType ?? content.mimetype ?? content.mime_type ?? source.mimeType);
+      const parsed = mediaAttachment(kindFromHint(hint, mime), content);
+      if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
+    }
+    const flatUrl = str(source.fileURL ?? source.fileUrl ?? source.mediaUrl);
+    if (flatUrl) {
+      const hint = str(source.mediaType ?? source.messageType ?? source.kind ?? source.type);
+      const mime = str(
+        source.mimeType ?? source.mimetype ?? source.mime_type ?? source.contentType ?? source.content_type,
+      );
+      const parsed = mediaAttachment(kindFromHint(hint, mime), { ...source, url: flatUrl });
+      if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
+    }
   }
   return { attachments: [], caption: "" };
 }
@@ -364,7 +455,7 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
           const id = str(msg.id);
           const from = str(msg.from);
           const t = str(msg.type) || "text";
-          const block = rec(msg[t]);
+          const block = Object.hasOwn(msg, t) ? rec(msg[t]) : null;
           let attachments: DeskMediaAttachment[] = [];
           let mediaCaption = "";
           if ((MEDIA_KINDS as readonly string[]).includes(t) && block) {

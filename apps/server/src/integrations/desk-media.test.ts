@@ -38,6 +38,7 @@ describe("validateAttachmentUrl", () => {
     "https://cdn.example/a\r\nBcc: x@y.test",
     "https://cdn.example/a\nx",
     "https://cdn.example/a\u0000b",
+    "https://user:pass@cdn.example/a.png",
     "",
   ])("rejects unsafe scheme or control character: %p", async (raw) => {
     expect((await errorOf(() => validateAttachmentUrl(raw, PUBLIC))).code).toBe("invalid_url");
@@ -62,6 +63,18 @@ describe("validateAttachmentUrl", () => {
 
   test("rejects a missing URL", async () => {
     expect((await errorOf(() => validateAttachmentUrl(undefined, PUBLIC))).code).toBe("invalid_url");
+  });
+
+  test("aborts DNS validation with the pre-send signal", async () => {
+    const controller = new AbortController();
+    controller.abort("halted");
+    let caught: unknown;
+    try {
+      await validateAttachmentUrl("https://cdn.example/a.png", PUBLIC_DNS, controller.signal);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBe("halted");
   });
 });
 
@@ -135,7 +148,7 @@ describe("buildProviderSendRequests", () => {
       recipient_type: "individual",
       to: "5511999990000",
       type: "image",
-      image: { link: "https://cdn.example/photo.jpg", caption: "Caption", filename: "photo.jpg" },
+      image: { link: "https://cdn.example/photo.jpg", caption: "Caption" },
     });
     expect(withMedia[1]?.body).toEqual({
       messaging_product: "whatsapp",
@@ -162,11 +175,12 @@ describe("buildProviderSendRequests", () => {
 
   test("meta providers send attachment-only and text plus attachment payloads", async () => {
     for (const provider of ["messenger_meta", "instagram_meta"] as const) {
+      const attachments = provider === "instagram_meta" ? [image, audio] : [image, document];
       const only = await buildProviderSendRequests({
         ...base,
         provider,
         text: "",
-        attachments: [image, document],
+        attachments,
       });
       expect(only).toHaveLength(2);
       const second = only[1];
@@ -182,7 +196,7 @@ describe("buildProviderSendRequests", () => {
         },
       });
       expect((second.body as { message: { attachment: { type: string } } }).message.attachment.type).toBe(
-        "file",
+        provider === "instagram_meta" ? "audio" : "file",
       );
 
       const both = await buildProviderSendRequests({
@@ -200,6 +214,30 @@ describe("buildProviderSendRequests", () => {
         attachment: { type: "image", payload: { is_reusable: true } },
       });
     }
+  });
+
+  test("instagram_meta cleanly refuses document attachments", async () => {
+    const err = await errorOf(() =>
+      buildProviderSendRequests({
+        ...base,
+        provider: "instagram_meta",
+        text: "",
+        attachments: [document],
+      }),
+    );
+    expect([err.status, err.code, err.params?.field]).toEqual([400, "invalid_request", "attachments"]);
+  });
+
+  test("rejects more than the attachment limit", async () => {
+    const err = await errorOf(() =>
+      buildProviderSendRequests({
+        ...base,
+        provider: "uazapi",
+        text: "too many",
+        attachments: Array.from({ length: 11 }, () => image),
+      }),
+    );
+    expect([err.status, err.code, err.params?.field]).toEqual([400, "invalid_request", "attachments"]);
   });
 
   test("uazapi uses send/text for text-only and send/media for attachments", async () => {
@@ -293,6 +331,83 @@ describe("buildProviderSendRequests", () => {
       document: "https://cdn.example/files/receipt.pdf",
       fileName: "receipt.pdf",
     });
+  });
+
+  test("whatsapp_cloud, uazapi and zapi send text first for audio or overlong captions", async () => {
+    const long = "x".repeat(1025);
+    for (const provider of ["whatsapp_cloud", "uazapi", "zapi"] as const) {
+      for (const [text, attachments] of [
+        ["Voice caption", [audio]],
+        [long, [image]],
+      ] as const) {
+        const reqs = await buildProviderSendRequests({ ...base, provider, text, attachments });
+        expect(reqs).toHaveLength(2);
+        const first = JSON.stringify(reqs[0]?.body);
+        const second = JSON.stringify(reqs[1]?.body);
+        const marker = text.length > 1024 ? "xxxx" : "Voice caption";
+        expect(first).toContain(marker);
+        expect(second).not.toContain(marker);
+        expect(second).not.toContain("caption");
+        if (provider === "whatsapp_cloud") expect(reqs[0]?.url).toBe(reqs[1]?.url);
+        else expect(reqs[0]?.url).not.toBe(reqs[1]?.url);
+      }
+    }
+  });
+
+  test("uazapi sends document names as docName and never as image metadata", async () => {
+    const doc = await buildProviderSendRequests({
+      ...base,
+      provider: "uazapi",
+      text: "",
+      attachments: [document],
+    });
+    expect(doc[0]?.body).toEqual({
+      number: "5511999990000",
+      type: "document",
+      file: "https://cdn.example/files/receipt.pdf",
+      docName: "receipt.pdf",
+    });
+    const img = await buildProviderSendRequests({
+      ...base,
+      provider: "uazapi",
+      text: "",
+      attachments: [image],
+    });
+    expect(img[0]?.body).toEqual({
+      number: "5511999990000",
+      type: "image",
+      file: "https://cdn.example/photo.jpg",
+    });
+  });
+
+  test("zapi maps common MIME subtypes to extensions and reduces paths to the file name", async () => {
+    for (const [mimeType, ext] of [
+      ["text/plain", "txt"],
+      ["image/jpeg", "jpg"],
+    ] as const) {
+      const reqs = await buildProviderSendRequests({
+        ...base,
+        provider: "zapi",
+        text: "",
+        attachments: [{ kind: "document", url: "https://cdn.example/files/blob", mimeType }],
+      });
+      expect(reqs[0]?.url).toBe(`https://api.example/v1/instances/acct-1/token/tok-1/send-document/${ext}`);
+    }
+    const traversal = await buildProviderSendRequests({
+      ...base,
+      provider: "zapi",
+      text: "",
+      attachments: [
+        {
+          kind: "document",
+          url: "https://cdn.example/files/blob",
+          name: "../../etc/passwd",
+          mimeType: "application/pdf",
+        },
+      ],
+    });
+    const traversalBody = traversal[0]?.body as { fileName?: string } | undefined;
+    expect(traversalBody?.fileName).toBe("passwd");
   });
 });
 
@@ -473,5 +588,103 @@ describe("parseWhatsAppPayload", () => {
         phone: "5511999990000",
       }),
     ).toEqual({ kind: "ignore", reason: "empty_text" });
+  });
+
+  test("sanitizes inbound attachment ids, names, URLs and MIME types", () => {
+    const longId = `id-${"x".repeat(300)}`;
+    const expectedId = longId.slice(0, 200);
+    const parsed = parseWhatsAppPayload("uazapi", {
+      message: {
+        messageid: "u-sanitize",
+        chatid: "5511999990000@s.whatsapp.net",
+        sender: "5511999990000",
+        document: {
+          id: `\u0000${longId}\u007f`,
+          fileName: "../../etc/passwd",
+          mimeType: "application/pdf\u0000",
+          url: "https://user:pass@cdn.example/doc.pdf",
+        },
+      },
+    });
+    expect(parsed).toMatchObject({
+      kind: "messages",
+      events: [
+        {
+          externalMessageId: "u-sanitize",
+          text: "",
+          attachments: [{ kind: "document", id: expectedId, name: "passwd" }],
+        },
+      ],
+    });
+    const att = (parsed as { events: { attachments?: Record<string, unknown>[] }[] }).events[0]
+      ?.attachments?.[0];
+    expect(att?.id).toHaveLength(200);
+    expect(att?.url).toBeUndefined();
+    expect(att?.mimeType).toBe("application/pdf");
+  });
+
+  test("uazapi v2 reads content objects with uppercase URL and flat file URL fields", () => {
+    const content = parseWhatsAppPayload("uazapi", {
+      message: {
+        messageid: "uaz-v2-content",
+        chatid: "5511999990000@s.whatsapp.net",
+        sender: "5511999990000",
+        mediaType: "image",
+        content: {
+          URL: "https://cdn.example/photo.jpg",
+          mimetype: "image/jpeg",
+          caption: "Look",
+          fileLength: 1234,
+          fileName: "photo.jpg",
+        },
+      },
+    });
+    expect(content).toMatchObject({
+      kind: "messages",
+      events: [
+        {
+          externalMessageId: "uaz-v2-content",
+          text: "Look",
+          attachments: [
+            {
+              kind: "image",
+              url: "https://cdn.example/photo.jpg",
+              mimeType: "image/jpeg",
+              name: "photo.jpg",
+              size: 1234,
+            },
+          ],
+        },
+      ],
+    });
+    for (const field of ["fileURL", "fileUrl", "mediaUrl"] as const) {
+      const flat = parseWhatsAppPayload("uazapi", {
+        message: {
+          messageid: `uaz-flat-${field}`,
+          chatid: "5511999990000@s.whatsapp.net",
+          sender: "5511999990000",
+          mediaType: "document",
+          [field]: "https://cdn.example/file.pdf",
+          fileName: "file.pdf",
+          mimetype: "application/pdf",
+        },
+      });
+      expect(flat).toMatchObject({
+        kind: "messages",
+        events: [
+          {
+            externalMessageId: `uaz-flat-${field}`,
+            attachments: [
+              {
+                kind: "document",
+                url: "https://cdn.example/file.pdf",
+                name: "file.pdf",
+                mimeType: "application/pdf",
+              },
+            ],
+          },
+        ],
+      });
+    }
   });
 });

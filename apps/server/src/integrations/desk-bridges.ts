@@ -34,14 +34,17 @@ import {
   testDeskEmailBridge,
 } from "./desk-email";
 import {
+  attachmentSummary,
   buildProviderSendRequests,
   type InboundEvent,
   MAX_TEXT,
+  normalizeKind,
   type OutboundRequest,
   parseWhatsAppPayload,
   rec,
   safeHttpUrl,
   str,
+  validateAttachmentUrl,
 } from "./desk-media";
 import type { MailAccountRow } from "./mail";
 import { checkServerUrl, netPolicy, preparePinnedRequest, type Resolver } from "./net";
@@ -1034,6 +1037,8 @@ async function sendProviderMessage(
   const provider = bridge.provider;
   if (provider === "email_imap") return failSend("Unsupported provider");
   let specs: OutboundRequest[];
+  const preTimeout = AbortSignal.timeout(OUT_TIMEOUT);
+  const preSignal = h?.signal ? AbortSignal.any([h.signal, preTimeout]) : preTimeout;
   try {
     specs = await buildProviderSendRequests({
       provider,
@@ -1048,16 +1053,21 @@ async function sendProviderMessage(
         ...netPolicy(deps.config.integrations),
         ...(opts?.resolve ? { resolve: opts.resolve } : {}),
       },
+      signal: preSignal,
     });
   } catch (err) {
+    if (typeof err === "string" || h?.signal?.aborted) {
+      const r = abortReason(err, h?.signal);
+      return failSend(r, { revoked: true, deleted: r === "bridge_deleted", aborted: true });
+    }
     return failSend(outsideText(err, red));
   }
   const baseKey = `vanr-desk-${h?.messageId ?? ""}`;
-  const timeout = AbortSignal.timeout(OUT_TIMEOUT);
-  const signal = h?.signal ? AbortSignal.any([h.signal, timeout]) : timeout;
   let anySent = false;
   let lastStatus = 200;
   for (const [i, spec] of specs.entries()) {
+    const timeout = AbortSignal.timeout(OUT_TIMEOUT);
+    const signal = h?.signal ? AbortSignal.any([h.signal, timeout]) : timeout;
     const headers: Record<string, string> = {
       ...spec.headers,
       "content-type": "application/json",
@@ -1075,7 +1085,10 @@ async function sendProviderMessage(
           launched = true;
         },
       );
-      if (out.kind === "revoked") return failSend(out.reason, { revoked: true, deleted: out.deleted });
+      if (out.kind === "revoked")
+        return anySent
+          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted })
+          : failSend(out.reason, { revoked: true, deleted: out.deleted });
       if (out.res.ok) {
         out.res.body?.cancel().catch(() => {});
         anySent = true;
@@ -1536,7 +1549,7 @@ async function saveMsg(
         .update(convs)
         .set({
           lastMessageAt: now,
-          lastMessagePreview: inserted.body.slice(0, 160),
+          lastMessagePreview: (inserted.body || attachmentSummary(inserted.attachmentsJson)).slice(0, 160),
           ...(touch.unreadZero ? { unreadCount: 0 } : {}),
           updatedAt: now,
         })
@@ -1589,12 +1602,16 @@ async function runDeskDraft(
         m.direction === "inbound"
           ? `Customer (${safeMeta(m.senderName || conv.contactName || "") || handle})`
           : `Support (${safeMeta(m.senderName || "Agent") || "Agent"})`;
-      return `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${label}: ${safeTag(m.body)}`;
+      const text = m.body || attachmentSummary(m.attachmentsJson);
+      return `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${label}: ${safeTag(text)}`;
     });
   const cust = [...headerLines, ...msgLines].join("\n");
   const notes = hist
     .filter((m) => m.direction === "internal_note")
-    .map((m) => `Staff (${safeMeta(m.senderName || "Team") || "Team"}): ${safeTag(m.body)}`)
+    .map(
+      (m) =>
+        `Staff (${safeMeta(m.senderName || "Team") || "Team"}): ${safeTag(m.body || attachmentSummary(m.attachmentsJson))}`,
+    )
     .join("\n");
   const persona = bridge.outboundPersona;
   const sys = [
@@ -1732,8 +1749,15 @@ export async function receiveDeskWebhook(
         bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
           ? ev.senderId
           : normSender(ev.senderId) || ev.senderId;
-      const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text);
-      const notice = injectionNotice("external channel", ev.senderName, ev.senderId, ev.text);
+      const attachmentNames = (ev.attachments ?? []).map((a) => a.name);
+      const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text, ...attachmentNames);
+      const notice = injectionNotice(
+        "external channel",
+        ev.senderName,
+        ev.senderId,
+        ev.text,
+        ...attachmentNames,
+      );
       const meta: T.DeskUntrustedMeta = {
         source: `external:${bridge.provider}:${bridge.id}:${norm}`,
         ...(sigs.length ? { injectionSignals: sigs } : {}),
@@ -1758,7 +1782,7 @@ export async function receiveDeskWebhook(
             );
           if (dup) return { kind: "duplicate" as const, cid: dup.cid, mid: dup.id };
           const now = deps.now();
-          const preview = ev.text.slice(0, 160);
+          const preview = (ev.text || attachmentSummary(ev.attachments)).slice(0, 160);
           const [conv] = await tx
             .insert(convs)
             .values({
@@ -2018,18 +2042,48 @@ export async function createDeskMessage(
   const senderName =
     (await deps.db.select({ name: users.name }).from(users).where(eq(users.id, me.userId)))[0]?.name ??
     me.handle;
+  const body = input.body.trim();
+  const attachments = input.attachments ?? [];
+  if (!body && attachments.length === 0) throw badRequest("Empty message");
+  const attachmentsJson: T.DeskAttachment[] = [];
+  if (input.direction === "outbound") {
+    const policy = {
+      ...netPolicy(deps.config.integrations),
+      ...(opts?.resolve ? { resolve: opts.resolve } : {}),
+    };
+    for (const a of attachments) {
+      const url = await validateAttachmentUrl(a.url, policy);
+      attachmentsJson.push({ ...a, url });
+    }
+  } else {
+    for (const a of attachments) {
+      if (a.url === undefined) {
+        attachmentsJson.push(a);
+        continue;
+      }
+      const url = safeHttpUrl(a.url);
+      if (!url)
+        throw new HttpError(400, "invalid_url", "That is not a valid address", { field: "attachments" });
+      attachmentsJson.push({ ...a, url });
+    }
+  }
   const base = {
     senderType: "person" as const,
     senderId: me.userId,
     senderName,
-    body: input.body.trim(),
-    attachmentsJson: input.attachments ?? [],
+    body,
+    attachmentsJson,
   };
   if (input.direction === "internal_note")
     return toDeskMessage(
       await saveMsg(deps, conv, { ...base, direction: "internal_note", deliveryStatus: "internal" }),
     );
   const bridge = await writableBridge(deps, me.workspaceId, conv);
+  if (
+    bridge.provider === "instagram_meta" &&
+    attachmentsJson.some((a) => normalizeKind(a.kind) === "document")
+  )
+    throw badRequest("Instagram attachments must be image, audio or video", { field: "attachments" });
   const { target, isGroup } = targetOf(conv);
   const msg = await saveMsg(
     deps,
