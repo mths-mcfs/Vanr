@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ test.skipIf(process.platform === "win32")(
   async () => {
     const node = which("node") ?? process.execPath;
     const work = join(dir, "turn");
+    mkdirSync(work, { recursive: true });
     const marker = join(work, "started.json");
     const fake = join(dir, "fake-acp.mjs");
     writeFileSync(
@@ -118,6 +119,7 @@ console.log(JSON.stringify({
     const out = JSON.parse(proc.stdout.trim().split("\n").at(-1) ?? "{}");
     expect(out).toMatchObject({ code: "canceled", released: 1, helperAlive: false });
   },
+  30_000,
 );
 
 test.skipIf(process.platform !== "win32")(
@@ -153,4 +155,4 @@ test("the built runner bundle starts under Node and prints its version", async (
   const proc = spawnSync(node, [bundle, "version"], { encoding: "utf8", timeout: 20_000 });
   expect(proc.status).toBe(0);
   expect(proc.stdout.trim()).toBe(RUNNER_VERSION);
-});
+}, 30_000);
