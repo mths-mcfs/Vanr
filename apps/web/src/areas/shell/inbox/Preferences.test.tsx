@@ -360,6 +360,60 @@ describe("notification preferences", () => {
     expect(screen.queryByRole("alert") === null).toBe(true);
   });
 
+  test("saving when persisted locale differs from UI locale clears the draft and keeps refetches clean (#93)", async () => {
+    const server = newServer();
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      locale: "pt-BR",
+    });
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await screen.findByText("Preferences saved.");
+    expect(saved(server)?.locale).toBe("en");
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
+
+    // Also verify toggling off and back on during an in-flight Save with mismatched persisted locale.
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      locale: "pt-BR",
+      quietHours: { ...DEFAULT_NOTIFICATION_SETTINGS.quietHours, enabled: true },
+    });
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({ type: "active" });
+    });
+    const held = server.hold("setNotificationSettings");
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    held.release();
+    await screen.findByText("Preferences saved.");
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
+
+    // Another tab mutes #print-queue; refetch surfaces it and a follow-up edit saves cleanly without 409.
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      locale: "en",
+      quietHours: { ...DEFAULT_NOTIFICATION_SETTINGS.quietHours, enabled: false },
+      channels: { ch_print: { push: false, email: false } },
+    });
+    await act(async () => {
+      await app.runtime.queryClient.refetchQueries({ type: "active" });
+    });
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Muted channels" })).getByText("#print-queue"),
+      ).toBeDefined(),
+    );
+    expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() => expect(saved(server)?.quietHours.enabled).toBe(true));
+    expect(saved(server)?.channels).toEqual({ ch_print: { push: false, email: false } });
+    expect(screen.queryByRole("alert") === null).toBe(true);
+  });
+
   test("channels that fail to load say so and can be loaded again", async () => {
     const server = newServer();
     server.force("listChannels", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);

@@ -303,9 +303,20 @@ function PreferencesForm({
                   confirmedRef.current = next;
                   draftBaseRef.current = next;
                   reconcileOnSyncRef.current = false;
-                  // Reconcile edits made during Save by value so equivalent drafts clear and real edits stay.
-                  if (draftRef.current === null || sameNonDndSettings(draftRef.current, next)) {
+                  // Reconcile edits made during Save by value, normalizing to the saved locale and dndUntil.
+                  if (draftRef.current === null) {
                     replaceDraft(null);
+                  } else {
+                    const normalized = {
+                      ...draftRef.current,
+                      locale: next.locale,
+                      dndUntil: next.dndUntil,
+                    };
+                    if (sameNonDndSettings(normalized, next)) {
+                      replaceDraft(null);
+                    } else {
+                      replaceDraft(normalized);
+                    }
                   }
                   outcome.done(t("prefs.saved"));
                 },
