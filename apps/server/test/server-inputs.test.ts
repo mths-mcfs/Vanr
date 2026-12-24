@@ -16,7 +16,7 @@ import { errorBody, HttpError, handOverBody, JSON_BODY_LIMIT, readJson } from ".
 import { log } from "../src/logger";
 import { createMailer } from "../src/mailer";
 import { createProviderLookup } from "../src/models";
-import { installScript } from "../src/runners/install";
+import { installPowerShellScript, installScript } from "../src/runners/install";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS } from "../src/signup-queue";
 import { LEDGER_LIMITS, postgresLedger } from "../src/usage-ledger";
 
@@ -230,6 +230,43 @@ describe("install script", () => {
         "# Usage: curl -fsSL 'https://ok.test/a'\\''b/api/v1/runners/install.sh' | sh -s -- [--name NAME] [--dir FOLDER] [--no-exec] [--no-service] [--no-pair]",
     );
     expect(() => installScript({ server: "https://ok.test", sha256: "abc'; id" })).toThrow();
+  });
+});
+
+describe("PowerShell install script", () => {
+  const sha = "a".repeat(64);
+  test.each([
+    "https://ok.test\nid #",
+    "https://ok.test\rid",
+    "https://ok.test/\u0000",
+    "ftp://ok.test",
+    "javascript:alert(1)",
+    "https://user:pass@ok.test",
+    "https://ok.test/?x=$(id)",
+    "not a url",
+  ])("%p is rejected as the server URL", (server) => {
+    expect(() => installPowerShellScript({ server, sha256: sha })).toThrow();
+  });
+
+  test.each(["abc", "a".repeat(63), `${"a".repeat(64)}' ; exit 1`, "g".repeat(64)])(
+    "invalid sha256 %p is rejected",
+    (bad) => {
+      expect(() => installPowerShellScript({ server: "https://ok.test", sha256: bad })).toThrow();
+    },
+  );
+
+  test("server URL is single-quoted with PowerShell doubling and cannot break out of the string", () => {
+    const ps = installPowerShellScript({ server: "https://ok.test/a'b", sha256: sha });
+    expect(ps).toContain("$Server = 'https://ok.test/a''b'");
+    expect(ps).not.toContain("a'b'");
+    expect(ps).toContain(`$BundleSha256 = '${sha}'`);
+    expect(ps).toContain("Register-ScheduledTask");
+    expect(ps).toContain("New-ScheduledTaskAction");
+    expect(ps).toContain("Invoke-WebRequest");
+    expect(ps).toContain("Get-FileHash -Algorithm SHA256");
+    expect(ps).toContain("process.versions.node");
+    expect(ps).toContain("'pair', '--server', $Server");
+    expect(ps).toContain("$env:VANR_RUNNER_HOME");
   });
 });
 

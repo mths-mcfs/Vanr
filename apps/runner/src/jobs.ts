@@ -29,6 +29,7 @@ import { ensureDir, writePrivate } from "./config";
 import { maybe } from "./lines";
 import { agentEnv, domainsFor, sandboxed } from "./ops";
 import { assemble, assembleSnapshot, type Masks } from "./outbound";
+import { killProcessTree } from "./process-tree";
 import {
   type AgentCli,
   agentCli,
@@ -39,6 +40,7 @@ import {
   shellLine,
 } from "./sandbox";
 import { MIN_MASK, maskBytes, maskSecrets, type SecretStore, StreamMasker } from "./secrets";
+import { wrappedShellSpawn } from "./shell-spawn";
 
 const LINE_EVERY_MS = 2000;
 const PROGRESS_EVERY_MS = 30_000;
@@ -112,8 +114,17 @@ export function executorCommand(
   input: { prompt: string; cwd: string; model?: string; session?: string; allow?: string[]; deny?: string[] },
   bins: { claude: string; codex: string },
   cliKind: AgentCli["kind"] | null,
+  platform: NodeJS.Platform = process.platform,
 ): { cmd: string; args: string[]; stdin: string | null } {
-  if (executor === "shell") return { cmd: "/bin/sh", args: ["-c", input.prompt], stdin: null };
+  if (executor === "shell") {
+    if (platform === "win32")
+      return {
+        cmd: process.env.ComSpec || "cmd.exe",
+        args: ["/d", "/s", "/c", input.prompt],
+        stdin: null,
+      };
+    return { cmd: "/bin/sh", args: ["-c", input.prompt], stdin: null };
+  }
   if (executor === "claude_code") {
     const args = [
       "-p",
@@ -969,7 +980,10 @@ export class Jobs {
     this.save();
     ensureDir(jobDir);
     const logPath = join(jobDir, "output.log");
-    const child = spawn(wrapped ? "/bin/sh" : cmd, wrapped ? ["-c", wrapped.command] : argv, {
+    const plan = wrapped
+      ? wrappedShellSpawn(wrapped.command)
+      : { file: cmd, args: argv, detached: process.platform !== "win32" };
+    const child = spawn(plan.file, plan.args, {
       cwd,
       // A shell job does not use the plan of whoever paired; Claude Code and Codex do (checked above).
       env: agentEnv(root, {
@@ -977,7 +991,7 @@ export class Jobs {
         internal: args.executor === "shell" ? noPlanEnv(root) : (cli?.env ?? {}),
       }),
       stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: plan.detached,
     });
     let lastSent = 0;
     let tailLine = "";
@@ -1068,8 +1082,7 @@ export class Jobs {
     child.stderr?.setEncoding("utf8").on("data", take);
     const kill = (signal: NodeJS.Signals) => {
       try {
-        if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
-        else child.kill(signal);
+        if (!child.pid || !killProcessTree(child.pid, signal)) child.kill(signal);
       } catch {
         // already exited
       }

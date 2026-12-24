@@ -33,6 +33,7 @@ import type { HarnessExecutor, RunnerSandbox } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { agentDir, inside, type Principal, protectedUnder, RunnerError } from "./access";
 import { which } from "./jobs";
+import { openWindowsSandbox, type WindowsSandboxDeps } from "./win-sandbox";
 
 export type NetworkMode = "off" | "allowlist" | "open";
 export interface FsPolicy {
@@ -1915,6 +1916,9 @@ export interface SandboxOptions {
   socatPath?: string | null;
   bwrapPath?: string | null;
   log?: (line: string) => void;
+  /** Injectable platform/deps so the Windows WSL2 sandbox is testable off Windows. */
+  platform?: NodeJS.Platform;
+  win?: WindowsSandboxDeps;
 }
 
 /** `srt` is one per process: every runner of this process (several, in the tests) uses the same one. */
@@ -1932,6 +1936,13 @@ export const sandboxOff = (): CommandSandbox => ({
 /** The sandbox of this environment: turned off by the person, or the process's `srt`. */
 export async function openSandbox(opts: SandboxOptions): Promise<CommandSandbox> {
   if (opts.disabled) return sandboxOff();
+  if ((opts.platform ?? process.platform) === "win32")
+    return openWindowsSandbox({
+      disabled: opts.disabled,
+      log: opts.log,
+      platform: opts.platform,
+      deps: opts.win,
+    });
   shared ??= SrtSandbox.create(opts);
   return shared;
 }

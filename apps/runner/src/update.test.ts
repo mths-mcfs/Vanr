@@ -12,7 +12,14 @@ import {
 import { bundleRunner } from "./bundle";
 import { RUNNER_VERSION } from "./config";
 import { TEST_UPDATE_PUBLIC_KEY, TEST_UPDATE_SEED } from "./testing/update-keys";
-import { checkUpdate, rollbackUpdate, UpdateError, update } from "./update";
+import {
+  checkUpdate,
+  RUNNER_UPDATE_PUBLIC_KEY,
+  rollbackUpdate,
+  trustedUpdatePublicKeys,
+  UpdateError,
+  update,
+} from "./update";
 
 // Signed updater (F5-3.3-P0-01). A local server serves the manifest and the bundle; each test sets up
 // what the server offers. The installed runner is a file that prints its version, like the real bundle.
@@ -176,4 +183,51 @@ test("the real ESM bundle installs under Node", async () => {
   expect(await update({ ...opts(path, "0.1.0"), runtime: Bun.which("node") ?? "node" })).toBe(RUNNER_VERSION);
   expect(existsSync(`${path}.prev`)).toBe(true);
   expect(existsSync(`${path}.new.mjs`)).toBe(false);
+});
+
+test("trusted keys combine the built-in key with VANR_RUNNER_UPDATE_PUBLIC_KEY and explicit overrides", () => {
+  const rotated = generateUpdateKeys().publicKey;
+  expect(trustedUpdatePublicKeys({}, {})).toEqual([RUNNER_UPDATE_PUBLIC_KEY]);
+  expect(
+    trustedUpdatePublicKeys(
+      {},
+      { VANR_RUNNER_UPDATE_PUBLIC_KEY: ` ${TEST_UPDATE_PUBLIC_KEY}, ${rotated}\n${TEST_UPDATE_PUBLIC_KEY} ` },
+    ),
+  ).toEqual([RUNNER_UPDATE_PUBLIC_KEY, TEST_UPDATE_PUBLIC_KEY, rotated]);
+  expect(
+    trustedUpdatePublicKeys(
+      { publicKeys: [rotated, TEST_UPDATE_PUBLIC_KEY] },
+      { VANR_RUNNER_UPDATE_PUBLIC_KEY: generateUpdateKeys().publicKey },
+    ),
+  ).toEqual([rotated, TEST_UPDATE_PUBLIC_KEY]);
+  expect(
+    trustedUpdatePublicKeys(
+      { publicKey: rotated },
+      { VANR_RUNNER_UPDATE_PUBLIC_KEY: TEST_UPDATE_PUBLIC_KEY },
+    ),
+  ).toEqual([rotated]);
+});
+
+test("rotation: env key override verifies a manifest signed with a rotated key without rebuilding the bundle", async () => {
+  const path = installed("0.2.0");
+  serve("0.3.0");
+  const noOptKey = { server: base, bundlePath: path, current: "0.2.0" };
+  const prev = process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+  try {
+    delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+    expect(await refusal(checkUpdate(noOptKey))).toBe("bad_signature");
+    process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = TEST_UPDATE_PUBLIC_KEY;
+    expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
+    process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = `${RUNNER_UPDATE_PUBLIC_KEY}, ${TEST_UPDATE_PUBLIC_KEY}`;
+    expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
+    expect(
+      await checkUpdate({
+        ...noOptKey,
+        publicKeys: [generateUpdateKeys().publicKey, TEST_UPDATE_PUBLIC_KEY],
+      }),
+    ).toMatchObject({ version: "0.3.0" });
+  } finally {
+    if (prev === undefined) delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+    else process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = prev;
+  }
 });

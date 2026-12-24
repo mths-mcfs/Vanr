@@ -17,6 +17,7 @@ import { type AcpConfig, ensureDir, writePrivate } from "./config";
 import { maybe, parseLine } from "./lines";
 import { MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV, type McpBridge, type ToolOutcome } from "./mcp";
 import { sandboxed } from "./ops";
+import { killProcessTree } from "./process-tree";
 import {
   type AgentAcpState,
   type AgentCli,
@@ -29,6 +30,7 @@ import {
   SESSION_ENV,
   shellLine,
 } from "./sandbox";
+import { wrappedShellSpawn } from "./shell-spawn";
 
 export type HarnessTurnArgs = z.output<(typeof opArgs)["harness.turn"]>;
 
@@ -581,11 +583,14 @@ export class Harnesses {
       throw new RunnerError("canceled", "Canceled");
     }
     return new Promise<HarnessTurnResult>((resolve, reject) => {
-      const child = spawn(wrapped ? "/bin/sh" : input.cmd, wrapped ? ["-c", wrapped.command] : input.argv, {
+      const plan = wrapped
+        ? wrappedShellSpawn(wrapped.command)
+        : { file: input.cmd, args: input.argv, detached: process.platform !== "win32" };
+      const child = spawn(plan.file, plan.args, {
         cwd: input.cwd,
         env: input.env,
         stdio: ["pipe", "pipe", "pipe"],
-        detached: process.platform !== "win32",
+        detached: plan.detached,
       });
       const state = newState();
       const parse = input.executor === "claude_code" ? claudeLine : codexLine;
@@ -594,8 +599,7 @@ export class Harnesses {
       let stopped = false;
       const kill = (signal: NodeJS.Signals) => {
         try {
-          if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
-          else child.kill(signal);
+          if (!child.pid || !killProcessTree(child.pid, signal)) child.kill(signal);
         } catch {
           // already exited
         }

@@ -11,10 +11,14 @@ import {
   updateManifest,
   verifyManifest,
 } from "@vanr/engine/runner-update";
+import { PRODUCT } from "@vanr/product";
 import { RUNNER_VERSION } from "./config";
 
-/** The updater's public key. The matching seed only exists on the server (RUNNER_SIGNING_KEY). */
-const RUNNER_UPDATE_PUBLIC_KEY = "UxlTUh+tn+rWXx/RoZ4Z4cL6xSzPDTyHxazD/EXmd4c=";
+/** The updater's default public key. The matching seed only exists on the server (RUNNER_SIGNING_KEY). */
+export const RUNNER_UPDATE_PUBLIC_KEY = "UxlTUh+tn+rWXx/RoZ4Z4cL6xSzPDTyHxazD/EXmd4c=";
+export const RUNNER_UPDATE_PUBLIC_KEYS: readonly string[] = [RUNNER_UPDATE_PUBLIC_KEY];
+const UPDATE_KEYS_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_UPDATE_PUBLIC_KEY`;
+const UPDATE_KEYS_ENV_MULTI = `${UPDATE_KEYS_ENV}S`;
 
 export type UpdateErrorCode =
   | "off"
@@ -42,9 +46,31 @@ export interface UpdateOptions {
   bundlePath: string | null;
   current?: string;
   publicKey?: string;
+  publicKeys?: readonly string[];
   fetch?: typeof fetch;
   /** Runtime that runs the bundle (Node or Bun); used to check the new bundle before swapping. */
   runtime?: string;
+}
+
+/**
+ * Trusted Ed25519 public keys: an explicit option overrides everything; otherwise the built-in
+ * key plus any keys in `VANR_RUNNER_UPDATE_PUBLIC_KEY` (comma/whitespace separated), so
+ * self-hosted and rotated keys work without rebuilding the bundle.
+ */
+export function trustedUpdatePublicKeys(
+  opts: Pick<UpdateOptions, "publicKey" | "publicKeys"> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  if (opts.publicKeys?.length) {
+    return [...new Set(opts.publicKeys.map((k) => k.trim()).filter(Boolean))];
+  }
+  if (opts.publicKey) return [opts.publicKey];
+  const raw = env[UPDATE_KEYS_ENV] ?? env[UPDATE_KEYS_ENV_MULTI] ?? "";
+  const extra = raw
+    .split(/[\s,]+/)
+    .map((k) => k.trim())
+    .filter(Boolean);
+  return [...new Set([...RUNNER_UPDATE_PUBLIC_KEYS, ...extra])];
 }
 
 /** The bundle this process runs, if it runs from one (in development it runs from the source). */
@@ -70,7 +96,8 @@ export async function checkUpdate(opts: UpdateOptions): Promise<UpdateManifest |
   if (!parsed.success) throw new UpdateError("bad_manifest", "The update manifest is not valid");
   const m = parsed.data;
   if (!m.signature) throw new UpdateError("unsigned", "The update is not signed; rejecting it");
-  if (!verifyManifest(m, opts.publicKey ?? RUNNER_UPDATE_PUBLIC_KEY))
+  const keys = trustedUpdatePublicKeys(opts);
+  if (!keys.some((key) => verifyManifest(m, key)))
     throw new UpdateError(
       "bad_signature",
       "The update signature does not match this runner's key; rejecting it",

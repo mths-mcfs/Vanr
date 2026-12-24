@@ -47,6 +47,7 @@ import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import type { LedgerRun } from "./op-ledger";
+import { killProcessTree } from "./process-tree";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -56,6 +57,7 @@ import {
   type Wrapped,
 } from "./sandbox";
 import { maskBytesPrefix, maskSecrets, type SecretStore, StreamMasker } from "./secrets";
+import { rawShellSpawn, wrappedShellSpawn } from "./shell-spawn";
 import { StagingWorkspace } from "./staging";
 import type { ValidateAssertion, Validator } from "./validate-run";
 
@@ -256,25 +258,19 @@ export async function execOp(
   if (!statSync(cwd).isDirectory()) throw new RunnerError("bad_request", `${args.cwd} is not a folder`);
   const network = args.network ?? NO_NETWORK;
   const folders = [root, ...ctx.access.foldersFor(ctx.agent)];
-  const win = process.platform === "win32";
-  if (win && requireSandbox) {
-    throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
-  }
-  const wrapped = win
-    ? null
-    : await sandboxed(ctx, {
-        command: args.command,
-        readable: [...folders, ...extraReadable],
-        writable: args.writable ?? folders,
-        liberated: folders.slice(1),
-        // Without an agent the root is the work folder itself, already the whole reach.
-        denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
-        denyWrite: args.denyWrite,
-        domains: domainsFor(network),
-        network,
-        signal: ctx.signal,
-        requireSandbox,
-      });
+  const wrapped = await sandboxed(ctx, {
+    command: args.command,
+    readable: [...folders, ...extraReadable],
+    writable: args.writable ?? folders,
+    liberated: folders.slice(1),
+    // Without an agent the root is the work folder itself, already the whole reach.
+    denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
+    denyWrite: args.denyWrite,
+    domains: domainsFor(network),
+    network,
+    signal: ctx.signal,
+    requireSandbox,
+  });
   const secrets = ctx.agent
     ? await ctx.secrets.materialize(ctx.agent, root, ctx.signal).catch((err) => {
         wrapped?.release();
@@ -337,8 +333,7 @@ export async function execOp(
       let killOne: (signal: NodeJS.Signals) => void = () => {};
       const kill = (signal: NodeJS.Signals) => {
         try {
-          if (pid && !win) process.kill(-pid, signal);
-          else killOne(signal);
+          if (!pid || !killProcessTree(pid, signal)) killOne(signal);
         } catch {
           // already exited
         }
@@ -505,7 +500,7 @@ export async function execOp(
           inputOpen = false;
           // What the terminal still had buffered arrives before the end; a background process that holds the
           // terminal doesn't hold the result.
-          await Promise.race([ended, Bun.sleep(200)]);
+          await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 200))]);
           const rest = decoder.decode();
           if (rest) pushPtyChunk(rest);
           if (!readySeen && readyBuf) {
@@ -519,11 +514,13 @@ export async function execOp(
         });
         return;
       }
-      const child = spawn(
-        win ? "cmd" : "/bin/sh",
-        win ? ["/d", "/s", "/c", args.command] : ["-c", wrapped?.command ?? args.command],
-        { cwd, env, detached: !win, stdio: ["ignore", "pipe", "pipe"] },
-      );
+      const plan = wrapped ? wrappedShellSpawn(wrapped.command) : rawShellSpawn(args.command);
+      const child = spawn(plan.file, plan.args, {
+        cwd,
+        env,
+        detached: plan.detached,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       pid = child.pid;
       killOne = (signal) => child.kill(signal);
       child.stdout.setEncoding("utf8");
