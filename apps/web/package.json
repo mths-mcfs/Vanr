@@ -40,6 +40,7 @@
     "@vanr/client": "workspace:*",
     "@vanr/contract": "workspace:*",
     "@vanr/engine": "workspace:*",
+    "@vanr/product": "workspace:*",
     "@vanr/ui": "workspace:*",
     "@xterm/xterm": "6.0.0",
     "@xyflow/react": "13.0.3",

@@ -1,5 +1,6 @@
 import {
   Button,
+  COVERAGE_KINDS,
   CoverageBar,
   DecisionRailCard,
   EffectScaleBar,
@@ -12,6 +13,7 @@ import type { Copy } from "./copy/index.ts";
 import { Section } from "./Section.tsx";
 
 const EFFECTS = ["K0", "K1", "K2", "K3"] as const;
+const COVERAGE_COUNTS = { auto: 31, blocked: 4, gap: 5 } as const;
 
 export function SectorsSection({ t }: { t: Copy }) {
   const s = t.sectorSamples;
@@ -27,16 +29,20 @@ export function SectorsSection({ t }: { t: Copy }) {
       </div>
       <div className="g-grid">
         <div className="g-stack">
-          <CoverageBar
-            counts={{ auto: 31, blocked: 4, gap: 5 }}
-            label={s.coverageLabel}
-            legend={s.coverageLegend}
-          />
+          <CoverageBar counts={COVERAGE_COUNTS} label={s.coverageLabel} legend={s.coverageLegend} />
           <CoverageBar
             counts={{ auto: 0, blocked: 0, gap: 0 }}
             label={s.coverageLabel}
             legend={s.coverageLegend}
           />
+          <dl className="g-coverage-kinds" aria-label={s.coverageKindsHeading}>
+            {COVERAGE_KINDS.map((kind) => (
+              <div key={kind}>
+                <dt>{s.coverageLegend[kind]}</dt>
+                <dd>{COVERAGE_COUNTS[kind]}</dd>
+              </div>
+            ))}
+          </dl>
         </div>
         <div className="g-stack">
           {EFFECTS.map((effect) => (

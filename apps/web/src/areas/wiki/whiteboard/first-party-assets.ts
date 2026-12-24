@@ -4,6 +4,8 @@
 // 2. Runtime FontFace guard (defense-in-depth) ensures only same-origin or data: font sources
 //    can ever be passed to `new FontFace(...)` even outside Vite.
 
+import { PRODUCT } from "@vanr/product";
+
 export const EXCALIDRAW_ASSET_URL_PREFIX = "/assets/excalidraw/";
 
 /**
@@ -146,7 +148,7 @@ export function filterFirstPartyFontSource(source: string, origin: string): stri
   return kept.join(", ");
 }
 
-const GUARDED_FONT_FACE = Symbol.for("vanr.firstPartyFontFaceGuard");
+const GUARDED_FONT_FACE = Symbol.for(`${PRODUCT.storagePrefix}firstPartyFontFaceGuard`);
 
 function currentOrigin(): string {
   const fromGlobal = typeof globalThis.location?.origin === "string" ? globalThis.location.origin : "";

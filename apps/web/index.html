@@ -24,6 +24,9 @@
           accent: ["violet", "amber", "sage"],
           depth: ["flat", "rich"],
           grain: ["off"],
+          shape: ["round", "square"],
+          motion: ["off"],
+          glass: ["off"],
         };
         for (const name in values)
           if (values[name].includes(choice[name])) document.documentElement.dataset[name] = choice[name];
