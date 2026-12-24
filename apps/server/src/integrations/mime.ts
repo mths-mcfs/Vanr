@@ -2,6 +2,7 @@
 // message and reply. HTML becomes plain text; attachments only show up by name. postal-mime decodes the parts and
 // their charsets; who sent the message and what a file is called are read here, from the raw header, because they
 // fail closed and postal-mime doesn't.
+import { randomBytes } from "node:crypto";
 import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
@@ -364,7 +365,38 @@ export function assertHeaderValue(field: string, value: string) {
 const encodeWord = (s: string) =>
   /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, "utf8").toString("base64")}?=`;
 
-/** Builds a UTF-8 text message (base64 body, 76-character lines). */
+export interface MailAttachment {
+  filename: string;
+  contentType: string;
+  content: Uint8Array | string;
+}
+
+const safeAttachmentFilename = (raw: string): string => {
+  assertHeaderValue("filename", raw);
+  const clean = raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed
+    .replace(/[\u0000-\u001f\u007f"\\]/g, "_")
+    .trim();
+  return clean || "attachment";
+};
+
+const safeAttachmentContentType = (raw: string): string => {
+  assertHeaderValue("content-type", raw);
+  const base = raw.split(";")[0]?.trim() ?? "";
+  return /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(base) ? base : "application/octet-stream";
+};
+
+const wrapBase64 = (buf: Buffer): string =>
+  buf
+    .toString("base64")
+    .replace(/.{1,76}/g, "$&\r\n")
+    .replace(/\r\n$/, "");
+
+/**
+ * Builds a UTF-8 text message (base64 body, 76-character lines), or multipart/mixed when attachments are present.
+ * Attachment names and types come from outside: CR/LF/NUL reject the message, quotes and control characters can't
+ * leave their header.
+ */
 export function buildMail(input: {
   from: string;
   to: readonly string[];
@@ -376,6 +408,7 @@ export function buildMail(input: {
   inReplyTo?: string | null;
   references?: string | null;
   autoSubmitted?: string | null;
+  attachments?: readonly MailAttachment[];
 }): string {
   assertHeaderValue("from", input.from);
   for (const a of input.to) assertHeaderValue("to", a);
@@ -385,8 +418,7 @@ export function buildMail(input: {
   if (input.inReplyTo) assertHeaderValue("in-reply-to", input.inReplyTo);
   if (input.references) assertHeaderValue("references", input.references);
   if (input.autoSubmitted) assertHeaderValue("auto-submitted", input.autoSubmitted);
-  const body = Buffer.from(input.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
-  const lines = [
+  const headers = [
     `From: ${input.from}`,
     `To: ${input.to.join(", ")}`,
     ...(input.cc?.length ? [`Cc: ${input.cc.join(", ")}`] : []),
@@ -397,10 +429,42 @@ export function buildMail(input: {
     ...(input.references ? [`References: ${input.references}`] : []),
     ...(input.autoSubmitted ? [`Auto-Submitted: ${input.autoSubmitted}`] : []),
     "MIME-Version: 1.0",
+  ];
+  if (!input.attachments?.length) {
+    const body = Buffer.from(input.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
+    return [
+      ...headers,
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      body,
+    ].join("\r\n");
+  }
+  const boundary = `vanr-${randomBytes(16).toString("hex")}`;
+  const body = Buffer.from(input.text, "utf8");
+  const parts = [
+    `--${boundary}`,
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: base64",
     "",
-    body,
+    wrapBase64(body),
   ];
-  return lines.join("\r\n");
+  for (const attachment of input.attachments) {
+    const filename = safeAttachmentFilename(attachment.filename);
+    const contentType = safeAttachmentContentType(attachment.contentType);
+    const content =
+      typeof attachment.content === "string"
+        ? Buffer.from(attachment.content, "utf8")
+        : Buffer.from(attachment.content);
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${contentType}; name="${filename}"`,
+      `Content-Disposition: attachment; filename="${filename}"`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      wrapBase64(content),
+    );
+  }
+  parts.push(`--${boundary}--`);
+  return [...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, "", ...parts].join("\r\n");
 }
