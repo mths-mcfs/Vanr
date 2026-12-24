@@ -154,11 +154,13 @@ export function resolveWorkspaceSectorUrl(config: DesktopConfig, sectorId: strin
   return resolveWorkspaceSectionUrl(config, `sectors/${encodeURIComponent(sectorId)}`);
 }
 
-/** Resolves the bundled tray icon path when present inside `resourcesDir/assets/tray.png`. */
+/** Resolves the bundled tray icon path (packaged `app/assets/tray.png`, or dev `assets/tray.png`). */
 export function resolveTrayIconPath(resourcesDir?: string | null): string | undefined {
   if (!resourcesDir) return undefined;
-  const candidate = join(resourcesDir, "assets", "tray.png");
-  return existsSync(candidate) ? candidate : undefined;
+  const packaged = join(resourcesDir, "app", "assets", "tray.png");
+  if (existsSync(packaged)) return packaged;
+  const fallback = join(resourcesDir, "assets", "tray.png");
+  return existsSync(fallback) ? fallback : undefined;
 }
 
 function sameWindowBounds(a: WindowBounds, b: WindowBounds): boolean {
@@ -410,26 +412,39 @@ export class DesktopApp {
 
   /** Updates desktop preferences, applies live side effects (hotkey, nav rules, tray), and persists them. */
   updatePreferences(patch: Partial<DesktopConfigInput>): DesktopConfig {
-    const next = this.persistConfig
-      ? writeDesktopConfig(this.configDir, { ...this.config, ...patch })
-      : parseDesktopConfig({ ...this.config, ...patch });
-
+    const candidate = parseDesktopConfig({ ...this.config, ...patch });
     const prevHotkey = this.config.quickOpenHotkey;
     const prevServer = this.config.serverUrl;
     const prevWorkspace = this.config.workspaceId;
     const prevPoll = this.config.trayPollIntervalMs;
     const prevLaunchAtLogin = this.config.launchAtLogin;
+
+    if (candidate.launchAtLogin !== prevLaunchAtLogin && this.syncAutostartFn) {
+      const syncRes = this.runSyncAutostart(candidate.launchAtLogin);
+      if (!syncRes.ok) {
+        const message = `Failed to sync autostart preference: ${syncRes.error}`;
+        this.logBuffer.push("system", message);
+        throw new Error(message);
+      }
+    }
+
+    let next: DesktopConfig;
+    try {
+      next = this.persistConfig ? writeDesktopConfig(this.configDir, candidate) : candidate;
+    } catch (err) {
+      if (candidate.launchAtLogin !== prevLaunchAtLogin && this.syncAutostartFn) {
+        const rollback = this.runSyncAutostart(prevLaunchAtLogin);
+        if (!rollback.ok) {
+          this.logBuffer.push("system", `Failed to roll back autostart preference: ${rollback.error}`);
+        }
+      }
+      throw err;
+    }
+
     this.config = next;
 
     this.notifications.setEnabled(next.notificationsEnabled);
     this.trayController?.setNotificationsEnabled(next.notificationsEnabled);
-
-    if (next.launchAtLogin !== prevLaunchAtLogin && this.syncAutostartFn) {
-      const res = this.syncAutostartFn(next.launchAtLogin);
-      if (!res.ok) {
-        this.logBuffer.push("system", `Failed to sync autostart preference: ${res.error ?? "unknown error"}`);
-      }
-    }
 
     if (this.started && next.quickOpenHotkey !== prevHotkey) {
       this.hotkeys.register(next.quickOpenHotkey, () => {
@@ -786,11 +801,29 @@ export class DesktopApp {
     });
     this.cleanups.push(runnerUnsub);
 
+    if (this.syncAutostartFn) {
+      const syncRes = this.runSyncAutostart(this.config.launchAtLogin);
+      if (!syncRes.ok) {
+        this.logBuffer.push("system", `Failed to reconcile autostart on startup: ${syncRes.error}`);
+      }
+    }
+
     this.trayController.start();
 
     // D5-5: autoStartRunner only starts if the embedded runner is ALREADY explicitly paired.
     if (this.config.autoStartRunner) {
       await this.supervisor.start();
+    }
+  }
+
+  private runSyncAutostart(enabled: boolean): { ok: true } | { ok: false; error: string } {
+    if (!this.syncAutostartFn) return { ok: true };
+    try {
+      const res = this.syncAutostartFn(enabled);
+      if (res.ok) return { ok: true };
+      return { ok: false, error: res.error?.trim() || "unknown error" };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 

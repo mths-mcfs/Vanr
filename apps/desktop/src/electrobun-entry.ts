@@ -14,6 +14,7 @@ import Electrobun, {
 import { createElectrobunRuntimeFromModule } from "./electrobun-adapter.ts";
 import { bootstrapDesktopApp } from "./index.ts";
 import { sanitizeLogLine } from "./log-buffer.ts";
+import { syncAutostart } from "./os-lifecycle.ts";
 
 const runtime = createElectrobunRuntimeFromModule({
   BrowserWindow,
@@ -29,6 +30,7 @@ const runtime = createElectrobunRuntimeFromModule({
 void bootstrapDesktopApp({
   runtime,
   registerSignals: true,
+  syncAutostart: (enabled) => syncAutostart({ enabled, execPath: process.execPath }),
   onExit: (code) => {
     if (!runtime.quit()) {
       process.exit(code);

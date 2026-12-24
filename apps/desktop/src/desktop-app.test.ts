@@ -127,6 +127,7 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
       name: "Vanr",
       identifier: "dev.vanr.desktop",
       version: "0.1.0",
+      urlSchemes: ["vanr"],
     });
     expect(electrobunConfig.build.bun.entrypoint).toBe("src/electrobun-entry.ts");
     expect(electrobunConfig.build.views.setup?.entrypoint).toBe("src/views/setup/index.ts");
@@ -137,10 +138,13 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
     expect(electrobunConfig.build.copy["assets/icon.ico"]).toBe("assets/icon.ico");
     expect(electrobunConfig.build.copy["assets/tray.svg"]).toBe("assets/tray.svg");
     expect(electrobunConfig.build.copy["assets/tray.png"]).toBe("assets/tray.png");
+    expect(electrobunConfig.build.linux.icon).toBe("assets/icon.png");
+    expect(electrobunConfig.build.win.icon).toBe("assets/icon.ico");
     expect(electrobunConfig.runtime.exitOnLastWindowClosed).toBe(false);
     expect(electrobunConfig.build.mac.codesign).toBe(false);
     expect(electrobunConfig.build.mac.notarize).toBe(false);
     expect(electrobunConfig.release.updateAuthority).toBe("none");
+    expect(electrobunConfig.release.baseUrl).toBeUndefined();
   });
 
   test("native navigationRules and external URL guards enforce strict origin boundaries", () => {
@@ -949,17 +953,25 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
     while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
   });
 
-  test("resolves tray icon path when present and falls back safely when missing", async () => {
+  test("resolves packaged app/assets/tray.png before dev assets/tray.png fallback and handles missing icon", async () => {
     const resourcesDir = mkdtempSync(join(tmpdir(), "vanr-res-"));
     dirs.push(resourcesDir);
     expect(resolveTrayIconPath(null)).toBeUndefined();
     expect(resolveTrayIconPath(resourcesDir)).toBeUndefined();
 
-    const assetsDir = join(resourcesDir, "assets");
-    mkdirSync(assetsDir, { recursive: true });
-    const trayIcon = join(assetsDir, "tray.png");
-    writeFileSync(trayIcon, "png");
-    expect(resolveTrayIconPath(resourcesDir)).toBe(trayIcon);
+    // Dev layout fallback (`Resources/assets/tray.png`).
+    const devAssetsDir = join(resourcesDir, "assets");
+    mkdirSync(devAssetsDir, { recursive: true });
+    const devTrayIcon = join(devAssetsDir, "tray.png");
+    writeFileSync(devTrayIcon, "dev-png");
+    expect(resolveTrayIconPath(resourcesDir)).toBe(devTrayIcon);
+
+    // Packaged Electrobun layout (`Resources/app/assets/tray.png`) takes precedence.
+    const packagedAssetsDir = join(resourcesDir, "app", "assets");
+    mkdirSync(packagedAssetsDir, { recursive: true });
+    const packagedTrayIcon = join(packagedAssetsDir, "tray.png");
+    writeFileSync(packagedTrayIcon, "packaged-png");
+    expect(resolveTrayIconPath(resourcesDir)).toBe(packagedTrayIcon);
 
     const configDir = mkdtempSync(join(tmpdir(), "vanr-tray-cfg-"));
     dirs.push(configDir);
@@ -973,7 +985,7 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
     });
     await app.start();
     try {
-      expect(runtime.trays[0]?.image).toBe(trayIcon);
+      expect(runtime.trays[0]?.image).toBe(packagedTrayIcon);
     } finally {
       await app.shutdown();
     }
@@ -1106,9 +1118,94 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
 
       app.updatePreferences({ launchAtLogin: true });
       app.updatePreferences({ launchAtLogin: false });
-      expect(autostartCalls).toEqual([true, false]);
+      expect(autostartCalls).toEqual([false, true, false]);
     } finally {
       await app.shutdown();
+    }
+  });
+
+  test("reconciles launchAtLogin on startup and refuses persistence when syncAutostart fails or throws", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-autostart-fail-"));
+    dirs.push(configDir);
+    writeDesktopConfig(configDir, {
+      serverUrl: "https://vanr.example.com",
+      workspaceId: "ws_main",
+      autoStartRunner: false,
+      launchAtLogin: false,
+    });
+
+    let mode: "ok" | "fail" | "throw" = "ok";
+    const calls: boolean[] = [];
+    const app = new DesktopApp({
+      runtime: createHeadlessDesktopRuntime(),
+      configDir,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+      syncAutostart(enabled) {
+        calls.push(enabled);
+        if (mode === "fail") {
+          return {
+            ok: false,
+            platform: "linux",
+            targetPath: "/tmp/vanr.desktop",
+            method: "desktop-file",
+            error: "permission denied",
+          };
+        }
+        if (mode === "throw") {
+          throw new Error("autostart boom");
+        }
+        return { ok: true, platform: "linux", targetPath: "/tmp/vanr.desktop", method: "desktop-file" };
+      },
+    });
+    await app.start();
+    try {
+      // Startup reconciliation ran with the loaded config value (false).
+      expect(calls).toEqual([false]);
+
+      // Failure result: throws and leaves both memory and disk at false.
+      mode = "fail";
+      expect(() => app.updatePreferences({ launchAtLogin: true })).toThrow(/permission denied/);
+      expect(app.currentConfig.launchAtLogin).toBe(false);
+      expect(readDesktopConfig(configDir)?.launchAtLogin).toBe(false);
+
+      // Thrown exception: throws and leaves both memory and disk at false.
+      mode = "throw";
+      expect(() => app.updatePreferences({ launchAtLogin: true })).toThrow(/autostart boom/);
+      expect(app.currentConfig.launchAtLogin).toBe(false);
+      expect(readDesktopConfig(configDir)?.launchAtLogin).toBe(false);
+
+      // Recovery works once syncAutostart succeeds.
+      mode = "ok";
+      expect(app.updatePreferences({ launchAtLogin: true }).launchAtLogin).toBe(true);
+      expect(readDesktopConfig(configDir)?.launchAtLogin).toBe(true);
+    } finally {
+      await app.shutdown();
+    }
+
+    // Startup reconciliation logs (without crashing) if syncAutostart fails for saved true config.
+    const app2 = new DesktopApp({
+      runtime: createHeadlessDesktopRuntime(),
+      configDir,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+      syncAutostart(enabled) {
+        calls.push(enabled);
+        return {
+          ok: false,
+          platform: "linux",
+          targetPath: "/tmp/vanr.desktop",
+          method: "desktop-file",
+          error: "read-only fs",
+        };
+      },
+    });
+    await app2.start();
+    try {
+      expect(calls.at(-1)).toBe(true);
+      expect(app2.logs().some((entry) => entry.message.includes("read-only fs"))).toBe(true);
+    } finally {
+      await app2.shutdown();
     }
   });
 });

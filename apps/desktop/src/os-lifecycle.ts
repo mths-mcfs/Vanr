@@ -14,7 +14,6 @@ import {
   openSync,
   readSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -368,11 +367,17 @@ export interface ResolveAutostartPathOptions {
   readonly env?: Record<string, string | undefined>;
 }
 
+export interface AutostartStat {
+  isSymbolicLink(): boolean;
+  isDirectory(): boolean;
+}
+
 export interface AutostartFs {
   mkdirSync(path: string, options: { recursive: true }): void;
   writeFileSync(path: string, content: string, options: { encoding: "utf8"; mode: number }): void;
   unlinkSync(path: string): void;
   existsSync(path: string): boolean;
+  lstatSync(path: string): AutostartStat;
 }
 
 export type AutostartExec = (command: string, args: readonly string[]) => { ok: boolean; error?: string };
@@ -410,8 +415,9 @@ function assertSafeValue(value: string, label: string): string {
 
 function escapeDesktopExecArg(arg: string): string {
   const safe = assertSafeValue(arg, "autostart arg");
-  const escaped = safe.replace(/([\\"`$])/g, "\\$1");
-  return /[\s\\"`$<>~|&;()*?#!]/.test(safe) ? `"${escaped}"` : escaped;
+  const fieldEscaped = safe.replaceAll("%", "%%");
+  const escaped = fieldEscaped.replace(/([\\"`$])/g, "\\$1");
+  return /[\s\\"`$'<>~|&;()*?#!]/.test(safe) ? `"${escaped}"` : escaped;
 }
 
 function escapeXml(value: string): string {
@@ -512,10 +518,33 @@ export function buildWindowsRegistryArgs(
 
 const defaultAutostartFs: AutostartFs = {
   mkdirSync: (path, options) => mkdirSync(path, options),
-  writeFileSync: (path, content, options) => writeFileSync(path, content, options),
+  writeFileSync: (path, content, options) => {
+    const flags =
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(path, flags, options.mode);
+    try {
+      const payload = Buffer.from(content, options.encoding);
+      let offset = 0;
+      while (offset < payload.byteLength) {
+        offset += writeSync(fd, payload, offset, payload.byteLength - offset);
+      }
+    } finally {
+      safeCloseFd(fd);
+    }
+  },
   unlinkSync: (path) => unlinkSync(path),
   existsSync: (path) => existsSync(path),
+  lstatSync: (path) => lstatSync(path),
 };
+
+function tryLstatAutostart(fs: AutostartFs, path: string): AutostartStat | null {
+  try {
+    return fs.lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  }
+}
 
 /** Enables or disables OS login autostart using injectable FS/exec adapters for deterministic tests. */
 export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResult {
@@ -538,24 +567,65 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
         error: "Windows registry autostart requires an exec adapter",
       };
     }
-    const res = exec("reg", buildWindowsRegistryArgs(options));
-    return {
-      ok: res.ok,
-      platform,
-      targetPath: WINDOWS_RUN_KEY,
-      method: "registry",
-      ...(res.error ? { error: res.error } : {}),
-    };
+    try {
+      const res = exec("reg", buildWindowsRegistryArgs(options));
+      return {
+        ok: res.ok,
+        platform,
+        targetPath: WINDOWS_RUN_KEY,
+        method: "registry",
+        ...(res.error ? { error: res.error } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        platform,
+        targetPath: WINDOWS_RUN_KEY,
+        method: "registry",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   const method =
     platform === "darwin" ? "launch-agent" : platform === "win32" ? "startup-cmd" : "desktop-file";
 
   try {
+    const parentDir = dirname(targetPath);
     if (!options.enabled) {
-      if (fs.existsSync(targetPath)) {
-        fs.unlinkSync(targetPath);
+      const parentStat = tryLstatAutostart(fs, parentDir);
+      if (!parentStat) return { ok: true, platform, targetPath, method };
+      if (parentStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Refusing symlinked autostart directory: ${parentDir}`,
+        };
       }
+      if (!parentStat.isDirectory()) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Autostart parent path is not a directory: ${parentDir}`,
+        };
+      }
+      const existing = tryLstatAutostart(fs, targetPath);
+      if (!existing) return { ok: true, platform, targetPath, method };
+      if (existing.isDirectory()) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Refusing to remove directory at autostart path: ${targetPath}`,
+        };
+      }
+      // Safe for both regular files and symlinks (including broken/dangling symlinks).
+      fs.unlinkSync(targetPath);
       return { ok: true, platform, targetPath, method };
     }
     const content =
@@ -564,7 +634,58 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
         : platform === "win32"
           ? generateWindowsStartupCmd(options)
           : generateLinuxAutostartDesktop(options);
-    fs.mkdirSync(dirname(targetPath), { recursive: true });
+    const parentStat = tryLstatAutostart(fs, parentDir);
+    if (parentStat) {
+      if (parentStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Refusing symlinked autostart directory: ${parentDir}`,
+        };
+      }
+      if (!parentStat.isDirectory()) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Autostart parent path is not a directory: ${parentDir}`,
+        };
+      }
+    } else {
+      fs.mkdirSync(parentDir, { recursive: true });
+      const createdParent = tryLstatAutostart(fs, parentDir);
+      if (createdParent && (createdParent.isSymbolicLink() || !createdParent.isDirectory())) {
+        return {
+          ok: false,
+          platform,
+          targetPath,
+          method,
+          error: `Refusing invalid autostart directory: ${parentDir}`,
+        };
+      }
+    }
+    const existing = tryLstatAutostart(fs, targetPath);
+    if (existing?.isSymbolicLink()) {
+      return {
+        ok: false,
+        platform,
+        targetPath,
+        method,
+        error: `Refusing symlinked autostart entry: ${targetPath}`,
+      };
+    }
+    if (existing?.isDirectory()) {
+      return {
+        ok: false,
+        platform,
+        targetPath,
+        method,
+        error: `Refusing directory at autostart entry: ${targetPath}`,
+      };
+    }
     fs.writeFileSync(targetPath, content, { encoding: "utf8", mode: 0o644 });
     return { ok: true, platform, targetPath, method };
   } catch (err) {

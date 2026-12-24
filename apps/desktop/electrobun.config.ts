@@ -3,11 +3,14 @@
 // embedded vanr-runner.mjs resource, disables unawaited exitOnLastWindowClosed, and reads release
 // signing/update settings strictly from environment variables (safe local-dev defaults: off/none).
 
+export type ElectrobunUpdateAuthority = "direct" | "external" | "none";
+
 export interface ElectrobunDesktopConfig {
   readonly app: {
     readonly name: string;
     readonly identifier: string;
     readonly version: string;
+    readonly urlSchemes: readonly string[];
   };
   readonly build: {
     readonly bun: {
@@ -22,22 +25,25 @@ export interface ElectrobunDesktopConfig {
     };
     readonly linux: {
       readonly bundleCEF: boolean;
+      readonly icon: string;
     };
     readonly win: {
       readonly bundleCEF: boolean;
+      readonly icon: string;
     };
   };
   readonly runtime: {
     readonly exitOnLastWindowClosed: boolean;
   };
   readonly release: {
-    readonly updateAuthority: "none" | (string & {});
+    readonly updateAuthority: ElectrobunUpdateAuthority;
+    readonly baseUrl?: string;
   };
 }
 
-function resolveUpdateAuthority(rawUrl: string | undefined): "none" | (string & {}) {
+function resolveUpdateBaseUrl(rawUrl: string | undefined): string | undefined {
   const trimmed = rawUrl?.trim();
-  if (!trimmed) return "none";
+  if (!trimmed) return undefined;
 
   for (let i = 0; i < trimmed.length; i++) {
     const code = trimmed.charCodeAt(i);
@@ -77,14 +83,35 @@ function resolveUpdateAuthority(rawUrl: string | undefined): "none" | (string & 
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
 }
 
+function resolveUpdateAuthority(
+  rawAuthority: string | undefined,
+  baseUrl: string | undefined,
+): ElectrobunUpdateAuthority {
+  const trimmed = rawAuthority?.trim();
+  if (!trimmed) return baseUrl ? "direct" : "none";
+  if (trimmed === "direct" || trimmed === "external" || trimmed === "none") {
+    return trimmed;
+  }
+  throw new Error('VANR_DESKTOP_UPDATE_AUTHORITY must be "direct", "external", or "none"');
+}
+
 export function resolveElectrobunConfig(
   env: Record<string, string | undefined> = process.env,
 ): ElectrobunDesktopConfig {
+  const codesign = env.VANR_DESKTOP_CODESIGN === "1";
+  const notarize = env.VANR_DESKTOP_NOTARIZE === "1";
+  if (notarize && !codesign) {
+    throw new Error("VANR_DESKTOP_NOTARIZE=1 requires VANR_DESKTOP_CODESIGN=1");
+  }
+  const baseUrl = resolveUpdateBaseUrl(env.VANR_DESKTOP_UPDATE_URL);
+  const updateAuthority = resolveUpdateAuthority(env.VANR_DESKTOP_UPDATE_AUTHORITY, baseUrl);
+
   return {
     app: {
       name: "Vanr",
       identifier: "dev.vanr.desktop",
       version: "0.1.0",
+      urlSchemes: ["vanr"],
     },
     build: {
       bun: {
@@ -106,21 +133,24 @@ export function resolveElectrobunConfig(
       },
       mac: {
         bundleCEF: false,
-        codesign: env.VANR_DESKTOP_CODESIGN === "1",
-        notarize: env.VANR_DESKTOP_NOTARIZE === "1",
+        codesign,
+        notarize,
       },
       linux: {
         bundleCEF: false,
+        icon: "assets/icon.png",
       },
       win: {
         bundleCEF: false,
+        icon: "assets/icon.ico",
       },
     },
     runtime: {
       exitOnLastWindowClosed: false,
     },
     release: {
-      updateAuthority: resolveUpdateAuthority(env.VANR_DESKTOP_UPDATE_URL),
+      updateAuthority,
+      ...(baseUrl ? { baseUrl } : {}),
     },
   };
 }

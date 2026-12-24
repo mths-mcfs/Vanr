@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveElectrobunConfig } from "../electrobun.config.ts";
@@ -119,6 +129,9 @@ describe("OS autostart generators and sync", () => {
   function createMemoryFs() {
     const files = new Map<string, string>();
     const dirs = new Set<string>();
+    const symlinks = new Set<string>();
+    const enoent = (path: string) =>
+      Object.assign(new Error(`ENOENT: no such file or directory, lstat '${path}'`), { code: "ENOENT" });
     const fs: AutostartFs = {
       mkdirSync(path) {
         dirs.add(path);
@@ -128,12 +141,25 @@ describe("OS autostart generators and sync", () => {
       },
       unlinkSync(path) {
         files.delete(path);
+        symlinks.delete(path);
       },
       existsSync(path) {
         return files.has(path);
       },
+      lstatSync(path) {
+        if (symlinks.has(path)) {
+          return { isSymbolicLink: () => true, isDirectory: () => false };
+        }
+        if (dirs.has(path)) {
+          return { isSymbolicLink: () => false, isDirectory: () => true };
+        }
+        if (files.has(path)) {
+          return { isSymbolicLink: () => false, isDirectory: () => false };
+        }
+        throw enoent(path);
+      },
     };
-    return { fs, files, dirs };
+    return { fs, files, dirs, symlinks };
   }
 
   test("resolves OS-specific autostart paths", () => {
@@ -174,6 +200,12 @@ describe("OS autostart generators and sync", () => {
     expect(linux).toContain("[Desktop Entry]");
     expect(linux).toContain('Exec="/opt/Vanr App/vanr" --hidden');
     expect(linux).toContain("X-GNOME-Autostart-enabled=true");
+
+    const linuxPercent = generateLinuxAutostartDesktop({ execPath: "/opt/Vanr%1/vanr", args: ["--flag=%u"] });
+    expect(linuxPercent).toContain("Exec=/opt/Vanr%%1/vanr --flag=%%u");
+
+    const linuxQuote = generateLinuxAutostartDesktop({ execPath: "/opt/Vanr's/vanr", args: ["--label=a'b"] });
+    expect(linuxQuote).toContain('Exec="/opt/Vanr\'s/vanr" "--label=a\'b"');
 
     const mac = generateMacosLaunchAgentPlist({
       execPath: "/Applications/Vanr & Co/Vanr",
@@ -256,6 +288,127 @@ describe("OS autostart generators and sync", () => {
     });
     expect(bad.ok).toBe(false);
   });
+
+  test("rejects symlinks on enable, removes active and broken symlinks on disable, and catches Windows reg throws", () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "vanr-autostart-sym-"));
+    try {
+      const autostartDir = join(tmpRoot, ".config", "autostart");
+      const targetPath = join(autostartDir, "vanr.desktop");
+      const decoyPath = join(tmpRoot, "decoy.txt");
+      writeFileSync(decoyPath, "keep-me");
+
+      // Active symlink: enable fails closed without overwriting target; disable removes link only.
+      const memActive = createMemoryFs();
+      memActive.dirs.add(autostartDir);
+      memActive.symlinks.add(targetPath);
+      memActive.files.set(targetPath, "decoy");
+      const enableActive = syncAutostart({
+        enabled: true,
+        platform: "linux",
+        homeDir: tmpRoot,
+        env: {},
+        execPath: "/usr/bin/vanr",
+        fs: memActive.fs,
+      });
+      expect(enableActive.ok).toBe(false);
+      expect(enableActive.error).toContain("symlink");
+      expect(memActive.files.get(targetPath)).toBe("decoy");
+
+      const disableActive = syncAutostart({
+        enabled: false,
+        platform: "linux",
+        homeDir: tmpRoot,
+        env: {},
+        execPath: "/usr/bin/vanr",
+        fs: memActive.fs,
+      });
+      expect(disableActive.ok).toBe(true);
+      expect(memActive.symlinks.has(targetPath)).toBe(false);
+
+      // Real broken symlink: existsSync returns false, lstat detects and removes it safely.
+      mkdirSync(autostartDir, { recursive: true });
+      symlinkSync(join(tmpRoot, "does-not-exist"), targetPath);
+      expect(existsSync(targetPath)).toBe(false);
+
+      const enableBroken = syncAutostart({
+        enabled: true,
+        platform: "linux",
+        homeDir: tmpRoot,
+        env: {},
+        execPath: "/usr/bin/vanr",
+      });
+      expect(enableBroken.ok).toBe(false);
+      expect(enableBroken.error).toContain("symlink");
+
+      const disableBroken = syncAutostart({
+        enabled: false,
+        platform: "linux",
+        homeDir: tmpRoot,
+        env: {},
+        execPath: "/usr/bin/vanr",
+      });
+      expect(disableBroken.ok).toBe(true);
+      expect(() => lstatSync(targetPath)).toThrow();
+
+      // Real active symlink: target decoy file remains untouched after disable.
+      symlinkSync(decoyPath, targetPath);
+      expect(
+        syncAutostart({
+          enabled: false,
+          platform: "linux",
+          homeDir: tmpRoot,
+          env: {},
+          execPath: "/usr/bin/vanr",
+        }).ok,
+      ).toBe(true);
+      expect(() => lstatSync(targetPath)).toThrow();
+      expect(readFileSync(decoyPath, "utf8")).toBe("keep-me");
+
+      // Symlinked parent directory fails closed on both enable and disable.
+      const realDir = join(tmpRoot, "real-autostart");
+      const symParentHome = join(tmpRoot, "sym-home");
+      mkdirSync(realDir, { recursive: true });
+      mkdirSync(join(symParentHome, ".config"), { recursive: true });
+      symlinkSync(realDir, join(symParentHome, ".config", "autostart"));
+      expect(
+        syncAutostart({
+          enabled: true,
+          platform: "linux",
+          homeDir: symParentHome,
+          env: {},
+          execPath: "/usr/bin/vanr",
+        }),
+      ).toMatchObject({ ok: false });
+      expect(
+        syncAutostart({
+          enabled: false,
+          platform: "linux",
+          homeDir: symParentHome,
+          env: {},
+          execPath: "/usr/bin/vanr",
+        }),
+      ).toMatchObject({ ok: false });
+
+      // Windows registry exec throwing is converted to { ok: false, error }.
+      const threw = syncAutostart({
+        enabled: true,
+        platform: "win32",
+        windowsStrategy: "registry",
+        execPath: "C:\\Vanr\\vanr.exe",
+        exec() {
+          throw new Error("reg.exe spawn failed");
+        },
+      });
+      expect(threw).toMatchObject({
+        ok: false,
+        platform: "win32",
+        method: "registry",
+        error: "reg.exe spawn failed",
+      });
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("parseDeepLinkUrl fail-closed validation", () => {
@@ -332,17 +485,22 @@ describe("parseDeepLinkUrl fail-closed validation", () => {
 });
 
 describe("resolveElectrobunConfig environment overrides", () => {
-  test("defaults to unsigned local-dev config with updateAuthority none", () => {
+  test("defaults to unsigned local-dev config with updateAuthority none and no baseUrl", () => {
     const cfg = resolveElectrobunConfig({});
+    expect(cfg.app.urlSchemes).toEqual(["vanr"]);
     expect(cfg.build.mac.codesign).toBe(false);
     expect(cfg.build.mac.notarize).toBe(false);
+    expect(cfg.build.linux.icon).toBe("assets/icon.png");
+    expect(cfg.build.win.icon).toBe("assets/icon.ico");
     expect(cfg.release.updateAuthority).toBe("none");
+    expect(cfg.release.baseUrl).toBeUndefined();
+    expect("baseUrl" in cfg.release).toBe(false);
     expect(cfg.build.copy["assets/icon.png"]).toBe("assets/icon.png");
     expect(cfg.build.copy["assets/tray.png"]).toBe("assets/tray.png");
     expect(cfg.build.copy["assets/icon.ico"]).toBe("assets/icon.ico");
   });
 
-  test("enables codesign, notarize, and HTTPS updateAuthority only via valid env vars", () => {
+  test("enables codesign, notarize, baseUrl, and updateAuthority only via valid env vars", () => {
     const cfg = resolveElectrobunConfig({
       VANR_DESKTOP_CODESIGN: "1",
       VANR_DESKTOP_NOTARIZE: "1",
@@ -350,7 +508,25 @@ describe("resolveElectrobunConfig environment overrides", () => {
     });
     expect(cfg.build.mac.codesign).toBe(true);
     expect(cfg.build.mac.notarize).toBe(true);
-    expect(cfg.release.updateAuthority).toBe("https://updates.vanr.dev/desktop");
+    expect(cfg.release.updateAuthority).toBe("direct");
+    expect(cfg.release.baseUrl).toBe("https://updates.vanr.dev/desktop");
+
+    // Explicit updateAuthority override works for external/none/direct.
+    const external = resolveElectrobunConfig({
+      VANR_DESKTOP_UPDATE_AUTHORITY: "external",
+    });
+    expect(external.release.updateAuthority).toBe("external");
+    expect(external.release.baseUrl).toBeUndefined();
+
+    expect(() =>
+      resolveElectrobunConfig({ VANR_DESKTOP_UPDATE_AUTHORITY: "https://updates.vanr.dev" }),
+    ).toThrow(/VANR_DESKTOP_UPDATE_AUTHORITY/);
+
+    // Notarize without codesign fails closed.
+    expect(() => resolveElectrobunConfig({ VANR_DESKTOP_NOTARIZE: "1" })).toThrow(/VANR_DESKTOP_CODESIGN=1/);
+    expect(() => resolveElectrobunConfig({ VANR_DESKTOP_CODESIGN: "0", VANR_DESKTOP_NOTARIZE: "1" })).toThrow(
+      /VANR_DESKTOP_CODESIGN=1/,
+    );
 
     // Non-"1" values keep signing disabled.
     const disabled = resolveElectrobunConfig({
