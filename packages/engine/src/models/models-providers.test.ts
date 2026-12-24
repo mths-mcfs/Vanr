@@ -533,4 +533,104 @@ describe("customProvider wire behavior", () => {
     });
     expect([line?.costUsd, line?.priceVersion]).toEqual([0, "demo@custom"]);
   });
+
+  test("honors vision, reasoning, and utility flags on CustomModelSpec", async () => {
+    const provider = customProvider({
+      baseUrl: `${api.url.origin}/v1`,
+      models: [
+        { id: "chat-text" },
+        { id: "fast-util", utility: true },
+        { id: "vision-think", vision: true, reasoning: true },
+      ],
+    });
+    expect(provider.utilityModel?.("claude-haiku-5-5")).toBe("fast-util");
+
+    const imageReq = (model: string, maxTokens: number): ModelRequest =>
+      request(model, {
+        maxTokens,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Describe this" },
+              { type: "image", mediaType: "image/png", data: "aW1hZ2U=" },
+            ],
+          },
+        ],
+      });
+
+    answers = [
+      () => sse(completionsText("no image")),
+      () => sse(completionsText("saw image")),
+      () => sse(completionsText("thought deeply")),
+    ];
+    for await (const _ of provider.stream(imageReq("chat-text", 900))) {
+      // drain
+    }
+    for await (const _ of provider.stream(imageReq("vision-think", 900))) {
+      // drain
+    }
+    for await (const _ of provider.stream(imageReq("vision-think", 2048))) {
+      // drain
+    }
+
+    expect(JSON.stringify(sent[0]?.body.messages)).not.toContain("image_url");
+    expect(sent[0]?.body.reasoning_effort).toBeUndefined();
+
+    expect(JSON.stringify(sent[1]?.body.messages)).toContain("data:image/png;base64,aW1hZ2U=");
+    expect(sent[1]?.body.reasoning_effort).toBe("low");
+
+    expect(sent[2]?.body.reasoning_effort).toBe("medium");
+  });
+
+  test("piProvider respects reasoning effort for short vs full calls and explicit override, and trims oversized tools to contextWindow", async () => {
+    answers = [
+      () => sse(responsesText("short")),
+      () => sse(responsesText("full")),
+      () => sse(responsesText("explicit-high")),
+      () => sse(responsesText("explicit-off")),
+      () => sse(completionsText("trimmed")),
+    ];
+    await run("openai", request("gpt-6.2-sol", { maxTokens: 900 }));
+    await run("openai", request("gpt-6.2-sol", { maxTokens: 4096 }));
+    for await (const _ of piProvider("openai", "sk-openai-workspace", {
+      baseUrl: api.url.origin,
+      reasoning: "high",
+    }).stream(request("gpt-6.2-sol", { maxTokens: 4096 }))) {
+      // drain
+    }
+    for await (const _ of piProvider("openai", "sk-openai-workspace", {
+      baseUrl: api.url.origin,
+      reasoning: "off",
+    }).stream(request("gpt-6-luna", { maxTokens: 4096 }))) {
+      // drain
+    }
+    const configEffortOf = (idx: number) =>
+      sent[idx]?.body.input?.find((item: { type?: string }) => item.type === "configuration_update")
+        ?.reasoning?.effort;
+    expect(configEffortOf(0)).toBe("low");
+    expect(configEffortOf(1)).toBe("medium");
+    expect(configEffortOf(2)).toBe("high");
+    expect(sent[3]?.body.reasoning).toMatchObject({ effort: "none" });
+
+    // mercury-2 has a 128,000-token window; pack oversized tools so tool-budget fitting drops trailing tools.
+    const hugeDescription = "word ".repeat(50_000);
+    const smallTool = {
+      name: "small",
+      description: "Fits.",
+      inputSchema: { type: "object", properties: {} },
+    };
+    const hugeTools = [
+      smallTool,
+      { name: "huge_1", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+      { name: "huge_2", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+      { name: "huge_3", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+    ];
+    await run("inception", request("mercury-2", { tools: hugeTools, maxTokens: 4096 }));
+    const sentNames = (sent[4]?.body.tools ?? []).map(
+      (t: { function?: { name?: string } }) => t.function?.name,
+    );
+    expect(sentNames).toContain("small");
+    expect(sentNames.length).toBeLessThan(hugeTools.length);
+  });
 });

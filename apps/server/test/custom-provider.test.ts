@@ -867,4 +867,71 @@ describe("custom OpenAI-compatible provider", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "persists vision, reasoning, and utility flags, rejects non-boolean flags, and routes utility calls to the utility-flagged model",
+    async () => {
+      const { client, workspaceId, general } = await setupWorkspace(selfhostServer, "Capabilities");
+      const baseUrl = `${ollamaApi.url.origin}/v1`;
+
+      const cred = await client.createCredential({
+        workspaceId,
+        body: {
+          label: "Multi-Cap Local",
+          provider: "custom",
+          baseUrl,
+          customModels: [
+            { id: "main-chat", label: "Main Chat", vision: true, reasoning: true },
+            { id: "fast-util", label: "Fast Utility", utility: true },
+          ],
+        },
+      });
+      expect(cred.customModels).toEqual([
+        { id: "main-chat", label: "Main Chat", vision: true, reasoning: true },
+        { id: "fast-util", label: "Fast Utility", utility: true },
+      ]);
+
+      await client.updateSettings({ workspaceId, body: { primaryCredentialId: cred.id } });
+      await client.createChannelMessage({
+        workspaceId,
+        channelId: general,
+        body: { body: "Check custom utility routing", clientId: crypto.randomUUID() },
+      });
+      sent.length = 0;
+      responders = [() => sse(completionsText("- Used fast utility [1]", 200, 20))];
+      const recap = await client.recapChannel({ workspaceId, channelId: general, body: {} });
+      expect(recap.points).toEqual([{ text: "Used fast utility", sources: [1] }]);
+      expect(sent[0]?.body.model).toBe("fast-util");
+
+      const rotated = await client.rotateCredential({
+        workspaceId,
+        credentialId: cred.id,
+        body: {
+          customModels: [
+            { id: "main-chat", vision: false, reasoning: true },
+            { id: "fast-util", utility: false },
+          ],
+        },
+      });
+      expect(rotated.customModels).toEqual([
+        { id: "main-chat", vision: false, reasoning: true },
+        { id: "fast-util", utility: false },
+      ]);
+
+      const invalidErr = await expectApiError(
+        client.createCredential({
+          workspaceId,
+          body: {
+            label: "Bad Flags",
+            provider: "custom",
+            baseUrl,
+            // biome-ignore lint/suspicious/noExplicitAny: verifying runtime Zod rejection of non-boolean flag
+            customModels: [{ id: "bad", vision: "yes" as any }],
+          },
+        }),
+      );
+      expect(invalidErr.status).toBe(400);
+    },
+    SERVER_TEST_MS,
+  );
 });

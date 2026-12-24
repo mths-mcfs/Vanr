@@ -183,6 +183,9 @@ export interface CustomModelSpec {
   inputPricePerMillion?: number;
   label?: string;
   outputPricePerMillion?: number;
+  reasoning?: boolean;
+  utility?: boolean;
+  vision?: boolean;
 }
 
 export interface Model {

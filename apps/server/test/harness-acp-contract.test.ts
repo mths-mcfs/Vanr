@@ -26,7 +26,15 @@ import { defaultPolicyContext, sandboxOff } from "@vanr/runner/sandbox";
 import { eq } from "drizzle-orm";
 import { executorsOf } from "../src/assignments/core";
 import { createAssignment, runAgentJob } from "../src/assignments/engine";
-import { EXECUTOR_SPECS, executorProblem, harnessView, runHarnessFor } from "../src/runners/plans";
+import {
+  EXECUTOR_MODELS,
+  EXECUTOR_SPECS,
+  executorModelOk,
+  executorProblem,
+  HARNESS_MODEL_ID_RE,
+  harnessView,
+  runHarnessFor,
+} from "../src/runners/plans";
 import { remoteProvider } from "../src/runtime/remote-harness";
 import { ToolInputError } from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
@@ -654,6 +662,24 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         expect(toAcp.status).toBe(200);
         expect(toAcp.body.harness).toBe("acp");
 
+        // PUT /runtime accepts a valid custom model ID and rejects flag injection on ACP harnesses.
+        const customModelOk = await api(
+          ana.browser,
+          "PUT",
+          `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`,
+          { harness: "acp", model: "anthropic/claude-sonnet-4-5" },
+        );
+        expect(customModelOk.status).toBe(200);
+        expect(customModelOk.body.resolvedModel).toBe("anthropic/claude-sonnet-4-5");
+
+        const injectedModel = await api(
+          ana.browser,
+          "PUT",
+          `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`,
+          { harness: "acp", model: "--evil" },
+        );
+        expect(injectedModel.status).toBe(400);
+
         // Principal Agent (isPrimary: true) stays locked to model even when its row has an ACP harness!
         const [savedPrincipal] = await server.deps.db
           .select()
@@ -896,4 +922,51 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
     },
     SERVER_TEST_MS,
   );
+
+  test("codex and ACP executors expose curated models and validate custom model IDs fail-closed", () => {
+    const nonClaude = HARNESS_EXECUTORS.filter((exec) => exec !== "claude_code");
+    expect(nonClaude).toEqual([
+      "codex",
+      "antigravity",
+      "acp",
+      "opencode",
+      "cursor",
+      "cline",
+      "copilot",
+      "hermes",
+    ]);
+    for (const exec of nonClaude) {
+      const models = EXECUTOR_MODELS[exec];
+      expect(models[0]).toEqual({ value: "", label: "Default", recommended: true });
+      expect(models.length).toBeGreaterThan(1);
+      expect(executorModelOk(exec, "")).toBe(true);
+      expect(executorModelOk(exec, models[1]?.value ?? "")).toBe(true);
+      for (const validCustom of [
+        "gpt-5.3-codex",
+        "gemini-2.5-pro",
+        "anthropic/claude-sonnet-4-5",
+        "llama3.2:8b",
+      ]) {
+        expect(HARNESS_MODEL_ID_RE.test(validCustom)).toBe(true);
+        expect(executorModelOk(exec, validCustom)).toBe(true);
+      }
+      for (const rejected of [
+        "--evil",
+        "-m",
+        "gpt-5; id",
+        "gpt-5\n--evil",
+        "gpt-5 $(id)",
+        "gpt-5`id`",
+        " gpt-5",
+        "gpt-5 ",
+        "gpt-5\0",
+        "a".repeat(121),
+      ]) {
+        expect(executorModelOk(exec, rejected)).toBe(false);
+      }
+    }
+    expect(executorModelOk("claude_code", "custom-model")).toBe(false);
+    expect(executorModelOk("claude_code", "--evil")).toBe(false);
+    expect(executorModelOk("claude_code", "opus")).toBe(true);
+  });
 });

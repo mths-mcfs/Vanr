@@ -29,6 +29,7 @@ import type { CredentialProvider, CustomModelSpec } from "@vanr/contract";
 import { z } from "zod";
 import { DEFAULT_CONTEXT_WINDOW, findModel } from "./catalog";
 import { customPriceBook, PRICES } from "./prices";
+import { estimateTokens } from "./tool-tokens";
 import {
   type ModelContent,
   ModelError,
@@ -39,10 +40,12 @@ import {
   type ModelRequest,
   type SearchResultBlock,
   type StopReason,
+  type ToolSpec,
   type Usage,
 } from "./types";
 
 export type PiProviderKind = Exclude<CredentialProvider, "anthropic" | "custom">;
+export type PiReasoningLevel = "off" | "minimal" | "low" | "medium" | "high";
 
 /** Local non-secret sentinel passed to pi-ai when a custom provider has no API key (e.g. Ollama). */
 export const CUSTOM_NO_KEY_SENTINEL = "vanr-custom-no-key";
@@ -52,6 +55,7 @@ export interface CustomProviderOptions {
   apiKey?: string;
   models: readonly CustomModelSpec[];
   fetch?: typeof fetch;
+  reasoning?: PiReasoningLevel;
 }
 
 const INCEPTION_BASE_URL = "https://api.inceptionlabs.ai/v1";
@@ -110,6 +114,72 @@ const APIS: Record<PiProviderKind, { api: ProviderStreams; models: Readonly<Reco
 const RETRIES = 2;
 /** The Responses API refuses a smaller `max_output_tokens`. */
 const OPENAI_MIN_OUTPUT = 16;
+/** Short calls (triage, reviewer, compact checks) leave little of `maxTokens` for thinking. */
+const SHORT_CALL_MAX_TOKENS = 1024;
+
+function reasoningFor(
+  model: Pick<Model<Api>, "reasoning">,
+  maxTokens: number,
+  requested?: PiReasoningLevel,
+): Exclude<PiReasoningLevel, "off"> | undefined {
+  if (!model.reasoning || requested === "off") return undefined;
+  if (requested !== undefined) return requested;
+  return maxTokens <= SHORT_CALL_MAX_TOKENS ? "low" : "medium";
+}
+
+const openAiTool = (spec: ToolSpec) => ({
+  type: "function",
+  function: { name: spec.name, description: spec.description, parameters: spec.inputSchema },
+});
+
+function extractPromptText(req: ModelRequest): string {
+  const parts: string[] = [req.system];
+  for (const m of req.messages) {
+    for (const c of m.content) {
+      if (c.type === "text") parts.push(c.text);
+      else if (c.type === "tool_result") {
+        parts.push(c.content);
+        for (const r of c.searchResults ?? []) parts.push(r.title, r.source, ...r.texts);
+      } else if (c.type === "search_result") {
+        parts.push(c.title, c.source, ...c.texts);
+      } else if (c.type === "tool_use") {
+        parts.push(c.name, JSON.stringify(c.input));
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+async function fitToolsToBudget(
+  tools: readonly ToolSpec[],
+  req: ModelRequest,
+  contextWindow: number,
+  maxOutputTokens: number,
+): Promise<ToolSpec[]> {
+  if (!tools.length) return [];
+  const safety = Math.max(16, Math.ceil(contextWindow * 0.02));
+  const inputBudget = Math.max(0, contextWindow - maxOutputTokens - safety);
+  const promptText = extractPromptText(req);
+  const toolsJson = JSON.stringify(tools.map(openAiTool));
+  // Avoid loading the ~100 MB tokenizer when raw text + tools already sit below the token ceiling.
+  if (promptText.length + toolsJson.length <= inputBudget) return [...tools];
+  const toolBudget = Math.max(0, inputBudget - (await estimateTokens(promptText)));
+  if (toolBudget <= 0) return [];
+  if ((await estimateTokens(toolsJson)) <= toolBudget) return [...tools];
+  const kept: ToolSpec[] = [];
+  let used = 2;
+  for (const spec of tools) {
+    const cost = (await estimateTokens(JSON.stringify(openAiTool(spec)))) + 1;
+    if (used + cost <= toolBudget) {
+      kept.push(spec);
+      used += cost;
+    }
+  }
+  while (kept.length && (await estimateTokens(JSON.stringify(kept.map(openAiTool)))) > toolBudget) {
+    kept.pop();
+  }
+  return kept;
+}
 
 /** The assistant's message as it goes back in the next turns, and its tool ids by the ones the runtime got. */
 class PiTurn {
@@ -258,7 +328,7 @@ function errorCode(status: number | null): ModelErrorCode {
 export function piProvider(
   kind: PiProviderKind,
   apiKey: string,
-  opts: { baseUrl?: string } = {},
+  opts: { baseUrl?: string; reasoning?: PiReasoningLevel } = {},
 ): ModelProvider {
   const key = apiKey.trim();
   // Without a key of its own, pi-ai and the SDKs under it would look for one in the server's environment.
@@ -285,7 +355,13 @@ export function piProvider(
           : {}),
       };
       // A builtin is a tool of Anthropic's API.
-      const common = req.tools.filter((t) => !t.builtin);
+      const common = await fitToolsToBudget(
+        req.tools.filter((t) => !t.builtin),
+        req,
+        model.contextWindow,
+        Math.min(req.maxTokens, model.maxTokens),
+      );
+      const reasoning = reasoningFor(model, req.maxTokens, opts.reasoning);
       let status: number | null = null;
       // The SDKs add what they find in the server's environment (OPENAI_ORG_ID, OPENAI_CUSTOM_HEADERS): the request
       // goes out with the workspace's key and nothing else.
@@ -315,8 +391,7 @@ export function piProvider(
           signal: req.signal,
           maxTokens: req.maxTokens,
           maxRetries: req.retries ?? RETRIES,
-          // The reasoning comes out of `maxTokens`, and the product's short calls leave little of it.
-          reasoning: "low",
+          ...(reasoning !== undefined ? { reasoning } : {}),
           cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
           ...(kind === "openai"
             ? {
@@ -353,7 +428,7 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
   const transport = opts.fetch ?? fetch;
   const api = openAICompletionsApi();
   const priceBook = customPriceBook(opts.models);
-  const firstModelId = opts.models[0]?.id ?? "";
+  const utilityModelId = opts.models.find((m) => m.utility)?.id ?? opts.models[0]?.id ?? "";
   const windows = new Map<string, number>();
   const piModels = new Map<string, Model<"openai-completions">>();
   for (const spec of opts.models) {
@@ -367,8 +442,8 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
       api: "openai-completions",
       provider: "custom",
       baseUrl,
-      reasoning: false,
-      input: ["text"],
+      reasoning: Boolean(spec.reasoning),
+      input: spec.vision ? ["text", "image"] : ["text"],
       cost: { input: inputPrice, output: outputPrice, cacheRead: inputPrice, cacheWrite: inputPrice },
       contextWindow,
       maxTokens: Math.min(16_384, Math.max(512, Math.floor(contextWindow * 0.5))),
@@ -383,13 +458,20 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
   return {
     kind: "custom",
     priceBook,
-    utilityModel: () => firstModelId,
+    utilityModel: () => utilityModelId,
     contextWindowOf: (modelId) => windows.get(modelId) ?? DEFAULT_CONTEXT_WINDOW,
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
       const model = piModels.get(req.model);
       if (!model)
         throw new ModelError("bad_request", `The model ${req.model} does not run on a custom credential`);
-      const common = req.tools.filter((t) => !t.builtin);
+      const maxTokens = Math.min(req.maxTokens, model.maxTokens);
+      const common = await fitToolsToBudget(
+        req.tools.filter((t) => !t.builtin),
+        req,
+        model.contextWindow,
+        maxTokens,
+      );
+      const reasoning = reasoningFor(model, maxTokens, opts.reasoning);
       let status: number | null = null;
       let blockedMessage: string | null = null;
       const send = async (url: string | URL | Request, init?: RequestInit) => {
@@ -417,6 +499,7 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
           throw err;
         }
       };
+      // Keep `api.stream` here so pi-ai's `clampMaxTokensToContext` (4k safety margin) cannot crush small custom windows.
       const events = api.stream(
         model,
         normalizeContext({
@@ -433,8 +516,9 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
           apiKey: key || CUSTOM_NO_KEY_SENTINEL,
           fetch: send as typeof fetch,
           signal: req.signal,
-          maxTokens: Math.min(req.maxTokens, model.maxTokens),
+          maxTokens,
           maxRetries: req.retries ?? RETRIES,
+          ...(reasoning !== undefined ? { reasoningEffort: reasoning } : {}),
           cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
         },
       );
