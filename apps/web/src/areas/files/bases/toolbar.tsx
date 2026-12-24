@@ -449,9 +449,7 @@ function SortPanel({ table, config, onChange }: PanelProps) {
 
 function GroupPanel({ table, config, onChange }: PanelProps) {
   const t = useMessages("files");
-  const choices = table.defs.filter(
-    (def) => def.type !== "multi_select" && def.type !== "file" && def.type !== "relation",
-  );
+  const choices = table.defs.filter(chartable);
   const [hideEmpty, setHideEmpty] = useState(config.groupBy?.hideEmpty === true);
   const prop = config.groupBy?.prop ?? "";
   return (
