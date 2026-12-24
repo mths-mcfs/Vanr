@@ -15,6 +15,7 @@ import {
   advanceComposioCursor,
   type ComposioCursor,
   cursorWithMeta,
+  isProviderNotFoundError,
   listMessages,
   parseComposioCursor,
   planComposioContinuation,
@@ -1618,6 +1619,28 @@ async function pollOneComposio(
     try {
       msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
     } catch (err) {
+      if (isProviderNotFoundError(err)) {
+        // Terminally absent from folder: drop without holding the continuation or blocking later messages.
+        pendingCarry.delete(item.id);
+        pendingFailures.delete(item.id);
+        cursor = advanceComposioCursor(
+          cursor,
+          account.id,
+          "INBOX",
+          { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
+          {
+            holdWatermark: true,
+            ...plan.metaFor({
+              hasPendingFailures: pendingFailures.size > 0,
+              hasPendingCarry: pendingCarry.size > 0,
+              isFinalStep: i === fresh.length - 1,
+              pendingIds: nextPendingList(),
+            }),
+          },
+        );
+        await save(cursor);
+        continue;
+      }
       // Stop advancing watermark before the failed item and keep it and its unread tail pending for retry.
       pendingFailures.add(item.id);
       for (const rem of fresh.slice(i + 1)) pendingCarry.add(rem.id);

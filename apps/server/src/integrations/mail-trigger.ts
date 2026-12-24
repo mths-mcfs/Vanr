@@ -27,6 +27,7 @@ import {
   advanceComposioCursor,
   type ComposioCursor,
   cursorWithMeta,
+  isProviderNotFoundError,
   parseComposioCursor,
   planComposioContinuation,
   pollComposioFolder,
@@ -255,7 +256,7 @@ export async function pollComposio(
   const filter = trigger.filter;
   const now = deps.now();
   const steps: (
-    | { kind: "drop"; id: string; timestampMs: number }
+    | { kind: "drop"; id: string; timestampMs: number; holdWatermark?: boolean }
     | { kind: "fire"; id: string; timestampMs: number; mail: ParsedMail; context: RoutineContext }
   )[] = [];
   let fetchFailed = false;
@@ -265,6 +266,16 @@ export async function pollComposio(
     try {
       mail = await readMessage(deps, account, summary.id, { folder: trigger.folder });
     } catch (err) {
+      if (isProviderNotFoundError(err)) {
+        // Terminally absent from folder: drop without holding the continuation or blocking later messages.
+        steps.push({
+          kind: "drop",
+          id: summary.id,
+          timestampMs: summary.timestampMs ?? (Date.parse(summary.date ?? "") || 0),
+          holdWatermark: true,
+        });
+        continue;
+      }
       // Isolate individual fetch failure: stop before this message and keep it and its unread tail pending for retry.
       pendingFailures.add(summary.id);
       for (const rem of batch.slice(j + 1)) pendingCarry.add(rem.id);
@@ -315,15 +326,12 @@ export async function pollComposio(
   }
   const firstFire = steps.findIndex((s) => s.kind === "fire");
   let cursor: ComposioCursor = existing;
-  const applyStepCursor = (
-    step: { id: string; timestampMs: number },
-    isFinalStep: boolean,
-  ): ComposioCursor => {
+  const applyStepCursor = (step: (typeof steps)[number], isFinalStep: boolean): ComposioCursor => {
     pendingCarry.delete(step.id);
     pendingFailures.delete(step.id);
     const remainingFailures = pendingFailures.size > 0 || fetchFailed;
     return advanceComposioCursor(cursor, account.id, trigger.folder, step, {
-      holdWatermark: remainingFailures,
+      holdWatermark: remainingFailures || (step.kind === "drop" && step.holdWatermark === true),
       ...plan.metaFor({
         hasPendingFailures: remainingFailures,
         hasPendingCarry: pendingCarry.size > 0,

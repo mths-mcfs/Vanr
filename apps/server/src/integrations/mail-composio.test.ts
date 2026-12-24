@@ -580,6 +580,8 @@ describe("Composio proxy failures", () => {
   test("paginates Gmail bursts over 100, isolates metadata errors, and skips old mail below watermark", async () => {
     const h = harness((call) => {
       const url = new URL(call.endpoint);
+      if (url.pathname.endsWith("/profile"))
+        return proxy({ emailAddress: "ana@gmail.com", historyId: "100" });
       if (url.pathname.endsWith("/messages")) {
         const page = url.searchParams.get("pageToken");
         if (!page) {
@@ -622,7 +624,9 @@ describe("Composio proxy failures", () => {
     // Gmail historyId 404 falls back cleanly to temporal watermark query.
     const hHist = harness((call) => {
       const url = new URL(call.endpoint);
-      if (url.pathname.endsWith("/history")) return new Response("expired", { status: 404 });
+      if (url.pathname.endsWith("/profile"))
+        return proxy({ emailAddress: "ana@gmail.com", historyId: "200" });
+      if (url.pathname.endsWith("/history")) return proxy({ error: "expired" }, 404);
       if (url.pathname.endsWith("/messages")) return proxy({ messages: [{ id: "fb1" }] });
       return proxy({
         id: "fb1",
@@ -658,7 +662,7 @@ describe("Composio proxy failures", () => {
       if (url.pathname.endsWith("/mailFolders/deleteditems")) {
         return proxy({ id: "f-trash", displayName: "Itens Excluídos" });
       }
-      if (url.searchParams.get("$deltatoken") === "old") return new Response("gone", { status: 410 });
+      if (url.searchParams.get("$deltatoken") === "old") return proxy({ error: "gone" }, 410);
       if (url.pathname.includes("/delta")) {
         if (url.searchParams.get("$skiptoken") === "p2") {
           return proxy({

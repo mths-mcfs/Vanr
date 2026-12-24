@@ -81,6 +81,7 @@ export const gmailHistory = z.object({
 export const gmailLabels = z.object({
   labels: z.array(z.object({ id: z.string().min(1), name: z.string(), type: z.string().optional() })),
 });
+export const gmailProfile = z.object({ historyId: z.string().min(1) });
 export const gmailSend = z.object({ id: z.string().min(1), threadId: z.string().optional() });
 export const gmailDraft = z.object({
   id: z.string().min(1),

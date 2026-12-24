@@ -7,6 +7,7 @@ import {
   type ComposioSummary,
   gmailHistory,
   gmailList,
+  gmailProfile,
   graphList,
   graphSummaryOf,
   readGmailMetadata,
@@ -44,6 +45,7 @@ const EMPTY_BATCH_FIELDS = {
   listPageToken: null,
   listPageOffset: 0,
   listMaxHistoryId: null,
+  listPendingTargetId: null,
   snapshotWatermarkMs: null,
   snapshotSeenAtWatermark: [] as string[],
   deltaLink: null,
@@ -71,6 +73,7 @@ const holdOf = (existing: ComposioCursor | null): ComposioCursorMeta =>
         listPageToken: existing.listPageToken ?? null,
         listPageOffset: existing.listPageOffset ?? 0,
         listMaxHistoryId: existing.listMaxHistoryId ?? null,
+        listPendingTargetId: existing.listPendingTargetId ?? null,
         snapshotWatermarkMs: existing.snapshotWatermarkMs ?? null,
         snapshotSeenAtWatermark: existing.snapshotSeenAtWatermark ?? [],
         deltaLink: existing.deltaLink ?? null,
@@ -146,6 +149,20 @@ function planPartialContinuation(
   }
   const hasHist = batchResult.historyStartId !== null || batchResult.historyPageOffset > 0;
   const hasList = batchResult.listPageToken !== null || batchResult.listPageOffset > 0;
+  const snap = frozenOf(
+    batchResult.snapshotWatermarkMs ?? existing?.snapshotWatermarkMs,
+    batchResult.snapshotWatermarkMs !== null ? batchResult.snapshotSeenAtWatermark : undefined,
+    existing,
+  );
+  const gmailSnap = { snapshotWatermarkMs: snap.wm, snapshotSeenAtWatermark: snap.seen };
+  if (batchResult.listPendingTargetId) {
+    return {
+      ...EMPTY_BATCH_FIELDS,
+      historyId: null,
+      listPendingTargetId: batchResult.listPendingTargetId,
+      ...gmailSnap,
+    };
+  }
   const deferredTarget =
     batchResult.historyPendingTargetId ??
     (!hasHist &&
@@ -155,12 +172,6 @@ function planPartialContinuation(
     batchResult.historyId !== existing?.historyId
       ? batchResult.historyId
       : null);
-  const snap = frozenOf(
-    batchResult.snapshotWatermarkMs ?? existing?.snapshotWatermarkMs,
-    batchResult.snapshotWatermarkMs !== null ? batchResult.snapshotSeenAtWatermark : undefined,
-    existing,
-  );
-  const gmailSnap = { snapshotWatermarkMs: snap.wm, snapshotSeenAtWatermark: snap.seen };
   if (deferredTarget) {
     return {
       ...EMPTY_BATCH_FIELDS,
@@ -183,6 +194,7 @@ function planPartialContinuation(
   if (hasList || batchResult.listMaxHistoryId !== null) {
     return {
       ...EMPTY_BATCH_FIELDS,
+      historyId: null,
       listPageToken: batchResult.listPageToken,
       listPageOffset: batchResult.listPageOffset,
       listMaxHistoryId: batchResult.listMaxHistoryId,
@@ -299,7 +311,6 @@ async function pollGmailFolder(
   const label = await resolveGmailFolder(deps, account, folder, signal);
   const ignoredSet = new Set(cursor?.ignoredIds ?? []);
   const prevPending = (cursor?.pendingIds ?? []).filter((id) => !ignoredSet.has(id));
-  const pendingSet = new Set(prevPending);
   const ids: string[] = [...prevPending];
   const seenIds = new Set(ids);
   const consumePageIds = (rawPageIds: string[], startOffset: number) => {
@@ -320,14 +331,15 @@ async function pollGmailFolder(
       cursor?.historyPendingTargetId ||
       cursor?.listPageToken ||
       cursor?.listMaxHistoryId ||
+      cursor?.listPendingTargetId ||
       (cursor?.historyPageOffset ?? 0) > 0 ||
-      (cursor?.listPageOffset ?? 0) > 0,
+      (cursor?.listPageOffset ?? 0) > 0 ||
+      prevPending.length > 0,
   );
   const snapshot = frozenSnapshotOf(cursor, hasActiveGmailEnum);
   const filterCursor: ComposioCursor | null = cursor
     ? { ...cursor, watermarkMs: snapshot.watermarkMs, seenAtWatermark: snapshot.seenAtWatermark }
     : null;
-  let historyId: string | null = cursor?.historyId ?? null;
   let historyStartId: string | null = cursor?.historyStartId ?? null;
   let historyPageToken: string | null = cursor?.historyPageToken ?? null;
   let historyPageOffset = cursor?.historyPageOffset ?? 0;
@@ -336,14 +348,17 @@ async function pollGmailFolder(
   let listPageToken: string | null = cursor?.listPageToken ?? null;
   let listPageOffset = cursor?.listPageOffset ?? 0;
   let listMaxHistoryId: string | null = cursor?.listMaxHistoryId ?? null;
+  let listPendingTargetId: string | null = cursor?.listPendingTargetId ?? null;
   let inFallbackList = Boolean(
     listPageToken ||
       listPageOffset > 0 ||
       listMaxHistoryId ||
-      (!historyId && !historyStartId && !historyPendingTargetId),
+      listPendingTargetId ||
+      (!cursor?.historyId && !historyStartId && !historyPendingTargetId),
   );
+  let historyId: string | null = inFallbackList ? null : (cursor?.historyId ?? null);
   let usedHistory = !inFallbackList;
-  const shouldFetch = prevPending.length < maxItems && !historyPendingTargetId;
+  const shouldFetch = prevPending.length < maxItems && !historyPendingTargetId && !listPendingTargetId;
   if (shouldFetch) {
     const startId = !inFallbackList ? (cursor?.historyStartId ?? cursor?.historyId ?? null) : null;
     if (startId) {
@@ -408,7 +423,7 @@ async function pollGmailFolder(
           pageToken = nextToken;
         }
       } catch (err) {
-        if (!(err instanceof HttpError && err.message.includes("404"))) throw err;
+        if (!(err instanceof HttpError && err.status === 404 && err.code === "mail.not_found")) throw err;
         for (const rolled of ids.splice(beforeHistoryLen)) seenIds.delete(rolled);
         usedHistory = false;
         inFallbackList = true;
@@ -421,10 +436,20 @@ async function pollGmailFolder(
         listPageToken = null;
         listPageOffset = 0;
         listMaxHistoryId = null;
+        listPendingTargetId = null;
       }
     }
     if (!usedHistory) {
       inFallbackList = true;
+      // Pin the pre-enumeration mailbox historyId before page 1 so concurrent arrivals are never skipped.
+      if (!listMaxHistoryId && !listPendingTargetId) {
+        const profile = await callProxy(deps, account, gmailProfile, {
+          method: "GET",
+          endpoint: `${GMAIL}/profile`,
+          signal,
+        });
+        listMaxHistoryId = profile.historyId;
+      }
       let pageToken: string | undefined = listPageToken ?? undefined;
       const firstOffset = listPageOffset;
       for (let page = 0; page < maxPages; page++) {
@@ -456,6 +481,9 @@ async function pollGmailFolder(
         const nextToken = listed.nextPageToken || undefined;
         if (!nextToken) {
           listPageToken = null;
+          listPageOffset = 0;
+          listPendingTargetId = listMaxHistoryId;
+          listMaxHistoryId = null;
           break;
         }
         if (ids.length >= maxItems || page === maxPages - 1) {
@@ -473,10 +501,7 @@ async function pollGmailFolder(
   for (const id of polledIds) {
     try {
       const summary = await readGmailMetadata(deps, account, id, label.id, signal);
-      if (inFallbackList && summary.historyId && isNewerHistoryId(summary.historyId, listMaxHistoryId)) {
-        listMaxHistoryId = summary.historyId;
-      }
-      if (isNewAfterCursor(summary, filterCursor, pendingSet, ignoredSet)) items.push(summary);
+      if (isNewAfterCursor(summary, filterCursor, ignoredSet)) items.push(summary);
     } catch (err) {
       if (isProviderNotFoundError(err)) continue;
       failedIds.push(id);
@@ -492,8 +517,9 @@ async function pollGmailFolder(
     if (historyPendingTargetId) {
       historyId = historyPendingTargetId;
       historyPendingTargetId = null;
-    } else if (inFallbackList && listMaxHistoryId) {
-      historyId = listMaxHistoryId;
+    } else if (listPendingTargetId) {
+      historyId = listPendingTargetId;
+      listPendingTargetId = null;
     }
     listMaxHistoryId = null;
   } else {
@@ -516,6 +542,7 @@ async function pollGmailFolder(
     listPageToken,
     listPageOffset,
     listMaxHistoryId,
+    listPendingTargetId,
     snapshotWatermarkMs: outSnapshotWatermarkMs,
     snapshotSeenAtWatermark: outSnapshotSeenAtWatermark,
   };
@@ -533,7 +560,6 @@ async function pollGraphFolder(
   const target = await resolveGraphFolder(deps, account, folder, signal);
   const ignoredSet = new Set(cursor?.ignoredIds ?? []);
   const prevPending = (cursor?.pendingIds ?? []).filter((id) => !ignoredSet.has(id));
-  const pendingSet = new Set(prevPending);
   const items: ComposioSummary[] = [];
   const seenIds = new Set<string>();
   const failedIds: string[] = [];
@@ -543,7 +569,9 @@ async function pollGraphFolder(
   let deltaNextLink: string | null = cursor?.deltaNextLink ?? null;
   let deltaPageOffset = cursor?.deltaPageOffset ?? 0;
   let terminalDeltaLink: string | null = null;
-  const hasActiveGraphContinuation = Boolean(deltaNextLink || deltaPendingLink || deltaPageOffset > 0);
+  const hasActiveGraphContinuation = Boolean(
+    deltaNextLink || deltaPendingLink || deltaPageOffset > 0 || prevPending.length > 0,
+  );
   const snapshotWatermarkMs = hasActiveGraphContinuation
     ? (cursor?.deltaSnapshotWatermarkMs ?? cursor?.watermarkMs ?? 0)
     : (cursor?.watermarkMs ?? 0);
@@ -560,7 +588,7 @@ async function pollGraphFolder(
   for (const id of prevPending.slice(0, maxItems)) {
     try {
       const summary = await readGraphMetadata(deps, account, id, target.id, signal);
-      if (isNewAfterCursor(summary, filterCursor, pendingSet, ignoredSet) && !seenIds.has(summary.id)) {
+      if (isNewAfterCursor(summary, filterCursor, ignoredSet) && !seenIds.has(summary.id)) {
         seenIds.add(summary.id);
         items.push(summary);
       }
@@ -600,7 +628,7 @@ async function pollGraphFolder(
       let idx = startOffset;
       while (idx < rawRows.length) {
         const summary = rawRows[idx] as ComposioSummary;
-        if (!seenIds.has(summary.id) && isNewAfterCursor(summary, filterCursor, pendingSet, ignoredSet)) {
+        if (!seenIds.has(summary.id) && isNewAfterCursor(summary, filterCursor, ignoredSet)) {
           if (items.length >= MAX_PENDING_IDS) {
             pauseAt(endpoint, idx);
             return;
@@ -638,7 +666,9 @@ async function pollGraphFolder(
             cursor.deltaNextLink ? (cursor.deltaPageOffset ?? 0) : 0,
           );
         } catch (err) {
-          if (!(err instanceof HttpError && err.message.includes("410"))) throw err;
+          if (!(err instanceof HttpError && err.status === 410 && err.code === "mail.cursor_expired")) {
+            throw err;
+          }
           deltaLink = null;
           deltaPendingLink = null;
           deltaNextLink = null;
@@ -665,7 +695,7 @@ async function pollGraphFolder(
   const freezeGraph = (pendingLink: string | null) => {
     deltaPendingLink = pendingLink;
     outDeltaSnapshotWatermarkMs =
-      pendingLink || deltaNextLink || deltaPageOffset > 0 ? snapshotWatermarkMs : null;
+      pendingLink || deltaNextLink || deltaPageOffset > 0 || hasPendingWork ? snapshotWatermarkMs : null;
     outSnapshotSeenAtWatermark = outDeltaSnapshotWatermarkMs !== null ? snapshotSeenAtWatermark : [];
   };
   if (cursor?.deltaPendingLink) {

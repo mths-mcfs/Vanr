@@ -37,6 +37,7 @@ export interface ComposioCursor {
   listPageToken?: string | null;
   listPageOffset?: number;
   listMaxHistoryId?: string | null;
+  listPendingTargetId?: string | null;
   snapshotWatermarkMs?: number | null;
   snapshotSeenAtWatermark?: string[];
   deltaLink?: string | null;
@@ -73,6 +74,7 @@ export interface ComposioPollBatch {
   listPageToken: string | null;
   listPageOffset: number;
   listMaxHistoryId: string | null;
+  listPendingTargetId: string | null;
   snapshotWatermarkMs: number | null;
   snapshotSeenAtWatermark: string[];
   deltaLink: string | null;
@@ -108,13 +110,10 @@ export const isNewerHistoryId = (candidate: string, current: string | null) =>
 export function isNewAfterCursor(
   summary: { id: string; date: string | null; timestampMs?: number },
   cursor: ComposioCursor | null,
-  pendingSet?: ReadonlySet<string>,
   ignoredSet?: ReadonlySet<string>,
 ): boolean {
   if (!cursor) return true;
   if (ignoredSet?.has(summary.id)) return false;
-  // Explicitly retried pending IDs bypass watermark filtering so an older recovered message is never dropped.
-  if (pendingSet?.has(summary.id)) return true;
   const parsed = summary.date ? Date.parse(summary.date) : Number.NaN;
   const ts = summary.timestampMs ?? (Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
   if (ts > cursor.watermarkMs) return true;
@@ -163,6 +162,7 @@ export function parseComposioCursor(
     listPageToken: optStr(raw.listPageToken),
     ...(listPageOffset > 0 ? { listPageOffset } : {}),
     listMaxHistoryId: optStr(raw.listMaxHistoryId),
+    listPendingTargetId: optStr(raw.listPendingTargetId),
     ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
     ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
     deltaLink: optStr(raw.deltaLink),
@@ -185,6 +185,7 @@ export interface ComposioCursorMeta {
   listPageToken?: string | null;
   listPageOffset?: number;
   listMaxHistoryId?: string | null;
+  listPendingTargetId?: string | null;
   snapshotWatermarkMs?: number | null;
   snapshotSeenAtWatermark?: string[];
   deltaLink?: string | null;
@@ -251,6 +252,7 @@ export function advanceComposioCursor(
     listPageToken: pick("listPageToken", prev?.listPageToken),
     ...(listPageOffset > 0 ? { listPageOffset } : {}),
     listMaxHistoryId: pick("listMaxHistoryId", prev?.listMaxHistoryId),
+    listPendingTargetId: pick("listPendingTargetId", prev?.listPendingTargetId),
     ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
     ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
     deltaLink: pick("deltaLink", prev?.deltaLink),
@@ -350,7 +352,8 @@ const isAmbiguousStatus = (status: number) => status === 408 || status >= 500;
 export function isProviderNotFoundError(err: unknown): boolean {
   return (
     err instanceof HttpError &&
-    (err.code === "mail.not_in_folder" || err.code === "mail.not_found" || err.status === 404)
+    err.status === 404 &&
+    (err.code === "mail.not_in_folder" || err.code === "mail.not_found")
   );
 }
 
@@ -451,8 +454,13 @@ export async function callProxy<S extends z.ZodType>(
   const status = envelope.data.status;
   const in2xx = status >= 200 && status < 300;
   if (!in2xx || (call.allowedStatuses && !call.allowedStatuses.includes(status))) {
-    if (!in2xx && status === 404 && !isSend) {
-      throw new HttpError(404, "mail.not_found", "Composio proxy returned provider status 404");
+    if (!in2xx && !isSend) {
+      if (status === 404) {
+        throw new HttpError(404, "mail.not_found", "Composio proxy returned provider status 404");
+      }
+      if (status === 410) {
+        throw new HttpError(410, "mail.cursor_expired", "Composio proxy returned provider status 410");
+      }
     }
     throw safeFailure(
       `Composio proxy returned provider status ${status}`,
