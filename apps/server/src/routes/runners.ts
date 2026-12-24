@@ -32,7 +32,7 @@ import {
   type TerminalLiveCloseReason,
   type TerminalSessionStatus,
 } from "../runners/hub";
-import { installScript, runnerBundle } from "../runners/install";
+import { installPowerShellScript, installScript, runnerBundle } from "../runners/install";
 import { decideNetwork, toNetworkRequest } from "../runners/network";
 import {
   canPair,
@@ -232,6 +232,15 @@ export function registerRunners(app: Hono<AppEnv>) {
     const bundle = await runnerBundle();
     return c.body(installScript({ server: deps.config.publicUrl, sha256: bundle.sha256 }), 200, {
       "content-type": "text/x-shellscript; charset=utf-8",
+      "cache-control": "no-store",
+    });
+  });
+
+  app.get("/api/v1/runners/install.ps1", async (c) => {
+    const deps = c.get("deps");
+    const bundle = await runnerBundle();
+    return c.body(installPowerShellScript({ server: deps.config.publicUrl, sha256: bundle.sha256 }), 200, {
+      "content-type": "text/plain; charset=utf-8",
       "cache-control": "no-store",
     });
   });

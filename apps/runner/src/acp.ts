@@ -13,7 +13,9 @@ import { classifyHarnessError } from "./harness";
 import { maybe, parseLine } from "./lines";
 import { exposedName, MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV } from "./mcp";
 import { sandboxed } from "./ops";
+import { killProcessTree, processTreeAlive } from "./process-tree";
 import { type CommandSandbox, type PolicyContext, SESSION_ENV, shellLine } from "./sandbox";
+import { wrappedShellSpawn } from "./shell-spawn";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_CLIENT_NAME = "vanr-runner";
@@ -543,9 +545,6 @@ function acpEnv(
  */
 export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult> {
   if (input.io.signal.aborted) throw new RunnerError("canceled", "Canceled");
-  if (process.platform === "win32") {
-    throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
-  }
 
   const mcpServer = buildAcpMcpServerEntry(input.mcp);
   const allowedTools =
@@ -579,11 +578,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
   let child: ChildProcess;
   try {
     const env = acpEnv(input.cwd, input.env, input.blockedEnv);
-    child = spawn("/bin/sh", ["-c", wrapped.command], {
+    const plan = wrappedShellSpawn(wrapped.command);
+    child = spawn(plan.file, plan.args, {
       cwd: input.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
-      detached: true,
+      detached: plan.detached,
     });
   } catch (err) {
     wrapped.release();
@@ -620,12 +620,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
 
   const groupAlive = (): boolean => {
     if (pgid === null) return false;
-    try {
-      process.kill(-pgid, 0);
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "EPERM";
-    }
+    return processTreeAlive(pgid);
   };
 
   const markExited = () => {
@@ -640,16 +635,12 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
 
   const killGroup = (signal: NodeJS.Signals) => {
     if (exited && !pgid) return;
-    try {
-      if (pgid) process.kill(-pgid, signal);
-      else child.kill(signal);
-    } catch {
-      if (!exited) {
-        try {
-          child.kill(signal);
-        } catch {
-          // already exited
-        }
+    const sent = pgid ? killProcessTree(pgid, signal) : false;
+    if (!sent) {
+      try {
+        child.kill(signal);
+      } catch {
+        // already exited
       }
     }
   };
@@ -911,7 +902,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         if (Date.now() >= deadline) break;
         killGroup("SIGKILL");
       }
-      await Bun.sleep(20);
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
     }
   };
 

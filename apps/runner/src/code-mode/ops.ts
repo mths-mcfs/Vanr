@@ -512,7 +512,7 @@ export class RunnerCodeHost {
     this.#realScratchDir = real(opts.scratchDir);
     this.#pathFlavor = opts.pathFlavor ?? (process.platform === "win32" ? "win32" : "posix");
     // Never trust a caller claiming sandboxed=true when the runner's actual sandbox is off or unavailable.
-    const runnerSandboxed = isolated(opts.ctx.sandbox.status()) && process.platform !== "win32";
+    const runnerSandboxed = isolated(opts.ctx.sandbox.status());
     this.#effectivePolicy = {
       mode: opts.policy?.mode ?? "manual",
       rules: opts.policy?.rules ?? [],
@@ -1662,7 +1662,7 @@ export class RunnerCodeHost {
 
     // Require live OS sandbox isolation unconditionally (never inherit direct-tool sandbox-off fallback).
     const sbStatus = this.#ctx.sandbox.status();
-    if (process.platform === "win32" || !isolated(sbStatus)) {
+    if (!isolated(sbStatus)) {
       const reason = sbStatus.reason ?? "Live OS sandbox is unavailable in this environment";
       return denyError("sandbox_not_ready", `Code Mode bash requires live OS sandbox isolation (${reason})`);
     }
