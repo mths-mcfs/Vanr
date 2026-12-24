@@ -2,7 +2,7 @@
 // connection. The envelope goes as it was approved: nothing parses it, and either every recipient is accepted or
 // nothing is sent.
 import { once } from "node:events";
-import { connect } from "node:net";
+import { connect, isIP } from "node:net";
 import { Readable } from "node:stream";
 import { PRODUCT } from "@vanr/product";
 import SMTPConnection from "nodemailer/lib/smtp-connection";
@@ -37,12 +37,36 @@ export interface SmtpOptions {
 const ATOM = String.raw`[^\s\p{Cc}<>()[\],;:\\"@.]+`;
 const BARE_ADDRESS = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${ATOM}(?:\\.${ATOM})*$`, "u");
 
+/** True when `address` is one bare `addr-spec` with no group, colon, display name, comment, or control chars. */
+export const isBareAddress = (address: string): boolean => BARE_ADDRESS.test(address);
+
+/**
+ * Strips trailing dots and IPv6 brackets and lowercases a host string before IP checks and TLS SNI.
+ */
+export function normalizeMailHost(host: string): string {
+  return host
+    .trim()
+    .replace(/\.+$/, "")
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
+}
+
+/**
+ * TLS SNI value per RFC 6066 §3: normalized DNS hostname without trailing dot, or undefined for IP literals.
+ */
+export function tlsServerName(host: string): string | undefined {
+  const normalized = normalizeMailHost(host);
+  if (!normalized || isIP(normalized)) return undefined;
+  return normalized;
+}
+
 /**
  * An envelope address goes inside `MAIL FROM:<…>` / `RCPT TO:<…>`, so anything that could end the command or name
  * another mailbox (a recipient nobody approved) is rejected, not cleaned.
  */
 function envelopeAddress(field: "from" | "to", address: string): string {
-  if (!BARE_ADDRESS.test(address))
+  if (!isBareAddress(address))
     throw new HttpError(400, "invalid_mail_header", `The envelope ${field} is not one plain address`, {
       field,
     });
@@ -58,10 +82,20 @@ const KINDS: Record<string, SmtpError["kind"]> = {
   ETIMEDOUT: "unreachable",
 };
 
+/** Transport-independent error thrown when a send may have been accepted by the provider. */
+export class MailSendUncertainError extends HttpError {
+  constructor(message = "Mail delivery outcome is unknown") {
+    super(502, "mail.send_uncertain", message);
+    this.name = "MailSendUncertainError";
+  }
+}
+
 const ambiguousSmtpErrors = new WeakSet<Error>();
-/** True when SMTP failed after DATA began without a definitive 4xx/5xx refusal (delivery outcome unknown). */
-export const smtpAmbiguousOf = (err: unknown): boolean =>
-  err instanceof Error && ambiguousSmtpErrors.has(err);
+/** True when a send failed after dispatch without a definitive refusal (delivery outcome unknown). */
+export const isMailSendUncertain = (err: unknown): boolean =>
+  err instanceof MailSendUncertainError || (err instanceof Error && ambiguousSmtpErrors.has(err));
+/** @deprecated Use `isMailSendUncertain`. */
+export const smtpAmbiguousOf = isMailSendUncertain;
 export const markSmtpAmbiguous = (err: Error): Error => {
   ambiguousSmtpErrors.add(err);
   return err;
@@ -81,7 +115,9 @@ export async function smtpSend(
   const from = envelopeAddress("from", envelope.from);
   const to = envelope.to.map((a) => envelopeAddress("to", a));
   const { host, port, security, timeoutMs = 15_000 } = opts;
-  const socket = connect({ host: await socketAddress(host, security !== "none", opts.policy), port });
+  const bareHost = normalizeMailHost(host);
+  const servername = tlsServerName(host);
+  const socket = connect({ host: await socketAddress(bareHost, security !== "none", opts.policy), port });
   try {
     await once(socket, "connect", { signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
@@ -90,8 +126,9 @@ export async function smtpSend(
   }
   const smtp = new SMTPConnection({
     connection: socket,
-    host,
-    servername: host,
+    host: bareHost,
+    // RFC 6066 §3: no IP literals and no trailing dots in TLS SNI; Nodemailer omits SNI when unset.
+    servername,
     secure: security === "tls",
     requireTLS: security === "starttls",
     ignoreTLS: security === "none",

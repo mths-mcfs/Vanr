@@ -53,6 +53,7 @@ import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
 import { queryWithPolicy, SECTOR_DB_ACTIONS, sectorDataSource } from "../integrations/databases";
 import {
+  isSectorMailOutgoing,
   runSectorMail,
   sectorMailAction,
   sectorMailbox,
@@ -142,7 +143,7 @@ function sectorResourceClass(resource: SectorResource, action: string): EffectCl
     return (SECTOR_DB_ACTIONS as readonly string[]).includes(action) ? "K0" : "K3";
   const mail = sectorMailAction(action);
   if (!mail) return "K3";
-  return mail === "send" ? "K2" : "K0";
+  return isSectorMailOutgoing(mail) ? "K2" : "K0";
 }
 
 /** Values a step output can hold: a database's int8 comes as a bigint, which JSON can't write. */
@@ -240,7 +241,7 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       if (resource) {
         // A send leaves the workspace: a person approves each one. A read asks when the account asks for it.
         const mail = sectorMailAction(parts.action);
-        if (!mail || mail === "send") return "ask";
+        if (!mail || isSectorMailOutgoing(mail)) return "ask";
         const box = await sectorMailbox(getDeps().db, { workspaceId, sectorId }, resource.id);
         return "refused" in box || !box.account.confirmActions.includes(mail) ? null : "ask";
       }
@@ -319,7 +320,7 @@ export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConne
       }
       if (resource.kind === "mail") {
         const mail = sectorMailAction(action);
-        if (!mail || mail === "send") throw new Error(`Mail action "${action}" is not read-only`);
+        if (!mail || isSectorMailOutgoing(mail)) throw new Error(`Mail action "${action}" is not read-only`);
       }
       onDispatched(toolName);
       const res = await sectorResourceAction(deps, { ...stepCtx, action, input }, resource);

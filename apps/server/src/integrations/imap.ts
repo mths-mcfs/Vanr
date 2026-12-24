@@ -7,6 +7,7 @@ import { PRODUCT } from "@vanr/product";
 import { ImapFlow, type ImapFlowError, type SearchObject } from "imapflow";
 import { decodePath, encodePath, hasCapability } from "imapflow/lib/tools.js";
 import { type NetPolicy, socketAddress } from "./net";
+import { normalizeMailHost, tlsServerName } from "./smtp";
 
 export class ImapError extends Error {
   constructor(
@@ -99,8 +100,10 @@ export class ImapClient {
       auth: { user: opts.user, pass: opts.password },
       transport: {
         connect: (_to, onConnect) => {
+          // RFC 6066 §3: no IP literals and no trailing dots in TLS SNI.
+          const servername = tlsServerName(host);
           const socket = secure
-            ? tlsConnect({ ...to, servername: host }, onConnect)
+            ? tlsConnect({ ...to, ...(servername ? { servername } : {}) }, onConnect)
             : netConnect(to, onConnect);
           // ImapFlow's own limits are per reply; a call answered with many small ones is only bounded here.
           socket.on("data", (chunk: Buffer) => {
@@ -134,7 +137,8 @@ export class ImapClient {
 
   /** Connects and logs in. */
   static async open(opts: ImapOptions): Promise<ImapClient> {
-    const client = new ImapClient(opts, await socketAddress(opts.host, opts.secure, opts.policy));
+    const address = await socketAddress(normalizeMailHost(opts.host), opts.secure, opts.policy);
+    const client = new ImapClient(opts, address);
     try {
       await client.run("Connecting", () => client.flow.connect());
     } catch (err) {

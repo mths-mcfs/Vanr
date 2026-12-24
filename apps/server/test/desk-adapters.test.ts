@@ -516,13 +516,11 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         },
       ]);
 
-      const badMk = [
-        await t.mkMail(),
-        await t.mkMail(otherAcct.id),
-        await t.mkMail(compId),
-        await t.mkMail(staleId),
-      ];
-      expect(badMk.map((r) => r.status)).toEqual([400, 404, 400, 400]);
+      const compMk = await t.mkMail(compId);
+      expect(compMk.status).toBe(201);
+      await t.patchBr(compMk.body.bridge.id, { enabled: false });
+      const badMk = [await t.mkMail(), await t.mkMail(otherAcct.id), await t.mkMail(staleId)];
+      expect(badMk.map((r) => r.status)).toEqual([400, 404, 400]);
 
       const cr = await t.mkMail(acct.id);
       const bid: string = cr.body.bridge.id;
@@ -1223,13 +1221,28 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), from, trust);
     };
 
-    // Unconfigured "other" and unverified presets (icloud, yahoo, zoho) fail closed without explicit accountRef.
-    for (const preset of ["other", "icloud", "yahoo", "zoho"]) {
+    // Unconfigured "other" and unverified presets fail closed without explicit accountRef.
+    for (const preset of ["other", "icloud", "yahoo", "zoho"] as const) {
       expect(resolveMailAuthTrust({ accountRef: null }, { preset })).toBeNull();
       expect(
         check(preset, "Authentication-Results: mx.provider.example; dmarc=pass header.from=customer.example"),
       ).toBe(false);
     }
+    expect(
+      check(
+        "icloud",
+        "Authentication-Results: mx01.mail.icloud.com; dmarc=pass header.from=customer.example",
+      ),
+    ).toBe(false);
+    expect(
+      check(
+        "yahoo",
+        "Authentication-Results: mta5.am0.yahoodns.net; dmarc=pass header.from=customer.example",
+      ),
+    ).toBe(false);
+    expect(
+      check("zoho", "Authentication-Results: mx.zoho.com; dmarc=pass header.from=customer.example"),
+    ).toBe(false);
     // Explicit accountRef still works on any preset.
     expect(
       check(
