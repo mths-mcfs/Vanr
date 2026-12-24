@@ -480,8 +480,8 @@ async function sectorProviderInfo(
       .where(and(eq(credentials.workspaceId, sector.workspaceId), eq(credentials.id, credentialId)));
     if (!cred || cred.revokedAt) return null;
     if (cred.provider === "custom") {
-      const first = cred.extra.customModels?.[0]?.id;
-      return { kind: "custom", defaultModel: (fallback) => first ?? fallback };
+      const picked = cred.extra.customModels?.find((m) => m.utility)?.id ?? cred.extra.customModels?.[0]?.id;
+      return { kind: "custom", defaultModel: (fallback) => picked ?? fallback };
     }
     const kind = cred.provider;
     return { kind, defaultModel: (fallback) => utilityModel(kind, fallback) };

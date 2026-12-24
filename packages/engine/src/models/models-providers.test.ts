@@ -4,7 +4,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystem
 import { CREDENTIAL_PROVIDERS } from "@vanr/contract";
 import { costUsd, usageLines } from "../usage";
 import { callCostUsd, contextWindowOf, findModel, MODELS, utilityModel } from "./catalog";
-import { customProvider, type PiProviderKind, piProvider } from "./pi-provider";
+import {
+  customProvider,
+  fitToolsToBudget,
+  IMAGE_TOKENS,
+  type PiProviderKind,
+  piProvider,
+} from "./pi-provider";
 import { PRICE_LIST, PRICES } from "./prices";
 import { ModelError, type ModelEvent, type ModelRequest } from "./types";
 
@@ -532,5 +538,193 @@ describe("customProvider wire behavior", () => {
       at: new Date(),
     });
     expect([line?.costUsd, line?.priceVersion]).toEqual([0, "demo@custom"]);
+  });
+
+  test("honors vision, reasoning, and utility flags on CustomModelSpec", async () => {
+    const provider = customProvider({
+      baseUrl: `${api.url.origin}/v1`,
+      models: [
+        { id: "chat-text" },
+        { id: "fast-util", utility: true },
+        { id: "vision-think", vision: true, reasoning: true },
+      ],
+    });
+    expect(provider.utilityModel?.("claude-haiku-5-5")).toBe("fast-util");
+
+    const imageReq = (model: string, maxTokens: number): ModelRequest =>
+      request(model, {
+        maxTokens,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Describe this" },
+              { type: "image", mediaType: "image/png", data: "aW1hZ2U=" },
+            ],
+          },
+        ],
+      });
+
+    answers = [
+      () => sse(completionsText("no image")),
+      () => sse(completionsText("saw image")),
+      () => sse(completionsText("thought deeply")),
+    ];
+    for await (const _ of provider.stream(imageReq("chat-text", 900))) {
+      // drain
+    }
+    for await (const _ of provider.stream(imageReq("vision-think", 900))) {
+      // drain
+    }
+    for await (const _ of provider.stream(imageReq("vision-think", 2048))) {
+      // drain
+    }
+
+    expect(JSON.stringify(sent[0]?.body.messages)).not.toContain("image_url");
+    expect(sent[0]?.body.reasoning_effort).toBeUndefined();
+
+    expect(JSON.stringify(sent[1]?.body.messages)).toContain("data:image/png;base64,aW1hZ2U=");
+    expect(sent[1]?.body.reasoning_effort).toBe("low");
+
+    expect(sent[2]?.body.reasoning_effort).toBe("medium");
+  });
+
+  test("piProvider defaults to low reasoning for short and full calls, honors explicit overrides, and trims oversized tools", async () => {
+    answers = [
+      () => sse(responsesText("short")),
+      () => sse(responsesText("full")),
+      () => sse(responsesText("explicit-medium")),
+      () => sse(responsesText("luna-default")),
+      () => sse(responsesText("luna-high")),
+      () => sse(responsesText("luna-off")),
+      () => sse(completionsText("trimmed")),
+    ];
+    await run("openai", request("gpt-6.2-sol", { maxTokens: 900 }));
+    await run("openai", request("gpt-6.2-sol", { maxTokens: 4096 }));
+    for await (const _ of piProvider("openai", "sk-openai-workspace", {
+      baseUrl: api.url.origin,
+      reasoning: "medium",
+    }).stream(request("gpt-6.2-sol", { maxTokens: 4096 }))) {
+      // drain
+    }
+    // Same reasoning-capable model (`gpt-6-luna`, thinkingLevelMap.off = "none") across default, "high", and "off".
+    await run("openai", request("gpt-6-luna", { maxTokens: 4096 }));
+    for await (const _ of piProvider("openai", "sk-openai-workspace", {
+      baseUrl: api.url.origin,
+      reasoning: "high",
+    }).stream(request("gpt-6-luna", { maxTokens: 4096 }))) {
+      // drain
+    }
+    for await (const _ of piProvider("openai", "sk-openai-workspace", {
+      baseUrl: api.url.origin,
+      reasoning: "off",
+    }).stream(request("gpt-6-luna", { maxTokens: 4096 }))) {
+      // drain
+    }
+    const configEffortOf = (idx: number) =>
+      sent[idx]?.body.input?.find((item: { type?: string }) => item.type === "configuration_update")
+        ?.reasoning?.effort;
+    expect(configEffortOf(0)).toBe("low");
+    expect(configEffortOf(1)).toBe("low");
+    expect(configEffortOf(2)).toBe("medium");
+    expect(configEffortOf(3)).toBe("low");
+    expect(configEffortOf(4)).toBe("high");
+    expect(configEffortOf(5)).toBeUndefined();
+    expect(sent[3]?.body.reasoning).toMatchObject({ summary: "auto" });
+    expect(sent[4]?.body.reasoning).toMatchObject({ summary: "auto" });
+    expect(sent[5]?.body.reasoning).toEqual({ effort: "none" });
+    expect(sent[3]?.body.include).toContain("reasoning.encrypted_content");
+    expect(sent[4]?.body.include).toContain("reasoning.encrypted_content");
+    expect(sent[5]?.body.include).toBeUndefined();
+
+    // mercury-2 has a 128,000-token window; pack oversized tools and pin a trailing small tool.
+    const hugeDescription = "word ".repeat(50_000);
+    const smallTool = {
+      name: "small",
+      description: "Fits.",
+      inputSchema: { type: "object", properties: {} },
+    };
+    const hugeTools = [
+      { name: "huge_1", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+      { name: "huge_2", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+      { name: "huge_3", description: hugeDescription, inputSchema: { type: "object", properties: {} } },
+      smallTool,
+    ];
+    for await (const _ of piProvider("inception", "sk-inception-workspace", {
+      baseUrl: api.url.origin,
+      pinnedTools: ["small"],
+    }).stream(request("mercury-2", { tools: hugeTools, maxTokens: 4096 }))) {
+      // drain
+    }
+    const sentNames = (sent[6]?.body.tools ?? []).map(
+      (t: { function?: { name?: string } }) => t.function?.name,
+    );
+    expect(sentNames).toEqual(["small", "huge_1", "huge_2"]);
+  });
+
+  test("fitToolsToBudget never mutates input, retains pinned tools under pressure, and accounts for image tokens", async () => {
+    const tool = (name: string, description: string) => ({
+      name,
+      description,
+      inputSchema: { type: "object", properties: {} },
+    });
+    const filler = "alpha beta gamma delta ".repeat(150);
+    const tools = Object.freeze([
+      tool("first_unpinned", filler),
+      tool("second_unpinned", filler),
+      tool("pinned_last", "Essential tool."),
+    ]);
+    const snapshot = tools.map((t) => t.name);
+
+    const kept = await fitToolsToBudget(tools, request("demo"), 1_000, 100, ["pinned_last"]);
+    expect(tools.map((t) => t.name)).toEqual(snapshot);
+    expect(kept.map((t) => t.name)).toEqual(["pinned_last", "first_unpinned"]);
+
+    // Three images reserve 3 * IMAGE_TOKENS tokens (4,800), leaving no budget for a large tool set in a 5,000-token input window.
+    const bigTool = tool("big_tool", "word ".repeat(200));
+    const twoImages = request("demo", {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "See screenshots" },
+            { type: "image", mediaType: "image/png", data: "A".repeat(20_000) },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              toolUseId: "call_1",
+              content: "ok",
+              isError: false,
+              images: [{ mediaType: "image/jpeg", data: "B".repeat(20_000) }],
+            },
+          ],
+        },
+      ],
+    });
+    expect(IMAGE_TOKENS).toBe(1600);
+    // 5,000 window - 100 maxOut - 100 safety = 4,800 inputBudget; 2 images = 3,200 -> room left for bigTool (~200 tok).
+    const withRoom = await fitToolsToBudget([bigTool], twoImages, 5_000, 100);
+    expect(withRoom.map((t) => t.name)).toEqual(["big_tool"]);
+    // 3,400 window - 100 maxOut - 68 safety = 3,232 inputBudget; 2 images = 3,200 -> only ~32 tokens left, trims bigTool.
+    const starved = await fitToolsToBudget([bigTool], twoImages, 3_400, 100);
+    expect(starved).toEqual([]);
+  });
+
+  test("customProvider.utilityModel falls back deterministically with 0 or 2+ utility models", () => {
+    const none = customProvider({
+      baseUrl: `${api.url.origin}/v1`,
+      models: [{ id: "first" }, { id: "second" }],
+    });
+    expect(none.utilityModel?.("claude-haiku-5-5")).toBe("first");
+
+    const multiple = customProvider({
+      baseUrl: `${api.url.origin}/v1`,
+      models: [{ id: "chat-big" }, { id: "util-first", utility: true }, { id: "util-second", utility: true }],
+    });
+    expect(multiple.utilityModel?.("claude-haiku-5-5")).toBe("util-first");
   });
 });

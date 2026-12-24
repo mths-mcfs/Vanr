@@ -810,6 +810,9 @@ export default {
   "providers.customModels.contextPlaceholder": "8192",
   "providers.customModels.inputPrice": "Entrada US$/1M (opcional)",
   "providers.customModels.outputPrice": "Saída US$/1M (opcional)",
+  "providers.customModels.vision": "Visão",
+  "providers.customModels.reasoning": "Raciocínio",
+  "providers.customModels.utility": "Utilitário",
   "providers.customModels.needOne": "Adicione pelo menos um modelo com ID.",
   "providers.customModels.duplicate": "ID de modelo duplicado: {id}.",
   "providers.customModels.contextInvalid":

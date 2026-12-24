@@ -162,7 +162,7 @@ export interface ModelProvider {
   readonly keySource?: "platform" | "workspace";
   /** Credential-scoped price book (custom providers); absent, the catalog price book applies. */
   readonly priceBook?: PriceBook;
-  /** Credential-scoped utility model resolver (custom providers pick their first configured model). */
+  /** Credential-scoped utility model resolver (custom providers pick the first model marked `utility`, else the first configured model). */
   readonly utilityModel?: (claudeModel: string) => string;
   /** Credential-scoped context window lookup (custom providers read their model spec). */
   readonly contextWindowOf?: (model: string) => number;

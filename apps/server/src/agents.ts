@@ -88,7 +88,7 @@ export function toAppearance(stored: AgentAppearance): AgentAppearance {
 function answeringModel({ harnessKind, harnessModel, model }: AgentRow) {
   if (harnessKind === "model") return { model, label: findModel(model)?.label ?? null };
   const picked = EXECUTOR_MODELS[harnessKind].find((m) => m.value !== "" && m.value === harnessModel);
-  return { model: harnessModel ?? "", label: picked?.label ?? null };
+  return { model: harnessModel ?? "", label: picked?.label ?? (harnessModel ? harnessModel : null) };
 }
 
 export function toAgent(row: Talker, viewerId: string, busy: boolean, testModel: boolean): Agent {

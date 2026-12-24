@@ -16,6 +16,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { officialPolicies } from "../src/ci/evaluator";
 import type { SectorCompleteInput } from "../src/context";
 import { resolveDecision } from "../src/decisions/service";
+import { sectorModel } from "../src/processes/executors";
 import type { ProcessMotor } from "../src/processes/motor";
 import { outputTooLarge } from "../src/processes/simulate";
 import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
@@ -27,6 +28,7 @@ import { seedAgent } from "./tool-run";
 
 const {
   connections,
+  credentials,
   dbDatabases,
   dbRows,
   dbTables,
@@ -2131,6 +2133,67 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       await wMotor.idle();
       expect(skillErr?.isError).toBe(true);
       expect(skillErr?.content).not.toContain("SECRET_SKILL_BODY");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "sectorModel picks the utility-flagged model on custom credentials and falls back deterministically",
+    async () => {
+      const { db } = server.deps;
+      const makeSectorWithCustom = async (customModels: { id: string; utility?: boolean }[]) => {
+        const credentialId = newId("cred");
+        await db.insert(credentials).values({
+          id: credentialId,
+          workspaceId,
+          label: `Custom ${credentialId}`,
+          provider: "custom",
+          secret: "sealed",
+          keyPreview: "custom",
+          extra: { baseUrl: "http://127.0.0.1:11434/v1", customModels },
+        });
+        const [sec] = await db
+          .insert(sectors)
+          .values({
+            id: newId("sec"),
+            workspaceId,
+            name: `Custom Sector ${++n}`,
+            slug: `custom-sector-${n}`,
+            executionProfile: { credentialId },
+          })
+          .returning();
+        if (!sec) throw new Error("missing sector");
+        return sec;
+      };
+
+      const withUtility = await makeSectorWithCustom([
+        { id: "chat-big" },
+        { id: "fast-util", utility: true },
+      ]);
+      expect(await sectorModel(server.deps, withUtility, null, "claude-haiku-5-5")).toEqual({
+        model: "fast-util",
+        providerKind: "custom",
+      });
+      expect(await sectorModel(server.deps, withUtility, "step-override", "claude-haiku-5-5")).toEqual({
+        model: "step-override",
+        providerKind: "custom",
+      });
+
+      const withNone = await makeSectorWithCustom([{ id: "chat-big" }, { id: "other" }]);
+      expect(await sectorModel(server.deps, withNone, null, "claude-haiku-5-5")).toEqual({
+        model: "chat-big",
+        providerKind: "custom",
+      });
+
+      const withMultiple = await makeSectorWithCustom([
+        { id: "chat-big" },
+        { id: "util-first", utility: true },
+        { id: "util-second", utility: true },
+      ]);
+      expect(await sectorModel(server.deps, withMultiple, null, "claude-haiku-5-5")).toEqual({
+        model: "util-first",
+        providerKind: "custom",
+      });
     },
     SERVER_TEST_MS,
   );
