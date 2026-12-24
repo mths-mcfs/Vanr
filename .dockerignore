@@ -1,0 +1,25 @@
+# Keep secrets, VCS data, dependencies and test/output artifacts out of the build context.
+.git
+.gitignore
+.github
+node_modules
+**/node_modules
+dist
+**/dist
+apps/desktop/build
+apps/desktop/.hutch
+playwright-report
+**/playwright-report
+test-results
+**/test-results
+blob-report
+coverage
+.coverage
+*.log
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.test.*
+**/*.test.*
+docker
