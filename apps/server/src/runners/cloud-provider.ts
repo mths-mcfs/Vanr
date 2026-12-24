@@ -1,6 +1,6 @@
 // The cloud machine behind an interface. The server talks to the machine through the same ops it sends a paired
 // runner (exec, read, write, list), with the same results: the agent's tools don't know where the command runs.
-// E2B is the real provider, locked off until #180 (`cloudProviderFor`); tests use a fake one that runs in a temporary folder. The
+// E2B is the real provider (only with E2B_API_KEY); tests use a fake one that runs in a temporary folder. The
 // screen is an op of its own: an Xvfb on the machine, with xdotool for mouse and keyboard and scrot for the shot.
 import { posix } from "node:path";
 import { type ComputerAction, SCREEN } from "@vanr/engine/models/computer";
@@ -712,12 +712,19 @@ export class E2BProvider implements ComputerProvider {
   }
 }
 
-/**
- * Locked off until #180 closes the cloud findings left from review: no server turns the cloud computer on, even with
- * E2B_API_KEY set. Tests hand the server a fake provider (`opts.cloud`).
- */
-export async function cloudProviderFor(_config: {
-  cloud: { apiKey: string; template: string } | null;
-}): Promise<ComputerProvider | null> {
-  return null;
+/** The installation's provider: E2B with the key; without it, none (only paired runners). */
+export async function cloudProviderFor(
+  config: { cloud: { apiKey: string; template: string } | null },
+  loadSdk: () => Promise<E2BSdk> = async () => (await import("e2b")) as unknown as E2BSdk,
+): Promise<ComputerProvider | null> {
+  if (!config.cloud) return null;
+  let sdk: E2BSdk;
+  try {
+    sdk = await loadSdk();
+  } catch (err) {
+    throw new Error("E2B cloud provider is configured, but the `e2b` package could not be loaded.", {
+      cause: err,
+    });
+  }
+  return new E2BProvider(sdk, { apiKey: config.cloud.apiKey, template: config.cloud.template });
 }
