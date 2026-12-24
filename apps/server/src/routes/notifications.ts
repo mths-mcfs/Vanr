@@ -1,11 +1,12 @@
 // The signed-in person's notification inbox: list by filter, count, mark read, done, snooze and read everything.
 import type { NotificationFilter, NotificationSettings } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
+import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
+import { expectedVersion, versionOf } from "../integrations/versions";
 import {
   accessibleSourceSql,
   countsFor,
@@ -32,13 +33,14 @@ const FILTERS = [
 ] as const satisfies readonly NotificationFilter[];
 
 /** The channel and agent named in the settings must be of this workspace (otherwise the rule would never match). */
-async function checkRefs(deps: AppDeps, workspaceId: string, s: NotificationSettings) {
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+async function checkRefs(db: Db | Tx, workspaceId: string, s: NotificationSettings) {
   const channelIds = [
     ...new Set([...s.rules.flatMap((r) => (r.channelId ? [r.channelId] : [])), ...Object.keys(s.channels)]),
   ];
   const agentIds = [...new Set(s.rules.flatMap((r) => (r.agentId ? [r.agentId] : [])))];
   if (channelIds.length) {
-    const found = await deps.db
+    const found = await db
       .select({ id: channels.id })
       .from(channels)
       .where(and(eq(channels.workspaceId, workspaceId), inArray(channels.id, channelIds)));
@@ -46,7 +48,7 @@ async function checkRefs(deps: AppDeps, workspaceId: string, s: NotificationSett
       throw new HttpError(400, "notification.unknown_channel", "Unknown channel in settings");
   }
   if (agentIds.length) {
-    const found = await deps.db
+    const found = await db
       .select({ id: agents.id })
       .from(agents)
       .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, agentIds)));
@@ -108,20 +110,35 @@ export function registerNotifications(app: Hono<AppEnv>) {
   // of the notices in the inbox.
   app.get(`${WORKSPACE}/notifications/settings`, async (c) => {
     const me = requireMember(c);
-    return c.json(await settingsFor(c.get("deps").db, me.workspaceId, me.userId));
+    const settings = await settingsFor(c.get("deps").db, me.workspaceId, me.userId);
+    c.header("etag", `"${versionOf(settings)}"`);
+    return c.json(settings);
   });
 
-  app.put(`${WORKSPACE}/notifications/settings`, async (c) => {
+  const settingsPatchSchema = settingsSchema
+    .partial()
+    .extend({ expectedVersion: expectedVersion.optional() })
+    .strict();
+
+  const updateSettings = async (c: Ctx) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const next: NotificationSettings = await readJson(c, settingsSchema);
-    if (new Set(next.rules.map((r) => r.id)).size !== next.rules.length)
-      throw new HttpError(400, "notification.duplicate_rule", "Rule ids must be unique");
-    await checkRefs(deps, me.workspaceId, next);
-    await saveSettings(deps.db, me.workspaceId, me.userId, next, deps.now());
+    const { expectedVersion: expected, ...patch } = await readJson(c, settingsPatchSchema);
+    const next = await saveSettings(deps.db, me.workspaceId, me.userId, patch, deps.now(), {
+      expectedVersion: expected,
+      validate: async (candidate, tx) => {
+        if (new Set(candidate.rules.map((r) => r.id)).size !== candidate.rules.length)
+          throw new HttpError(400, "notification.duplicate_rule", "Rule ids must be unique");
+        await checkRefs(tx, me.workspaceId, candidate);
+      },
+    });
     await reclassify(deps, me.workspaceId, me.userId, next);
+    c.header("etag", `"${versionOf(next)}"`);
     return c.json(next);
-  });
+  };
+
+  app.put(`${WORKSPACE}/notifications/settings`, updateSettings);
+  app.patch(`${WORKSPACE}/notifications/settings`, updateSettings);
 
   app.get(`${WORKSPACE}/notifications/counts`, async (c) => {
     const me = requireMember(c);

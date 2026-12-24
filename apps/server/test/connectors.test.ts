@@ -477,6 +477,34 @@ describe("the agent's access", () => {
         call(t.ana, "PUT", path, { scopes: [...first.scopes, beta], version: first.version }),
       );
       expect(again.scopes).toEqual(expect.arrayContaining([alpha, beta]));
+
+      // PUT /access honors optional version for scopes and tools (#167), while keeping incremental keys working.
+      const accessPath = `${t.w}/agents/${t.lia.id}/access`;
+      const acc0 = await ok(call(t.ana, "GET", accessPath));
+      const staleScopes = await call(t.ana, "PUT", accessPath, {
+        scopes: [{ connectionId: "", scope: "chat:read" }],
+        version: read.version,
+      });
+      expect([staleScopes.status, staleScopes.body.error.code]).toEqual([409, "version.stale"]);
+      const staleTools = await call(t.ana, "PUT", accessPath, {
+        tools: { allow: ["gamma"], deny: [] },
+        version: read.version,
+      });
+      expect([staleTools.status, staleTools.body.error.code]).toEqual([409, "version.stale"]);
+      const freshTools = await ok(
+        call(t.ana, "PUT", accessPath, {
+          tools: { allow: ["gamma"], deny: [] },
+          version: acc0.version,
+        }),
+      );
+      expect(freshTools.tools.allow).toEqual(["gamma"]);
+      // Incremental keys still work without version (the Principal Agent strips `*`, so test `all: false` + `tools`).
+      const toggled = await ok(call(t.ana, "PUT", accessPath, { all: false }));
+      expect(toggled.all).toBe(false);
+      const updatedNoVersion = await ok(
+        call(t.ana, "PUT", accessPath, { tools: { allow: ["gamma", "delta"], deny: [] } }),
+      );
+      expect(updatedNoVersion.tools.allow).toEqual(["delta", "gamma"]);
     },
     SERVER_TEST_MS,
   );

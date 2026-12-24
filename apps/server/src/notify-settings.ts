@@ -6,6 +6,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_SETTINGS, MAX_RULES } from "@vanr/engine/notify-rules";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { checkVersion } from "./integrations/versions";
 
 const { notificationSettings, members, workspaces } = schema;
 
@@ -83,20 +84,39 @@ export async function settingsFor(
   return parseSettings(row?.settings);
 }
 
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export async function saveSettings(
   db: Db,
   workspaceId: string,
   userId: string,
-  settings: NotificationSettings,
+  patch: Partial<NotificationSettings>,
   at: Date,
-): Promise<void> {
-  await db
-    .insert(notificationSettings)
-    .values({ workspaceId, userId, settings: { ...settings }, updatedAt: at })
-    .onConflictDoUpdate({
-      target: [notificationSettings.workspaceId, notificationSettings.userId],
-      set: { settings: { ...settings }, updatedAt: at },
-    });
+  opts?: {
+    expectedVersion?: string;
+    validate?: (next: NotificationSettings, tx: Db | Tx) => Promise<void> | void;
+  },
+): Promise<NotificationSettings> {
+  return db.transaction(async (tx) => {
+    await tx
+      .insert(notificationSettings)
+      .values({ workspaceId, userId, settings: {}, updatedAt: at })
+      .onConflictDoNothing({ target: [notificationSettings.workspaceId, notificationSettings.userId] });
+    const [row] = await tx
+      .select({ settings: notificationSettings.settings })
+      .from(notificationSettings)
+      .where(and(eq(notificationSettings.workspaceId, workspaceId), eq(notificationSettings.userId, userId)))
+      .for("update");
+    const current = parseSettings(row?.settings);
+    if (opts?.expectedVersion !== undefined) checkVersion(opts.expectedVersion, current);
+    const next: NotificationSettings = { ...current, ...patch };
+    if (opts?.validate) await opts.validate(next, tx);
+    await tx
+      .update(notificationSettings)
+      .set({ settings: { ...next }, updatedAt: at })
+      .where(and(eq(notificationSettings.workspaceId, workspaceId), eq(notificationSettings.userId, userId)));
+    return next;
+  });
 }
 
 /** The person's timezone in the workspace (the one on the member profile) or the workspace's. */

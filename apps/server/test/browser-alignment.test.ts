@@ -394,4 +394,57 @@ describe("the prompt-injection detector and the alignment critic", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "browser_fill inspects the target and forwards expect fingerprint to browser.act (#183)",
+    async () => {
+      const seen: { op: string; args: Record<string, unknown> }[] = [];
+      const ana = await signedIn(server, "Ana", email("ana"));
+      const { workspaceId, general } = await seedWorkspace(server, ana, "FillExpect");
+      const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
+      const fake = await pairFake(server, ana, workspaceId, {
+        browser: true,
+        open,
+        answer: (req) => {
+          const args = req.args as Record<string, unknown>;
+          seen.push({ op: req.op, args });
+          if (req.op === "browser.open")
+            return {
+              ok: true,
+              data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+            };
+          if (req.op === "browser.inspect")
+            return {
+              ok: true,
+              data: { url: "https://shop.test/form", allowed: true, element: null, fingerprint: "fp-fill-1" },
+            };
+          return {
+            ok: true,
+            data: { ok: true, url: "https://shop.test/form", title: "Form", text: "", tabs: [] },
+          };
+        },
+      });
+      await server.deps.db
+        .update(schema.agents)
+        .set({ environmentId: fake.runnerId })
+        .where(eq(schema.agents.id, lia.id));
+      const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!agent) throw new Error("agent gone");
+      const tools = await environmentToolsFor({ deps: server.deps, agent });
+      const run = await toolRun(server, { workspaceId, agent, channelId: general, asker: ana, tools });
+      const res = await run.call("browser_fill", { target: "#q", text: "hello" }, { runId: newId("run") });
+      expect(res.isError).toBe(false);
+      expect(seen.find((r) => r.op === "browser.inspect")?.args).toMatchObject({
+        action: "fill",
+        selector: "#q",
+      });
+      expect(seen.find((r) => r.op === "browser.act")?.args).toMatchObject({
+        action: "fill",
+        selector: "#q",
+        text: "hello",
+        expect: "fp-fill-1",
+      });
+    },
+    SERVER_TEST_MS,
+  );
 });

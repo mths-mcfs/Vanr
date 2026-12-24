@@ -128,9 +128,10 @@ const accessInput = z
       allow: z.array(z.string().max(96)).max(200),
       deny: z.array(z.string().max(96)).max(200),
     }),
+    version: expectedVersion,
   })
   .partial()
-  .strict() satisfies z.ZodType<AccessInput>;
+  .strict() satisfies z.ZodType<AccessInput & { version?: string }>;
 const identityInput = z.object({
   connector: z.string().min(1).max(64),
   apiKey: z.string().trim().min(8).max(2000).optional(),
@@ -479,8 +480,12 @@ export function registerConnectors(app: Hono<AppEnv>) {
     requireActiveAgent(agent);
     const input = await readJson(c, accessInput);
     const active = await liveConnections(deps, me.workspaceId);
-    await replaceGrants(deps.db, me.workspaceId, agent.id, (current) =>
-      validateGrants(applyAccessInput(current, input, active), active),
+    await replaceGrants(
+      deps.db,
+      me.workspaceId,
+      agent.id,
+      (current) => validateGrants(applyAccessInput(current, input, active), active),
+      input.version,
     );
     return c.json(await accessOf(deps, me.workspaceId, agent.id));
   });

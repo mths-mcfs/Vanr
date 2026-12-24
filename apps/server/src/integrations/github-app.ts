@@ -74,17 +74,18 @@ function repoTargets(tool: string, args: Record<string, unknown>): string[] {
 }
 
 /**
- * The agent's repository restriction applied to a call of the GitHub connector. With an empty list, everything
- * passes. With a list, the call has to name only allowed repositories; a call that names none (a loose search,
- * listing the owner's) is rejected, because it would reach the others.
- * Returns the reason for the rejection or null.
+ * The agent's repository restriction applied to a call of the GitHub connector. `null`/`undefined` means no
+ * restriction; an explicit empty list `[]` fails closed and allows no repositories. With a non-empty list, the
+ * call has to name only allowed repositories; a call that names none (a loose search, listing the owner's) is
+ * rejected, because it would reach the others. Returns the reason for the rejection or null.
  */
 export function repoRefusal(
-  patterns: readonly string[],
+  patterns: readonly string[] | null | undefined,
   tool: string,
   args: Record<string, unknown>,
 ): string | null {
-  if (patterns.length === 0 || REPO_FREE_TOOLS.has(tool)) return null;
+  if (patterns == null || REPO_FREE_TOOLS.has(tool)) return null;
+  if (patterns.length === 0) return "This agent can't use any GitHub repositories.";
   const allowed = patterns.join(", ");
   const targets = repoTargets(tool, args);
   if (targets.length === 0)
@@ -415,9 +416,8 @@ export async function repositoriesOf(deps: AppDeps, workspaceId: string): Promis
   return { connected: true, accounts };
 }
 
-/** Is the repository `owner/repo` allowed for the agent? An empty list allows all. */
+/** Is the repository `owner/repo` allowed for the agent? An empty list allows none (fail-closed). */
 function repoAllowed(patterns: readonly string[], fullName: string): boolean {
-  if (patterns.length === 0) return true;
   const [owner] = fullName.toLowerCase().split("/");
   return patterns.some((p) => {
     const lower = p.toLowerCase();

@@ -15,10 +15,11 @@ import { createSealer, keyPreview, type Sealer } from "@vanr/engine/seal";
 import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";
-import { HttpError, notFound } from "../http";
+import { conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { checkServerUrl, type NetPolicy } from "./net";
 import { client, type S3Settings, s3Blobs, testS3 } from "./s3";
+import { checkVersion, versionOf } from "./versions";
 
 const { workspaceStorage, files, fileVersions } = schema;
 type StorageRow = typeof workspaceStorage.$inferSelect;
@@ -33,6 +34,49 @@ const WORKSPACE_KEY = /^files\/([^/]+)\//;
 const CACHE_MS = 5_000;
 
 export const storageSealer = (authSecret: string): Sealer => createSealer(authSecret, "storage");
+
+const storagePayload = (row: StorageRow) => ({
+  kind: row.kind,
+  s3: row.s3,
+  secret: row.secret,
+  updatedAt: row.updatedAt.toISOString(),
+});
+
+/** Opaque version of the saved storage row (null when never configured), exposed via ETag. */
+export const storageVersionOf = (row: StorageRow | null): string | null =>
+  row ? versionOf(storagePayload(row)) : null;
+
+const storageChanged = () =>
+  conflict("storage.changed", "Storage settings changed while saving; reload and try again");
+
+async function writeStorageRow(
+  tx: Db,
+  workspaceId: string,
+  exists: boolean,
+  values: Partial<typeof workspaceStorage.$inferInsert> &
+    Pick<typeof workspaceStorage.$inferInsert, "kind" | "updatedAt">,
+): Promise<StorageRow> {
+  if (!exists) {
+    const [inserted] = await tx
+      .insert(workspaceStorage)
+      .values({ workspaceId, ...values })
+      .onConflictDoNothing({ target: workspaceStorage.workspaceId })
+      .returning();
+    if (!inserted) throw storageChanged();
+    return inserted;
+  }
+  const [saved] = await tx
+    .update(workspaceStorage)
+    .set(values)
+    .where(eq(workspaceStorage.workspaceId, workspaceId))
+    .returning();
+  if (!saved) throw new Error("storage update failed");
+  return saved;
+}
+
+const verifyExpected = (expected: string | null | undefined, current: StorageRow | null) => {
+  if (expected !== undefined) checkVersion(expected, current ? storagePayload(current) : null);
+};
 
 function toMigration(m: StorageMigrationRow | null): StorageMigration | null {
   return m ? { status: m.status, copied: m.copied, total: m.total, error: m.error } : null;
@@ -122,47 +166,46 @@ const probe = (deps: AppDeps, cfg: S3ConfigRow, keys: S3Keys) =>
 export async function saveStorage(
   deps: AppDeps,
   workspaceId: string,
-  input: StorageInput,
+  input: StorageInput & { expectedVersion?: string | null },
 ): Promise<StorageRow> {
-  const at = deps.now();
   if (input.kind === "builtin") {
-    const [row] = await deps.db
-      .insert(workspaceStorage)
-      .values({ workspaceId, kind: "builtin", updatedAt: at })
-      .onConflictDoUpdate({ target: workspaceStorage.workspaceId, set: { kind: "builtin", updatedAt: at } })
-      .returning();
-    if (!row) throw new Error("storage upsert failed");
+    const row = await deps.db.transaction(async (tx) => {
+      const current = await storageLock.row(tx, workspaceId, "update");
+      verifyExpected(input.expectedVersion, current);
+      return writeStorageRow(tx, workspaceId, current !== null, { kind: "builtin", updatedAt: deps.now() });
+    });
     storageCache.delete(workspaceId);
     return row;
   }
   const { cfg, keys } = await resolveInput(deps, workspaceId, input.s3);
-  // Before the bucket test (no network for a change that can't be accepted anyway); the check that counts
-  // is the one in the transaction below.
-  await deps.db.transaction((tx) => assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg));
+  // Before the bucket test (no network for a change that can't be accepted anyway); capture the row version so a
+  // concurrent save finishing during the probe is rejected under lock instead of silently overwritten.
+  const seen = await deps.db.transaction(async (tx) => {
+    const current = await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
+    verifyExpected(input.expectedVersion, current);
+    return current;
+  });
+  const seenVersion = storageVersionOf(seen);
   const test = await probe(deps, cfg, keys);
   if (!test.ok)
     throw new HttpError(400, "storage.bucket_check_failed", "The bucket did not pass the test", {
       steps: test.steps,
     });
-  const values = {
-    kind: "s3" as const,
-    s3: cfg,
-    secret: storageSealer(deps.config.authSecret).seal(JSON.stringify(keys)),
-    accessKeyIdPreview: keyPreview(keys.accessKeyId),
-    secretPreview: keyPreview(keys.secretAccessKey),
-    updatedAt: at,
-  };
+  const sealedSecret = storageSealer(deps.config.authSecret).seal(JSON.stringify(keys));
   // Checking and saving are one step: the row lock waits for any Drive write that is recording a file
   // in the saved bucket right now (it holds the same row shared), and then counts that file too.
   const row = await deps.db.transaction(async (tx) => {
-    await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
-    const [saved] = await tx
-      .insert(workspaceStorage)
-      .values({ workspaceId, ...values })
-      .onConflictDoUpdate({ target: workspaceStorage.workspaceId, set: values })
-      .returning();
-    if (!saved) throw new Error("storage upsert failed");
-    return saved;
+    const current = await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
+    verifyExpected(input.expectedVersion, current);
+    if (storageVersionOf(current) !== seenVersion) throw storageChanged();
+    return writeStorageRow(tx, workspaceId, seen !== null, {
+      kind: "s3",
+      s3: cfg,
+      secret: sealedSecret,
+      accessKeyIdPreview: keyPreview(keys.accessKeyId),
+      secretPreview: keyPreview(keys.secretAccessKey),
+      updatedAt: deps.now(),
+    });
   });
   storageCache.delete(workspaceId);
   return row;
@@ -189,9 +232,14 @@ export const storageLock = {
 };
 
 /** Locks the storage row and rejects a new destination while the saved one is the only copy of a file. */
-async function assertDestinationFree(tx: Db, local: BlobStore, workspaceId: string, next: S3ConfigRow) {
+async function assertDestinationFree(
+  tx: Db,
+  local: BlobStore,
+  workspaceId: string,
+  next: S3ConfigRow,
+): Promise<StorageRow | null> {
   const current = await storageLock.row(tx, workspaceId, "update");
-  if (!current?.s3 || sameDestination(current.s3, next)) return;
+  if (!current?.s3 || sameDestination(current.s3, next)) return current;
   const held = await filesOnlyInBucket(tx, local, workspaceId);
   if (held > 0)
     throw new HttpError(
@@ -200,6 +248,7 @@ async function assertDestinationFree(tx: Db, local: BlobStore, workspaceId: stri
       "The saved bucket still holds this workspace's files; keep its endpoint, bucket and prefix",
       { files: held, endpoint: current.s3.endpoint, bucket: current.s3.bucket, prefix: current.s3.prefix },
     );
+  return current;
 }
 
 /**
