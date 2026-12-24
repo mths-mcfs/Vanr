@@ -621,8 +621,8 @@ export class FakeConnections {
           if (unknown !== undefined)
             return fail(400, "access.unknown_connection", "That connection is not active");
           for (const [connectionId, on] of Object.entries(params.connectors as Record<string, boolean>)) {
-            next = next.filter((g) => g.connectionId !== connectionId);
             if (on) next.push({ connectionId, scope: "connector:*" });
+            else next = next.filter((g) => g.connectionId !== connectionId);
           }
         }
         if (params.tools !== undefined) {

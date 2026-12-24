@@ -138,7 +138,10 @@ function stableJson(value: unknown): string {
   );
 }
 
-function sameNonDndSettings(a: NotificationSettingsView, b: NotificationSettingsView): boolean {
+function sameNonDndSettings(
+  a: NotificationSettings | NotificationSettingsView,
+  b: NotificationSettings | NotificationSettingsView,
+): boolean {
   const { dndUntil: _da, ...restA } = withoutVersion(a);
   const { dndUntil: _db, ...restB } = withoutVersion(b);
   return stableJson(restA) === stableJson(restB);
@@ -250,7 +253,13 @@ function PreferencesForm({
     if (draftRef.current === null) {
       draftBaseRef.current = confirmedRef.current;
     }
-    replaceDraft({ ...s, ...patch });
+    const next = { ...s, ...patch };
+    if (sameNonDndSettings(next, draftBaseRef.current)) {
+      draftBaseRef.current = confirmedRef.current;
+      replaceDraft(null);
+      return;
+    }
+    replaceDraft(next);
   };
   const dirty = draft !== null && stableJson(draft) !== stableJson(withoutVersion(draftBaseRef.current));
   const time = (iso: string) =>
@@ -431,7 +440,13 @@ function PreferencesForm({
     if (draftRef.current === null) {
       draftBaseRef.current = confirmedRef.current;
     }
-    replaceDraft({ ...(draftRef.current ?? withoutVersion(confirmedRef.current)), push: true });
+    const next = { ...(draftRef.current ?? withoutVersion(confirmedRef.current)), push: true };
+    if (sameNonDndSettings(next, draftBaseRef.current)) {
+      draftBaseRef.current = confirmedRef.current;
+      replaceDraft(null);
+      return;
+    }
+    replaceDraft(next);
   };
 
   const onEnableDevice = async () => {

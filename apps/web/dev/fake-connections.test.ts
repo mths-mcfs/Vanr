@@ -79,4 +79,62 @@ describe("fake-connections setAgentAccess (#167)", () => {
     expect(clearedScopes.builtins.find((b) => b.scope === "wiki:read")?.enabled).toBe(false);
     expect(clearedScopes.version).toBe(withTool.version);
   });
+
+  test("preserves explicit scopes when connectors enables a connection, advances version, and rejects stale writes with 409", async () => {
+    const server = newServer();
+    const { runtime } = newTestRuntime({
+      path: `/workspace/${WS}`,
+      signedInAs: "usr_jonas",
+      server,
+    });
+    const client = runtime.api.client.api;
+
+    const enabled = await client.setAgentAccess({
+      workspaceId: WS,
+      agentId: AGENT,
+      body: { connectors: { con_github: true } },
+    });
+    expect(enabled.connectors.find((c) => c.connectionId === "con_github")?.state).toBe("write");
+    expect(enabled.connectors.find((c) => c.connectionId === "con_github")?.scopes).toEqual([]);
+
+    const updated = await client.setAgentAccess({
+      workspaceId: WS,
+      agentId: AGENT,
+      body: {
+        scopes: [{ connectionId: "con_github", scope: "linear:read" }],
+        connectors: { con_github: true },
+        version: enabled.version,
+      },
+    });
+    expect(updated.connectors.find((c) => c.connectionId === "con_github")?.state).toBe("write");
+    expect(updated.connectors.find((c) => c.connectionId === "con_github")?.scopes).toEqual(["linear:read"]);
+    expect(updated.version).not.toBe(enabled.version);
+
+    let caught: unknown;
+    try {
+      await client.setAgentAccess({
+        workspaceId: WS,
+        agentId: AGENT,
+        body: { scopes: [], version: enabled.version },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(409);
+
+    const afterConflict = await client.getAgentAccess({ workspaceId: WS, agentId: AGENT });
+    expect(afterConflict.connectors.find((c) => c.connectionId === "con_github")?.scopes).toEqual([
+      "linear:read",
+    ]);
+    expect(afterConflict.version).toBe(updated.version);
+
+    const disabled = await client.setAgentAccess({
+      workspaceId: WS,
+      agentId: AGENT,
+      body: { connectors: { con_github: false } },
+    });
+    expect(disabled.connectors.find((c) => c.connectionId === "con_github")?.state).toBe("none");
+    expect(disabled.connectors.find((c) => c.connectionId === "con_github")?.scopes).toEqual([]);
+  });
 });
