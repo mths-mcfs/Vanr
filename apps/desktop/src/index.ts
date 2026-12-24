@@ -11,6 +11,7 @@ export * from "./electrobun-adapter.ts";
 export * from "./hotkeys.ts";
 export * from "./log-buffer.ts";
 export * from "./notifications.ts";
+export * from "./os-lifecycle.ts";
 export * from "./runner-supervisor.ts";
 export * from "./setup-rpc.ts";
 export * from "./shell-bridge.ts";

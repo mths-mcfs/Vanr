@@ -89,7 +89,10 @@ declare module "electrobun/main" {
     activate(): void;
     focus(): void;
     minimize(): void;
+    getFrame?(): { x?: number; y?: number; width: number; height: number };
+    getBounds?(): { x?: number; y?: number; width: number; height: number };
     on(name: string, handler: (event: ElectrobunEvent) => void): void;
+    off?(name: string, handler: (event: ElectrobunEvent) => void): void;
   }
 
   export class Tray {
