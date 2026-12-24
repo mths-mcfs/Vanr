@@ -317,7 +317,11 @@ async function changeProcessMemory(
       : {}),
     ...(u.path !== undefined ? { path: path ?? null } : {}),
   };
-  const updated = await changeMemory(tx, deps.now(), row.id, change, { ...meta, op: "update" });
+  const updated = await changeMemory(tx, deps.now(), row.id, change, {
+    ...meta,
+    op: "update",
+    dropNoopText: true,
+  });
   return { output: { memoryId: updated.id, kind: updated.kind, path: updated.path, text: updated.text } };
 }
 const taskViewer = (workspaceId: string, actor: ActorRef) =>

@@ -597,6 +597,31 @@ describe("what an issue points to", () => {
       (await updateIssue(server.deps, row, { fileIds: [mine], assignee: person(beto) }, person(ana))).fileIds,
     ).toEqual([mine]);
   });
+
+  test("moving to an inaccessible private project with a status doesn't reveal its board columns", async () => {
+    const privateProjectId = newId("prj");
+    await server.deps.db.insert(schema.projects).values({
+      id: privateProjectId,
+      workspaceId,
+      name: "Private board",
+      visibility: "private",
+      createdBy: ana.user.id,
+    });
+    const row = await createIssue(server.deps, { workspaceId, title: "Move me", author: person(ana) });
+    const attempt = server.deps.db.transaction((tx) =>
+      updateIssueTx(server.deps, tx, row, { projectId: privateProjectId }, person(beto), {
+        viewer: viewer(beto),
+        status: "done",
+      }),
+    );
+    expect(await notFoundOf(attempt)).toEqual({
+      status: 404,
+      code: "not_found",
+      message: "Project not found",
+    });
+    const unchanged = await issueById(server.deps.db, workspaceId, row.id);
+    expect(unchanged.projectId).toBeNull();
+  });
 });
 
 async function ownMessage(): Promise<string> {

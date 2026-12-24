@@ -2043,6 +2043,13 @@ export async function updateIssueTx(
   const viewer = opts.viewer ?? viewerFromActor(current.workspaceId, by);
   const currentProjectAccess = await assertTaskAccess(txDb, viewer, current, "edit");
 
+  const projectChanged = nextProjectId !== current.projectId;
+  let targetProjectAccess: ProjectAccess | null = currentProjectAccess;
+  if (projectChanged) {
+    targetProjectAccess =
+      nextProjectId !== null ? await requireProjectAccess(txDb, viewer, nextProjectId, "edit_task") : null;
+  }
+
   let requestedColumnId = change.columnId;
   if (opts.status !== undefined) {
     if (change.columnId !== undefined)
@@ -2051,13 +2058,6 @@ export async function updateIssueTx(
     const column = columns.find((c) => c.stage === opts.status);
     if (!column) throw new HttpError(400, "issue.column_missing", `The board has no "${opts.status}" column`);
     requestedColumnId = column.id;
-  }
-
-  const projectChanged = nextProjectId !== current.projectId;
-  let targetProjectAccess: ProjectAccess | null = currentProjectAccess;
-  if (projectChanged) {
-    targetProjectAccess =
-      nextProjectId !== null ? await requireProjectAccess(txDb, viewer, nextProjectId, "edit_task") : null;
   }
 
   const nextParentId = change.parentId !== undefined ? change.parentId : current.parentId;

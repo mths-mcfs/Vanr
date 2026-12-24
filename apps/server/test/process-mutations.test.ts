@@ -5,6 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { PropDef } from "@vanr/engine/props";
 import { and, eq } from "drizzle-orm";
+import { changeMemory } from "../src/agent-memory";
 import type { ProcessMotor } from "../src/processes/motor";
 import { mutationPort } from "../src/processes/mutations";
 import type { RunningServer } from "../src/server";
@@ -694,13 +695,50 @@ describe("mutate_workspace: post-review regressions", () => {
     );
 
     const noopId = await createMemory({ text: "Current", scope: "sector" });
-    await server.deps.db.update(memories).set({ textBefore: "Older" }).where(eq(memories.id, noopId));
+    await server.deps.db
+      .update(memories)
+      .set({ textBefore: "Older", editorUserId: "usr_keep", verified: false })
+      .where(eq(memories.id, noopId));
     const noop = await runStep(mutationStep("memory", "update", { memoryId: noopId, text: "Current" }));
     expect(noop.run?.status).toBe("succeeded");
     expect((await server.deps.db.select().from(memories).where(eq(memories.id, noopId)))[0]).toMatchObject({
       text: "Current",
       textBefore: "Older",
+      editorUserId: "usr_keep",
+      verified: false,
     });
+  });
+
+  test("changeMemory keeps verified on a same-text update", async () => {
+    const id = await createMemory({ text: "Same text", scope: "sector" });
+    await server.deps.db.update(memories).set({ verified: false }).where(eq(memories.id, id));
+    const updated = await changeMemory(
+      server.deps.db,
+      server.deps.now(),
+      id,
+      { text: "Same text", verified: true },
+      { op: "update", author: by(), reason: "same text" },
+    );
+    expect(updated.verified).toBe(true);
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, id)))[0]?.verified).toBe(true);
+  });
+
+  test("a same-text update on a superseded precedent is refused while pinning it still works", async () => {
+    const id = await createMemory({ text: "Net 15", scope: "sector" });
+    const successorId = await createMemory({ text: "Successor", scope: "sector" });
+    await server.deps.db.update(memories).set({ supersededBy: successorId }).where(eq(memories.id, id));
+    const same = await runStep(mutationStep("memory", "update", { memoryId: id, text: "Net 15" }));
+    expect(same.run?.status).toBe("failed");
+    expect(`${same.run?.errorCode} ${same.step?.error}`).toContain("superseded");
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, id)))[0]?.text).toBe("Net 15");
+    const pinned = await changeMemory(
+      server.deps.db,
+      server.deps.now(),
+      id,
+      { pinned: true },
+      { op: "update", author: by(), reason: "pin" },
+    );
+    expect(pinned.pinned).toBe(true);
   });
 
   test("issue update with status does not reveal a private project or its missing column", async () => {
