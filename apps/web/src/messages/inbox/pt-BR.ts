@@ -107,6 +107,10 @@ export default {
   "prefs.back": "Todas as preferências de avisos",
   "prefs.delivery": "Como os avisos chegam",
   "prefs.push": "Push nos meus aparelhos quando algo precisa de mim",
+  "prefs.pushUnsupported": "Este navegador não oferece suporte a notificações push.",
+  "prefs.pushDenied":
+    "As notificações push estão bloqueadas neste navegador. Permita nas configurações do navegador e tente de novo.",
+  "prefs.pushFailed": "Não foi possível ativar as notificações push neste aparelho. Tente de novo.",
   "prefs.email": "E-mail quando um pedido espera sem eu ver",
   "prefs.emailDelay": "Enviar esse e-mail",
   "prefs.emailNow": "Na hora",

@@ -171,6 +171,11 @@ const Bodies = {
   }),
   storage: z.object({ kind: z.enum(["builtin", "s3"]) }),
   notification: z.object({ notificationId: z.string() }),
+  pushSubscription: z.object({
+    endpoint: z.string().min(1).max(2048),
+    keys: z.object({ p256dh: z.string().min(1).max(200), auth: z.string().min(1).max(100) }).strict(),
+  }),
+  pushEndpoint: z.object({ endpoint: z.string().min(1).max(2048) }),
   notices: z.object({
     filter: z.enum(FILTERS).default("all"),
     cursor: z.coerce.number().int().min(0).optional(),
@@ -274,6 +279,12 @@ class ServedSocket extends FakeSocket {
   }
 }
 
+/** Synthetic uncompressed P-256 point (65 bytes, 0x04 prefix) in base64url for the dev fake server. */
+export const FAKE_PUSH_PUBLIC_KEY = btoa(String.fromCharCode(4, ...new Uint8Array(64).fill(1)))
+  .replace(/\+/g, "-")
+  .replace(/\//g, "_")
+  .replace(/=+$/, "");
+
 export type FakeServerOptions = {
   seed?: SeedName;
   now?: () => Date;
@@ -299,6 +310,11 @@ export class FakeServer {
   notifications: FakeNotification[] = [];
   /** Notification preferences, by `${workspaceId}/${userId}`. */
   notificationSettings = new Map<string, T.NotificationSettings>();
+  /** Web Push subscriptions, by `${userId}\0${endpoint}`. */
+  pushSubscriptions = new Map<
+    string,
+    { id: string; userId: string; endpoint: string; p256dh: string; auth: string }
+  >();
   /** Approvals waiting, as the ids of the people they wait for, by workspace. */
   approvals = new Map<string, string[]>();
   /** Every email the server "sent", newest last. */
@@ -1090,6 +1106,7 @@ export class FakeServer {
     this.chat.pins = [];
     this.chat.followers.clear();
     this.notificationSettings.clear();
+    this.pushSubscriptions.clear();
     this.approvals.clear();
     this.accounts.clear();
     this.sessions.clear();
@@ -1847,6 +1864,35 @@ export class FakeServer {
       if (!Array.isArray(settings.rules) || settings.rules.length > 50) return invalid();
       this.notificationSettings.set(`${scope.workspaceId}/${scope.user.id}`, settings);
       return reply(200, settings);
+    },
+    getPushKey: (_params, session) => {
+      if (this.userOf(session) === undefined) return unauthorized();
+      return reply(200, { publicKey: FAKE_PUSH_PUBLIC_KEY });
+    },
+    createPushSubscription: (params, session) => {
+      const user = this.userOf(session);
+      if (user === undefined) return unauthorized();
+      const body = Bodies.pushSubscription.safeParse(params);
+      if (!body.success) return invalid();
+      const key = `${user.id}\0${body.data.endpoint}`;
+      const existing = this.pushSubscriptions.get(key);
+      const id = existing?.id ?? this.id("psub");
+      this.pushSubscriptions.set(key, {
+        id,
+        userId: user.id,
+        endpoint: body.data.endpoint,
+        p256dh: body.data.keys.p256dh,
+        auth: body.data.keys.auth,
+      });
+      return reply(200, { id });
+    },
+    clearPushSubscriptions: (params, session) => {
+      const user = this.userOf(session);
+      if (user === undefined) return unauthorized();
+      const query = Bodies.pushEndpoint.safeParse(params);
+      if (!query.success) return invalid();
+      const removed = this.pushSubscriptions.delete(`${user.id}\0${query.data.endpoint}`) ? 1 : 0;
+      return reply(200, { removed });
     },
 
     getUsageReport: (params, session) => {

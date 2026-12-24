@@ -170,7 +170,111 @@ describe("notification preferences", () => {
     await app.user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("heading", { level: 2, name: "How you are reached" })).toBeDefined();
   });
+
+  test("turning push on refuses when permission is denied and never subscribes", async () => {
+    await withBrowserPush(
+      {
+        serviceWorker: {
+          register: async () => {
+            throw new Error("must not register when denied");
+          },
+          getRegistration: async () => undefined,
+        },
+        notification: { permission: "default", requestPermission: async () => "denied" },
+      },
+      async () => {
+        const server = newServer();
+        server.notificationSettings.set("workspace_birchwood/usr_ana", {
+          ...DEFAULT_NOTIFICATION_SETTINGS,
+          push: false,
+        });
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        const toggle = await screen.findByRole("switch", {
+          name: "Push to my devices when something needs me",
+        });
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+        await app.user.click(toggle);
+        expect(
+          await screen.findByText(
+            "Push notifications are blocked in this browser. Allow them in your browser settings and try again.",
+          ),
+        ).toBeDefined();
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+        expect(server.pushSubscriptions.size).toBe(0);
+      },
+    );
+  });
+
+  test("turning push on subscribes the device and turning it off unsubscribes without blocking save", async () => {
+    const endpoint = "https://fcm.googleapis.com/fcm/send/pref-1";
+    let currentSub: {
+      endpoint: string;
+      toJSON: () => PushSubscriptionJSON;
+      unsubscribe: () => Promise<boolean>;
+    } | null = null;
+    const registration = {
+      pushManager: {
+        subscribe: async () => {
+          currentSub = {
+            endpoint,
+            toJSON: () => ({ endpoint, keys: { p256dh: "p256dh-pref", auth: "auth-pref" } }),
+            unsubscribe: async () => {
+              currentSub = null;
+              return true;
+            },
+          };
+          return currentSub;
+        },
+        getSubscription: async () => currentSub,
+      },
+    };
+    await withBrowserPush(
+      {
+        serviceWorker: { register: async () => registration, getRegistration: async () => registration },
+        notification: { permission: "default", requestPermission: async () => "granted" },
+      },
+      async () => {
+        const server = newServer();
+        server.notificationSettings.set("workspace_birchwood/usr_ana", {
+          ...DEFAULT_NOTIFICATION_SETTINGS,
+          push: false,
+        });
+        const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+        const toggle = await screen.findByRole("switch", {
+          name: "Push to my devices when something needs me",
+        });
+        await app.user.click(toggle);
+        await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+        expect(server.pushSubscriptions.size).toBe(1);
+        await app.user.click(toggle);
+        await waitFor(() => expect(server.pushSubscriptions.size).toBe(0));
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+      },
+    );
+  });
 });
+
+async function withBrowserPush(
+  env: { serviceWorker: unknown; notification: unknown },
+  run: () => Promise<void>,
+) {
+  const prevSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+  const prevNotification = Object.getOwnPropertyDescriptor(window, "Notification");
+  const prevPushManager = Object.getOwnPropertyDescriptor(window, "PushManager");
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: env.serviceWorker });
+  Object.defineProperty(window, "Notification", { configurable: true, value: env.notification });
+  Object.defineProperty(window, "PushManager", { configurable: true, value: class PushManager {} });
+  try {
+    await run();
+  } finally {
+    if (prevSw) Object.defineProperty(navigator, "serviceWorker", prevSw);
+    else Reflect.deleteProperty(navigator, "serviceWorker");
+    if (prevNotification) Object.defineProperty(window, "Notification", prevNotification);
+    else Reflect.deleteProperty(window, "Notification");
+    if (prevPushManager) Object.defineProperty(window, "PushManager", prevPushManager);
+    else Reflect.deleteProperty(window, "PushManager");
+  }
+}
 
 const base: AppNotification = {
   id: "n",
