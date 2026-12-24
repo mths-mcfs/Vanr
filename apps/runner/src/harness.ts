@@ -17,7 +17,7 @@ import { type AcpConfig, ensureDir, writePrivate } from "./config";
 import { maybe, parseLine } from "./lines";
 import { MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV, type McpBridge, type ToolOutcome } from "./mcp";
 import { sandboxed } from "./ops";
-import { killProcessTreeResult, type ProcessTreeKillResult } from "./process-tree";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type AgentAcpState,
   type AgentCli,
@@ -659,7 +659,7 @@ export class Harnesses {
       });
       child.on("close", (code) => {
         clearTimeout(timer);
-        if (killTimer) {
+        if (killTimer && (!child.pid || !processGroupAlive(child.pid))) {
           clearTimeout(killTimer);
           killTimer = null;
         }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { killProcessTree, killProcessTreeResult, processTreeAlive } from "./process-tree";
+import { killProcessTree, killProcessTreeResult, processGroupAlive, processTreeAlive } from "./process-tree";
 
 describe("process tree", () => {
   test("POSIX kills the whole process group and probes it with signal 0", () => {
@@ -26,6 +26,47 @@ describe("process tree", () => {
     };
     expect(processTreeAlive(99, { platform: "linux", kill })).toBe(true);
     expect(killProcessTree(99, "SIGTERM", { platform: "linux", kill })).toBe(false);
+  });
+
+  test("processGroupAlive probes the POSIX group, treats ESRCH as dead and EPERM as alive, and is false on Windows", () => {
+    const calls: [number, NodeJS.Signals | 0][] = [];
+    const alive = processGroupAlive(4321, {
+      platform: "linux",
+      kill: (pid, signal) => {
+        calls.push([pid, signal]);
+        return true;
+      },
+    });
+    expect(alive).toBe(true);
+    expect(calls).toEqual([[-4321, 0]]);
+    expect(
+      processGroupAlive(4321, {
+        platform: "darwin",
+        kill: () => {
+          const err = new Error("gone") as NodeJS.ErrnoException;
+          err.code = "ESRCH";
+          throw err;
+        },
+      }),
+    ).toBe(false);
+    expect(
+      processGroupAlive(4321, {
+        platform: "linux",
+        kill: () => {
+          const err = new Error("denied") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        },
+      }),
+    ).toBe(true);
+    expect(
+      processGroupAlive(4321, {
+        platform: "win32",
+        kill: () => {
+          throw new Error("Windows must not probe a POSIX group");
+        },
+      }),
+    ).toBe(false);
   });
 
   test("Windows uses taskkill /PID <pid> /T /F instead of a negative pid", () => {

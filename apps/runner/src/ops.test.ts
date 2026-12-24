@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunnerFrame, TerminalState } from "@vanr/engine/runner-protocol";
@@ -424,3 +424,55 @@ test("interactive POSIX PTY timeout immediately rejects stdin/resize and emits c
   expect(activeHandle?.write("late\n")).toBe(false);
   expect(activeHandle?.resize(90, 24)).toBe(false);
 });
+
+test.skipIf(process.platform === "win32")(
+  "cancel escalation still SIGKILLs a descendant that ignores SIGTERM after the direct child closes",
+  async () => {
+    const pidFile = join(dir, "stubborn-descendant.pid");
+    const ctrl = new AbortController();
+    const run = execOp(
+      { ...ctx([]), signal: ctrl.signal },
+      {
+        command: `( trap '' TERM; while :; do sleep 0.05; done ) </dev/null >/dev/null 2>&1 & echo $! > '${pidFile}'; wait`,
+        killGraceMs: 150,
+        timeoutSeconds: 10,
+      },
+    );
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "EPERM";
+      }
+    };
+    let descendant = 0;
+    try {
+      const untilPid = Date.now() + 5000;
+      while (!existsSync(pidFile) && Date.now() < untilPid) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(existsSync(pidFile)).toBe(true);
+      descendant = Number(readFileSync(pidFile, "utf8").trim());
+      expect(descendant).toBeGreaterThan(0);
+      expect(alive(descendant)).toBe(true);
+      ctrl.abort();
+      const result = await run;
+      expect(result.exitCode).toBe(130);
+      const untilDead = Date.now() + 3000;
+      while (alive(descendant) && Date.now() < untilDead) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(alive(descendant)).toBe(false);
+    } finally {
+      if (descendant > 0) {
+        try {
+          process.kill(descendant, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+  },
+  15_000,
+);

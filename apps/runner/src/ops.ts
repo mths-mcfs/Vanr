@@ -47,7 +47,7 @@ import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import type { LedgerRun } from "./op-ledger";
-import { killProcessTreeResult, type ProcessTreeKillResult } from "./process-tree";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -373,7 +373,7 @@ export async function execOp(
       const close = (code: number | null) => {
         inputOpen = false;
         clearTimeout(timer);
-        if (killTimer) {
+        if (killTimer && (pid === undefined || !processGroupAlive(pid))) {
           clearTimeout(killTimer);
           killTimer = null;
         }

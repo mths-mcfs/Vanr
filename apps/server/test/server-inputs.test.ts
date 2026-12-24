@@ -270,6 +270,21 @@ describe("PowerShell install script", () => {
     expect(ps).toContain("process.versions.node");
     expect(ps).toContain("'pair', '--server', $Server");
     expect(ps).toContain("$env:VANR_RUNNER_HOME");
+    expect(ps).toContain("$HomeDir = $env:VANR_RUNNER_HOME");
+    expect(ps).toContain(
+      "if ([string]::IsNullOrWhiteSpace($HomeDir)) { $HomeDir = Join-Path $HOME $DirName }",
+    );
+    expect(ps).toContain("$env:VANR_RUNNER_HOME = $HomeDir");
+    expect(ps).toContain("$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')");
+    expect(ps).toContain(`\`$env:VANR_RUNNER_HOME = '`);
+    expect(ps).toContain(`$HomeDir.Replace("'", "''")`);
+    expect(ps).toContain(`$Runtime.Replace("'", "''")`);
+    expect(ps).toContain(`$Bundle.Replace("'", "''")`);
+    expect(ps).toContain("-Encoding UTF8");
+    expect(ps).not.toContain("-Encoding ASCII");
+    expect(ps).toContain("chcp 65001 >nul");
+    expect(ps).toContain("[System.IO.File]::WriteAllLines");
+    expect(ps).toContain("[System.Text.UTF8Encoding]::new($false)");
     expect(ps).toContain("run vanr-runner inside WSL2 (Linux)");
     // Every scheduled-task construction call must sit inside the try block that falls back to Startup.
     const serviceAt = ps.indexOf('if (-not $NoService) {\n  $TaskName = "VanrRunner-$env:USERNAME"');
@@ -288,6 +303,13 @@ describe("PowerShell install script", () => {
       expect(at).toBeGreaterThan(tryAt);
       expect(at).toBeLessThan(catchAt);
     }
+    // Both launch paths invoke the UTF-8 launcher that pins VANR_RUNNER_HOME to the paired folder.
+    expect(ps).toContain(
+      `$Action = New-ScheduledTaskAction -Execute $PowerShell -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')`,
+    );
+    expect(ps).toContain(
+      `('"' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')`,
+    );
   });
 });
 

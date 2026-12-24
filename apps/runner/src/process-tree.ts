@@ -31,6 +31,19 @@ export function processTreeAlive(pid: number, deps: ProcessTreeDeps = {}): boole
   }
 }
 
+/** Whether the POSIX process group still has a live member; Windows `taskkill /T /F` already ended the tree. */
+export function processGroupAlive(pid: number, deps: ProcessTreeDeps = {}): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32") return false;
+  try {
+    (deps.kill ?? process.kill)(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** Kills the tree and reports whether the kill was delivered and whether it is already terminal. */
 export function killProcessTreeResult(
   pid: number,

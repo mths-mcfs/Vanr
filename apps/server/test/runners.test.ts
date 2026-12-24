@@ -595,6 +595,11 @@ describe("runners", () => {
     expect(ps1).toContain("New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME");
     expect(ps1).toContain("New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)");
     expect(ps1).toContain("run vanr-runner inside WSL2 (Linux)");
+    expect(ps1).toContain("$HomeDir = $env:VANR_RUNNER_HOME");
+    expect(ps1).toContain("$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')");
+    expect(ps1).toContain("-Encoding UTF8");
+    expect(ps1).not.toContain("-Encoding ASCII");
+    expect(ps1).toContain("chcp 65001 >nul");
     expect(ps1).toContain("$Server = '");
     expect(ps1).toContain("'pair', '--server', $Server");
 

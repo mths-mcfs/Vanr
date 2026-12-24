@@ -29,7 +29,7 @@ import { ensureDir, writePrivate } from "./config";
 import { maybe } from "./lines";
 import { agentEnv, domainsFor, sandboxed } from "./ops";
 import { assemble, assembleSnapshot, type Masks } from "./outbound";
-import { killProcessTreeResult, type ProcessTreeKillResult } from "./process-tree";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type AgentCli,
   agentCli,
@@ -1131,7 +1131,7 @@ export class Jobs {
     child.on("error", (e) => guarded(`error: ${e.message}`));
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (killTimer) {
+      if (killTimer && (!child.pid || !processGroupAlive(child.pid))) {
         clearTimeout(killTimer);
         killTimer = null;
       }

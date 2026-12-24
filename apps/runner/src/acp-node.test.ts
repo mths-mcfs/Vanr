@@ -4,9 +4,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { RunnerError } from "./access";
+import { runAcpTurn } from "./acp";
 import { bundleRunner } from "./bundle";
 import { RUNNER_VERSION } from "./config";
 import { which } from "./jobs";
+import { defaultPolicyContext, sandboxOff } from "./sandbox";
 
 const dir = mkdtempSync(join(tmpdir(), "runner-node-compat-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -16,14 +19,16 @@ test("acp.ts has no hard Bun.* runtime dependency that crashes under Node 22+", 
   expect(source).not.toMatch(/\bBun\./);
 });
 
-test("ACP shutdown (waitForGroupExit) completes under Node when a descendant ignores SIGTERM", async () => {
-  const node = which("node") ?? process.execPath;
-  const work = join(dir, "turn");
-  const marker = join(work, "started.json");
-  const fake = join(dir, "fake-acp.mjs");
-  writeFileSync(
-    fake,
-    `import { spawn } from "node:child_process";
+test.skipIf(process.platform === "win32")(
+  "ACP shutdown (waitForGroupExit) completes under Node when a descendant ignores SIGTERM",
+  async () => {
+    const node = which("node") ?? process.execPath;
+    const work = join(dir, "turn");
+    const marker = join(work, "started.json");
+    const fake = join(dir, "fake-acp.mjs");
+    writeFileSync(
+      fake,
+      `import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const helper = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); console.log('ready'); setInterval(()=>{},1000)"], { stdio: ["ignore", "pipe", "ignore"] });
@@ -47,11 +52,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
 });
 `,
-  );
-  const entry = join(dir, "entry.ts");
-  writeFileSync(
-    entry,
-    `import { existsSync, readFileSync } from "node:fs";
+    );
+    const entry = join(dir, "entry.ts");
+    writeFileSync(
+      entry,
+      `import { existsSync, readFileSync } from "node:fs";
 import { runAcpTurn } from ${JSON.stringify(fileURLToPath(new URL("./acp.ts", import.meta.url)))};
 import { defaultPolicyContext } from ${JSON.stringify(fileURLToPath(new URL("./sandbox.ts", import.meta.url)))};
 const [work, fake, marker] = process.argv.slice(2);
@@ -98,21 +103,48 @@ console.log(JSON.stringify({
   helperAlive: alive(pids.helper),
 }));
 `,
-  );
-  const built = await Bun.build({ entrypoints: [entry], target: "node", format: "esm" });
-  expect(built.success).toBe(true);
-  const bundle = join(dir, "entry.mjs");
-  writeFileSync(bundle, (await built.outputs[0]?.text()) ?? "");
-  const proc = spawnSync(node, [bundle, work, fake, marker], {
-    encoding: "utf8",
-    timeout: 20_000,
-    env: { ...process.env, HOME: work },
-  });
-  expect(proc.stderr.slice(0, 1000)).toBe("");
-  expect(proc.status).toBe(0);
-  const out = JSON.parse(proc.stdout.trim().split("\n").at(-1) ?? "{}");
-  expect(out).toMatchObject({ code: "canceled", released: 1, helperAlive: false });
-});
+    );
+    const built = await Bun.build({ entrypoints: [entry], target: "node", format: "esm" });
+    expect(built.success).toBe(true);
+    const bundle = join(dir, "entry.mjs");
+    writeFileSync(bundle, (await built.outputs[0]?.text()) ?? "");
+    const proc = spawnSync(node, [bundle, work, fake, marker], {
+      encoding: "utf8",
+      timeout: 20_000,
+      env: { ...process.env, HOME: work },
+    });
+    expect(proc.stderr.slice(0, 1000)).toBe("");
+    expect(proc.status).toBe(0);
+    const out = JSON.parse(proc.stdout.trim().split("\n").at(-1) ?? "{}");
+    expect(out).toMatchObject({ code: "canceled", released: 1, helperAlive: false });
+  },
+);
+
+test.skipIf(process.platform !== "win32")(
+  "ACP turns fail closed with sandbox_not_ready on native Windows",
+  async () => {
+    const err = await runAcpTurn({
+      cmd: process.execPath,
+      argv: [],
+      cwd: dir,
+      prompt: "noop",
+      mcp: { command: [process.execPath, "-e", ""], token: "tok", socketPath: join(dir, "sock") },
+      box: {
+        readable: [dir],
+        writable: [dir],
+        runnerInner: { read: [], write: [] },
+        domains: [],
+        network: { mode: "off", domains: [] },
+      },
+      sandbox: sandboxOff(),
+      policy: defaultPolicyContext(dir),
+      timeoutMs: 1000,
+      io: { signal: new AbortController().signal, emit: () => {} },
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(RunnerError);
+    expect((err as RunnerError).code).toBe("sandbox_not_ready");
+  },
+);
 
 test("the built runner bundle starts under Node and prints its version", async () => {
   const node = which("node") ?? "node";

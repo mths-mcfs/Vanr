@@ -231,11 +231,12 @@ $Server = ${quotedServer}
 $BundleSha256 = '${input.sha256}'
 $RunnerName = ${powershellQuote(runnerName)}
 $DirName = ${powershellQuote(runnerDir)}
-$Bootstrap = $env:${homeVar}
-if ([string]::IsNullOrWhiteSpace($Bootstrap)) { $Bootstrap = Join-Path $HOME $DirName }
-$Bundle = Join-Path $Bootstrap ($RunnerName + '.mjs')
-$BinDir = Join-Path $Bootstrap 'bin'
-$Launcher = Join-Path $BinDir ($RunnerName + '.cmd')
+$HomeDir = $env:${homeVar}
+if ([string]::IsNullOrWhiteSpace($HomeDir)) { $HomeDir = Join-Path $HOME $DirName }
+$env:${homeVar} = $HomeDir
+$Bundle = Join-Path $HomeDir ($RunnerName + '.mjs')
+$BinDir = Join-Path $HomeDir 'bin'
+$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')
 function Fail([string]$Message) { Write-Error ($RunnerName + ': ' + $Message); exit 1 }
 function Sha256Of([string]$Path) { (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
 
@@ -272,13 +273,17 @@ if ($Got -ne $BundleSha256) {
   Fail ("checksum mismatch: expected $BundleSha256, got $Got. Nothing was installed.")
 }
 Move-Item -Force $Tmp $Bundle
-Set-Content -Path $Launcher -Encoding ASCII -Value @('@echo off', ('"' + $Runtime + '" "' + $Bundle + '" %*'))
+$LauncherText = @(
+  ("\`$env:${homeVar} = '" + $HomeDir.Replace("'", "''") + "'"),
+  ("& '" + $Runtime.Replace("'", "''") + "' '" + $Bundle.Replace("'", "''") + "' @args")
+)
+Set-Content -Path $Launcher -Encoding UTF8 -Value $LauncherText
 Write-Host ('Installed ' + $RunnerName + ' in ' + $BinDir + ' (sha256 ok).')
 
 Write-Host 'No native Windows sandbox yet: for sandboxed commands, validation and ACP harnesses, run vanr-runner inside WSL2 (Linux) with bubblewrap (bwrap) and socat.'
 
 if (-not $NoPair) {
-  $ConfigPath = Join-Path $Bootstrap 'config.json'
+  $ConfigPath = Join-Path $HomeDir 'config.json'
   $Already = $false
   if (Test-Path $ConfigPath) {
     try { $Already = ((Get-Content -Raw -Path $ConfigPath) -match '"token"') } catch { $Already = $false }
@@ -295,10 +300,11 @@ if (-not $NoPair) {
   }
 }
 
+$PowerShell = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 if (-not $NoService) {
   $TaskName = "VanrRunner-$env:USERNAME"
   try {
-    $Action = New-ScheduledTaskAction -Execute $Runtime -Argument ('"' + $Bundle + '" start')
+    $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Vanr runner' -Force -ErrorAction Stop | Out-Null
@@ -307,14 +313,19 @@ if (-not $NoService) {
     $Startup = [Environment]::GetFolderPath('Startup')
     if (-not [string]::IsNullOrWhiteSpace($Startup)) {
       $Cmd = Join-Path $Startup ($RunnerName + '.cmd')
-      Set-Content -Path $Cmd -Encoding ASCII -Value @('@echo off', ('"' + $Runtime + '" "' + $Bundle + '" start'))
+      $StartupText = @(
+        '@echo off',
+        'chcp 65001 >nul',
+        ('"' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
+      )
+      [System.IO.File]::WriteAllLines($Cmd, [string[]]$StartupText, [System.Text.UTF8Encoding]::new($false))
       Write-Host ('Scheduled task unavailable; created ' + $Cmd)
     } else {
-      Write-Host ('Start it with: "' + $Runtime + '" "' + $Bundle + '" start')
+      Write-Host ('Start it with: "' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
     }
   }
 } else {
-  Write-Host ('Start it with: "' + $Runtime + '" "' + $Bundle + '" start')
+  Write-Host ('Start it with: "' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
 }
 `;
 }
