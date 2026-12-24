@@ -2,7 +2,6 @@
   "events": [
     "access.changed",
     "agent.typing",
-    "app.browser_log_purge",
     "approval.requested",
     "approval.resolved",
     "assignment.trail_event",
@@ -51,7 +50,6 @@
     "harness.tool",
     "harness.tool_result",
     "harness.turn",
-    "harness.unavailable",
     "issue.created",
     "issue.updated",
     "issue_column.list_updated",

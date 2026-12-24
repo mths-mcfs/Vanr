@@ -172,4 +172,4 @@ const result=await done.promise; console.log(JSON.stringify({status:result.statu
   const result = spawnSync(Bun.which("node") ?? "node", [bundle], { encoding: "utf8", timeout: 15000 });
   expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual({ status: "failed", released: true, running: 0 });
-});
+}, 30_000);

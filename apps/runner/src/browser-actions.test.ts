@@ -63,64 +63,73 @@ test.skipIf(!chrome)(
     const hangStarted = Promise.withResolvers<void>();
     const navigate = Promise.withResolvers<void>();
     const navigateStarted = Promise.withResolvers<void>();
-    // The slow image holds the agent's action; in the middle of it, the page goes to the bank.
-    sites.page("site.test", "/slow-bank", () =>
-      html(`<img src="/hang"><script>fetch('/navigate-when-told').then(() => {
-        location = ${JSON.stringify(bank)} })</script>`),
-    );
-    sites.page("site.test", "/hang", async () => {
-      hangStarted.resolve();
-      await hang.promise;
-      return new Response("x");
-    });
-    sites.page("site.test", "/navigate-when-told", async () => {
-      navigateStarted.resolve();
-      await navigate.promise;
-      return new Response("go");
-    });
-    sites.page("site.test", "/start", () => html("ok"));
-    await open(a, sites.http("site.test", "/start"));
-    const running = open(a, sites.http("site.test", "/slow-bank"));
-    await Promise.all([hangStarted.promise, navigateStarted.promise]);
-    // The page is parsed and waiting to navigate while the slow image keeps the action open. The person takes
-    // over: the server sends the policy with them driving while the action still runs.
-    await browser.handle("browser.policy", a, { policy: policy({ driver: "person" }) }, send);
-    const blocked = blockNoted(a.id, (b) => b.url.startsWith("https://www.itau.com.br"));
-    navigate.resolve();
-    await blocked;
-    hang.resolve();
-    const r = await running;
-    expect(JSON.stringify(r)).not.toContain("98.765");
-    expect(r.blocked).toContainEqual({
-      url: `https://www.itau.com.br:${sites.tlsPort}/`,
-      reason: "sensitive",
-      detail: "bank",
-    });
-    expect(sites.hits).not.toContain("www.itau.com.br/saldo");
-    // With them in control, the agent neither acts nor closes the browser (the server waits for them to hand it back).
-    expect(await failure(act(a, { action: "read" }))).toContain("person_driving");
-    expect(await failure(browser.handle("browser.close", a, { driver: "agent" }, send))).toContain(
-      "person_driving",
-    );
-    await browser.handle("live_view.input", a, { events: [{ type: "navigate", url: bank }] }, send);
-    await until(() => sites.hits.includes("www.itau.com.br/saldo"));
-    expect(sites.hits).toContain("www.itau.com.br/saldo");
-    // Handed back. An input that arrives late no longer counts.
-    await browser.handle("browser.policy", a, { policy: policy() }, send);
-    sites.page("www.itau.com.br", "/pix", () => html("pix"));
-    const late = await browser.handle(
-      "live_view.input",
-      a,
-      { events: [{ type: "navigate", url: sites.https("www.itau.com.br", "/pix") }] },
-      send,
-    );
-    expect(late).toEqual({ applied: 0 });
-    expect(sites.hits).not.toContain("www.itau.com.br/pix");
-    // The agent sees the bank tab only by its origin, without the path or the query.
-    const tabs = await act(a, { action: "tabs" });
-    expect(tabs.url).toBe(`https://www.itau.com.br:${sites.tlsPort}/`);
-    expect(tabs.tabs?.map((t) => t.url)).toEqual([`https://www.itau.com.br:${sites.tlsPort}/`]);
-    expect(JSON.stringify({ ...tabs, shot: undefined })).not.toContain("conta=123");
+    try {
+      // The slow image holds the agent's action; in the middle of it, the page goes to the bank.
+      sites.page("site.test", "/slow-bank", () =>
+        html(`<img src="/hang"><script>fetch('/navigate-when-told').then(() => {
+          location = ${JSON.stringify(bank)} })</script>`),
+      );
+      sites.page("site.test", "/hang", async () => {
+        hangStarted.resolve();
+        await hang.promise;
+        return new Response("x");
+      });
+      sites.page("site.test", "/navigate-when-told", async () => {
+        navigateStarted.resolve();
+        await navigate.promise;
+        return new Response("go");
+      });
+      sites.page("site.test", "/start", () => html("ok"));
+      await open(a, sites.http("site.test", "/start"));
+      const running = open(a, sites.http("site.test", "/slow-bank"));
+      await Promise.all([hangStarted.promise, navigateStarted.promise]);
+      // The page is parsed and waiting to navigate while the slow image keeps the action open. The person takes
+      // over: the server sends the policy with them driving while the action still runs.
+      await browser.handle("browser.policy", a, { policy: policy({ driver: "person" }) }, send);
+      const blocked = blockNoted(a.id, (b) => b.url.startsWith("https://www.itau.com.br"));
+      navigate.resolve();
+      await blocked;
+      hang.resolve();
+      const r = await running;
+      expect(JSON.stringify(r)).not.toContain("98.765");
+      expect(r.blocked).toContainEqual({
+        url: `https://www.itau.com.br:${sites.tlsPort}/`,
+        reason: "sensitive",
+        detail: "bank",
+      });
+      expect(sites.hits).not.toContain("www.itau.com.br/saldo");
+      // With them in control, the agent neither acts nor closes the browser (the server waits for them to hand it back).
+      expect(await failure(act(a, { action: "read" }))).toContain("person_driving");
+      expect(await failure(browser.handle("browser.close", a, { driver: "agent" }, send))).toContain(
+        "person_driving",
+      );
+      await browser.handle("live_view.input", a, { events: [{ type: "navigate", url: bank }] }, send);
+      const session = Reflect.get(browser, "sessions").get(a.id) as { pages: { url: string }[] };
+      const committed = () =>
+        session.pages.some((p) => p.url.startsWith(`https://www.itau.com.br:${sites.tlsPort}/saldo`));
+      await until(() => sites.hits.includes("www.itau.com.br/saldo") && committed());
+      expect(committed()).toBe(true);
+      expect(sites.hits).toContain("www.itau.com.br/saldo");
+      // Handed back. An input that arrives late no longer counts.
+      await browser.handle("browser.policy", a, { policy: policy() }, send);
+      sites.page("www.itau.com.br", "/pix", () => html("pix"));
+      const late = await browser.handle(
+        "live_view.input",
+        a,
+        { events: [{ type: "navigate", url: sites.https("www.itau.com.br", "/pix") }] },
+        send,
+      );
+      expect(late).toEqual({ applied: 0 });
+      expect(sites.hits).not.toContain("www.itau.com.br/pix");
+      // The agent sees the bank tab only by its origin, without the path or the query.
+      const tabs = await act(a, { action: "tabs" });
+      expect(tabs.url).toBe(`https://www.itau.com.br:${sites.tlsPort}/`);
+      expect(tabs.tabs?.map((t) => t.url)).toEqual([`https://www.itau.com.br:${sites.tlsPort}/`]);
+      expect(JSON.stringify({ ...tabs, shot: undefined })).not.toContain("conta=123");
+    } finally {
+      navigate.resolve();
+      hang.resolve();
+    }
   },
   60_000,
 );
@@ -594,32 +603,35 @@ test.skipIf(!chrome)(
     const a = agent();
     const gate = Promise.withResolvers<void>();
     const reached = Promise.withResolvers<void>();
-    sites.page("site.test", "/stay", () => html("<title>stay</title>"));
-    sites.page("site.test", "/late", async () => {
-      reached.resolve();
-      await gate.promise;
-      return html("<title>LOADED AFTER CANCEL</title>");
-    });
-    await open(a, sites.http("site.test", "/stay"));
-    const c = new AbortController();
-    const going = browser.handle(
-      "browser.open",
-      a,
-      { url: sites.http("site.test", "/late"), policy: policy() },
-      send,
-      c.signal,
-    );
-    // The page is being answered (a signal from the site, not a time): the request is canceled now.
-    await reached.promise;
-    c.abort();
-    const result = await going.then(
-      () => "result",
-      (e: { code?: string }) => e.code,
-    );
-    gate.resolve();
-    expect(result).toBe("canceled");
-    const after = await act(a, { action: "read" });
-    expect(after.title).toBe("stay");
+    try {
+      sites.page("site.test", "/stay", () => html("<title>stay</title>"));
+      sites.page("site.test", "/late", async () => {
+        reached.resolve();
+        await gate.promise;
+        return html("<title>LOADED AFTER CANCEL</title>");
+      });
+      await open(a, sites.http("site.test", "/stay"));
+      const c = new AbortController();
+      const going = browser.handle(
+        "browser.open",
+        a,
+        { url: sites.http("site.test", "/late"), policy: policy() },
+        send,
+        c.signal,
+      );
+      // The page is being answered (a signal from the site, not a time): the request is canceled now.
+      await reached.promise;
+      c.abort();
+      const result = await going.then(
+        () => "result",
+        (e: { code?: string }) => e.code,
+      );
+      expect(result).toBe("canceled");
+      const after = await act(a, { action: "read" });
+      expect(after.title).toBe("stay");
+    } finally {
+      gate.resolve();
+    }
   },
   30_000,
 );

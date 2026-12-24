@@ -167,6 +167,7 @@ export class Browser {
   async fetch(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("origin", this.base);
+    if (!headers.has("connection")) headers.set("connection", "close");
     if (this.cookies.size) headers.set("cookie", [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; "));
     const res = await fetch(new URL(path, this.base), { ...init, headers, redirect: "manual" });
     for (const raw of res.headers.getSetCookie()) {

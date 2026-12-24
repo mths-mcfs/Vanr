@@ -1,6 +1,6 @@
 // The realtime events a browser receives, each with the schema of its payload. The event names are the
 // ones in the server's event table; the names in that table that never reach a browser (the runner's
-// protocol, error codes, log lines, the browser's own frames) are listed apart, each with why.
+// protocol and the browser's own frames) are listed apart, each with why.
 //
 // A payload declares what the client relies on. Ids the event is scoped by are required; the rest is
 // optional, because the event only signals and the client reads the source of truth again over HTTP.
@@ -244,7 +244,6 @@ export type EventPayload<E extends BrowserEventName> = Infer<(typeof BROWSER_EVE
 /** Names in the server's event table that a browser never receives, and why. */
 export const NOT_BROWSER_EVENTS = {
   "access.changed": "runner protocol: the server tells a runner its access changed",
-  "app.browser_log_purge": "database setting used by the browser-log purge job",
   "browser.act": "agent tool call logged by the server",
   "browser.close": "agent tool call logged by the server",
   "browser.inspect": "agent tool call handled by the runner",
@@ -254,7 +253,6 @@ export const NOT_BROWSER_EVENTS = {
   "harness.tool": "runner protocol: the harness called a tool",
   "harness.tool_result": "runner protocol: a tool result going back to the harness",
   "harness.turn": "runner protocol: a harness turn",
-  "harness.unavailable": "error code and notice template, not an event",
   "item.completed": "external protocol (the Codex CLI's JSON stream)",
   "job.ack": "runner protocol: the runner took a job",
   "job.done": "runner protocol: a job finished",
