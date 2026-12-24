@@ -1557,21 +1557,24 @@ describe("the cloud environment, review attacks", () => {
     "R2 BLOCKER 4: failed DB persist after resume pauses/kills sandbox, and active replacement avoids billing overlap",
     async () => {
       // (a) DB write failure right after provider.resume pauses sandbox (and falls back to kill if pause fails).
-      const t = await setup();
-      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
-      await t.toCloud();
-      await exec(t, "echo seed");
-      const id = await machineOf(t.lia.id);
-      await server.deps.db
-        .update(agentEnvironments)
-        .set({ status: "stopped" })
-        .where(eq(agentEnvironments.agentId, t.lia.id));
-      await closeCloud(server.deps, t.lia.id, "pause");
-      await server.deps.db
-        .update(agentEnvironments)
-        .set({ status: "running" })
-        .where(eq(agentEnvironments.agentId, t.lia.id));
-      expect(cloud.stateOf(id)).toBe("paused");
+      const seedPaused = async () => {
+        const t = await setup();
+        await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+        await t.toCloud();
+        await exec(t, "echo seed");
+        const id = await machineOf(t.lia.id);
+        await server.deps.db
+          .update(agentEnvironments)
+          .set({ status: "stopped" })
+          .where(eq(agentEnvironments.agentId, t.lia.id));
+        await closeCloud(server.deps, t.lia.id, "pause");
+        await server.deps.db
+          .update(agentEnvironments)
+          .set({ status: "running" })
+          .where(eq(agentEnvironments.agentId, t.lia.id));
+        expect(cloud.stateOf(id)).toBe("paused");
+        return { t, id };
+      };
 
       const makeFailingDb = () => {
         const realDb = server.deps.db;
@@ -1580,14 +1583,16 @@ describe("the cloud environment, review attacks", () => {
             if (prop === "update") {
               return (...args: Parameters<typeof realDb.update>) => {
                 const q = Reflect.apply(target.update, target, args) as {
-                  set: (...s: unknown[]) => { where: (...w: unknown[]) => Promise<unknown> };
+                  set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
                 };
                 const origSet = q.set.bind(q);
-                q.set = (...sArgs: unknown[]) => {
-                  const sQ = origSet(...sArgs);
-                  sQ.where = async () => {
-                    throw new Error("db persist failed after resume");
-                  };
+                q.set = (vals: Record<string, unknown>) => {
+                  const sQ = origSet(vals);
+                  if (vals && "cloudSince" in vals && vals.cloudSince !== null) {
+                    sQ.where = async () => {
+                      throw new Error("db persist failed after resume");
+                    };
+                  }
                   return sQ;
                 };
                 return q;
@@ -1599,6 +1604,7 @@ describe("the cloud environment, review attacks", () => {
         });
       };
 
+      const { t, id } = await seedPaused();
       await expect(
         cloudCall(
           { ...server.deps, db: makeFailingDb() },
@@ -1608,18 +1614,25 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.stateOf(id)).toBe("paused");
 
       // Fallback to kill when pause refuses after the post-resume DB failure.
+      // Use a fresh paused sandbox because the failed attempt above already durably invalidated cloudNetwork.
+      const { t: tKill, id: idKill } = await seedPaused();
       cloud.refusing.add("pause");
       try {
         await expect(
           cloudCall(
             { ...server.deps, db: makeFailingDb() },
-            { workspaceId: t.workspaceId, agentId: t.lia.id, op: "exec", args: { command: "echo unbilled" } },
+            {
+              workspaceId: tKill.workspaceId,
+              agentId: tKill.lia.id,
+              op: "exec",
+              args: { command: "echo unbilled" },
+            },
           ),
         ).rejects.toThrow("db persist failed after resume");
       } finally {
         cloud.refusing.delete("pause");
       }
-      expect(cloud.stateOf(id)).toBe("gone");
+      expect(cloud.stateOf(idKill)).toBe("gone");
 
       // (b) Active replacement when clock advances between admission start (t1) and closeNow (t2): zero overlap
       // and remaining budget caps the replacement deadline.
@@ -1993,7 +2006,7 @@ describe("the cloud environment, review attacks", () => {
               const origSet = q.set.bind(q);
               q.set = (vals: Record<string, unknown>) => {
                 const sQ = origSet(vals);
-                if (!failedOnce) {
+                if (!failedOnce && vals && "cloudSince" in vals && vals.cloudSince !== null) {
                   failedOnce = true;
                   sQ.where = async () => {
                     throw new Error("db persist failed once after resume");
@@ -2503,6 +2516,220 @@ describe("the cloud environment, review attacks", () => {
 
       await runScenario(false);
       await runScenario(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R6 BLOCKER: failed delete retaining cloudSandboxId with cloud=false is still reconciled and killed",
+    async () => {
+      const origSetNet = cloud.setNetwork.bind(cloud);
+      const origKill = cloud.kill.bind(cloud);
+
+      const runScenario = async (restoreSettings: Record<string, unknown>, afterIdleExpiry: boolean) => {
+        const t = await setup();
+        await t.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+        await t.toCloud();
+        await exec(t, "echo seed-r6-delete");
+        const id = await machineOf(t.lia.id);
+        const killAttempts: string[] = [];
+        const setNetSpy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (sbxId, net) => {
+          await origSetNet(sbxId, net);
+          throw new Error("ambiguous widening before delete");
+        });
+        const killSpy = spyOn(cloud, "kill").mockImplementation(async (sbxId) => {
+          killAttempts.push(sbxId);
+          return origKill(sbxId);
+        });
+        cloud.refusing.add("pause");
+        cloud.refusing.add("kill");
+        try {
+          expect((await t.settings({ network: "open" })).status).toBe(502);
+          expect(cloud.vms.get(id)?.network).toEqual({ mode: "open", domains: [] });
+          resetUncertainNetworkSandboxesForTest();
+          expect((await call(t.ana, "DELETE", t.env)).status).toBe(502);
+          const [retained] = await server.deps.db
+            .select()
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, t.lia.id));
+          expect({
+            cloud: retained?.cloud,
+            cloudSandboxId: retained?.cloudSandboxId,
+            cloudNetwork: retained?.cloudNetwork,
+          }).toEqual({
+            cloud: false,
+            cloudSandboxId: id,
+            cloudNetwork: null,
+          });
+          if (afterIdleExpiry) {
+            clock += 20 * MIN;
+            await t.usage();
+          }
+          killAttempts.length = 0;
+          expect((await t.settings(restoreSettings)).status).toBe(502);
+          expect(killAttempts).toContain(id);
+          expect(cloud.stateOf(id)).not.toBe("gone");
+          cloud.refusing.delete("pause");
+          cloud.refusing.delete("kill");
+          killAttempts.length = 0;
+          expect((await t.settings(restoreSettings)).status).toBe(200);
+          expect(killAttempts).toContain(id);
+          expect(cloud.stateOf(id)).toBe("gone");
+          const [cleared] = await server.deps.db
+            .select()
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, t.lia.id));
+          expect({
+            cloud: cleared?.cloud,
+            cloudSandboxId: cleared?.cloudSandboxId,
+            cloudNetwork: cleared?.cloudNetwork,
+          }).toEqual({
+            cloud: false,
+            cloudSandboxId: null,
+            cloudNetwork: null,
+          });
+        } finally {
+          setNetSpy.mockRestore();
+          killSpy.mockRestore();
+          cloud.refusing.delete("pause");
+          cloud.refusing.delete("kill");
+        }
+      };
+
+      await runScenario({ network: "off" }, false);
+      await runScenario({ network: "allowlist", permittedDomains: ["example.com"] }, false);
+      await runScenario({ network: "off" }, true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R6 SHOULD FIX: withCloud write-ahead DB failure aborts before keepAlive (active 5m) and resume (paused 20m)",
+    async () => {
+      const origKeepAlive = cloud.keepAlive.bind(cloud);
+      const origResume = cloud.resume.bind(cloud);
+      const origSetNet = cloud.setNetwork.bind(cloud);
+      const realDb = server.deps.db;
+      const failWalDb = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "update") {
+            return (...args: Parameters<typeof realDb.update>) => {
+              const q = Reflect.apply(target.update, target, args) as {
+                set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+              };
+              const origSet = q.set.bind(q);
+              q.set = (vals: Record<string, unknown>) => {
+                const sQ = origSet(vals);
+                if (vals && "cloudNetwork" in vals && vals.cloudNetwork === null) {
+                  sQ.where = async () => {
+                    throw new Error("wal write failed before lifecycle");
+                  };
+                }
+                return sQ;
+              };
+              return q;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+
+      let keepAliveCalls = 0;
+      let resumeCalls = 0;
+      let setNetworkCalls = 0;
+      const keepSpy = spyOn(cloud, "keepAlive").mockImplementation(async (sbxId, idleMs) => {
+        keepAliveCalls++;
+        return origKeepAlive(sbxId, idleMs);
+      });
+      const resumeSpy = spyOn(cloud, "resume").mockImplementation(async (sbxId, idleMs) => {
+        resumeCalls++;
+        return origResume(sbxId, idleMs);
+      });
+      const setNetSpy = spyOn(cloud, "setNetwork").mockImplementation(async (sbxId, net) => {
+        setNetworkCalls++;
+        return origSetNet(sbxId, net);
+      });
+      try {
+        // (a) Active machine after 5 min: pre-write failure aborts before keepAlive and setNetwork.
+        const tActive = await setup();
+        await tActive.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+        await tActive.toCloud();
+        await exec(tActive, "echo seed-r6-active");
+        const idActive = await machineOf(tActive.lia.id);
+        const deadlineBefore = cloud.vms.get(idActive)?.pauseAt;
+        const [activeBefore] = await realDb
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, tActive.lia.id));
+        clock += 5 * MIN;
+        keepAliveCalls = 0;
+        resumeCalls = 0;
+        setNetworkCalls = 0;
+        await expect(
+          cloudCall(
+            { ...server.deps, db: failWalDb },
+            {
+              workspaceId: tActive.workspaceId,
+              agentId: tActive.lia.id,
+              op: "exec",
+              args: { command: "echo no-active" },
+            },
+          ),
+        ).rejects.toThrow("wal write failed before lifecycle");
+        expect({ keepAliveCalls, resumeCalls, setNetworkCalls }).toEqual({
+          keepAliveCalls: 0,
+          resumeCalls: 0,
+          setNetworkCalls: 0,
+        });
+        expect(cloud.vms.get(idActive)?.pauseAt).toBe(deadlineBefore);
+        const [activeAfter] = await realDb
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, tActive.lia.id));
+        expect(activeAfter?.cloudPauseAt?.getTime()).toBe(activeBefore?.cloudPauseAt?.getTime());
+        expect(activeAfter?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+
+        // (b) Paused machine after 20 min: pre-write failure aborts before resume and setNetwork.
+        const tPaused = await setup();
+        await tPaused.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+        await tPaused.toCloud();
+        await exec(tPaused, "echo seed-r6-paused");
+        const idPaused = await machineOf(tPaused.lia.id);
+        clock += 20 * MIN;
+        await tPaused.usage();
+        expect(cloud.stateOf(idPaused)).toBe("paused");
+        keepAliveCalls = 0;
+        resumeCalls = 0;
+        setNetworkCalls = 0;
+        await expect(
+          cloudCall(
+            { ...server.deps, db: failWalDb },
+            {
+              workspaceId: tPaused.workspaceId,
+              agentId: tPaused.lia.id,
+              op: "exec",
+              args: { command: "echo no-paused" },
+            },
+          ),
+        ).rejects.toThrow("wal write failed before lifecycle");
+        expect({ keepAliveCalls, resumeCalls, setNetworkCalls }).toEqual({
+          keepAliveCalls: 0,
+          resumeCalls: 0,
+          setNetworkCalls: 0,
+        });
+        expect(cloud.stateOf(idPaused)).toBe("paused");
+        const [pausedAfter] = await realDb
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, tPaused.lia.id));
+        expect(pausedAfter?.cloudSince).toBeNull();
+        expect(pausedAfter?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+      } finally {
+        keepSpy.mockRestore();
+        resumeSpy.mockRestore();
+        setNetSpy.mockRestore();
+      }
     },
     SERVER_TEST_MS,
   );
