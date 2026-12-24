@@ -3640,6 +3640,7 @@ export class AgentRuntime implements RuntimePort {
         provider = remoteProvider(this.deps, {
           runId: live.runId,
           agent: { id: live.agent.id, handle: live.agent.handle },
+          sectorId: live.channel.sectorId ?? null,
           harness: remote,
           invoke,
         });

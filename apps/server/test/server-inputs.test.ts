@@ -8,13 +8,16 @@ import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
+import { createApp } from "../src/app";
 import { AUTH_RATE_LIMITS, createAuth } from "../src/auth";
 import { loadConfig } from "../src/config";
+import type { AppDeps } from "../src/context";
 import { errorBody, HttpError, handOverBody, JSON_BODY_LIMIT, readJson } from "../src/http";
 import { log } from "../src/logger";
 import { createMailer } from "../src/mailer";
 import { createProviderLookup } from "../src/models";
 import { installScript } from "../src/runners/install";
+import { FirstUserPlace, SIGNUP_QUEUE_LIMITS } from "../src/signup-queue";
 import { LEDGER_LIMITS, postgresLedger } from "../src/usage-ledger";
 
 let db: Db;
@@ -291,5 +294,145 @@ describe("auth rate limits", () => {
     const cookies = res.headers.getSetCookie();
     expect(cookies.some((c) => c.includes("session_token"))).toBe(true);
     for (const c of cookies) expect(c).toContain("Secure");
+  });
+
+  test("app /api/auth/* honors TRUSTED_PROXIES and strips forged IP headers from untrusted peers", async () => {
+    const appFor = (env: Record<string, string>) => {
+      const cfg = loadConfig({ ...PROD, ...env });
+      const a = createAuth({
+        db,
+        config: cfg,
+        mailer: createMailer(cfg.mail, true),
+        trustedOrigins: cfg.trustedOrigins,
+        signupAllowed: async () => "allow",
+      });
+      return createApp({ config: cfg, db, auth: a } as unknown as AppDeps, {
+        firstUser: new FirstUserPlace(),
+        signupQueue: SIGNUP_QUEUE_LIMITS,
+      });
+    };
+    const postAuth = (
+      app: ReturnType<typeof appFor>,
+      path: string,
+      remoteAddress: string | null,
+      headers: Record<string, string>,
+      body: Record<string, unknown>,
+    ) =>
+      app.fetch(
+        new Request(`https://app.example.com${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://app.example.com",
+            ...headers,
+          },
+          body: JSON.stringify(body),
+        }),
+        { remoteAddress },
+      );
+
+    const max = AUTH_RATE_LIMITS.rules["/sign-in/*"].max;
+
+    // Untrusted peer spoofing X-Forwarded-For and X-Real-IP shares its own socket IP bucket.
+    const untrustedApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
+    const untrustedStatuses: number[] = [];
+    for (let i = 0; i < max + 1; i++) {
+      const res = await postAuth(
+        untrustedApp,
+        "/api/auth/sign-in/email",
+        "203.0.113.50",
+        { "x-forwarded-for": `198.51.100.${i + 1}`, "x-real-ip": `192.0.2.${i + 1}` },
+        { email: "nobody@example.com", password: "wrong-password" },
+      );
+      untrustedStatuses.push(res.status);
+    }
+    expect(untrustedStatuses).toEqual([...Array(max).fill(401), 429]);
+    // A different real peer still gets its own bucket.
+    expect(
+      (
+        await postAuth(
+          untrustedApp,
+          "/api/auth/sign-in/email",
+          "203.0.113.51",
+          { "x-forwarded-for": "198.51.100.1" },
+          { email: "nobody@example.com", password: "wrong-password" },
+        )
+      ).status,
+    ).toBe(401);
+
+    // Trusted proxy: rightmost untrusted hop wins, spoofing leftmost hop does not bypass rate limit.
+    const trustedApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
+    const trustedStatuses: number[] = [];
+    for (let i = 0; i < max + 1; i++) {
+      const res = await postAuth(
+        trustedApp,
+        "/api/auth/sign-in/email",
+        "10.0.0.1",
+        { "x-forwarded-for": `198.51.100.${i + 1}, 198.51.100.200` },
+        { email: "nobody@example.com", password: "wrong-password" },
+      );
+      trustedStatuses.push(res.status);
+    }
+    expect(trustedStatuses).toEqual([...Array(max).fill(401), 429]);
+    expect(
+      (
+        await postAuth(
+          trustedApp,
+          "/api/auth/sign-in/email",
+          "10.0.0.1",
+          { "x-forwarded-for": "198.51.100.201" },
+          { email: "nobody@example.com", password: "wrong-password" },
+        )
+      ).status,
+    ).toBe(401);
+
+    // Trusted proxy forwarding a non-IP value is stripped fail-closed into the shared fallback bucket.
+    const badHopApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
+    const resetMax = AUTH_RATE_LIMITS.rules["/reset-password"].max;
+    const badHopStatuses: number[] = [];
+    for (let i = 0; i < resetMax + 1; i++) {
+      const res = await postAuth(
+        badHopApp,
+        "/api/auth/reset-password",
+        "10.0.0.1",
+        { "x-forwarded-for": `not-an-ip-${i}`, "x-real-ip": `192.0.2.${i + 1}` },
+        { newPassword: "new-password-123", token: "invalid-token" },
+      );
+      badHopStatuses.push(res.status);
+    }
+    expect(badHopStatuses.slice(0, resetMax).every((s) => s !== 429)).toBe(true);
+    expect(badHopStatuses.at(-1)).toBe(429);
+
+    // Unavailable peer socket address strips both headers fail-closed.
+    const noPeerApp = appFor({});
+    const noPeerStatuses: number[] = [];
+    for (let i = 0; i < max + 1; i++) {
+      const res = await postAuth(
+        noPeerApp,
+        "/api/auth/sign-in/email",
+        null,
+        { "x-forwarded-for": `198.51.100.${i + 1}`, "x-real-ip": `192.0.2.${i + 1}` },
+        { email: "nobody@example.com", password: "wrong-password" },
+      );
+      noPeerStatuses.push(res.status);
+    }
+    expect(noPeerStatuses).toEqual([...Array(max).fill(401), 429]);
+
+    // Closed sign-up routes through signupGate with the same sanitized headers.
+    const closedApp = appFor({ SIGNUP_OPEN: "false" });
+    const signUpMax = AUTH_RATE_LIMITS.rules["/sign-up/*"].max;
+    const signUpStatuses: number[] = [];
+    for (let i = 0; i < signUpMax + 1; i++) {
+      const res = await postAuth(
+        closedApp,
+        "/api/auth/sign-up/email",
+        "203.0.113.70",
+        { "x-forwarded-for": `198.51.100.${i + 1}`, "x-real-ip": `192.0.2.${i + 1}` },
+        { email: `spoof${i}@example.com`, password: "password123", name: "S" },
+      );
+      signUpStatuses.push(res.status);
+    }
+    expect(signUpStatuses.slice(0, signUpMax).every((s) => s !== 429)).toBe(true);
+    expect(signUpStatuses.at(-1)).toBe(429);
   });
 });

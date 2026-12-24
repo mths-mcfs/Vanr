@@ -50,19 +50,29 @@ const draftModels = (kind: ProviderKind, customModels?: readonly CustomModelSpec
 const draftDefaultModel = (kind: ProviderKind, customModels?: readonly CustomModelSpec[]) =>
   kind === "custom" ? (customModels?.[0]?.id ?? DEFAULT_MODEL) : utilityModel(kind, DEFAULT_MODEL);
 
+const DRAFT_WINDOW_MS = 3_600_000;
+export const DRAFTED_PRUNE_AT = 10_000;
 const drafted = new Map<string, number[]>();
 
 /** Counts one draft of the person; past the hour's limit, rejects. */
-function takeDraftSlot(userId: string, now: Date) {
-  const since = now.getTime() - 3_600_000;
+export function takeDraftSlot(userId: string, now: Date) {
+  const since = now.getTime() - DRAFT_WINDOW_MS;
   const recent = (drafted.get(userId) ?? []).filter((t) => t > since);
-  if (recent.length >= DRAFTS_PER_HOUR)
+  if (drafted.size > DRAFTED_PRUNE_AT) {
+    for (const [k, ts] of drafted) if (!ts.some((t) => t > since)) drafted.delete(k);
+  }
+  if (recent.length >= DRAFTS_PER_HOUR) {
+    drafted.set(userId, recent);
     throw new HttpError(429, "agent_draft.rate_limited", "Too many drafts in the last hour", {
       limit: DRAFTS_PER_HOUR,
     });
+  }
   recent.push(now.getTime());
   drafted.set(userId, recent);
 }
+
+/** Number of users currently tracked in the hourly draft window. */
+export const draftedUserCount = () => drafted.size;
 
 const reply = z.object({
   name: z.string().optional(),

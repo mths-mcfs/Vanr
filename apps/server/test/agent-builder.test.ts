@@ -7,9 +7,12 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import {
   DRAFT_MODELS,
+  DRAFTED_PRUNE_AT,
   DRAFTS_PER_HOUR,
+  draftedUserCount,
   draftNewAgent,
   proposeFromDescription,
+  takeDraftSlot,
   toDraft,
 } from "../src/agent-builder";
 import type { AgentRow } from "../src/agents";
@@ -179,4 +182,18 @@ describe("on the runtime", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test("expired user slots are pruned from memory once past the prune threshold", () => {
+    const t0 = new Date("2026-12-01T10:00:00.000Z");
+    const t1 = new Date(t0.getTime() + 3_600_001);
+    const activeBefore = draftedUserCount();
+    const active = newId("usr_act");
+    for (let i = 0; i <= DRAFTED_PRUNE_AT; i++) {
+      takeDraftSlot(`expired_${i}_${t0.getTime()}`, t0);
+    }
+    takeDraftSlot(active, t1);
+    expect(draftedUserCount()).toBe(activeBefore + 1);
+    takeDraftSlot(newId("usr_next"), new Date(t1.getTime() + 1_000));
+    expect(draftedUserCount()).toBe(activeBefore + 2);
+  });
 });

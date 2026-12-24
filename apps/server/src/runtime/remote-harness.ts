@@ -115,6 +115,7 @@ export function remoteProvider(
   input: {
     runId: string;
     agent: { id: string; handle: string };
+    sectorId: string | null;
     harness: Extract<RunHarness, { kind: "remote" }>;
     invoke: ToolInvoker;
   },
@@ -156,7 +157,7 @@ export function remoteProvider(
       const network = await networkPolicyFor(deps, {
         workspaceId: harness.runner.workspaceId,
         agentId: input.agent.id,
-        sectorId: null,
+        sectorId: input.sectorId,
       });
       void deps.runners
         .call<"harness.turn", unknown>(
