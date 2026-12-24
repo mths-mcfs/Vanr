@@ -3323,7 +3323,8 @@ export class AgentRuntime implements RuntimePort {
           // `offset` says where the piece goes: whoever opened the conversation midway knows they missed the start.
           const offset = call.streamed;
           call.streamed += clean.length;
-          call.terminal = (call.terminal + clean).slice(-TERMINAL_MAX);
+          // Normalize after slicing so cutting on a surrogate pair boundary never leaves a lone half.
+          call.terminal = storableText((call.terminal + clean).slice(-TERMINAL_MAX));
           this.emit(live, {
             type: "run.tool_terminal",
             toolUseId: call.toolUseId,
@@ -3466,7 +3467,7 @@ export class AgentRuntime implements RuntimePort {
           const done = this.deps.now();
           const entry = clean.ok
             ? trailEntry(done, "executed", "Done")
-            : trailEntry(done, "failed", "Failed", { error: clean.text.slice(0, 200) });
+            : trailEntry(done, "failed", "Failed", { error: storableText(clean.text.slice(0, 200)) });
           const [row] = await db
             .update(approvals)
             .set({

@@ -6,6 +6,8 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
+import { isStorable } from "@vanr/engine/props";
+import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { trailEntry } from "../src/control";
@@ -32,6 +34,7 @@ const {
   networkRequests,
   runEvents,
   runs,
+  sandboxPolicies,
 } = schema;
 const MIN = 60_000;
 let clock = Date.parse("2026-10-22T10:00:00.000Z");
@@ -1398,6 +1401,345 @@ describe("the cloud environment, review attacks", () => {
         expect(err.stack ?? "").not.toContain(sampleVal);
         expect(err.cause).toBeUndefined();
       }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 BLOCKER 1: tightening network while provider.create is blocked reconciles and never executes under old open policy",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, network: "open" });
+      await t.toCloud();
+      const gate = Promise.withResolvers<void>();
+      cloud.creating = gate.promise;
+      let createCalls = 0;
+      const origCreate = cloud.create.bind(cloud);
+      const createSpy = spyOn(cloud, "create").mockImplementation(async (input) => {
+        createCalls++;
+        if (createCalls === 1) return origCreate(input);
+        // Only the first create blocks behind the barrier; the replacement under `off` finishes immediately.
+        cloud.creating = null;
+        return origCreate(input);
+      });
+      const beforeLog = cloud.log.length;
+      try {
+        const opPromise = exec(t, "echo never-open");
+        await waitFor(async () => cloud.waitingToCreate === 1);
+        let settingsSettled = false;
+        const settingsPromise = t.settings({ network: "off" }).then((res) => {
+          settingsSettled = true;
+          return res;
+        });
+        // Wait until the workspace policy update commits to DB before releasing the blocked create.
+        await waitFor(async () => {
+          const [p] = await server.deps.db
+            .select({ network: sandboxPolicies.network })
+            .from(sandboxPolicies)
+            .where(eq(sandboxPolicies.workspaceId, t.workspaceId));
+          return p?.network === "off";
+        });
+        await Bun.sleep(30);
+        // reconcileWorkspaceCloudNetwork must include rows with cloudSandboxId IS NULL and wait behind oneAtATime.
+        expect(settingsSettled).toBe(false);
+        gate.resolve();
+        const [opRes, settingsRes] = await Promise.all([opPromise, settingsPromise]);
+        expect(settingsRes.status).toBe(200);
+        expect(opRes.stdout).toContain("never-open");
+        expect(opRes.stderr).toContain("new network policy");
+      } finally {
+        cloud.creating = null;
+        gate.resolve();
+        createSpy.mockRestore();
+      }
+      const delta = cloud.log.slice(beforeLog);
+      const createdIds = delta.filter((l) => l.startsWith("create ")).map((l) => l.slice("create ".length));
+      expect(createdIds.length).toBe(2);
+      const [firstId, secondId] = createdIds as [string, string];
+      expect(delta).toContain(`kill ${firstId}`);
+      expect(delta).not.toContain(`exec ${firstId}`);
+      expect(delta).toContain(`exec ${secondId}`);
+      expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
+      expect(await machineOf(t.lia.id)).toBe(secondId);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 BLOCKER 2: ambiguous widening invalidates cloudNetwork and legacy null cloudNetwork forces replacement",
+    async () => {
+      // (a) off -> ambiguous widening to open -> workspace reverts to off -> next exec must kill & recreate.
+      const t = await setup();
+      await t.settings({ enabled: true, network: "off" });
+      await t.toCloud();
+      await exec(t, "echo initial-off");
+      const firstId = await machineOf(t.lia.id);
+      const origSetNetwork = cloud.setNetwork.bind(cloud);
+      const setNetSpy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
+        // Simulate the provider applying `open` before the response fails ambiguously.
+        await origSetNetwork(id, net);
+        throw new Error("network update timed out");
+      });
+      try {
+        await expect(t.settings({ network: "open" })).resolves.toMatchObject({ status: 200 });
+      } finally {
+        setNetSpy.mockRestore();
+      }
+      const [afterAmbiguous] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(afterAmbiguous?.cloudNetwork).toBeNull();
+      expect(cloud.stateOf(firstId)).toBe("paused");
+      expect(cloud.vms.get(firstId)?.network).toEqual({ mode: "open", domains: [] });
+
+      // Revert workspace back to `off`: must NOT resume the machine that may still be `open`.
+      await t.settings({ network: "off" });
+      const beforeReExec = cloud.log.length;
+      const replaced = await exec(t, "echo safe-off");
+      const secondId = await machineOf(t.lia.id);
+      const delta = cloud.log.slice(beforeReExec);
+      expect(secondId).not.toBe(firstId);
+      expect(delta).toContain(`kill ${firstId}`);
+      expect(delta).not.toContain(`resume ${firstId}`);
+      expect(delta).not.toContain(`exec ${firstId}`);
+      expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
+      expect(replaced.stderr).toContain("new network policy");
+
+      // (b) Running legacy machine with cloudNetwork = null under `off` and `allowlist` is replaced, never reused.
+      for (const policy of [
+        { network: "off" as const, permittedDomains: [] },
+        { network: "allowlist" as const, permittedDomains: ["ok.example.com"] },
+      ]) {
+        const legacy = await setup();
+        await legacy.settings({ enabled: true, ...policy });
+        await legacy.toCloud();
+        await exec(legacy, "echo seed");
+        const oldId = await machineOf(legacy.lia.id);
+        expect(cloud.stateOf(oldId)).toBe("running");
+        await server.deps.db
+          .update(agentEnvironments)
+          .set({ cloudNetwork: null })
+          .where(eq(agentEnvironments.agentId, legacy.lia.id));
+        const beforeLegacy = cloud.log.length;
+        const keptAlive: string[] = [];
+        const origKeepAlive = cloud.keepAlive.bind(cloud);
+        const keepSpy = spyOn(cloud, "keepAlive").mockImplementation(async (sbxId, idleMs) => {
+          keptAlive.push(sbxId);
+          return origKeepAlive(sbxId, idleMs);
+        });
+        let out: Awaited<ReturnType<typeof exec>>;
+        try {
+          out = await exec(legacy, "echo recreated");
+        } finally {
+          keepSpy.mockRestore();
+        }
+        const newIdVal = await machineOf(legacy.lia.id);
+        const legDelta = cloud.log.slice(beforeLegacy);
+        expect(newIdVal).not.toBe(oldId);
+        expect(keptAlive).not.toContain(oldId);
+        expect(legDelta).toContain(`kill ${oldId}`);
+        expect(legDelta).not.toContain(`exec ${oldId}`);
+        expect(out.stderr).toContain("new network policy");
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 BLOCKER 4: failed DB persist after resume pauses/kills sandbox, and active replacement avoids billing overlap",
+    async () => {
+      // (a) DB write failure right after provider.resume pauses sandbox (and falls back to kill if pause fails).
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await exec(t, "echo seed");
+      const id = await machineOf(t.lia.id);
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ status: "stopped" })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      await closeCloud(server.deps, t.lia.id, "pause");
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ status: "running" })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(cloud.stateOf(id)).toBe("paused");
+
+      const makeFailingDb = () => {
+        const realDb = server.deps.db;
+        return new Proxy(realDb, {
+          get(target, prop) {
+            if (prop === "update") {
+              return (...args: Parameters<typeof realDb.update>) => {
+                const q = Reflect.apply(target.update, target, args) as {
+                  set: (...s: unknown[]) => { where: (...w: unknown[]) => Promise<unknown> };
+                };
+                const origSet = q.set.bind(q);
+                q.set = (...sArgs: unknown[]) => {
+                  const sQ = origSet(...sArgs);
+                  sQ.where = async () => {
+                    throw new Error("db persist failed after resume");
+                  };
+                  return sQ;
+                };
+                return q;
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+      };
+
+      await expect(
+        cloudCall(
+          { ...server.deps, db: makeFailingDb() },
+          { workspaceId: t.workspaceId, agentId: t.lia.id, op: "exec", args: { command: "echo unbilled" } },
+        ),
+      ).rejects.toThrow("db persist failed after resume");
+      expect(cloud.stateOf(id)).toBe("paused");
+
+      // Fallback to kill when pause refuses after the post-resume DB failure.
+      cloud.refusing.add("pause");
+      try {
+        await expect(
+          cloudCall(
+            { ...server.deps, db: makeFailingDb() },
+            { workspaceId: t.workspaceId, agentId: t.lia.id, op: "exec", args: { command: "echo unbilled" } },
+          ),
+        ).rejects.toThrow("db persist failed after resume");
+      } finally {
+        cloud.refusing.delete("pause");
+      }
+      expect(cloud.stateOf(id)).toBe("gone");
+
+      // (b) Active replacement when clock advances between admission start (t1) and closeNow (t2): zero overlap
+      // and remaining budget caps the replacement deadline.
+      const r = await setup();
+      await r.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
+      await r.toCloud();
+      await call(r.ana, "PUT", `${r.env}/cloud`, { monthlyMinutes: 10 });
+      const t0 = clock;
+      await exec(r, "echo open");
+      const oldId = await machineOf(r.lia.id);
+      // Advance to t1 = T0 + 5m and flip DB policy directly to `off` so admission replaces the active sandbox.
+      clock = t0 + 5 * MIN;
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "off" })
+        .where(eq(sandboxPolicies.workspaceId, r.workspaceId));
+      const origKill = cloud.kill.bind(cloud);
+      const origCall = cloud.call.bind(cloud);
+      let midRow: typeof agentEnvironments.$inferSelect | undefined;
+      let midVmPauseAt: number | undefined;
+      let midId = "";
+      const killSpy = spyOn(cloud, "kill").mockImplementationOnce(async (sbxId) => {
+        // Simulate kill taking 2 minutes: t2 = T0 + 7m.
+        clock = t0 + 7 * MIN;
+        return origKill(sbxId);
+      });
+      const callSpy = spyOn(cloud, "call").mockImplementationOnce(async (sbxId, op, args, opts) => {
+        midId = sbxId;
+        [midRow] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, r.lia.id));
+        midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
+        // Let the replacement run for 1 minute (T0 + 7m -> T0 + 8m) before endOp closes it.
+        clock = t0 + 8 * MIN;
+        return origCall(sbxId, op, args, opts);
+      });
+      try {
+        await exec(r, "echo replaced");
+      } finally {
+        killSpy.mockRestore();
+        callSpy.mockRestore();
+      }
+      const newIdVal = await machineOf(r.lia.id);
+      expect(newIdVal).toBe(midId);
+      expect(newIdVal).not.toBe(oldId);
+      expect(midRow?.cloudSince?.getTime()).toBe(t0 + 7 * MIN);
+      expect(midRow?.cloudPauseAt?.getTime()).toBe(t0 + 10 * MIN);
+      expect(midVmPauseAt).toBe(t0 + 10 * MIN);
+
+      // Total billed is [T0, T0+7m] + [T0+7m, T0+8m] = 8 minutes (480s), zero overlap.
+      expect(await r.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 8 });
+      const [finalUsed] = await server.deps.db
+        .select()
+        .from(cloudUsage)
+        .where(eq(cloudUsage.agentId, r.lia.id));
+      expect(finalUsed?.seconds).toBe(8 * 60);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2 Blocker 5: truncating after storableText never leaves a lone surrogate in terminal, approval trail, or cut()",
+    async () => {
+      // Check cut() when a 4-byte emoji straddles TOOL_OUTPUT_MAX (19999..20000).
+      const cutInput = `${"a".repeat(runtimeTools.TOOL_OUTPUT_MAX - 1)}😀tail`;
+      const cutOut = runtimeTools.cut(cutInput);
+      expect(isStorable(cutOut)).toBe(true);
+      expect(cutOut.endsWith("\n[…cut]")).toBe(true);
+
+      // Check real runtime toolTerminal (at TERMINAL_MAX boundary) and settleApproval (at 200-char boundary)
+      // persisted into PGlite JSONB columns.
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const apvId = newId("apv");
+      await server.deps.db.insert(approvals).values({
+        id: apvId,
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        channelId: t.general,
+        threadId: null,
+        runId: newId("run"),
+        tool: "execute_code",
+        scope: "tool:execute_code",
+        title: "emoji boundary",
+        detail: "",
+        effect: "K2",
+        gateReason: "policy",
+        flags: [],
+        preview: { title: "emoji boundary", body: "" },
+        input: {},
+        payloadHash: "h",
+        editable: [],
+        requesterUserId: t.ana.user.id,
+        expiresAt: new Date(clock + 60 * MIN),
+        trail: [],
+      });
+      const runSpy = spyOn(runtimeTools, "runTool").mockImplementation(async (ctx) => {
+        // Place emoji at indices [1, 2] so slice(-TERMINAL_MAX) starts right on the low surrogate at index 2.
+        ctx.toolTerminal(`x😀${"a".repeat(TERMINAL_MAX - 1)}`);
+        // Place emoji at indices [199, 200] so slice(0, 200) ends right on the high surrogate at index 199.
+        await ctx.settleApproval(apvId, { ok: false, text: `${"e".repeat(199)}😀after` });
+        return { content: `${"r".repeat(runtimeTools.TOOL_OUTPUT_MAX - 1)}😀end`, isError: false };
+      });
+      let messageId = "";
+      let events: (typeof runEvents.$inferSelect)[] = [];
+      try {
+        messageId = await t.say(`@${t.lia.handle} [[tool:list_bases {}]]`);
+        events = await t.eventsOf(messageId);
+      } finally {
+        runSpy.mockRestore();
+      }
+      const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId));
+      expect(run?.status).toBe("done");
+      const step = events.findLast((e) => e.kind === "tool_result");
+      const terminal = String(step?.data.terminal ?? "");
+      expect(terminal.length).toBe(TERMINAL_MAX);
+      expect(isStorable(terminal)).toBe(true);
+      expect(terminal.startsWith("\uFFFD")).toBe(true);
+      const [apvRow] = await server.deps.db.select().from(approvals).where(eq(approvals.id, apvId));
+      const trailErr = String(
+        (apvRow?.trail?.[0] as { params?: { error?: string } } | undefined)?.params?.error ?? "",
+      );
+      expect(trailErr.length).toBe(200);
+      expect(isStorable(trailErr)).toBe(true);
+      expect(trailErr.endsWith("\uFFFD")).toBe(true);
     },
     SERVER_TEST_MS,
   );

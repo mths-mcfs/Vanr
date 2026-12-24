@@ -2683,5 +2683,5 @@ function notApproved(o: ApprovalOutcome): string {
 }
 
 export function cut(text: string): string {
-  return text.length > TOOL_OUTPUT_MAX ? `${text.slice(0, TOOL_OUTPUT_MAX)}\n[…cut]` : text;
+  return text.length > TOOL_OUTPUT_MAX ? `${storableText(text.slice(0, TOOL_OUTPUT_MAX))}\n[…cut]` : text;
 }

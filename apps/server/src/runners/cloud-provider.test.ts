@@ -375,7 +375,7 @@ test("files: binary in base64, append joins, ../ doesn't leave the machine's roo
 
 test("screen: starts Xvfb and XFCE once, a PNG shot of the screen's size, actions through xdotool", async () => {
   const { sdk, shell } = fakeSdk();
-  const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
+  const p = new E2BProvider(sdk, { apiKey: "unit-fixture", template: "desktop" });
   expect(p.hasScreen).toBe(true);
   expect(new E2BProvider(sdk, { apiKey: "k", template: "base" }).hasScreen).toBe(false);
   await p.create({ idleMs: 1, network: { mode: "open", domains: [] }, metadata: {} });
@@ -647,4 +647,148 @@ test("round 10: two appends at once through a link and its target keep both", as
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("R2 BLOCKER 3: reconnect enforces an absolute deadline and rejects cached handles with exhausted budget", async () => {
+  let fakeNow = 1000;
+  const setTimeouts: number[] = [];
+  const runTimeouts: (number | undefined)[] = [];
+  const connectCalls: (number | undefined)[] = [];
+  let connectDelayMs = 8_000;
+  const sbx: E2BSandbox = {
+    sandboxId: "sbx_budget",
+    commands: {
+      run: (async (_cmd: string, opts: { timeoutMs?: number; background?: boolean }) => {
+        runTimeouts.push(opts.timeoutMs);
+        if (opts.background) {
+          return {
+            disconnect: async () => {},
+            kill: async () => true,
+            wait: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+          };
+        }
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      }) as E2BSandbox["commands"]["run"],
+    },
+    files: {
+      read: async () => new ReadableStream(),
+      getInfo: async () => ({ size: 0 }),
+      write: async () => {},
+      list: async () => [],
+      exists: async () => false,
+    },
+  };
+  const sdk: E2BSdk = {
+    ALL_TRAFFIC: "0.0.0.0/0",
+    Sandbox: {
+      create: async () => sbx,
+      connect: async (_id, opts) => {
+        connectCalls.push(opts.timeoutMs as number | undefined);
+        fakeNow += connectDelayMs;
+        return sbx;
+      },
+      setTimeout: async (_id, ms) => {
+        setTimeouts.push(ms);
+      },
+      updateNetwork: async () => {},
+      betaPause: async () => true,
+      kill: async () => true,
+    },
+  };
+
+  // (a) connect takes 8s of a 10s budget -> setTimeout and exec receive remaining 2s (never 10s).
+  const p = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
+  await p.call(
+    "sbx_budget",
+    "exec",
+    { command: "echo hi", timeoutSeconds: 60 },
+    { connectTimeoutMs: 10_000 },
+  );
+  expect(connectCalls).toEqual([10_000]);
+  expect(setTimeouts).toEqual([2_000]);
+  expect(runTimeouts).toEqual([2_000]);
+
+  // (b) cached handle with budget <= 0 fails immediately without executing.
+  const runsBefore = runTimeouts.length;
+  await expect(
+    p.call("sbx_budget", "exec", { command: "echo late" }, { connectTimeoutMs: 0 }),
+  ).rejects.toThrow("no time left");
+  await expect(
+    p.call("sbx_budget", "exec", { command: "echo late" }, { connectTimeoutMs: -5 }),
+  ).rejects.toThrow("no time left");
+  expect(runTimeouts.length).toBe(runsBefore);
+
+  // (c) connect consuming the entire budget fails before setTimeout or RPC executes.
+  connectDelayMs = 10_000;
+  const p2 = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
+  const setBefore = setTimeouts.length;
+  const runBefore2 = runTimeouts.length;
+  await expect(
+    p2.call("sbx_budget", "exec", { command: "echo late" }, { connectTimeoutMs: 10_000 }),
+  ).rejects.toThrow("no time left");
+  expect(setTimeouts.length).toBe(setBefore);
+  expect(runTimeouts.length).toBe(runBefore2);
+
+  // (d) resume enforces the remaining deadline after a slow connect as well.
+  connectDelayMs = 8_000;
+  const p3 = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
+  expect(await p3.resume("sbx_budget", 10_000)).toBe(true);
+  expect(setTimeouts.at(-1)).toBe(2_000);
+});
+
+test("R2 SF3: ScreenActionError redacts the configured apiKey from stderr and preserves class", async () => {
+  const fixtureCred = ["fixture", "screen", "credential"].join("-");
+  const fixtureB64 = Buffer.from(fixtureCred).toString("base64");
+  const { sdk, up } = fakeSdk();
+  up.x = true;
+  up.desk = true;
+  const origConnect = sdk.Sandbox.connect.bind(sdk.Sandbox);
+  sdk.Sandbox.connect = async (id, opts) => {
+    const sbx = await origConnect(id, opts);
+    const origRun = sbx.commands.run.bind(sbx.commands);
+    sbx.commands.run = (async (cmd: string, runOpts: { envs?: Record<string, string> }) => {
+      if (cmd.startsWith("xdotool")) {
+        throw Object.assign(new Error("exit"), {
+          exitCode: 1,
+          stdout: "",
+          stderr: `${"x".repeat(495)}${fixtureCred} and ${fixtureB64}`,
+        });
+      }
+      return origRun(cmd, runOpts);
+    }) as E2BSandbox["commands"]["run"];
+    return sbx;
+  };
+  const p = new E2BProvider(sdk, { apiKey: fixtureCred, template: "desktop" });
+  const err = await p.screen("sbx_1", { action: "key", text: "Return" }).catch((e) => e);
+  expect(err).toBeInstanceOf(ScreenActionError);
+  expect(err.message).not.toContain(fixtureCred);
+  expect(err.message).not.toContain(fixtureB64);
+  expect(err.message).not.toContain(fixtureCred.slice(0, 8));
+  expect(err.message).toContain("key failed:");
+
+  // Also verify direct short stderr includes [redacted] in place of the fixture value.
+  const { sdk: sdk2, up: up2 } = fakeSdk();
+  up2.x = true;
+  up2.desk = true;
+  const origConnect2 = sdk2.Sandbox.connect.bind(sdk2.Sandbox);
+  sdk2.Sandbox.connect = async (id, opts) => {
+    const sbx = await origConnect2(id, opts);
+    const origRun = sbx.commands.run.bind(sbx.commands);
+    sbx.commands.run = (async (cmd: string, runOpts: { envs?: Record<string, string> }) => {
+      if (cmd.startsWith("xdotool")) {
+        throw Object.assign(new Error("exit"), {
+          exitCode: 1,
+          stdout: "",
+          stderr: `boom ${fixtureCred}`,
+        });
+      }
+      return origRun(cmd, runOpts);
+    }) as E2BSandbox["commands"]["run"];
+    return sbx;
+  };
+  const p2 = new E2BProvider(sdk2, { apiKey: fixtureCred, template: "desktop" });
+  const err2 = await p2.screen("sbx_1", { action: "key", text: "Return" }).catch((e) => e);
+  expect(err2).toBeInstanceOf(ScreenActionError);
+  expect(err2.message).toContain("[redacted]");
+  expect(err2.message).not.toContain(fixtureCred);
 });

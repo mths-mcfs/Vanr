@@ -184,6 +184,7 @@ jobs:
           packages/engine/src/sqlconn.test.ts
           apps/server/test/sql-guard-identity.test.ts
           apps/server/test/databases-postgres.test.ts
+          apps/server/test/cloud-environment.test.ts
           --test-name-pattern Postgres
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test

@@ -423,10 +423,6 @@ const SAFE_CLOUD_ERROR_NAMES = new Set([
 
 /** Collects sanitized error text across `err` and any nested `cause` chain without attaching raw causes. */
 export function sanitizeCloudError(err: unknown, apiKey: string): Error {
-  // Own domain errors (never carrying SDK causes or the API key) keep their exact message verbatim.
-  if ((err instanceof ToolInputError || err instanceof ScreenActionError) && err.cause === undefined) {
-    return err;
-  }
   const parts: string[] = [];
   const seen = new Set<unknown>();
   let cur: unknown = err;
@@ -477,9 +473,17 @@ export class E2BProvider implements ComputerProvider {
 
   constructor(
     private readonly sdk: E2BSdk,
-    private readonly opts: { apiKey: string; template: string; stopWaitMs?: number },
+    private readonly opts: { apiKey: string; template: string; stopWaitMs?: number; now?: () => number },
   ) {
     this.hasScreen = opts.template === "desktop";
+  }
+
+  private now(): number {
+    return (this.opts.now ?? Date.now)();
+  }
+
+  private remainingTimeout(deadlineAt: number): number {
+    return assertPositiveTimeout(deadlineAt - this.now());
   }
 
   private get api() {
@@ -494,19 +498,28 @@ export class E2BProvider implements ComputerProvider {
     }
   }
 
-  private async handle(id: string, connectTimeoutMs?: number): Promise<E2BSandbox> {
-    const known = this.handles.get(id);
-    if (known) return known;
+  private async handle(
+    id: string,
+    connectTimeoutMs?: number,
+  ): Promise<{ sbx: E2BSandbox; deadlineAt: number }> {
     const explicit = connectTimeoutMs !== undefined;
-    const timeoutMs = assertPositiveTimeout(explicit ? connectTimeoutMs : DEFAULT_CONNECT_MS);
+    const budgetMs = assertPositiveTimeout(explicit ? connectTimeoutMs : DEFAULT_CONNECT_MS);
+    const deadlineAt = this.now() + budgetMs;
+    const known = this.handles.get(id);
+    if (known) return { sbx: known, deadlineAt };
     // Always pass an explicit timeoutMs: omitting it lets E2B extend the sandbox TTL to 5 minutes.
-    const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs });
+    const sbx = await this.sdk.Sandbox.connect(id, {
+      ...this.api,
+      timeoutMs: this.remainingTimeout(deadlineAt),
+    });
+    const afterConnectMs = this.remainingTimeout(deadlineAt);
     if (explicit) {
-      // `Sandbox.connect` only extends a running sandbox's timeout; enforce the exact cap with `setTimeout`.
-      await this.sdk.Sandbox.setTimeout(id, timeoutMs, this.api);
+      // `Sandbox.connect` only extends a running sandbox's timeout; enforce the remaining deadline via `setTimeout`.
+      await this.sdk.Sandbox.setTimeout(id, afterConnectMs, this.api);
+      this.remainingTimeout(deadlineAt);
     }
     this.handles.set(id, sbx);
-    return sbx;
+    return { sbx, deadlineAt };
   }
 
   async create(input: { idleMs: number; network: NetworkPolicyFrame; metadata: Record<string, string> }) {
@@ -527,11 +540,14 @@ export class E2BProvider implements ComputerProvider {
 
   async resume(id: string, idleMs: number) {
     return this.guard(async () => {
-      const timeoutMs = assertPositiveTimeout(idleMs);
+      const budgetMs = assertPositiveTimeout(idleMs);
+      const deadlineAt = this.now() + budgetMs;
       try {
-        const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs });
-        // Enforce the exact cap if the sandbox was already running with a longer timeout.
-        await this.sdk.Sandbox.setTimeout(id, timeoutMs, this.api);
+        const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs: budgetMs });
+        const afterConnectMs = this.remainingTimeout(deadlineAt);
+        // Enforce the remaining deadline if the sandbox was already running with a longer timeout.
+        await this.sdk.Sandbox.setTimeout(id, afterConnectMs, this.api);
+        this.remainingTimeout(deadlineAt);
         this.handles.set(id, sbx);
         return true;
       } catch (err) {
@@ -613,10 +629,15 @@ export class E2BProvider implements ComputerProvider {
   ): Promise<ScreenResult> {
     return this.guard(async () => {
       const fallbackMs = Math.min(((a.duration ?? 0) + 30) * 1000, DEFAULT_CONNECT_MS);
-      const sbx = await this.handle(id, opts?.connectTimeoutMs ?? fallbackMs);
+      const { sbx, deadlineAt } = await this.handle(id, opts?.connectTimeoutMs ?? fallbackMs);
       await this.display(id, sbx);
+      const remainingMs =
+        opts?.connectTimeoutMs !== undefined ? this.remainingTimeout(deadlineAt) : undefined;
       if (a.action === "screenshot") {
-        await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, { envs: SCREEN_ENV });
+        await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, {
+          envs: SCREEN_ENV,
+          ...(remainingMs !== undefined ? { timeoutMs: remainingMs } : {}),
+        });
         const bytes = await readUpTo(await sbx.files.read(SHOT_PATH, { format: "stream" }), SHOT_MAX + 1);
         if (bytes.length > SHOT_MAX) throw new ScreenActionError("The screenshot is too large to send.");
         const size = pngSize(bytes);
@@ -626,7 +647,8 @@ export class E2BProvider implements ComputerProvider {
           image: { mediaType: "image/png", data: Buffer.from(bytes).toString("base64"), ...size },
         };
       }
-      const timeoutMs = ((a.duration ?? 0) + 30) * 1000;
+      const requestedMs = ((a.duration ?? 0) + 30) * 1000;
+      const timeoutMs = remainingMs !== undefined ? Math.min(requestedMs, remainingMs) : requestedMs;
       try {
         const out = await sbx.commands.run(screenCommand(a), { envs: SCREEN_ENV, timeoutMs });
         return { text: a.action === "cursor_position" ? cursorText(out.stdout) : "OK" };
@@ -634,7 +656,7 @@ export class E2BProvider implements ComputerProvider {
         const exit = exitOf(err);
         if (exit)
           throw new ScreenActionError(
-            `${a.action} failed: ${(exit.stderr || exit.stdout).trim().slice(0, 500)}`,
+            `${a.action} failed: ${outsideText(exit.stderr || exit.stdout, [this.opts.apiKey])}`,
           );
         if (isTimeout(err)) throw new ScreenActionError(`${a.action} timed out.`);
         throw err;
@@ -653,12 +675,9 @@ export class E2BProvider implements ComputerProvider {
         op === "exec"
           ? Math.min(((args as OpArgs<"exec">).timeoutSeconds ?? 60) * 1000, DEFAULT_CONNECT_MS)
           : DEFAULT_CONNECT_MS;
-      return (await this.run(
-        await this.handle(id, opts.connectTimeoutMs ?? fallbackMs),
-        op,
-        args,
-        opts,
-      )) as CloudResults[O];
+      const { sbx, deadlineAt } = await this.handle(id, opts.connectTimeoutMs ?? fallbackMs);
+      const remainingMs = opts.connectTimeoutMs !== undefined ? this.remainingTimeout(deadlineAt) : undefined;
+      return (await this.run(sbx, op, args, opts, remainingMs)) as CloudResults[O];
     });
   }
 
@@ -667,6 +686,7 @@ export class E2BProvider implements ComputerProvider {
     op: CloudOp,
     args: OpArgs<CloudOp>,
     opts: CloudCallOpts,
+    remainingMs?: number,
   ): Promise<unknown> {
     if (op === "exec") {
       const a = args as OpArgs<"exec">;
@@ -703,10 +723,11 @@ export class E2BProvider implements ComputerProvider {
           blocked: [],
         } satisfies ExecResult;
       // In the background so it can be killed: stopping the run (the `signal`) kills the command on the machine at once.
+      const requestedMs = (a.timeoutSeconds ?? 60) * 1000;
       const handle = await sbx.commands.run(a.command, {
         background: true,
         cwd: cloudPath(a.cwd ?? "."),
-        timeoutMs: (a.timeoutSeconds ?? 60) * 1000,
+        timeoutMs: remainingMs !== undefined ? Math.min(requestedMs, remainingMs) : requestedMs,
         onStdout: push(out),
         onStderr: push(err),
       });
