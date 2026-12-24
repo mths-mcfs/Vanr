@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
-import { type App, newServer, newTestRuntime, renderApp, setViewportWidth } from "../../test/app.tsx";
-import { AppProviders } from "../app/context.tsx";
-import { ReservedScreen } from "../app/screens.tsx";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
 import { STORAGE_KEYS } from "../platform/storage.ts";
 import { ROUTE_IDS, ROUTES } from "../routes.ts";
 
@@ -308,24 +306,6 @@ describe("navigation", () => {
       expect(screen.getByRole("navigation", { name: "Areas" }), id).toBeDefined();
       expect(document.title, id).toMatch(/ \| Birchwood Labs \| Vanr$/);
     }
-  });
-
-  test("a route its area has not built says what the area is and that it is not in this build", async () => {
-    // Every route of the table is built now, so the screen the router falls back to is rendered alone.
-    const { runtime } = newTestRuntime({ path: `${HOME}/debates`, signedInAs: "usr_ana" });
-    await act(async () =>
-      render(
-        <AppProviders runtime={runtime}>
-          <ReservedScreen id="debate" />
-        </AppProviders>,
-      ),
-    );
-    await screen.findByRole("heading", { level: 1, name: "Debate" });
-    expect(
-      await screen.findByText("Questions that agents and people argue in rounds until there is a verdict."),
-    ).toBeDefined();
-    expect(screen.getByText("This area is not part of this build yet.")).toBeDefined();
-    expect(screen.queryByText(/soon/i) === null).toBe(true);
   });
 
   test("the skip link moves focus to the content", async () => {

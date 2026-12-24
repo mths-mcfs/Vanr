@@ -256,6 +256,55 @@ describe("a chart", () => {
   });
 });
 
+describe("a group's properties", () => {
+  test("the group panel leaves out list formulas and rollups, but keeps the rest", async () => {
+    const defs: BasePropDef[] = [
+      { id: "tags", name: "Tags", type: "multi_select" },
+      { id: "doc", name: "Doc", type: "file" },
+      { id: "owner", name: "Owner", type: "person" },
+      { id: "choice", name: "Choice", type: "select" },
+      {
+        id: "list_formula",
+        name: "List formula",
+        type: "formula",
+        formula: { expression: "[]", resultType: "list" },
+      },
+      {
+        id: "list_rollup",
+        name: "List rollup",
+        type: "rollup",
+        rollup: {
+          relationPropId: "tasks",
+          targetPropId: "name",
+          fn: "show_original",
+          resultType: "list",
+        },
+      },
+      {
+        id: "text_formula",
+        name: "Text formula",
+        type: "formula",
+        formula: { expression: 'prop("Name")', resultType: "text" },
+      },
+      {
+        id: "number_formula",
+        name: "Number formula",
+        type: "formula",
+        formula: { expression: "1 + 1", resultType: "number" },
+      },
+    ];
+    const { app } = await openView("table", {}, { defs });
+    await screen.findByRole("table", { name: "Mine" });
+    const drawer = await openDrawer(app, "Group", "Group");
+    const select = within(drawer).getByRole("combobox", { name: "Group rows by" });
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["No group", "Name", "Status", "Hours", "Owner", "Choice", "Text formula", "Number formula"]);
+  });
+});
+
 describe("a form", () => {
   test("asks for the fields it was given, in order, and sends them as a new row", async () => {
     const { app, tasks } = await openView(

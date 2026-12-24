@@ -2997,3 +2997,53 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(Object.keys(lazyZip)).toEqual(["wiki/assets/open.txt"]);
   });
 });
+
+// The text scans that replaced expressions which backtracked: the old code is the oracle on small texts.
+const TOKENS = ["```", "~~~", "\n", "\n\n", "# h\n", "[[", "]]", "![[", "]", "|", "#", "%%", "`", "a b", " "];
+function randomTexts(count: number, seed = 5): string[] {
+  let s = seed;
+  const next = () => {
+    s = (s * 1103515245 + 12345) % 2 ** 31;
+    return s;
+  };
+  return Array.from({ length: count }, () => {
+    let t = "";
+    const len = next() % 30;
+    for (let i = 0; i < len; i++) t += TOKENS[next() % TOKENS.length];
+    return t;
+  });
+}
+
+function oldExcerpt(body: string): string {
+  const plain = body
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/%%[\s\S]*?%%/g, " ")
+    .replace(/!?\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]/g, "$1")
+    .replace(/[#>*_`~[\]()!-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > 160 ? `${plain.slice(0, 159)}…` : plain;
+}
+
+describe("linear scans of a page's text", () => {
+  test("the excerpt comes out as with the old expressions", () => {
+    for (const body of randomTexts(10_000)) {
+      expect([body, excerptOf(body)]).toEqual([body, oldExcerpt(body)]);
+    }
+  });
+
+  test("the worst texts at the page's maximum size take a few milliseconds", () => {
+    const N = 500_000;
+    const worst = {
+      openLinks: `${"[[a".repeat(N / 3 - 1)}[[`,
+      bangs: "![[".repeat(N / 3),
+      fences: "```\n```\n\n".repeat(N / 9),
+      backticks: "`".repeat(N),
+    };
+    for (const [name, body] of Object.entries(worst)) {
+      const started = performance.now();
+      excerptOf(body);
+      expect([name, performance.now() - started < 1_000]).toEqual([name, true]);
+    }
+  });
+});

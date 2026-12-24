@@ -26,8 +26,8 @@ import {
   type ModelRequest,
 } from "@vanr/engine/models/types";
 import { eq, inArray } from "drizzle-orm";
-import type { AppDeps } from "./context";
-import { openDebate } from "./debates";
+import type { AppDeps } from "../src/context";
+import { openDebate } from "../src/debates";
 
 export interface BenchmarkItem {
   id: string;

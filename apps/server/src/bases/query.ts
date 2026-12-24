@@ -105,6 +105,32 @@ const list = (xs: readonly string[]) =>
     sql`, `,
   );
 
+/** Strict decimal accepted by `::numeric`, as the oracle's `listElementMatches` requires. */
+const LIST_NUMBER_RE = "^-?[0-9]+(\\.[0-9]+)?$";
+
+/** One list element against the filter's value, with the same meaning as the view oracle. */
+function listItemMatches(item: SQL, want: unknown): SQL {
+  if (typeof want === "number") {
+    const n = sql`${String(want)}::numeric`;
+    const text = sql`(${item} #>> '{}')`;
+    return sql`((case
+      when jsonb_typeof(${item}) = 'number' then (${text})::numeric
+      when jsonb_typeof(${item}) = 'string' and ${text} ~ ${LIST_NUMBER_RE} then (${text})::numeric
+    end) = ${n})`;
+  }
+  const needle = foldCase(String(want ?? ""));
+  const pattern = `%${like(needle)}%`;
+  const field = (key: string) => {
+    const value = sql`(${item} ->> ${key})`;
+    return sql`(jsonb_typeof(${item} -> ${key}) = 'string' and ${folded(value)} like ${pattern})`;
+  };
+  return sql`(
+    (jsonb_typeof(${item}) = 'string' and ${folded(sql`(${item} #>> '{}')`)} like ${pattern})
+    or (jsonb_typeof(${item}) in ('number', 'boolean') and (${item} #>> '{}') like ${pattern})
+    or (jsonb_typeof(${item}) = 'object' and (${field("name")} or ${field("id")} or ${field("start")}))
+  )`;
+}
+
 export interface QueryCtx {
   now: number;
   me: ActorRef;
@@ -236,6 +262,16 @@ function condition(c: FilterCondition, defs: readonly PropDef[], ctx: QueryCtx):
       break;
     case "file":
       break;
+    case "list": {
+      if (c.op !== "contains" && c.op !== "not_contains") break;
+      const has = sql`(jsonb_typeof(${cell}) = 'array' and exists (
+        select 1
+        from jsonb_array_elements(case when jsonb_typeof(${cell}) = 'array' then ${cell} else '[]'::jsonb end) as list_item(e)
+        where ${listItemMatches(sql`list_item.e`, v)}
+      ))`;
+      if (c.op === "contains") return has;
+      return sql`not coalesce(${has}, false)`;
+    }
   }
   return sql`false`;
 }
@@ -302,6 +338,7 @@ function sortExprs(def: PropDef): SQL[] {
     case "checkbox":
       return [sql`coalesce(${cell} = 'true'::jsonb, false)`];
     case "file":
+    case "list":
       return [sql`jsonb_array_length(case when jsonb_typeof(${cell}) = 'array' then ${cell} end)`];
     default:
       return [sql`lower(${textOf(cell)})`, textOf(cell)];
@@ -325,10 +362,10 @@ function orderSql(sorts: readonly Sort[] | undefined, defs: readonly PropDef[]):
   return out;
 }
 
-/** Types a view can group by (multi-select and file are out: a row would fall into several groups). */
+/** Types a view can group by (multi-select, file and list are out: a row would fall into several groups). */
 export function groupable(def: PropDef): boolean {
   const kind = filterKind(def);
-  return kind !== "multi" && kind !== "file";
+  return kind !== "multi" && kind !== "file" && kind !== "list";
 }
 
 function groupKey(def: PropDef): SQL {
@@ -562,6 +599,7 @@ function sortKeyOf(def: PropDef, row: InMemoryRow, view: RowView): SortKey[] {
     case "checkbox":
       return [cell === true];
     case "file":
+    case "list":
       return [Array.isArray(cell) ? cell.length : null];
     default: {
       const text = typeof cell === "string" ? cell : null;
@@ -686,7 +724,7 @@ async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<Ro
 
 // ---------- the footer's summary and the chart ----------
 
-const ARRAY_KINDS: ReadonlySet<string> = new Set(["multi", "person", "file"]);
+const ARRAY_KINDS: ReadonlySet<string> = new Set(["multi", "person", "file", "list"]);
 const ISO_TIME = `'YYYY-MM-DD"T"HH24:MI:SS'`;
 const ISO_DAY = `'YYYY-MM-DD'`;
 const timeCol = (def: PropDef) => (def.type === "created_time" ? R.createdAt : R.editedAt);

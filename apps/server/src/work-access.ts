@@ -629,7 +629,7 @@ export async function requireTaskAccess(
 
 /**
  * Exact set of user IDs who can view a project, or `"workspace"` when every workspace member sees it.
- * Used for realtime broadcasts (`publishIssue`, future `publishProject`) without leaking restricted items.
+ * Used for realtime broadcasts (`publishIssue`) without leaking restricted items.
  */
 export async function projectAudienceUserIds(
   db: Db,

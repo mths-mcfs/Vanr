@@ -565,7 +565,7 @@ export const groupable = (def: BasePropDef) =>
 /** What a chart can group by, as the server's grouping takes it: a row never falls in two groups. */
 export const chartable = (def: BasePropDef) => {
   const kind = filterKind(def as PropDef);
-  return kind !== "multi" && kind !== "file";
+  return kind !== "multi" && kind !== "file" && kind !== "list";
 };
 export const isNumeric = (def: BasePropDef) => filterKind(def as PropDef) === "number";
 export const isDated = (def: BasePropDef) => filterKind(def as PropDef) === "date";

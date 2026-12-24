@@ -19,7 +19,6 @@ import type { ModelRequest } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { claim, settle } from "../src/claims";
-import { textProvider } from "../src/debate-benchmark";
 import {
   debateDeadlines,
   debateWorkflowId,
@@ -48,6 +47,7 @@ import {
 } from "../src/routines";
 import { HarnessError } from "../src/runtime/remote-harness";
 import type { RunningServer } from "../src/server";
+import { textProvider } from "./debate-benchmark";
 import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket, waitFor } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { reinstatePrincipal, swapPrincipal } from "./principal";

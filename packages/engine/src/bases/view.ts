@@ -27,7 +27,8 @@ export type FilterKind =
   | "person"
   | "date"
   | "checkbox"
-  | "file";
+  | "file"
+  | "list";
 
 export const OPS_BY_KIND = {
   text: ["eq", "neq", "contains", "not_contains", "starts_with", "ends_with", "empty", "not_empty"],
@@ -39,6 +40,7 @@ export const OPS_BY_KIND = {
   date: ["eq", "before", "after", "on_or_before", "on_or_after", "between", "overlaps", "empty", "not_empty"],
   checkbox: ["eq"],
   file: ["empty", "not_empty"],
+  list: ["contains", "not_contains", "empty", "not_empty"],
 } as const satisfies Record<FilterKind, readonly string[]>;
 
 /** Family of the property (formula and rollup: by the result type; relation: a list of row ids). */
@@ -76,7 +78,7 @@ export function filterKind(def: PropDef): FilterKind {
         case "date":
           return "date";
         case "list":
-          return "file";
+          return "list";
         case "person":
           return "person";
         default:
@@ -203,6 +205,7 @@ const optionId = z.string().max(200);
 const optionIds = z.array(optionId).max(200);
 const word = z.string().max(1000);
 const num = z.number().finite();
+const listItem = z.union([word, num]);
 const who = z.union([actor, z.literal("me")]);
 
 /**
@@ -234,6 +237,7 @@ const VALUES: { [K in FilterKind]: Partial<Record<(typeof OPS_BY_KIND)[K][number
   },
   checkbox: { eq: z.boolean() },
   file: {},
+  list: { contains: listItem, not_contains: listItem },
 };
 
 /** Problems of a filter against the schema (a property that does not exist, an operator or value that does not fit). */
@@ -312,6 +316,7 @@ function defaultOp(def: PropDef | undefined, value: unknown): string {
   const kind = def && filterKind(def);
   if (kind === "person") return "has";
   if (kind === "multi") return Array.isArray(value) ? "has_any" : "has";
+  if (kind === "list") return "contains";
   if (Array.isArray(value)) return kind === "date" ? "between" : "in";
   return "eq";
 }
@@ -474,6 +479,29 @@ function makeCellReader(def: PropDef): (row: RowView) => unknown {
     default:
       return (row) => row.props[id];
   }
+}
+
+const LIST_NUMBER_TEXT = /^-?\d+(\.\d+)?$/;
+
+function listElementMatches(item: unknown, want: unknown, needle: string): boolean {
+  if (typeof want === "number") {
+    if (typeof item === "number") return item === want;
+    return typeof item === "string" && LIST_NUMBER_TEXT.test(item) && Number(item) === want;
+  }
+  if (typeof item === "string") return foldCase(item).includes(needle);
+  if (typeof item === "number" || typeof item === "boolean") return String(item).includes(needle);
+  if (item && typeof item === "object") {
+    const fields = ["name", "id", "start"].flatMap((key) => {
+      const value = (item as Record<string, unknown>)[key];
+      return typeof value === "string" ? [value] : [];
+    });
+    return fields.some((value) => foldCase(value).includes(needle));
+  }
+  return false;
+}
+
+function listContains(value: unknown, want: unknown, needle = foldCase(String(want ?? ""))): boolean {
+  return Array.isArray(value) && value.some((item) => listElementMatches(item, want, needle));
 }
 
 function compileNode(
@@ -691,6 +719,12 @@ function compileNode(
         }
       }
       return () => false;
+    }
+    case "list": {
+      if (filter.op !== "contains" && filter.op !== "not_contains") return () => false;
+      const needle = foldCase(String(want ?? ""));
+      const hit = filter.op === "contains";
+      return (row) => listContains(read(row), want, needle) === hit;
     }
     case "person": {
       const who = want === "me" ? ctx.me : (want as PropActor | undefined);
@@ -926,6 +960,10 @@ export function rowMatches(
       }
       return false;
     }
+    case "list":
+      if (filter.op === "contains") return listContains(v, want);
+      if (filter.op === "not_contains") return !listContains(v, want);
+      return false;
     case "person": {
       const who = want === "me" ? ctx.me : (want as PropActor | undefined);
       if (!who) return false;

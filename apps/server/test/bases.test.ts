@@ -7,13 +7,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ActorRef } from "@vanr/contract";
+import { rollupValue } from "@vanr/engine/bases/rollup";
 import { type Filter, foldCase, rowMatches } from "@vanr/engine/bases/view";
 import { openDb, schema } from "@vanr/engine/db";
+import { fromJson } from "@vanr/engine/formula/values";
 import { newId } from "@vanr/engine/ids";
 import type { Props } from "@vanr/engine/props";
 import { and, eq, sql } from "drizzle-orm";
 import { MAX_ROWS, type TableRow } from "../src/bases/core";
-import { queryRows } from "../src/bases/query";
+import { importCsv } from "../src/bases/io";
+import { queryRows, queryRowsInMemory } from "../src/bases/query";
 import { BASE_UNDOERS } from "../src/bases/undo";
 import {
   baseLocks,
@@ -617,6 +620,238 @@ describe("bases: SQL query = oracle", () => {
     async () => {
       const { workspaceId, ana } = await team();
       expect(await fuzzAgainstOracle(server, ana, workspaceId, 400, clock)).toBeGreaterThan(1000);
+    },
+    SERVER_TEST_MS * 2,
+  );
+
+  test(
+    "list formulas and rollups: contains/not_contains, count_unique, sort and grouping (400) match the oracle",
+    async () => {
+      const { workspaceId: ws, ana, beto } = await team();
+      const targetBase = await ana.api.create(ws, { title: "List targets" });
+      const targetTable = targetBase.tables[0];
+      if (!targetTable) throw new Error("no table");
+      await ana.api.saveSchema(ws, targetBase.id, targetTable.id, {
+        parentVersion: targetTable.schemaVersion,
+        defs: [
+          ...targetTable.defs,
+          { id: "t_text", name: "Text", type: "text" },
+          { id: "t_num", name: "Num", type: "number" },
+          { id: "t_date", name: "When", type: "date" },
+          { id: "t_person", name: "Who", type: "person" },
+          { id: "t_check", name: "Flag", type: "checkbox" },
+        ],
+      });
+      const target = (name: string, props: Record<string, unknown>) =>
+        ana.api.createRow(ws, targetBase.id, targetTable.id, {
+          props: { [targetTable.titlePropId]: name, ...props },
+        });
+      const t1 = await target("T1", {
+        t_text: "Alpha",
+        t_num: 16,
+        t_date: { start: "2026-10-22" },
+        t_person: [{ type: "person", id: ana.user.id }],
+        t_check: true,
+      });
+      const t2 = await target("T2", {
+        t_text: "maçã",
+        t_num: 2,
+        t_date: { start: "2026-11-05" },
+        t_person: [{ type: "person", id: beto.user.id }],
+        t_check: false,
+      });
+      const t3 = await target("T3", {
+        t_text: "Gamma",
+        t_num: 10,
+        t_date: { start: "2026-01-01" },
+        t_person: [{ type: "person", id: ana.user.id }],
+        t_check: true,
+      });
+
+      const sourceBase = await ana.api.create(ws, { title: "List sources" });
+      const sourceTable = sourceBase.tables[0];
+      if (!sourceTable) throw new Error("no table");
+      const saved = await ana.api.saveSchema(ws, sourceBase.id, sourceTable.id, {
+        parentVersion: sourceTable.schemaVersion,
+        defs: [
+          ...sourceTable.defs,
+          { id: "words", name: "Words", type: "text" },
+          { id: "score", name: "Score", type: "number" },
+          { id: "rel", name: "Targets", type: "relation", relation: { tableId: targetTable.id } },
+          {
+            id: "f_words",
+            name: "Words list",
+            type: "formula",
+            formula: { expression: 'split(prop("Words"), ",")', resultType: "list" },
+          },
+          {
+            id: "f_objects",
+            name: "Objects list",
+            type: "formula",
+            formula: { expression: '["base"]', resultType: "list" },
+          },
+          {
+            id: "r_text",
+            name: "Rollup text",
+            type: "rollup",
+            rollup: { relationPropId: "rel", targetPropId: "t_text", fn: "show_original" },
+          },
+          {
+            id: "r_num",
+            name: "Rollup num",
+            type: "rollup",
+            rollup: { relationPropId: "rel", targetPropId: "t_num", fn: "show_original" },
+          },
+          {
+            id: "r_date",
+            name: "Rollup date",
+            type: "rollup",
+            rollup: { relationPropId: "rel", targetPropId: "t_date", fn: "show_original" },
+          },
+          {
+            id: "r_person",
+            name: "Rollup person",
+            type: "rollup",
+            rollup: { relationPropId: "rel", targetPropId: "t_person", fn: "show_original" },
+          },
+          {
+            id: "r_check",
+            name: "Rollup check",
+            type: "rollup",
+            rollup: { relationPropId: "rel", targetPropId: "t_check", fn: "show_original" },
+          },
+        ],
+      });
+      const source = (name: string, words: string, score: number, rel: string[]) =>
+        ana.api.createRow(ws, sourceBase.id, sourceTable.id, {
+          props: { [sourceTable.titlePropId]: name, words, score, rel },
+        });
+      const s1 = await source("S1", "Alpha,beta", 1, [t1.id]);
+      const s2 = await source("S2", "maçã,GAMMA,0x10", 2, [t1.id, t2.id]);
+      await source("S3", "Alpha,Maçã,Gamma", 3, [t1.id, t2.id, t3.id]);
+      await source("S4", "Zeta", 0, []);
+
+      const patchList = (rowId: string, list: unknown[]) =>
+        server.deps.db
+          .update(schema.dbRows)
+          .set({
+            computed: sql`jsonb_set(${schema.dbRows.computed}, '{f_objects}', ${JSON.stringify(list)}::jsonb)`,
+          })
+          .where(eq(schema.dbRows.id, rowId));
+      await patchList(s1.id, [
+        { name: "Gamma" },
+        { id: "USR_9" },
+        { start: "2026-10-22" },
+        true,
+        16,
+        "Alpha",
+        null,
+      ]);
+      await patchList(s2.id, ["0x10", "0b10", "0o10", " 10 "]);
+
+      const [fresh] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.id, saved.id));
+      if (!fresh) throw new Error("no table");
+      const stored = await server.deps.db
+        .select()
+        .from(schema.dbRows)
+        .where(eq(schema.dbRows.tableId, saved.id));
+      const me = { type: "person" as const, id: ana.user.id };
+      const filters: [string, string, unknown, number][] = [
+        ["f_words", "contains", "alpha", 2],
+        ["f_words", "contains", "MAÇÃ", 2],
+        ["f_words", "contains", "0x10", 1],
+        ["f_words", "not_contains", "alpha", 2],
+        ["r_text", "contains", "maçã", 2],
+        ["r_text", "contains", "GAMMA", 1],
+        ["r_text", "not_contains", "Alpha", 1],
+        ["r_num", "contains", 16, 3],
+        ["r_num", "contains", 10, 1],
+        ["r_num", "contains", "1", 3],
+        ["r_num", "not_contains", 16, 1],
+        ["r_check", "contains", "true", 3],
+        ["r_check", "contains", "false", 2],
+        ["r_date", "contains", "2026-10-22", 3],
+        ["r_date", "contains", "11-05", 2],
+        ["r_person", "contains", ana.user.id, 3],
+        ["r_person", "contains", beto.user.id, 2],
+        ["f_objects", "contains", "gamma", 1],
+        ["f_objects", "contains", "USR_9", 1],
+        ["f_objects", "contains", "10-22", 1],
+        ["f_objects", "contains", "true", 1],
+        ["f_objects", "contains", 16, 1],
+        ["f_objects", "contains", 10, 0],
+        ["f_objects", "contains", 2, 0],
+        ["f_objects", "contains", 8, 0],
+        ["f_objects", "contains", "0x10", 1],
+        ["f_objects", "contains", " 10 ", 1],
+        ["f_objects", "contains", "null", 0],
+        ["f_objects", "not_contains", "gamma", 3],
+      ];
+      for (const [prop, op, value, expected] of filters) {
+        const filter = { prop, op, value } as Filter;
+        const sqlPage = await ana.api.query(ws, sourceBase.id, sourceTable.id, { filter, limit: 500 });
+        const memPage = await queryRowsInMemory(fresh, stored, { filter, limit: 500 }, { now: clock, me });
+        const got = sqlPage.rows.map((r) => r.id).sort();
+        const want = memPage.rows.map((r) => r.id).sort();
+        if (JSON.stringify(got) !== JSON.stringify(want))
+          throw new Error(`SQL != in-memory for ${JSON.stringify(filter)}: ${got.length} vs ${want.length}`);
+        if (got.length !== expected)
+          throw new Error(`expected ${expected} rows for ${JSON.stringify(filter)}, got ${got.length}`);
+        expect(sqlPage.total).toBe(memPage.total);
+      }
+      const empty = await ana.api.query(ws, sourceBase.id, sourceTable.id, {
+        filter: { prop: "r_text", op: "empty" },
+      });
+      const emptyMem = await queryRowsInMemory(
+        fresh,
+        stored,
+        { filter: { prop: "r_text", op: "empty" }, limit: 500 },
+        { now: clock, me },
+      );
+      expect(empty.rows.map((r) => r.id)).toEqual(emptyMem.rows.map((r) => r.id));
+      expect(empty.rows).toHaveLength(1);
+
+      const summary = await ana.api.summaries(ws, sourceBase.id, sourceTable.id, {
+        summaries: {
+          f_words: "count_unique",
+          r_text: "count_unique",
+          r_num: "count_unique",
+          r_date: "count_unique",
+          r_person: "count_unique",
+          r_check: "count_unique",
+        },
+      });
+      const page = await ana.api.query(ws, sourceBase.id, sourceTable.id, { limit: 500 });
+      for (const prop of ["f_words", "r_text", "r_num", "r_date", "r_person", "r_check"]) {
+        const values = page.rows.map((r) => fromJson(r.computed[prop]));
+        expect({ prop, got: summary.values[prop] }).toEqual({
+          prop,
+          got: rollupValue("count_unique", values),
+        });
+      }
+      expect(summary.values.f_words).toBe(8);
+
+      for (const prop of ["f_words", "r_text"]) {
+        const err = await apiError(ana.api.query(ws, sourceBase.id, sourceTable.id, { groupBy: { prop } }));
+        expect([err.status, err.code]).toEqual([400, "base.bad_group"]);
+      }
+      for (const prop of ["f_words", "r_text", "r_num", "r_date", "r_person", "r_check"]) {
+        for (const dir of ["asc", "desc"] as const) {
+          const sorts = [{ prop, dir }];
+          const sqlPage = await ana.api.query(ws, sourceBase.id, sourceTable.id, { sorts, limit: 500 });
+          const memPage = await queryRowsInMemory(fresh, stored, { sorts, limit: 500 }, { now: clock, me });
+          const got = sqlPage.rows.map((r) => r.id);
+          const want = memPage.rows.map((r) => r.id);
+          if (JSON.stringify(got) !== JSON.stringify(want))
+            throw new Error(
+              `SQL sort != in-memory for ${prop} ${dir}: ${got.join(",")} vs ${want.join(",")}`,
+            );
+          expect(got).toHaveLength(4);
+        }
+      }
     },
     SERVER_TEST_MS * 2,
   );
@@ -1573,6 +1808,63 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       expect(options.map((o) => o.name)).toEqual(["Alpha", "Beta, gamma"]);
       const [row] = (await ana.api.query(workspaceId, fresh.id, ft.id)).rows;
       expect(row?.props.tags).toEqual(options.map((o) => o.id));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "CSV import reports skipped cell row, column and reason while preserving skipped count",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const base = await ana.api.create(workspaceId, { title: "CSV diagnostics" });
+      const table = base.tables[0];
+      if (!table) throw new Error("no table");
+      const saved = await ana.api.saveSchema(workspaceId, base.id, table.id, {
+        parentVersion: table.schemaVersion,
+        defs: [...table.defs, { id: "amount", name: "Amount", type: "number" }],
+      });
+      const [tableRow] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.id, saved.id));
+      if (!tableRow) throw new Error("no table row");
+      const actor = { type: "person" as const, id: ana.user.id };
+      const clean = await importCsv(server.deps, tableRow, "Name,Amount\nGood,2\n", actor);
+      expect(clean.skipped).toBe(0);
+      expect(clean.skippedCells).toBeUndefined();
+
+      const diagnostics = await importCsv(
+        server.deps,
+        tableRow,
+        "Name,Amount\nGood,2\nBad,nope\nAlso,3\nWorse,?\n",
+        actor,
+      );
+      expect(diagnostics.skipped).toBe(2);
+      expect(diagnostics.skippedCells).toEqual([
+        { row: 3, column: "Amount", reason: "invalid" },
+        { row: 5, column: "Amount", reason: "invalid" },
+      ]);
+
+      const many = Array.from({ length: 60 }, (_, i) => `Row ${i},bad`).join("\n");
+      const capped = await importCsv(server.deps, tableRow, `Name,Amount\n${many}\n`, actor);
+      expect(capped.skipped).toBe(60);
+      expect(capped.skippedCells).toHaveLength(50);
+      expect(capped.skippedCells?.[0]).toEqual({ row: 2, column: "Amount", reason: "invalid" });
+      expect(capped.skippedCells?.at(-1)).toEqual({ row: 51, column: "Amount", reason: "invalid" });
+
+      const cleanHttp = await ana.api.importCsv(workspaceId, base.id, saved.id, {
+        csv: "Name,Amount\nGoodOrder,2\n",
+      });
+      expect(cleanHttp.skipped).toBe(0);
+      expect(cleanHttp.skippedCells).toBeUndefined();
+      const httpDiag = await ana.api.importCsv(workspaceId, base.id, saved.id, {
+        csv: "Name,Amount\nGood,2\nBad,nope\nAlso,3\nWorse,?\n",
+      });
+      expect(httpDiag.skipped).toBe(2);
+      expect(httpDiag.skippedCells).toEqual([
+        { row: 3, column: "Amount", reason: "invalid" },
+        { row: 5, column: "Amount", reason: "invalid" },
+      ]);
     },
     SERVER_TEST_MS,
   );
