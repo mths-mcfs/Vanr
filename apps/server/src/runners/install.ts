@@ -273,11 +273,16 @@ if ($Got -ne $BundleSha256) {
   Fail ("checksum mismatch: expected $BundleSha256, got $Got. Nothing was installed.")
 }
 Move-Item -Force $Tmp $Bundle
+$HomeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($HomeDir))
+$RuntimeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Runtime))
+$BundleB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Bundle))
 $LauncherText = @(
-  ("\`$env:${homeVar} = '" + $HomeDir.Replace("'", "''") + "'"),
-  ("& '" + $Runtime.Replace("'", "''") + "' '" + $Bundle.Replace("'", "''") + "' @args")
+  "\`$env:${homeVar} = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$HomeB64'))",
+  "\`$RuntimePath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$RuntimeB64'))",
+  "\`$BundlePath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$BundleB64'))",
+  '& $RuntimePath $BundlePath @args'
 )
-Set-Content -Path $Launcher -Encoding UTF8 -Value $LauncherText
+[System.IO.File]::WriteAllLines($Launcher, [string[]]$LauncherText, [System.Text.UTF8Encoding]::new($true))
 Write-Host ('Installed ' + $RunnerName + ' in ' + $BinDir + ' (sha256 ok).')
 
 Write-Host 'No native Windows sandbox yet: for sandboxed commands, validation and ACP harnesses, run vanr-runner inside WSL2 (Linux) with bubblewrap (bwrap) and socat.'
@@ -301,10 +306,14 @@ if (-not $NoPair) {
 }
 
 $PowerShell = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+$LauncherB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Launcher))
+$StartCmd = "& ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$LauncherB64'))) start"
+$EncodedStart = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($StartCmd))
+$LaunchArgs = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedStart
 if (-not $NoService) {
   $TaskName = "VanrRunner-$env:USERNAME"
   try {
-    $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
+    $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument $LaunchArgs
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Vanr runner' -Force -ErrorAction Stop | Out-Null
@@ -316,16 +325,16 @@ if (-not $NoService) {
       $StartupText = @(
         '@echo off',
         'chcp 65001 >nul',
-        ('"' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
+        ('"' + $PowerShell + '" ' + $LaunchArgs)
       )
       [System.IO.File]::WriteAllLines($Cmd, [string[]]$StartupText, [System.Text.UTF8Encoding]::new($false))
       Write-Host ('Scheduled task unavailable; created ' + $Cmd)
     } else {
-      Write-Host ('Start it with: "' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
+      Write-Host ('Start it with: "' + $PowerShell + '" ' + $LaunchArgs)
     }
   }
 } else {
-  Write-Host ('Start it with: "' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')
+  Write-Host ('Start it with: "' + $PowerShell + '" ' + $LaunchArgs)
 }
 `;
 }

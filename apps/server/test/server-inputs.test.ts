@@ -276,12 +276,23 @@ describe("PowerShell install script", () => {
     );
     expect(ps).toContain("$env:VANR_RUNNER_HOME = $HomeDir");
     expect(ps).toContain("$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')");
-    expect(ps).toContain(`\`$env:VANR_RUNNER_HOME = '`);
-    expect(ps).toContain(`$HomeDir.Replace("'", "''")`);
-    expect(ps).toContain(`$Runtime.Replace("'", "''")`);
-    expect(ps).toContain(`$Bundle.Replace("'", "''")`);
-    expect(ps).toContain("-Encoding UTF8");
+    expect(ps).toContain(
+      "$HomeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($HomeDir))",
+    );
+    expect(ps).toContain(
+      "$RuntimeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Runtime))",
+    );
+    expect(ps).toContain(
+      "$BundleB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Bundle))",
+    );
+    expect(ps).toContain(
+      `\`$env:VANR_RUNNER_HOME = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$HomeB64'))`,
+    );
+    expect(ps).toContain(
+      "[System.IO.File]::WriteAllLines($Launcher, [string[]]$LauncherText, [System.Text.UTF8Encoding]::new($true))",
+    );
     expect(ps).not.toContain("-Encoding ASCII");
+    expect(ps).not.toContain("Set-Content -Path $Launcher");
     expect(ps).toContain("chcp 65001 >nul");
     expect(ps).toContain("[System.IO.File]::WriteAllLines");
     expect(ps).toContain("[System.Text.UTF8Encoding]::new($false)");
@@ -303,13 +314,19 @@ describe("PowerShell install script", () => {
       expect(at).toBeGreaterThan(tryAt);
       expect(at).toBeLessThan(catchAt);
     }
-    // Both launch paths invoke the UTF-8 launcher that pins VANR_RUNNER_HOME to the paired folder.
+    // Both launch paths use -EncodedCommand so %VAR% and typographic/non-ASCII paths never break execution.
     expect(ps).toContain(
-      `$Action = New-ScheduledTaskAction -Execute $PowerShell -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')`,
+      "$LauncherB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Launcher))",
     );
     expect(ps).toContain(
-      `('"' + $PowerShell + '" -NoProfile -ExecutionPolicy Bypass -File "' + $Launcher + '" start')`,
+      "$EncodedStart = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($StartCmd))",
     );
+    expect(ps).toContain(
+      "$LaunchArgs = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedStart",
+    );
+    expect(ps).toContain("$Action = New-ScheduledTaskAction -Execute $PowerShell -Argument $LaunchArgs");
+    expect(ps).toContain(`('"' + $PowerShell + '" ' + $LaunchArgs)`);
+    expect(ps).not.toContain('-File "' + "$Launcher");
   });
 });
 
