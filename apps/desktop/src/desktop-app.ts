@@ -3,6 +3,8 @@
 // live AtWork system tray with WebSocket realtime & Pause/Resume controls, global quick-open
 // hotkey, native notifications, embedded vanr-runner supervisor, and synchronous `before-quit`
 // veto ensuring runner cleanup completes before exiting.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { PRODUCT } from "@vanr/product";
 import {
   type AtWorkClient,
@@ -21,14 +23,24 @@ import {
   isSameTrustedOrigin,
   loadDesktopConfig,
   parseDesktopConfig,
+  parseWindowBounds,
   resolveDesktopConfigDir,
   validateServerUrl,
+  type WindowBounds,
   writeDesktopConfig,
 } from "./config.ts";
 import type { DesktopRuntime, DesktopTray, DesktopWindow, TitleBarStyle } from "./electrobun-adapter.ts";
 import { QuickOpenHotkeyManager } from "./hotkeys.ts";
 import { type LogEntry, LogRingBuffer } from "./log-buffer.ts";
 import { NotificationBridge, type NotificationRequest, type NotificationResult } from "./notifications.ts";
+import {
+  type AutostartSyncResult,
+  acquireSingleInstanceLock,
+  type ParsedDeepLink,
+  parseDeepLinkUrl,
+  SingleInstanceLockError,
+  type SingleInstanceLockHandle,
+} from "./os-lifecycle.ts";
 import {
   type PairPromptInfo,
   type PairRequest,
@@ -79,6 +91,12 @@ export interface DesktopAppOptions {
   readonly ssePath?: string;
   readonly onPairRequested?: () => void;
   readonly onAtWorkTransition?: (transition: AtWorkTransition) => void;
+  /** Debounce delay for persisting resized/moved window bounds (default 300ms). */
+  readonly boundsSaveDebounceMs?: number;
+  /** Enforce single-instance PID lock in `configDir` (defaults to `persistConfig`). */
+  readonly singleInstance?: boolean;
+  /** Optional OS autostart sync callback invoked when `launchAtLogin` changes. */
+  readonly syncAutostart?: (enabled: boolean) => AutostartSyncResult;
 }
 
 export interface DesktopAppSnapshot {
@@ -136,6 +154,34 @@ export function resolveWorkspaceSectorUrl(config: DesktopConfig, sectorId: strin
   return resolveWorkspaceSectionUrl(config, `sectors/${encodeURIComponent(sectorId)}`);
 }
 
+/** Resolves the bundled tray icon path (packaged `app/assets/tray.png`, or dev `assets/tray.png`). */
+export function resolveTrayIconPath(resourcesDir?: string | null): string | undefined {
+  if (!resourcesDir) return undefined;
+  const packaged = join(resourcesDir, "app", "assets", "tray.png");
+  if (existsSync(packaged)) return packaged;
+  const fallback = join(resourcesDir, "assets", "tray.png");
+  return existsSync(fallback) ? fallback : undefined;
+}
+
+function sameWindowBounds(a: WindowBounds, b: WindowBounds): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function resolveDeepLinkTargetUrl(
+  config: DesktopConfig,
+  link: Extract<ParsedDeepLink, { kind: "open" }>,
+): string {
+  const effectiveConfig: DesktopConfig = link.workspaceId
+    ? { ...config, workspaceId: link.workspaceId }
+    : config;
+  if (link.route === "decisions") return resolveWorkspaceDecisionsUrl(effectiveConfig);
+  if (link.route === "sectors") return resolveWorkspaceSectorsUrl(effectiveConfig);
+  if (link.route === "sector" && link.sectorId) {
+    return resolveWorkspaceSectorUrl(effectiveConfig, link.sectorId);
+  }
+  return resolveWorkspaceWindowUrl(effectiveConfig);
+}
+
 export class DesktopApp {
   readonly runtime: DesktopRuntime;
   readonly configDir: string;
@@ -158,12 +204,18 @@ export class DesktopApp {
   private readonly ssePath?: string;
   private readonly onPairRequested?: () => void;
   private readonly onAtWorkTransition?: (transition: AtWorkTransition) => void;
+  private readonly boundsSaveDebounceMs: number;
+  private readonly singleInstance: boolean;
+  private readonly syncAutostartFn?: (enabled: boolean) => AutostartSyncResult;
 
   private config: DesktopConfig;
   private window: DesktopWindow | null = null;
   private setupWindow: DesktopWindow | null = null;
   private tray: DesktopTray | null = null;
   private trayController: AtWorkTrayController | null = null;
+  private instanceLock: SingleInstanceLockHandle | null = null;
+  private pendingBounds: WindowBounds | null = null;
+  private boundsSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private shuttingDown = false;
   private shutdownCompleted = false;
@@ -194,6 +246,9 @@ export class DesktopApp {
     this.ssePath = options.ssePath;
     this.onPairRequested = options.onPairRequested;
     this.onAtWorkTransition = options.onAtWorkTransition;
+    this.boundsSaveDebounceMs = options.boundsSaveDebounceMs ?? 300;
+    this.singleInstance = options.singleInstance ?? this.persistConfig;
+    this.syncAutostartFn = options.syncAutostart;
 
     this.config = options.initialConfig ?? loadDesktopConfig(this.configDir);
     this.logBuffer = new LogRingBuffer();
@@ -321,16 +376,71 @@ export class DesktopApp {
     return true;
   }
 
+  /**
+   * Validates and handles an incoming `vanr://` deep link. Open routes focus and navigate strictly
+   * on the configured server origin; pairing links only reveal Setup (never auto-pair or overwrite
+   * a configured server silently — D5-5).
+   */
+  handleDeepLink(rawUrl: string): boolean {
+    if (this.shuttingDown) return false;
+    const parsed = parseDeepLinkUrl(rawUrl);
+    if (!parsed) {
+      this.logBuffer.push("system", "Blocked invalid deep link");
+      return false;
+    }
+
+    if (parsed.kind === "pair") {
+      if (
+        parsed.serverUrl &&
+        this.config.serverUrl &&
+        !isSameTrustedOrigin(parsed.serverUrl, this.config.serverUrl)
+      ) {
+        this.logBuffer.push("system", "Ignored deep-link pairing server mismatch");
+      }
+      this.openSetupWindow();
+      return true;
+    }
+
+    if (!this.config.serverUrl) {
+      this.openSetupWindow();
+      return true;
+    }
+    const targetUrl = resolveDeepLinkTargetUrl(this.config, parsed);
+    this.navigateMainWindow(targetUrl);
+    return true;
+  }
+
   /** Updates desktop preferences, applies live side effects (hotkey, nav rules, tray), and persists them. */
   updatePreferences(patch: Partial<DesktopConfigInput>): DesktopConfig {
-    const next = this.persistConfig
-      ? writeDesktopConfig(this.configDir, { ...this.config, ...patch })
-      : parseDesktopConfig({ ...this.config, ...patch });
-
+    const candidate = parseDesktopConfig({ ...this.config, ...patch });
     const prevHotkey = this.config.quickOpenHotkey;
     const prevServer = this.config.serverUrl;
     const prevWorkspace = this.config.workspaceId;
     const prevPoll = this.config.trayPollIntervalMs;
+    const prevLaunchAtLogin = this.config.launchAtLogin;
+
+    if (candidate.launchAtLogin !== prevLaunchAtLogin && this.syncAutostartFn) {
+      const syncRes = this.runSyncAutostart(candidate.launchAtLogin);
+      if (!syncRes.ok) {
+        const message = `Failed to sync autostart preference: ${syncRes.error}`;
+        this.logBuffer.push("system", message);
+        throw new Error(message);
+      }
+    }
+
+    let next: DesktopConfig;
+    try {
+      next = this.persistConfig ? writeDesktopConfig(this.configDir, candidate) : candidate;
+    } catch (err) {
+      if (candidate.launchAtLogin !== prevLaunchAtLogin && this.syncAutostartFn) {
+        const rollback = this.runSyncAutostart(prevLaunchAtLogin);
+        if (!rollback.ok) {
+          this.logBuffer.push("system", `Failed to roll back autostart preference: ${rollback.error}`);
+        }
+      }
+      throw err;
+    }
+
     this.config = next;
 
     this.notifications.setEnabled(next.notificationsEnabled);
@@ -596,12 +706,19 @@ export class DesktopApp {
 
       const mainWin = this.window;
       this.window = null;
+      const finalBounds = mainWin?.getBounds?.();
+      if (finalBounds) {
+        this.captureBounds(finalBounds);
+      }
+      this.flushPendingBounds();
       mainWin?.close();
 
       await this.supervisor.dispose();
       if (this.activePairingTask) {
         await this.activePairingTask.catch(() => {});
       }
+      this.instanceLock?.release();
+      this.instanceLock = null;
       this.shutdownCompleted = true;
       if (this.beforeQuitUnsub) {
         try {
@@ -618,6 +735,14 @@ export class DesktopApp {
   }
 
   private async startInternal(): Promise<void> {
+    if (this.singleInstance) {
+      const lockRes = acquireSingleInstanceLock(this.configDir);
+      if (!lockRes.acquired) {
+        throw new SingleInstanceLockError(lockRes.reason, lockRes.existingPid, lockRes.message);
+      }
+      this.instanceLock = lockRes.lock;
+    }
+
     this.started = true;
 
     // Electrobun dispatches `before-quit` synchronously and inspects `event.response = { allow: false }`.
@@ -630,6 +755,11 @@ export class DesktopApp {
         this.runtime.quit();
       });
     });
+
+    const openUrlUnsub = this.runtime.onOpenUrl?.((url) => {
+      this.handleDeepLink(url);
+    });
+    if (openUrlUnsub) this.cleanups.push(openUrlUnsub);
 
     if (this.config.serverUrl) {
       this.window = this.createMainWindow(this.config.serverUrl);
@@ -644,9 +774,11 @@ export class DesktopApp {
       this.logBuffer.push("system", `Could not register quick-open hotkey "${this.config.quickOpenHotkey}"`);
     }
 
+    const trayImage = resolveTrayIconPath(this.runtime.resourcesDir);
     this.tray = this.runtime.createTray({
       title: PRODUCT.name,
       tooltip: `${PRODUCT.name}: Idle`,
+      ...(trayImage ? { image: trayImage } : {}),
     });
     const trayActionUnsub = this.tray.onAction((actionId) => {
       this.handleTrayAction(actionId);
@@ -669,11 +801,29 @@ export class DesktopApp {
     });
     this.cleanups.push(runnerUnsub);
 
+    if (this.syncAutostartFn) {
+      const syncRes = this.runSyncAutostart(this.config.launchAtLogin);
+      if (!syncRes.ok) {
+        this.logBuffer.push("system", `Failed to reconcile autostart on startup: ${syncRes.error}`);
+      }
+    }
+
     this.trayController.start();
 
     // D5-5: autoStartRunner only starts if the embedded runner is ALREADY explicitly paired.
     if (this.config.autoStartRunner) {
       await this.supervisor.start();
+    }
+  }
+
+  private runSyncAutostart(enabled: boolean): { ok: true } | { ok: false; error: string } {
+    if (!this.syncAutostartFn) return { ok: true };
+    try {
+      const res = this.syncAutostartFn(enabled);
+      if (res.ok) return { ok: true };
+      return { ok: false, error: res.error?.trim() || "unknown error" };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -699,8 +849,19 @@ export class DesktopApp {
       navigationRules,
     });
 
+    const boundsUnsub = win.onBoundsChanged?.((bounds) => {
+      if (this.shuttingDown) return;
+      this.scheduleBoundsSave(bounds);
+    });
+    if (boundsUnsub) this.cleanups.push(boundsUnsub);
+
     const closeUnsub = win.onClose(() => {
       if (this.shuttingDown) return;
+      const currentBounds = win.getBounds?.();
+      if (currentBounds) {
+        this.captureBounds(currentBounds);
+      }
+      this.flushPendingBounds();
       if (this.hideOnClose) {
         win.hide();
         return;
@@ -850,6 +1011,45 @@ export class DesktopApp {
     }
     if (isAllowedExternalUrl(verificationUrl)) {
       this.runtime.openExternal(verificationUrl);
+    }
+  }
+
+  private captureBounds(bounds: WindowBounds): boolean {
+    const parsed = parseWindowBounds(bounds);
+    if (!parsed) return false;
+    const baseline = this.pendingBounds ?? this.config.windowBounds;
+    if (sameWindowBounds(parsed, baseline)) return false;
+    this.pendingBounds = parsed;
+    return true;
+  }
+
+  private scheduleBoundsSave(bounds: WindowBounds): void {
+    if (!this.captureBounds(bounds)) return;
+    if (this.boundsSaveTimer) clearTimeout(this.boundsSaveTimer);
+    this.boundsSaveTimer = setTimeout(() => {
+      this.boundsSaveTimer = null;
+      this.flushPendingBounds();
+    }, this.boundsSaveDebounceMs);
+    this.boundsSaveTimer.unref?.();
+  }
+
+  private flushPendingBounds(): void {
+    if (this.boundsSaveTimer) {
+      clearTimeout(this.boundsSaveTimer);
+      this.boundsSaveTimer = null;
+    }
+    const nextBounds = this.pendingBounds;
+    this.pendingBounds = null;
+    if (!nextBounds || sameWindowBounds(nextBounds, this.config.windowBounds)) return;
+    try {
+      this.config = this.persistConfig
+        ? writeDesktopConfig(this.configDir, { ...this.config, windowBounds: nextBounds })
+        : parseDesktopConfig({ ...this.config, windowBounds: nextBounds });
+    } catch (err) {
+      this.logBuffer.push(
+        "system",
+        `Failed to persist window bounds: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
