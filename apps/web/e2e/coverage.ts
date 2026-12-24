@@ -47,7 +47,20 @@ export const COVERAGE: readonly Journey[] = [
       "Stopping another run and the usage after the chat. The workspace's one agent is set up in its settings, not created.",
     rest: "#159",
   },
-  { journey: 2, name: "The handle of an archived agent", status: "pending", rest: "#159" },
+  {
+    journey: 2,
+    name: "The handle of an archived agent",
+    // Multi-bot agent archiving was removed with migration 0021. This verifies the Principal Agent
+    // cannot be archived (DELETE returns 409 `agent.principal`), its handle is fixed and non-editable,
+    // no archive control is rendered, and legacy agent routes redirect to `/agent`.
+    status: "covered",
+    by: [
+      {
+        file: "agents.e2e.ts",
+        test: "legacy agent routes redirect to the Principal Agent, whose handle stays fixed with no archive",
+      },
+    ],
+  },
   {
     journey: 3,
     name: "Sign up and come back",
@@ -119,7 +132,12 @@ export const COVERAGE: readonly Journey[] = [
       "Cells, a formula, search, the board and a row's page, edited while another person follows live.",
     rest: "#160",
   },
-  { journey: 9, name: "Import a CSV and a linked view", status: "pending", rest: "#160" },
+  {
+    journey: 9,
+    name: "Import a CSV and a linked view",
+    status: "covered",
+    by: [{ file: "bases.e2e.ts", test: "bases: import a CSV and edit its rows through a linked view" }],
+  },
   {
     journey: 10,
     name: "A live channel",
@@ -138,7 +156,12 @@ export const COVERAGE: readonly Journey[] = [
     missing: "Typing, mentions and reactions seen by the other person.",
     rest: "#159",
   },
-  { journey: 11, name: "Read only once the tab is visible", status: "pending", rest: "#159" },
+  {
+    journey: 11,
+    name: "Read only once the tab is visible",
+    status: "covered",
+    by: [{ file: "chat.e2e.ts", test: "read only once the tab is visible" }],
+  },
   {
     journey: 12,
     name: "A private channel",
@@ -168,7 +191,8 @@ export const COVERAGE: readonly Journey[] = [
   {
     journey: 14,
     name: "Live view of an agent's browser, and taking it over",
-    // An agent's own browser left with the multi-bot agents; a sector's browser has no journey yet.
+    // `runner-requests.ts` requires an agent-bound runner, while the Principal Agent has none and a
+    // sector's browser takeover endpoint/UI does not exist yet (tracked on #287).
     status: "pending",
     rest: "#287",
   },
@@ -242,7 +266,20 @@ export const COVERAGE: readonly Journey[] = [
     missing: "Finding the issue through search.",
     rest: "#161",
   },
-  { journey: 21, name: "A debate an agent suggests in chat", status: "pending", rest: "#163" },
+  {
+    journey: 21,
+    name: "A debate an agent suggests in chat",
+    status: "partial",
+    by: [
+      {
+        file: "debates.e2e.ts",
+        test: "an agent suggests a debate in chat, one suggestion is dismissed, and an accepted one opens with its suggestion origin",
+      },
+    ],
+    missing:
+      "The web chat UI does not render an interactive card for message.meta.debateSuggestion yet, so dismissing and accepting use the API before opening the created debate.",
+    rest: "#163",
+  },
   {
     journey: 22,
     name: "A blind debate with a person at the table",
@@ -336,11 +373,26 @@ export const COVERAGE: readonly Journey[] = [
         test: "a mention arrives in the inbox; opening it reads it and snoozing it mutes it",
       },
       { file: "inbox.e2e.ts", test: "a channel muted in the preferences stays muted" },
+      {
+        file: "inbox.e2e.ts",
+        test: "manifest, service worker, and push notification preferences are served and wired",
+      },
     ],
-    missing: "A reaction notification, a direct link, the manifest and the service worker.",
+    missing:
+      "A reaction notification, a direct link, and real browser Web Push delivery (headless Playwright verifies manifest, service worker, and persisted push preferences only).",
     rest: "#164",
   },
-  { journey: 28, name: "Every route opens", status: "pending", rest: "#164" },
+  {
+    journey: 28,
+    name: "Every route opens",
+    status: "covered",
+    by: [
+      {
+        file: "routes.e2e.ts",
+        test: "every declared route, settings section, and redirect opens cleanly",
+      },
+    ],
+  },
   {
     journey: 29,
     name: "Search with sources",
@@ -349,6 +401,26 @@ export const COVERAGE: readonly Journey[] = [
     missing: "A PDF's extracted text, a phrase from a later page, and asking with sources.",
     rest: "#161",
   },
-  { journey: 30, name: "Editing a wiki page and its history", status: "pending", rest: "#162" },
-  { journey: 31, name: "A wiki vault in and out", status: "pending", rest: "#162" },
+  {
+    journey: 30,
+    name: "Editing a wiki page and its history",
+    status: "covered",
+    by: [
+      {
+        file: "wiki-notion.e2e.ts",
+        test: "floating PageToc, live inline comments on repeated word (#111), non-overlapping side panel (#348), PageStatusStrip, and History diff + restore",
+      },
+    ],
+  },
+  {
+    journey: 31,
+    name: "A wiki vault in and out",
+    status: "covered",
+    by: [
+      {
+        file: "wiki.e2e.ts",
+        test: "a wiki vault imports from a zip and exports back with its pages intact",
+      },
+    ],
+  },
 ];

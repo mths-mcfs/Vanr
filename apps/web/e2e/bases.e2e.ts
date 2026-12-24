@@ -444,3 +444,46 @@ test("bases: a formula's error is underlined where it is, and a completion fixes
   });
   await expect(page.getByRole("table").getByRole("cell", { name: "13", exact: true })).toBeVisible();
 });
+
+test("bases: import a CSV and edit its rows through a linked view", async ({ page, t, seedUser, signIn }) => {
+  const user = await seedUser({ workspace: "Parts Shop" });
+  await signIn(user);
+  await page.goto(`/workspace/${user.workspace.id}/bases`);
+
+  await page.getByTestId("bases-import").setInputFiles({
+    name: "Parts.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("Name,Hours,Status\nFrame,4,Open\nHinge,6,Done\n"),
+  });
+  await expect(
+    page.getByRole("button", { name: t("files", "base.rename", { title: "Parts" }) }),
+  ).toBeVisible();
+  const grid = page.getByRole("table");
+  await expect(grid.getByRole("textbox", { name: cell(t, "Hours", "Frame") })).toHaveValue("4");
+  await expect(grid.getByRole("textbox", { name: cell(t, "Hours", "Hinge") })).toHaveValue("6");
+
+  await page.goto(`/workspace/${user.workspace.id}/bases`);
+  await fromMore(page, t, t("files", "bases.linked"));
+  const dialog = page.getByRole("dialog", { name: t("files", "bases.linked") });
+  await dialog
+    .getByRole("combobox", { name: t("files", "bases.linkedSource") })
+    .selectOption({ label: "Parts" });
+  await dialog.getByRole("textbox", { name: t("files", "bases.name") }).fill("Parts Mirror");
+  await dialog.getByRole("button", { name: t("files", "bases.create") }).click();
+
+  await expect(
+    page.getByRole("button", { name: t("files", "base.rename", { title: "Parts Mirror" }) }),
+  ).toBeVisible();
+  await expect(page.getByText(t("files", "base.linkedNote"))).toBeVisible();
+  const frameHours = grid.getByRole("textbox", { name: cell(t, "Hours", "Frame") });
+  await expect(frameHours).toHaveValue("4");
+  await frameHours.fill("8");
+  await frameHours.press("Enter");
+  await expect(frameHours).toHaveValue("8");
+
+  await page.goto(`/workspace/${user.workspace.id}/bases`);
+  await page.getByRole("link", { name: "Parts", exact: true }).click();
+  await expect(page.getByRole("table").getByRole("textbox", { name: cell(t, "Hours", "Frame") })).toHaveValue(
+    "8",
+  );
+});
