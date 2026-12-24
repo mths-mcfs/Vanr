@@ -126,7 +126,10 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
     // agent_environments insert takes on the agent (its foreign key), so a first lend racing a stop can't deadlock.
     const [agent] = await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
     // Choosing the cloud is a write an archived agent refuses, the same as lending a runner.
-    if ((runnerId || cloud) && agent) requireActiveAgent(agent);
+    if (runnerId || cloud) {
+      if (!agent) throw notFound("Agent not found");
+      requireActiveAgent(agent);
+    }
     const previous = agent?.environmentId ?? null;
     await tx
       .update(agents)

@@ -3316,17 +3316,19 @@ export class AgentRuntime implements RuntimePort {
         postCard,
         toolTerminal: (chunk) => {
           const call = currentCall;
-          if (!call || !chunk) return;
+          // PostgreSQL jsonb rejects NUL bytes (22P05); drop them before emitting live chunks or persisting run_events.
+          const clean = chunk.replaceAll("\0", "");
+          if (!call || !clean) return;
           // `offset` says where the piece goes: whoever opened the conversation midway knows they missed the start.
           const offset = call.streamed;
-          call.streamed += chunk.length;
-          call.terminal = (call.terminal + chunk).slice(-TERMINAL_MAX);
+          call.streamed += clean.length;
+          call.terminal = (call.terminal + clean).slice(-TERMINAL_MAX);
           this.emit(live, {
             type: "run.tool_terminal",
             toolUseId: call.toolUseId,
             tool: call.tool,
             offset,
-            chunk,
+            chunk: clean,
             turn: call.turn,
           });
         },
@@ -3582,6 +3584,8 @@ export class AgentRuntime implements RuntimePort {
               });
         currentCall = null;
         live.controller.signal.throwIfAborted();
+        // PostgreSQL jsonb rejects NUL bytes (22P05); strip them before persisting run_events or passing to the next turn.
+        if (out.content.includes("\0")) out.content = out.content.replaceAll("\0", "");
         await step("tool_result", {
           toolUseId: call.id,
           content: out.content,

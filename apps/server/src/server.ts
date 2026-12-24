@@ -109,7 +109,7 @@ interface StartOptions {
   modelProvider?: ModelProvider;
   /** Tests: a local server in place of a provider's API, for the workspaces' OpenAI, Google and OpenRouter keys. */
   modelBaseUrls?: Partial<Record<PiProviderKind, string>>;
-  /** Tests: a fake cloud machine (the real one, E2B, is locked off until #180). */
+  /** Tests: a fake cloud machine (the real one is E2B, with its key). */
   cloud?: ComputerProvider;
   /** The runtime's sweep (waits, notifications, routines, the send queue, reminders); 0 turns the timer off. */
   tickEveryMs?: number;

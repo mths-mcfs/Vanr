@@ -38,23 +38,16 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const dayOf = (d: Date) => d.toISOString().slice(0, 10);
 const monthOf = (d: Date) => d.toISOString().slice(0, 7);
 
-async function cloudLimits(
-  deps: Pick<AppDeps, "db">,
+async function readCloudLimits(
+  db: Db | Tx,
   workspaceId: string,
-  agentId: string,
+  agentMonthlyMinutes: number | null,
 ): Promise<CloudLimits> {
-  const [s] = await deps.db
-    .select()
-    .from(sandboxPolicies)
-    .where(eq(sandboxPolicies.workspaceId, workspaceId));
-  const [c] = await deps.db
-    .select({ monthlyMinutes: agentEnvironments.monthlyMinutes })
-    .from(agentEnvironments)
-    .where(eq(agentEnvironments.agentId, agentId));
+  const [s] = await db.select().from(sandboxPolicies).where(eq(sandboxPolicies.workspaceId, workspaceId));
   return {
     idleMinutes: s?.cloudIdleMinutes ?? 10,
     dailyMinutes: s?.minutesPerDay ?? 120,
-    monthlyMinutes: c?.monthlyMinutes ?? s?.cloudMonthlyMinutes ?? 600,
+    monthlyMinutes: agentMonthlyMinutes ?? s?.cloudMonthlyMinutes ?? 600,
   };
 }
 
@@ -83,6 +76,27 @@ const inflight = new Map<string, number>();
 const busy = (agentId: string) => (inflight.get(agentId) ?? 0) > 0;
 /** The furthest pause deadline an op in progress was given, per agent: a later, shorter op doesn't move it closer. */
 const deadlines = new Map<string, number>();
+/**
+ * The auto-pause deadline last confirmed with the provider for an active session, so changing `cloudIdleMinutes`
+ * mid-session doesn't alter when `settle` closes and bills a VM still running under its previous timeout.
+ */
+const appliedDeadlines = new Map<string, { sandboxId: string; since: number; pauseAt: number }>();
+
+const setAppliedDeadline = (agentId: string, sandboxId: string, since: Date, pauseAt: number) => {
+  appliedDeadlines.set(agentId, { sandboxId, since: since.getTime(), pauseAt });
+};
+
+const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) => {
+  const entry = appliedDeadlines.get(row.agentId);
+  if (
+    entry &&
+    entry.sandboxId === row.cloudSandboxId &&
+    row.cloudSince &&
+    entry.since === row.cloudSince.getTime()
+  )
+    return entry.pauseAt;
+  return (row.cloudSeenAt?.getTime() ?? 0) + idleMs;
+};
 
 /**
  * Closes the session that started at `since` and charges `since`..`until`, once: whoever comes later (another screen
@@ -94,22 +108,31 @@ async function closeSession(
   since: Date,
   until: Date,
 ): Promise<EnvironmentRow | null> {
-  return deps.db.transaction(async (tx) => {
-    const [closed] = await tx
+  const closed = await deps.db.transaction(async (tx) => {
+    const [updated] = await tx
       .update(agentEnvironments)
       .set({ cloudSince: null, updatedAt: deps.now() })
       .where(and(eq(agentEnvironments.agentId, row.agentId), eq(agentEnvironments.cloudSince, since)))
       .returning();
-    if (!closed) return null;
+    if (!updated) return null;
     await charge(tx, row.workspaceId, row.agentId, since, until);
-    return closed;
+    return updated;
   });
+  if (closed && appliedDeadlines.get(row.agentId)?.since === since.getTime()) {
+    appliedDeadlines.delete(row.agentId);
+  }
+  return closed;
 }
 
 /** An open session whose automatic pause has passed: closes it and charges up to the pause. */
-async function settle(deps: AppDeps, row: EnvironmentRow, idleMs: number): Promise<EnvironmentRow> {
+async function settleIfOpen(
+  deps: AppDeps,
+  workspaceId: string,
+  row: EnvironmentRow,
+): Promise<EnvironmentRow> {
   if (!row.cloudSince || !row.cloudSeenAt || busy(row.agentId)) return row;
-  const pausedAt = row.cloudSeenAt.getTime() + idleMs;
+  const limits = await readCloudLimits(deps.db, workspaceId, row.monthlyMinutes);
+  const pausedAt = pauseDeadlineFor(row, limits.idleMinutes * MIN);
   if (deps.now().getTime() < pausedAt) return row;
   const closed = await closeSession(deps, row, row.cloudSince, new Date(pausedAt));
   if (closed) return closed;
@@ -120,14 +143,13 @@ async function settle(deps: AppDeps, row: EnvironmentRow, idleMs: number): Promi
   return fresh ?? row;
 }
 
-/** Seconds used in the day and in the month, with the open session up to now. */
-async function used(deps: AppDeps, row: EnvironmentRow | undefined, agentId: string) {
-  const now = deps.now();
-  const [today] = await deps.db
+/** Seconds used in the day and in the month, with the open session up to `now`. */
+async function readUsed(db: Db | Tx, row: EnvironmentRow | undefined, agentId: string, now: Date) {
+  const [today] = await db
     .select({ s: cloudUsage.seconds })
     .from(cloudUsage)
     .where(and(eq(cloudUsage.agentId, agentId), eq(cloudUsage.day, dayOf(now))));
-  const [month] = await deps.db
+  const [month] = await db
     .select({ s: sql<number>`coalesce(sum(${cloudUsage.seconds}), 0)::int` })
     .from(cloudUsage)
     .where(and(eq(cloudUsage.agentId, agentId), like(cloudUsage.day, `${monthOf(now)}-%`)));
@@ -142,6 +164,23 @@ async function used(deps: AppDeps, row: EnvironmentRow | undefined, agentId: str
     ? Math.max(0, Math.round((now.getTime() - Math.max(midnight, row.cloudSince.getTime())) / 1000))
     : 0;
   return { day: (today?.s ?? 0) + openToday, month: Number(month?.s ?? 0) + open };
+}
+
+/**
+ * Reads the session row, limits, and consolidated usage from one REPEATABLE READ READ ONLY snapshot, so a
+ * concurrent `closeSession` never leaves the open session and the newly charged interval both counted.
+ */
+async function usageSnapshot(deps: AppDeps, workspaceId: string, agentId: string) {
+  const now = deps.now();
+  return deps.db.transaction(
+    async (tx) => {
+      const [row] = await tx.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
+      const limits = await readCloudLimits(tx, workspaceId, row?.monthlyMinutes ?? null);
+      const usage = await readUsed(tx, row, agentId, now);
+      return { row, limits, now, ...usage };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 /**
@@ -178,8 +217,7 @@ async function closeNow(deps: AppDeps, row: EnvironmentRow, how: "pause" | "kill
       )
     : false;
   if (!done) return false;
-  const limits = await cloudLimits(deps, row.workspaceId, agentId);
-  const current = await settle(deps, row, limits.idleMinutes * MIN);
+  const current = await settleIfOpen(deps, row.workspaceId, row);
   const now = deps.now();
   if (current.cloudSince) await closeSession(deps, current, current.cloudSince, now);
   await deps.db
@@ -195,21 +233,20 @@ export async function cloudUsageOf(
   workspaceId: string,
   agentId: string,
 ): Promise<CloudEnvironmentUsage> {
-  const limits = await cloudLimits(deps, workspaceId, agentId);
   const [found] = await deps.db
     .select()
     .from(agentEnvironments)
     .where(eq(agentEnvironments.agentId, agentId));
-  const row = found ? await settle(deps, found, limits.idleMinutes * MIN) : undefined;
-  const u = await used(deps, row, agentId);
+  if (found) await settleIfOpen(deps, workspaceId, found);
+  const snap = await usageSnapshot(deps, workspaceId, agentId);
   return {
-    state: !row?.cloudSandboxId ? "none" : row.cloudSince ? "running" : "paused",
-    usedTodayMinutes: Math.floor(u.day / 60),
-    usedMonthMinutes: Math.floor(u.month / 60),
-    dailyMinutes: limits.dailyMinutes,
-    monthlyMinutes: limits.monthlyMinutes,
-    agentMonthlyMinutes: row?.monthlyMinutes ?? null,
-    idleMinutes: limits.idleMinutes,
+    state: !snap.row?.cloudSandboxId ? "none" : snap.row.cloudSince ? "running" : "paused",
+    usedTodayMinutes: Math.floor(snap.day / 60),
+    usedMonthMinutes: Math.floor(snap.month / 60),
+    dailyMinutes: snap.limits.dailyMinutes,
+    monthlyMinutes: snap.limits.monthlyMinutes,
+    agentMonthlyMinutes: snap.row?.monthlyMinutes ?? null,
+    idleMinutes: snap.limits.idleMinutes,
   };
 }
 
@@ -246,8 +283,6 @@ async function withCloud<T>(
   if (!provider) throw new ToolInputError("This installation has no cloud environment.");
   const { workspaceId, agentId } = input;
   const { id, note } = await oneAtATime(agentId, async () => {
-    const limits = await cloudLimits(deps, workspaceId, agentId);
-    const idleMs = limits.idleMinutes * MIN;
     const [found] = await deps.db
       .select()
       .from(agentEnvironments)
@@ -257,10 +292,13 @@ async function withCloud<T>(
     // Read in the same turn as every other admission: an op that waited behind environment_stop doesn't run.
     if (found.status === "stopped")
       throw new ToolInputError("Your environment is stopped. Call environment_start first.");
-    const row = await settle(deps, found, idleMs);
-    const u = await used(deps, row, agentId);
-    const monthly = u.month >= limits.monthlyMinutes * 60;
-    if (monthly || u.day >= limits.dailyMinutes * 60) {
+    const settled = await settleIfOpen(deps, workspaceId, found);
+    const snap = await usageSnapshot(deps, workspaceId, agentId);
+    const row = snap.row ?? settled;
+    const { limits, now } = snap;
+    const idleMs = limits.idleMinutes * MIN;
+    const monthly = snap.month >= limits.monthlyMinutes * 60;
+    if (monthly || snap.day >= limits.dailyMinutes * 60) {
       // An op still running keeps its machine: the idle pause comes after it ends.
       if (row.cloudSince && !busy(agentId)) await closeNow(deps, row, "pause");
       throw new ToolInputError(
@@ -270,12 +308,12 @@ async function withCloud<T>(
       );
     }
     const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
-    const now = deps.now();
     let id = row.cloudSandboxId;
     let note: string | null = null;
     // Never longer than what is left of the day's limit or the month's budget, never shorter than an op in
     // progress was promised.
-    const leftMs = Math.min(limits.monthlyMinutes * 60 - u.month, limits.dailyMinutes * 60 - u.day) * 1000;
+    const leftMs =
+      Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
     const promised = Math.max(0, (deadlines.get(agentId) ?? 0) - now.getTime());
     const awake = Math.min(Math.max(idleMs, input.opMs, promised), leftMs);
     deadlines.set(agentId, now.getTime() + awake);
@@ -289,8 +327,10 @@ async function withCloud<T>(
         .update(agentEnvironments)
         .set({ cloudSandboxId: id, cloudSince: now, cloudSeenAt: now, updatedAt: now })
         .where(eq(agentEnvironments.agentId, agentId));
+      setAppliedDeadline(agentId, id, now, now.getTime() + awake);
     } else if (id) {
       await provider.keepAlive(id, awake);
+      setAppliedDeadline(agentId, id, row.cloudSince, now.getTime() + awake);
     }
     if (!id) throw new Error("cloud sandbox missing");
     // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
@@ -340,14 +380,21 @@ async function endOp(
     .set({ cloudSeenAt: deps.now() })
     .where(eq(agentEnvironments.agentId, agentId));
   if (left > 0) return;
-  const limits = await cloudLimits(deps, workspaceId, agentId);
+  const snap = await usageSnapshot(deps, workspaceId, agentId);
+  const { row, limits } = snap;
   const idleMs = limits.idleMinutes * MIN;
-  const [row] = await deps.db.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
   if (!row?.cloudSince || row.cloudSandboxId !== id) return;
-  const u = await used(deps, row, agentId);
-  const leftMs = Math.min(limits.monthlyMinutes * 60 - u.month, limits.dailyMinutes * 60 - u.day) * 1000;
+  const leftMs =
+    Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
   if (leftMs < idleMs) await closeNow(deps, row, "pause");
-  else await provider.keepAlive(id, idleMs).catch(() => {});
+  else {
+    const keepAt = deps.now().getTime();
+    const ok = await provider.keepAlive(id, idleMs).then(
+      () => true,
+      () => false,
+    );
+    if (ok) setAppliedDeadline(agentId, id, row.cloudSince, keepAt + idleMs);
+  }
 }
 
 /** A file or command op on the agent's machine (the same ones a paired runner takes). */

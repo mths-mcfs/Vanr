@@ -1,16 +1,17 @@
 // The cloud environment behind the ComputerProvider, with the fake provider and the test's clock: the machine
 // opens on first use, pauses by itself after the idle time and comes back with its files; the minutes count per
 // day, and the day's limit and the month's budget refuse before anything runs.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
-import { cloudCall, cloudUsageOf } from "../src/runners/cloud";
-import { cloudProviderFor } from "../src/runners/cloud-provider";
+import { closeCloud, cloudCall, cloudUsageOf } from "../src/runners/cloud";
+import { cloudProviderFor, type E2BSdk } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
+import * as runtimeTools from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
@@ -100,26 +101,23 @@ const machineOf = async (agentId: string) =>
 
 describe("the cloud environment", () => {
   test(
-    "locked off until #180: with E2B_API_KEY set, no provider, no cloud choice, and an old cloud row gives no cloud",
+    "without E2B_API_KEY, no provider and an old cloud row gives no cloud; with E2B_API_KEY, E2BProvider starts",
     async () => {
-      const locked = await startTestServer({
-        env: { E2B_API_KEY: "e2b_test_key" },
-        now: () => new Date(clock),
-      });
+      const withoutKey = await startTestServer({ now: () => new Date(clock) });
       try {
-        expect(locked.deps.config.cloud?.apiKey).toBe("e2b_test_key");
-        expect(await cloudProviderFor(locked.deps.config)).toBeNull();
-        expect(locked.deps.cloud).toBeNull();
-        const t = await setup(locked);
+        expect(withoutKey.deps.config.cloud).toBeNull();
+        expect(await cloudProviderFor(withoutKey.deps.config)).toBeNull();
+        expect(withoutKey.deps.cloud).toBeNull();
+        const t = await setup(withoutKey);
         expect((await t.settings()).body.available).toBe(false);
         const chose = await t.toCloud();
         expect({ status: chose.status, code: chose.body.error?.code }).toEqual({
           status: 409,
           code: "sandbox.not_set_up",
         });
-        // A row left from before the lock still says cloud: the run gets no cloud tools and no cloud computer, so a
-        // member's message joins the owner's run as on an agent with no environment.
-        await locked.deps.db
+        // A row left from before with no provider configured still gives no cloud tools and no cloud computer,
+        // so a member's message joins the owner's run as on an agent with no environment.
+        await withoutKey.deps.db
           .insert(agentEnvironments)
           .values({ agentId: t.lia.id, workspaceId: t.workspaceId, cloud: true })
           .onConflictDoUpdate({ target: agentEnvironments.agentId, set: { cloud: true } });
@@ -127,22 +125,101 @@ describe("the cloud environment", () => {
         expect(ran).toEqual({ result: expect.stringContaining("Unknown tool execute_code"), isError: true });
         const runOf = async (messageId: string) =>
           (
-            await locked.deps.db
+            await withoutKey.deps.db
               .select({ runId: messageDispatches.runId })
               .from(messageDispatches)
               .where(eq(messageDispatches.messageId, messageId))
           )[0]?.runId;
         const long = await t.say(`@${t.lia.handle} [[slow:300]] tell me a long story about bread`, false);
-        await waitFor(async () => locked.deps.runtime.isBusy(t.lia.id));
+        await waitFor(async () => withoutKey.deps.runtime.isBusy(t.lia.id));
         const joined = await t.say(`@${t.lia.handle} and about butter`, false, t.beto);
-        await settle(locked);
+        await settle(withoutKey);
         expect(await runOf(joined)).toBe(await runOf(long));
       } finally {
-        await locked.stop();
+        await withoutKey.stop();
+      }
+
+      const withKey = await startTestServer({
+        env: { E2B_API_KEY: "e2b_test_key" },
+        now: () => new Date(clock),
+      });
+      try {
+        expect(withKey.deps.config.cloud).toEqual({
+          provider: "e2b",
+          apiKey: "e2b_test_key",
+          template: "desktop",
+        });
+        expect(withKey.deps.cloud).toMatchObject({ name: "e2b", hasScreen: true });
+        const t = await setup(withKey);
+        expect((await t.settings()).body.available).toBe(true);
+      } finally {
+        await withKey.stop();
       }
     },
     SERVER_TEST_MS,
   );
+
+  test("cloudProviderFor instantiates E2BProvider with injected SDK, skips load without config, and reports load errors", async () => {
+    let loads = 0;
+    const calls: { template: string; opts: Record<string, unknown> }[] = [];
+    const fakeSdk: E2BSdk = {
+      ALL_TRAFFIC: "0.0.0.0/0",
+      Sandbox: {
+        async create(template, opts) {
+          calls.push({ template, opts });
+          return {
+            sandboxId: "e2b_1",
+            commands: { run: async () => ({ exitCode: 0, stdout: "", stderr: "" }) },
+            files: {
+              read: async () => new ReadableStream(),
+              getInfo: async () => ({ size: 0 }),
+              write: async () => {},
+              list: async () => [],
+              exists: async () => false,
+            },
+          } as unknown as Awaited<ReturnType<E2BSdk["Sandbox"]["create"]>>;
+        },
+        connect: async () => {
+          throw new Error("unused");
+        },
+        setTimeout: async () => {},
+        updateNetwork: async () => {},
+        betaPause: async () => true,
+        kill: async () => true,
+      },
+    };
+    const loadSdk = async () => {
+      loads++;
+      return fakeSdk;
+    };
+
+    expect(await cloudProviderFor({ cloud: null }, loadSdk)).toBeNull();
+    expect(loads).toBe(0);
+
+    const desktop = await cloudProviderFor({ cloud: { apiKey: "e2b_abc", template: "desktop" } }, loadSdk);
+    expect(desktop).toMatchObject({ name: "e2b", hasScreen: true });
+    expect(loads).toBe(1);
+    const created = await desktop?.create({
+      idleMs: 60_000,
+      network: { mode: "off", domains: [] },
+      metadata: { agentId: "a1" },
+    });
+    expect(created).toBe("e2b_1");
+    expect(calls[0]).toMatchObject({ template: "desktop", opts: { apiKey: "e2b_abc", timeoutMs: 60_000 } });
+
+    const headless = await cloudProviderFor({ cloud: { apiKey: "e2b_xyz", template: "base" } }, loadSdk);
+    expect(headless).toMatchObject({ name: "e2b", hasScreen: false });
+
+    const boom = new Error("Cannot find package 'e2b'");
+    await expect(
+      cloudProviderFor({ cloud: { apiKey: "e2b_abc", template: "desktop" } }, async () => {
+        throw boom;
+      }),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("e2b"),
+      cause: boom,
+    });
+  });
 
   test(
     "no provider, no cloud; with one, only with the workspace's sandbox on and by whoever edits the agent",
@@ -514,6 +591,300 @@ describe("the cloud environment, review attacks", () => {
         status: "stopped",
         stopped: true,
       });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "PR #185 finding 1: choosing cloud revalidates active agent under FOR NO KEY UPDATE and rejects concurrent archive",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      const runnerId = newId("run");
+      await server.deps.db.insert(schema.runners).values({
+        id: runnerId,
+        workspaceId: t.workspaceId,
+        name: "prev-runner",
+        tokenHash: newId("h"),
+        storeKey: "k",
+        pairedByUserId: t.ana.user.id,
+        executors: [],
+        access: { folders: [], tools: { claude: false, codex: false, commands: true, browser: false } },
+        cli: {},
+      });
+      expect((await call(t.ana, "PUT", `${t.env}/target`, { runnerId })).status).toBe(200);
+
+      const realDb = server.deps.db;
+      const realTx = realDb.transaction.bind(realDb);
+      const lockedSql: string[] = [];
+      let archived = false;
+      const spyTx = ((...args: Parameters<typeof realDb.transaction>) => {
+        const [fn, config] = args;
+        return (async () => {
+          if (!archived) {
+            archived = true;
+            await realDb
+              .update(schema.agents)
+              .set({ archivedAt: new Date(clock), isPrimary: false })
+              .where(eq(schema.agents.id, t.lia.id));
+          }
+          return realTx(async (tx) => {
+            const wrapped = new Proxy(tx, {
+              get(target, prop) {
+                if (prop === "select") {
+                  return (...selectArgs: Parameters<typeof tx.select>) => {
+                    const builder = Reflect.apply(target.select, target, selectArgs) as {
+                      from: (...a: unknown[]) => {
+                        where: (...b: unknown[]) => { for?: (mode: string) => unknown };
+                      };
+                    };
+                    const origFrom = builder.from.bind(builder);
+                    builder.from = (...fromArgs: unknown[]) => {
+                      const fromQ = origFrom(...fromArgs);
+                      const origWhere = fromQ.where.bind(fromQ);
+                      fromQ.where = (...whereArgs: unknown[]) => {
+                        const whereQ = origWhere(...whereArgs);
+                        const origFor = whereQ.for?.bind(whereQ);
+                        if (origFor) {
+                          whereQ.for = (mode: string) => {
+                            lockedSql.push(mode);
+                            return origFor(mode);
+                          };
+                        }
+                        return whereQ;
+                      };
+                      return fromQ;
+                    };
+                    return builder;
+                  };
+                }
+                const val = Reflect.get(target, prop, target);
+                return typeof val === "function" ? val.bind(target) : val;
+              },
+            });
+            return fn(wrapped);
+          }, config);
+        })();
+      }) as typeof realDb.transaction;
+
+      server.deps.db = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "transaction") return spyTx;
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+      try {
+        const res = await t.toCloud();
+        expect({ status: res.status, code: res.body.error?.code }).toEqual({
+          status: 409,
+          code: "agent.archived",
+        });
+      } finally {
+        server.deps.db = realDb;
+      }
+      expect(archived).toBe(true);
+      expect(lockedSql).toContain("no key update");
+      const [agentRow] = await realDb.select().from(schema.agents).where(eq(schema.agents.id, t.lia.id));
+      expect(agentRow?.environmentId).toBe(runnerId);
+      const [envRow] = await realDb
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(envRow?.cloud).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "PR #185 finding 2: cloudUsageOf reads session and usage from one REPEATABLE READ READ ONLY snapshot without double-counting",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await exec(t, "true");
+      clock += 5 * MIN;
+      // Simulate a stop that already flipped status so closeCloud can pause and bill the open session.
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ status: "stopped" })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+
+      const realDb = server.deps.db;
+      const txConfigs: unknown[] = [];
+      const readSnapshotTables = new Set<string>();
+      let closedBetweenReads = false;
+      const tableNameOf = (table: unknown) => {
+        try {
+          return getTableName(table as Parameters<typeof getTableName>[0]);
+        } catch {
+          return "";
+        }
+      };
+
+      const wrapDb = (target: typeof realDb): typeof realDb =>
+        new Proxy(target, {
+          get(obj, prop) {
+            if (prop === "transaction") {
+              return async (
+                fn: (tx: Parameters<Parameters<typeof realDb.transaction>[0]>[0]) => Promise<unknown>,
+                config?: Parameters<typeof realDb.transaction>[1],
+              ) => {
+                txConfigs.push(config ?? null);
+                const isSnap =
+                  config?.isolationLevel === "repeatable read" && config?.accessMode === "read only";
+                return realDb.transaction((tx) => {
+                  const proxyTx = new Proxy(tx, {
+                    get(tObj, tProp) {
+                      if (tProp === "select") {
+                        return (...args: Parameters<typeof tx.select>) => {
+                          const q = Reflect.apply(tObj.select, tObj, args) as {
+                            from: (table: unknown, ...a: unknown[]) => unknown;
+                          };
+                          const origFrom = q.from.bind(q);
+                          q.from = (table: unknown, ...rest: unknown[]) => {
+                            if (isSnap) readSnapshotTables.add(tableNameOf(table));
+                            return origFrom(table, ...rest);
+                          };
+                          return q;
+                        };
+                      }
+                      const v = Reflect.get(tObj, tProp, tObj);
+                      return typeof v === "function" ? v.bind(tObj) : v;
+                    },
+                  });
+                  return fn(proxyTx);
+                }, config);
+              };
+            }
+            if (prop === "select") {
+              return (...args: Parameters<typeof realDb.select>) => {
+                const q = Reflect.apply(obj.select, obj, args) as {
+                  from: (
+                    table: unknown,
+                    ...rest: unknown[]
+                  ) => {
+                    where: (...w: unknown[]) => Promise<unknown>;
+                  };
+                };
+                const origFrom = q.from.bind(q);
+                q.from = (table: unknown, ...rest: unknown[]) => {
+                  const name = tableNameOf(table);
+                  const fromQ = origFrom(table, ...rest);
+                  const origWhere = fromQ.where.bind(fromQ);
+                  fromQ.where = async (...whereArgs: unknown[]) => {
+                    const out = await origWhere(...whereArgs);
+                    if (!closedBetweenReads && name === "agent_environments") {
+                      closedBetweenReads = true;
+                      await closeCloud(server.deps, t.lia.id, "pause");
+                    }
+                    return out;
+                  };
+                  return fromQ;
+                };
+                return q;
+              };
+            }
+            const val = Reflect.get(obj, prop, obj);
+            return typeof val === "function" ? val.bind(obj) : val;
+          },
+        });
+
+      const view = await cloudUsageOf({ ...server.deps, db: wrapDb(realDb) }, t.workspaceId, t.lia.id);
+      expect(closedBetweenReads).toBe(true);
+      expect(txConfigs).toContainEqual({ isolationLevel: "repeatable read", accessMode: "read only" });
+      expect(readSnapshotTables.has("agent_environments")).toBe(true);
+      expect(readSnapshotTables.has("cloud_usage")).toBe(true);
+      expect(view).toMatchObject({ state: "paused", usedTodayMinutes: 5, usedMonthMinutes: 5 });
+      const [used] = await realDb.select().from(cloudUsage).where(eq(cloudUsage.agentId, t.lia.id));
+      expect(used?.seconds).toBe(300);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "PR #185 finding 3: settle bills up to the deadline actually applied to the provider when cloudIdleMinutes changes",
+    async () => {
+      // Lowering cloudIdleMinutes from 10 to 2 mid-session: VM stays alive until T0+10m and is billed 10m.
+      const lower = await setup();
+      await lower.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await lower.toCloud();
+      await exec(lower, "true");
+      const lowerId = await machineOf(lower.lia.id);
+      const lowerPauseAt = cloud.vms.get(lowerId)?.pauseAt;
+      expect(lowerPauseAt).toBe(clock + 10 * MIN);
+      await lower.settings({ cloudIdleMinutes: 2 });
+      clock += 3 * MIN;
+      expect(await lower.usage()).toMatchObject({ state: "running", usedMonthMinutes: 3 });
+      clock += 9 * MIN;
+      expect(await lower.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 10 });
+      const [lowerUsed] = await server.deps.db
+        .select()
+        .from(cloudUsage)
+        .where(eq(cloudUsage.agentId, lower.lia.id));
+      expect(lowerUsed?.seconds).toBe(600);
+
+      // Raising cloudIdleMinutes from 2 to 10 mid-session: VM paused at T0+2m and is billed 2m.
+      const raise = await setup();
+      await raise.settings({ enabled: true, cloudIdleMinutes: 2 });
+      await raise.toCloud();
+      await exec(raise, "true");
+      const raiseId = await machineOf(raise.lia.id);
+      expect(cloud.vms.get(raiseId)?.pauseAt).toBe(clock + 2 * MIN);
+      await raise.settings({ cloudIdleMinutes: 10 });
+      clock += 5 * MIN;
+      expect(await raise.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 2 });
+      const [raiseUsed] = await server.deps.db
+        .select()
+        .from(cloudUsage)
+        .where(eq(cloudUsage.agentId, raise.lia.id));
+      expect(raiseUsed?.seconds).toBe(120);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "PR #185 S1: strips NUL bytes before emitting run.tool_terminal and storing run_events.data",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const emitted: { chunk: string; offset: number }[] = [];
+      const origToChannel = server.deps.hub.toChannel.bind(server.deps.hub);
+      server.deps.hub.toChannel = (channelId, event, opts) => {
+        if (event.type === "run.tool_terminal" && typeof event.chunk === "string") {
+          emitted.push({ chunk: event.chunk, offset: Number(event.offset) });
+        }
+        return origToChannel(channelId, event, opts);
+      };
+      // The Principal Agent does not receive cloudToolsFor in chat turns; invoke the real runtime toolTerminal
+      // callback and tool_result persistence path with NUL-bearing binary output.
+      const runSpy = spyOn(runtimeTools, "runTool").mockImplementation(async (ctx) => {
+        ctx.toolTerminal("hi\0there");
+        ctx.toolTerminal("\0\0");
+        ctx.toolTerminal("!");
+        return { content: "hi\0there!", isError: false };
+      });
+      let events: (typeof runEvents.$inferSelect)[] = [];
+      let messageId = "";
+      try {
+        messageId = await t.say(`@${t.lia.handle} [[tool:list_bases {}]]`);
+        events = await t.eventsOf(messageId);
+      } finally {
+        runSpy.mockRestore();
+        server.deps.hub.toChannel = origToChannel;
+      }
+      const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId));
+      expect(run?.status).toBe("done");
+      expect(emitted).toEqual([
+        { chunk: "hithere", offset: 0 },
+        { chunk: "!", offset: 7 },
+      ]);
+      const step = events.findLast((e) => e.kind === "tool_result");
+      expect(String(step?.data.terminal ?? "")).toBe("hithere!");
+      expect(String(step?.data.terminal ?? "").includes("\0")).toBe(false);
+      expect(String(step?.data.content ?? "")).toBe("hithere!");
+      expect(String(step?.data.content ?? "").includes("\0")).toBe(false);
     },
     SERVER_TEST_MS,
   );
