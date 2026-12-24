@@ -1,4 +1,4 @@
-// Kills a child and its descendants: process groups on POSIX, `taskkill /T` on Windows.
+// Kills a child and its descendants: process groups on POSIX, `taskkill /T /F` on Windows.
 // `deps` lets tests observe or stub the spawner without touching real processes.
 import { spawnSync } from "node:child_process";
 
@@ -10,6 +10,13 @@ export interface ProcessTreeDeps {
     args: string[],
     opts: { stdio: "ignore"; windowsHide?: boolean },
   ) => { status: number | null; error?: Error };
+}
+
+export interface ProcessTreeKillResult {
+  /** A kill signal reached the process or its tree. */
+  delivered: boolean;
+  /** The kill is already terminal: no follow-up escalation timer should be scheduled. */
+  terminal: boolean;
 }
 
 export function processTreeAlive(pid: number, deps: ProcessTreeDeps = {}): boolean {
@@ -24,13 +31,13 @@ export function processTreeAlive(pid: number, deps: ProcessTreeDeps = {}): boole
   }
 }
 
-/** Returns `true` when the kill was delivered; callers fall back to `child.kill` otherwise. */
-export function killProcessTree(
+/** Kills the tree and reports whether the kill was delivered and whether it is already terminal. */
+export function killProcessTreeResult(
   pid: number,
   signal: NodeJS.Signals = "SIGTERM",
   deps: ProcessTreeDeps = {},
-): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+): ProcessTreeKillResult {
+  if (!Number.isInteger(pid) || pid <= 0) return { delivered: false, terminal: false };
   const platform = deps.platform ?? process.platform;
   if (platform === "win32") {
     try {
@@ -38,21 +45,30 @@ export function killProcessTree(
         stdio: "ignore",
         windowsHide: true,
       });
-      if (result.status === 0) return true;
+      if (result.status === 0) return { delivered: true, terminal: true };
     } catch {
       // fall through to the direct kill
     }
     try {
       (deps.kill ?? process.kill)(pid, signal);
-      return true;
+      return { delivered: true, terminal: true };
     } catch {
-      return false;
+      return { delivered: false, terminal: false };
     }
   }
   try {
     (deps.kill ?? process.kill)(-pid, signal);
-    return true;
+    return { delivered: true, terminal: signal === "SIGKILL" };
   } catch {
-    return false;
+    return { delivered: false, terminal: false };
   }
+}
+
+/** Returns `true` when the kill was delivered; callers fall back to `child.kill` otherwise. */
+export function killProcessTree(
+  pid: number,
+  signal: NodeJS.Signals = "SIGTERM",
+  deps: ProcessTreeDeps = {},
+): boolean {
+  return killProcessTreeResult(pid, signal, deps).delivered;
 }

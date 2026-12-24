@@ -275,10 +275,7 @@ Move-Item -Force $Tmp $Bundle
 Set-Content -Path $Launcher -Encoding ASCII -Value @('@echo off', ('"' + $Runtime + '" "' + $Bundle + '" %*'))
 Write-Host ('Installed ' + $RunnerName + ' in ' + $BinDir + ' (sha256 ok).')
 
-$Wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if (-not $Wsl) {
-  Write-Host 'Agent commands need WSL2: Install WSL2 with bubblewrap (bwrap) and socat for Windows sandbox.'
-}
+Write-Host 'No native Windows sandbox yet: for sandboxed commands, validation and ACP harnesses, run vanr-runner inside WSL2 (Linux) with bubblewrap (bwrap) and socat.'
 
 if (-not $NoPair) {
   $ConfigPath = Join-Path $Bootstrap 'config.json'
@@ -299,11 +296,12 @@ if (-not $NoPair) {
 }
 
 if (-not $NoService) {
-  $TaskName = $RunnerName
-  $Action = New-ScheduledTaskAction -Execute $Runtime -Argument ('"' + $Bundle + '" start')
-  $Trigger = New-ScheduledTaskTrigger -AtLogOn
+  $TaskName = "VanrRunner-$env:USERNAME"
   try {
-    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Description 'Vanr runner' -Force -ErrorAction Stop | Out-Null
+    $Action = New-ScheduledTaskAction -Execute $Runtime -Argument ('"' + $Bundle + '" start')
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Vanr runner' -Force -ErrorAction Stop | Out-Null
     Write-Host ('Running at logon as scheduled task ' + $TaskName + '.')
   } catch {
     $Startup = [Environment]::GetFolderPath('Startup')

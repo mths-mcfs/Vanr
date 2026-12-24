@@ -262,11 +262,32 @@ describe("PowerShell install script", () => {
     expect(ps).toContain(`$BundleSha256 = '${sha}'`);
     expect(ps).toContain("Register-ScheduledTask");
     expect(ps).toContain("New-ScheduledTaskAction");
+    expect(ps).toContain('$TaskName = "VanrRunner-$env:USERNAME"');
+    expect(ps).toContain("New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME");
+    expect(ps).toContain("New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)");
     expect(ps).toContain("Invoke-WebRequest");
     expect(ps).toContain("Get-FileHash -Algorithm SHA256");
     expect(ps).toContain("process.versions.node");
     expect(ps).toContain("'pair', '--server', $Server");
     expect(ps).toContain("$env:VANR_RUNNER_HOME");
+    expect(ps).toContain("run vanr-runner inside WSL2 (Linux)");
+    // Every scheduled-task construction call must sit inside the try block that falls back to Startup.
+    const serviceAt = ps.indexOf('if (-not $NoService) {\n  $TaskName = "VanrRunner-$env:USERNAME"');
+    const tryAt = ps.indexOf("  try {\n", serviceAt);
+    const catchAt = ps.indexOf("  } catch {", tryAt);
+    expect(serviceAt).toBeGreaterThan(-1);
+    expect(tryAt).toBeGreaterThan(serviceAt);
+    expect(catchAt).toBeGreaterThan(tryAt);
+    for (const call of [
+      "New-ScheduledTaskAction",
+      "New-ScheduledTaskTrigger",
+      "New-ScheduledTaskSettingsSet",
+      "Register-ScheduledTask",
+    ]) {
+      const at = ps.indexOf(call, tryAt);
+      expect(at).toBeGreaterThan(tryAt);
+      expect(at).toBeLessThan(catchAt);
+    }
   });
 });
 

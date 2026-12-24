@@ -30,8 +30,9 @@ import {
 import {
   type BoundedDirEntry,
   type BoundedDirHandle,
+  BoundedDirTruncatedError,
   BoundedDirUnavailableError,
-  openBoundedDirSync,
+  openBoundedDir,
 } from "./dir-stream";
 import {
   atomicWriteFileSafe,
@@ -293,7 +294,7 @@ interface ScratchAudit {
  * stops immediately on the first illegal entry, directory/depth/file/byte quota violation, or I/O error
  * without materializing huge directories into memory.
  */
-function auditScratchDir(root: string): ScratchAudit {
+async function auditScratchDir(root: string): Promise<ScratchAudit> {
   let bytes = 0;
   let files = 0;
   let dirs = 0;
@@ -329,7 +330,7 @@ function auditScratchDir(root: string): ScratchAudit {
     try {
       let dirHandle: BoundedDirHandle;
       try {
-        dirHandle = openBoundedDirSync(opened.anchor);
+        dirHandle = await openBoundedDir(opened.anchor);
       } catch (err) {
         auditError = `Could not list scratchDir (${err instanceof Error ? err.message : String(err)})`;
         return snap();
@@ -338,12 +339,18 @@ function auditScratchDir(root: string): ScratchAudit {
         while (true) {
           let e: BoundedDirEntry | null;
           try {
-            e = dirHandle.readSync();
+            e = await dirHandle.read();
           } catch (err) {
             auditError = `Could not read scratchDir (${err instanceof Error ? err.message : String(err)})`;
             return snap();
           }
-          if (e === null) break;
+          if (e === null) {
+            if (dirHandle.truncated) {
+              auditError = "Scratch directory listing was truncated; refusing an incomplete audit";
+              return snap();
+            }
+            break;
+          }
           const name = e.name;
           const full = join(item.dir, name);
           const childAnchor = join(opened.anchor, name);
@@ -386,7 +393,7 @@ function auditScratchDir(root: string): ScratchAudit {
         }
       } finally {
         try {
-          dirHandle.closeSync();
+          await dirHandle.close();
         } catch {
           // ignore close error
         }
@@ -810,7 +817,7 @@ export class RunnerCodeHost {
       try {
         let dirStream: BoundedDirHandle;
         try {
-          dirStream = openBoundedDirSync(openedDir.anchor);
+          dirStream = await openBoundedDir(openedDir.anchor);
         } catch (err) {
           if (err instanceof BoundedDirUnavailableError) throw err;
           continue;
@@ -835,11 +842,22 @@ export class RunnerCodeHost {
             }
             let e: BoundedDirEntry | null;
             try {
-              e = dirStream.readSync();
-            } catch {
+              e = await dirStream.read();
+            } catch (err) {
+              if (err instanceof BoundedDirUnavailableError) throw err;
+              if (err instanceof BoundedDirTruncatedError) {
+                truncated = true;
+                return finalize(true);
+              }
               break;
             }
-            if (e === null) break;
+            if (e === null) {
+              if (dirStream.truncated) {
+                truncated = true;
+                return finalize(true);
+              }
+              break;
+            }
             batchCount++;
             seen++;
             // Enforce enumeration bound BEFORE materializing, masking, or sorting wide directories.
@@ -878,7 +896,7 @@ export class RunnerCodeHost {
           }
         } finally {
           try {
-            dirStream.closeSync();
+            await dirStream.close();
           } catch {
             // ignore close error
           }
@@ -1326,7 +1344,7 @@ export class RunnerCodeHost {
 
     if (isScratch) {
       const existingSize = existingBytes ? existingBytes.byteLength : 0;
-      const usage = auditScratchDir(this.#realScratchDir);
+      const usage = await auditScratchDir(this.#realScratchDir);
       const violation = scratchAuditViolation(usage);
       if (violation) return violation;
       const relParts = relative(this.#realScratchDir, targetPath).split(sep).filter(Boolean);
@@ -1510,7 +1528,7 @@ export class RunnerCodeHost {
 
     let scratchUsageBytes = 0;
     if (isScratch) {
-      const usage = auditScratchDir(this.#realScratchDir);
+      const usage = await auditScratchDir(this.#realScratchDir);
       const violation = scratchAuditViolation(usage);
       if (violation) return violation;
       scratchUsageBytes = usage.bytes;
@@ -1681,7 +1699,7 @@ export class RunnerCodeHost {
     }
 
     const mounts = this.#sandboxMountsForBash();
-    const preAudit = auditScratchDir(this.#realScratchDir);
+    const preAudit = await auditScratchDir(this.#realScratchDir);
     if (preAudit.auditError) {
       resetScratchDir(this.#realScratchDir);
       return toolError("tool-error", preAudit.auditError);
@@ -1730,7 +1748,7 @@ export class RunnerCodeHost {
       });
 
       // Enforce per-run scratchDir scope, directory/depth/size/file/type limits, and fail-closed audit.
-      const postAudit = auditScratchDir(this.#realScratchDir);
+      const postAudit = await auditScratchDir(this.#realScratchDir);
       if (postAudit.auditError) {
         resetScratchDir(this.#realScratchDir);
         return denyError(

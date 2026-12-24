@@ -13,9 +13,14 @@ import { classifyHarnessError } from "./harness";
 import { maybe, parseLine } from "./lines";
 import { exposedName, MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV } from "./mcp";
 import { sandboxed } from "./ops";
-import { killProcessTree, processTreeAlive } from "./process-tree";
-import { type CommandSandbox, type PolicyContext, SESSION_ENV, shellLine } from "./sandbox";
-import { wrappedShellSpawn } from "./shell-spawn";
+import { killProcessTreeResult, type ProcessTreeKillResult, processTreeAlive } from "./process-tree";
+import {
+  type CommandSandbox,
+  type PolicyContext,
+  SESSION_ENV,
+  shellLine,
+  WINDOWS_SANDBOX_REASON,
+} from "./sandbox";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_CLIENT_NAME = "vanr-runner";
@@ -545,6 +550,9 @@ function acpEnv(
  */
 export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult> {
   if (input.io.signal.aborted) throw new RunnerError("canceled", "Canceled");
+  if (process.platform === "win32") {
+    throw new RunnerError("sandbox_not_ready", WINDOWS_SANDBOX_REASON);
+  }
 
   const mcpServer = buildAcpMcpServerEntry(input.mcp);
   const allowedTools =
@@ -578,12 +586,11 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
   let child: ChildProcess;
   try {
     const env = acpEnv(input.cwd, input.env, input.blockedEnv);
-    const plan = wrappedShellSpawn(wrapped.command);
-    child = spawn(plan.file, plan.args, {
+    child = spawn("/bin/sh", ["-c", wrapped.command], {
       cwd: input.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
-      detached: plan.detached,
+      detached: true,
     });
   } catch (err) {
     wrapped.release();
@@ -627,22 +634,27 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
     if (exited) return;
     exited = true;
     if (cancelTimer) clearTimeout(cancelTimer);
+    if (killTimer) clearTimeout(killTimer);
     if (shutdownTimer) clearTimeout(shutdownTimer);
     cancelTimer = null;
+    killTimer = null;
     shutdownTimer = null;
     resolveClosed();
   };
 
-  const killGroup = (signal: NodeJS.Signals) => {
-    if (exited && !pgid) return;
-    const sent = pgid ? killProcessTree(pgid, signal) : false;
-    if (!sent) {
+  const killGroup = (signal: NodeJS.Signals): ProcessTreeKillResult => {
+    if (exited && !pgid) return { delivered: false, terminal: false };
+    const result = pgid ? killProcessTreeResult(pgid, signal) : { delivered: false, terminal: false };
+    if (!result.delivered) {
       try {
         child.kill(signal);
+        return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
       } catch {
         // already exited
+        return { delivered: false, terminal: false };
       }
     }
+    return result;
   };
 
   const writeJson = (payload: unknown): boolean => {
@@ -676,13 +688,15 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         // ignore closed stdin
       }
       termSentAt = Date.now();
-      killGroup("SIGTERM");
-      killTimer = setTimeout(() => {
-        killTimer = null;
-        sigkillSent = true;
-        killGroup("SIGKILL");
-      }, killGraceMs);
-      killTimer.unref();
+      const result = killGroup("SIGTERM");
+      if (!result.terminal && process.platform !== "win32") {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          sigkillSent = true;
+          killGroup("SIGKILL");
+        }, killGraceMs);
+        killTimer.unref();
+      }
     }
     if (terminalError) rejectAllPending(terminalError);
   };

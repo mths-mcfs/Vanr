@@ -185,15 +185,32 @@ test("the real ESM bundle installs under Node", async () => {
   expect(existsSync(`${path}.new.mjs`)).toBe(false);
 });
 
-test("trusted keys combine the built-in key with VANR_RUNNER_UPDATE_PUBLIC_KEY and explicit overrides", () => {
+test("trusted keys: env overrides are authoritative and replace the built-in key; explicit options win", () => {
   const rotated = generateUpdateKeys().publicKey;
   expect(trustedUpdatePublicKeys({}, {})).toEqual([RUNNER_UPDATE_PUBLIC_KEY]);
+  expect(trustedUpdatePublicKeys({}, { VANR_RUNNER_UPDATE_PUBLIC_KEY: TEST_UPDATE_PUBLIC_KEY })).toEqual([
+    TEST_UPDATE_PUBLIC_KEY,
+  ]);
   expect(
     trustedUpdatePublicKeys(
       {},
-      { VANR_RUNNER_UPDATE_PUBLIC_KEY: ` ${TEST_UPDATE_PUBLIC_KEY}, ${rotated}\n${TEST_UPDATE_PUBLIC_KEY} ` },
+      {
+        VANR_RUNNER_UPDATE_PUBLIC_KEY: ` ${TEST_UPDATE_PUBLIC_KEY}, ${rotated}\n${TEST_UPDATE_PUBLIC_KEY} `,
+      },
     ),
-  ).toEqual([RUNNER_UPDATE_PUBLIC_KEY, TEST_UPDATE_PUBLIC_KEY, rotated]);
+  ).toEqual([TEST_UPDATE_PUBLIC_KEY, rotated]);
+  expect(
+    trustedUpdatePublicKeys({}, { VANR_RUNNER_UPDATE_PUBLIC_KEYS: `${rotated},${TEST_UPDATE_PUBLIC_KEY}` }),
+  ).toEqual([rotated, TEST_UPDATE_PUBLIC_KEY]);
+  expect(
+    trustedUpdatePublicKeys(
+      {},
+      {
+        VANR_RUNNER_UPDATE_PUBLIC_KEY: TEST_UPDATE_PUBLIC_KEY,
+        VANR_RUNNER_UPDATE_PUBLIC_KEYS: rotated,
+      },
+    ),
+  ).toEqual([TEST_UPDATE_PUBLIC_KEY, rotated]);
   expect(
     trustedUpdatePublicKeys(
       { publicKeys: [rotated, TEST_UPDATE_PUBLIC_KEY] },
@@ -208,17 +225,41 @@ test("trusted keys combine the built-in key with VANR_RUNNER_UPDATE_PUBLIC_KEY a
   ).toEqual([rotated]);
 });
 
-test("rotation: env key override verifies a manifest signed with a rotated key without rebuilding the bundle", async () => {
+test("trusted keys: explicitly set but empty or malformed env keys fail closed", () => {
+  const missingPadding = TEST_UPDATE_PUBLIC_KEY.replace(/=$/, "");
+  for (const env of [
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: "" },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: "   " },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: "not-base64" },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: "AAAA" },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: `${TEST_UPDATE_PUBLIC_KEY},bad` },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEY: missingPadding },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEYS: "" },
+    { VANR_RUNNER_UPDATE_PUBLIC_KEYS: `${TEST_UPDATE_PUBLIC_KEY} ${missingPadding}` },
+  ]) {
+    expect(() => trustedUpdatePublicKeys({}, env)).toThrow(UpdateError);
+  }
+});
+
+test("rotation: env key override verifies a rotated key, revokes the old key, and does not need a rebuilt bundle", async () => {
   const path = installed("0.2.0");
   serve("0.3.0");
   const noOptKey = { server: base, bundlePath: path, current: "0.2.0" };
   const prev = process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+  const prevMulti = process.env.VANR_RUNNER_UPDATE_PUBLIC_KEYS;
   try {
     delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+    delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEYS;
     expect(await refusal(checkUpdate(noOptKey))).toBe("bad_signature");
     process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = TEST_UPDATE_PUBLIC_KEY;
     expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
+    // The old key (TEST_UPDATE_PUBLIC_KEY) is no longer trusted once the env override is a different key.
+    process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = generateUpdateKeys().publicKey;
+    expect(await refusal(checkUpdate(noOptKey))).toBe("bad_signature");
     process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = `${RUNNER_UPDATE_PUBLIC_KEY}, ${TEST_UPDATE_PUBLIC_KEY}`;
+    expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
+    delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
+    process.env.VANR_RUNNER_UPDATE_PUBLIC_KEYS = TEST_UPDATE_PUBLIC_KEY;
     expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
     expect(
       await checkUpdate({
@@ -229,5 +270,7 @@ test("rotation: env key override verifies a manifest signed with a rotated key w
   } finally {
     if (prev === undefined) delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY;
     else process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = prev;
+    if (prevMulti === undefined) delete process.env.VANR_RUNNER_UPDATE_PUBLIC_KEYS;
+    else process.env.VANR_RUNNER_UPDATE_PUBLIC_KEYS = prevMulti;
   }
 });

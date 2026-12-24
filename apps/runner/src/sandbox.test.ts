@@ -19,15 +19,18 @@ import {
   defaultPolicyContext,
   type FsPolicy,
   fsPolicy,
+  openSandbox,
   type PolicyContext,
   pathDirsInHome,
   privateDestination,
   privateIp,
   sandboxOff,
+  WINDOWS_SANDBOX_REASON,
 } from "./sandbox";
 import { SecretStore } from "./secrets";
 import { fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
 import { realSandbox, signedInPolicy, testSocat } from "./testing/sandbox";
+import { openValidator } from "./validate-run";
 
 // Sandbox of the agent's processes (F5-3.3-P0-02, 03 and 04). The policy part is pure; the attack part
 // runs the real `srt` (bubblewrap + socat) when the host has it, and proves the rejection when it does not.
@@ -975,4 +978,36 @@ describe("real srt", async () => {
     },
     60_000,
   );
+});
+
+describe("Windows sandbox fails closed", () => {
+  test("command sandbox and validator stay unavailable with the WSL2 guidance", async () => {
+    const sb = await openSandbox({ disabled: false, platform: "win32" });
+    expect(sb.status()).toEqual({
+      state: "unavailable",
+      engine: null,
+      reason: WINDOWS_SANDBOX_REASON,
+    });
+    const err = await sb
+      .wrap({
+        command: "echo hi",
+        fs: { denyRead: [], allowRead: [], allowWrite: [], denyWrite: [] },
+        domains: [],
+        mode: "off",
+      })
+      .then(
+        () => null,
+        (e) => e,
+      );
+    expect(err).toBeInstanceOf(RunnerError);
+    expect((err as RunnerError).code).toBe("sandbox_not_ready");
+    expect((err as RunnerError).message).toBe(WINDOWS_SANDBOX_REASON);
+
+    const validator = await openValidator({ platform: "win32" });
+    expect(validator.status()).toEqual({
+      state: "unavailable",
+      engine: null,
+      reason: WINDOWS_SANDBOX_REASON,
+    });
+  });
 });

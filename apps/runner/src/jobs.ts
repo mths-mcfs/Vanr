@@ -29,7 +29,7 @@ import { ensureDir, writePrivate } from "./config";
 import { maybe } from "./lines";
 import { agentEnv, domainsFor, sandboxed } from "./ops";
 import { assemble, assembleSnapshot, type Masks } from "./outbound";
-import { killProcessTree } from "./process-tree";
+import { killProcessTreeResult, type ProcessTreeKillResult } from "./process-tree";
 import {
   type AgentCli,
   agentCli,
@@ -40,7 +40,6 @@ import {
   shellLine,
 } from "./sandbox";
 import { MIN_MASK, maskBytes, maskSecrets, type SecretStore, StreamMasker } from "./secrets";
-import { wrappedShellSpawn } from "./shell-spawn";
 
 const LINE_EVERY_MS = 2000;
 const PROGRESS_EVERY_MS = 30_000;
@@ -981,7 +980,7 @@ export class Jobs {
     ensureDir(jobDir);
     const logPath = join(jobDir, "output.log");
     const plan = wrapped
-      ? wrappedShellSpawn(wrapped.command)
+      ? { file: "/bin/sh", args: ["-c", wrapped.command], detached: true }
       : { file: cmd, args: argv, detached: process.platform !== "win32" };
     const child = spawn(plan.file, plan.args, {
       cwd,
@@ -1080,16 +1079,29 @@ export class Jobs {
     };
     child.stdout?.setEncoding("utf8").on("data", take);
     child.stderr?.setEncoding("utf8").on("data", take);
-    const kill = (signal: NodeJS.Signals) => {
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const kill = (signal: NodeJS.Signals): ProcessTreeKillResult => {
       try {
-        if (!child.pid || !killProcessTree(child.pid, signal)) child.kill(signal);
+        if (!child.pid) return { delivered: false, terminal: false };
+        const result = killProcessTreeResult(child.pid, signal);
+        if (!result.delivered) {
+          child.kill(signal);
+          return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+        }
+        return result;
       } catch {
         // already exited
+        return { delivered: false, terminal: false };
       }
     };
     const stop = () => {
-      kill("SIGTERM");
-      setTimeout(() => kill("SIGKILL"), 10_000).unref();
+      const result = kill("SIGTERM");
+      if (result.terminal || process.platform === "win32" || killTimer) return;
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        kill("SIGKILL");
+      }, 10_000);
+      killTimer.unref();
     };
     // The job now holds its slot as a running one.
     this.starting.delete(args.jobId);
@@ -1119,6 +1131,10 @@ export class Jobs {
     child.on("error", (e) => guarded(`error: ${e.message}`));
     child.on("close", (code) => {
       clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       clearInterval(progress);
       this.running.delete(args.jobId);
       try {

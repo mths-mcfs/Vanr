@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { killProcessTree, processTreeAlive } from "./process-tree";
+import { killProcessTree, killProcessTreeResult, processTreeAlive } from "./process-tree";
 
 describe("process tree", () => {
   test("POSIX kills the whole process group and probes it with signal 0", () => {
@@ -45,6 +45,31 @@ describe("process tree", () => {
     expect(ok).toBe(true);
     expect(spawned).toEqual([{ file: "taskkill", args: ["/PID", "1234", "/T", "/F"] }]);
     expect(kills).toEqual([]);
+  });
+
+  test("Windows taskkill /T /F is terminal, so callers do not schedule a late SIGKILL; POSIX SIGTERM still escalates", () => {
+    expect(
+      killProcessTreeResult(1234, "SIGTERM", {
+        platform: "win32",
+        spawnSync: () => ({ status: 0 }),
+        kill: () => true,
+      }),
+    ).toEqual({ delivered: true, terminal: true });
+    expect(
+      killProcessTreeResult(1234, "SIGTERM", {
+        platform: "win32",
+        spawnSync: () => ({ status: 1 }),
+        kill: () => true,
+      }),
+    ).toEqual({ delivered: true, terminal: true });
+    expect(killProcessTreeResult(4321, "SIGTERM", { platform: "linux", kill: () => true })).toEqual({
+      delivered: true,
+      terminal: false,
+    });
+    expect(killProcessTreeResult(4321, "SIGKILL", { platform: "linux", kill: () => true })).toEqual({
+      delivered: true,
+      terminal: true,
+    });
   });
 
   test("Windows falls back to the direct pid when taskkill fails, and probes alive positively", () => {

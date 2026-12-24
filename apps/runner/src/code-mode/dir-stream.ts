@@ -4,10 +4,12 @@
 // arm64/x64), when running under Bun we call libc `opendir`/`readdir`/`closedir` directly via a
 // dynamically loaded `bun:ffi` binding (invisible to `bun build --target=node` so the standalone
 // bundle remains 100% compatible with Node.js). On Node.js, we use `fs.opendir`/`fs.opendirSync`
-// with an explicit small `bufferSize` (32) so libuv reads incrementally. On Windows (Bun or Node),
-// `fs.promises.opendir`/`fs.opendirSync` is bounded per call with entry/name budgets and filters
-// symlinks and traversal names. On Bun, if the bounded libc backend is unavailable (unsupported ABI
-// or dlopen failure), we fail closed instead of falling back to Bun's eager `Dir`.
+// with an explicit small `bufferSize` (32) so libuv reads incrementally. On Windows, Node 22+ uses
+// `fs.promises.opendir` incrementally (bounded per call with entry/name budgets that preserve symlink
+// metadata so callers can reject them). Bun on Windows has no POSIX libc FFI and its `Dir` is eager,
+// so both sync and async enumeration fail closed with `BoundedDirUnavailableError`. On POSIX Bun, if
+// the bounded libc backend is unavailable (unsupported ABI or dlopen failure), we also fail closed
+// instead of falling back to Bun's eager `Dir`.
 
 import { type Dir, type Dirent, opendirSync } from "node:fs";
 import { opendir } from "node:fs/promises";
@@ -32,6 +34,7 @@ export interface BoundedDirHandle {
 }
 
 export type BoundedDirBackend = "bun-libc" | "node-opendir" | "win32-opendir" | "unavailable";
+export type BoundedDirRuntime = "bun" | "node";
 
 export interface Win32DirDeps {
   opendirSync?: typeof opendirSync;
@@ -41,6 +44,8 @@ export interface Win32DirDeps {
 export interface BoundedDirOptions {
   /** Injectable platform so the Windows path is testable on Linux. */
   platform?: NodeJS.Platform;
+  /** Injectable runtime so Node win32 can be tested under Bun and vice versa. */
+  runtime?: BoundedDirRuntime;
   /** Maximum raw entries read from the directory (defaults to WIN32_DIR_MAX_ENTRIES). */
   maxEntries?: number;
   /** Maximum total UTF-8 bytes of returned names (defaults to WIN32_DIR_MAX_NAME_BYTES). */
@@ -56,6 +61,15 @@ export class BoundedDirUnavailableError extends Error {
   ) {
     super(message);
     this.name = "BoundedDirUnavailableError";
+  }
+}
+
+export class BoundedDirTruncatedError extends Error {
+  readonly code = "ETRUNC" as const;
+
+  constructor(message = "Bounded directory enumeration exceeded its entry or name budget") {
+    super(message);
+    this.name = "BoundedDirTruncatedError";
   }
 }
 
@@ -360,7 +374,7 @@ class NodeBoundedDirHandle implements BoundedDirHandle {
   }
 }
 
-/** Budget shared by the Windows handle: bounded raw entries, returned-name bytes, no symlinks/traversal. */
+/** Budget shared by the Windows handle: bounded raw entries and returned-name bytes. */
 class Win32DirBudget {
   #seen = 0;
   #bytes = 0;
@@ -371,10 +385,12 @@ class Win32DirBudget {
     readonly maxNameBytes: number,
   ) {}
 
-  accept(ent: Pick<Dirent, "name" | "isSymbolicLink">): BoundedDirEntry | "skip" | "stop" {
+  accept(ent: Pick<Dirent, "name" | "isSymbolicLink">): BoundedDirEntry | "skip" {
     if (this.#seen >= this.maxEntries) {
       this.truncated = true;
-      return "stop";
+      throw new BoundedDirTruncatedError(
+        `Directory listing exceeded the maximum of ${this.maxEntries} entries`,
+      );
     }
     this.#seen++;
     const name = String(ent.name);
@@ -384,17 +400,19 @@ class Win32DirBudget {
       name === ".." ||
       name.includes("/") ||
       name.includes("\\") ||
-      name.includes("\0") ||
-      ent.isSymbolicLink()
+      name.includes("\0")
     )
       return "skip";
     const size = Buffer.byteLength(name, "utf8");
     if (this.#bytes + size > this.maxNameBytes) {
       this.truncated = true;
-      return "stop";
+      throw new BoundedDirTruncatedError(
+        `Directory listing exceeded the maximum of ${this.maxNameBytes} name bytes`,
+      );
     }
     this.#bytes += size;
-    return { name, isSymbolicLink: () => false };
+    const isSymbolicLink = ent.isSymbolicLink();
+    return { name, isSymbolicLink: () => isSymbolicLink };
   }
 }
 
@@ -420,12 +438,12 @@ class Win32BoundedDirHandle implements BoundedDirHandle {
   readSync(): BoundedDirEntry | null {
     const dir = this.#dir;
     if (!dir) this.#closed();
+    if (this.#budget.truncated) throw new BoundedDirTruncatedError();
     while (true) {
       const ent = dir.readSync();
       if (ent === null) return null;
       const verdict = this.#budget.accept(ent);
       if (verdict === "skip") continue;
-      if (verdict === "stop") return null;
       return verdict;
     }
   }
@@ -433,12 +451,12 @@ class Win32BoundedDirHandle implements BoundedDirHandle {
   async read(): Promise<BoundedDirEntry | null> {
     const dir = this.#dir;
     if (!dir) this.#closed();
+    if (this.#budget.truncated) throw new BoundedDirTruncatedError();
     while (true) {
       const ent = await dir.read();
       if (ent === null) return null;
       const verdict = this.#budget.accept(ent);
       if (verdict === "skip") continue;
-      if (verdict === "stop") return null;
       return verdict;
     }
   }
@@ -484,19 +502,35 @@ function win32Budget(opts: BoundedDirOptions): Win32DirBudget {
   );
 }
 
+function runtimeOf(opts: BoundedDirOptions): BoundedDirRuntime {
+  return opts.runtime ?? (isBunRuntime() ? "bun" : "node");
+}
+
+function bunOnWindowsUnavailable(): BoundedDirUnavailableError {
+  return new BoundedDirUnavailableError(
+    "Bounded directory enumeration is unavailable on Bun/win32: Bun reads directories eagerly and has no POSIX libc FFI. Run vanr-runner under Node.js 22+ on Windows, or inside WSL2 (Linux).",
+  );
+}
+
 /** Reports which incremental directory enumeration backend is active in the current runtime. */
-export function boundedDirBackend(platform: NodeJS.Platform = process.platform): BoundedDirBackend {
-  if (platform === "win32") return "win32-opendir";
-  if (isBunRuntime()) return loadBunPosixLibc() ? "bun-libc" : "unavailable";
+export function boundedDirBackend(
+  platform: NodeJS.Platform = process.platform,
+  runtime: BoundedDirRuntime = isBunRuntime() ? "bun" : "node",
+): BoundedDirBackend {
+  if (platform === "win32") return runtime === "bun" ? "unavailable" : "win32-opendir";
+  if (runtime === "bun") return loadBunPosixLibc() ? "bun-libc" : "unavailable";
   return "node-opendir";
 }
 
 /**
  * Opens a directory handle that reads entries incrementally without materializing the full directory.
- * Fails closed with `BoundedDirUnavailableError` (`EOPNOTSUPP`) on Bun if libc FFI is unavailable.
+ * Fails closed with `BoundedDirUnavailableError` (`EOPNOTSUPP`) when Bun's eager `Dir` or missing
+ * libc FFI would be used instead of a bounded incremental backend.
  */
 export function openBoundedDirSync(path: string, opts: BoundedDirOptions = {}): BoundedDirHandle {
-  if ((opts.platform ?? process.platform) === "win32") {
+  const platform = opts.platform ?? process.platform;
+  if (platform === "win32") {
+    if (runtimeOf(opts) === "bun") throw bunOnWindowsUnavailable();
     const dir = (opts.deps?.opendirSync ?? opendirSync)(path, {
       bufferSize: NODE_OPENDIR_BUFFER_SIZE,
     });
@@ -512,10 +546,13 @@ export function openBoundedDirSync(path: string, opts: BoundedDirOptions = {}): 
 
 /**
  * Async counterpart of `openBoundedDirSync` using incremental libc `readdir` on Bun (failing closed
- * if unavailable), `fs.promises.opendir` on Windows, or libuv `bufferSize: 32` on POSIX Node.
+ * if unavailable), `fs.promises.opendir` on Node 22+ Windows (failing closed on Bun/win32), or libuv
+ * `bufferSize: 32` on POSIX Node.
  */
 export async function openBoundedDir(path: string, opts: BoundedDirOptions = {}): Promise<BoundedDirHandle> {
-  if ((opts.platform ?? process.platform) === "win32") {
+  const platform = opts.platform ?? process.platform;
+  if (platform === "win32") {
+    if (runtimeOf(opts) === "bun") throw bunOnWindowsUnavailable();
     const dir = await (opts.deps?.opendir ?? opendir)(path, {
       bufferSize: NODE_OPENDIR_BUFFER_SIZE,
     });

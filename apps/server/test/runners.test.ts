@@ -591,6 +591,10 @@ describe("runners", () => {
     expect(ps1).toContain(`$BundleSha256 = '${sha as string}'`);
     expect(ps1).toContain("Invoke-WebRequest");
     expect(ps1).toContain("Register-ScheduledTask");
+    expect(ps1).toContain('$TaskName = "VanrRunner-$env:USERNAME"');
+    expect(ps1).toContain("New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME");
+    expect(ps1).toContain("New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)");
+    expect(ps1).toContain("run vanr-runner inside WSL2 (Linux)");
     expect(ps1).toContain("$Server = '");
     expect(ps1).toContain("'pair', '--server', $Server");
 

@@ -37,12 +37,9 @@ import { forceRemoveTree, openDirectorySafe, readBoundedFromFd } from "./code-mo
 import { which } from "./jobs";
 import { killProcessTree } from "./process-tree";
 import { maskBytes, maskSecrets } from "./secrets";
-import {
-  detectWindowsSandbox,
-  type WindowsSandboxDeps,
-  windowsValidatorSpawn,
-  winToWslPath,
-} from "./win-sandbox";
+
+const WINDOWS_SANDBOX_REASON =
+  "No native Windows sandbox yet; run vanr-runner inside WSL2 (Linux) for sandboxed commands, validation, and ACP harnesses";
 
 export const SNAPSHOT_MAX_FILES = 20_000;
 export const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
@@ -151,12 +148,7 @@ const launch = (vars: Record<string, string>, argv: string[]) => {
  * runner-chosen toolchain folders (outside `/usr`) mounted read-only in every run; never a per-request input.
  */
 export async function openValidator(
-  opts: {
-    bwrapPath?: string | null;
-    trustedToolDirs?: string[];
-    platform?: NodeJS.Platform;
-    win?: WindowsSandboxDeps;
-  } = {},
+  opts: { bwrapPath?: string | null; trustedToolDirs?: string[]; platform?: NodeJS.Platform } = {},
 ): Promise<Validator> {
   const engine = pickEngine(opts);
   const toolDirs = (opts.trustedToolDirs ?? []).map((d) => realExisting(d));
@@ -298,11 +290,7 @@ function cleanEnv(given: Record<string, string>, masks: [string, string][]): Rec
   return { LANG: "C.UTF-8", ...given };
 }
 
-function pickEngine(opts: {
-  bwrapPath?: string | null;
-  platform?: NodeJS.Platform;
-  win?: WindowsSandboxDeps;
-}): Engine {
+function pickEngine(opts: { bwrapPath?: string | null; platform?: NodeJS.Platform }): Engine {
   const unavailable = (reason: string): Engine => ({
     status: { state: "unavailable", engine: null, reason },
     command: () => {
@@ -310,38 +298,7 @@ function pickEngine(opts: {
     },
   });
   const platform = opts.platform ?? process.platform;
-  if (platform === "win32") {
-    const win = detectWindowsSandbox(opts.win);
-    if (!win.available) return unavailable(win.reason ?? "Windows sandbox unavailable");
-    return {
-      status: { state: "on", engine: "bubblewrap", reason: null },
-      command: (dirs, argv, env, toolDirs) => {
-        const wslTools = toolDirs.map(winToWslPath);
-        const vars: Record<string, string> = {
-          PATH: ["/usr/local/bin", "/usr/bin", "/bin", ...wslTools].join(":"),
-          HOME: "/scratch",
-          TMPDIR: "/tmp",
-          ...env,
-        };
-        const spawnable = windowsValidatorSpawn({
-          env: win,
-          snapshot: dirs.snapshot,
-          scratch: dirs.scratch,
-          seccomp: dirs.seccomp,
-          toolDirs,
-          innerArgs: launch(vars, argv),
-        });
-        return {
-          file: spawnable.file,
-          args: spawnable.args,
-          env: {
-            ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-            ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
-          },
-        };
-      },
-    };
-  }
+  if (platform === "win32") return unavailable(WINDOWS_SANDBOX_REASON);
   if (!existsSync(PERL)) return unavailable(`${PERL} is missing: it starts the check inside the sandbox`);
   if (platform === "linux") {
     const bwrap = opts.bwrapPath ?? process.env[BWRAP_ENV] ?? which("bwrap");

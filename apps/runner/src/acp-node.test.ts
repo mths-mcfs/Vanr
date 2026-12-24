@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { bundleRunner } from "./bundle";
 import { RUNNER_VERSION } from "./config";
 import { which } from "./jobs";
@@ -51,8 +52,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   writeFileSync(
     entry,
     `import { existsSync, readFileSync } from "node:fs";
-import { runAcpTurn } from ${JSON.stringify(new URL("./acp.ts", import.meta.url).pathname)};
-import { defaultPolicyContext } from ${JSON.stringify(new URL("./sandbox.ts", import.meta.url).pathname)};
+import { runAcpTurn } from ${JSON.stringify(fileURLToPath(new URL("./acp.ts", import.meta.url)))};
+import { defaultPolicyContext } from ${JSON.stringify(fileURLToPath(new URL("./sandbox.ts", import.meta.url)))};
 const [work, fake, marker] = process.argv.slice(2);
 let released = 0;
 const sandbox = {

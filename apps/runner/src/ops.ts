@@ -47,7 +47,7 @@ import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import type { LedgerRun } from "./op-ledger";
-import { killProcessTree } from "./process-tree";
+import { killProcessTreeResult, type ProcessTreeKillResult } from "./process-tree";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -57,7 +57,6 @@ import {
   type Wrapped,
 } from "./sandbox";
 import { maskBytesPrefix, maskSecrets, type SecretStore, StreamMasker } from "./secrets";
-import { rawShellSpawn, wrappedShellSpawn } from "./shell-spawn";
 import { StagingWorkspace } from "./staging";
 import type { ValidateAssertion, Validator } from "./validate-run";
 
@@ -331,16 +330,29 @@ export async function execOp(
       const flusher = setInterval(flush, STREAM_EVERY_MS);
       let pid: number | undefined;
       let killOne: (signal: NodeJS.Signals) => void = () => {};
-      const kill = (signal: NodeJS.Signals) => {
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const kill = (signal: NodeJS.Signals): ProcessTreeKillResult => {
         try {
-          if (!pid || !killProcessTree(pid, signal)) killOne(signal);
+          if (!pid) return { delivered: false, terminal: false };
+          const result = killProcessTreeResult(pid, signal);
+          if (!result.delivered) {
+            killOne(signal);
+            return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+          }
+          return result;
         } catch {
           // already exited
+          return { delivered: false, terminal: false };
         }
       };
       const stop = () => {
-        kill("SIGTERM");
-        setTimeout(() => kill("SIGKILL"), args.killGraceMs ?? 3000).unref();
+        const result = kill("SIGTERM");
+        if (result.terminal || process.platform === "win32" || killTimer) return;
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          kill("SIGKILL");
+        }, args.killGraceMs ?? 3000);
+        killTimer.unref();
       };
       const timer = setTimeout(() => {
         timedOut = true;
@@ -361,6 +373,10 @@ export async function execOp(
       const close = (code: number | null) => {
         inputOpen = false;
         clearTimeout(timer);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
         flush();
@@ -514,7 +530,15 @@ export async function execOp(
         });
         return;
       }
-      const plan = wrapped ? wrappedShellSpawn(wrapped.command) : rawShellSpawn(args.command);
+      const plan = wrapped
+        ? { file: "/bin/sh", args: ["-c", wrapped.command], detached: true }
+        : process.platform === "win32"
+          ? {
+              file: process.env.ComSpec || "cmd.exe",
+              args: ["/d", "/s", "/c", args.command],
+              detached: false,
+            }
+          : { file: "/bin/sh", args: ["-c", args.command], detached: true };
       const child = spawn(plan.file, plan.args, {
         cwd,
         env,
