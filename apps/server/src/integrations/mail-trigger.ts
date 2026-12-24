@@ -194,46 +194,18 @@ export async function pollComposio(
       .returning({ id: routines.id });
     return updated.length > 0;
   };
-  if (!existing) {
-    // Baseline existing messages without firing; do not advance history/delta if any metadata failed.
-    let cursor: ComposioCursor | null = null;
-    for (const item of batchResult.items) {
-      cursor = advanceComposioCursor(
-        cursor,
-        account.id,
-        trigger.folder,
-        { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
-        {
-          historyId: batchResult.failedIds.length || batchResult.truncated ? null : batchResult.historyId,
-          deltaLink: batchResult.failedIds.length || batchResult.truncated ? null : batchResult.deltaLink,
-        },
-      );
-    }
-    if (!cursor) {
-      cursor = {
-        accountId: account.id,
-        folder: trigger.folder,
-        uidValidity: null,
-        lastUid: 0,
-        watermarkMs: 0,
-        seenAtWatermark: [],
-        historyId: batchResult.failedIds.length || batchResult.truncated ? null : batchResult.historyId,
-        deltaLink: batchResult.failedIds.length || batchResult.truncated ? null : batchResult.deltaLink,
-      };
-    }
-    await saveCursor(cursor);
-    return 0;
-  }
   const hasFailures = batchResult.failedIds.length > 0;
+  const holdContinuation = {
+    historyId: existing?.historyId ?? null,
+    historyStartId: existing?.historyStartId ?? null,
+    historyPageToken: existing?.historyPageToken ?? null,
+    historyTargetId: existing?.historyTargetId ?? null,
+    deltaLink: existing?.deltaLink ?? null,
+    deltaNextLink: existing?.deltaNextLink ?? null,
+    deltaSnapshotWatermarkMs: existing?.deltaSnapshotWatermarkMs ?? null,
+  };
   const continuationMeta = hasFailures
-    ? {
-        historyId: existing?.historyId ?? null,
-        historyStartId: existing?.historyStartId ?? null,
-        historyPageToken: existing?.historyPageToken ?? null,
-        historyTargetId: existing?.historyTargetId ?? null,
-        deltaLink: existing?.deltaLink ?? null,
-        deltaNextLink: existing?.deltaNextLink ?? null,
-      }
+    ? holdContinuation
     : {
         historyId: batchResult.historyId ?? existing?.historyId ?? null,
         historyStartId: batchResult.historyStartId,
@@ -241,10 +213,41 @@ export async function pollComposio(
         historyTargetId: batchResult.historyTargetId,
         deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
         deltaNextLink: batchResult.deltaNextLink,
+        deltaSnapshotWatermarkMs: batchResult.deltaSnapshotWatermarkMs,
       };
+  const canSavePagination =
+    !hasFailures &&
+    batchResult.overflowIds.length === 0 &&
+    (batchResult.historyPageToken !== null || batchResult.deltaNextLink !== null);
+  const partialContinuation = canSavePagination
+    ? {
+        historyId: existing?.historyId ?? null,
+        historyStartId: batchResult.historyPageToken
+          ? batchResult.historyStartId
+          : (existing?.historyStartId ?? null),
+        historyPageToken: batchResult.historyPageToken ?? existing?.historyPageToken ?? null,
+        historyTargetId: batchResult.historyPageToken
+          ? batchResult.historyTargetId
+          : (existing?.historyTargetId ?? null),
+        deltaLink: existing?.deltaLink ?? null,
+        deltaNextLink: batchResult.deltaNextLink ?? existing?.deltaNextLink ?? null,
+        deltaSnapshotWatermarkMs: batchResult.deltaNextLink
+          ? batchResult.deltaSnapshotWatermarkMs
+          : (existing?.deltaSnapshotWatermarkMs ?? null),
+      }
+    : holdContinuation;
   if (!existing) {
-    // Baseline existing messages without firing; do not advance cursor/history/delta if any metadata failed.
-    if (hasFailures) return 0;
+    // Baseline seen messages without firing; keep failed baseline IDs ignored so later arrivals are ingested.
+    const baselineMeta = {
+      historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
+      deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
+      historyStartId: null,
+      historyPageToken: null,
+      historyTargetId: null,
+      deltaNextLink: null,
+      deltaSnapshotWatermarkMs: null,
+      ...(hasFailures ? { ignoredIds: batchResult.failedIds } : {}),
+    };
     let cursor: ComposioCursor | null = null;
     for (const item of batchResult.items) {
       cursor = advanceComposioCursor(
@@ -252,29 +255,20 @@ export async function pollComposio(
         account.id,
         trigger.folder,
         { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
-        {
-          historyId: batchResult.truncated ? null : batchResult.historyId,
-          deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
-          historyStartId: null,
-          historyPageToken: null,
-          historyTargetId: null,
-          deltaNextLink: null,
-        },
+        baselineMeta,
       );
     }
-    if (!cursor) {
-      cursor = {
+    await saveCursor(
+      cursor ?? {
         accountId: account.id,
         folder: trigger.folder,
         uidValidity: null,
         lastUid: 0,
         watermarkMs: 0,
         seenAtWatermark: [],
-        historyId: batchResult.truncated ? null : batchResult.historyId,
-        deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
-      };
-    }
-    await saveCursor(cursor);
+        ...baselineMeta,
+      },
+    );
     return 0;
   }
   const batch = batchResult.items.slice(0, MAX_PER_POLL);
@@ -286,18 +280,11 @@ export async function pollComposio(
     if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
   }
   const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
-  const holdContinuation = {
-    historyId: existing.historyId ?? null,
-    historyStartId: existing.historyStartId ?? null,
-    historyPageToken: existing.historyPageToken ?? null,
-    historyTargetId: existing.historyTargetId ?? null,
-    deltaLink: existing.deltaLink ?? null,
-    deltaNextLink: existing.deltaNextLink ?? null,
-  };
+  const canAdvanceContinuation = () => pendingFailures.size === 0 && pendingCarry.size === 0;
   if (batch.length === 0) {
     await saveCursor(
       cursorWithMeta(existing, account.id, trigger.folder, {
-        ...continuationMeta,
+        ...(canAdvanceContinuation() ? continuationMeta : partialContinuation),
         pendingIds: nextPendingList(),
       }),
     );
@@ -371,10 +358,15 @@ export async function pollComposio(
     pendingCarry.delete(step.id);
     pendingFailures.delete(step.id);
     const remainingFailures = pendingFailures.size > 0 || fetchFailed;
+    const canAdvance = !remainingFailures && pendingCarry.size === 0 && isFinalStep;
     return advanceComposioCursor(cursor, account.id, trigger.folder, step, {
       holdWatermark: remainingFailures,
       pendingIds: nextPendingList(),
-      ...(remainingFailures || !isFinalStep ? holdContinuation : continuationMeta),
+      ...(remainingFailures || !isFinalStep
+        ? holdContinuation
+        : canAdvance
+          ? continuationMeta
+          : partialContinuation),
     });
   };
   if (firstFire === -1) {

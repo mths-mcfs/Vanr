@@ -13,6 +13,7 @@ import {
   composioAuth,
   GMAIL,
   GRAPH,
+  GRAPH_METADATA_SELECT,
   MAX_POLL_ITEMS,
   MAX_POLL_PAGES,
   normalizeFolderKey,
@@ -543,12 +544,17 @@ async function graphWellKnownIdMap(
   signal?: AbortSignal,
 ): Promise<Map<string, string>> {
   const byId = new Map<string, string>();
-  const entries = await Promise.all(
-    Object.keys(GRAPH_WELL_KNOWN).map(async (wk) => {
-      const folder = await fetchGraphWellKnown(deps, account, wk, signal);
-      return folder ? ([folder.id, wk] as const) : null;
-    }),
-  );
+  // Fail closed if `deleteditems` cannot be resolved so localized Trash is never treated as a regular folder.
+  const [deletedId, ...entries] = await Promise.all([
+    requireDeletedItemsId(deps, account, signal),
+    ...Object.keys(GRAPH_WELL_KNOWN)
+      .filter((wk) => wk !== "deleteditems")
+      .map(async (wk) => {
+        const folder = await fetchGraphWellKnown(deps, account, wk, signal);
+        return folder ? ([folder.id, wk] as const) : null;
+      }),
+  ]);
+  byId.set(deletedId, "deleteditems");
   for (const entry of entries) {
     if (entry) byId.set(entry[0], entry[1]);
   }
@@ -691,4 +697,48 @@ export async function resolveFolderTarget(
   return auth.provider === "gmail"
     ? resolveGmailFolder(deps, account, name)
     : resolveGraphFolder(deps, account, name);
+}
+
+export async function readGmailMetadata(
+  deps: AppDeps,
+  account: MailAccountRow,
+  id: string,
+  expectedLabelId: string | null,
+  signal?: AbortSignal,
+): Promise<ComposioSummary> {
+  const safeId = assertValidOpaqueId(id, "message");
+  const params = new URLSearchParams({ format: "metadata" });
+  for (const h of ["From", "To", "Cc", "Subject", "Date", "Message-ID"]) {
+    params.append("metadataHeaders", h);
+  }
+  const data = await callProxy(deps, account, gmailMessage, {
+    method: "GET",
+    endpoint: `${GMAIL}/messages/${encodeURIComponent(safeId)}?${params.toString()}`,
+    signal,
+  });
+  if (data.id !== safeId) throw new HttpError(502, "mail.unreachable", "Gmail returned a different message");
+  if (expectedLabelId && !data.labelIds?.includes(expectedLabelId)) {
+    throw new HttpError(404, "mail.not_in_folder", "Message is not in the requested folder");
+  }
+  return gmailSummaryOf(data);
+}
+
+export async function readGraphMetadata(
+  deps: AppDeps,
+  account: MailAccountRow,
+  id: string,
+  expectedFolderId: string,
+  signal?: AbortSignal,
+): Promise<ComposioSummary> {
+  const safeId = assertValidOpaqueId(id, "message");
+  const data = await callProxy(deps, account, graphMessage, {
+    method: "GET",
+    endpoint: `${GRAPH}/messages/${encodeURIComponent(safeId)}?$select=${encodeURIComponent(GRAPH_METADATA_SELECT)}`,
+    signal,
+  });
+  if (data.id !== safeId) throw new HttpError(502, "mail.unreachable", "Graph returned a different message");
+  if (data.parentFolderId !== expectedFolderId) {
+    throw new HttpError(404, "mail.not_in_folder", "Message is not in the requested folder");
+  }
+  return graphSummaryOf(data);
 }

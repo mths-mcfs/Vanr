@@ -1552,28 +1552,59 @@ async function pollOneComposio(
         ),
       );
   const hasFailures = batchResult.failedIds.length > 0;
-  const continuationMeta = {
-    ...(hasFailures
-      ? {
-          historyId: existing?.historyId ?? null,
-          historyStartId: existing?.historyStartId ?? null,
-          historyPageToken: existing?.historyPageToken ?? null,
-          historyTargetId: existing?.historyTargetId ?? null,
-          deltaLink: existing?.deltaLink ?? null,
-          deltaNextLink: existing?.deltaNextLink ?? null,
-        }
-      : {
-          historyId: batchResult.historyId ?? existing?.historyId ?? null,
-          historyStartId: batchResult.historyStartId,
-          historyPageToken: batchResult.historyPageToken,
-          historyTargetId: batchResult.historyTargetId,
-          deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
-          deltaNextLink: batchResult.deltaNextLink,
-        }),
+  const holdContinuation = {
+    historyId: existing?.historyId ?? null,
+    historyStartId: existing?.historyStartId ?? null,
+    historyPageToken: existing?.historyPageToken ?? null,
+    historyTargetId: existing?.historyTargetId ?? null,
+    deltaLink: existing?.deltaLink ?? null,
+    deltaNextLink: existing?.deltaNextLink ?? null,
+    deltaSnapshotWatermarkMs: existing?.deltaSnapshotWatermarkMs ?? null,
   };
+  const continuationMeta = hasFailures
+    ? holdContinuation
+    : {
+        historyId: batchResult.historyId ?? existing?.historyId ?? null,
+        historyStartId: batchResult.historyStartId,
+        historyPageToken: batchResult.historyPageToken,
+        historyTargetId: batchResult.historyTargetId,
+        deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
+        deltaNextLink: batchResult.deltaNextLink,
+        deltaSnapshotWatermarkMs: batchResult.deltaSnapshotWatermarkMs,
+      };
+  const canSavePagination =
+    !hasFailures &&
+    batchResult.overflowIds.length === 0 &&
+    (batchResult.historyPageToken !== null || batchResult.deltaNextLink !== null);
+  const partialContinuation = canSavePagination
+    ? {
+        historyId: existing?.historyId ?? null,
+        historyStartId: batchResult.historyPageToken
+          ? batchResult.historyStartId
+          : (existing?.historyStartId ?? null),
+        historyPageToken: batchResult.historyPageToken ?? existing?.historyPageToken ?? null,
+        historyTargetId: batchResult.historyPageToken
+          ? batchResult.historyTargetId
+          : (existing?.historyTargetId ?? null),
+        deltaLink: existing?.deltaLink ?? null,
+        deltaNextLink: batchResult.deltaNextLink ?? existing?.deltaNextLink ?? null,
+        deltaSnapshotWatermarkMs: batchResult.deltaNextLink
+          ? batchResult.deltaSnapshotWatermarkMs
+          : (existing?.deltaSnapshotWatermarkMs ?? null),
+      }
+    : holdContinuation;
   if (!existing) {
-    // Baseline existing messages without firing; do not record continuation/history/delta if metadata failed.
-    if (hasFailures) return 0;
+    // Baseline seen messages without firing; keep failed baseline IDs ignored so later arrivals are ingested.
+    const baselineMeta = {
+      historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
+      deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
+      deltaNextLink: null,
+      deltaSnapshotWatermarkMs: null,
+      historyStartId: null,
+      historyPageToken: null,
+      historyTargetId: null,
+      ...(hasFailures ? { ignoredIds: batchResult.failedIds } : {}),
+    };
     let cursor: ComposioCursor | null = null;
     for (const item of batchResult.items) {
       cursor = advanceComposioCursor(
@@ -1581,14 +1612,7 @@ async function pollOneComposio(
         account.id,
         "INBOX",
         { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
-        {
-          historyId: batchResult.truncated ? null : batchResult.historyId,
-          deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
-          deltaNextLink: null,
-          historyStartId: null,
-          historyPageToken: null,
-          historyTargetId: null,
-        },
+        baselineMeta,
       );
     }
     await save(
@@ -1599,8 +1623,7 @@ async function pollOneComposio(
         lastUid: 0,
         watermarkMs: 0,
         seenAtWatermark: [],
-        historyId: batchResult.truncated ? null : batchResult.historyId,
-        deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
+        ...baselineMeta,
       },
     );
     return 0;
@@ -1614,20 +1637,12 @@ async function pollOneComposio(
     if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
   }
   const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
-  const holdContinuation = {
-    historyId: existing.historyId ?? null,
-    historyStartId: existing.historyStartId ?? null,
-    historyPageToken: existing.historyPageToken ?? null,
-    historyTargetId: existing.historyTargetId ?? null,
-    deltaLink: existing.deltaLink ?? null,
-    deltaNextLink: existing.deltaNextLink ?? null,
-  };
+  const canAdvanceContinuation = () => pendingFailures.size === 0 && pendingCarry.size === 0;
   if (fresh.length === 0) {
-    const metaPending = nextPendingList();
     await save(
       cursorWithMeta(existing, account.id, "INBOX", {
-        ...continuationMeta,
-        pendingIds: metaPending,
+        ...(canAdvanceContinuation() ? continuationMeta : partialContinuation),
+        pendingIds: nextPendingList(),
       }),
     );
     return 0;
@@ -1677,7 +1692,11 @@ async function pollOneComposio(
       {
         holdWatermark: remainingFailures,
         pendingIds: nextPendingList(),
-        ...(remainingFailures || !isLast ? holdContinuation : continuationMeta),
+        ...(remainingFailures || !isLast
+          ? holdContinuation
+          : canAdvanceContinuation()
+            ? continuationMeta
+            : partialContinuation),
       },
     );
     await save(cursor);

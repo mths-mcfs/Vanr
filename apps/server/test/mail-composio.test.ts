@@ -29,7 +29,7 @@ import {
 import { buildMail, parseMail } from "../src/integrations/mime";
 import { runSectorMail, sectorMailbox } from "../src/integrations/sector-mail";
 import { MailSendUncertainError } from "../src/integrations/smtp";
-import { fireRoutine, startRoutineRun } from "../src/routines";
+import { fireRoutine, startRoutineRun, toRun } from "../src/routines";
 import type { RunningServer } from "../src/server";
 import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "./desk-kit";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
@@ -1451,6 +1451,764 @@ describe("Composio mail runtime", () => {
         .from(schema.routineExecutions)
         .where(eq(schema.routineExecutions.routineId, routineId));
       expect(executions).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  // Module-test double projects agentMailboxes as non-Principal without altering S8 or agents_principal_chk.
+  // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
+  const wrapMailboxes = (db: any): any =>
+    new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return (fn: (tx: unknown) => Promise<unknown>) =>
+            target.transaction((tx: unknown) => fn(wrapMailboxes(tx)));
+        }
+        if (prop !== "select") return Reflect.get(target, prop, target);
+        // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle select builder
+        return (fields: any) => {
+          const query = target.select(fields);
+          return {
+            // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle from builder
+            from(table: any) {
+              const q = query.from(table);
+              if (table !== schema.agentMailboxes) return q;
+              return {
+                // biome-ignore lint/suspicious/noExplicitAny: wraps innerJoin builder
+                innerJoin: (...j: any[]) => ({
+                  // biome-ignore lint/suspicious/noExplicitAny: wraps where execution
+                  where: async (...w: any[]) =>
+                    (await q.innerJoin(...j).where(...w)).map((r: Record<string, unknown>) => ({
+                      ...r,
+                      isPrimary: false,
+                    })),
+                }),
+              };
+            },
+          };
+        };
+      },
+    });
+
+  const graphMsgObj = (id: string, to: string, receivedDateTime: string, subject: string) => ({
+    id,
+    conversationId: `conv_${id}`,
+    parentFolderId: "f-inbox",
+    subject,
+    from: { emailAddress: { name: "Joao", address: "joao@client.test" } },
+    toRecipients: [{ emailAddress: { address: to } }],
+    receivedDateTime,
+    sentDateTime: receivedDateTime,
+    isRead: false,
+    internetMessageId: `<${id}@client.test>`,
+    internetMessageHeaders: [
+      {
+        name: "Authentication-Results",
+        value: "mx.outlook.com; dmarc=pass header.from=client.test; dkim=pass header.d=client.test",
+      },
+    ],
+    body: { contentType: "Text", content: `Body ${id}` },
+    bodyPreview: `Body ${id}`,
+  });
+
+  test(
+    "R3 B1: drains deferred Graph pendingIds across Desk poller and mail-trigger before consolidating deltaLink",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 10, mailPollMs: 60_000 });
+      const t = await team();
+      const address = `graph11-${++n}@outlook.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address, "outlook");
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "Graph11",
+        mailConnectionId: account.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const d0 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d0";
+      const d1 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d1";
+      const eleven = Array.from({ length: 11 }, (_, i) =>
+        graphMsgObj(`g${i + 1}`, address, new Date(baseMs + (i + 1) * 1000).toISOString(), `Ticket ${i + 1}`),
+      );
+      let deltaActive = false;
+      let deskDeltaEmitted = false;
+      let triggerDeltaEmitted = false;
+      const graphFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/mailFolders/inbox")) {
+            return Response.json({ status: 200, data: { id: "f-inbox", displayName: "Inbox" } });
+          }
+          if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+            return Response.json({ status: 200, data: { id: "f-trash", displayName: "Deleted Items" } });
+          }
+          if (url.pathname.includes("/messages/delta")) {
+            if (!deltaActive)
+              return Response.json({ status: 200, data: { value: [], "@odata.deltaLink": d0 } });
+            const emitted =
+              url.searchParams.get("$deltatoken") === d0.split("=")[1]
+                ? deskDeltaEmitted
+                : triggerDeltaEmitted;
+            if (!emitted) {
+              if (url.searchParams.get("$deltatoken") === d0.split("=")[1]) deskDeltaEmitted = true;
+              else triggerDeltaEmitted = true;
+              return Response.json({ status: 200, data: { value: eleven, "@odata.deltaLink": d1 } });
+            }
+            return Response.json({ status: 200, data: { value: [], "@odata.deltaLink": d1 } });
+          }
+          const msgId = url.pathname.split("/").at(-1) ?? "";
+          const hit = eleven.find((m) => m.id === msgId);
+          if (hit) return Response.json({ status: 200, data: hit });
+          return new Response(`unexpected ${callBody.endpoint}`, { status: 404 });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const gDeps = { ...server.deps, fetchExternal: graphFetch } as AppDeps;
+
+      // Baseline empty folder -> records deltaLink d0.
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(0);
+      deltaActive = true;
+
+      // Poll 1: processes 10 messages, keeps 11th in pendingIds, holds deltaLink at d0.
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(10);
+      const [bAfter1] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      const c1 = bAfter1?.mailCursorJson as { pendingIds?: string[]; deltaLink?: string | null };
+      expect(c1?.pendingIds).toEqual(["g11"]);
+      expect(c1?.deltaLink).toBe(d0);
+
+      // Poll 2: drains g11 first, ingests the 11th message, consolidates deltaLink to d1 with 0 pending.
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
+      const [bAfter2] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      const c2 = bAfter2?.mailCursorJson as { pendingIds?: string[]; deltaLink?: string | null };
+      expect(c2?.pendingIds ?? []).toEqual([]);
+      expect(c2?.deltaLink).toBe(d1);
+      const inbound = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      expect(new Set(inbound.map((m) => m.externalMessageId)).size).toBe(11);
+
+      // Same 11-message Graph scenario through mail-trigger.ts (MAX_PER_POLL = 5 -> 3 polls: 5 + 5 + 1).
+      const d0Rt = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d0rt";
+      await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"] },
+      });
+      const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
+      const routineId = newId("rtn");
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId: t.workspaceId,
+        name: "Graph 11 watch",
+        prompt: "Check",
+        agentId: t.agent.id,
+        target: { kind: "channel", channelId: t.general },
+        trigger,
+        extraTriggers: [],
+        active: true,
+        cursor: {
+          accountId: account.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          deltaLink: d0Rt,
+        } as typeof schema.routines.$inferInsert.cursor,
+        policy: {},
+        version: 1,
+        createdBy: t.admin.user.id,
+      });
+      const policy = {
+        folders: ["INBOX"],
+        senderAllowlist: [],
+        lookbackDays: null,
+        recipientAllowlist: [],
+        sendsPerDay: 5,
+        autoSend: false,
+        senderAddress: null,
+      };
+      const rtDeps = {
+        ...server.deps,
+        fetchExternal: graphFetch,
+        db: wrapMailboxes(server.deps.db),
+      } as AppDeps;
+      const readRoutine = async () => {
+        const [r] = await server.deps.db
+          .select()
+          .from(schema.routines)
+          .where(eq(schema.routines.id, routineId));
+        if (!r) throw new Error("routine missing");
+        return r;
+      };
+      expect(await pollComposio(rtDeps, await readRoutine(), t.agent.id, account, trigger, policy)).toBe(5);
+      await settle(server);
+      const rc1 = (await readRoutine()).cursor as { pendingIds?: string[]; deltaLink?: string | null };
+      expect(rc1?.pendingIds).toHaveLength(6);
+      expect(rc1?.deltaLink).toBe(d0Rt);
+
+      expect(await pollComposio(rtDeps, await readRoutine(), t.agent.id, account, trigger, policy)).toBe(5);
+      await settle(server);
+      const rc2 = (await readRoutine()).cursor as { pendingIds?: string[]; deltaLink?: string | null };
+      expect(rc2?.pendingIds).toEqual(["g11"]);
+      expect(rc2?.deltaLink).toBe(d0Rt);
+
+      expect(await pollComposio(rtDeps, await readRoutine(), t.agent.id, account, trigger, policy)).toBe(1);
+      await settle(server);
+      const rc3 = (await readRoutine()).cursor as { pendingIds?: string[]; deltaLink?: string | null };
+      expect(rc3?.pendingIds ?? []).toEqual([]);
+      expect(rc3?.deltaLink).toBe(d1);
+      const execs = await server.deps.db
+        .select()
+        .from(schema.routineExecutions)
+        .where(eq(schema.routineExecutions.routineId, routineId));
+      expect(new Set(execs.map((e) => e.dedupeKey)).size).toBe(11);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 B2: Gmail history pagination stops before MAX_PENDING_IDS so 600 messages across 6 pages lose 0",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 10, mailPollMs: 60_000 });
+      const t = await team();
+      const address = `gmail600-${++n}@gmail.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address);
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "Gmail600",
+        mailConnectionId: account.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const all = Array.from({ length: 600 }, (_, i) => {
+        const id = `h_${String(i + 1).padStart(3, "0")}`;
+        const ts = baseMs + (i + 1) * 1000;
+        const raw = buildMail({
+          from: "Joao <joao@client.test>",
+          to: [address],
+          subject: `Burst ${id}`,
+          text: `Msg ${id}`,
+          date: new Date(ts),
+          messageId: `<${id}@client.test>`,
+        });
+        return {
+          id,
+          ts,
+          raw: [
+            "Authentication-Results: mx.google.com; dmarc=pass header.from=client.test; dkim=pass header.d=client.test",
+            raw,
+          ].join("\r\n"),
+        };
+      });
+      const byId = new Map(all.map((m) => [m.id, m]));
+      const burstFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/labels")) {
+            return Response.json({
+              status: 200,
+              data: { labels: [{ id: "INBOX", name: "INBOX", type: "system" }] },
+            });
+          }
+          if (url.pathname.endsWith("/history")) {
+            const page = Number(url.searchParams.get("pageToken") ?? "0");
+            const slice = all.slice(page * 100, (page + 1) * 100);
+            const nextPageToken = (page + 1) * 100 < all.length ? String(page + 1) : undefined;
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "900",
+                history: slice.map((m) => ({
+                  messagesAdded: [{ message: { id: m.id, threadId: `th_${m.id}`, labelIds: ["INBOX"] } }],
+                })),
+                ...(nextPageToken ? { nextPageToken } : {}),
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const msg = byId.get(id);
+          if (!msg) return new Response("missing", { status: 404 });
+          return Response.json({
+            status: 200,
+            data: {
+              id: msg.id,
+              threadId: `th_${msg.id}`,
+              labelIds: ["INBOX"],
+              historyId: "900",
+              internalDate: String(msg.ts),
+              raw: Buffer.from(msg.raw).toString("base64url"),
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      await server.deps.db
+        .update(schema.externalBridges)
+        .set({
+          mailCursorJson: {
+            accountId: account.id,
+            folder: "INBOX",
+            uidValidity: null,
+            lastUid: baseMs,
+            watermarkMs: baseMs,
+            seenAtWatermark: [],
+            historyId: "100",
+          },
+        })
+        .where(eq(schema.externalBridges.id, bridgeId));
+
+      const bDeps = { ...server.deps, fetchExternal: burstFetch } as AppDeps;
+      // First two polls at Codex's exact maxPerPoll=10: poll 1 leaves 490 pending + pageToken=5; poll 2 must pause before fetching page 5 (490 + 100 > 500).
+      let total = await pollDeskEmailBridges(bDeps, { force: true });
+      const [brP1] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      const cP1 = brP1?.mailCursorJson as {
+        pendingIds?: string[];
+        historyId?: string | null;
+        historyPageToken?: string | null;
+      };
+      expect(total).toBe(10);
+      expect(cP1?.pendingIds).toHaveLength(490);
+      expect(cP1?.historyId).toBe("100");
+      expect(cP1?.historyPageToken).toBe("5");
+
+      total += await pollDeskEmailBridges(bDeps, { force: true });
+      const [brP2] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      const cP2 = brP2?.mailCursorJson as {
+        pendingIds?: string[];
+        historyId?: string | null;
+        historyPageToken?: string | null;
+      };
+      expect(total).toBe(20);
+      expect(cP2?.pendingIds).toHaveLength(480);
+      expect(cP2?.historyId).toBe("100");
+      expect(cP2?.historyPageToken).toBe("5");
+
+      // Finish draining the remaining 580 messages in batches of 100 without losing a single one.
+      configureDeskLimitsForTest({ mailMaxPerPoll: 100, mailPollMs: 60_000 });
+      for (let poll = 0; poll < 10; poll++) {
+        total += await pollDeskEmailBridges(bDeps, { force: true });
+        const [br] = await server.deps.db
+          .select()
+          .from(schema.externalBridges)
+          .where(eq(schema.externalBridges.id, bridgeId));
+        const cur = br?.mailCursorJson as {
+          pendingIds?: string[];
+          historyId?: string | null;
+          historyPageToken?: string | null;
+        };
+        expect((cur?.pendingIds ?? []).length).toBeLessThanOrEqual(500);
+        if (total === 600 && (cur?.pendingIds ?? []).length === 0) {
+          expect(cur?.historyId).toBe("900");
+          expect(cur?.historyPageToken ?? null).toBeNull();
+          break;
+        }
+      }
+      expect(total).toBe(600);
+      const stored = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      expect(new Set(stored.map((m) => m.externalMessageId)).size).toBe(600);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 B3: email-originated retries carry full binding and skip fail-closed when routine or agent changes",
+    async () => {
+      const t = await team();
+      const otherAgent = await seedAgent(server, t.workspaceId, t.admin, `alt${++n}`, [t.general]);
+      const otherChannelId = await seedChannel(server, t.workspaceId, {
+        name: `redir${++n}`,
+        members: [t.admin],
+      });
+      const address = `b8retry-${++n}@gmail.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address);
+      await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"] },
+      });
+      const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
+      const routineId = newId("rtn");
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId: t.workspaceId,
+        name: "B8 retry watch",
+        prompt: "Handle",
+        agentId: t.agent.id,
+        target: { kind: "channel", channelId: t.general },
+        trigger,
+        extraTriggers: [],
+        active: true,
+        policy: { retries: 2 },
+        version: 1,
+        createdBy: t.admin.user.id,
+      });
+      const rtDeps = { ...server.deps, db: wrapMailboxes(server.deps.db) } as AppDeps;
+
+      // 1) Target/channel edit before retry claim -> skipped/changed, never delivered to new channel.
+      const first = await fireRoutine(rtDeps, routineId, {
+        trigger: "email",
+        key: `email:${account.id}:INBOX:-:m_retry_1`,
+        context: { untrusted: "email", text: "sensitive-email-body" },
+      });
+      expect(first.run).not.toBeNull();
+      if (!first.run) throw new Error("email run missing");
+      expect(typeof first.run.summaryVars?.emailBinding).toBe("string");
+      expect(toRun(first.run).summaryVars).not.toHaveProperty("emailBinding");
+
+      const retry1Id = newId("rrun");
+      await server.deps.db.insert(schema.routineExecutions).values({
+        id: retry1Id,
+        routineId,
+        at: new Date(),
+        status: "queued",
+        trigger: "retry",
+        dedupeKey: `retry:${first.run.id}:2`,
+        retryOf: first.run.id,
+        attempt: 2,
+        payload: first.run.payload,
+        summaryVars: { emailBinding: String(first.run.summaryVars?.emailBinding) },
+        channelId: t.general,
+        version: first.run.version,
+      });
+      await server.deps.db
+        .update(schema.routines)
+        .set({ version: 2, target: { kind: "channel", channelId: otherChannelId } })
+        .where(eq(schema.routines.id, routineId));
+      const [retry1] = await server.deps.db
+        .select()
+        .from(schema.routineExecutions)
+        .where(eq(schema.routineExecutions.id, retry1Id));
+      if (!retry1) throw new Error("retry1 missing");
+      const res1 = await startRoutineRun(rtDeps, retry1);
+      expect(res1).toMatchObject({ status: "skipped", reason: "changed" });
+      const msgsInOther = await server.deps.db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.channelId, otherChannelId));
+      expect(msgsInOther).toHaveLength(0);
+
+      // 2) Agent edit without touching target channel -> skipped/changed.
+      const retry2Id = newId("rrun");
+      await server.deps.db.insert(schema.routineExecutions).values({
+        id: retry2Id,
+        routineId,
+        at: new Date(),
+        status: "queued",
+        trigger: "retry",
+        dedupeKey: `retry:${first.run.id}:3`,
+        retryOf: first.run.id,
+        attempt: 3,
+        payload: first.run.payload,
+        summaryVars: null,
+        channelId: t.general,
+        version: null,
+      });
+      await server.deps.db
+        .update(schema.routines)
+        .set({ version: 1, target: { kind: "channel", channelId: t.general }, agentId: otherAgent.id })
+        .where(eq(schema.routines.id, routineId));
+      const [retry2] = await server.deps.db
+        .select()
+        .from(schema.routineExecutions)
+        .where(eq(schema.routineExecutions.id, retry2Id));
+      if (!retry2) throw new Error("retry2 missing");
+      const res2 = await startRoutineRun(rtDeps, retry2);
+      expect(res2).toMatchObject({ status: "skipped", reason: "changed" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 SF4/SF6/SF7: Graph multi-page snapshot watermark, listFolders deleteditems 404 fail-closed, Gmail Trash->Trash no-op",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const outlook = await accountOf(t.workspaceId, t.admin.user.id, `sf-${++n}@outlook.com`, "outlook");
+      const d0 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d0";
+      const p2 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$skiptoken=p2";
+      const d1 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d1";
+      const sf4Fetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/mailFolders/inbox")) {
+            return Response.json({ status: 200, data: { id: "f-inbox", displayName: "Inbox" } });
+          }
+          if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+            return Response.json({ status: 200, data: { id: "f-trash", displayName: "Deleted Items" } });
+          }
+          if (url.searchParams.get("$skiptoken") === "p2") {
+            return Response.json({
+              status: 200,
+              data: {
+                value: [
+                  graphMsgObj("g_older", outlook.address, new Date(baseMs + 500).toISOString(), "Older"),
+                ],
+                "@odata.deltaLink": d1,
+              },
+            });
+          }
+          return Response.json({
+            status: 200,
+            data: {
+              value: [
+                graphMsgObj("g_newer", outlook.address, new Date(baseMs + 1000).toISOString(), "Newer"),
+              ],
+              "@odata.nextLink": p2,
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const sf4Deps = { ...server.deps, fetchExternal: sf4Fetch } as AppDeps;
+      const full = await pollComposioFolder(sf4Deps, outlook, "INBOX", {
+        accountId: outlook.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: [],
+        deltaLink: d0,
+      });
+      expect(full.items.map((m) => m.id)).toEqual(["g_older", "g_newer"]);
+      // Split across two polls: page 1 advances local watermarkMs to +1000 while pinning deltaSnapshotWatermarkMs.
+      const step1 = await pollComposioFolder(
+        sf4Deps,
+        outlook,
+        "INBOX",
+        {
+          accountId: outlook.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          deltaLink: d0,
+        },
+        { maxItems: 1 },
+      );
+      expect(step1.items.map((m) => m.id)).toEqual(["g_newer"]);
+      expect(step1.deltaSnapshotWatermarkMs).toBe(baseMs);
+      const step2 = await pollComposioFolder(sf4Deps, outlook, "INBOX", {
+        accountId: outlook.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs + 1000,
+        watermarkMs: baseMs + 1000,
+        seenAtWatermark: ["g_newer"],
+        deltaNextLink: step1.deltaNextLink,
+        deltaSnapshotWatermarkMs: step1.deltaSnapshotWatermarkMs,
+      });
+      expect(step2.items.map((m) => m.id)).toEqual(["g_older"]);
+      expect(step2.deltaSnapshotWatermarkMs).toBeNull();
+
+      // SF6: listFolders fails closed when Graph deleteditems returns 404.
+      const missingDeletedFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/mailFolders")) {
+            return Response.json({
+              status: 200,
+              data: { value: [{ id: "f-trash-pt", displayName: "Itens Excluídos" }] },
+            });
+          }
+          if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+            return Response.json({ status: 404, data: {} });
+          }
+          return Response.json({ status: 404, data: {} });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      await expect(
+        listFolders({ ...server.deps, fetchExternal: missingDeletedFetch } as AppDeps, outlook),
+      ).rejects.toThrow(/deleteditems/i);
+
+      // SF7: Gmail Trash -> Trash move is a no-op with 0 mutation calls.
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, `tr-${++n}@gmail.com`, "gmail");
+      const mutations: string[] = [];
+      const trashFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string; endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (callBody.method === "POST") {
+            mutations.push(url.pathname);
+            return Response.json({ status: 200, data: { id: "m_tr" } });
+          }
+          if (url.pathname.endsWith("/messages/m_tr")) {
+            return Response.json({
+              status: 200,
+              data: {
+                id: "m_tr",
+                threadId: "th_tr",
+                labelIds: ["TRASH"],
+                raw: Buffer.from(
+                  rawFrom({
+                    from: "a@b.test",
+                    to: gmailAcct.address,
+                    subject: "T",
+                    text: "x",
+                    messageId: "<t@b.test>",
+                  }),
+                ).toString("base64url"),
+              },
+            });
+          }
+          return new Response("unexpected", { status: 404 });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      await moveMessage(
+        { ...server.deps, fetchExternal: trashFetch } as AppDeps,
+        gmailAcct,
+        "m_tr",
+        "TRASH",
+        {
+          folder: "Trash",
+        },
+      );
+      expect(mutations).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3 SF5: partial metadata failure on initial baseline anchors cursor so later arrivals are ingested",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 10, mailPollMs: 60_000 });
+      const t = await team();
+      const address = `basefail-${++n}@gmail.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address);
+      const tOld = Date.parse("2026-11-14T10:00:00Z");
+      const tFail = Date.parse("2026-11-14T10:01:00Z");
+      const tNew = Date.parse("2026-11-14T10:05:00Z");
+      const mkMsg = (id: string, ts: number, subject: string): FakeMessage => ({
+        id,
+        threadId: `th_${id}`,
+        labelIds: ["INBOX"],
+        internalDate: String(ts),
+        raw: buildMail({
+          from: "Joao <joao@client.test>",
+          to: [address],
+          subject,
+          text: subject,
+          date: new Date(ts),
+          messageId: `<${id}@client.test>`,
+        }),
+      });
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "BaseFail",
+        mailConnectionId: account.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      gmail.messages = [mkMsg("m_ex_1", tOld, "Old 1"), mkMsg("m_ex_2", tFail, "Old 2")];
+      gmail.failMetadataIds.add("m_ex_2");
+      expect(await pollDeskEmailBridges(server.deps, { force: true })).toBe(0);
+      const [br1] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      expect(br1?.mailCursorJson).toMatchObject({ watermarkMs: tOld, ignoredIds: ["m_ex_2"] });
+
+      gmail.failMetadataIds.clear();
+      gmail.messages.push(mkMsg("m_new", tNew, "Arrived after baseline"));
+      expect(await pollDeskEmailBridges(server.deps, { force: true })).toBe(1);
+      const deskMsgs = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      expect(deskMsgs.map((m) => m.externalMessageId)).toEqual([`email:${account.id}:-:m_new`]);
+
+      // Same scenario in mail-trigger.ts: baseline partial failure does not swallow m_new.
+      await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"] },
+      });
+      const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
+      const routineId = newId("rtn");
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId: t.workspaceId,
+        name: "Baseline fail watch",
+        prompt: "Check",
+        agentId: t.agent.id,
+        target: { kind: "channel", channelId: t.general },
+        trigger,
+        extraTriggers: [],
+        active: true,
+        cursor: null,
+        policy: {},
+        version: 1,
+        createdBy: t.admin.user.id,
+      });
+      const policy = {
+        folders: ["INBOX"],
+        senderAllowlist: [],
+        lookbackDays: null,
+        recipientAllowlist: [],
+        sendsPerDay: 5,
+        autoSend: false,
+        senderAddress: null,
+      };
+      const rtDeps = { ...server.deps, db: wrapMailboxes(server.deps.db) } as AppDeps;
+      const readR = async () => {
+        const [r] = await server.deps.db
+          .select()
+          .from(schema.routines)
+          .where(eq(schema.routines.id, routineId));
+        if (!r) throw new Error("routine missing");
+        return r;
+      };
+      gmail.messages = [mkMsg("m_ex_1", tOld, "Old 1"), mkMsg("m_ex_2", tFail, "Old 2")];
+      gmail.failMetadataIds.add("m_ex_2");
+      expect(await pollComposio(rtDeps, await readR(), t.agent.id, account, trigger, policy)).toBe(0);
+      expect((await readR()).cursor).toMatchObject({ watermarkMs: tOld, ignoredIds: ["m_ex_2"] });
+
+      gmail.failMetadataIds.clear();
+      gmail.messages.push(mkMsg("m_new", tNew, "Arrived after baseline"));
+      expect(await pollComposio(rtDeps, await readR(), t.agent.id, account, trigger, policy)).toBe(1);
+      await settle(server);
+      const execs = await server.deps.db
+        .select()
+        .from(schema.routineExecutions)
+        .where(eq(schema.routineExecutions.routineId, routineId));
+      expect(execs.map((e) => e.dedupeKey)).toEqual([`email:${account.id}:INBOX:-:m_new`]);
     },
     SERVER_TEST_MS,
   );

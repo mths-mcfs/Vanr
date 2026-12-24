@@ -77,6 +77,7 @@ import {
   trackDurableWorkflow,
 } from "./durable";
 import { forbidden, HttpError, notFound } from "./http";
+import { mailboxesOf } from "./integrations/mail";
 import { addressOrDomain } from "./integrations/mail-rules";
 import { log } from "./logger";
 import { ensureThread, postMessage } from "./messages";
@@ -947,6 +948,49 @@ export const carriesContext = (trigger: RoutineTrigger) =>
 export const contextChars = (triggers: RoutineTrigger[]) =>
   triggers.some(carriesContext) ? ROUTINE_CONTEXT_CHARS + CONTEXT_SEPARATOR.length : 0;
 
+const emailBindingSchema = z.object({
+  version: z.number().int(),
+  agentId: z.string().min(1),
+  sectorId: z.string().nullable(),
+  accountId: z.string().min(1),
+  folder: z.string().min(1),
+  target: z.string().min(1),
+});
+type EmailBinding = z.infer<typeof emailBindingSchema>;
+
+function parseEmailKeyBinding(key: string | null | undefined): { accountId: string; folder: string } | null {
+  if (!key?.startsWith("email:")) return null;
+  const parts = key.split(":");
+  const accountId = parts[1];
+  if (!accountId || !parts[2]) return null;
+  try {
+    const folder = decodeURIComponent(parts[2]);
+    return folder ? { accountId, folder } : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildEmailBinding(routine: RoutineRow, key: string | null | undefined): string {
+  let bound = parseEmailKeyBinding(key);
+  if (!bound && !key?.startsWith("email:")) {
+    const emailTriggers = triggersOf(routine).filter((t) => t.kind === "email");
+    const only = emailTriggers[0];
+    if (emailTriggers.length === 1 && only) {
+      bound = { accountId: only.accountId, folder: only.folder };
+    }
+  }
+  if (!bound || !routine.agentId) return "";
+  return JSON.stringify({
+    version: routine.version,
+    agentId: routine.agentId,
+    sectorId: routine.sectorId,
+    accountId: bound.accountId,
+    folder: bound.folder,
+    target: canonicalJson(storedTargetOf(routine)),
+  } satisfies EmailBinding);
+}
+
 /** Routine binding snapshot checked atomically inside the fire transaction to prevent TOCTOU redirection. */
 export interface FireSnapshot {
   version: number;
@@ -1020,7 +1064,8 @@ async function registerFireChecked(
       if (!routine) return { aborted: true as const };
       if (fire.verifyInTx && !(await fire.verifyInTx(tx, routine))) return { aborted: true as const };
       const channelId = await fireChannel(tx, routine, fire, { inTx: true });
-      const run = await insertFire(tx, deps.now(), routineId, fire, channelId, routine.version);
+      const emailBinding = fire.trigger === "email" ? buildEmailBinding(routine, fire.key) : undefined;
+      const run = await insertFire(tx, deps.now(), routineId, fire, channelId, routine.version, emailBinding);
       if (run) return { aborted: false as const, run, duplicate: false as const };
       const [existing] = await tx
         .select()
@@ -1040,7 +1085,8 @@ async function registerFireChecked(
   }
   const [routine] = await db.select().from(routines).where(eq(routines.id, routineId));
   const channelId = routine ? await fireChannel(db, routine, fire) : null;
-  const run = await insertFire(db, deps.now(), routineId, fire, channelId);
+  const emailBinding = routine && fire.trigger === "email" ? buildEmailBinding(routine, fire.key) : undefined;
+  const run = await insertFire(db, deps.now(), routineId, fire, channelId, routine?.version, emailBinding);
   if (run) return { run, duplicate: false };
   const [existing] = await db
     .select()
@@ -1115,10 +1161,13 @@ async function insertFire(
   fire: Fire,
   channelId: string | null,
   version?: number | null,
+  emailBinding?: string,
 ): Promise<ExecutionRow | null> {
   const payload = fire.context
     ? { ...fire.context, text: fire.context.text.slice(0, ROUTINE_CONTEXT_CHARS) }
     : null;
+  const summaryVars =
+    emailBinding !== undefined ? { ...(fire.params ?? {}), emailBinding } : (fire.params ?? null);
   const [run] = await db
     .insert(routineExecutions)
     .values({
@@ -1130,7 +1179,7 @@ async function insertFire(
       scheduledFor: fire.scheduledFor ?? null,
       dedupeKey: fire.key ?? null,
       payload,
-      summaryVars: fire.params ?? null,
+      summaryVars,
       replayOf: fire.replayOf ?? null,
       channelId,
       version: version ?? null,
@@ -1575,31 +1624,99 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
     const vars = mine.trigger === "test" ? mine.summaryVars : null;
     const definition = typeof vars?.content === "string" ? withContent(fresh, vars.content) : fresh;
     const version = typeof vars?.version === "number" ? vars.version : fresh.version;
-    // Reject an email fire whose routine version, agent, email trigger binding, or target channel changed before claim.
-    if (mine.trigger === "email") {
-      let bindingChanged = !fresh.agentId || (mine.version !== null && fresh.version !== mine.version);
-      if (!bindingChanged && mine.dedupeKey?.startsWith("email:")) {
-        const parts = mine.dedupeKey.split(":");
-        const accountId = parts[1];
-        let folder: string | null = null;
+    // Reject an email fire (or any retry originating from one) if its bound routine/agent/mailbox changed.
+    const retryRoot =
+      mine.trigger === "retry" && mine.retryOf
+        ? (
+            await tx
+              .select({
+                trigger: routineExecutions.trigger,
+                summaryVars: routineExecutions.summaryVars,
+                version: routineExecutions.version,
+              })
+              .from(routineExecutions)
+              .where(eq(routineExecutions.id, mine.retryOf))
+          )[0]
+        : null;
+    const isEmailOriginated =
+      mine.trigger === "email" ||
+      (mine.trigger === "retry" &&
+        (retryRoot?.trigger === "email" ||
+          typeof mine.summaryVars?.emailBinding === "string" ||
+          typeof retryRoot?.summaryVars?.emailBinding === "string"));
+    if (isEmailOriginated) {
+      const rawBinding =
+        typeof mine.summaryVars?.emailBinding === "string"
+          ? mine.summaryVars.emailBinding
+          : typeof retryRoot?.summaryVars?.emailBinding === "string"
+            ? retryRoot.summaryVars.emailBinding
+            : null;
+      let bindingChanged = false;
+      let bound: EmailBinding | null = null;
+      if (rawBinding) {
         try {
-          folder = parts[2] ? decodeURIComponent(parts[2]) : null;
+          const parsed = emailBindingSchema.safeParse(JSON.parse(rawBinding));
+          if (parsed.success) bound = parsed.data;
+          else bindingChanged = true;
         } catch {
           bindingChanged = true;
         }
+      } else {
+        bindingChanged = true;
+      }
+      if (bound && !bindingChanged) {
+        const expectedVersion = mine.version ?? retryRoot?.version ?? bound.version;
+        const agentId = fresh.agentId;
         if (
-          !accountId ||
-          !folder ||
+          !agentId ||
+          fresh.version !== bound.version ||
+          fresh.version !== expectedVersion ||
+          agentId !== bound.agentId ||
+          fresh.sectorId !== bound.sectorId ||
+          canonicalJson(storedTargetOf(fresh)) !== bound.target ||
           !triggersOf(fresh).some(
-            (t) => t.kind === "email" && t.accountId === accountId && t.folder === folder,
+            (t) => t.kind === "email" && t.accountId === bound.accountId && t.folder === bound.folder,
           )
         ) {
           bindingChanged = true;
         }
-      }
-      if (!bindingChanged && mine.channelId !== null) {
-        const target = storedTargetOf(fresh);
-        if (target.kind === "channel" && target.channelId !== mine.channelId) bindingChanged = true;
+        if (!bindingChanged && mine.channelId !== null) {
+          const target = storedTargetOf(fresh);
+          if (target.kind === "channel" && target.channelId !== mine.channelId) bindingChanged = true;
+        }
+        if (!bindingChanged && agentId) {
+          const [agent] = await tx
+            .select({ archivedAt: agents.archivedAt })
+            .from(agents)
+            .where(eq(agents.id, agentId));
+          if (!agent || agent.archivedAt) bindingChanged = true;
+        }
+        if (!bindingChanged) {
+          const [account] = await tx
+            .select()
+            .from(mailConnections)
+            .where(
+              and(
+                eq(mailConnections.id, bound.accountId),
+                eq(mailConnections.workspaceId, fresh.workspaceId),
+              ),
+            );
+          if (account?.status !== "active" || (account.via !== "imap" && account.via !== "composio")) {
+            bindingChanged = true;
+          }
+        }
+        if (!bindingChanged && agentId) {
+          const box = (await mailboxesOf(tx as unknown as Db, agentId)).find(
+            (b) => b.accountId === bound.accountId,
+          );
+          if (
+            !box ||
+            box.level === "none" ||
+            (box.policy.folders.length > 0 && !box.policy.folders.includes(bound.folder))
+          ) {
+            bindingChanged = true;
+          }
+        }
       }
       if (bindingChanged) {
         const skipped = await finishRun(
@@ -1876,6 +1993,10 @@ async function afterRun(
   if (run.status === "failed" && RETRYABLE.has(run.reason ?? "") && run.attempt <= policy.retries) {
     const root = run.retryOf ?? run.id;
     const attempt = run.attempt + 1;
+    const retryVars =
+      typeof run.summaryVars?.emailBinding === "string"
+        ? { emailBinding: run.summaryVars.emailBinding }
+        : null;
     await db
       .insert(routineExecutions)
       .values({
@@ -1889,7 +2010,9 @@ async function afterRun(
         attempt,
         retryOf: root,
         payload: run.payload,
+        summaryVars: retryVars,
         channelId: run.channelId,
+        version: run.version,
       })
       .onConflictDoNothing();
     await updateRun(deps, run.id, { retried: true });
@@ -4126,6 +4249,6 @@ function testerOf(row: RoutineRow, vars: Record<string, string | number> | null 
 
 /** A run's summary variables without what the fire kept for itself (the tested content and version, who tested). */
 function publicVars(vars: Record<string, string | number>): Record<string, string | number> {
-  const { content: _content, version: _version, by: _by, ...rest } = vars;
+  const { content: _content, version: _version, by: _by, emailBinding: _emailBinding, ...rest } = vars;
   return rest;
 }

@@ -17,6 +17,7 @@ export const MAX_PROXY_BYTES = 4 * 1024 * 1024;
 export const MAX_LIMIT = 100;
 export const MAX_POLL_PAGES = 10;
 export const MAX_POLL_ITEMS = 500;
+export const PAGE_SIZE = 100;
 export const MAX_SEEN_AT_WATERMARK = 500;
 export const MAX_PENDING_IDS = 500;
 
@@ -33,7 +34,9 @@ export interface ComposioCursor {
   historyTargetId?: string | null;
   deltaLink?: string | null;
   deltaNextLink?: string | null;
+  deltaSnapshotWatermarkMs?: number | null;
   pendingIds?: string[];
+  ignoredIds?: string[];
 }
 
 export interface ComposioPollBatch {
@@ -58,6 +61,38 @@ export interface ComposioPollBatch {
   historyTargetId: string | null;
   deltaLink: string | null;
   deltaNextLink: string | null;
+  deltaSnapshotWatermarkMs: number | null;
+}
+
+const optIdList = (v: unknown) =>
+  Array.isArray(v)
+    ? [...new Set(v.filter((id): id is string => typeof id === "string" && id.length > 0))].slice(
+        0,
+        MAX_PENDING_IDS,
+      )
+    : [];
+
+export const optNonNegNum = (v: unknown) =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+
+export const isNewerHistoryId = (candidate: string, current: string | null) =>
+  /^\d+$/.test(candidate) && (!current || !/^\d+$/.test(current) || BigInt(candidate) > BigInt(current));
+
+export function isNewAfterCursor(
+  summary: { id: string; date: string | null; timestampMs?: number },
+  cursor: ComposioCursor | null,
+  pendingSet?: ReadonlySet<string>,
+  ignoredSet?: ReadonlySet<string>,
+): boolean {
+  if (!cursor) return true;
+  if (ignoredSet?.has(summary.id)) return false;
+  // Explicitly retried pending IDs bypass watermark filtering so an older recovered message is never dropped.
+  if (pendingSet?.has(summary.id)) return true;
+  const parsed = summary.date ? Date.parse(summary.date) : Number.NaN;
+  const ts = summary.timestampMs ?? (Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
+  if (ts > cursor.watermarkMs) return true;
+  if (ts < cursor.watermarkMs) return false;
+  return !cursor.seenAtWatermark.includes(summary.id);
 }
 
 export function parseComposioCursor(
@@ -67,12 +102,7 @@ export function parseComposioCursor(
 ): ComposioCursor | null {
   if (!raw || typeof raw !== "object" || raw.uidValidity !== null) return null;
   if ((raw.accountId ?? accountId) !== accountId || (raw.folder ?? folder) !== folder) return null;
-  const watermarkMs =
-    typeof raw.watermarkMs === "number" && Number.isFinite(raw.watermarkMs) && raw.watermarkMs >= 0
-      ? raw.watermarkMs
-      : typeof raw.lastUid === "number" && Number.isFinite(raw.lastUid) && raw.lastUid >= 0
-        ? raw.lastUid
-        : 0;
+  const watermarkMs = optNonNegNum(raw.watermarkMs) ?? optNonNegNum(raw.lastUid) ?? 0;
   const seenSource = Array.isArray(raw.seenAtWatermark)
     ? raw.seenAtWatermark
     : Array.isArray(raw.seen)
@@ -81,11 +111,9 @@ export function parseComposioCursor(
   const seenAtWatermark = seenSource
     .filter((id): id is string => typeof id === "string" && id.length > 0)
     .slice(-MAX_SEEN_AT_WATERMARK);
-  const pendingIds = Array.isArray(raw.pendingIds)
-    ? [
-        ...new Set(raw.pendingIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
-      ].slice(0, MAX_PENDING_IDS)
-    : [];
+  const pendingIds = optIdList(raw.pendingIds);
+  const ignoredIds = optIdList(raw.ignoredIds);
+  const deltaSnapshotWatermarkMs = optNonNegNum(raw.deltaSnapshotWatermarkMs);
   const optStr = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
   return {
     accountId,
@@ -100,7 +128,9 @@ export function parseComposioCursor(
     historyTargetId: optStr(raw.historyTargetId),
     deltaLink: optStr(raw.deltaLink),
     deltaNextLink: optStr(raw.deltaNextLink),
+    ...(deltaSnapshotWatermarkMs !== null ? { deltaSnapshotWatermarkMs } : {}),
     ...(pendingIds.length ? { pendingIds } : {}),
+    ...(ignoredIds.length ? { ignoredIds } : {}),
   };
 }
 
@@ -111,7 +141,9 @@ export interface ComposioCursorMeta {
   historyTargetId?: string | null;
   deltaLink?: string | null;
   deltaNextLink?: string | null;
+  deltaSnapshotWatermarkMs?: number | null;
   pendingIds?: string[];
+  ignoredIds?: string[];
   holdWatermark?: boolean;
 }
 
@@ -133,9 +165,13 @@ export function advanceComposioCursor(
   const pick = <K extends keyof ComposioCursorMeta>(key: K, fallback: string | null | undefined) =>
     meta && Object.hasOwn(meta, key) ? (meta[key] as string | null) : (fallback ?? null);
   const pendingIds =
-    meta && Object.hasOwn(meta, "pendingIds")
-      ? [...new Set((meta.pendingIds ?? []).filter((id) => id.length > 0))].slice(0, MAX_PENDING_IDS)
-      : (prev?.pendingIds ?? []);
+    meta && Object.hasOwn(meta, "pendingIds") ? optIdList(meta.pendingIds) : (prev?.pendingIds ?? []);
+  const ignoredIds =
+    meta && Object.hasOwn(meta, "ignoredIds") ? optIdList(meta.ignoredIds) : (prev?.ignoredIds ?? []);
+  const deltaSnapshotWatermarkMs =
+    meta && Object.hasOwn(meta, "deltaSnapshotWatermarkMs")
+      ? optNonNegNum(meta.deltaSnapshotWatermarkMs)
+      : optNonNegNum(prev?.deltaSnapshotWatermarkMs);
   return {
     accountId,
     folder,
@@ -149,7 +185,9 @@ export function advanceComposioCursor(
     historyTargetId: pick("historyTargetId", prev?.historyTargetId),
     deltaLink: pick("deltaLink", prev?.deltaLink),
     deltaNextLink: pick("deltaNextLink", prev?.deltaNextLink),
+    ...(deltaSnapshotWatermarkMs !== null ? { deltaSnapshotWatermarkMs } : {}),
     ...(pendingIds.length ? { pendingIds } : {}),
+    ...(ignoredIds.length ? { ignoredIds } : {}),
   };
 }
 
