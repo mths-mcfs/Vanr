@@ -1,7 +1,7 @@
 // Strongly typed desktop runtime contracts with an Electrobun 2.0.8 adapter (fed statically by
 // `electrobun-entry.ts` in packaged builds, or dynamically for loader tests) and a headless
 // in-memory runtime mirroring Electrobun's synchronous `before-quit` veto semantics for CI/tests.
-import type { WindowBounds } from "./config.ts";
+import { parseWindowBounds, type WindowBounds } from "./config.ts";
 import type { ShortcutBackend } from "./hotkeys.ts";
 import type { NotificationBackend, NotificationPayload } from "./notifications.ts";
 import { isAllowedExternalUrl } from "./shell-bridge.ts";
@@ -44,6 +44,8 @@ export interface DesktopWindow {
   setNavigationRules(rules: readonly string[]): void;
   executeJavaScript(script: string): Promise<void>;
   sendRpcMessage(name: string, payload?: unknown): void;
+  getBounds?(): WindowBounds | null;
+  onBoundsChanged?(handler: (bounds: WindowBounds) => void): () => void;
   onClose(handler: () => void): () => void;
   onNavigate(handler: (url: string) => void): () => void;
   onNewWindow(handler: (url: string) => void): () => void;
@@ -111,6 +113,8 @@ export interface DesktopRuntime {
   getSessionCookies?(url: string): readonly DesktopCookie[];
   /** Registers a synchronous `before-quit` handler; set `event.response = { allow: false }` to veto. */
   onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void;
+  /** Subscribes to OS deep-link events (e.g. `vanr://...`). */
+  onOpenUrl?(handler: (url: string) => void): () => void;
   /** Requests application quit (returns `false` if vetoed by a `before-quit` handler). */
   quit(): boolean;
 }
@@ -155,6 +159,8 @@ interface RawElectrobunWindow {
   minimize?(): void;
   close?(): void;
   setTitle?(title: string): void;
+  getFrame?(): { x?: number; y?: number; width: number; height: number };
+  getBounds?(): { x?: number; y?: number; width: number; height: number };
   on?(event: string, listener: (ev?: unknown) => void): void;
   off?(event: string, listener: (ev?: unknown) => void): void;
 }
@@ -249,6 +255,28 @@ function extractNavigationUrl(event: unknown): string | null {
   return null;
 }
 
+function extractWindowBounds(event: unknown, fallback: WindowBounds): WindowBounds | null {
+  let obj: Record<string, unknown> | null = null;
+  if (event && typeof event === "object") {
+    const raw = event as Record<string, unknown>;
+    const nested =
+      raw.data && typeof raw.data === "object"
+        ? (raw.data as Record<string, unknown>)
+        : raw.frame && typeof raw.frame === "object"
+          ? (raw.frame as Record<string, unknown>)
+          : raw;
+    obj =
+      nested.frame && typeof nested.frame === "object" ? (nested.frame as Record<string, unknown>) : nested;
+  }
+  if (!obj) return null;
+  return parseWindowBounds({
+    x: typeof obj.x === "number" ? obj.x : fallback.x,
+    y: typeof obj.y === "number" ? obj.y : fallback.y,
+    width: typeof obj.width === "number" ? obj.width : fallback.width,
+    height: typeof obj.height === "number" ? obj.height : fallback.height,
+  });
+}
+
 function extractTrayAction(event: unknown): string | null {
   if (typeof event === "string") return event;
   if (!event || typeof event !== "object") return null;
@@ -338,6 +366,8 @@ export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): Des
       const closeHandlers = new Set<() => void>();
       const navigateHandlers = new Set<(url: string) => void>();
       const newWindowHandlers = new Set<(url: string) => void>();
+      const boundsHandlers = new Set<(bounds: WindowBounds) => void>();
+      let lastBounds: WindowBounds = { ...options.frame };
 
       const rpc =
         !sandbox && options.rpcHandlers && typeof BrowserViewStatic?.defineRPC === "function"
@@ -384,9 +414,23 @@ export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): Des
         events?.on?.(newWindowEventName, onNewWindowEvent);
       }
 
+      const onBoundsEvent = (ev?: unknown) => {
+        if (closed) return;
+        const fromNative = rawWin.getFrame?.() ?? rawWin.getBounds?.();
+        const next =
+          (fromNative ? parseWindowBounds(fromNative) : null) ?? extractWindowBounds(ev, lastBounds);
+        if (!next) return;
+        lastBounds = next;
+        for (const handler of boundsHandlers) handler(next);
+      };
+      rawWin.on?.("resize", onBoundsEvent);
+      rawWin.on?.("move", onBoundsEvent);
+
       const onCloseEvent = () => {
         if (closed) return;
         closed = true;
+        rawWin.off?.("resize", onBoundsEvent);
+        rawWin.off?.("move", onBoundsEvent);
         if (newWindowEventName) {
           events?.off?.(newWindowEventName, onNewWindowEvent);
         }
@@ -450,6 +494,21 @@ export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): Des
           if (typeof sender === "function") {
             sender(payload);
           }
+        },
+        getBounds(): WindowBounds | null {
+          const fromNative = rawWin.getFrame?.() ?? rawWin.getBounds?.();
+          const parsed = fromNative ? parseWindowBounds(fromNative) : null;
+          if (parsed) {
+            lastBounds = parsed;
+            return parsed;
+          }
+          return parseWindowBounds(lastBounds);
+        },
+        onBoundsChanged(handler: (bounds: WindowBounds) => void): () => void {
+          boundsHandlers.add(handler);
+          return () => {
+            boundsHandlers.delete(handler);
+          };
         },
         onClose(handler: () => void): () => void {
           closeHandlers.add(handler);
@@ -568,6 +627,17 @@ export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): Des
       };
     },
 
+    onOpenUrl(handler: (url: string) => void): () => void {
+      const listener = (ev: unknown) => {
+        const url = extractNavigationUrl(ev);
+        if (url) handler(url);
+      };
+      events?.on?.("open-url", listener);
+      return () => {
+        events?.off?.("open-url", listener);
+      };
+    },
+
     quit(): boolean {
       if (typeof Utils?.quit === "function") {
         return Boolean(Utils.quit(0));
@@ -617,18 +687,21 @@ export interface HeadlessDesktopWindow extends DesktopWindow {
   visible: boolean;
   focused: boolean;
   closed: boolean;
+  bounds: WindowBounds;
   readonly executedScripts: string[];
   readonly loadedUrls: string[];
   readonly sentRpcMessages: { name: string; payload: unknown }[];
   invokeRpcRequest<T = unknown>(method: string, params?: unknown): Promise<T>;
   simulateNavigate(url: string): void;
   simulateNewWindow(url: string): void;
+  simulateBoundsChange(bounds: WindowBounds): void;
   simulateClose(): void;
 }
 
 export interface HeadlessDesktopTray extends DesktopTray {
   title: string;
   tooltip: string;
+  image: string | null;
   menu: TrayMenuItem[];
   setMenuCalls: number;
   destroyed: boolean;
@@ -651,6 +724,8 @@ export interface HeadlessDesktopRuntime extends DesktopRuntime {
   quitVetoCount: number;
   rejectShortcutRegistration: boolean;
   triggerShortcut(accelerator: string): boolean;
+  /** Mirrors Electrobun's OS `open-url` deep-link dispatch. */
+  simulateOpenUrl(url: string): void;
   /** Mirrors Electrobun's synchronous `before-quit` dispatch; returns `false` if vetoed. */
   triggerBeforeQuit(): boolean;
 }
@@ -662,6 +737,7 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
   const notificationsShown: NotificationPayload[] = [];
   const openedExternalUrls: string[] = [];
   const beforeQuitHandlers = new Set<(event: BeforeQuitEvent) => void>();
+  const openUrlHandlers = new Set<(url: string) => void>();
 
   const dispatchBeforeQuit = (): boolean => {
     const event: BeforeQuitEvent = {};
@@ -694,6 +770,7 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       const closeHandlers = new Set<() => void>();
       const navigateHandlers = new Set<(url: string) => void>();
       const newWindowHandlers = new Set<(url: string) => void>();
+      const boundsHandlers = new Set<(bounds: WindowBounds) => void>();
 
       const win: HeadlessDesktopWindow = {
         options,
@@ -707,6 +784,7 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
         visible: true,
         focused: true,
         closed: false,
+        bounds: { ...options.frame },
         executedScripts: [],
         loadedUrls: [options.url],
         sentRpcMessages: [],
@@ -749,6 +827,15 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
         sendRpcMessage(name: string, payload?: unknown): void {
           win.sentRpcMessages.push({ name, payload });
         },
+        getBounds(): WindowBounds {
+          return { ...win.bounds };
+        },
+        onBoundsChanged(handler: (bounds: WindowBounds) => void): () => void {
+          boundsHandlers.add(handler);
+          return () => {
+            boundsHandlers.delete(handler);
+          };
+        },
         async invokeRpcRequest<T = unknown>(method: string, params?: unknown): Promise<T> {
           if (win.sandbox) {
             throw new Error("RPC is disabled on sandboxed windows");
@@ -784,6 +871,10 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
         simulateNewWindow(url: string): void {
           for (const handler of newWindowHandlers) handler(url);
         },
+        simulateBoundsChange(bounds: WindowBounds): void {
+          win.bounds = { ...bounds };
+          for (const handler of boundsHandlers) handler({ ...bounds });
+        },
         simulateClose(): void {
           win.close();
         },
@@ -800,6 +891,7 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       const tray: HeadlessDesktopTray = {
         title: options.title,
         tooltip: options.tooltip ?? "",
+        image: options.image ?? null,
         menu: [],
         setMenuCalls: 0,
         destroyed: false,
@@ -877,6 +969,13 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       };
     },
 
+    onOpenUrl(handler: (url: string) => void): () => void {
+      openUrlHandlers.add(handler);
+      return () => {
+        openUrlHandlers.delete(handler);
+      };
+    },
+
     quit(): boolean {
       runtime.quitAttempts++;
       if (!dispatchBeforeQuit()) return false;
@@ -889,6 +988,10 @@ export function createHeadlessDesktopRuntime(): HeadlessDesktopRuntime {
       if (!handler) return false;
       handler();
       return true;
+    },
+
+    simulateOpenUrl(url: string): void {
+      for (const handler of openUrlHandlers) handler(url);
     },
 
     triggerBeforeQuit(): boolean {

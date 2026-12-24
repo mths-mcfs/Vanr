@@ -63,6 +63,8 @@ export interface DesktopConfig {
   readonly autoStartRunner: boolean;
   /** Runner self-update preference; defaults off with no paid desktop auto-updater backend (D5-5). */
   readonly runnerAutoUpdate: boolean;
+  /** Opt-in OS login autostart; defaults off until explicitly enabled by the user. */
+  readonly launchAtLogin: boolean;
   readonly windowBounds: WindowBounds;
   readonly trayPollIntervalMs: number;
 }
@@ -251,6 +253,26 @@ const windowBoundsSchema = z
   })
   .strict();
 
+/** Validates and rounds finite native window bounds against the canonical config schema. */
+export function parseWindowBounds(raw: unknown): WindowBounds | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const width = typeof obj.width === "number" && Number.isFinite(obj.width) ? Math.round(obj.width) : null;
+  const height =
+    typeof obj.height === "number" && Number.isFinite(obj.height) ? Math.round(obj.height) : null;
+  if (width === null || height === null) return null;
+
+  const candidate: Record<string, number> = { width, height };
+  if (typeof obj.x === "number" && Number.isFinite(obj.x)) {
+    candidate.x = Math.round(obj.x);
+  }
+  if (typeof obj.y === "number" && Number.isFinite(obj.y)) {
+    candidate.y = Math.round(obj.y);
+  }
+  const parsed = windowBoundsSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
 /**
  * Strict schema for non-secret desktop preferences.
  * Unknown properties (such as `token`, `cookie`, `apiKey`, or `password`) are rejected.
@@ -264,6 +286,7 @@ export const DesktopConfigSchema = z
     notificationsEnabled: z.boolean().default(true),
     autoStartRunner: z.boolean().default(true),
     runnerAutoUpdate: z.boolean().default(false),
+    launchAtLogin: z.boolean().default(false),
     windowBounds: windowBoundsSchema.default({ width: 1280, height: 840 }),
     trayPollIntervalMs: z.number().int().min(2_000).max(300_000).default(15_000),
   })

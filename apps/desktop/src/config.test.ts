@@ -12,6 +12,7 @@ import {
   isSameTrustedOrigin,
   loadDesktopConfig,
   parseDesktopConfig,
+  parseWindowBounds,
   readDesktopConfig,
   resolveDesktopConfigDir,
   updateDesktopConfig,
@@ -129,6 +130,7 @@ describe("desktop config", () => {
     const defaults = loadDesktopConfig(configDir);
     expect(defaults.runnerAutoUpdate).toBe(false);
     expect(defaults.autoStartRunner).toBe(true);
+    expect(defaults.launchAtLogin).toBe(false);
     expect(defaults.serverUrl).toBeNull();
 
     const written = writeDesktopConfig(configDir, {
@@ -234,5 +236,18 @@ describe("desktop config", () => {
     expect(() => parseDesktopConfig({ windowBounds: { width: 200, height: 200 } })).toThrow(
       DesktopConfigError,
     );
+  });
+
+  test("validates and rounds windowBounds via parseWindowBounds", () => {
+    expect(parseWindowBounds({ x: 10.4, y: -20.6, width: 1280.2, height: 840.8 })).toEqual({
+      x: 10,
+      y: -21,
+      width: 1280,
+      height: 841,
+    });
+    expect(parseWindowBounds({ width: 0, height: 0 })).toBeNull();
+    expect(parseWindowBounds({ width: 320, height: 600 })).toBeNull();
+    expect(parseWindowBounds({ width: Number.NaN, height: 600 })).toBeNull();
+    expect(parseWindowBounds(null)).toBeNull();
   });
 });

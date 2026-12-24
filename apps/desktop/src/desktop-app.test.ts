@@ -7,6 +7,7 @@ import type { AtWorkClient } from "./at-work-tray.ts";
 import { type DesktopConfig, parseDesktopConfig, readDesktopConfig, writeDesktopConfig } from "./config.ts";
 import {
   DesktopApp,
+  resolveTrayIconPath,
   resolveWorkspaceDecisionsUrl,
   resolveWorkspaceSectorsUrl,
   resolveWorkspaceSectorUrl,
@@ -20,6 +21,7 @@ import {
 } from "./electrobun-adapter.ts";
 import { DEFAULT_QUICK_OPEN_HOTKEY } from "./hotkeys.ts";
 import { bootstrapDesktopApp } from "./index.ts";
+import { SingleInstanceLockError } from "./os-lifecycle.ts";
 import type { SetupActionResult } from "./setup-rpc.ts";
 import {
   buildDesktopPreloadScript,
@@ -130,7 +132,14 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
     expect(electrobunConfig.build.views.setup?.entrypoint).toBe("src/views/setup/index.ts");
     expect(electrobunConfig.build.copy["src/views/setup/index.html"]).toBe("views/setup/index.html");
     expect(electrobunConfig.build.copy["../runner/dist/vanr-runner.mjs"]).toBe("runner/vanr-runner.mjs");
+    expect(electrobunConfig.build.copy["assets/icon.svg"]).toBe("assets/icon.svg");
+    expect(electrobunConfig.build.copy["assets/icon.png"]).toBe("assets/icon.png");
+    expect(electrobunConfig.build.copy["assets/icon.ico"]).toBe("assets/icon.ico");
+    expect(electrobunConfig.build.copy["assets/tray.svg"]).toBe("assets/tray.svg");
+    expect(electrobunConfig.build.copy["assets/tray.png"]).toBe("assets/tray.png");
     expect(electrobunConfig.runtime.exitOnLastWindowClosed).toBe(false);
+    expect(electrobunConfig.build.mac.codesign).toBe(false);
+    expect(electrobunConfig.build.mac.notarize).toBe(false);
     expect(electrobunConfig.release.updateAuthority).toBe("none");
   });
 
@@ -927,6 +936,177 @@ describe("tray deep links into the workspace's decisions and sectors", () => {
       expect(runtime.windows).toHaveLength(1);
       expect(runtime.windows[0]?.getUrl()).toBe(SETUP_VIEW_URL);
       expect(app.activeWindow).toBeNull();
+    } finally {
+      await app.shutdown();
+    }
+  });
+});
+
+describe("tray icon resolution, window bounds persistence, single-instance lock, autostart & deep links", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
+  });
+
+  test("resolves tray icon path when present and falls back safely when missing", async () => {
+    const resourcesDir = mkdtempSync(join(tmpdir(), "vanr-res-"));
+    dirs.push(resourcesDir);
+    expect(resolveTrayIconPath(null)).toBeUndefined();
+    expect(resolveTrayIconPath(resourcesDir)).toBeUndefined();
+
+    const assetsDir = join(resourcesDir, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const trayIcon = join(assetsDir, "tray.png");
+    writeFileSync(trayIcon, "png");
+    expect(resolveTrayIconPath(resourcesDir)).toBe(trayIcon);
+
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-tray-cfg-"));
+    dirs.push(configDir);
+    const runtime = createHeadlessDesktopRuntime();
+    runtime.resourcesDir = resourcesDir;
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      persistConfig: false,
+      initialConfig: parseDesktopConfig({ serverUrl: null }),
+    });
+    await app.start();
+    try {
+      expect(runtime.trays[0]?.image).toBe(trayIcon);
+    } finally {
+      await app.shutdown();
+    }
+  });
+
+  test("persists validated windowBounds with debounce and flushes latest bounds on close/shutdown", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-bounds-cfg-"));
+    dirs.push(configDir);
+    writeDesktopConfig(configDir, {
+      serverUrl: "https://vanr.example.com",
+      workspaceId: "ws_main",
+      autoStartRunner: false,
+      windowBounds: { width: 1200, height: 800 },
+    });
+
+    const runtime = createHeadlessDesktopRuntime();
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      boundsSaveDebounceMs: 30,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+    });
+    await app.start();
+    const win = runtime.windows[0];
+    if (!win) throw new Error("Expected main window");
+
+    win.simulateBoundsChange({ x: 80, y: 60, width: 1440, height: 920 });
+    // Before debounce elapses, disk still has old bounds.
+    expect(readDesktopConfig(configDir)?.windowBounds).toEqual({ width: 1200, height: 800 });
+
+    await waitFor(() => readDesktopConfig(configDir)?.windowBounds.width === 1440, 1_000);
+    expect(readDesktopConfig(configDir)?.windowBounds).toEqual({
+      x: 80,
+      y: 60,
+      width: 1440,
+      height: 920,
+    });
+
+    // Invalid minimized bounds are ignored instead of corrupting desktop.json.
+    win.simulateBoundsChange({ x: 0, y: 0, width: 0, height: 0 });
+    // Closing main window while setup keeps app alive flushes latest bounds immediately.
+    app.openSetupWindow();
+    win.bounds = { x: 100, y: 70, width: 1500, height: 950 };
+    win.simulateClose();
+    expect(readDesktopConfig(configDir)?.windowBounds).toEqual({
+      x: 100,
+      y: 70,
+      width: 1500,
+      height: 950,
+    });
+    await app.shutdown();
+  });
+
+  test("refuses a second DesktopApp instance sharing the same configDir while first is alive", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-single-cfg-"));
+    dirs.push(configDir);
+    const first = new DesktopApp({
+      runtime: createHeadlessDesktopRuntime(),
+      configDir,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+    });
+    await first.start();
+
+    const second = new DesktopApp({
+      runtime: createHeadlessDesktopRuntime(),
+      configDir,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+    });
+    try {
+      await expect(second.start()).rejects.toThrow(SingleInstanceLockError);
+    } finally {
+      await second.shutdown();
+      await first.shutdown();
+    }
+
+    // After first releases the lock, a new instance starts cleanly.
+    const third = new DesktopApp({
+      runtime: createHeadlessDesktopRuntime(),
+      configDir,
+      atWorkClient: null,
+      realtimeWebSocket: false,
+    });
+    await third.start();
+    await third.shutdown();
+  });
+
+  test("handles vanr:// deep links safely, blocks malicious links, and syncs launchAtLogin via callback", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "vanr-dl-cfg-"));
+    dirs.push(configDir);
+    const autostartCalls: boolean[] = [];
+    const runtime = createHeadlessDesktopRuntime();
+    const app = new DesktopApp({
+      runtime,
+      configDir,
+      initialConfig: parseDesktopConfig({
+        serverUrl: "https://vanr.example.com",
+        workspaceId: "ws_main",
+        autoStartRunner: false,
+      }),
+      atWorkClient: null,
+      realtimeWebSocket: false,
+      syncAutostart(enabled) {
+        autostartCalls.push(enabled);
+        return { ok: true, platform: "linux", targetPath: "/tmp/vanr.desktop", method: "desktop-file" };
+      },
+    });
+    await app.start();
+    try {
+      const mainWin = runtime.windows[0];
+      if (!mainWin) throw new Error("Expected main window");
+      mainWin.hide();
+
+      runtime.simulateOpenUrl("vanr://open/decisions");
+      expect(mainWin.getUrl()).toBe("https://vanr.example.com/workspace/ws_main/decisions");
+      expect(mainWin.visible && mainWin.focused).toBe(true);
+
+      // Invalid / malicious deep links are blocked without changing URL.
+      expect(app.handleDeepLink("javascript:alert(1)")).toBe(false);
+      expect(app.handleDeepLink("vanr://open/decisions?redirect=https://evil.com")).toBe(false);
+      expect(mainWin.getUrl()).toBe("https://vanr.example.com/workspace/ws_main/decisions");
+
+      // Pairing deep link only reveals Setup (never auto-pairs or overwrites serverUrl — D5-5).
+      expect(app.handleDeepLink("vanr://pair?code=ABC123&server=https%3A%2F%2Fattacker.example")).toBe(true);
+      expect(app.activeSetupWindow).not.toBeNull();
+      expect(app.currentConfig.serverUrl).toBe("https://vanr.example.com");
+      expect(app.supervisor.status().state).toBe("unpaired");
+
+      app.updatePreferences({ launchAtLogin: true });
+      app.updatePreferences({ launchAtLogin: false });
+      expect(autostartCalls).toEqual([true, false]);
     } finally {
       await app.shutdown();
     }
