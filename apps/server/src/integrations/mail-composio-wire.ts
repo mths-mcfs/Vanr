@@ -18,6 +18,159 @@ export const MAX_LIMIT = 100;
 export const MAX_POLL_PAGES = 10;
 export const MAX_POLL_ITEMS = 500;
 export const MAX_SEEN_AT_WATERMARK = 500;
+export const MAX_PENDING_IDS = 500;
+
+export interface ComposioCursor {
+  accountId: string;
+  folder: string;
+  uidValidity: null;
+  lastUid: number;
+  watermarkMs: number;
+  seenAtWatermark: string[];
+  historyId?: string | null;
+  historyStartId?: string | null;
+  historyPageToken?: string | null;
+  historyTargetId?: string | null;
+  deltaLink?: string | null;
+  deltaNextLink?: string | null;
+  pendingIds?: string[];
+}
+
+export interface ComposioPollBatch {
+  items: {
+    id: string;
+    uid: string;
+    threadId: string | null;
+    from: string;
+    fromAddress: string | null;
+    subject: string;
+    date: string | null;
+    unread: boolean;
+    timestampMs?: number;
+    historyId?: string | null;
+  }[];
+  failedIds: string[];
+  overflowIds: string[];
+  truncated: boolean;
+  historyId: string | null;
+  historyStartId: string | null;
+  historyPageToken: string | null;
+  historyTargetId: string | null;
+  deltaLink: string | null;
+  deltaNextLink: string | null;
+}
+
+export function parseComposioCursor(
+  raw: Record<string, unknown> | null | undefined,
+  accountId: string,
+  folder: string,
+): ComposioCursor | null {
+  if (!raw || typeof raw !== "object" || raw.uidValidity !== null) return null;
+  if ((raw.accountId ?? accountId) !== accountId || (raw.folder ?? folder) !== folder) return null;
+  const watermarkMs =
+    typeof raw.watermarkMs === "number" && Number.isFinite(raw.watermarkMs) && raw.watermarkMs >= 0
+      ? raw.watermarkMs
+      : typeof raw.lastUid === "number" && Number.isFinite(raw.lastUid) && raw.lastUid >= 0
+        ? raw.lastUid
+        : 0;
+  const seenSource = Array.isArray(raw.seenAtWatermark)
+    ? raw.seenAtWatermark
+    : Array.isArray(raw.seen)
+      ? raw.seen
+      : [];
+  const seenAtWatermark = seenSource
+    .filter((id): id is string => typeof id === "string" && id.length > 0)
+    .slice(-MAX_SEEN_AT_WATERMARK);
+  const pendingIds = Array.isArray(raw.pendingIds)
+    ? [
+        ...new Set(raw.pendingIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+      ].slice(0, MAX_PENDING_IDS)
+    : [];
+  const optStr = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+  return {
+    accountId,
+    folder,
+    uidValidity: null,
+    lastUid: watermarkMs,
+    watermarkMs,
+    seenAtWatermark,
+    historyId: optStr(raw.historyId),
+    historyStartId: optStr(raw.historyStartId),
+    historyPageToken: optStr(raw.historyPageToken),
+    historyTargetId: optStr(raw.historyTargetId),
+    deltaLink: optStr(raw.deltaLink),
+    deltaNextLink: optStr(raw.deltaNextLink),
+    ...(pendingIds.length ? { pendingIds } : {}),
+  };
+}
+
+export interface ComposioCursorMeta {
+  historyId?: string | null;
+  historyStartId?: string | null;
+  historyPageToken?: string | null;
+  historyTargetId?: string | null;
+  deltaLink?: string | null;
+  deltaNextLink?: string | null;
+  pendingIds?: string[];
+  holdWatermark?: boolean;
+}
+
+export function advanceComposioCursor(
+  prev: ComposioCursor | null,
+  accountId: string,
+  folder: string,
+  step: { id: string; timestampMs: number },
+  meta?: ComposioCursorMeta,
+): ComposioCursor {
+  const prevWatermark = prev?.watermarkMs ?? 0;
+  const prevSeen = prev?.seenAtWatermark ?? [];
+  const nextWatermark = meta?.holdWatermark ? prevWatermark : Math.max(prevWatermark, step.timestampMs);
+  const seenAtWatermark = meta?.holdWatermark
+    ? prevSeen
+    : nextWatermark > prevWatermark
+      ? [step.id]
+      : [...new Set([...prevSeen, step.id])].slice(-MAX_SEEN_AT_WATERMARK);
+  const pick = <K extends keyof ComposioCursorMeta>(key: K, fallback: string | null | undefined) =>
+    meta && Object.hasOwn(meta, key) ? (meta[key] as string | null) : (fallback ?? null);
+  const pendingIds =
+    meta && Object.hasOwn(meta, "pendingIds")
+      ? [...new Set((meta.pendingIds ?? []).filter((id) => id.length > 0))].slice(0, MAX_PENDING_IDS)
+      : (prev?.pendingIds ?? []);
+  return {
+    accountId,
+    folder,
+    uidValidity: null,
+    lastUid: nextWatermark,
+    watermarkMs: nextWatermark,
+    seenAtWatermark,
+    historyId: pick("historyId", prev?.historyId),
+    historyStartId: pick("historyStartId", prev?.historyStartId),
+    historyPageToken: pick("historyPageToken", prev?.historyPageToken),
+    historyTargetId: pick("historyTargetId", prev?.historyTargetId),
+    deltaLink: pick("deltaLink", prev?.deltaLink),
+    deltaNextLink: pick("deltaNextLink", prev?.deltaNextLink),
+    ...(pendingIds.length ? { pendingIds } : {}),
+  };
+}
+
+/** Updates only continuation / pending metadata while holding the existing watermark. */
+export function cursorWithMeta(
+  prev: ComposioCursor,
+  accountId: string,
+  folder: string,
+  meta: ComposioCursorMeta,
+): ComposioCursor {
+  return advanceComposioCursor(
+    prev,
+    accountId,
+    folder,
+    { id: "", timestampMs: prev.watermarkMs },
+    {
+      ...meta,
+      holdWatermark: true,
+    },
+  );
+}
 
 export const GRAPH_MESSAGE_SELECT =
   "id,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,isRead,body,bodyPreview,parentFolderId,conversationId,internetMessageId,internetMessageHeaders,hasAttachments";
@@ -40,6 +193,7 @@ export interface ComposioProxyCall {
   body?: unknown;
   binaryBody?: { base64: string; content_type: string };
   isSend?: boolean;
+  allowedStatuses?: readonly number[];
   maxBytes?: number;
   signal?: AbortSignal;
 }
@@ -176,10 +330,12 @@ export async function callProxy<S extends z.ZodType>(
   if (!envelope.success) {
     throw safeFailure("Composio proxy returned an invalid envelope", isSend);
   }
-  if (envelope.data.status < 200 || envelope.data.status >= 300) {
+  const status = envelope.data.status;
+  const in2xx = status >= 200 && status < 300;
+  if (!in2xx || (call.allowedStatuses && !call.allowedStatuses.includes(status))) {
     throw safeFailure(
-      `Composio proxy returned provider status ${envelope.data.status}`,
-      isSend && isAmbiguousStatus(envelope.data.status),
+      `Composio proxy returned provider status ${status}`,
+      isSend && (isAmbiguousStatus(status) || in2xx),
     );
   }
   const parsed = schema.safeParse(envelope.data.data);

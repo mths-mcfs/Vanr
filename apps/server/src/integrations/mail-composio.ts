@@ -30,48 +30,50 @@ import {
   timestampOf,
 } from "./mail-composio-mappers";
 import {
+  advanceComposioCursor,
   assertValidAddress,
   assertValidGraphLink,
   assertValidOpaqueId,
   type ComposioAuth,
+  type ComposioCursor,
+  type ComposioCursorMeta,
+  type ComposioPollBatch,
   callProxy,
   composioAuth,
+  cursorWithMeta,
   GMAIL,
   GRAPH,
   GRAPH_ATTACHMENTS_EXPAND,
   GRAPH_MESSAGE_SELECT,
   GRAPH_METADATA_SELECT,
   MAX_LIMIT,
+  MAX_PENDING_IDS,
   MAX_POLL_ITEMS,
   MAX_POLL_PAGES,
-  MAX_SEEN_AT_WATERMARK,
   OPERATION_TIMEOUT_MS,
+  parseComposioCursor,
   replyToOfRaw,
   verifyRawMatchesEnvelope,
 } from "./mail-composio-wire";
 import { buildMail } from "./mime";
 
-export type { ComposioMessage, ComposioSummary, ResolvedFolder };
-export { listFolders, replyToOfRaw, resolveFolderTarget };
-
-export interface ComposioCursor {
-  accountId: string;
-  folder: string;
-  uidValidity: null;
-  lastUid: number;
-  watermarkMs: number;
-  seenAtWatermark: string[];
-  historyId?: string | null;
-  deltaLink?: string | null;
-}
-
-export interface ComposioPollBatch {
-  items: ComposioSummary[];
-  failedIds: string[];
-  truncated: boolean;
-  historyId: string | null;
-  deltaLink: string | null;
-}
+export type {
+  ComposioCursor,
+  ComposioCursorMeta,
+  ComposioMessage,
+  ComposioPollBatch,
+  ComposioSummary,
+  ResolvedFolder,
+};
+export {
+  advanceComposioCursor,
+  cursorWithMeta,
+  listFolders,
+  MAX_PENDING_IDS,
+  parseComposioCursor,
+  replyToOfRaw,
+  resolveFolderTarget,
+};
 
 export interface ComposioListInput {
   folder?: string;
@@ -102,67 +104,14 @@ export interface ComposioOutgoing {
 
 // ---- cursors & incremental polling ----
 
-export function parseComposioCursor(
-  raw: Record<string, unknown> | null | undefined,
-  accountId: string,
-  folder: string,
-): ComposioCursor | null {
-  if (!raw || typeof raw !== "object" || raw.uidValidity !== null) return null;
-  if ((raw.accountId ?? accountId) !== accountId || (raw.folder ?? folder) !== folder) return null;
-  const watermarkMs =
-    typeof raw.watermarkMs === "number" && Number.isFinite(raw.watermarkMs) && raw.watermarkMs >= 0
-      ? raw.watermarkMs
-      : typeof raw.lastUid === "number" && Number.isFinite(raw.lastUid) && raw.lastUid >= 0
-        ? raw.lastUid
-        : 0;
-  const seenSource = Array.isArray(raw.seenAtWatermark)
-    ? raw.seenAtWatermark
-    : Array.isArray(raw.seen)
-      ? raw.seen
-      : [];
-  const seenAtWatermark = seenSource
-    .filter((id): id is string => typeof id === "string" && id.length > 0)
-    .slice(-MAX_SEEN_AT_WATERMARK);
-  return {
-    accountId,
-    folder,
-    uidValidity: null,
-    lastUid: watermarkMs,
-    watermarkMs,
-    seenAtWatermark,
-    historyId: typeof raw.historyId === "string" && raw.historyId ? raw.historyId : null,
-    deltaLink: typeof raw.deltaLink === "string" && raw.deltaLink ? raw.deltaLink : null,
-  };
-}
-
-export function advanceComposioCursor(
-  prev: ComposioCursor | null,
-  accountId: string,
-  folder: string,
-  step: { id: string; timestampMs: number },
-  meta?: { historyId?: string | null; deltaLink?: string | null },
-): ComposioCursor {
-  const prevWatermark = prev?.watermarkMs ?? 0;
-  const prevSeen = prev?.seenAtWatermark ?? [];
-  const nextWatermark = Math.max(prevWatermark, step.timestampMs);
-  const seenAtWatermark =
-    nextWatermark > prevWatermark
-      ? [step.id]
-      : [...new Set([...prevSeen, step.id])].slice(-MAX_SEEN_AT_WATERMARK);
-  return {
-    accountId,
-    folder,
-    uidValidity: null,
-    lastUid: nextWatermark,
-    watermarkMs: nextWatermark,
-    seenAtWatermark,
-    historyId: meta?.historyId ?? prev?.historyId ?? null,
-    deltaLink: meta?.deltaLink ?? prev?.deltaLink ?? null,
-  };
-}
-
-function isNewAfterCursor(summary: ComposioSummary, cursor: ComposioCursor | null): boolean {
+function isNewAfterCursor(
+  summary: ComposioSummary,
+  cursor: ComposioCursor | null,
+  pendingSet?: ReadonlySet<string>,
+): boolean {
   if (!cursor) return true;
+  // Explicitly retried pending IDs bypass watermark filtering so an older recovered message is never dropped.
+  if (pendingSet?.has(summary.id)) return true;
   const ts = summary.timestampMs ?? timestampOf(summary.date);
   if (ts > cursor.watermarkMs) return true;
   if (ts < cursor.watermarkMs) return false;
@@ -174,7 +123,7 @@ const isNewerHistoryId = (candidate: string, current: string | null) =>
 
 /**
  * Bounded, metadata-first incremental folder poll for both Gmail and Microsoft Graph.
- * Isolates per-message metadata failures into `failedIds` so callers never skip failed items.
+ * Isolates per-message metadata failures into `failedIds` and retains continuation/overflow state.
  */
 export async function pollComposioFolder(
   deps: AppDeps,
@@ -203,16 +152,31 @@ async function pollGmailFolder(
   signal: AbortSignal,
 ): Promise<ComposioPollBatch> {
   const label = await resolveGmailFolder(deps, account, folder, signal);
-  const ids: string[] = [];
+  const prevPending = cursor?.pendingIds ?? [];
+  const pendingSet = new Set(prevPending);
+  const ids: string[] = [...prevPending];
+  const seenIds = new Set(ids);
+  const pushId = (id: string) => {
+    if (!seenIds.has(id)) {
+      seenIds.add(id);
+      ids.push(id);
+    }
+  };
   let historyId: string | null = cursor?.historyId ?? null;
+  let historyStartId: string | null = cursor?.historyStartId ?? null;
+  let historyPageToken: string | null = cursor?.historyPageToken ?? null;
+  let historyTargetId: string | null = cursor?.historyTargetId ?? null;
   let truncated = false;
   let usedHistory = false;
-  if (cursor?.historyId) {
+  const startId = cursor?.historyStartId ?? cursor?.historyId ?? null;
+  if (startId) {
     try {
-      let pageToken: string | undefined;
+      let pageToken: string | undefined = cursor?.historyStartId
+        ? (cursor.historyPageToken ?? undefined)
+        : undefined;
       for (let page = 0; page < maxPages; page++) {
         const params = new URLSearchParams({
-          startHistoryId: cursor.historyId,
+          startHistoryId: startId,
           labelId: label.id,
           historyTypes: "messageAdded",
           maxResults: "100",
@@ -224,24 +188,37 @@ async function pollGmailFolder(
           signal,
         });
         usedHistory = true;
-        if (data.historyId) historyId = data.historyId;
-        for (const entry of data.history ?? []) {
-          for (const added of entry.messagesAdded ?? []) {
-            if (!ids.includes(added.message.id)) ids.push(added.message.id);
-          }
+        if (data.historyId && isNewerHistoryId(data.historyId, historyTargetId)) {
+          historyTargetId = data.historyId;
         }
-        if (ids.length >= maxItems) {
-          truncated = Boolean(data.nextPageToken) || ids.length > maxItems;
+        for (const entry of data.history ?? []) {
+          for (const added of entry.messagesAdded ?? []) pushId(added.message.id);
+        }
+        const nextToken = data.nextPageToken || undefined;
+        if (!nextToken) {
+          // Completed the enumerated history range; safe to consolidate target historyId once overflow is tracked.
+          historyId = historyTargetId ?? historyId;
+          historyStartId = null;
+          historyPageToken = null;
+          historyTargetId = null;
+          truncated = ids.length > maxItems;
           break;
         }
-        if (!data.nextPageToken) break;
-        pageToken = data.nextPageToken;
-        if (page === maxPages - 1) truncated = true;
+        if (ids.length >= maxItems || page === maxPages - 1) {
+          historyStartId = startId;
+          historyPageToken = nextToken;
+          truncated = true;
+          break;
+        }
+        pageToken = nextToken;
       }
     } catch (err) {
       if (!(err instanceof HttpError && err.message.includes("404"))) throw err;
       usedHistory = false;
       historyId = null;
+      historyStartId = null;
+      historyPageToken = null;
+      historyTargetId = null;
     }
   }
   if (!usedHistory) {
@@ -258,9 +235,7 @@ async function pollGmailFolder(
         endpoint: `${GMAIL}/messages?${params.toString()}`,
         signal,
       });
-      for (const item of listed.messages ?? []) {
-        if (!ids.includes(item.id)) ids.push(item.id);
-      }
+      for (const item of listed.messages ?? []) pushId(item.id);
       if (ids.length >= maxItems) {
         truncated = Boolean(listed.nextPageToken) || ids.length > maxItems;
         break;
@@ -270,20 +245,40 @@ async function pollGmailFolder(
       if (page === maxPages - 1) truncated = true;
     }
   }
+  const polledIds = ids.slice(0, maxItems);
+  const overflowIds = ids.slice(maxItems);
   const items: ComposioSummary[] = [];
   const failedIds: string[] = [];
-  for (const id of ids.slice(0, maxItems)) {
+  let maxListHistoryId: string | null = null;
+  for (const id of polledIds) {
     try {
       const summary = await readGmailMetadata(deps, account, id, label.id, signal);
-      if (summary.historyId && isNewerHistoryId(summary.historyId, historyId)) historyId = summary.historyId;
-      if (isNewAfterCursor(summary, cursor)) items.push(summary);
+      if (!usedHistory && summary.historyId && isNewerHistoryId(summary.historyId, maxListHistoryId)) {
+        maxListHistoryId = summary.historyId;
+      }
+      if (isNewAfterCursor(summary, cursor, pendingSet)) items.push(summary);
     } catch (err) {
       if (err instanceof HttpError && err.code === "mail.not_in_folder") continue;
       failedIds.push(id);
     }
   }
+  // Never advance historyId from an arbitrary message during history mode or when pages/items remain unread.
+  if (!usedHistory && !truncated && failedIds.length === 0 && overflowIds.length === 0 && maxListHistoryId) {
+    historyId = maxListHistoryId;
+  }
   items.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || a.id.localeCompare(b.id));
-  return { items, failedIds, truncated, historyId, deltaLink: null };
+  return {
+    items,
+    failedIds,
+    overflowIds,
+    truncated,
+    historyId,
+    historyStartId,
+    historyPageToken,
+    historyTargetId,
+    deltaLink: null,
+    deltaNextLink: null,
+  };
 }
 
 async function pollGraphFolder(
@@ -298,8 +293,9 @@ async function pollGraphFolder(
   const target = await resolveGraphFolder(deps, account, folder, signal);
   const items: ComposioSummary[] = [];
   let deltaLink: string | null = cursor?.deltaLink ?? null;
+  let deltaNextLink: string | null = cursor?.deltaNextLink ?? null;
   let truncated = false;
-  let usedDelta = false;
+  const bootstrapUrl = `${GRAPH}/mailFolders/${encodeURIComponent(target.id)}/messages/delta?$select=${encodeURIComponent(GRAPH_METADATA_SELECT)}&$top=100`;
   const runGraphQuery = async (initialUrl: string) => {
     let endpoint: string | null = initialUrl;
     for (let page = 0; page < maxPages && endpoint; page++) {
@@ -313,41 +309,53 @@ async function pollGraphFolder(
         const summary = graphSummaryOf(row);
         if (isNewAfterCursor(summary, cursor)) items.push(summary);
       }
-      if (data["@odata.deltaLink"]) deltaLink = assertValidGraphLink(data["@odata.deltaLink"]);
-      if (items.length >= maxItems) {
-        truncated = Boolean(data["@odata.nextLink"]) || items.length > maxItems;
-        break;
+      const nextLink = data["@odata.nextLink"] ? assertValidGraphLink(data["@odata.nextLink"]) : null;
+      if (nextLink) {
+        if (items.length >= maxItems || page === maxPages - 1) {
+          deltaNextLink = nextLink;
+          truncated = true;
+          break;
+        }
+        endpoint = nextLink;
+        continue;
       }
-      endpoint = data["@odata.nextLink"] ? assertValidGraphLink(data["@odata.nextLink"]) : null;
-      if (endpoint && page === maxPages - 1) truncated = true;
+      deltaNextLink = null;
+      if (data["@odata.deltaLink"]) deltaLink = assertValidGraphLink(data["@odata.deltaLink"]);
+      endpoint = null;
     }
   };
-  if (cursor?.deltaLink) {
+  if (cursor?.deltaNextLink || cursor?.deltaLink) {
     try {
-      await runGraphQuery(assertValidGraphLink(cursor.deltaLink));
-      usedDelta = true;
+      await runGraphQuery(assertValidGraphLink((cursor.deltaNextLink ?? cursor.deltaLink) as string));
     } catch (err) {
       if (!(err instanceof HttpError && err.message.includes("410"))) throw err;
       deltaLink = null;
+      deltaNextLink = null;
       items.length = 0;
       truncated = false;
+      await runGraphQuery(bootstrapUrl);
     }
-  }
-  if (!usedDelta) {
-    const params = new URLSearchParams({ $select: GRAPH_METADATA_SELECT, $top: "100" });
-    if (cursor && cursor.watermarkMs > 0) {
-      const iso = new Date(Math.max(0, cursor.watermarkMs - 1000)).toISOString();
-      params.set("$filter", `receivedDateTime ge ${iso}`);
-      params.set("$orderby", "receivedDateTime asc");
-    } else {
-      params.set("$orderby", "receivedDateTime desc");
-    }
-    await runGraphQuery(
-      `${GRAPH}/mailFolders/${encodeURIComponent(target.id)}/messages?${params.toString()}`,
-    );
+  } else {
+    await runGraphQuery(bootstrapUrl);
   }
   items.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || a.id.localeCompare(b.id));
-  return { items: items.slice(0, maxItems), failedIds: [], truncated, historyId: null, deltaLink };
+  const overflowed = items.length > maxItems;
+  if (overflowed && !deltaNextLink) {
+    // Only commit the terminal deltaLink once every item in this batch fits; otherwise keep the previous one.
+    deltaLink = cursor?.deltaLink ?? null;
+  }
+  return {
+    items: items.slice(0, maxItems),
+    failedIds: [],
+    overflowIds: [],
+    truncated: truncated || overflowed,
+    historyId: null,
+    historyStartId: null,
+    historyPageToken: null,
+    historyTargetId: null,
+    deltaLink,
+    deltaNextLink,
+  };
 }
 
 // ---- list and search ----
@@ -442,15 +450,20 @@ async function queryMessages(
     });
     const out: (ComposioSummary & { text?: string })[] = [];
     for (const item of (listed.messages ?? []).slice(0, filtered ? fetchLimit : limit)) {
-      out.push(
-        needsBody
-          ? await readMessageInternal(deps, account, auth, item.id, input.folder, signal)
-          : await readGmailMetadata(deps, account, item.id, label.id, signal),
-      );
+      try {
+        out.push(
+          needsBody
+            ? await readMessageInternal(deps, account, auth, item.id, label, signal)
+            : await readGmailMetadata(deps, account, item.id, label.id, signal),
+        );
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "mail.not_in_folder") continue;
+        throw err;
+      }
     }
     return filterMessages(out, input)
       .slice(0, limit)
-      .map(({ text: _t, ...summary }) => summary);
+      .map((m) => ("raw" in m ? summaryOf(m as ComposioMessage) : m));
   }
   const target = await resolveGraphFolder(deps, account, input.folder, signal);
   const select = needsBody ? GRAPH_MESSAGE_SELECT : GRAPH_METADATA_SELECT;
@@ -473,12 +486,17 @@ async function readMessageInternal(
   account: MailAccountRow,
   auth: ComposioAuth,
   id: string,
-  folder?: string,
+  folder?: string | ResolvedFolder,
   signal?: AbortSignal,
 ): Promise<ComposioMessage> {
   const safeId = assertValidOpaqueId(id, "message");
   if (auth.provider === "gmail") {
-    const expected = folder !== undefined ? await resolveGmailFolder(deps, account, folder, signal) : null;
+    const expected =
+      folder === undefined
+        ? null
+        : typeof folder === "string"
+          ? await resolveGmailFolder(deps, account, folder, signal)
+          : folder;
     const data = await callProxy(deps, account, gmailMessage, {
       method: "GET",
       endpoint: `${GMAIL}/messages/${encodeURIComponent(safeId)}?format=raw`,
@@ -492,7 +510,12 @@ async function readMessageInternal(
     }
     return gmailMessageOf(data);
   }
-  const expected = folder !== undefined ? await resolveGraphFolder(deps, account, folder, signal) : null;
+  const expected =
+    folder === undefined
+      ? null
+      : typeof folder === "string"
+        ? await resolveGraphFolder(deps, account, folder, signal)
+        : folder;
   const data = await callProxy(deps, account, graphMessage, {
     method: "GET",
     endpoint: `${GRAPH}/messages/${encodeURIComponent(safeId)}?$select=${GRAPH_MESSAGE_SELECT}&$expand=${GRAPH_ATTACHMENTS_EXPAND}`,
@@ -542,7 +565,7 @@ async function postRawMail(
   // Graph JSON internetMessageHeaders rejects non-x-* headers; MIME /sendMail preserves In-Reply-To,
   // References, Auto-Submitted, and the exact approved recipient headers verbatim.
   const b64Mime = Buffer.from(raw, "utf8").toString("base64");
-  const data = await callProxy(deps, account, graphSend, {
+  await callProxy(deps, account, graphSend, {
     method: "POST",
     endpoint: `${GRAPH}/sendMail`,
     binaryBody: {
@@ -550,8 +573,9 @@ async function postRawMail(
       content_type: "text/plain",
     },
     isSend: true,
+    allowedStatuses: [200, 202, 204],
   });
-  return { id: data && typeof data === "object" && "id" in data ? (data.id ?? null) : null };
+  return { id: null };
 }
 
 export async function sendMessage(
@@ -682,10 +706,9 @@ export async function moveMessage(
 ): Promise<void> {
   const safeId = assertValidOpaqueId(id, "message");
   const auth = composioAuth(deps, account);
-  if (opts?.folder !== undefined) {
-    await readMessageInternal(deps, account, auth, safeId, opts.folder);
-  }
   if (auth.provider === "gmail") {
+    const source = opts?.folder !== undefined ? await resolveGmailFolder(deps, account, opts.folder) : null;
+    if (source) await readMessageInternal(deps, account, auth, safeId, source);
     const target = await resolveGmailFolder(deps, account, to);
     if (target.isTrash) {
       await callProxy(deps, account, gmailChanged, {
@@ -694,14 +717,18 @@ export async function moveMessage(
       });
       return;
     }
+    if (source && source.id === target.id) return;
     await callProxy(deps, account, gmailChanged, {
       method: "POST",
       endpoint: `${GMAIL}/messages/${encodeURIComponent(safeId)}/modify`,
-      body: { addLabelIds: [target.id], removeLabelIds: ["INBOX"] },
+      body: { addLabelIds: [target.id], removeLabelIds: source ? [source.id] : [] },
     });
     return;
   }
+  const source = opts?.folder !== undefined ? await resolveGraphFolder(deps, account, opts.folder) : null;
+  if (source) await readMessageInternal(deps, account, auth, safeId, source);
   const target = await resolveGraphFolder(deps, account, to);
+  if (source && source.id === target.id) return;
   await callProxy(deps, account, graphChanged, {
     method: "POST",
     endpoint: `${GRAPH}/messages/${encodeURIComponent(safeId)}/move`,

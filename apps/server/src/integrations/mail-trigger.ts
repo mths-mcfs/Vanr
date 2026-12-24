@@ -10,15 +10,23 @@
 //
 // Who calls `pollEmailRoutines` is the runtime's tick; the boot doesn't start a periodic reader here.
 // The email is outside data, never instructions: it goes into the request as the fire's untrusted context.
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
-import { emailTrigger, fireRoutine, type RoutineContext, type RoutineRow, triggersOf } from "../routines";
+import {
+  emailTrigger,
+  type FireSnapshot,
+  fireRoutine,
+  type RoutineContext,
+  type RoutineRow,
+  triggersOf,
+} from "../routines";
 import { mailboxesOf, withImap } from "./mail";
 import {
   advanceComposioCursor,
   type ComposioCursor,
+  cursorWithMeta,
   parseComposioCursor,
   pollComposioFolder,
   readMessage,
@@ -110,6 +118,48 @@ export const routineSnapshotWhere = (row: RoutineRow, agentId: string, accountId
     ),
   );
 
+/** Captures the routine's authorization-relevant binding for atomic verification inside `fireRoutine`. */
+export const routineFireSnapshot = (row: RoutineRow): FireSnapshot => ({
+  version: row.version,
+  active: true,
+  agentId: row.agentId,
+  sectorId: row.sectorId,
+  target: row.target,
+  trigger: row.trigger,
+  extraTriggers: row.extraTriggers,
+  policy: row.policy,
+});
+
+async function verifyRoutineMailInTx(
+  db: Db,
+  deps: AppDeps,
+  row: RoutineRow,
+  agentId: string,
+  accountId: string,
+  folder: string,
+  mail: ParsedMail,
+): Promise<boolean> {
+  const [live] = await db
+    .select()
+    .from(routines)
+    .where(routineSnapshotWhere(row, agentId, accountId, folder));
+  if (!live) return false;
+  const [agent] = await db
+    .select({ archivedAt: agents.archivedAt })
+    .from(agents)
+    .where(eq(agents.id, agentId));
+  if (!agent || agent.archivedAt) return false;
+  const [account] = await db
+    .select()
+    .from(mailConnections)
+    .where(and(eq(mailConnections.id, accountId), eq(mailConnections.workspaceId, row.workspaceId)));
+  if (account?.status !== "active" || (account.via !== "imap" && account.via !== "composio")) return false;
+  const box = (await mailboxesOf(db, agentId)).find((b) => b.accountId === accountId);
+  if (!box || box.level === "none") return false;
+  if (box.policy.folders.length > 0 && !box.policy.folders.includes(folder)) return false;
+  return visible(box.policy, mail, deps.now());
+}
+
 /** Revalidates routine state, agent status, mail connection, and mailbox policy right before each fire. */
 export async function revalidateRoutineMailAccess(
   deps: AppDeps,
@@ -119,25 +169,7 @@ export async function revalidateRoutineMailAccess(
   folder: string,
   mail: ParsedMail,
 ): Promise<boolean> {
-  const [live] = await deps.db
-    .select()
-    .from(routines)
-    .where(routineSnapshotWhere(row, agentId, accountId, folder));
-  if (!live) return false;
-  const [agent] = await deps.db
-    .select({ archivedAt: agents.archivedAt })
-    .from(agents)
-    .where(eq(agents.id, agentId));
-  if (!agent || agent.archivedAt) return false;
-  const [account] = await deps.db
-    .select()
-    .from(mailConnections)
-    .where(and(eq(mailConnections.id, accountId), eq(mailConnections.workspaceId, row.workspaceId)));
-  if (account?.status !== "active" || (account.via !== "imap" && account.via !== "composio")) return false;
-  const box = (await mailboxesOf(deps.db, agentId)).find((b) => b.accountId === accountId);
-  if (!box || box.level === "none") return false;
-  if (box.policy.folders.length > 0 && !box.policy.folders.includes(folder)) return false;
-  return visible(box.policy, mail, deps.now());
+  return verifyRoutineMailInTx(deps.db, deps, row, agentId, accountId, folder, mail);
 }
 
 export async function pollComposio(
@@ -193,29 +225,99 @@ export async function pollComposio(
     return 0;
   }
   const hasFailures = batchResult.failedIds.length > 0;
-  if (batchResult.items.length === 0) {
-    if (!hasFailures && !batchResult.truncated && (batchResult.historyId || batchResult.deltaLink)) {
-      await saveCursor({
-        ...existing,
-        historyId: batchResult.historyId ?? existing.historyId ?? null,
-        deltaLink: batchResult.deltaLink ?? existing.deltaLink ?? null,
-      });
+  const continuationMeta = hasFailures
+    ? {
+        historyId: existing?.historyId ?? null,
+        historyStartId: existing?.historyStartId ?? null,
+        historyPageToken: existing?.historyPageToken ?? null,
+        historyTargetId: existing?.historyTargetId ?? null,
+        deltaLink: existing?.deltaLink ?? null,
+        deltaNextLink: existing?.deltaNextLink ?? null,
+      }
+    : {
+        historyId: batchResult.historyId ?? existing?.historyId ?? null,
+        historyStartId: batchResult.historyStartId,
+        historyPageToken: batchResult.historyPageToken,
+        historyTargetId: batchResult.historyTargetId,
+        deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
+        deltaNextLink: batchResult.deltaNextLink,
+      };
+  if (!existing) {
+    // Baseline existing messages without firing; do not advance cursor/history/delta if any metadata failed.
+    if (hasFailures) return 0;
+    let cursor: ComposioCursor | null = null;
+    for (const item of batchResult.items) {
+      cursor = advanceComposioCursor(
+        cursor,
+        account.id,
+        trigger.folder,
+        { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
+        {
+          historyId: batchResult.truncated ? null : batchResult.historyId,
+          deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
+          historyStartId: null,
+          historyPageToken: null,
+          historyTargetId: null,
+          deltaNextLink: null,
+        },
+      );
     }
+    if (!cursor) {
+      cursor = {
+        accountId: account.id,
+        folder: trigger.folder,
+        uidValidity: null,
+        lastUid: 0,
+        watermarkMs: 0,
+        seenAtWatermark: [],
+        historyId: batchResult.truncated ? null : batchResult.historyId,
+        deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
+      };
+    }
+    await saveCursor(cursor);
     return 0;
   }
   const batch = batchResult.items.slice(0, MAX_PER_POLL);
+  const deferredIds = [...batchResult.overflowIds, ...batchResult.items.slice(batch.length).map((i) => i.id)];
+  const prevPendingSet = new Set(existing.pendingIds ?? []);
+  const pendingFailures = new Set(batchResult.failedIds);
+  const pendingCarry = new Set<string>(deferredIds);
+  for (const item of batch) {
+    if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
+  }
+  const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
+  const holdContinuation = {
+    historyId: existing.historyId ?? null,
+    historyStartId: existing.historyStartId ?? null,
+    historyPageToken: existing.historyPageToken ?? null,
+    historyTargetId: existing.historyTargetId ?? null,
+    deltaLink: existing.deltaLink ?? null,
+    deltaNextLink: existing.deltaNextLink ?? null,
+  };
+  if (batch.length === 0) {
+    await saveCursor(
+      cursorWithMeta(existing, account.id, trigger.folder, {
+        ...continuationMeta,
+        pendingIds: nextPendingList(),
+      }),
+    );
+    return 0;
+  }
   const filter = trigger.filter;
   const now = deps.now();
   const steps: (
     | { kind: "drop"; id: string; timestampMs: number }
     | { kind: "fire"; id: string; timestampMs: number; mail: ParsedMail; context: RoutineContext }
   )[] = [];
+  let fetchFailed = false;
   for (const summary of batch) {
     let mail: Awaited<ReturnType<typeof readMessage>>;
     try {
       mail = await readMessage(deps, account, summary.id, { folder: trigger.folder });
     } catch (err) {
-      // Isolate individual fetch failure: stop before this message so cursor never skips past it.
+      // Isolate individual fetch failure: stop before this message and keep it pending so next poll retries it.
+      pendingFailures.add(summary.id);
+      fetchFailed = true;
       log.warn("routine.email_fetch_failed", { routineId: row.id, messageId: summary.id, err });
       break;
     }
@@ -249,52 +351,84 @@ export async function pollComposio(
       },
     });
   }
-  if (steps.length === 0) return 0;
+  const persistPendingOnly = () =>
+    saveCursor(
+      cursorWithMeta(existing, account.id, trigger.folder, {
+        ...holdContinuation,
+        pendingIds: nextPendingList(),
+      }),
+    );
+  if (steps.length === 0) {
+    if (fetchFailed || hasFailures) await persistPendingOnly();
+    return 0;
+  }
   const firstFire = steps.findIndex((s) => s.kind === "fire");
   let cursor: ComposioCursor = existing;
+  const applyStepCursor = (
+    step: { id: string; timestampMs: number },
+    isFinalStep: boolean,
+  ): ComposioCursor => {
+    pendingCarry.delete(step.id);
+    pendingFailures.delete(step.id);
+    const remainingFailures = pendingFailures.size > 0 || fetchFailed;
+    return advanceComposioCursor(cursor, account.id, trigger.folder, step, {
+      holdWatermark: remainingFailures,
+      pendingIds: nextPendingList(),
+      ...(remainingFailures || !isFinalStep ? holdContinuation : continuationMeta),
+    });
+  };
   if (firstFire === -1) {
-    for (const step of steps) {
-      cursor = advanceComposioCursor(cursor, account.id, trigger.folder, step);
-    }
-    if (!hasFailures && !batchResult.truncated && batchResult.items.length === steps.length) {
-      cursor.historyId = batchResult.historyId ?? cursor.historyId ?? null;
-      cursor.deltaLink = batchResult.deltaLink ?? cursor.deltaLink ?? null;
+    for (let i = 0; i < steps.length; i++) {
+      cursor = applyStepCursor(steps[i] as (typeof steps)[number], i === steps.length - 1);
     }
     await saveCursor(cursor);
     return 0;
   }
-  for (const step of steps.slice(0, firstFire)) {
-    cursor = advanceComposioCursor(cursor, account.id, trigger.folder, step);
+  for (let i = 0; i < firstFire; i++) {
+    cursor = applyStepCursor(steps[i] as (typeof steps)[number], false);
     if (!(await saveCursor(cursor))) return 0;
   }
   const queue = steps
     .slice(firstFire)
     .filter((s): s is Extract<(typeof steps)[number], { kind: "fire" }> => s.kind === "fire");
-  let cursorState = cursor;
+  const snapshot = routineFireSnapshot(row);
   busy.add(row.id);
   deps.runtime.track(
     (async () => {
       try {
-        for (const step of steps.slice(firstFire)) {
+        for (let i = firstFire; i < steps.length; i++) {
+          const step = steps[i] as (typeof steps)[number];
+          const isFinal = i === steps.length - 1;
           if (step.kind === "drop") {
-            cursorState = advanceComposioCursor(cursorState, account.id, trigger.folder, step);
-            if (!(await saveCursor(cursorState))) return;
+            cursor = applyStepCursor(step, isFinal);
+            if (!(await saveCursor(cursor))) return;
             continue;
-          }
-          if (
-            !(await revalidateRoutineMailAccess(deps, row, agentId, account.id, trigger.folder, step.mail))
-          ) {
-            return;
           }
           const { run } = await fireRoutine(deps, row.id, {
             trigger: "email",
             key: emailKey(account.id, trigger.folder, null, step.id),
             context: step.context,
+            expectSnapshot: snapshot,
+            verifyInTx: (tx) =>
+              verifyRoutineMailInTx(
+                tx as unknown as Db,
+                deps,
+                row,
+                agentId,
+                account.id,
+                trigger.folder,
+                step.mail,
+              ),
           });
-          if (!run || (run.status === "skipped" && (run.reason === "overlap" || run.reason === "paused")))
+          if (
+            !run ||
+            (run.status === "skipped" &&
+              (run.reason === "overlap" || run.reason === "paused" || run.reason === "changed"))
+          ) {
             return;
-          cursorState = advanceComposioCursor(cursorState, account.id, trigger.folder, step);
-          if (!(await saveCursor(cursorState))) return;
+          }
+          cursor = applyStepCursor(step, isFinal);
+          if (!(await saveCursor(cursor))) return;
         }
       } finally {
         busy.delete(row.id);
@@ -408,22 +542,30 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   // has an execution for it (it ran, failed with a retry set, went into the queue or already existed with the same
   // key); a busy routine that skips returns `overlap` (and one paused in the middle of the batch, `paused`) and the
   // message stays for next time.
+  const snapshot = routineFireSnapshot(row);
   busy.add(row.id);
   deps.runtime.track(
     (async () => {
       try {
         for (const item of queue) {
-          if (
-            !(await revalidateRoutineMailAccess(deps, row, agentId, account.id, trigger.folder, item.mail))
-          ) {
-            return;
-          }
           const { run } = await fireRoutine(deps, row.id, {
             trigger: "email",
             key: emailKey(account.id, trigger.folder, found.uidValidity, item.uid),
             context: item.context,
+            expectSnapshot: snapshot,
+            verifyInTx: (tx) =>
+              verifyRoutineMailInTx(
+                tx as unknown as Db,
+                deps,
+                row,
+                agentId,
+                account.id,
+                trigger.folder,
+                item.mail,
+              ),
           });
-          if (!run || (run.status === "skipped" && (run.reason === "overlap" || run.reason === "paused"))) {
+          if (!run || (run.status === "skipped" && run.reason === "changed")) return;
+          if (run.status === "skipped" && (run.reason === "overlap" || run.reason === "paused")) {
             await save(item.uid - 1);
             return;
           }

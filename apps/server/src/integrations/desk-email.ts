@@ -14,6 +14,7 @@ import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
 import {
   advanceComposioCursor,
   type ComposioCursor,
+  cursorWithMeta,
   listMessages,
   parseComposioCursor,
   pollComposioFolder,
@@ -94,7 +95,7 @@ const SINGLE_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const isValidHostname = (v: string) => v.length <= 253 && DOMAIN_RE.test(v) && !isIPv4(v);
 
-export type MailAuthProfile = "custom" | "gmail" | "fastmail" | "outlook" | "icloud" | "yahoo" | "zoho";
+export type MailAuthProfile = "custom" | "gmail" | "fastmail" | "outlook";
 
 export interface MailAuthTrust {
   profile: MailAuthProfile;
@@ -108,21 +109,6 @@ const PRESET_AUTH_TRUST: Readonly<Record<string, PresetTrust>> = {
   gmail: { profile: "gmail", exactAuthServIds: ["mx.google.com"], authServSuffixes: [] },
   fastmail: { profile: "fastmail", exactAuthServIds: [], authServSuffixes: ["messagingengine.com"] },
   outlook: { profile: "outlook", exactAuthServIds: [], authServSuffixes: ["protection.outlook.com"] },
-  icloud: {
-    profile: "icloud",
-    exactAuthServIds: ["mx.mail.icloud.com"],
-    authServSuffixes: ["mail.icloud.com", "icloud.com", "me.com"],
-  },
-  yahoo: {
-    profile: "yahoo",
-    exactAuthServIds: [],
-    authServSuffixes: ["yahoo.com", "yahoodns.net", "yahoo-inc.com"],
-  },
-  zoho: {
-    profile: "zoho",
-    exactAuthServIds: ["mx.zoho.com"],
-    authServSuffixes: ["zoho.com", "zoho.eu", "zoho.in", "zohomail.com", "zohocorp.com"],
-  },
 };
 
 export function normalizeEmailAuthServId(raw?: string | null): string | null {
@@ -868,7 +854,6 @@ function inspectFromComments(
 interface ReceivedWalkState {
   gmailIngressCrossed: boolean;
   fastmailMilterHost: string | null;
-  providerIngressCrossed?: boolean;
 }
 
 function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: ReceivedWalkState): boolean {
@@ -951,21 +936,6 @@ function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: Receive
     );
   }
 
-  if (trust.profile === "icloud" || trust.profile === "yahoo" || trust.profile === "zoho") {
-    if (state.providerIngressCrossed) return false;
-    const trusted = (h: string) =>
-      trust.authServSuffixes.some((suf) => domainAligned(h, suf, true)) ||
-      trust.exactAuthServIds.includes(h) ||
-      trust.internalHosts.includes(h);
-    if (!trusted(by)) return false;
-    if (hop.from === null) return true;
-    const from = normalizeHopHost(hop.from);
-    if (!from) return false;
-    if (trusted(from)) return true;
-    state.providerIngressCrossed = true;
-    return true;
-  }
-
   // Explicit accountRef: strictly local no-from delivery or verified loopback-only handoff.
   const isCustomBy = (h: string) => isLoopbackName(h) || isLoopbackIp(h) || trust.internalHosts.includes(h);
   const isCustomFrom = (h: string) =>
@@ -990,7 +960,6 @@ export function isSenderAuthenticated(
   const walkState: ReceivedWalkState = {
     gmailIngressCrossed: false,
     fastmailMilterHost: null,
-    providerIngressCrossed: false,
   };
   let [hasPass, dmarcFailed] = [false, false];
   for (const h of headers) {
@@ -1583,7 +1552,28 @@ async function pollOneComposio(
         ),
       );
   const hasFailures = batchResult.failedIds.length > 0;
+  const continuationMeta = {
+    ...(hasFailures
+      ? {
+          historyId: existing?.historyId ?? null,
+          historyStartId: existing?.historyStartId ?? null,
+          historyPageToken: existing?.historyPageToken ?? null,
+          historyTargetId: existing?.historyTargetId ?? null,
+          deltaLink: existing?.deltaLink ?? null,
+          deltaNextLink: existing?.deltaNextLink ?? null,
+        }
+      : {
+          historyId: batchResult.historyId ?? existing?.historyId ?? null,
+          historyStartId: batchResult.historyStartId,
+          historyPageToken: batchResult.historyPageToken,
+          historyTargetId: batchResult.historyTargetId,
+          deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
+          deltaNextLink: batchResult.deltaNextLink,
+        }),
+  };
   if (!existing) {
+    // Baseline existing messages without firing; do not record continuation/history/delta if metadata failed.
+    if (hasFailures) return 0;
     let cursor: ComposioCursor | null = null;
     for (const item of batchResult.items) {
       cursor = advanceComposioCursor(
@@ -1592,8 +1582,12 @@ async function pollOneComposio(
         "INBOX",
         { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
         {
-          historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
-          deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
+          historyId: batchResult.truncated ? null : batchResult.historyId,
+          deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
+          deltaNextLink: null,
+          historyStartId: null,
+          historyPageToken: null,
+          historyTargetId: null,
         },
       );
     }
@@ -1605,31 +1599,55 @@ async function pollOneComposio(
         lastUid: 0,
         watermarkMs: 0,
         seenAtWatermark: [],
-        historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
-        deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
+        historyId: batchResult.truncated ? null : batchResult.historyId,
+        deltaLink: batchResult.truncated ? null : batchResult.deltaLink,
       },
     );
     return 0;
   }
   const fresh = batchResult.items.slice(0, Math.max(1, hooks.maxPerPoll));
+  const deferredIds = [...batchResult.overflowIds, ...batchResult.items.slice(fresh.length).map((i) => i.id)];
+  const prevPendingSet = new Set(existing.pendingIds ?? []);
+  const pendingFailures = new Set(batchResult.failedIds);
+  const pendingCarry = new Set<string>(deferredIds);
+  for (const item of fresh) {
+    if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
+  }
+  const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
+  const holdContinuation = {
+    historyId: existing.historyId ?? null,
+    historyStartId: existing.historyStartId ?? null,
+    historyPageToken: existing.historyPageToken ?? null,
+    historyTargetId: existing.historyTargetId ?? null,
+    deltaLink: existing.deltaLink ?? null,
+    deltaNextLink: existing.deltaNextLink ?? null,
+  };
   if (fresh.length === 0) {
-    if (!hasFailures && !batchResult.truncated && (batchResult.historyId || batchResult.deltaLink)) {
-      await save({
-        ...existing,
-        historyId: batchResult.historyId ?? existing.historyId ?? null,
-        deltaLink: batchResult.deltaLink ?? existing.deltaLink ?? null,
-      });
-    }
+    const metaPending = nextPendingList();
+    await save(
+      cursorWithMeta(existing, account.id, "INBOX", {
+        ...continuationMeta,
+        pendingIds: metaPending,
+      }),
+    );
     return 0;
   }
   let ingested = 0;
   let cursor: ComposioCursor = existing;
-  for (const item of fresh) {
+  for (let i = 0; i < fresh.length; i++) {
+    const item = fresh[i] as (typeof fresh)[number];
     let msg: Awaited<ReturnType<typeof readMessage>>;
     try {
       msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
     } catch (err) {
-      // Stop advancing cursor before the failed item so the next poll retries it.
+      // Stop advancing watermark before the failed item and keep it in pendingIds so next poll retries it.
+      pendingFailures.add(item.id);
+      await save(
+        cursorWithMeta(cursor, account.id, "INBOX", {
+          ...holdContinuation,
+          pendingIds: nextPendingList(),
+        }),
+      );
       log.warn("desk.email_fetch_failed", { bridgeId: bridge.id, messageId: item.id, err });
       return ingested;
     }
@@ -1644,10 +1662,24 @@ async function pollOneComposio(
     );
     if (res === "stopped") return ingested;
     if (res === "created") ingested++;
-    cursor = advanceComposioCursor(cursor, account.id, "INBOX", {
-      id: msg.id,
-      timestampMs: item.timestampMs ?? (Date.parse(msg.date ?? "") || 0),
-    });
+    pendingCarry.delete(msg.id);
+    pendingFailures.delete(msg.id);
+    const remainingFailures = pendingFailures.size > 0;
+    const isLast = i === fresh.length - 1;
+    cursor = advanceComposioCursor(
+      cursor,
+      account.id,
+      "INBOX",
+      {
+        id: msg.id,
+        timestampMs: item.timestampMs ?? (Date.parse(msg.date ?? "") || 0),
+      },
+      {
+        holdWatermark: remainingFailures,
+        pendingIds: nextPendingList(),
+        ...(remainingFailures || !isLast ? holdContinuation : continuationMeta),
+      },
+    );
     await save(cursor);
   }
   return ingested;

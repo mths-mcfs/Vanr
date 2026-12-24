@@ -19,6 +19,7 @@ import type { AppDeps } from "./context";
 import { HttpError } from "./http";
 import { mailboxesOf, sentOutOf, transmitMail } from "./integrations/mail";
 import { actionMode } from "./integrations/mail-rules";
+import { isMailSendUncertain } from "./integrations/smtp";
 import { log } from "./logger";
 import { postMessage, publishActions } from "./messages";
 
@@ -30,6 +31,7 @@ const mailItem = z.object({
   accountId: z.string().min(1),
   envelope: z.object({ from: z.string().min(1), to: z.array(z.string().min(1)).min(1) }),
   raw: z.string(),
+  threadId: z.string().min(1).max(1024).nullable().optional(),
   /** Reservation of the daily send quota: it goes back if the send is canceled or fails before going out. */
   usageId: z.string().min(1),
 });
@@ -205,6 +207,21 @@ async function deliver(deps: AppDeps, id: string): Promise<boolean> {
       // it is sent, never sent again, and the receipt doesn't say it failed.
       log.warn("outbox.sent_with_error", { id: row.id, error });
       await db.update(outbox).set({ status: "sent", sentAt: deps.now(), error }).where(eq(outbox.id, row.id));
+    } else if (isMailSendUncertain(err)) {
+      // Delivery outcome is unknown (e.g. network drop or 5xx during send): keep status "sending" so it is
+      // never retried, retain the quota reservation, and mark the receipt as uncertain/ambiguous.
+      ok = false;
+      log.warn("outbox.send_uncertain", { id: row.id, kind: row.kind, error });
+      const receiptError = `Delivery uncertain: ${error}`.slice(0, 300);
+      await db.transaction(async (tx) => {
+        await tx.update(outbox).set({ status: "sending", error }).where(eq(outbox.id, row.id));
+        await tx
+          .update(reversibleActions)
+          .set({
+            params: sql`${reversibleActions.params} || ${JSON.stringify({ uncertain: true, failed: receiptError })}::jsonb`,
+          })
+          .where(sql`${reversibleActions.params}->>'outboxId' = ${row.id}`);
+      });
     } else {
       ok = false;
       log.warn("outbox.send_failed", { id: row.id, kind: row.kind, error });
@@ -304,7 +321,13 @@ async function deliverMail(deps: AppDeps, row: OutboxRow) {
     }) === "off"
   )
     throw new Error("The mailbox is no longer available to this agent");
-  await transmitMail(deps, account, item.envelope, item.raw);
+  await transmitMail(
+    deps,
+    account,
+    item.envelope,
+    item.raw,
+    item.threadId ? { threadId: item.threadId } : undefined,
+  );
 }
 
 type Tx = Parameters<Parameters<AppDeps["db"]["transaction"]>[0]>[0];

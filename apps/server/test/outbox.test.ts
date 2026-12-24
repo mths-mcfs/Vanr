@@ -42,7 +42,16 @@ afterAll(async () => {
   mail.stop();
 }, SERVER_TEST_MS);
 
-const { outbox, reversibleActions, integrationUsage, messages, channelMemberships, agents } = schema;
+const {
+  outbox,
+  reversibleActions,
+  integrationUsage,
+  messages,
+  channelMemberships,
+  agents,
+  agentMailboxes,
+  mailConnections,
+} = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@outbox.test`;
 // Every test starts with nothing due: what a test left queued goes out (or fails) here.
@@ -711,6 +720,119 @@ describe("an email with an undo window", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "uncertain Composio delivery retains quota and marks the receipt uncertain without retry; threadId is forwarded",
+    async () => {
+      const t = await team();
+      const accountId = newId("mail");
+      const address = `agent${++n}@gmail.com`;
+      const now = new Date();
+      await server.deps.db.insert(mailConnections).values({
+        id: accountId,
+        workspaceId: t.workspaceId,
+        provider: "gmail",
+        preset: null,
+        via: "composio",
+        address,
+        label: "Composio",
+        status: "active",
+        secret: createSealer(server.deps.config.authSecret, "mail").seal(
+          JSON.stringify({ via: "composio", connectedAccountId: `ca_${accountId}` }),
+        ),
+        createdBy: t.ana.user.id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await server.deps.db.insert(agentMailboxes).values({
+        agentId: t.agentId,
+        accountId,
+        workspaceId: t.workspaceId,
+        level: "read_write",
+        policy: {
+          folders: [],
+          senderAllowlist: [],
+          lookbackDays: null,
+          recipientAllowlist: ["@client.test"],
+          sendsPerDay: 5,
+          autoSend: true,
+          senderAddress: null,
+        },
+      });
+      let failNext = true;
+      const sentBodies: Record<string, unknown>[] = [];
+      const fetchExternal = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as { body?: Record<string, unknown> };
+          if (failNext) {
+            failNext = false;
+            return new Response("upstream timeout", { status: 500 });
+          }
+          sentBodies.push(req.body ?? {});
+          return Response.json({ status: 200, data: { id: "sent-1" } });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const composioDeps: AppDeps = {
+        ...withWakeAt([]),
+        db: asNonPrincipalMailbox(server.deps),
+        config: {
+          ...server.deps.config,
+          integrations: {
+            ...server.deps.config.integrations,
+            composio: { apiKey: "composio-test-key", apiUrl: "https://composio.test", authConfigs: {} },
+          },
+        },
+        fetchExternal,
+      };
+      const queue = async (threadId?: string) => {
+        const usageId = await reserveUsage(server.deps, {
+          workspaceId: t.workspaceId,
+          agentId: t.agentId,
+          resourceId: accountId,
+          kind: "mail_send",
+          cap: 5,
+        });
+        if (!usageId) throw new Error("no quota");
+        const raw = `From: ${address}\r\nTo: joao@client.test\r\nSubject: Re: Order\r\n\r\nOn it.\r\n`;
+        return queueSend(t.ctx(composioDeps), {
+          kind: "mail",
+          payload: {
+            accountId,
+            envelope: { from: address, to: ["joao@client.test"] },
+            raw,
+            usageId,
+            ...(threadId ? { threadId } : {}),
+          },
+          title: "joao@client.test",
+        });
+      };
+      // B7: uncertain delivery keeps status "sending", retains quota, marks receipt uncertain, never retries.
+      const uncertain = await queue("th-uncertain");
+      later();
+      expect(await deliverDue(composioDeps)).toBe(0);
+      expect((await rowOf(uncertain.id))?.status).toBe("sending");
+      expect(
+        await server.deps.db
+          .select()
+          .from(integrationUsage)
+          .where(eq(integrationUsage.workspaceId, t.workspaceId)),
+      ).toHaveLength(1);
+      expect((await actionOf(uncertain.id))?.params.uncertain).toBe(true);
+      expect(String((await actionOf(uncertain.id))?.params.failed)).toContain("Delivery uncertain");
+      expect(await deliverDue(composioDeps)).toBe(0);
+      expect(sentBodies).toHaveLength(0);
+
+      // SF5: queued reply forwards threadId to Gmail POST /messages/send.
+      const reply = await queue("th-reply-42");
+      later();
+      expect(await deliverDue(composioDeps)).toBe(1);
+      expect((await rowOf(reply.id))?.status).toBe("sent");
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]?.threadId).toBe("th-reply-42");
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("stopping the server", () => {
@@ -820,6 +942,35 @@ function failingQuotaDelete(deps: AppDeps): AppDeps["db"] {
             }),
           ),
         );
+    },
+  });
+}
+
+/**
+ * Module-test double: projects `agentMailboxes` rows as `isPrimary: false` without relaxing S8 or the DB's
+ * `agents_principal_chk` constraint, so `deliverMail` reaches `transmitComposioMail` against real SQL tables.
+ */
+function asNonPrincipalMailbox(deps: AppDeps): AppDeps["db"] {
+  return new Proxy(deps.db, {
+    get(target, prop) {
+      if (prop !== "select") return Reflect.get(target, prop, target);
+      return (fields: Any) => {
+        const query: Any = target.select(fields);
+        return {
+          from(table: Any) {
+            const q: Any = query.from(table);
+            if (table !== agentMailboxes) return q;
+            return {
+              innerJoin: (...j: Any[]) => ({
+                where: async (...w: Any[]) => {
+                  const rows: Any[] = await q.innerJoin(...j).where(...w);
+                  return rows.map((r) => ({ ...r, isPrimary: false }));
+                },
+              }),
+            };
+          },
+        };
+      };
     },
   });
 }

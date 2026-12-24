@@ -233,6 +233,18 @@ describe("Composio Outlook/Graph mailbox", () => {
     attachments: [{ name: "order.pdf" }],
   });
 
+  const wellKnownMap: Record<string, { id: string; displayName: string; wellKnownName: string }> = {
+    inbox: { id: "f-inbox", displayName: "Inbox", wellKnownName: "inbox" },
+    sentitems: { id: "f-sent", displayName: "Sent Items", wellKnownName: "sentitems" },
+    deleteditems: { id: "f-trash", displayName: "Deleted Items", wellKnownName: "deleteditems" },
+  };
+  const wellKnownReply = (pathname: string) => {
+    const m = /\/mailFolders\/([^/]+)$/.exec(pathname);
+    if (!m) return null;
+    const hit = wellKnownMap[(m[1] ?? "").toLowerCase()];
+    return hit ? proxy(hit) : proxy({ error: { code: "ErrorItemNotFound" } }, 404);
+  };
+
   test("lists, searches, reads with headers select, and sends MIME sendMail preserving threading & Auto-Submitted", async () => {
     const sent: ProxyCall[] = [];
     const h = harness((call) => {
@@ -247,6 +259,8 @@ describe("Composio Outlook/Graph mailbox", () => {
           ],
         });
       }
+      const wk = wellKnownReply(url.pathname);
+      if (wk) return wk;
       if (url.pathname.endsWith("/mailFolders/f-inbox/messages")) {
         expect(url.searchParams.get("$select")).not.toContain("body");
         return proxy({
@@ -353,6 +367,8 @@ describe("Composio Outlook/Graph mailbox", () => {
           ],
         });
       }
+      const wk = wellKnownReply(url.pathname);
+      if (wk) return wk;
       if (url.pathname.endsWith("/messages/wrong-folder")) {
         return proxy(
           graphMessage({
@@ -631,35 +647,97 @@ describe("Composio proxy failures", () => {
     });
     expect(fbBatch.items.map((m) => m.id)).toEqual(["fb1"]);
 
-    // Graph deltaLink 410 falls back cleanly to temporal watermark query.
+    // Graph delta bootstrap, nextLink continuation, and 410 recovery.
+    const seenEndpoints: string[] = [];
     const hDelta = harness((call) => {
+      seenEndpoints.push(call.endpoint);
       const url = new URL(call.endpoint);
-      if (url.pathname.endsWith("/mailFolders")) {
-        return proxy({ value: [{ id: "f-inbox", displayName: "Inbox", wellKnownName: "inbox" }] });
+      if (url.pathname.endsWith("/mailFolders/inbox")) {
+        return proxy({ id: "f-inbox", displayName: "Caixa de Entrada" });
       }
-      if (url.pathname.includes("/delta")) return new Response("gone", { status: 410 });
-      return proxy({
-        value: [
-          {
-            id: "g-fb1",
-            parentFolderId: "f-inbox",
-            subject: "Recovered",
-            from: { emailAddress: { address: "a@b.test" } },
-            receivedDateTime: "2026-11-14T12:10:00Z",
-            isRead: false,
-          },
-        ],
-      });
+      if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+        return proxy({ id: "f-trash", displayName: "Itens Excluídos" });
+      }
+      if (url.searchParams.get("$deltatoken") === "old") return new Response("gone", { status: 410 });
+      if (url.pathname.includes("/delta")) {
+        if (url.searchParams.get("$skiptoken") === "p2") {
+          return proxy({
+            value: [
+              {
+                id: "g-d2",
+                parentFolderId: "f-inbox",
+                subject: "Delta2",
+                from: { emailAddress: { address: "a@b.test" } },
+                receivedDateTime: "2026-11-14T12:12:00Z",
+                isRead: false,
+              },
+            ],
+            "@odata.deltaLink":
+              "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=fresh",
+          });
+        }
+        return proxy({
+          value: [
+            {
+              id: "g-d1",
+              parentFolderId: "f-inbox",
+              subject: "Delta1",
+              from: { emailAddress: { address: "a@b.test" } },
+              receivedDateTime: "2026-11-14T12:10:00Z",
+              isRead: false,
+            },
+          ],
+          ...(url.searchParams.get("$deltatoken") === "fresh"
+            ? {
+                "@odata.deltaLink":
+                  "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=next",
+              }
+            : {
+                "@odata.nextLink":
+                  "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$skiptoken=p2",
+              }),
+        });
+      }
+      return new Response("unexpected", { status: 404 });
     });
-    const gFb = await pollComposioFolder(hDelta.deps, accountOf("outlook"), "INBOX", {
+    const gFb = await pollComposioFolder(
+      hDelta.deps,
+      accountOf("outlook"),
+      "INBOX",
+      {
+        accountId: "mail_outlook",
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: 1000,
+        watermarkMs: 1000,
+        seenAtWatermark: [],
+        deltaLink: "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=old",
+      },
+      { maxItems: 1 },
+    );
+    expect(gFb.items.map((m) => m.id)).toEqual(["g-d1"]);
+    expect(gFb.deltaNextLink).toContain("$skiptoken=p2");
+    expect(seenEndpoints.some((e) => e.includes("/messages/delta?$select="))).toBe(true);
+    const gNext = await pollComposioFolder(hDelta.deps, accountOf("outlook"), "INBOX", {
       accountId: "mail_outlook",
       folder: "INBOX",
       uidValidity: null,
       lastUid: 1000,
       watermarkMs: 1000,
       seenAtWatermark: [],
-      deltaLink: "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=old",
+      deltaNextLink: gFb.deltaNextLink,
     });
-    expect(gFb.items.map((m) => m.id)).toEqual(["g-fb1"]);
+    expect(gNext.items.map((m) => m.id)).toEqual(["g-d2"]);
+    expect(gNext.deltaLink).toContain("$deltatoken=fresh");
+    await pollComposioFolder(hDelta.deps, accountOf("outlook"), "INBOX", {
+      accountId: "mail_outlook",
+      folder: "INBOX",
+      uidValidity: null,
+      lastUid: 1000,
+      watermarkMs: 1000,
+      seenAtWatermark: [],
+      deltaLink: gNext.deltaLink,
+    });
+    expect(seenEndpoints.at(-1)).toContain("$deltatoken=fresh");
   });
 });

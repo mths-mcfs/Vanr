@@ -207,6 +207,7 @@ export interface OutgoingMail {
   text: string;
   inReplyTo?: string | null;
   references?: string | null;
+  threadId?: string | null;
 }
 
 /** The message as it leaves the mailbox: from the policy's sender (else the account), with a fresh Message-ID. */
@@ -251,7 +252,13 @@ async function send(ctx: ToolContext, b: Box, mail: OutgoingMail): Promise<strin
     const { envelope, raw } = composeMail(ctx.deps, b.account, b.box.policy, mail);
     await queueSend(ctx, {
       kind: "mail",
-      payload: { accountId: b.account.id, envelope, raw, usageId: reserved },
+      payload: {
+        accountId: b.account.id,
+        envelope,
+        raw,
+        usageId: reserved,
+        ...(mail.threadId ? { threadId: mail.threadId } : {}),
+      },
       title: mail.to.join(", "),
     });
   } catch (err) {
@@ -633,7 +640,8 @@ const mailOrganize = define({
       const id = String(input.uid);
       if (input.markRead) await modifyMessage(ctx.deps, b.account, id, { markRead: true });
       if (input.flag) await modifyMessage(ctx.deps, b.account, id, { flag: true });
-      if (resolvedMoveTo) await moveMessage(ctx.deps, b.account, id, resolvedMoveTo);
+      if (resolvedMoveTo)
+        await moveMessage(ctx.deps, b.account, id, resolvedMoveTo, { folder: input.folder });
       return "Done.";
     }
     if (input.moveTo) folderAllowed(b.box.policy, input.moveTo);
@@ -736,7 +744,14 @@ async function replyTarget(
   policy: schema.MailPolicyRow,
   input: Pick<z.infer<typeof replyInput>, "folder" | "uid" | "replyAll">,
 ) {
-  const { mail, replyTo } = await readOneFor(deps, account, policy, input.folder, input.uid, deps.now());
+  const { mail, replyTo, threadId } = await readOneFor(
+    deps,
+    account,
+    policy,
+    input.folder,
+    input.uid,
+    deps.now(),
+  );
   // The reply goes to Reply-To when it names one address, else the one unambiguous sender.
   const target = (replyTo ?? mail.fromAddress)?.trim().toLowerCase() ?? null;
   if (!target) throw new ToolInputError("That message has no single sender to reply to.");
@@ -746,7 +761,7 @@ async function replyTarget(
     throw new ToolInputError("That message is from this mailbox; send a new email instead.");
   const cc = input.replyAll ? [...mail.to, ...mail.cc].filter((a) => a !== self && !to.includes(a)) : [];
   const subject = /^re:/i.test(mail.subject) ? mail.subject : `Re: ${mail.subject}`;
-  return { mail, to, cc, subject };
+  return { mail, to, cc, subject, threadId };
 }
 
 const mailReply = define({
@@ -763,7 +778,11 @@ const mailReply = define({
         ctx,
         b,
         { to: t.to, cc: t.cc, subject: t.subject, text: input.text, thread: participants(t.mail) },
-        { action: "reply", title: `Reply to ${t.to.join(", ")}`, payload: { inReplyTo: t.mail.messageId } },
+        {
+          action: "reply",
+          title: `Reply to ${t.to.join(", ")}`,
+          payload: { inReplyTo: t.mail.messageId, ...(t.threadId ? { threadId: t.threadId } : {}) },
+        },
       )),
       editable: ["text"],
     };
@@ -780,6 +799,7 @@ const mailReply = define({
       text: input.text,
       inReplyTo: t.mail.messageId,
       references,
+      threadId: t.threadId,
     });
   },
 });
@@ -903,7 +923,7 @@ const mailDelete = define({
       const trash = await folderOfRole(ctx.deps, b.account, "trash", "Trash");
       folderAllowed(b.box.policy, trash);
       await readOneFor(ctx.deps, b.account, b.box.policy, input.folder, input.uid, ctx.deps.now(), true);
-      await moveMessage(ctx.deps, b.account, String(input.uid), trash);
+      await moveMessage(ctx.deps, b.account, String(input.uid), trash, { folder: input.folder });
       return "Moved to the trash.";
     }
     await withImap(ctx.deps, b.account, async (imap) => {

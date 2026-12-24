@@ -125,18 +125,26 @@ export const graphList = z.object({
   "@odata.nextLink": z.string().optional(),
   "@odata.deltaLink": z.string().optional(),
 });
+export const graphFolder = z.object({
+  id: z.string().min(1),
+  displayName: z.string(),
+  wellKnownName: z.string().nullable().optional(),
+});
 export const graphFolders = z.object({
-  value: z.array(
-    z.object({
-      id: z.string().min(1),
-      displayName: z.string(),
-      wellKnownName: z.string().nullable().optional(),
-    }),
-  ),
+  value: z.array(graphFolder),
   "@odata.nextLink": z.string().optional(),
 });
 export const graphChanged = z.object({ id: z.string().optional() });
-export const graphSend = z.union([z.null(), z.literal(""), z.object({ id: z.string().optional() })]);
+const isPlainEmptyObject = (v: unknown) => {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return (proto === Object.prototype || proto === null) && Object.keys(v).length === 0;
+};
+export const graphSend = z
+  .unknown()
+  .refine((v) => v === null || v === undefined || v === "" || isPlainEmptyObject(v), {
+    message: "Graph sendMail returned an unexpected non-empty body",
+  });
 
 // ---- normalized message shapes ----
 
@@ -510,6 +518,43 @@ async function listGraphFoldersRaw(deps: AppDeps, account: MailAccountRow, signa
   return folders.slice(0, MAX_POLL_ITEMS);
 }
 
+async function fetchGraphWellKnown(
+  deps: AppDeps,
+  account: MailAccountRow,
+  wellKnown: string,
+  signal?: AbortSignal,
+): Promise<{ id: string; displayName: string; wellKnownName?: string | null } | null> {
+  try {
+    const data = await callProxy(deps, account, graphFolder, {
+      method: "GET",
+      endpoint: `${GRAPH}/mailFolders/${encodeURIComponent(wellKnown)}`,
+      signal,
+    });
+    return { ...data, id: assertValidOpaqueId(data.id, "folder") };
+  } catch (err) {
+    if (err instanceof HttpError && err.message.includes("provider status 404")) return null;
+    throw err;
+  }
+}
+
+async function graphWellKnownIdMap(
+  deps: AppDeps,
+  account: MailAccountRow,
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  const byId = new Map<string, string>();
+  const entries = await Promise.all(
+    Object.keys(GRAPH_WELL_KNOWN).map(async (wk) => {
+      const folder = await fetchGraphWellKnown(deps, account, wk, signal);
+      return folder ? ([folder.id, wk] as const) : null;
+    }),
+  );
+  for (const entry of entries) {
+    if (entry) byId.set(entry[0], entry[1]);
+  }
+  return byId;
+}
+
 export async function listFolders(deps: AppDeps, account: MailAccountRow): Promise<ImapFolder[]> {
   const auth = composioAuth(deps, account);
   if (auth.provider === "gmail") {
@@ -526,9 +571,13 @@ export async function listFolders(deps: AppDeps, account: MailAccountRow): Promi
     }
     return out;
   }
-  const items = await listGraphFoldersRaw(deps, account);
+  const [items, wellKnownIds] = await Promise.all([
+    listGraphFoldersRaw(deps, account),
+    graphWellKnownIdMap(deps, account),
+  ]);
   return items.map((f) => {
-    const wellKnown = GRAPH_WELL_KNOWN[(f.wellKnownName ?? "").toLowerCase()];
+    const wk = wellKnownIds.get(f.id) ?? (f.wellKnownName ?? "").toLowerCase();
+    const wellKnown = GRAPH_WELL_KNOWN[wk];
     return wellKnown
       ? folderEntry(wellKnown[1], wellKnown[0])
       : { name: f.displayName, special: null, roles: [] };
@@ -563,6 +612,18 @@ export async function resolveGmailFolder(
   };
 }
 
+async function requireDeletedItemsId(
+  deps: AppDeps,
+  account: MailAccountRow,
+  signal?: AbortSignal,
+): Promise<string> {
+  const deleted = await fetchGraphWellKnown(deps, account, "deleteditems", signal);
+  if (!deleted) {
+    throw new HttpError(502, "mail.unreachable", "Could not resolve Graph deleteditems folder");
+  }
+  return deleted.id;
+}
+
 export async function resolveGraphFolder(
   deps: AppDeps,
   account: MailAccountRow,
@@ -572,7 +633,33 @@ export async function resolveGraphFolder(
   const trimmed = assertValidGraphFolderInput(name ?? "INBOX");
   const key = normalizeFolderKey(trimmed);
   const wellKnown = GRAPH_ALIASES[key];
-  const folders = await listGraphFoldersRaw(deps, account, signal);
+  if (wellKnown) {
+    if (wellKnown === "deleteditems") {
+      const deletedId = await requireDeletedItemsId(deps, account, signal);
+      return { id: deletedId, isTrash: true, canonicalName: GRAPH_WELL_KNOWN.deleteditems?.[0] ?? "Trash" };
+    }
+    const [target, deletedId] = await Promise.all([
+      fetchGraphWellKnown(deps, account, wellKnown, signal),
+      requireDeletedItemsId(deps, account, signal),
+    ]);
+    if (target) {
+      const isTrash =
+        target.id === deletedId ||
+        (target.wellKnownName ?? "").toLowerCase() === "deleteditems" ||
+        TRASH_ALIASES.has(key) ||
+        TRASH_ALIASES.has(normalizeFolderKey(target.displayName));
+      const sys = GRAPH_WELL_KNOWN[wellKnown];
+      return {
+        id: target.id,
+        isTrash,
+        canonicalName: isTrash ? "Trash" : (sys?.[0] ?? target.displayName),
+      };
+    }
+  }
+  const [folders, deletedId] = await Promise.all([
+    listGraphFoldersRaw(deps, account, signal),
+    requireDeletedItemsId(deps, account, signal),
+  ]);
   const hit =
     folders.find((f) => f.id === trimmed) ??
     (wellKnown ? folders.find((f) => (f.wellKnownName ?? "").toLowerCase() === wellKnown) : undefined) ??
@@ -580,13 +667,16 @@ export async function resolveGraphFolder(
   if (!hit) throw new HttpError(400, "mail.folder_not_found", "Folder not found");
   const safeId = assertValidOpaqueId(hit.id, "folder");
   const wk = (hit.wellKnownName ?? "").toLowerCase();
+  const isTrash =
+    safeId === deletedId ||
+    wk === "deleteditems" ||
+    TRASH_ALIASES.has(key) ||
+    TRASH_ALIASES.has(normalizeFolderKey(hit.displayName));
+  if (isTrash) return { id: safeId, isTrash: true, canonicalName: "Trash" };
   const sys = GRAPH_WELL_KNOWN[wk];
   return {
     id: safeId,
-    isTrash:
-      wk === "deleteditems" ||
-      TRASH_ALIASES.has(key) ||
-      TRASH_ALIASES.has(normalizeFolderKey(hit.displayName)),
+    isTrash: false,
     canonicalName: sys?.[0] ?? hit.displayName,
   };
 }

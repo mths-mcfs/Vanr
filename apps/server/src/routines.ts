@@ -60,6 +60,7 @@ import {
   existingDm,
   isPublicChannel,
   openDm,
+  openDmTx,
   readableChannelsSql,
 } from "./channels";
 import { claim as claimEffect } from "./claims";
@@ -946,6 +947,18 @@ export const carriesContext = (trigger: RoutineTrigger) =>
 export const contextChars = (triggers: RoutineTrigger[]) =>
   triggers.some(carriesContext) ? ROUTINE_CONTEXT_CHARS + CONTEXT_SEPARATOR.length : 0;
 
+/** Routine binding snapshot checked atomically inside the fire transaction to prevent TOCTOU redirection. */
+export interface FireSnapshot {
+  version: number;
+  active?: boolean;
+  agentId: string | null;
+  sectorId: string | null;
+  target: unknown;
+  trigger: unknown;
+  extraTriggers: unknown;
+  policy: unknown;
+}
+
 /** A fire: what fired it, the dedupe key and the scheduled time (schedule and "once"). */
 export interface Fire {
   trigger: RoutineRunTrigger;
@@ -955,6 +968,10 @@ export interface Fire {
   context?: RoutineContext;
   params?: Record<string, string | number>;
   replayOf?: string;
+  /** When set, `fireRoutine` locks the routine row and aborts without inserting if any field changed. */
+  expectSnapshot?: FireSnapshot;
+  /** Extra authorization check run inside the same transaction that inserts the execution row. */
+  verifyInTx?: (tx: Tx, routine: RoutineRow) => Promise<boolean>;
 }
 
 /**
@@ -962,12 +979,65 @@ export interface Fire {
  * per (routine, key). A second fire with the same time or the same key writes nothing and comes back `duplicate`
  * with the row that exists. The context is cut to ROUTINE_CONTEXT_CHARS here, before it is saved.
  */
-export async function registerFire(
+async function registerFireChecked(
   deps: AppDeps,
   routineId: string,
   fire: Fire,
-): Promise<{ run: ExecutionRow; duplicate: false } | { run: ExecutionRow | null; duplicate: true }> {
+): Promise<
+  | { run: ExecutionRow; duplicate: false }
+  | { run: ExecutionRow | null; duplicate: true }
+  | { run: null; duplicate: false; aborted: true }
+> {
   const { db } = deps;
+  if (fire.expectSnapshot || fire.verifyInTx) {
+    const snap = fire.expectSnapshot;
+    const outcome = await db.transaction(async (tx) => {
+      const [routine] = await tx
+        .select()
+        .from(routines)
+        .where(
+          and(
+            eq(routines.id, routineId),
+            snap ? eq(routines.version, snap.version) : undefined,
+            snap && snap.active !== undefined ? eq(routines.active, snap.active) : undefined,
+            snap
+              ? snap.agentId === null
+                ? isNull(routines.agentId)
+                : eq(routines.agentId, snap.agentId)
+              : undefined,
+            snap
+              ? snap.sectorId === null
+                ? isNull(routines.sectorId)
+                : eq(routines.sectorId, snap.sectorId)
+              : undefined,
+            snap ? sql`${routines.target} = ${JSON.stringify(snap.target)}::jsonb` : undefined,
+            snap ? sql`${routines.trigger} = ${JSON.stringify(snap.trigger)}::jsonb` : undefined,
+            snap ? sql`${routines.extraTriggers} = ${JSON.stringify(snap.extraTriggers)}::jsonb` : undefined,
+            snap ? sql`${routines.policy} = ${JSON.stringify(snap.policy)}::jsonb` : undefined,
+          ),
+        )
+        .for("no key update");
+      if (!routine) return { aborted: true as const };
+      if (fire.verifyInTx && !(await fire.verifyInTx(tx, routine))) return { aborted: true as const };
+      const channelId = await fireChannel(tx, routine, fire, { inTx: true });
+      const run = await insertFire(tx, deps.now(), routineId, fire, channelId, routine.version);
+      if (run) return { aborted: false as const, run, duplicate: false as const };
+      const [existing] = await tx
+        .select()
+        .from(routineExecutions)
+        .where(
+          and(
+            eq(routineExecutions.routineId, routineId),
+            fire.scheduledFor
+              ? eq(routineExecutions.scheduledFor, fire.scheduledFor)
+              : eq(routineExecutions.dedupeKey, fire.key ?? ""),
+          ),
+        );
+      return { aborted: false as const, run: existing ?? null, duplicate: true as const };
+    });
+    if (outcome.aborted) return { run: null, duplicate: false, aborted: true };
+    return outcome.duplicate ? { run: outcome.run, duplicate: true } : { run: outcome.run, duplicate: false };
+  }
   const [routine] = await db.select().from(routines).where(eq(routines.id, routineId));
   const channelId = routine ? await fireChannel(db, routine, fire) : null;
   const run = await insertFire(db, deps.now(), routineId, fire, channelId);
@@ -986,6 +1056,16 @@ export async function registerFire(
   return { run: existing ?? null, duplicate: true };
 }
 
+export async function registerFire(
+  deps: AppDeps,
+  routineId: string,
+  fire: Fire,
+): Promise<{ run: ExecutionRow; duplicate: false } | { run: ExecutionRow | null; duplicate: true }> {
+  const reg = await registerFireChecked(deps, routineId, fire);
+  if ("aborted" in reg) throw new HttpError(409, "action.changed_since", "The routine changed before firing");
+  return reg;
+}
+
 /**
  * The channel a fire answers in, as the routine's target says now: the run keeps it from the start, so a run that
  * ends early, or a skipped one, stays with that channel's readers after the target moves (`visibleRunsSql`). A DM
@@ -993,10 +1073,10 @@ export async function registerFire(
  * tester's DM with the agent of the content it tests (the target channel sees nothing of it).
  */
 async function fireChannel(
-  db: Db,
+  db: Db | Tx,
   published: RoutineRow,
   fire?: Pick<Fire, "trigger" | "params">,
-  { open = true }: { open?: boolean } = {},
+  { open = true, inTx = false }: { open?: boolean; inTx?: boolean } = {},
 ): Promise<string | null> {
   const test = fire?.trigger === "test";
   const tested = test ? fire?.params?.content : undefined;
@@ -1021,7 +1101,8 @@ async function fireChannel(
       .select({ archivedAt: agents.archivedAt })
       .from(agents)
       .where(eq(agents.id, agentId));
-    return !open || !agent || agent.archivedAt ? existingDm(db, dm) : openDm(db, dm);
+    if (!open || !agent || agent.archivedAt) return existingDm(db, dm);
+    return inTx ? openDmTx(db as Tx, dm) : openDm(db as Db, dm);
   }
   return null;
 }
@@ -1033,6 +1114,7 @@ async function insertFire(
   routineId: string,
   fire: Fire,
   channelId: string | null,
+  version?: number | null,
 ): Promise<ExecutionRow | null> {
   const payload = fire.context
     ? { ...fire.context, text: fire.context.text.slice(0, ROUTINE_CONTEXT_CHARS) }
@@ -1051,6 +1133,7 @@ async function insertFire(
       summaryVars: fire.params ?? null,
       replayOf: fire.replayOf ?? null,
       channelId,
+      version: version ?? null,
     })
     .onConflictDoNothing()
     .returning();
@@ -1136,7 +1219,8 @@ export async function unskipRuns(deps: AppDeps, routineId: string, at?: Date): P
 
 /** Records and runs (waits for the end). For whoever needs the result: email, tests. */
 export async function fireRoutine(deps: AppDeps, routineId: string, fire: Fire) {
-  const reg = await registerFire(deps, routineId, fire);
+  const reg = await registerFireChecked(deps, routineId, fire);
+  if ("aborted" in reg) return { run: null, duplicate: false as const, aborted: true as const };
   if (reg.duplicate) return reg;
   return { run: await startRoutineRun(deps, reg.run), duplicate: false as const };
 }
@@ -1491,6 +1575,48 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
     const vars = mine.trigger === "test" ? mine.summaryVars : null;
     const definition = typeof vars?.content === "string" ? withContent(fresh, vars.content) : fresh;
     const version = typeof vars?.version === "number" ? vars.version : fresh.version;
+    // Reject an email fire whose routine version, agent, email trigger binding, or target channel changed before claim.
+    if (mine.trigger === "email") {
+      let bindingChanged = !fresh.agentId || (mine.version !== null && fresh.version !== mine.version);
+      if (!bindingChanged && mine.dedupeKey?.startsWith("email:")) {
+        const parts = mine.dedupeKey.split(":");
+        const accountId = parts[1];
+        let folder: string | null = null;
+        try {
+          folder = parts[2] ? decodeURIComponent(parts[2]) : null;
+        } catch {
+          bindingChanged = true;
+        }
+        if (
+          !accountId ||
+          !folder ||
+          !triggersOf(fresh).some(
+            (t) => t.kind === "email" && t.accountId === accountId && t.folder === folder,
+          )
+        ) {
+          bindingChanged = true;
+        }
+      }
+      if (!bindingChanged && mine.channelId !== null) {
+        const target = storedTargetOf(fresh);
+        if (target.kind === "channel" && target.channelId !== mine.channelId) bindingChanged = true;
+      }
+      if (bindingChanged) {
+        const skipped = await finishRun(
+          scoped,
+          mine,
+          {
+            status: "skipped",
+            reason: "changed",
+            summary: "The routine changed before the email ran",
+            summaryKey: "routines.run.paused",
+            dedupeKey: null,
+          },
+          [mine.status],
+        );
+        return { kind: "skipped" as const, row: skipped ?? mine };
+      }
+    }
     const policy = policyOf(definition);
     // A fire from before a person's pause doesn't run any more, and the key goes (the sender delivers again once
     // it is turned on). A routine whose series ended isn't paused: the fire recorded before the end (in the same
