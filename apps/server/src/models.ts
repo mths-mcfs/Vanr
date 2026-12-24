@@ -323,12 +323,12 @@ export function createProviderLookup(
     // A revoked credential stops the run: falling back to the platform key would spend the installation's
     // money on a workspace that turned its own key off.
     if (cred?.revokedAt) {
-      evictEntry(cred.id);
+      if (startGen === evictGen) evictEntry(cred.id);
       return { error: "no_credential" };
     }
     // A key named but gone (purged) stops it the same way.
     if (agent.credentialId && !cred) {
-      evictEntry(agent.credentialId);
+      if (startGen === evictGen) evictEntry(agent.credentialId);
       return { error: "no_credential" };
     }
     if (cred) {
@@ -336,7 +336,7 @@ export function createProviderLookup(
         const baseUrl = cred.extra.baseUrl?.trim();
         const customModels = cred.extra.customModels ?? [];
         if (!baseUrl || customModels.length === 0) {
-          evictEntry(cred.id);
+          if (startGen === evictGen) evictEntry(cred.id);
           return { error: "no_credential" };
         }
         if (agent.model !== undefined && !customModels.some((m) => m.id === agent.model)) {

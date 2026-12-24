@@ -930,6 +930,95 @@ describe("agent registry", () => {
   );
 
   test(
+    "stale revoked read does not evict a freshly rotated and cached credential",
+    async () => {
+      const { workspaceId, ana, lia } = await team();
+      const creds = `${ws(workspaceId)}/credentials`;
+      const c1 = await ok<{ id: string }>(
+        call(ana, "POST", creds, {
+          label: "RevokedRace",
+          provider: "anthropic",
+          apiKey: "sk-ant-api03-rev-1111",
+        }),
+        201,
+      );
+      const [liaRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
+      if (!liaRow) throw new Error("agent row missing");
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ revokedAt: new Date() })
+        .where(eq(schema.credentials.id, c1.id));
+
+      let opens = 0;
+      const countingSealer = {
+        ...server.deps.sealer,
+        open: (sealed: string) => {
+          opens++;
+          return server.deps.sealer.open(sealed);
+        },
+      };
+      let holdNextRead = true;
+      let signalReadStarted!: () => void;
+      const readStarted = new Promise<void>((resolve) => {
+        signalReadStarted = resolve;
+      });
+      let releaseRead!: () => void;
+      const canFinish = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      const delayedDb = Object.create(server.deps.db) as typeof server.deps.db;
+      delayedDb.select = ((...args: Parameters<typeof server.deps.db.select>) => {
+        const q = server.deps.db.select(...args);
+        if (!holdNextRead) return q;
+        holdNextRead = false;
+        const origFrom = q.from.bind(q);
+        q.from = ((...fromArgs: Parameters<typeof origFrom>) => {
+          const fq = origFrom(...fromArgs);
+          const origWhere = fq.where.bind(fq);
+          fq.where = ((...whereArgs: Parameters<typeof origWhere>) =>
+            origWhere(...whereArgs).then(async (rows) => {
+              signalReadStarted();
+              await canFinish;
+              return rows;
+            })) as unknown as typeof fq.where;
+          return fq;
+        }) as unknown as typeof q.from;
+        return q;
+      }) as typeof server.deps.db.select;
+
+      const lookup = createProviderLookup(
+        {
+          ...server.deps,
+          db: delayedDb,
+          sealer: countingSealer,
+          config: loadConfig({ DATA_DIR: "memory", PORT: "0", WEB_DIST: "/nonexistent" }),
+        },
+        {},
+      );
+
+      // Start a lookup while the credential is revoked and hold it after reading the revoked row.
+      const staleRevoked = lookup({ ...liaRow, credentialId: c1.id });
+      await readStarted;
+
+      // Rotate/reactivate the credential, evict, and populate the cache with the fresh provider.
+      await server.deps.db
+        .update(schema.credentials)
+        .set({ revokedAt: null })
+        .where(eq(schema.credentials.id, c1.id));
+      lookup.evict(c1.id);
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(1);
+
+      // Now let the stale revoked lookup finish: it must return no_credential WITHOUT evicting the fresh entry.
+      releaseRead();
+      expect(await staleRevoked).toEqual({ error: "no_credential" });
+      expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
+      expect(opens).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "import instructions from GitHub (github.com only)",
     async () => {
       const { workspaceId, ana, beto } = await team();
