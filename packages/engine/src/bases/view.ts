@@ -481,12 +481,13 @@ function makeCellReader(def: PropDef): (row: RowView) => unknown {
   }
 }
 
-function listElementMatches(item: unknown, want: unknown): boolean {
+const LIST_NUMBER_TEXT = /^-?\d+(\.\d+)?$/;
+
+function listElementMatches(item: unknown, want: unknown, needle: string): boolean {
   if (typeof want === "number") {
     if (typeof item === "number") return item === want;
-    return typeof item === "string" && item.trim() !== "" && Number(item) === want;
+    return typeof item === "string" && LIST_NUMBER_TEXT.test(item) && Number(item) === want;
   }
-  const needle = foldCase(String(want ?? ""));
   if (typeof item === "string") return foldCase(item).includes(needle);
   if (typeof item === "number" || typeof item === "boolean") return String(item).includes(needle);
   if (item && typeof item === "object") {
@@ -499,8 +500,8 @@ function listElementMatches(item: unknown, want: unknown): boolean {
   return false;
 }
 
-function listContains(value: unknown, want: unknown): boolean {
-  return Array.isArray(value) && value.some((item) => listElementMatches(item, want));
+function listContains(value: unknown, want: unknown, needle = foldCase(String(want ?? ""))): boolean {
+  return Array.isArray(value) && value.some((item) => listElementMatches(item, want, needle));
 }
 
 function compileNode(
@@ -720,9 +721,10 @@ function compileNode(
       return () => false;
     }
     case "list": {
-      if (filter.op === "contains") return (row) => listContains(read(row), want);
-      if (filter.op === "not_contains") return (row) => !listContains(read(row), want);
-      return () => false;
+      if (filter.op !== "contains" && filter.op !== "not_contains") return () => false;
+      const needle = foldCase(String(want ?? ""));
+      const hit = filter.op === "contains";
+      return (row) => listContains(read(row), want, needle) === hit;
     }
     case "person": {
       const who = want === "me" ? ctx.me : (want as PropActor | undefined);

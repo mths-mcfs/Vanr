@@ -154,8 +154,13 @@ export function basesApi(browser: Browser) {
       id: string,
       tableId: string,
       input: { csv: string },
-    ): Promise<{ created: number; skipped: number; addedProps: string[]; table: BaseTable }> =>
-      call("POST", `${B(ws)}/${id}/tables/${tableId}/import`, input),
+    ): Promise<{
+      created: number;
+      skipped: number;
+      skippedCells?: { row: number; column: string; reason: string }[];
+      addedProps: string[];
+      table: BaseTable;
+    }> => call("POST", `${B(ws)}/${id}/tables/${tableId}/import`, input),
     createFromCsv: (ws: string, input: { title: string; csv: string }): Promise<Base> =>
       call("POST", `${B(ws)}/import`, input),
     exportCsv: (

@@ -1406,6 +1406,41 @@ test(
       { row: 3, column: "Amount", reason: "invalid" },
       { row: 5, column: "Amount", reason: "invalid" },
     ]);
+    const httpRes = await ana.browser.fetch(
+      `/api/v1/workspaces/${workspaceId}/bases/${base.id}/tables/${saved.id}/import.xlsx`,
+      {
+        method: "POST",
+        headers: { "content-type": XLSX_MIME },
+        body: new Uint8Array(bytes),
+      },
+    );
+    expect(httpRes.status).toBe(200);
+    const httpOut = (await body(httpRes)) as {
+      skipped: number;
+      skippedCells?: { row: number; column: string; reason: string }[];
+    };
+    expect(httpOut.skipped).toBe(2);
+    expect(httpOut.skippedCells).toEqual([
+      { row: 3, column: "Amount", reason: "invalid" },
+      { row: 5, column: "Amount", reason: "invalid" },
+    ]);
+
+    // A blank row before the failing row keeps the real Excel row number in skippedCells.
+    const blankWb = new ExcelJS.Workbook();
+    const blankSheet = blankWb.addWorksheet("BlankRow");
+    blankSheet.getCell("A1").value = "Name";
+    blankSheet.getCell("B1").value = "Amount";
+    // row 2 is intentionally left empty
+    blankSheet.getCell("A3").value = "Bad";
+    blankSheet.getCell("B3").value = "nope";
+    const blankBytes = new Uint8Array((await blankWb.xlsx.writeBuffer()) as ArrayBuffer);
+    const blankOut = await importXlsx(server.deps, tableRow, blankBytes, {
+      type: "person",
+      id: ana.user.id,
+    });
+    expect(blankOut.skipped).toBe(1);
+    expect(blankOut.skippedCells).toEqual([{ row: 3, column: "Amount", reason: "invalid" }]);
+
     const many = await makeWorkbookBytes([
       ["Name", "Amount"],
       ...Array.from({ length: 60 }, (_, i) => [`Row ${i}`, "bad"]),

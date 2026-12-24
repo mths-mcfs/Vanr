@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ASK_LIMIT } from "../src/search-ask";
 import { backfillSearch, createSearchIndex, reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
@@ -338,6 +338,28 @@ describe("search: every kind the index accepts", () => {
     await backfillSearch(server.deps);
     expect(await ids(ana, workspaceId, "newword")).toEqual([`message:${id}`]);
     expect(await ids(ana, workspaceId, "oldword")).toEqual([]);
+  });
+
+  test("backfillSearch is idempotent at millisecond precision for a message edited with microseconds", async () => {
+    const { workspaceId, general, ana } = await team();
+    const id = newId("msg");
+    await server.deps.db.insert(schema.messages).values({
+      id,
+      workspaceId,
+      channelId: general,
+      authorKind: "person",
+      authorId: ana.user.id,
+      body: "Microsecond idempotent tamarind note",
+      meta: {},
+      createdAt: new Date("2026-06-01T12:00:00Z"),
+    });
+    await server.deps.db.execute(sql`
+      update messages set edited_at = '2026-06-01T12:00:00.123456Z'::timestamptz where id = ${id}
+    `);
+    await reindex(server.deps, { kind: "message", id });
+    expect(await backfillSearch(server.deps)).toBe(0);
+    expect(await backfillSearch(server.deps)).toBe(0);
+    expect(await ids(ana, workspaceId, "tamarind")).toEqual([`message:${id}`]);
   });
 
   test("a second backfill over files the index already holds rewrites nothing", async () => {

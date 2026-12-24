@@ -133,6 +133,7 @@ export type BaseRowDetail = Infer<typeof BaseRowDetail>;
 export const BaseImportResult = s.object({
   created: s.number,
   skipped: s.number,
+  skippedCells: s.optional(s.array(s.object({ row: s.number, column: s.string, reason: s.string }))),
   addedProps: s.array(s.string),
   table: C.BaseTable,
 });

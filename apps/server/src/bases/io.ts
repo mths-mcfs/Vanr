@@ -131,7 +131,11 @@ function skippedReason(value: unknown, ok: ReturnType<typeof applyProps> | null)
   return value !== undefined && ok && !ok.ok ? (ok.errors[0]?.code ?? "invalid") : "invalid";
 }
 
-/** Cells → values by the schema; a cell that doesn't convert is skipped (counted in `skipped`). */
+/**
+ * Cells → values by the schema; a cell that doesn't convert is skipped (counted in `skipped`).
+ * `SkippedCell.row` is the 1-based row of the parsed grid (header is row 1, first data row is 2); CSV's
+ * `parseCsv` drops empty lines, so a blank physical CSV line is not counted in that row number.
+ */
 function rowsToProps(defs: readonly PropDef[], cols: (PropDef | null)[], rows: string[][]) {
   let skipped = 0;
   const skippedCells: SkippedCell[] = [];
@@ -1531,6 +1535,8 @@ export interface XlsxCell {
 export interface ParsedXlsxGrid {
   header: string[];
   rows: XlsxCell[][];
+  /** The real 1-based Excel row number of each data row (blank rows keep the gap). */
+  rowNumbers: number[];
 }
 
 const EMPTY_XLSX_CELL: XlsxCell = { kind: "empty", text: "" };
@@ -1705,10 +1711,12 @@ function xlsxRowsToProps(
   defs: readonly PropDef[],
   cols: readonly (PropDef | null)[],
   rows: readonly (readonly XlsxCell[])[],
+  rowNumbers: readonly number[],
 ) {
   let skipped = 0;
   const skippedCells: SkippedCell[] = [];
   const out: Props[] = rows.map((r, rowIndex) => {
+    const excelRow = rowNumbers[rowIndex] ?? rowIndex + 2;
     const props: Props = {};
     cols.forEach((col, i) => {
       if (!col) return;
@@ -1754,7 +1762,7 @@ function xlsxRowsToProps(
       if (ok?.ok && ok.props[def.id] !== undefined) props[def.id] = ok.props[def.id] as Props[string];
       else {
         skipped++;
-        addSkippedCell(skippedCells, rowIndex + 2, def.name, skippedReason(value, ok));
+        addSkippedCell(skippedCells, excelRow, def.name, skippedReason(value, ok));
       }
     });
     return props;
@@ -1783,7 +1791,7 @@ export async function parseXlsxGrid(
   const ws = wb.worksheets[0];
   if (!ws) throw new HttpError(400, "base.xlsx_empty", "This spreadsheet has no sheets");
 
-  const typedRows: XlsxCell[][] = [];
+  const typedRows: { cells: XlsxCell[]; rowNumber: number }[] = [];
   let totalCells = 0;
   let maxCol = 0;
 
@@ -1811,7 +1819,7 @@ export async function parseXlsxGrid(
     }
     if (!hasContent) return;
     if (colCount > maxCol) maxCol = colCount;
-    typedRows.push(cells);
+    typedRows.push({ cells, rowNumber: row.number });
     if (typedRows.length > limits.maxRows + 1) {
       throw new HttpError(400, "base.xlsx_too_many_rows", "Spreadsheet has too many rows", {
         max: limits.maxRows,
@@ -1829,7 +1837,10 @@ export async function parseXlsxGrid(
     throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
   }
 
-  const [headerRow = [], ...dataRows] = typedRows;
+  const [headerEntry, ...dataEntries] = typedRows;
+  const headerRow = headerEntry?.cells ?? [];
+  const dataRows = dataEntries.map((entry) => entry.cells);
+  const rowNumbers = dataEntries.map((entry) => entry.rowNumber);
   const header = headerRow.map((cell) => cell.text);
   // If data rows extend past row 1's headers, pad the header row with deterministic unique column names
   // normalized the same way `matchHeader` compares them so trailing columns never collide or get dropped.
@@ -1842,7 +1853,7 @@ export async function parseXlsxGrid(
     );
     header.push(...paddedNames);
   }
-  return { header, rows: dataRows };
+  return { header, rows: dataRows, rowNumbers };
 }
 
 /** Parses a validated `.xlsx` buffer into a string matrix `[header, ...rows]` with strict row/col/cell caps. */
@@ -1861,7 +1872,7 @@ export async function importXlsx(
   bytes: Uint8Array,
   actor: ActorRef,
 ): Promise<ImportGridResult> {
-  const { header, rows } = await parseXlsxGrid(bytes);
+  const { header, rows, rowNumbers } = await parseXlsxGrid(bytes);
   const matched = matchHeader(header, table.defs);
   const missing = header.map((h, i) => (matched[i] ? null : { i, name: h.trim() })).filter((x) => x !== null);
   const inferred = inferXlsxColumns(header, rows, newOptionId);
@@ -1897,7 +1908,7 @@ export async function importXlsx(
   const done = await importRows(deps, table, {
     defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
     rows: (fresh) => {
-      const out = xlsxRowsToProps(fresh.defs, cols, rows);
+      const out = xlsxRowsToProps(fresh.defs, cols, rows, rowNumbers);
       skipped = out.skipped;
       skippedCells = out.skippedCells;
       return out.props;
@@ -1921,7 +1932,7 @@ export async function createFromXlsx(
   bytes: Uint8Array,
   actor: ActorRef,
 ) {
-  const { header, rows } = await parseXlsxGrid(bytes);
+  const { header, rows, rowNumbers } = await parseXlsxGrid(bytes);
   const cols = inferXlsxColumns(header, rows, newOptionId);
   const names = uniqueNames(cols.map((c) => c.name));
   const defs: PropDef[] = cols.map((c, i) => ({
@@ -1938,7 +1949,7 @@ export async function createFromXlsx(
     actor,
     defs,
     titlePropId: (defs[0] as PropDef).id,
-    rows: xlsxRowsToProps(defs, defs, rows).props,
+    rows: xlsxRowsToProps(defs, defs, rows, rowNumbers).props,
   });
 }
 

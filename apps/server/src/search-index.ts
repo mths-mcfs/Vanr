@@ -1242,7 +1242,7 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
           and exists (
             select 1 from ${searchChunks} c
             where c.source_kind = 'message' and c.source_id = m.id
-              and c.updated_at is distinct from coalesce(m.edited_at, m.created_at)
+              and date_trunc('milliseconds', c.updated_at) is distinct from date_trunc('milliseconds', m.edited_at)
           )
         order by m.id
         limit ${batch}`),

@@ -528,6 +528,7 @@ export function registerBases(app: Hono<AppEnv>) {
     return c.json({
       created: r.created,
       skipped: r.skipped,
+      ...(r.skippedCells ? { skippedCells: r.skippedCells } : {}),
       addedProps: r.addedProps,
       table: toTable(r.table),
     });
@@ -543,6 +544,7 @@ export function registerBases(app: Hono<AppEnv>) {
     return c.json({
       created: r.created,
       skipped: r.skipped,
+      ...(r.skippedCells ? { skippedCells: r.skippedCells } : {}),
       addedProps: r.addedProps,
       table: toTable(r.table),
     });

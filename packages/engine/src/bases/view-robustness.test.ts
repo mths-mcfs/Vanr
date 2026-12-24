@@ -182,3 +182,68 @@ test("formula and rollup lists filter with contains, not_contains, empty and not
   expect(rowMatches({ prop: "scores", op: "empty" }, defs, emptyRow, ctx)).toBe(true);
   expect(rowMatches({ prop: "tags", op: "not_contains", value: "a" }, defs, emptyRow, ctx)).toBe(true);
 });
+
+test("list filters match objects, booleans, nulls, accents and strict numeric strings", () => {
+  const defs: PropDef[] = [
+    {
+      id: "xs",
+      name: "Xs",
+      type: "formula",
+      formula: { expression: "[]", resultType: "list" },
+    },
+  ];
+  const ctx = { now: 0 };
+  const make = (xs: unknown): RowView => ({ ...ROW, props: {}, computed: { xs } });
+  const rich = make([
+    "Alpha",
+    "ÁRVORE",
+    "Maçã",
+    16,
+    "16",
+    "0x10",
+    "0b10",
+    "0o10",
+    " 10 ",
+    { name: "Gamma" },
+    { id: "USR_9" },
+    { start: "2026-10-22" },
+    true,
+    false,
+    null,
+  ]);
+  const cases: [RowView, unknown, boolean][] = [
+    [rich, "gamma", true],
+    [rich, "USR_9", true],
+    [rich, "10-22", true],
+    [rich, "TRUE", true],
+    [rich, "false", true],
+    [rich, "árvore", true],
+    [rich, "MAÇÃ", true],
+    [rich, "null", false],
+    [rich, 16, true],
+    [rich, 10, false],
+    [make(["0x10"]), 16, false],
+    [make(["0b10"]), 2, false],
+    [make(["0o10"]), 8, false],
+    [make([" 10 "]), 10, false],
+    [make(["16"]), 16, true],
+    [make(["016"]), 16, true],
+    [make(["0x10", "0b10", "0o10", " 10 "]), 16, false],
+  ];
+  for (const [row, value, expected] of cases) {
+    for (const op of ["contains", "not_contains"] as const) {
+      const filter = { prop: "xs", op, value } as Filter;
+      const want = op === "contains" ? expected : !expected;
+      expect(rowMatches(filter, defs, row, ctx)).toBe(want);
+      expect(compileFilter(filter, defs, ctx)(row)).toBe(want);
+    }
+  }
+  for (const empty of [make(undefined), make(null)]) {
+    expect(rowMatches({ prop: "xs", op: "empty" }, defs, empty, ctx)).toBe(true);
+    expect(rowMatches({ prop: "xs", op: "contains", value: "a" }, defs, empty, ctx)).toBe(false);
+    expect(rowMatches({ prop: "xs", op: "not_contains", value: "a" }, defs, empty, ctx)).toBe(true);
+  }
+  const quick = effectiveFilter({ quickFilters: [{ prop: "xs", value: "gamma" }] }, defs);
+  expect(quick).toEqual({ prop: "xs", value: "gamma", op: "contains" });
+  expect(quick && checkFilter(quick, defs)).toEqual([]);
+});

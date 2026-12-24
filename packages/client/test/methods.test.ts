@@ -244,3 +244,38 @@ describe("route table", () => {
     }
   });
 });
+
+test("BaseImportResult keeps skippedCells from CSV and XLSX import answers", async () => {
+  const table = {
+    id: "dbt_1",
+    databaseId: "db_1",
+    name: "Sales",
+    titlePropId: "p_name",
+    schemaVersion: 1,
+    defs: [{ id: "p_name", name: "Name", type: "text" as const }],
+    formulaErrors: {},
+    recalc: { done: 0, pending: false, version: 0 },
+  };
+  const skippedCells = [
+    { row: 3, column: "Amount", reason: "invalid" },
+    { row: 5, column: "Amount", reason: "invalid" },
+  ];
+  const client = createClient({
+    baseUrl: "http://vanr.test",
+    fetch: async () => Response.json({ created: 1, skipped: 2, skippedCells, addedProps: [], table }),
+  });
+  const csv = await client.api.importBaseTable({
+    workspaceId: "ws_1",
+    baseId: "db_1",
+    tableId: "dbt_1",
+    body: { csv: "Name,Amount\nGood,2\nBad,nope\n" },
+  });
+  expect(csv.skippedCells).toEqual(skippedCells);
+  const xlsx = await client.api.importBaseTableXlsx({
+    workspaceId: "ws_1",
+    baseId: "db_1",
+    tableId: "dbt_1",
+    body: new Blob([new Uint8Array([1, 2, 3])]),
+  });
+  expect(xlsx.skippedCells).toEqual(skippedCells);
+});
