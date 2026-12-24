@@ -1093,7 +1093,7 @@ describe("calendar with agents", () => {
       // A daily series at 9:00 São Paulo the reader can't follow: the first read is incomplete and keeps nothing.
       icsBodies.set(
         "/first.ics",
-        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       );
       await ok(
         call(ana, workspaceId, "POST", "/calendar/outside-calendars", {
@@ -1126,7 +1126,7 @@ describe("calendar with agents", () => {
       // A later read can't follow the series again: the busy times kept miss it, so no time is suggested.
       icsBodies.set(
         "/first.ics",
-        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       );
       await server.deps.db
         .update(schema.outsideCalendars)
@@ -1184,7 +1184,7 @@ describe("calendar with agents", () => {
         // Meanwhile a newer read finds a series it can't follow: the busy times can't be vouched for.
         icsBodies.set(
           "/late.ics",
-          "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+          "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
         expect((await refreshOutsideCalendar(server.deps, cal)).error).toBe("calendar.outside_incomplete");
       } finally {
@@ -1210,7 +1210,7 @@ describe("calendar with agents", () => {
       const { workspaceId, beto, lia, call: tool } = t;
       icsBodies.set(
         "/beto.ics",
-        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=DAILY;BYHOUR=12\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261102T120000Z\r\nDTEND:20261102T130000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       );
       await ok(
         call(beto, workspaceId, "POST", "/calendar/outside-calendars", {
@@ -1552,10 +1552,10 @@ describe("calendar with agents", () => {
         .from(schema.outsideCalendars)
         .where(eq(schema.outsideCalendars.id, src.id));
       expect(after?.error).toBe("calendar.outside_too_complex");
-      // A repeat the reader can't follow (BYHOUR) would show its other days as free: the old ones stay too.
+      // A repeat the reader can't follow (BYWEEKNO) would show its other days as free: the old ones stay too.
       icsBodies.set(
         "/secret-path-123/basic.ics",
-        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       );
       await stale();
       await refreshDueOutsideCalendars(server.deps, 50);
