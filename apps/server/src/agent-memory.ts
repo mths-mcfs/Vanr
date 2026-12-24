@@ -1032,8 +1032,18 @@ export async function changeMemory(
         throw memoryChanged();
       if (meta.expectArchived !== undefined && row.archived !== meta.expectArchived) throw memoryChanged();
       if (meta.expectedPath !== undefined && row.path !== meta.expectedPath) throw memoryChanged();
-      if (isPrecedentScope(row.scope)) refusePrecedentReshape(row, change);
       const effectiveChange: MemoryChange = { ...change };
+      if (effectiveChange.text !== undefined && effectiveChange.text !== row.text) {
+        effectiveChange.textBefore = row.text;
+      } else {
+        delete effectiveChange.textBefore;
+        if (effectiveChange.text !== undefined) {
+          delete effectiveChange.text;
+          delete effectiveChange.editorUserId;
+          delete effectiveChange.verified;
+        }
+      }
+      if (isPrecedentScope(row.scope)) refusePrecedentReshape(row, effectiveChange);
       if (effectiveChange.archived === true && effectiveChange.validUntil === undefined) {
         // Compute archive validity closure from the locked row so `asOf`/`recordedAt` queries after archiving
         // never return the archived note and `memories_valid_window_chk` always holds.

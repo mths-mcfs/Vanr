@@ -3,8 +3,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import type { PropDef } from "@vanr/engine/props";
 import { and, eq } from "drizzle-orm";
 import type { ProcessMotor } from "../src/processes/motor";
+import { mutationPort } from "../src/processes/mutations";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
@@ -17,6 +19,10 @@ const {
   decisionItems,
   dbRows,
   dbTables,
+  domainEvents,
+  files,
+  googleCalendarConnections,
+  googleCalendarPairs,
   issues,
   knowledgePages,
   memories,
@@ -24,6 +30,7 @@ const {
   processRuns,
   processRunSteps,
   processVersions,
+  projects,
   sectors,
 } = schema;
 
@@ -114,7 +121,7 @@ async function runStep(
   return { run, step: stepRow };
 }
 
-async function baseOf(owner: string | null = sectorId) {
+async function baseWith(defs: PropDef[], owner: string | null = sectorId) {
   const { db } = server.deps;
   const id = newId("db");
   const tableId = newId("dbt");
@@ -125,12 +132,19 @@ async function baseOf(owner: string | null = sectorId) {
     databaseId: id,
     name: "Leads",
     titlePropId: "p_name",
-    defs: [
+    defs,
+  });
+  return { id, tableId };
+}
+
+async function baseOf(owner: string | null = sectorId) {
+  return baseWith(
+    [
       { id: "p_name", name: "Name", type: "text" },
       { id: "p_amount", name: "Amount", type: "number" },
     ],
-  });
-  return { id, tableId };
+    owner,
+  );
 }
 
 async function createWiki(input: Record<string, unknown> = { title: "Guide", body: "v1" }) {
@@ -208,7 +222,6 @@ describe("mutate_workspace: all 15 target/operation pairs", () => {
       mutationStep("memory", "update", {
         memoryId: id,
         text: "Net 30",
-        kind: "fact",
         path: "pricing/terms.md",
       }),
     );
@@ -216,7 +229,7 @@ describe("mutate_workspace: all 15 target/operation pairs", () => {
     const afterUpdate = (await server.deps.db.select().from(memories).where(eq(memories.id, id)))[0];
     expect(afterUpdate).toMatchObject({
       text: "Net 30",
-      kind: "fact",
+      kind: "decision",
       path: "pricing/terms.md",
       archived: false,
     });
@@ -577,6 +590,351 @@ describe("mutate_workspace: fail-closed access", () => {
     expect(
       (await server.deps.db.select().from(calendarEntries).where(eq(calendarEntries.id, eventId)))[0]?.title,
     ).toBe("Sync");
+  });
+});
+
+describe("mutate_workspace: post-review regressions", () => {
+  test("base_row update recomputes formulas, rejects cross-workspace refs and touches the database", async () => {
+    const base = await baseWith([
+      { id: "p_name", name: "Name", type: "text" },
+      { id: "p_amount", name: "Amount", type: "number" },
+      { id: "p_double", name: "Double", type: "formula", formula: { expression: 'prop("Amount") * 2' } },
+      { id: "p_owner", name: "Owner", type: "person" },
+      { id: "p_file", name: "File", type: "file" },
+    ]);
+    const createdRun = await runStep(
+      mutationStep("base_row", "create", {
+        baseId: base.id,
+        props: { Name: "ACME", Amount: 10, Owner: [{ type: "person", id: ana.user.id }] },
+      }),
+    );
+    expect(createdRun.run?.status).toBe("succeeded");
+    const rowId = String((createdRun.step?.output as { id?: string } | undefined)?.id);
+    const before = (await server.deps.db.select().from(dbRows).where(eq(dbRows.id, rowId)))[0];
+    expect(before?.computed).toMatchObject({ p_double: 20 });
+
+    const updatedRun = await runStep(
+      mutationStep("base_row", "update", { baseId: base.id, rowId, props: { Amount: 25 } }),
+    );
+    expect(updatedRun.run?.status).toBe("succeeded");
+    const after = (await server.deps.db.select().from(dbRows).where(eq(dbRows.id, rowId)))[0];
+    expect(after?.computed).toMatchObject({ p_double: 50 });
+    expect(after?.props).toMatchObject({ p_name: "ACME", p_amount: 25 });
+    const updatedEvents = (
+      await server.deps.db.select().from(domainEvents).where(eq(domainEvents.subjectId, rowId))
+    ).filter((e) => e.type === "base.row_updated");
+    expect(updatedEvents.at(-1)?.payload).toMatchObject({
+      props: ["p_amount"],
+      processRunId: updatedRun.run?.id,
+    });
+    const [database] = await server.deps.db.select().from(dbDatabases).where(eq(dbDatabases.id, base.id));
+    expect(database?.updatedAt.getTime()).toBeGreaterThanOrEqual(before?.editedAt?.getTime() ?? 0);
+
+    const other = await signedIn(server, "Beto", `beto-${++n}@process-mutations.test`);
+    const otherWs = await seedWorkspace(server, other, `Other ${n}`);
+    const secretFile = newId("fil");
+    await server.deps.db.insert(files).values({
+      id: secretFile,
+      workspaceId: otherWs.workspaceId,
+      title: "Secret",
+      kind: "file",
+      createdBy: by(other),
+      updatedBy: by(other),
+    });
+    for (const props of [{ Owner: [{ type: "person", id: other.user.id }] }, { File: [secretFile] }]) {
+      const { run } = await runStep(mutationStep("base_row", "update", { baseId: base.id, rowId, props }));
+      expect(run?.status).toBe("failed");
+    }
+    const unchanged = (await server.deps.db.select().from(dbRows).where(eq(dbRows.id, rowId)))[0];
+    expect(unchanged?.props).toMatchObject({ p_name: "ACME", p_amount: 25 });
+    expect(unchanged?.version).toBe(2);
+  });
+
+  test("memory update keeps kind immutable, refuses superseded/other-process memories and preserves textBefore on a no-op", async () => {
+    const id = await createMemory({ text: "Net 15", scope: "sector" });
+    const kindAttempt = await runStep(
+      mutationStep("memory", "update", { memoryId: id, text: "Net 20", kind: "fact" }),
+    );
+    expect(kindAttempt.run?.status).toBe("failed");
+    expect(`${kindAttempt.run?.errorCode} ${kindAttempt.step?.error}`).toContain("process.mutation_invalid");
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, id)))[0]?.kind).toBe(
+      "decision",
+    );
+
+    const successorId = await createMemory({ text: "Successor", scope: "sector" });
+    await server.deps.db.update(memories).set({ supersededBy: successorId }).where(eq(memories.id, id));
+    const superseded = await runStep(mutationStep("memory", "update", { memoryId: id, text: "Changed" }));
+    expect(superseded.run?.status).toBe("failed");
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, id)))[0]?.text).toBe("Net 15");
+
+    const foreignProcessId = newId("proc");
+    await server.deps.db.insert(processes).values({
+      id: foreignProcessId,
+      workspaceId,
+      sectorId,
+      name: `Other ${++n}`,
+      status: "active",
+      version: 1,
+    });
+    const foreignId = newId("mem");
+    await server.deps.db.insert(memories).values({
+      id: foreignId,
+      workspaceId,
+      scope: "process",
+      sectorId,
+      processId: foreignProcessId,
+      text: "Other process secret",
+      kind: "decision",
+      source: "precedent",
+    });
+    const foreign = await runStep(mutationStep("memory", "update", { memoryId: foreignId, text: "Hijack" }));
+    expect(foreign.run?.status).toBe("failed");
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, foreignId)))[0]?.text).toBe(
+      "Other process secret",
+    );
+
+    const noopId = await createMemory({ text: "Current", scope: "sector" });
+    await server.deps.db.update(memories).set({ textBefore: "Older" }).where(eq(memories.id, noopId));
+    const noop = await runStep(mutationStep("memory", "update", { memoryId: noopId, text: "Current" }));
+    expect(noop.run?.status).toBe("succeeded");
+    expect((await server.deps.db.select().from(memories).where(eq(memories.id, noopId)))[0]).toMatchObject({
+      text: "Current",
+      textBefore: "Older",
+    });
+  });
+
+  test("issue update with status does not reveal a private project or its missing column", async () => {
+    const member = await memberOf(
+      server,
+      workspaceId,
+      "Nina",
+      `nina-${++n}@process-mutations.test`,
+      "member",
+    );
+    const projectId = newId("prj");
+    await server.deps.db.insert(projects).values({
+      id: projectId,
+      workspaceId,
+      name: "Private board",
+      visibility: "private",
+      createdBy: ana.user.id,
+    });
+    const issueId = newId("iss");
+    await server.deps.db.insert(issues).values({
+      id: issueId,
+      workspaceId,
+      number: 5000 + ++n,
+      title: "Private task",
+      columnId: "col_private",
+      projectId,
+      createdBy: by(),
+    });
+    const { run, step } = await runStep(
+      mutationStep("issue", "update", { issueId, status: "done" }),
+      by(member),
+    );
+    expect(run?.status).toBe("failed");
+    const error = `${run?.errorCode} ${step?.error}`;
+    expect(error).toContain("Issue not found");
+    expect(error).not.toContain("The board has no");
+    expect((await server.deps.db.select().from(issues).where(eq(issues.id, issueId)))[0]?.projectId).toBe(
+      projectId,
+    );
+  });
+
+  test("calendar_event update retimes and propagates a recurring series, checking sibling editors", async () => {
+    const rootId = newId("evt");
+    const siblingId = newId("evt");
+    await server.deps.db.insert(calendarEntries).values([
+      {
+        id: rootId,
+        workspaceId,
+        title: "Weekly",
+        start: new Date("2026-11-10T14:00:00.000Z"),
+        end: new Date("2026-11-10T15:00:00.000Z"),
+        timezone: "America/New_York",
+        rule: { freq: "daily", timezone: "America/New_York", times: ["09:00"] },
+        participants: [by()],
+        createdBy: by(),
+      },
+      {
+        id: siblingId,
+        workspaceId,
+        title: "Weekly",
+        start: new Date("2026-11-17T14:00:00.000Z"),
+        end: new Date("2026-11-17T15:00:00.000Z"),
+        timezone: "America/New_York",
+        rule: { freq: "daily", timezone: "America/New_York", times: ["10:00"] },
+        participants: [by()],
+        createdBy: by(),
+        seriesId: rootId,
+      },
+    ]);
+    const updated = await runStep(
+      mutationStep("calendar_event", "update", {
+        eventId: rootId,
+        title: "Weekly renamed",
+        timezone: "UTC",
+        start: "2026-11-10T14:00:00.000Z",
+      }),
+    );
+    expect(updated.run?.status).toBe("succeeded");
+    const [root] = await server.deps.db.select().from(calendarEntries).where(eq(calendarEntries.id, rootId));
+    const [sibling] = await server.deps.db
+      .select()
+      .from(calendarEntries)
+      .where(eq(calendarEntries.id, siblingId));
+    expect(root?.title).toBe("Weekly renamed");
+    expect(root?.timezone).toBe("UTC");
+    expect(root?.rule).toMatchObject({ freq: "daily", timezone: "UTC" });
+    expect((root?.rule as { times?: string[] } | null)?.times).toBeUndefined();
+    expect(sibling?.title).toBe("Weekly renamed");
+    expect(sibling?.timezone).toBe("America/New_York");
+    expect((sibling?.rule as { times?: string[] } | null)?.times).toEqual(["10:00"]);
+
+    const editor = await memberOf(server, workspaceId, "Pia", `pia-${++n}@process-mutations.test`, "member");
+    const stranger = await memberOf(
+      server,
+      workspaceId,
+      "Bia",
+      `bia-${++n}@process-mutations.test`,
+      "member",
+    );
+    await server.deps.db
+      .update(calendarEntries)
+      .set({ createdBy: by(editor), participants: [by(editor)] })
+      .where(eq(calendarEntries.id, rootId));
+    await server.deps.db
+      .update(calendarEntries)
+      .set({ createdBy: by(stranger), participants: [] })
+      .where(eq(calendarEntries.id, siblingId));
+    const denied = await runStep(
+      mutationStep("calendar_event", "update", { eventId: rootId, title: "Not allowed" }),
+      by(editor),
+    );
+    expect(denied.run?.status).toBe("failed");
+    expect(`${denied.run?.errorCode} ${denied.step?.error}`).toContain("forbidden");
+    const [stillRoot] = await server.deps.db
+      .select()
+      .from(calendarEntries)
+      .where(eq(calendarEntries.id, rootId));
+    expect(stillRoot?.title).toBe("Weekly renamed");
+  });
+
+  test("calendar_event update rules a shared Google import here and freezes its pair (A39)", async () => {
+    const peer = await memberOf(server, workspaceId, "Bia", `bia-${++n}@process-mutations.test`, "member");
+    const connectionId = newId("gconn");
+    await server.deps.db.insert(googleCalendarConnections).values({
+      id: connectionId,
+      workspaceId,
+      userId: ana.user.id,
+      email: `ana-${n}@gmail.test`,
+      accessToken: "access",
+      refreshToken: "refresh",
+      tokenExpiresAt: new Date(Date.now() + 86_400_000),
+    });
+    const eventId = newId("evt");
+    const start = new Date("2026-11-06T10:00:00.000Z");
+    await server.deps.db.insert(calendarEntries).values({
+      id: eventId,
+      workspaceId,
+      title: "From Google",
+      start,
+      end: new Date("2026-11-06T11:00:00.000Z"),
+      timezone: "UTC",
+      participants: [by(), { type: "person", id: peer.user.id }],
+      createdBy: by(),
+    });
+    await server.deps.db.insert(googleCalendarPairs).values({
+      connectionId,
+      entryId: eventId,
+      occurrence: "",
+      googleId: `google-${eventId}`,
+      origin: "google",
+      hash: "h",
+      start,
+    });
+    const { run } = await runStep(
+      mutationStep("calendar_event", "update", { eventId, title: "Shared in Vanr" }),
+    );
+    expect(run?.status).toBe("succeeded");
+    const [row] = await server.deps.db.select().from(calendarEntries).where(eq(calendarEntries.id, eventId));
+    expect(row?.ruledHere).toBe(true);
+    const [pair] = await server.deps.db
+      .select()
+      .from(googleCalendarPairs)
+      .where(eq(googleCalendarPairs.entryId, eventId));
+    expect(pair?.frozen).toBe(true);
+  });
+
+  test("processRunId is recorded on issue and calendar domain events", async () => {
+    const issueId = await createIssue({ title: "Events" });
+    const updatedIssue = await runStep(mutationStep("issue", "update", { issueId, title: "Events renamed" }));
+    const deletedIssue = await runStep(mutationStep("issue", "delete", { issueId }));
+    const issueEvents = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(eq(domainEvents.subjectId, issueId));
+    expect(
+      issueEvents.some((e) => e.type === "issue.updated" && e.payload.processRunId === updatedIssue.run?.id),
+    ).toBe(true);
+    expect(
+      issueEvents.some((e) => e.type === "issue.updated" && e.payload.processRunId === deletedIssue.run?.id),
+    ).toBe(true);
+
+    const created = await runStep(
+      mutationStep("calendar_event", "create", {
+        title: "Event run",
+        start: "2026-11-05T14:00:00.000Z",
+        end: "2026-11-05T15:00:00.000Z",
+        timezone: "UTC",
+      }),
+    );
+    const eventId = String((created.step?.output as { id?: string } | undefined)?.id);
+    const updated = await runStep(
+      mutationStep("calendar_event", "update", { eventId, title: "Event run 2" }),
+    );
+    const deleted = await runStep(mutationStep("calendar_event", "delete", { eventId }));
+    const calendarEvents = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(eq(domainEvents.subjectId, eventId));
+    for (const [type, run] of [
+      ["calendar.event_created", created.run],
+      ["calendar.event_updated", updated.run],
+      ["calendar.event_deleted", deleted.run],
+    ] as const) {
+      expect(calendarEvents.some((e) => e.type === type && e.payload.processRunId === run?.id)).toBe(true);
+    }
+  });
+
+  test("parse rejects NUL bytes and broken surrogates as process.mutation_invalid", async () => {
+    const port = mutationPort(() => server.deps);
+    for (const text of ["bad\u0000text", "broken\ud800text"]) {
+      await expect(
+        server.deps.db.transaction((tx) =>
+          port.apply(tx, {
+            workspaceId,
+            sectorId,
+            processId: newId("proc"),
+            runId: newId("prun"),
+            version: 1,
+            stepId: "s",
+            attempt: 0,
+            steps: {},
+            trigger: "manual",
+            actor: by(),
+            untrusted: false,
+            risk: { flags: [], reasons: [] },
+            signal: new AbortController().signal,
+            target: "memory",
+            operation: "create",
+            input: { kind: "decision", text, scope: "sector" },
+            idempotencyKey: newId("key"),
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "process.mutation_invalid" });
+    }
   });
 });
 

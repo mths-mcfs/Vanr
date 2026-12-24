@@ -1,17 +1,23 @@
 // Workspace mutations of a process step (`mutate_workspace`), in the motor's transaction under the same access,
 // scope and lock rules as the routes: every target/operation the spec allows, an unknown pair fails closed.
-import { type ActorRef, can, type MemoryKind } from "@vanr/contract";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type ActorRef, can, type MemoryKind, type RecurrenceRule } from "@vanr/contract";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { MemoryPathError } from "@vanr/engine/memory";
-import { applyProps, type PropDef } from "@vanr/engine/props";
+import { isStorable, type PropDef } from "@vanr/engine/props";
 import { isTimezone } from "@vanr/engine/recurrence";
-import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { type Author, changeMemory, memoryFilePath, memoryTxWriter, storeOf } from "../agent-memory";
-import { publishRows, type RowRow, type TableRow } from "../bases/core";
-import { checkRelationIds, noteChanged } from "../bases/links";
-import { createRowTx, settleLinks } from "../bases/write";
+import { namesOf, publishRows } from "../bases/core";
+import {
+  createRowTx,
+  deleteRowsTx,
+  settleLinks,
+  touchDatabase,
+  updateRowTx,
+  type WriteCtx,
+} from "../bases/write";
 import {
   canSeeEvent,
   type EventRow,
@@ -21,17 +27,19 @@ import {
   publishEvent,
   recordChange,
   ruleOf,
+  timesFit,
   timezoneOf,
 } from "../calendar";
+import { ruleHereIfShared } from "../calendar-google";
 import { readsOtherBases } from "../ci/evaluator";
 import type { AppDeps } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { PRIORITIES } from "../issue-ai";
-import { createIssueTx, type IssueChange, type IssueRow, issueById, updateIssueTx } from "../issues";
+import { createIssueTx, type IssueChange, type IssueRow, updateIssueTx } from "../issues";
 import { createEventBody } from "../routes/calendar";
 import { createIssueBody } from "../routes/issues";
 import { checkRule } from "../routines";
-import { reindexRows, unindex, unindexMany } from "../search-index";
+import { reindexRows, unindex } from "../search-index";
 import {
   governedSectors,
   governorOnly,
@@ -54,7 +62,6 @@ const {
   agents,
   calendarEntries,
   dbDatabases,
-  dbRows,
   dbTables,
   knowledgePages,
   members,
@@ -86,12 +93,11 @@ const memoryInput = z
 const memoryUpdateInput = z
   .object({
     memoryId: id,
-    kind: z.enum(KINDS).optional(),
     text: z.string().trim().min(1).max(20_000).optional(),
     path: z.string().min(1).max(500).nullable().optional(),
   })
   .strict()
-  .refine((v) => v.kind !== undefined || v.text !== undefined || v.path !== undefined, "Nothing to change");
+  .refine((v) => v.text !== undefined || v.path !== undefined, "Nothing to change");
 const memoryDeleteInput = z.object({ memoryId: id }).strict();
 const issueCreateInput = createIssueBody
   .pick({ title: true, description: true, criteria: true, priority: true, dueDate: true, labels: true })
@@ -108,7 +114,7 @@ const issueUpdateInput = z
     status: z.enum(ISSUE_STAGES).optional(),
   })
   .strict()
-  .refine((v) => Object.keys(v).some((k) => k !== "issueId"), "Nothing to change")
+  .refine((v) => Object.entries(v).some(([k, x]) => k !== "issueId" && x !== undefined), "Nothing to change")
   .refine((v) => !(v.columnId && v.status), "Name either columnId or status");
 const issueDeleteInput = z.object({ issueId: id }).strict();
 const rowBase = { baseId: id, tableId: id.optional() };
@@ -134,11 +140,13 @@ const calendarUpdateInput = createEventBody
   .partial()
   .extend({ eventId })
   .strict()
-  .refine((v) => Object.keys(v).some((k) => k !== "eventId"), "Nothing to change");
+  .refine((v) => Object.entries(v).some(([k, x]) => k !== "eventId" && x !== undefined), "Nothing to change");
 const calendarDeleteInput = z.object({ eventId }).strict();
 function parse<T>(schemaOf: z.ZodType<T>, input: unknown): T {
   const parsed = schemaOf.safeParse(input);
   if (!parsed.success) throw new StepError("process.mutation_invalid", z.prettifyError(parsed.error));
+  if (!isStorable(parsed.data))
+    throw new StepError("process.mutation_invalid", "Text with a NUL or a broken character");
   return parsed.data;
 }
 async function baseWritable(
@@ -149,13 +157,15 @@ async function baseWritable(
   const [base] = await tx
     .select({ sectorId: dbDatabases.sectorId, pageId: dbDatabases.pageId })
     .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)));
+    .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)))
+    .for("share");
   if (!base) return false;
   if (base.pageId) {
     const [page] = await tx
       .select({ access: knowledgePages.access, deletedAt: knowledgePages.deletedAt })
       .from(knowledgePages)
-      .where(and(eq(knowledgePages.workspaceId, where.workspaceId), eq(knowledgePages.id, base.pageId)));
+      .where(and(eq(knowledgePages.workspaceId, where.workspaceId), eq(knowledgePages.id, base.pageId)))
+      .for("share");
     if (!page || page.deletedAt || page.access !== null) return false;
   }
   if (base.sectorId === where.sectorId) return true;
@@ -172,21 +182,30 @@ async function baseWritable(
         isNull(sectorGrants.revokedAt),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("share");
   return !!grant;
 }
 async function actorActive(tx: Tx, workspaceId: string, actor: ActorRef): Promise<boolean> {
   if (actor.type === "person") {
+    // The workspace row first, as `members.ts#lockedRoles` does (`workspaces -> members`).
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .for("key share");
     const [m] = await tx
       .select({ id: members.userId })
       .from(members)
-      .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, actor.id)));
+      .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, actor.id)))
+      .for("share");
     return !!m;
   }
   const [a] = await tx
     .select({ id: agents.id })
     .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, actor.id), isNull(agents.archivedAt)));
+    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, actor.id), isNull(agents.archivedAt)))
+    .for("share");
   return !!a;
 }
 async function requireActiveActor(tx: Tx, ctx: StepContext, actor: ActorRef) {
@@ -218,16 +237,12 @@ async function deleteWikiPage(tx: Tx, deps: AppDeps, ctx: StepContext, actor: Ac
       .orderBy(asc(pageRevisions.version))
       .limit(1);
     const a = first?.author;
-    const creator = a?.type === "person" ? a.id === actor.id : a?.actingFor === actor.id;
-    if (!admin && !creator) throw forbidden("Only who created the page or an admin can delete it");
+    if (!admin && !(a?.type === "person" && a.id === actor.id))
+      throw forbidden("Only who created the page or an admin can delete it");
   }
   const [trashed] = await tx
     .update(knowledgePages)
-    .set({
-      deletedAt: at,
-      deletedBy: actor,
-      expungeAt: new Date(at.getTime() + 30 * 86_400_000),
-    })
+    .set({ deletedAt: at, deletedBy: actor, expungeAt: new Date(at.getTime() + 30 * 86_400_000) })
     .where(eq(knowledgePages.id, row.id))
     .returning();
   if (!trashed) throw notFound("Page not found");
@@ -273,31 +288,29 @@ async function changeProcessMemory(
   const update = op === "update";
   const input = parse(update ? memoryUpdateInput : memoryDeleteInput, ctx.input);
   const row = await scopedMemory(tx, ctx, input.memoryId);
-  const meta = {
-    author: (actor.type === "agent"
-      ? { type: "agent", id: actor.id, runId: null }
-      : { type: "person", id: actor.id }) satisfies Author,
-    reason: "process",
-    store: storeOf(row),
-  };
+  const author = (
+    actor.type === "agent" ? { type: "agent", id: actor.id, runId: null } : { type: "person", id: actor.id }
+  ) satisfies Author;
+  const meta = { author, reason: "process", store: storeOf(row) };
   if (!update) {
     const archived = await changeMemory(
       tx,
       deps.now(),
       row.id,
       { archived: true },
-      { ...meta, op: "archive" },
+      {
+        ...meta,
+        op: "archive",
+      },
     );
     return { output: { memoryId: archived.id, archived: archived.archived }, afterCommit: async () => {} };
   }
   const u = input as z.infer<typeof memoryUpdateInput>;
   const path = precedentPath(u.path);
   const change = {
-    ...(u.kind !== undefined ? { kind: u.kind } : {}),
     ...(u.text !== undefined
       ? {
           text: u.text,
-          textBefore: row.text,
           editorUserId: actor.type === "person" ? actor.id : null,
           verified: true,
         }
@@ -309,43 +322,32 @@ async function changeProcessMemory(
 }
 const taskViewer = (workspaceId: string, actor: ActorRef) =>
   actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
-async function updateProcessIssue(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
+type MutationCtx = StepContext & { lockProjectIds?: readonly string[] };
+async function updateProcessIssue(tx: Tx, deps: AppDeps, ctx: MutationCtx, actor: ActorRef) {
   const input = parse(issueUpdateInput, ctx.input);
   const { issueId, status, ...changeInput } = input;
   await requireActiveActor(tx, ctx, actor);
-  const current = await issueById(tx as unknown as Db, ctx.workspaceId, issueId);
   const change: IssueChange = { ...changeInput };
-  if (status) {
-    const [column] = await tx
-      .select({ id: schema.boardColumns.id })
-      .from(schema.boardColumns)
-      .where(
-        and(
-          eq(schema.boardColumns.workspaceId, ctx.workspaceId),
-          eq(schema.boardColumns.stage, status),
-          current.projectId === null
-            ? isNull(schema.boardColumns.projectId)
-            : eq(schema.boardColumns.projectId, current.projectId),
-        ),
-      )
-      .orderBy(asc(schema.boardColumns.position))
-      .limit(1);
-    if (!column) throw new StepError("process.mutation_invalid", `The board has no "${status}" column`);
-    change.columnId = column.id;
-  }
-  const updated = await updateIssueTx(deps, tx, current, change, actor, {
-    within: async (t) => requireActiveActor(t, ctx, actor),
-  });
+  const opts = {
+    ...(ctx.lockProjectIds !== undefined ? { lockProjectIds: ctx.lockProjectIds } : {}),
+    ...(status !== undefined ? { status } : {}),
+    processRunId: ctx.runId,
+    within: async (t: Tx) => requireActiveActor(t, ctx, actor),
+  };
+  const target = { id: issueId, workspaceId: ctx.workspaceId };
+  const updated = await updateIssueTx(deps, tx, target, change, actor, opts);
   return {
     output: { id: updated.row.id, number: updated.row.number, title: updated.row.title },
     afterCommit: updated.afterCommit,
   };
 }
-async function deleteProcessIssue(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
+async function deleteProcessIssue(tx: Tx, deps: AppDeps, ctx: MutationCtx, actor: ActorRef) {
   const input = parse(issueDeleteInput, ctx.input);
   await requireActiveActor(tx, ctx, actor);
-  const current = await issueById(tx as unknown as Db, ctx.workspaceId, input.issueId);
-  const updated = await updateIssueTx(deps, tx, current, { archived: true }, actor, {
+  const target = { id: input.issueId, workspaceId: ctx.workspaceId };
+  const updated = await updateIssueTx(deps, tx, target, { archived: true }, actor, {
+    ...(ctx.lockProjectIds !== undefined ? { lockProjectIds: ctx.lockProjectIds } : {}),
+    processRunId: ctx.runId,
     within: async (t, _next, before: IssueRow) => {
       await requireActiveActor(t, ctx, actor);
       await assertTaskAccess(t as unknown as Db, taskViewer(ctx.workspaceId, actor), before, "delete");
@@ -384,108 +386,47 @@ async function lockBaseTable(tx: Tx, ctx: StepContext, input: { baseId: string; 
   if (!table) throw new StepError("process.base_not_found", "The Base has no such table");
   return table;
 }
-async function baseRowEvent(
-  tx: Tx,
-  table: TableRow,
-  type: "base.row_updated" | "base.row_deleted",
-  row: Pick<RowRow, "id" | "version">,
-  actor: ActorRef,
-  processRunId: string,
-) {
-  const [database] = await tx
-    .select({ sectorId: dbDatabases.sectorId })
-    .from(dbDatabases)
-    .where(eq(dbDatabases.id, table.databaseId));
-  await insertDomainEvent(tx, {
-    workspaceId: table.workspaceId,
-    sectorId: database?.sectorId ?? null,
-    type,
-    subjectKind: "base_row",
-    subjectId: row.id,
-    actor,
-    payload: {
-      databaseId: table.databaseId,
-      tableId: table.id,
-      version: row.version,
-      processRunId,
-    },
-    dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
-  });
-}
-async function mutableRow(
-  tx: Tx,
-  ctx: StepContext,
-  actor: ActorRef,
-  input: { baseId: string; tableId?: string; rowId: string },
-) {
+type RowInput = { baseId: string; tableId?: string };
+async function mutableRow(tx: Tx, ctx: StepContext, actor: ActorRef, input: RowInput) {
   if (!(await baseWritable(tx, ctx, input.baseId)))
     throw new StepError("process.base_not_writable", "The sector may not write this Base");
   await requireActiveActor(tx, ctx, actor);
-  const table = await lockBaseTable(tx, ctx, input);
-  const [current] = await tx
-    .select()
-    .from(dbRows)
-    .where(
-      and(eq(dbRows.id, input.rowId), eq(dbRows.workspaceId, ctx.workspaceId), eq(dbRows.tableId, table.id)),
-    )
-    .for("update");
-  if (!current) throw notFound("Row not found");
-  return { table, current };
+  return lockBaseTable(tx, ctx, input);
 }
 async function updateProcessRow(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(rowUpdateInput, ctx.input);
-  const { table, current } = await mutableRow(tx, ctx, actor, input);
-  const patch = input.props ? rowProps(table.defs, input.props) : {};
-  if (input.props) {
-    const relErrors = await checkRelationIds(tx, table, current.props, patch as never);
-    if (relErrors.length)
-      throw new HttpError(400, "base.invalid_props", "Invalid property values", { errors: relErrors });
-  }
-  const applied = applyProps(table.defs, current.props, patch);
-  if (!applied.ok)
-    throw new HttpError(400, "base.invalid_props", "Invalid property values", { errors: applied.errors });
+  const table = await mutableRow(tx, ctx, actor, input);
+  const patch = input.props ? rowProps(table.defs, input.props) : undefined;
   const at = deps.now();
-  const props = applied.props;
-  const [saved] = await tx
-    .update(dbRows)
-    .set({
-      props,
-      ...(input.body !== undefined ? { body: input.body || null } : {}),
-      version: current.version + 1,
-      calcVersion: table.calcVersion,
-      editedBy: actor,
-      editedAt: at,
-    })
-    .where(eq(dbRows.id, current.id))
-    .returning();
-  if (!saved) throw notFound("Row not found");
-  await noteChanged(tx, table, [saved.id]);
-  await baseRowEvent(tx, table, "base.row_updated", saved, actor, ctx.runId);
+  const w: WriteCtx = { actor, names: await namesOf(tx, table.workspaceId), at, processRunId: ctx.runId };
+  const write = {
+    ...(patch !== undefined ? { props: patch } : {}),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+  };
+  const { row: saved } = await updateRowTx(tx, table, input.rowId, write, w);
   return {
     output: { id: saved.id, baseId: input.baseId, tableId: table.id, version: saved.version },
     afterCommit: async () => {
       publishRows(deps, table.workspaceId, table, { rowIds: [saved.id], by: actor });
       await reindexRows(deps, [saved.id]);
       await settleLinks(deps, true);
+      await touchDatabase(deps.db, table.databaseId, at);
     },
   };
 }
 async function deleteProcessRow(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(rowDeleteInput, ctx.input);
-  const { table, current } = await mutableRow(tx, ctx, actor, input);
-  const [gone] = await tx
-    .delete(dbRows)
-    .where(and(eq(dbRows.id, current.id), eq(dbRows.tableId, table.id)))
-    .returning();
-  if (!gone) throw notFound("Row not found");
-  await unindexMany(tx, "db_row", [gone.id]);
-  await noteChanged(tx, table, [gone.id]);
-  await baseRowEvent(tx, table, "base.row_deleted", gone, actor, ctx.runId);
+  const table = await mutableRow(tx, ctx, actor, input);
+  const at = deps.now();
+  const gone = await deleteRowsTx(tx, table, [input.rowId], actor, ctx.runId);
+  const row = gone[0];
+  if (!row) throw notFound("Row not found");
   return {
-    output: { id: gone.id, baseId: input.baseId, tableId: table.id, deleted: true },
+    output: { id: row.id, baseId: input.baseId, tableId: table.id, deleted: true },
     afterCommit: async () => {
-      publishRows(deps, table.workspaceId, table, { deleted: [gone.id], by: actor });
+      publishRows(deps, table.workspaceId, table, { deleted: [row.id], by: actor });
       await settleLinks(deps, true);
+      await touchDatabase(deps.db, table.databaseId, at);
     },
   };
 }
@@ -525,6 +466,7 @@ function eventRule(rule: EventRow["rule"], timezone: string) {
   if (!rule) return null;
   return checkRule({ ...rule, timezone: rule.timezone || timezone });
 }
+const withoutTimes = ({ times: _t, ...rule }: RecurrenceRule): RecurrenceRule => rule;
 const calendarFamily = (workspaceId: string, root: string) =>
   and(
     eq(calendarEntries.workspaceId, workspaceId),
@@ -580,6 +522,7 @@ async function logCalendarChange(
   kind: "created" | "updated" | "deleted",
   row: EventRow,
   before: EventRow | null,
+  processRunId?: string,
 ) {
   await recordChange(
     { ...deps, db: tx as unknown as Db },
@@ -590,6 +533,7 @@ async function logCalendarChange(
       kind,
       before,
       after: kind === "deleted" ? null : row,
+      ...(processRunId ? { processRunId } : {}),
     },
     { emit: true },
   );
@@ -627,13 +571,13 @@ async function createProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor
     })
     .returning();
   if (!row) throw new Error("event insert returned nothing");
-  await logCalendarChange(deps, tx, actor, "created", row, null);
+  await logCalendarChange(deps, tx, actor, "created", row, null, ctx.runId);
   return { output: eventOutput(row), afterCommit: async () => publishEvent(deps, row) };
 }
 async function updateProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(calendarUpdateInput, ctx.input);
   const { eventId: id, ...patch } = input;
-  const { current } = await lockedEditableEvent(tx, ctx, actor, id);
+  const { current, root } = await lockedEditableEvent(tx, ctx, actor, id);
   const timezone = patch.timezone ?? current.timezone;
   if (patch.timezone !== undefined && !isTimezone(patch.timezone))
     throw new HttpError(400, "rule.timezone", "Unknown time zone");
@@ -647,8 +591,50 @@ async function updateProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor
   checkEventTimes(start, end, allDay, timezone);
   const participants = patch.participants ?? current.participants;
   if (patch.participants) await checkEventParticipants(tx, ctx.workspaceId, participants);
-  const rule = patch.rule !== undefined ? eventRule(patch.rule, timezone) : eventRule(current.rule, timezone);
+  const series = ruleOf(current);
+  const retimed = patch.start !== undefined || patch.timezone !== undefined;
+  const retime = (rule: RecurrenceRule): RecurrenceRule => ({
+    ...withoutTimes(rule),
+    ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
+  });
+  const keepTimes = (rule: RecurrenceRule | null | undefined, times: string[] | undefined, atStart: Date) =>
+    rule &&
+    times?.length &&
+    !retimed &&
+    rule.timezone === (series?.timezone || current.timezone) &&
+    timesFit(rule, times, atStart, rule.timezone)
+      ? { ...rule, times }
+      : rule;
+  const rule =
+    patch.rule !== undefined
+      ? eventRule(keepTimes(patch.rule, series?.times, current.start) ?? null, timezone)
+      : series && (patch.timezone !== undefined || (series.times && retimed))
+        ? eventRule(retime(series), timezone)
+        : eventRule(current.rule, timezone);
+  const shared = {
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.participants !== undefined ? { participants: patch.participants } : {}),
+    ...(patch.location !== undefined ? { location: patch.location } : {}),
+    ...(patch.description !== undefined ? { description: patch.description } : {}),
+  };
   const at = deps.now();
+  let updatedParts: EventRow[] = [];
+  if (series && Object.keys(shared).length > 0) {
+    const where = and(calendarFamily(ctx.workspaceId, root), ne(calendarEntries.id, current.id));
+    const parts = await tx.select().from(calendarEntries).where(where);
+    for (const part of parts) await assertCalendarEditor(tx, ctx.workspaceId, part, actor);
+    const beforeById = new Map(parts.map((part) => [part.id, part]));
+    updatedParts = await tx
+      .update(calendarEntries)
+      .set({ ...shared, updatedAt: at })
+      .where(where)
+      .returning();
+    for (const part of updatedParts) {
+      const before = beforeById.get(part.id) ?? null;
+      await logCalendarChange(deps, tx, actor, "updated", part, before, ctx.runId);
+      await ruleHereIfShared(tx as unknown as Db, part);
+    }
+  }
   const [saved] = await tx
     .update(calendarEntries)
     .set({
@@ -666,8 +652,13 @@ async function updateProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor
     .where(eq(calendarEntries.id, current.id))
     .returning();
   if (!saved) throw notFound("Event not found");
-  await logCalendarChange(deps, tx, actor, "updated", saved, current);
-  return { output: eventOutput(saved), afterCommit: async () => publishEvent(deps, saved) };
+  await logCalendarChange(deps, tx, actor, "updated", saved, current, ctx.runId);
+  await ruleHereIfShared(tx as unknown as Db, saved);
+  const savedRows = [saved, ...updatedParts];
+  const afterCommit = async () => {
+    for (const row of savedRows) publishEvent(deps, row);
+  };
+  return { output: eventOutput(saved), afterCommit };
 }
 async function deleteProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(calendarDeleteInput, ctx.input);
@@ -675,16 +666,13 @@ async function deleteProcessEvent(tx: Tx, deps: AppDeps, ctx: StepContext, actor
   const series = ruleOf(current);
   let gone: EventRow[];
   if (!series) {
-    gone = await tx
-      .delete(calendarEntries)
-      .where(and(eq(calendarEntries.id, current.id), eq(calendarEntries.workspaceId, ctx.workspaceId)))
-      .returning();
+    gone = await tx.delete(calendarEntries).where(eq(calendarEntries.id, current.id)).returning();
   } else {
     const family = await tx.select().from(calendarEntries).where(calendarFamily(ctx.workspaceId, root));
     for (const part of family) await assertCalendarEditor(tx, ctx.workspaceId, part, actor);
     gone = await tx.delete(calendarEntries).where(calendarFamily(ctx.workspaceId, root)).returning();
   }
-  for (const row of gone) await logCalendarChange(deps, tx, actor, "deleted", row, row);
+  for (const row of gone) await logCalendarChange(deps, tx, actor, "deleted", row, row, ctx.runId);
   return {
     output: { ...eventOutput(current), deleted: true, removed: gone.length },
     afterCommit: async () => {
@@ -787,8 +775,11 @@ export function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
         }
       } catch (err) {
         const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
-        if (typeof e?.status === "number" && typeof e.code === "string" && typeof e.message === "string")
-          throw new StepError(`process.mutation_${e.code}`, e.message);
+        if (typeof e?.status === "number" && typeof e.code === "string" && typeof e.message === "string") {
+          const code =
+            e.code === "issue.column_missing" ? "process.mutation_invalid" : `process.mutation_${e.code}`;
+          throw new StepError(code, e.message);
+        }
         throw err;
       }
       throw new StepError(

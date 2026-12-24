@@ -1969,6 +1969,10 @@ export interface UpdateIssueOptions {
    * writing; throws `ColumnAgentChangedError` on mismatch so `PATCH /issues/:issueId` re-plans cleanly (S19).
    */
   expectedColumnAgentId?: string | null;
+  /** Resolves `status` to a column of the destination board inside the transaction, after the task access check. */
+  status?: IssueStage;
+  /** The process run that wrote: its `issue.updated` event names the run, so routines don't fire on it. */
+  processRunId?: string;
   /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>;
 }
@@ -1999,10 +2003,12 @@ export async function updateIssueTx(
   }
   const places =
     change.columnId !== undefined ||
+    opts.status !== undefined ||
     change.boardPosition !== undefined ||
     after !== undefined ||
     change.projectId !== undefined;
-  const touchesColumns = change.columnId !== undefined || change.projectId !== undefined;
+  const touchesColumns =
+    change.columnId !== undefined || opts.status !== undefined || change.projectId !== undefined;
   const touchesParents = change.parentId !== undefined || change.projectId !== undefined;
 
   const lockedProjects =
@@ -2036,6 +2042,16 @@ export async function updateIssueTx(
   const txDb = tx as unknown as Db;
   const viewer = opts.viewer ?? viewerFromActor(current.workspaceId, by);
   const currentProjectAccess = await assertTaskAccess(txDb, viewer, current, "edit");
+
+  let requestedColumnId = change.columnId;
+  if (opts.status !== undefined) {
+    if (change.columnId !== undefined)
+      throw new HttpError(400, "invalid_request", "Name either columnId or status");
+    const columns = await columnsForBoardTx(tx, current.workspaceId, nextProjectId);
+    const column = columns.find((c) => c.stage === opts.status);
+    if (!column) throw new HttpError(400, "issue.column_missing", `The board has no "${opts.status}" column`);
+    requestedColumnId = column.id;
+  }
 
   const projectChanged = nextProjectId !== current.projectId;
   let targetProjectAccess: ProjectAccess | null = currentProjectAccess;
@@ -2092,14 +2108,14 @@ export async function updateIssueTx(
     .where(and(eq(boardColumns.workspaceId, current.workspaceId), eq(boardColumns.id, current.columnId)));
 
   let toCol: ColumnRow | undefined = fromCol;
-  if (change.columnId !== undefined) {
+  if (requestedColumnId !== undefined) {
     const [found] = await tx
       .select()
       .from(boardColumns)
       .where(
         and(
           eq(boardColumns.workspaceId, current.workspaceId),
-          eq(boardColumns.id, change.columnId),
+          eq(boardColumns.id, requestedColumnId),
           nextProjectId === null ? isNull(boardColumns.projectId) : eq(boardColumns.projectId, nextProjectId),
         ),
       );
@@ -2421,7 +2437,11 @@ export async function updateIssueTx(
   // column, a pull request linked by an agent).
   const changes = changedFields(current, next);
   if (changes.length > 0)
-    await issueEvent(tx, next, by, "issue.updated", { changes, ...(moved ? { stage: moved } : {}) });
+    await issueEvent(tx, next, by, "issue.updated", {
+      changes,
+      ...(moved ? { stage: moved } : {}),
+      ...(opts.processRunId ? { processRunId: opts.processRunId } : {}),
+    });
   if (opts.within) await opts.within(tx, next, current);
 
   const afterAudience = projectChanged ? await issueAudience(txDb, next) : null;
