@@ -163,7 +163,7 @@ const runnerBody = z
   .strict() satisfies z.ZodType<AssignmentRunnerInput>;
 
 const harnessBody = z
-  .object({ harness: executorEnum, model: z.string().max(100).optional() })
+  .object({ harness: executorEnum, model: z.string().max(120).optional() })
   .strict() satisfies z.ZodType<AssignmentHarnessInput>;
 
 export const planBody = z

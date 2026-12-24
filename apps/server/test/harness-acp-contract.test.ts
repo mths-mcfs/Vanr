@@ -693,6 +693,46 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           await runHarnessFor(server.deps, { ...savedPrincipal, harnessKind: "antigravity" }, ana.user.id),
         ).toEqual({ kind: "model" });
 
+        // Custom remote harness model falls back to its ID as modelLabel instead of null.
+        const toCodexCustom = await api(
+          ana.browser,
+          "PUT",
+          `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`,
+          { harness: "codex", model: "gpt-5.3-codex", agreeToPlanTerms: true },
+        );
+        expect(toCodexCustom.status).toBe(200);
+        const agentsAfterCustom = await api(ana.browser, "GET", `/api/v1/workspaces/${workspaceId}/agents`);
+        expect(agentsAfterCustom.status).toBe(200);
+        type ListedAgent = {
+          id: string;
+          harness: { kind: string; model: string; modelLabel: string | null };
+        };
+        const agentWithCustom = (agentsAfterCustom.body.agents as ListedAgent[]).find(
+          (a) => a.id === principal.id,
+        );
+        expect(agentWithCustom?.harness).toMatchObject({
+          kind: "codex",
+          model: "gpt-5.3-codex",
+          modelLabel: "gpt-5.3-codex",
+        });
+
+        const toCodexDefault = await api(
+          ana.browser,
+          "PUT",
+          `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`,
+          { harness: "codex", model: "", agreeToPlanTerms: true },
+        );
+        expect(toCodexDefault.status).toBe(200);
+        const agentsAfterDefault = await api(ana.browser, "GET", `/api/v1/workspaces/${workspaceId}/agents`);
+        const agentWithDefault = (agentsAfterDefault.body.agents as ListedAgent[]).find(
+          (a) => a.id === principal.id,
+        );
+        expect(agentWithDefault?.harness).toMatchObject({
+          kind: "codex",
+          model: "",
+          modelLabel: null,
+        });
+
         // Non-primary agent routes to remoteProvider with executor: "antigravity" and "acp".
         for (const executor of ["antigravity", "acp"] as const) {
           const picked = await runHarnessFor(

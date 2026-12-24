@@ -56,6 +56,7 @@ export interface CustomProviderOptions {
   models: readonly CustomModelSpec[];
   fetch?: typeof fetch;
   reasoning?: PiReasoningLevel;
+  pinnedTools?: readonly string[];
 }
 
 const INCEPTION_BASE_URL = "https://api.inceptionlabs.ai/v1";
@@ -116,15 +117,16 @@ const RETRIES = 2;
 const OPENAI_MIN_OUTPUT = 16;
 /** Short calls (triage, reviewer, compact checks) leave little of `maxTokens` for thinking. */
 const SHORT_CALL_MAX_TOKENS = 1024;
+/** Approximate tokens per image block (avoids counting raw base64 characters as text tokens). */
+export const IMAGE_TOKENS = 1600;
 
 function reasoningFor(
   model: Pick<Model<Api>, "reasoning">,
-  maxTokens: number,
+  defaultLevel: Exclude<PiReasoningLevel, "off">,
   requested?: PiReasoningLevel,
 ): Exclude<PiReasoningLevel, "off"> | undefined {
   if (!model.reasoning || requested === "off") return undefined;
-  if (requested !== undefined) return requested;
-  return maxTokens <= SHORT_CALL_MAX_TOKENS ? "low" : "medium";
+  return requested ?? defaultLevel;
 }
 
 const openAiTool = (spec: ToolSpec) => ({
@@ -132,13 +134,16 @@ const openAiTool = (spec: ToolSpec) => ({
   function: { name: spec.name, description: spec.description, parameters: spec.inputSchema },
 });
 
-function extractPromptText(req: ModelRequest): string {
+function extractPrompt(req: ModelRequest): { text: string; imageCount: number } {
   const parts: string[] = [req.system];
+  let imageCount = 0;
   for (const m of req.messages) {
     for (const c of m.content) {
       if (c.type === "text") parts.push(c.text);
+      else if (c.type === "image") imageCount += 1;
       else if (c.type === "tool_result") {
         parts.push(c.content);
+        imageCount += c.images?.length ?? 0;
         for (const r of c.searchResults ?? []) parts.push(r.title, r.source, ...r.texts);
       } else if (c.type === "search_result") {
         parts.push(c.title, c.source, ...c.texts);
@@ -147,28 +152,37 @@ function extractPromptText(req: ModelRequest): string {
       }
     }
   }
-  return parts.join("\n");
+  return { text: parts.join("\n"), imageCount };
 }
 
-async function fitToolsToBudget(
+export async function fitToolsToBudget(
   tools: readonly ToolSpec[],
   req: ModelRequest,
   contextWindow: number,
   maxOutputTokens: number,
+  pinnedTools: readonly string[] = [],
 ): Promise<ToolSpec[]> {
   if (!tools.length) return [];
   const safety = Math.max(16, Math.ceil(contextWindow * 0.02));
   const inputBudget = Math.max(0, contextWindow - maxOutputTokens - safety);
-  const promptText = extractPromptText(req);
+  const { text: promptText, imageCount } = extractPrompt(req);
+  const imageTokens = imageCount * IMAGE_TOKENS;
   const toolsJson = JSON.stringify(tools.map(openAiTool));
-  // Avoid loading the ~100 MB tokenizer when raw text + tools already sit below the token ceiling.
-  if (promptText.length + toolsJson.length <= inputBudget) return [...tools];
-  const toolBudget = Math.max(0, inputBudget - (await estimateTokens(promptText)));
+  // Avoid loading the ~100 MB tokenizer when raw text + images + tools already sit below the token ceiling.
+  if (promptText.length + imageTokens + toolsJson.length <= inputBudget) return [...tools];
+  const toolBudget = Math.max(0, inputBudget - (await estimateTokens(promptText)) - imageTokens);
   if (toolBudget <= 0) return [];
   if ((await estimateTokens(toolsJson)) <= toolBudget) return [...tools];
+  const rank = new Map<string, number>();
+  for (const name of pinnedTools) {
+    if (!rank.has(name)) rank.set(name, rank.size);
+  }
+  const ordered = [...tools].sort(
+    (a, b) => (rank.get(a.name) ?? Number.POSITIVE_INFINITY) - (rank.get(b.name) ?? Number.POSITIVE_INFINITY),
+  );
   const kept: ToolSpec[] = [];
   let used = 2;
-  for (const spec of tools) {
+  for (const spec of ordered) {
     const cost = (await estimateTokens(JSON.stringify(openAiTool(spec)))) + 1;
     if (used + cost <= toolBudget) {
       kept.push(spec);
@@ -328,7 +342,7 @@ function errorCode(status: number | null): ModelErrorCode {
 export function piProvider(
   kind: PiProviderKind,
   apiKey: string,
-  opts: { baseUrl?: string; reasoning?: PiReasoningLevel } = {},
+  opts: { baseUrl?: string; reasoning?: PiReasoningLevel; pinnedTools?: readonly string[] } = {},
 ): ModelProvider {
   const key = apiKey.trim();
   // Without a key of its own, pi-ai and the SDKs under it would look for one in the server's environment.
@@ -360,8 +374,9 @@ export function piProvider(
         req,
         model.contextWindow,
         Math.min(req.maxTokens, model.maxTokens),
+        opts.pinnedTools,
       );
-      const reasoning = reasoningFor(model, req.maxTokens, opts.reasoning);
+      const reasoning = reasoningFor(model, "low", opts.reasoning);
       let status: number | null = null;
       // The SDKs add what they find in the server's environment (OPENAI_ORG_ID, OPENAI_CUSTOM_HEADERS): the request
       // goes out with the workspace's key and nothing else.
@@ -470,8 +485,13 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
         req,
         model.contextWindow,
         maxTokens,
+        opts.pinnedTools,
       );
-      const reasoning = reasoningFor(model, maxTokens, opts.reasoning);
+      const reasoning = reasoningFor(
+        model,
+        maxTokens <= SHORT_CALL_MAX_TOKENS ? "low" : "medium",
+        opts.reasoning,
+      );
       let status: number | null = null;
       let blockedMessage: string | null = null;
       const send = async (url: string | URL | Request, init?: RequestInit) => {
