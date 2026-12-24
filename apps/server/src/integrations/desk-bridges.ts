@@ -2084,6 +2084,10 @@ export async function createDeskMessage(
     attachmentsJson.some((a) => normalizeKind(a.kind) === "document")
   )
     throw badRequest("Instagram attachments must be image, audio or video", { field: "attachments" });
+  if (bridge.provider === "email_imap" && attachmentsJson.length > 0)
+    throw badRequest("Email bridges do not support outbound URL attachments yet", {
+      field: "attachments",
+    });
   const { target, isGroup } = targetOf(conv);
   const msg = await saveMsg(
     deps,

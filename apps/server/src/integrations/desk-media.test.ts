@@ -76,6 +76,37 @@ describe("validateAttachmentUrl", () => {
     }
     expect(caught).toBe("halted");
   });
+
+  test("a pre-aborted signal never resolves DNS or leaks an unhandled rejection", async () => {
+    const controller = new AbortController();
+    controller.abort("halted");
+    let resolveCalls = 0;
+    const policy: NetPolicy = {
+      allowPrivate: false,
+      allowPlaintext: false,
+      resolve: async () => {
+        resolveCalls += 1;
+        throw new Error("resolve must not run after abort");
+      },
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let caught: unknown;
+      try {
+        await validateAttachmentUrl("https://cdn.example/a.png", policy, controller.signal);
+      } catch (err) {
+        caught = err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(caught).toBe("halted");
+      expect(resolveCalls).toBe(0);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 describe("buildProviderSendRequests", () => {
@@ -686,5 +717,106 @@ describe("parseWhatsAppPayload", () => {
         ],
       });
     }
+  });
+
+  test("uazapi v2 non-media content messages never create phantom attachments", () => {
+    const cases = [
+      [
+        "ExtendedTextMessage",
+        { text: "See https://preview.example/page", title: "Preview", description: "Link preview" },
+      ],
+      ["LocationMessage", { name: "Office", address: "Street 1", latitude: -23.5, longitude: -46.6 }],
+      ["PollCreationMessage", { name: "Lunch?", options: ["Yes", "No"] }],
+    ] as const;
+    for (const [messageType, content] of cases) {
+      const parsed = parseWhatsAppPayload("uazapi", {
+        message: {
+          messageid: `uaz-${messageType}`,
+          chatid: "5511999990000@s.whatsapp.net",
+          sender: "5511999990000",
+          messageType,
+          content,
+          body: "Hello there",
+        },
+      });
+      expect(parsed).toMatchObject({
+        kind: "messages",
+        events: [{ externalMessageId: `uaz-${messageType}`, text: "Hello there" }],
+      });
+      const events = (parsed as { events: { attachments?: unknown[] }[] }).events;
+      expect(events[0]?.attachments ?? []).toEqual([]);
+    }
+  });
+
+  test("uazapi v2 empty mediaType falls through to a media messageType", () => {
+    const parsed = parseWhatsAppPayload("uazapi", {
+      message: {
+        messageid: "uaz-empty-media-type",
+        chatid: "5511999990000@s.whatsapp.net",
+        sender: "5511999990000",
+        mediaType: "",
+        messageType: "ImageMessage",
+        content: { URL: "https://cdn.example/photo.jpg" },
+      },
+    });
+    expect(parsed).toMatchObject({
+      kind: "messages",
+      events: [
+        {
+          externalMessageId: "uaz-empty-media-type",
+          attachments: [{ kind: "image", url: "https://cdn.example/photo.jpg" }],
+        },
+      ],
+    });
+  });
+
+  test("uazapi v2 empty fileURL falls through to mediaUrl", () => {
+    const parsed = parseWhatsAppPayload("uazapi", {
+      message: {
+        messageid: "uaz-empty-file-url",
+        chatid: "5511999990000@s.whatsapp.net",
+        sender: "5511999990000",
+        mediaType: "document",
+        fileURL: "",
+        mediaUrl: "https://cdn.example/file.pdf",
+        fileName: "file.pdf",
+        mimetype: "application/pdf",
+      },
+    });
+    expect(parsed).toMatchObject({
+      kind: "messages",
+      events: [
+        {
+          externalMessageId: "uaz-empty-file-url",
+          attachments: [
+            {
+              kind: "document",
+              url: "https://cdn.example/file.pdf",
+              name: "file.pdf",
+              mimeType: "application/pdf",
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  test("uazapi v2 rejects a javascript fileURL even when the message has an id", () => {
+    const parsed = parseWhatsAppPayload("uazapi", {
+      message: {
+        messageid: "uaz-js-url",
+        id: "msg-1",
+        chatid: "5511999990000@s.whatsapp.net",
+        sender: "5511999990000",
+        text: "Hello",
+        fileURL: "javascript:alert(1)",
+      },
+    });
+    expect(parsed).toMatchObject({
+      kind: "messages",
+      events: [{ externalMessageId: "uaz-js-url", text: "Hello" }],
+    });
+    const events = (parsed as { events: { attachments?: unknown[] }[] }).events;
+    expect(events[0]?.attachments ?? []).toEqual([]);
   });
 });

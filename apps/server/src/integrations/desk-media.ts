@@ -30,6 +30,13 @@ export const rec = (v: unknown) =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 export const str = (v: unknown) =>
   typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+const firstStr = (...values: unknown[]): string => {
+  for (const value of values) {
+    const text = str(value);
+    if (text) return text;
+  }
+  return "";
+};
 export const safeHttpUrl = (raw: string): string | undefined => {
   const value = raw.trim();
   if (!value || value.length > 2000 || hasControlChars(value)) return undefined;
@@ -120,6 +127,7 @@ export async function validateAttachmentUrl(
   const value = raw.trim();
   if (!value || hasControlChars(value))
     throw new HttpError(400, "invalid_url", "That is not a valid address", { field: "attachments" });
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
   const url = await raceSignal(
     checkServerUrl(value, policy.allowPrivate, policy.resolve, policy.allowPlaintext),
     signal,
@@ -364,11 +372,29 @@ function mediaAttachment(
 }
 
 const MEDIA_KINDS = ["image", "audio", "voice", "document", "video", "sticker"] as const;
+const MEDIA_MESSAGE_TYPE = /image|photo|audio|voice|ptt|video|document|sticker/i;
+const mediaUrlOf = (block: Record<string, unknown>): string | undefined => {
+  const values: unknown[] = [
+    block.url,
+    block.URL,
+    block.link,
+    block.mediaUrl,
+    block.media_url,
+    block.fileUrl,
+    block.fileURL,
+    block.file_url,
+    block.downloadUrl,
+    block.download_url,
+    block.file,
+  ];
+  for (const kind of MEDIA_KINDS) values.push(block[`${kind}Url`], block[`${kind}_url`]);
+  return safeHttpUrl(firstStr(...values));
+};
 const kindFromHint = (hint: string, mime: string): string => {
   const value = `${hint} ${mime}`.toLowerCase();
   if (value.includes("sticker")) return "sticker";
   if (value.includes("image") || value.includes("photo")) return "image";
-  if (value.includes("audio") || value.includes("voice")) return "audio";
+  if (value.includes("audio") || value.includes("voice") || value.includes("ptt")) return "audio";
   if (value.includes("video")) return "video";
   return "document";
 };
@@ -395,29 +421,42 @@ function collectMedia(sources: Record<string, unknown>[]): {
     if (typeof rawMedia === "string" && rawMedia.trim()) {
       const url = safeHttpUrl(rawMedia.trim());
       if (url) {
-        const hint = str(source.mediaType ?? source.messageType ?? source.kind ?? source.type);
+        const hint = firstStr(source.mediaType, source.messageType, source.kind, source.type);
         return { attachments: [{ kind: kindFromHint(hint, ""), url }], caption: "" };
       }
     }
     const media = rec(rawMedia);
     if (media) {
-      const hint = str(media.kind ?? media.type ?? source.mediaType ?? source.messageType ?? source.kind);
-      const mime = str(media.mimeType ?? media.mimetype ?? media.mime_type ?? source.mimeType);
+      const hint = firstStr(media.kind, media.type, source.mediaType, source.messageType, source.kind);
+      const mime = firstStr(media.mimeType, media.mimetype, media.mime_type, source.mimeType);
       const parsed = mediaAttachment(kindFromHint(hint, mime), media);
       if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
     }
     const content = rec(source.content);
     if (content) {
-      const hint = str(source.mediaType ?? source.messageType ?? content.mediaType ?? content.kind);
-      const mime = str(content.mimeType ?? content.mimetype ?? content.mime_type ?? source.mimeType);
-      const parsed = mediaAttachment(kindFromHint(hint, mime), content);
-      if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
+      const hint = firstStr(source.mediaType, source.messageType, content.mediaType, content.kind);
+      const mime = firstStr(content.mimeType, content.mimetype, content.mime_type, source.mimeType);
+      const mediaType = firstStr(source.mediaType, content.mediaType);
+      const messageType = firstStr(source.messageType, content.messageType);
+      const hasMediaSignal =
+        Boolean(mediaUrlOf(content)) ||
+        Boolean(cleanMimeType(mime)) ||
+        Boolean(mediaType) ||
+        MEDIA_MESSAGE_TYPE.test(messageType);
+      if (hasMediaSignal) {
+        const parsed = mediaAttachment(kindFromHint(hint, mime), content);
+        if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
+      }
     }
-    const flatUrl = str(source.fileURL ?? source.fileUrl ?? source.mediaUrl);
+    const flatUrl = safeHttpUrl(firstStr(source.fileURL, source.fileUrl, source.mediaUrl));
     if (flatUrl) {
-      const hint = str(source.mediaType ?? source.messageType ?? source.kind ?? source.type);
-      const mime = str(
-        source.mimeType ?? source.mimetype ?? source.mime_type ?? source.contentType ?? source.content_type,
+      const hint = firstStr(source.mediaType, source.messageType, source.kind, source.type);
+      const mime = firstStr(
+        source.mimeType,
+        source.mimetype,
+        source.mime_type,
+        source.contentType,
+        source.content_type,
       );
       const parsed = mediaAttachment(kindFromHint(hint, mime), { ...source, url: flatUrl });
       if (parsed) return { attachments: [parsed.attachment], caption: parsed.caption };
@@ -499,7 +538,7 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
     const id = str(m.messageid ?? m.messageId ?? m.id ?? p.id);
     if (!id) return { kind: "invalid", message: "Missing UAZAPI message id" };
     const media = collectMedia([m, p]);
-    const text = (str(m.text ?? m.content ?? m.body ?? p.text ?? p.body) || media.caption).slice(0, MAX_TEXT);
+    const text = (firstStr(m.text, m.content, m.body, p.text, p.body) || media.caption).slice(0, MAX_TEXT);
     if (!text && media.attachments.length === 0) return { kind: "ignore", reason: "empty_text" };
     const chatId = str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId) || null;
     const senderId = str(m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? chatId);

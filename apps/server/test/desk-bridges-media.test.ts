@@ -762,4 +762,61 @@ describe("Desk bridges media", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "email_imap bridges reject outbound URL attachments synchronously",
+    async () => {
+      const t = await team();
+      const mailConnectionId = newId("mcn");
+      await server.deps.db.insert(schema.mailConnections).values({
+        id: mailConnectionId,
+        workspaceId: t.workspaceId,
+        provider: "imap",
+        via: "imap",
+        address: "inbox@email-media.test",
+        label: "Inbox",
+        status: "active",
+      });
+      const bridgeId = newId("ebr");
+      await server.deps.db.insert(schema.externalBridges).values({
+        id: bridgeId,
+        workspaceId: t.workspaceId,
+        platform: "email",
+        provider: "email_imap",
+        label: "Email Attachments",
+        mailConnectionId,
+        sealedSecrets: "unused",
+        webhookSecretHash: "",
+        enabled: true,
+      });
+      const convId = newId("ecv");
+      await server.deps.db.insert(schema.externalConversations).values({
+        id: convId,
+        workspaceId: t.workspaceId,
+        bridgeId,
+        platform: "email",
+        destinationEpoch: 1,
+        externalKey: "thread:email-media-1",
+        contactHandle: "client@mail.test",
+        subject: "Attachments",
+      });
+      externalCalls.length = 0;
+      const rejected = await call(t.member, "POST", `${t.w}/desk/conversations/${convId}/messages`, {
+        direction: "outbound",
+        body: "See attached",
+        attachments: [{ kind: "image", url: "https://cdn.example/email.png", name: "email.png" }],
+      });
+      expect([rejected.status, rejected.body.error?.code]).toEqual([400, "invalid_request"]);
+      expect(rejected.body.error?.message).toBe("Email bridges do not support outbound URL attachments yet");
+      expect(rejected.body.error?.params?.field).toBe("attachments");
+      await settle(server);
+      expect(externalCalls).toHaveLength(0);
+      const rows = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.conversationId, convId));
+      expect(rows).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
 });
