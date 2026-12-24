@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <title>Vanr</title>
+  <defs>
+    <linearGradient id="bg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1f1f1f" />
+      <stop offset="0.55" stop-color="#171717" />
+      <stop offset="1" stop-color="#0e0e0e" />
+    </linearGradient>
+    <radialGradient id="sage-glow" cx="256" cy="356" r="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4bb57d" stop-opacity="0.2" />
+      <stop offset="0.55" stop-color="#1d3026" stop-opacity="0.16" />
+      <stop offset="1" stop-color="#171717" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="rim" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f0f0f0" stop-opacity="0.14" />
+      <stop offset="0.35" stop-color="#2d2d2d" stop-opacity="1" />
+      <stop offset="1" stop-color="#2d2d2d" stop-opacity="0.8" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" />
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#sage-glow)" />
+  <rect x="26" y="26" width="460" height="460" rx="106" stroke="url(#rim)" stroke-width="4" />
+  <svg x="96" y="90" width="320" height="320" viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      d="M5 4L12 19L19 4M12 4V19"
+      fill="none"
+      stroke="#f0f0f0"
+      stroke-width="2.5"
+      stroke-linecap="square"
+      stroke-linejoin="miter"
+    />
+    <rect x="10" y="17" width="4" height="4" fill="#6cc796" />
+  </svg>
+</svg>

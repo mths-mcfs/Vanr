@@ -171,6 +171,11 @@ const Bodies = {
   }),
   storage: z.object({ kind: z.enum(["builtin", "s3"]) }),
   notification: z.object({ notificationId: z.string() }),
+  pushSubscription: z.object({
+    endpoint: z.string().min(1).max(2048),
+    keys: z.object({ p256dh: z.string().min(1).max(200), auth: z.string().min(1).max(100) }).strict(),
+  }),
+  pushEndpoint: z.object({ endpoint: z.string().min(1).max(2048) }),
   notices: z.object({
     filter: z.enum(FILTERS).default("all"),
     cursor: z.coerce.number().int().min(0).optional(),
@@ -274,6 +279,57 @@ class ServedSocket extends FakeSocket {
   }
 }
 
+/** Synthetic uncompressed P-256 point (65 bytes, 0x04 prefix) in base64url for the dev fake server. */
+export const FAKE_PUSH_PUBLIC_KEY = btoa(String.fromCharCode(4, ...new Uint8Array(64).fill(1)))
+  .replace(/\+/g, "-")
+  .replace(/\//g, "_")
+  .replace(/=+$/, "");
+
+/** Push service hosts accepted by the server (mirrors apps/server/src/push.ts). */
+const PUSH_HOSTS: readonly RegExp[] = [
+  /^fcm\.googleapis\.com$/,
+  /^android\.googleapis\.com$/,
+  /^updates\.push\.services\.mozilla\.com$/,
+  /^(?:[a-z0-9-]+\.)*push\.apple\.com$/,
+  /^[a-z0-9-]+\.notify\.windows\.com$/,
+];
+
+function pushEndpointProblem(endpoint: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return "invalid_url";
+  }
+  if (url.protocol !== "https:") return "not_https";
+  if (url.username || url.password) return "credentials";
+  if (url.port) return "port";
+  if (!PUSH_HOSTS.some((re) => re.test(url.hostname))) return "unknown_push_service";
+  return null;
+}
+
+function decodeBase64Url(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+  const clean = value.replace(/=+$/, "");
+  const padded = clean + "=".repeat((4 - (clean.length % 4)) % 4);
+  try {
+    const raw = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function pushKeysProblem(keys: { p256dh: string; auth: string }): string | null {
+  const p = decodeBase64Url(keys.p256dh);
+  if (p?.length !== 65 || p[0] !== 0x04) return "bad_p256dh";
+  const a = decodeBase64Url(keys.auth);
+  if (a?.length !== 16) return "bad_auth";
+  return null;
+}
+
 export type FakeServerOptions = {
   seed?: SeedName;
   now?: () => Date;
@@ -299,6 +355,11 @@ export class FakeServer {
   notifications: FakeNotification[] = [];
   /** Notification preferences, by `${workspaceId}/${userId}`. */
   notificationSettings = new Map<string, T.NotificationSettings>();
+  /** Web Push subscriptions, by `${userId}\0${endpoint}`. */
+  pushSubscriptions = new Map<
+    string,
+    { id: string; userId: string; endpoint: string; p256dh: string; auth: string }
+  >();
   /** Approvals waiting, as the ids of the people they wait for, by workspace. */
   approvals = new Map<string, string[]>();
   /** Every email the server "sent", newest last. */
@@ -1090,6 +1151,7 @@ export class FakeServer {
     this.chat.pins = [];
     this.chat.followers.clear();
     this.notificationSettings.clear();
+    this.pushSubscriptions.clear();
     this.approvals.clear();
     this.accounts.clear();
     this.sessions.clear();
@@ -1847,6 +1909,40 @@ export class FakeServer {
       if (!Array.isArray(settings.rules) || settings.rules.length > 50) return invalid();
       this.notificationSettings.set(`${scope.workspaceId}/${scope.user.id}`, settings);
       return reply(200, settings);
+    },
+    getPushKey: (_params, session) => {
+      if (this.userOf(session) === undefined) return unauthorized();
+      return reply(200, { publicKey: FAKE_PUSH_PUBLIC_KEY });
+    },
+    createPushSubscription: (params, session) => {
+      const user = this.userOf(session);
+      if (user === undefined) return unauthorized();
+      const body = Bodies.pushSubscription.safeParse(params);
+      if (!body.success) return invalid();
+      const endpointProblem = pushEndpointProblem(body.data.endpoint);
+      if (endpointProblem)
+        return envelope(400, "push.endpoint", `Push endpoint rejected: ${endpointProblem}`);
+      const keysProblem = pushKeysProblem(body.data.keys);
+      if (keysProblem) return envelope(400, "push.keys", `Push keys rejected: ${keysProblem}`);
+      const key = `${user.id}\0${body.data.endpoint}`;
+      const existing = this.pushSubscriptions.get(key);
+      const id = existing?.id ?? this.id("psub");
+      this.pushSubscriptions.set(key, {
+        id,
+        userId: user.id,
+        endpoint: body.data.endpoint,
+        p256dh: body.data.keys.p256dh,
+        auth: body.data.keys.auth,
+      });
+      return reply(200, { id });
+    },
+    clearPushSubscriptions: (params, session) => {
+      const user = this.userOf(session);
+      if (user === undefined) return unauthorized();
+      const query = Bodies.pushEndpoint.safeParse(params);
+      if (!query.success) return invalid();
+      const removed = this.pushSubscriptions.delete(`${user.id}\0${query.data.endpoint}`) ? 1 : 0;
+      return reply(200, { removed });
     },
 
     getUsageReport: (params, session) => {

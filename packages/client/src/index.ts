@@ -8,6 +8,15 @@ export type * from "./api/control.ts";
 export type * from "./api/debates.ts";
 export type * from "./api/files.ts";
 export { AREAS, type Area, type Endpoints, endpoints, type MethodName } from "./api/index.ts";
+export {
+  getPushKey,
+  type PushKeyResponse,
+  type PushSubscriptionInput,
+  type PushSubscriptionResult,
+  type PushUnsubscribeResult,
+  subscribePush,
+  unsubscribePush,
+} from "./api/push.ts";
 export type * from "./api/runners.ts";
 export type * from "./api/shapes.ts";
 export type * from "./api/wiki.ts";
