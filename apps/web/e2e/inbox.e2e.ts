@@ -82,3 +82,80 @@ test("a channel muted in the preferences stays muted", async ({ page, t, seedUse
     page.getByRole("button", { name: t("inbox", "prefs.unmute", { channel: "#general" }) }),
   ).toBeVisible();
 });
+
+test("manifest, service worker, and push notification preferences are served and wired", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "PWA Push Journey" });
+  const settingsPath = `/api/v1/workspaces/${owner.workspace.id}/notifications/settings`;
+  const ownerApi = await apiAs(owner);
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/notifications/settings`);
+
+  const manifestHref = await page.locator('head link[rel="manifest"]').getAttribute("href");
+  expect(manifestHref).toBe("/manifest.webmanifest");
+
+  const manifestRes = await page.request.get("/manifest.webmanifest");
+  expect(manifestRes.status()).toBe(200);
+  const manifest = (await manifestRes.json()) as {
+    name?: string;
+    short_name?: string;
+    start_url?: string;
+    display?: string;
+    icons?: { src: string; sizes?: string; type?: string }[];
+  };
+  expect(manifest.name).toBe("Vanr");
+  expect(manifest.short_name).toBe("Vanr");
+  expect(manifest.start_url).toBe("/");
+  expect(manifest.display).toBe("standalone");
+  expect((manifest.icons ?? []).length).toBeGreaterThan(0);
+
+  for (const iconSrc of new Set((manifest.icons ?? []).map((icon) => icon.src))) {
+    const iconRes = await page.request.get(iconSrc);
+    expect(iconRes.status(), `icon ${iconSrc}`).toBe(200);
+    expect(iconRes.headers()["content-type"]).toMatch(/^image\//);
+  }
+
+  const swRes = await page.request.get("/sw.js");
+  expect(swRes.status()).toBe(200);
+  const swText = await swRes.text();
+  expect(swText).toContain('addEventListener("push"');
+  expect(swText).toContain('addEventListener("notificationclick"');
+
+  const pushSwitch = page.getByRole("switch", { name: t("inbox", "prefs.push") });
+  await expect(pushSwitch).toBeChecked();
+
+  // Turn off a per-kind push toggle, save, and verify it persists after reload.
+  await page.getByRole("link", { name: new RegExp(t("inbox", "prefs.kinds")) }).click();
+  const firstKindPush = page.getByRole("switch", { name: t("inbox", "prefs.byPush") }).first();
+  await expect(firstKindPush).toBeChecked();
+  await firstKindPush.click();
+  await expect(firstKindPush).not.toBeChecked();
+  await page.getByRole("button", { name: t("inbox", "prefs.save") }).click();
+  await expect(page.getByText(t("inbox", "prefs.saved"), { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("switch", { name: t("inbox", "prefs.byPush") }).first()).not.toBeChecked();
+
+  // Return to the main settings view, turn off global push, save, and confirm UI + API persistence.
+  await page.getByRole("link", { name: t("inbox", "prefs.back") }).click();
+  await expect(pushSwitch).toBeChecked();
+  await pushSwitch.click();
+  await expect(pushSwitch).not.toBeChecked();
+  await page.getByRole("button", { name: t("inbox", "prefs.save") }).click();
+  await expect(page.getByText(t("inbox", "prefs.saved"), { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("switch", { name: t("inbox", "prefs.push") })).not.toBeChecked();
+
+  const savedRes = await ownerApi.get(settingsPath);
+  expect(savedRes.ok()).toBe(true);
+  const saved = (await savedRes.json()) as {
+    push: boolean;
+    kinds: Record<string, { push?: boolean }>;
+  };
+  expect(saved.push).toBe(false);
+  expect(Object.values(saved.kinds).some((entry) => entry.push === false)).toBe(true);
+});

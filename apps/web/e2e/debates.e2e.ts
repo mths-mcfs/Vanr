@@ -9,6 +9,7 @@
 // verdict into a wiki page, which exists only once they approve it.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+import { principalAgent } from "./helpers.ts";
 
 /**
  * The Sales and Finance sectors of the workspace, made by its owner. The fake model gives each sector the
@@ -355,5 +356,73 @@ test.describe("the debates", () => {
     await proposal.getByRole("button", { name: t("debates", "dest.create.wiki") }).click();
     await expect(proposal.getByRole("link", { name: t("debates", "dest.open") })).toBeVisible();
     expect(await pageTitles()).toContain("Catalogue plan");
+  });
+
+  test("an agent suggests a debate in chat, one suggestion is dismissed, and an accepted one opens with its suggestion origin", async ({
+    page,
+    t,
+    seedUser,
+    signIn,
+    apiAs,
+  }) => {
+    const owner = await seedUser({ workspace: "Suggestion Journey" });
+    const api = await apiAs(owner);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const listed = (await (await api.get(`${base}/channels`)).json()) as {
+      channels: { id: string; isGeneral: boolean }[];
+    };
+    const general = listed.channels.find((channel) => channel.isGeneral)?.id ?? "";
+    const agent = await principalAgent(api, owner, { name: "Arbiter", channelIds: [general] });
+
+    const suggest = async (title: string, goal: string) => {
+      const directive = JSON.stringify({ title, goal, agents: [agent.handle], open: false });
+      const sent = await api.post(`${base}/channels/${general}/messages`, {
+        data: {
+          body: `@${agent.handle} propose this [[tool:open_debate ${directive}]]`,
+          clientId: `suggest-${Date.now()}-${title}`,
+        },
+      });
+      expect(sent.ok()).toBe(true);
+      let messageId = "";
+      await expect
+        .poll(
+          async () => {
+            const { messages } = (await (await api.get(`${base}/channels/${general}/messages`)).json()) as {
+              messages: { id: string; meta: { debateSuggestion?: { title: string; state?: string } } }[];
+            };
+            const found = messages.find((msg) => msg.meta.debateSuggestion?.title === title);
+            if (found === undefined) return null;
+            messageId = found.id;
+            return found.meta.debateSuggestion?.state ?? "pending";
+          },
+          { timeout: 30_000 },
+        )
+        .toBe("pending");
+      return messageId;
+    };
+
+    const dismissedMsgId = await suggest("Paint the lobby", "Should we paint it sage?");
+    const acceptedMsgId = await suggest("Buy a cutter", "Should we buy a new paper cutter?");
+
+    // The web chat UI does not render a suggestion card yet; exercise the suggestion endpoints directly.
+    const dismissed = await api.post(`${base}/debate-suggestions/${dismissedMsgId}/dismiss`, { data: {} });
+    expect(dismissed.ok()).toBe(true);
+    expect(((await dismissed.json()) as { suggestion: { state: string } }).suggestion.state).toBe(
+      "dismissed",
+    );
+
+    const accepted = await api.post(`${base}/debate-suggestions/${acceptedMsgId}/accept`, { data: {} });
+    expect(accepted.status()).toBe(201);
+    const body = (await accepted.json()) as {
+      debate: { id: string };
+      suggestion: { state: string; debateId: string | null };
+    };
+    expect(body.suggestion.state).toBe("accepted");
+    expect(body.suggestion.debateId).toBe(body.debate.id);
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/debates/${body.debate.id}`);
+    await expect(page.getByRole("heading", { level: 1, name: "Buy a cutter" })).toBeVisible();
+    await expect(page.getByText(t("debates", "page.fromSuggestion", { name: agent.name }))).toBeVisible();
   });
 });

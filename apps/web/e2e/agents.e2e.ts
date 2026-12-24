@@ -238,3 +238,41 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   await draws(page.locator(".vr-identity .vr-sigil"), look);
   await ownDefs();
 });
+
+test("legacy agent routes redirect to the Principal Agent, whose handle stays fixed with no archive", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "Principal Redirect Journey" });
+  const workspaceId = owner.workspace.id;
+  const api = await apiAs(owner);
+  const agent = await principalAgent(api, owner, { name: "Harbor Guide" });
+
+  // The Principal Agent cannot be archived via the API either (409 `agent.principal`).
+  const archiveAttempt = await api.delete(`/api/v1/workspaces/${workspaceId}/agents/${agent.id}`);
+  expect(archiveAttempt.status()).toBe(409);
+  const archiveBody = (await archiveAttempt.json()) as { error?: { code?: string } };
+  expect(archiveBody.error?.code).toBe("agent.principal");
+
+  await signIn(owner);
+  for (const legacy of [
+    `/workspace/${workspaceId}/agents`,
+    `/workspace/${workspaceId}/agents/new`,
+    `/workspace/${workspaceId}/dm/agent/${agent.id}`,
+  ]) {
+    await page.goto(legacy);
+    await expect(page).toHaveURL(new RegExp(`/workspace/${workspaceId}/agent$`));
+    await expect(page.getByRole("textbox", { name: t("chat", "principal.hint") })).toBeVisible();
+  }
+
+  await page.goto(`/workspace/${workspaceId}/settings/agent?view=profile`);
+  const profileForm = page.getByRole("form", { name: t("agents", "settings.title") });
+  await expect(profileForm.getByText(t("agents", "settings.handle", { handle: agent.handle }))).toBeVisible();
+  // Only the display name is editable; the handle has no input field.
+  await expect(profileForm.getByRole("textbox")).toHaveCount(1);
+  await expect(profileForm.getByRole("textbox")).not.toHaveValue(agent.handle);
+  await expect(page.getByRole("button", { name: /archive|arquivar/i })).toHaveCount(0);
+});
