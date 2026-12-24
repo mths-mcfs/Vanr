@@ -654,7 +654,7 @@ export function StreamPane({
                     {m.attachments.length > 0 && (
                       <ul className="desk-msg__files">
                         {m.attachments.map((a) => (
-                          <li key={`${a.url ?? ""}:${a.name ?? ""}:${a.kind}:${a.size ?? 0}`}>
+                          <li key={`${a.id ?? ""}:${a.url ?? ""}:${a.name ?? ""}:${a.kind}:${a.size ?? 0}`}>
                             {a.name ?? a.kind}
                           </li>
                         ))}

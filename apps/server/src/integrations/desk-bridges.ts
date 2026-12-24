@@ -33,6 +33,19 @@ import {
   sendDeskEmailMessage,
   testDeskEmailBridge,
 } from "./desk-email";
+import {
+  attachmentSummary,
+  buildProviderSendRequests,
+  type InboundEvent,
+  MAX_TEXT,
+  normalizeKind,
+  type OutboundRequest,
+  parseWhatsAppPayload,
+  rec,
+  safeHttpUrl,
+  str,
+  validateAttachmentUrl,
+} from "./desk-media";
 import type { MailAccountRow } from "./mail";
 import { checkServerUrl, netPolicy, preparePinnedRequest, type Resolver } from "./net";
 import { outsideText } from "./outside-text";
@@ -67,7 +80,6 @@ export interface DeskWebhookHeaders {
 export const MAX_DESK_WEBHOOK_BODY = 256 * 1024;
 export const MAX_ALLOWLIST_ENTRIES = 200;
 const MAX_RESP_BYTES = 16 * 1024;
-const MAX_TEXT = 16_000;
 const OUT_TIMEOUT = 15_000;
 const WIN_MS = 60_000;
 const MAX_BUCKETS = 2048;
@@ -81,14 +93,6 @@ const PLAT_PROVS: Record<T.DeskPlatform, readonly T.DeskProvider[]> = {
   facebook: ["messenger_meta"],
   email: ["email_imap"],
 };
-const ENABLED = new Set<T.DeskProvider>([
-  "uazapi",
-  "zapi",
-  "whatsapp_cloud",
-  "instagram_meta",
-  "messenger_meta",
-  "email_imap",
-]);
 const META = new Set<T.DeskProvider>(["whatsapp_cloud", "instagram_meta", "messenger_meta"]);
 const DEF_LIM = {
   unauthMax: 120,
@@ -292,12 +296,6 @@ const rej = <S extends number>(status: S, code: string, message: string) => ({ s
 function assertProvider(platform: T.DeskPlatform, provider: T.DeskProvider) {
   if (!PLAT_PROVS[platform]?.includes(provider))
     throw badRequest(`Invalid provider for ${platform}`, { field: "provider" });
-  if (!ENABLED.has(provider))
-    throw new HttpError(
-      501,
-      "bridge.provider_not_enabled",
-      `Provider "${provider}" lands in the follow-up adapters PR`,
-    );
 }
 
 async function validateUrl(deps: AppDeps, provider: T.DeskProvider, rawUrl: string, opts?: RuntimeOpts) {
@@ -484,57 +482,30 @@ export async function listDeskBridges(deps: AppDeps, wsId: string): Promise<T.De
   return rows.map((r) => toDeskBridge(deps, r));
 }
 
-function providerSpec(
-  b: Pick<BridgeRow, "provider" | "baseUrl" | "accountRef">,
-  s: Secrets,
-  action: "test" | "send",
-  target?: string,
-  text?: string,
-) {
+function providerTestSpec(b: Pick<BridgeRow, "provider" | "baseUrl" | "accountRef">, s: Secrets) {
   const base = (b.baseUrl ?? "").replace(/\/+$/, "");
   const headers: Record<string, string> = { accept: "application/json" };
   if (b.provider === "whatsapp_cloud") {
     headers.authorization = `Bearer ${s.apiToken}`;
-    const ref = encodeURIComponent(b.accountRef ?? "");
-    return action === "test"
-      ? { url: `${base}/${ref}?fields=id,display_phone_number`, headers }
-      : {
-          url: `${base}/${ref}/messages`,
-          headers,
-          body: {
-            messaging_product: "whatsapp",
-            recipient_type: "individual",
-            to: target,
-            type: "text",
-            text: { body: text },
-          },
-        };
+    return {
+      url: `${base}/${encodeURIComponent(b.accountRef ?? "")}?fields=id,display_phone_number`,
+      headers,
+    };
   }
   if (b.provider === "messenger_meta" || b.provider === "instagram_meta") {
     headers.authorization = `Bearer ${s.apiToken}`;
     const ref = encodeURIComponent(b.accountRef ?? "");
     const fields = b.provider === "messenger_meta" ? "id,name" : "id,username";
-    const body = {
-      ...(b.provider === "messenger_meta" ? { messaging_type: "RESPONSE" } : {}),
-      recipient: { id: target },
-      message: { text },
-    };
-    return action === "test"
-      ? { url: `${base}/${ref}?fields=${fields}`, headers }
-      : { url: `${base}/${ref}/messages`, headers, body };
+    return { url: `${base}/${ref}?fields=${fields}`, headers };
   }
   if (b.provider === "uazapi") {
     headers.token = s.apiToken;
-    return action === "test"
-      ? { url: `${base}/instance/status`, headers }
-      : { url: `${base}/send/text`, headers, body: { number: target, text } };
+    return { url: `${base}/instance/status`, headers };
   }
   if (!b.accountRef || !s.apiToken) throw badRequest("Z-API bridge is missing accountRef or apiToken");
   const z = `${base}/instances/${encodeURIComponent(b.accountRef)}/token/${encodeURIComponent(s.apiToken)}`;
   headers["client-token"] = s.clientToken || s.apiToken;
-  return action === "test"
-    ? { url: `${z}/status`, headers }
-    : { url: `${z}/send-text`, headers, body: { phone: target, message: text } };
+  return { url: `${z}/status`, headers };
 }
 
 export async function createDeskBridge(
@@ -822,7 +793,7 @@ export async function testDeskBridge(
   if (row.provider === "email_imap") return testDeskEmailBridge(deps, me.workspaceId, row);
   const sec = openSec(deps, row.sealedSecrets);
   const red = secVals(sec);
-  const { url, headers } = providerSpec(row, sec, "test");
+  const { url, headers } = providerTestSpec(row, sec);
   try {
     const out = await sendReq(
       deps,
@@ -858,8 +829,6 @@ export async function verifyMetaWebhookChallenge(
   if (!adm.ok) return adm;
   const [b] = await deps.db.select().from(bridges).where(eq(bridges.id, bridgeId));
   if (!b) return rej(404 as const, "not_found", "Unknown bridge");
-  if (!ENABLED.has(b.provider))
-    return rej(501 as const, "bridge.provider_not_enabled", `Provider "${b.provider}" is not enabled`);
   if (b.provider === "email_imap")
     return rej(404 as const, "webhook.not_supported", "Webhooks are not supported for email bridges");
   if (!b.enabled || !META.has(b.provider) || !b.verifyTokenHash)
@@ -901,26 +870,11 @@ function verifyWebhookAuth(
     : rej(401, "webhook.invalid_signature", "Invalid webhook secret");
 }
 
-type InboundEv = {
-  externalMessageId: string;
-  senderId: string;
-  senderName: string | null;
-  chatId: string | null;
-  accountRef: string | null;
-  recipientId?: string | null;
-  isGroup: boolean;
-  text: string;
-  attachments?: T.DeskAttachment[];
-};
+type InboundEv = InboundEvent;
 type ParseRes =
   | { kind: "messages"; events: InboundEv[] }
   | { kind: "ignore"; reason: string }
   | { kind: "invalid"; message: string };
-const rec = (v: unknown) =>
-  typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-const str = (v: unknown) =>
-  typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-const safeHttpUrl = (raw: string) => (/^https?:\/\//i.test(raw) ? raw.slice(0, 2000) : undefined);
 
 function parseMetaMessagingAttachments(raw: unknown): T.DeskAttachment[] {
   if (!Array.isArray(raw)) return [];
@@ -1024,119 +978,7 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
       : { kind: "ignore", reason: ignoredReason ?? "no_messages" };
   }
 
-  if (provider === "whatsapp_cloud") {
-    if (str(p.object) !== "whatsapp_business_account")
-      return {
-        kind: "invalid",
-        message: 'Unexpected Meta webhook object (expected "whatsapp_business_account")',
-      };
-    if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
-    const events: InboundEv[] = [];
-    let sawStatus = false;
-    for (const e of p.entry) {
-      const chs = rec(e)?.changes;
-      for (const ch of Array.isArray(chs) ? chs : []) {
-        const val = rec(rec(ch)?.value);
-        if (!val) continue;
-        if (Array.isArray(val.statuses) && val.statuses.length) sawStatus = true;
-        const phoneId = str(rec(val.metadata)?.phone_number_id) || null;
-        const names = new Map<string, string>();
-        for (const c of Array.isArray(val.contacts) ? val.contacts : []) {
-          const waId = str(rec(c)?.wa_id);
-          const nm = str(rec(rec(c)?.profile)?.name);
-          if (waId && nm) names.set(waId, nm);
-        }
-        for (const m of Array.isArray(val.messages) ? val.messages : []) {
-          const msg = rec(m);
-          if (!msg) continue;
-          const id = str(msg.id);
-          const from = str(msg.from);
-          const t = str(msg.type) || "text";
-          const text = str(
-            t === "text" ? rec(msg.text)?.body : (rec(msg[t])?.caption ?? rec(msg.button)?.text),
-          ).slice(0, MAX_TEXT);
-          if (!id || !from)
-            return { kind: "invalid", message: "Missing WhatsApp Cloud message id or sender" };
-          if (text)
-            events.push({
-              externalMessageId: id,
-              senderId: from,
-              senderName: names.get(from) ?? null,
-              chatId: from,
-              accountRef: phoneId,
-              isGroup: false,
-              text,
-            });
-        }
-      }
-    }
-    return events.length
-      ? { kind: "messages", events }
-      : { kind: "ignore", reason: sawStatus ? "status_callback" : "no_messages" };
-  }
-
-  if (provider === "uazapi") {
-    const m = rec(p.message) ?? rec(p.data) ?? p;
-    if (m.fromMe || m.from_me || m.wasSentByApi || p.fromMe || p.wasSentByApi)
-      return { kind: "ignore", reason: "self_echo" };
-    const ev = str(p.EventType ?? p.event ?? p.type).toLowerCase();
-    if (ev && !["messages", "message", "messages.upsert", "message_received", "received"].includes(ev))
-      return { kind: "ignore", reason: "unsupported_event" };
-    const id = str(m.messageid ?? m.messageId ?? m.id ?? p.id);
-    const text = str(m.text ?? m.content ?? m.body ?? p.text ?? p.body).slice(0, MAX_TEXT);
-    if (!id) return { kind: "invalid", message: "Missing UAZAPI message id" };
-    if (!text) return { kind: "ignore", reason: "empty_text" };
-    const chatId = str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId) || null;
-    const senderId = str(m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? chatId);
-    if (!senderId) return { kind: "invalid", message: "Missing UAZAPI sender" };
-    const isGroup = Boolean(
-      m.isGroup || m.is_group || p.isGroup || /@g\.us$/i.test(chatId ?? "") || /@g\.us$/i.test(senderId),
-    );
-    return {
-      kind: "messages",
-      events: [
-        {
-          externalMessageId: id,
-          senderId,
-          senderName: str(m.senderName ?? m.pushName ?? p.senderName) || null,
-          chatId,
-          accountRef: null,
-          isGroup,
-          text,
-        },
-      ],
-    };
-  }
-
-  if (p.fromMe || p.fromApi || p.isStatusReply) return { kind: "ignore", reason: "self_echo" };
-  const zType = str(p.type);
-  if (zType && zType !== "ReceivedCallback") return { kind: "ignore", reason: "unsupported_event" };
-  const id = str(p.messageId ?? p.zaapId ?? p.id);
-  const text = str(rec(p.text)?.message ?? p.text ?? p.body).slice(0, MAX_TEXT);
-  if (!id) return { kind: "invalid", message: "Missing Z-API message id" };
-  if (!text) return { kind: "ignore", reason: "empty_text" };
-  const chatId = str(p.chatId ?? p.phone ?? p.from) || null;
-  const isGroup = Boolean(
-    p.isGroup || /(?:@g\.us|-group)$/i.test(chatId ?? "") || /(?:@g\.us|-group)$/i.test(str(p.phone)),
-  );
-  const senderId = str(
-    isGroup ? (p.participantPhone ?? p.senderPhone ?? p.phone) : (p.phone ?? p.participantPhone ?? p.from),
-  );
-  if (!senderId) return { kind: "invalid", message: "Missing Z-API sender" };
-  return {
-    kind: "messages",
-    events: [
-      {
-        externalMessageId: id,
-        senderId,
-        senderName: str(p.senderName ?? p.chatName) || null,
-        chatId,
-        accountRef: str(p.instanceId ?? p.instance_id) || null,
-        isGroup,
-        text,
-      },
-    ],
-  };
+  return parseWhatsAppPayload(provider, p);
 }
 
 const convKeyOf = (provider: T.DeskProvider, ev: InboundEv) =>
@@ -1181,6 +1023,7 @@ async function sendProviderMessage(
   sec: Secrets,
   target: string,
   bodyText: string,
+  attachments: readonly T.DeskAttachment[],
   opts?: RuntimeOpts,
   h?: {
     messageId: string;
@@ -1189,50 +1032,95 @@ async function sendProviderMessage(
   },
 ): Promise<SendRes> {
   const text = bodyText.trim();
-  if (!text) return failSend("Empty message");
+  if (!text && attachments.length === 0) return failSend("Empty message");
   const red = secVals(sec);
-  const spec = providerSpec(bridge, sec, "send", target, text);
-  const headers: Record<string, string> = {
-    ...spec.headers,
-    "content-type": "application/json",
-    "idempotency-key": `vanr-desk-${h?.messageId ?? ""}`,
-  };
-  const timeout = AbortSignal.timeout(OUT_TIMEOUT);
-  const signal = h?.signal ? AbortSignal.any([h.signal, timeout]) : timeout;
-  let launched = false;
+  const provider = bridge.provider;
+  if (provider === "email_imap") return failSend("Unsupported provider");
+  let specs: OutboundRequest[];
+  const preTimeout = AbortSignal.timeout(OUT_TIMEOUT);
+  const preSignal = h?.signal ? AbortSignal.any([h.signal, preTimeout]) : preTimeout;
   try {
-    const out = await sendReq(
-      deps,
-      spec.url,
-      { method: "POST", headers, body: JSON.stringify(spec.body), signal },
-      opts,
-      h?.runFenced,
-      () => {
-        launched = true;
+    specs = await buildProviderSendRequests({
+      provider,
+      baseUrl: bridge.baseUrl,
+      accountRef: bridge.accountRef,
+      apiToken: sec.apiToken,
+      clientToken: sec.clientToken,
+      target,
+      text,
+      attachments,
+      policy: {
+        ...netPolicy(deps.config.integrations),
+        ...(opts?.resolve ? { resolve: opts.resolve } : {}),
       },
-    );
-    if (out.kind === "revoked") return failSend(out.reason, { revoked: true, deleted: out.deleted });
-    if (out.res.ok) {
-      out.res.body?.cancel().catch(() => {});
-      return { ok: true, status: out.res.status };
-    }
-    const errText = outsideText((await readCapped(out.res).catch(() => "")) || `HTTP ${out.res.status}`, red);
-    if (out.res.status === 429 || out.res.status === 408)
-      return failSend(errText, { status: out.res.status, retryable: true });
-    return failSend(errText, { status: out.res.status, ambiguous: out.res.status >= 500 });
+      signal: preSignal,
+    });
   } catch (err) {
     if (typeof err === "string" || h?.signal?.aborted) {
       const r = abortReason(err, h?.signal);
-      const deleted = r === "bridge_deleted";
-      return launched
-        ? failSend(r, { ambiguous: true, deleted })
-        : failSend(r, { revoked: true, deleted, aborted: true });
+      return failSend(r, { revoked: true, deleted: r === "bridge_deleted", aborted: true });
     }
-    const pre =
-      err instanceof HttpError &&
-      ["blocked_host", "redirect_blocked", "invalid_url", "unreachable"].includes(err.code);
-    return failSend(outsideText(err, red), { ambiguous: !(pre || !launched) });
+    return failSend(outsideText(err, red));
   }
+  const baseKey = `vanr-desk-${h?.messageId ?? ""}`;
+  let anySent = false;
+  let lastStatus = 200;
+  for (const [i, spec] of specs.entries()) {
+    const timeout = AbortSignal.timeout(OUT_TIMEOUT);
+    const signal = h?.signal ? AbortSignal.any([h.signal, timeout]) : timeout;
+    const headers: Record<string, string> = {
+      ...spec.headers,
+      "content-type": "application/json",
+      "idempotency-key": i === 0 ? baseKey : `${baseKey}-${i}`,
+    };
+    let launched = false;
+    try {
+      const out = await sendReq(
+        deps,
+        spec.url,
+        { method: "POST", headers, body: JSON.stringify(spec.body), signal },
+        opts,
+        h?.runFenced,
+        () => {
+          launched = true;
+        },
+      );
+      if (out.kind === "revoked")
+        return anySent
+          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted })
+          : failSend(out.reason, { revoked: true, deleted: out.deleted });
+      if (out.res.ok) {
+        out.res.body?.cancel().catch(() => {});
+        anySent = true;
+        lastStatus = out.res.status;
+        continue;
+      }
+      const errText = outsideText(
+        (await readCapped(out.res).catch(() => "")) || `HTTP ${out.res.status}`,
+        red,
+      );
+      const retryable = !anySent && (out.res.status === 429 || out.res.status === 408);
+      const ambiguous = out.res.status >= 500 || anySent;
+      return failSend(errText, {
+        status: out.res.status,
+        ...(retryable ? { retryable: true } : {}),
+        ...(ambiguous ? { ambiguous: true } : {}),
+      });
+    } catch (err) {
+      if (typeof err === "string" || h?.signal?.aborted) {
+        const r = abortReason(err, h?.signal);
+        const deleted = r === "bridge_deleted";
+        return launched || anySent
+          ? failSend(r, { ambiguous: true, deleted })
+          : failSend(r, { revoked: true, deleted, aborted: true });
+      }
+      const pre =
+        err instanceof HttpError &&
+        ["blocked_host", "redirect_blocked", "invalid_url", "unreachable"].includes(err.code);
+      return failSend(outsideText(err, red), { ambiguous: !(pre || !launched) || anySent });
+    }
+  }
+  return { ok: true, status: lastStatus };
 }
 
 /**
@@ -1476,14 +1364,23 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
               } catch {
                 return await finish("revoked", attempts, "credentials_unreadable");
               }
-              sent = await sendProviderMessage(deps, pre.bridge, sec, p.target, claimed.body, opts, {
-                messageId: claimed.id,
-                signal: sig,
-                runFenced: (launch) =>
-                  fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
-                    sending = true;
-                  }),
-              });
+              sent = await sendProviderMessage(
+                deps,
+                pre.bridge,
+                sec,
+                p.target,
+                claimed.body,
+                claimed.attachmentsJson ?? [],
+                opts,
+                {
+                  messageId: claimed.id,
+                  signal: sig,
+                  runFenced: (launch) =>
+                    fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
+                      sending = true;
+                    }),
+                },
+              );
             }
             if (sent.revoked) {
               const post = sent.aborted ? await evalLiveGate(deps.db, claimed, p) : null;
@@ -1652,7 +1549,7 @@ async function saveMsg(
         .update(convs)
         .set({
           lastMessageAt: now,
-          lastMessagePreview: inserted.body.slice(0, 160),
+          lastMessagePreview: (inserted.body || attachmentSummary(inserted.attachmentsJson)).slice(0, 160),
           ...(touch.unreadZero ? { unreadCount: 0 } : {}),
           updatedAt: now,
         })
@@ -1705,12 +1602,16 @@ async function runDeskDraft(
         m.direction === "inbound"
           ? `Customer (${safeMeta(m.senderName || conv.contactName || "") || handle})`
           : `Support (${safeMeta(m.senderName || "Agent") || "Agent"})`;
-      return `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${label}: ${safeTag(m.body)}`;
+      const text = m.body || attachmentSummary(m.attachmentsJson);
+      return `${m.untrustedMetaJson?.notice ? `${m.untrustedMetaJson.notice}\n` : ""}${label}: ${safeTag(text)}`;
     });
   const cust = [...headerLines, ...msgLines].join("\n");
   const notes = hist
     .filter((m) => m.direction === "internal_note")
-    .map((m) => `Staff (${safeMeta(m.senderName || "Team") || "Team"}): ${safeTag(m.body)}`)
+    .map(
+      (m) =>
+        `Staff (${safeMeta(m.senderName || "Team") || "Team"}): ${safeTag(m.body || attachmentSummary(m.attachmentsJson))}`,
+    )
     .join("\n");
   const persona = bridge.outboundPersona;
   const sys = [
@@ -1794,8 +1695,6 @@ export async function receiveDeskWebhook(
   }
   const [bridge] = await deps.db.select().from(bridges).where(eq(bridges.id, bridgeId));
   if (!bridge) return rej(404 as const, "not_found", "Unknown bridge");
-  if (!ENABLED.has(bridge.provider))
-    return rej(501 as const, "bridge.provider_not_enabled", `Provider "${bridge.provider}" is not enabled`);
   if (bridge.provider === "email_imap")
     return rej(404 as const, "webhook.not_supported", "Webhooks are not supported for email bridges");
   let sec: Secrets;
@@ -1850,8 +1749,15 @@ export async function receiveDeskWebhook(
         bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
           ? ev.senderId
           : normSender(ev.senderId) || ev.senderId;
-      const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text);
-      const notice = injectionNotice("external channel", ev.senderName, ev.senderId, ev.text);
+      const attachmentNames = (ev.attachments ?? []).map((a) => a.name);
+      const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text, ...attachmentNames);
+      const notice = injectionNotice(
+        "external channel",
+        ev.senderName,
+        ev.senderId,
+        ev.text,
+        ...attachmentNames,
+      );
       const meta: T.DeskUntrustedMeta = {
         source: `external:${bridge.provider}:${bridge.id}:${norm}`,
         ...(sigs.length ? { injectionSignals: sigs } : {}),
@@ -1876,7 +1782,7 @@ export async function receiveDeskWebhook(
             );
           if (dup) return { kind: "duplicate" as const, cid: dup.cid, mid: dup.id };
           const now = deps.now();
-          const preview = ev.text.slice(0, 160);
+          const preview = (ev.text || attachmentSummary(ev.attachments)).slice(0, 160);
           const [conv] = await tx
             .insert(convs)
             .values({
@@ -2136,18 +2042,52 @@ export async function createDeskMessage(
   const senderName =
     (await deps.db.select({ name: users.name }).from(users).where(eq(users.id, me.userId)))[0]?.name ??
     me.handle;
+  const body = input.body.trim();
+  const attachments = input.attachments ?? [];
+  if (!body && attachments.length === 0) throw badRequest("Empty message");
+  const attachmentsJson: T.DeskAttachment[] = [];
+  if (input.direction === "outbound") {
+    const policy = {
+      ...netPolicy(deps.config.integrations),
+      ...(opts?.resolve ? { resolve: opts.resolve } : {}),
+    };
+    for (const a of attachments) {
+      const url = await validateAttachmentUrl(a.url, policy);
+      attachmentsJson.push({ ...a, url });
+    }
+  } else {
+    for (const a of attachments) {
+      if (a.url === undefined) {
+        attachmentsJson.push(a);
+        continue;
+      }
+      const url = safeHttpUrl(a.url);
+      if (!url)
+        throw new HttpError(400, "invalid_url", "That is not a valid address", { field: "attachments" });
+      attachmentsJson.push({ ...a, url });
+    }
+  }
   const base = {
     senderType: "person" as const,
     senderId: me.userId,
     senderName,
-    body: input.body.trim(),
-    attachmentsJson: input.attachments ?? [],
+    body,
+    attachmentsJson,
   };
   if (input.direction === "internal_note")
     return toDeskMessage(
       await saveMsg(deps, conv, { ...base, direction: "internal_note", deliveryStatus: "internal" }),
     );
   const bridge = await writableBridge(deps, me.workspaceId, conv);
+  if (
+    bridge.provider === "instagram_meta" &&
+    attachmentsJson.some((a) => normalizeKind(a.kind) === "document")
+  )
+    throw badRequest("Instagram attachments must be image, audio or video", { field: "attachments" });
+  if (bridge.provider === "email_imap" && attachmentsJson.length > 0)
+    throw badRequest("Email bridges do not support outbound URL attachments yet", {
+      field: "attachments",
+    });
   const { target, isGroup } = targetOf(conv);
   const msg = await saveMsg(
     deps,

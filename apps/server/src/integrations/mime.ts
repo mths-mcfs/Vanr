@@ -2,6 +2,7 @@
 // message and reply. HTML becomes plain text; attachments only show up by name. postal-mime decodes the parts and
 // their charsets; who sent the message and what a file is called are read here, from the raw header, because they
 // fail closed and postal-mime doesn't.
+import { randomBytes } from "node:crypto";
 import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
@@ -286,16 +287,126 @@ interface MimeHeader {
 const leaves = (part: MimePart): MimePart[] =>
   part.contentType.multipart ? part.childNodes.flatMap(leaves) : [part];
 
+interface RawHeaderParam {
+  key: string;
+  value: string;
+}
+
+/** Parameters of a structured header as sent, without collapsing RFC 2231 star/continuation keys. */
+function rawHeaderParams(raw: string): RawHeaderParam[] {
+  const out: RawHeaderParam[] = [];
+  let i = 0;
+  while (i < raw.length && raw[i] !== ";") i++;
+  while (i < raw.length) {
+    i++;
+    while (i < raw.length && /\s/.test(raw[i] as string)) i++;
+    let key = "";
+    while (i < raw.length && raw[i] !== "=" && raw[i] !== ";") key += raw[i++];
+    key = key.trim().toLowerCase();
+    if (raw[i] !== "=") {
+      if (raw[i] === ";") continue;
+      break;
+    }
+    i++;
+    while (i < raw.length && /\s/.test(raw[i] as string)) i++;
+    let value = "";
+    if (raw[i] === '"') {
+      i++;
+      while (i < raw.length) {
+        const ch = raw[i++] as string;
+        if (ch === "\\" && i < raw.length) value += raw[i++];
+        else if (ch === '"') break;
+        else value += ch;
+      }
+      while (i < raw.length && raw[i] !== ";") i++;
+    } else {
+      const start = i;
+      while (i < raw.length && raw[i] !== ";") i++;
+      value = raw.slice(start, i).trim();
+    }
+    if (key) out.push({ key, value });
+  }
+  return out;
+}
+
+function decodeRfc2231Percent(value: string, charset: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i] as string;
+    if (ch === "%" && i + 2 < value.length && /^[0-9a-fA-F]{2}$/.test(value.slice(i + 1, i + 3))) {
+      bytes.push(Number.parseInt(value.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      for (const b of new TextEncoder().encode(ch)) bytes.push(b);
+    }
+  }
+  try {
+    return new TextDecoder(charset as ConstructorParameters<typeof TextDecoder>[0]).decode(
+      new Uint8Array(bytes),
+    );
+  } catch {
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }
+}
+
+/** Decodes an RFC 2231 `name*=` or `name*0*=...` parameter, or null when the header has none. */
+function rfc2231Param(raw: string, base: string): string | undefined {
+  const parts: { nr: number; encoded: boolean; value: string }[] = [];
+  for (const param of rawHeaderParams(raw)) {
+    if (param.key === `${base}*`) {
+      parts.push({ nr: 0, encoded: true, value: param.value });
+      continue;
+    }
+    if (!param.key.startsWith(`${base}*`)) continue;
+    const match = /^(\d+)(\*)?$/.exec(param.key.slice(base.length + 1));
+    if (!match) continue;
+    parts.push({ nr: Number(match[1]), encoded: Boolean(match[2]), value: param.value });
+  }
+  if (parts.length === 0) return undefined;
+  parts.sort((a, b) => a.nr - b.nr);
+  let charset = "utf-8";
+  let result = "";
+  let pending = "";
+  const flush = () => {
+    if (!pending) return;
+    result += decodeRfc2231Percent(pending, charset);
+    pending = "";
+  };
+  for (const part of parts) {
+    let value = part.value;
+    if (part.nr === 0 && part.encoded) {
+      const lead = /^([^']*)'[^']*'(.*)$/.exec(value);
+      if (lead) {
+        charset = lead[1] || "utf-8";
+        value = lead[2] ?? "";
+      }
+    }
+    if (part.encoded) pending += value;
+    else {
+      flush();
+      result += value;
+    }
+  }
+  flush();
+  return result;
+}
+
 /**
  * The name a part was sent with. Senders write a Windows path as it is and postal-mime reads `\` as an escape
  * (`..\win.ini` would become `..win.ini`, its folders glued to the name), so a lone one is doubled first.
+ * RFC 2231 star parameters are preferred over the plain fallback (postal-mime drops the star when both exist).
  */
 function fileName(part: MimePart): string | undefined {
   const params = ({ value }: MimeHeader) =>
     part.parseStructuredHeader(
       value.replace(/\\(.)/g, (pair, next) => (/["\\]/.test(next) ? pair : `\\${pair}`)),
     ).params;
-  return params(part.contentDisposition).filename || params(part.contentType).name;
+  return (
+    rfc2231Param(part.contentDisposition.value, "filename") ||
+    rfc2231Param(part.contentType.value, "name") ||
+    params(part.contentDisposition).filename ||
+    params(part.contentType).name
+  );
 }
 
 /**
@@ -364,7 +475,63 @@ export function assertHeaderValue(field: string, value: string) {
 const encodeWord = (s: string) =>
   /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, "utf8").toString("base64")}?=`;
 
-/** Builds a UTF-8 text message (base64 body, 76-character lines). */
+export interface MailAttachment {
+  filename: string;
+  contentType: string;
+  content: Uint8Array | string;
+}
+
+const safeAttachmentFilename = (raw: string): string => {
+  assertHeaderValue("filename", raw);
+  const last = raw.split(/[/\\]/).pop() ?? "";
+  const clean = last
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed
+    .replace(/[\u0000-\u001f\u007f"]/g, "_")
+    .trim();
+  const limited = Array.from(clean).slice(0, 200).join("");
+  return limited && limited !== "." && limited !== ".." ? limited : "attachment";
+};
+
+const asciiFilenameFallback = (name: string): string => {
+  const out = Array.from(name)
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code <= 0x7e ? ch : "_";
+    })
+    .join("");
+  return out || "attachment";
+};
+
+const rfc2231Filename = (name: string): string =>
+  `UTF-8''${encodeURIComponent(name).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
+
+const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
+
+const safeAttachmentContentType = (raw: string): string => {
+  assertHeaderValue("content-type", raw);
+  const base = raw.split(";")[0]?.trim() ?? "";
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash !== base.lastIndexOf("/")) return "application/octet-stream";
+  const type = base.slice(0, slash);
+  const subtype = base.slice(slash + 1);
+  if (!type || !subtype || type.length > 127 || subtype.length > 127) return "application/octet-stream";
+  if (!MIME_TOKEN.test(type) || !MIME_TOKEN.test(subtype)) return "application/octet-stream";
+  const lower = base.toLowerCase();
+  if (lower.startsWith("multipart/") || lower.startsWith("message/")) return "application/octet-stream";
+  return base;
+};
+
+const wrapBase64 = (buf: Buffer): string =>
+  buf
+    .toString("base64")
+    .replace(/.{1,76}/g, "$&\r\n")
+    .replace(/\r\n$/, "");
+
+/**
+ * Builds a UTF-8 text message (base64 body, 76-character lines), or multipart/mixed when attachments are present.
+ * Attachment names and types come from outside: CR/LF/NUL reject the message, quotes and control characters can't
+ * leave their header.
+ */
 export function buildMail(input: {
   from: string;
   to: readonly string[];
@@ -376,6 +543,7 @@ export function buildMail(input: {
   inReplyTo?: string | null;
   references?: string | null;
   autoSubmitted?: string | null;
+  attachments?: readonly MailAttachment[];
 }): string {
   assertHeaderValue("from", input.from);
   for (const a of input.to) assertHeaderValue("to", a);
@@ -385,8 +553,7 @@ export function buildMail(input: {
   if (input.inReplyTo) assertHeaderValue("in-reply-to", input.inReplyTo);
   if (input.references) assertHeaderValue("references", input.references);
   if (input.autoSubmitted) assertHeaderValue("auto-submitted", input.autoSubmitted);
-  const body = Buffer.from(input.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
-  const lines = [
+  const headers = [
     `From: ${input.from}`,
     `To: ${input.to.join(", ")}`,
     ...(input.cc?.length ? [`Cc: ${input.cc.join(", ")}`] : []),
@@ -397,10 +564,47 @@ export function buildMail(input: {
     ...(input.references ? [`References: ${input.references}`] : []),
     ...(input.autoSubmitted ? [`Auto-Submitted: ${input.autoSubmitted}`] : []),
     "MIME-Version: 1.0",
+  ];
+  if (!input.attachments?.length) {
+    const body = Buffer.from(input.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
+    return [
+      ...headers,
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      body,
+    ].join("\r\n");
+  }
+  const boundary = `vanr-${randomBytes(16).toString("hex")}`;
+  const body = Buffer.from(input.text, "utf8");
+  const parts = [
+    `--${boundary}`,
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: base64",
     "",
-    body,
+    wrapBase64(body),
   ];
-  return lines.join("\r\n");
+  for (const attachment of input.attachments) {
+    const filename = safeAttachmentFilename(attachment.filename);
+    const contentType = safeAttachmentContentType(attachment.contentType);
+    const ascii = asciiFilenameFallback(filename);
+    const nonAscii = ascii !== filename;
+    const encoded = nonAscii ? rfc2231Filename(filename) : "";
+    const nameParam = nonAscii ? `name="${ascii}"; name*=${encoded}` : `name="${ascii}"`;
+    const filenameParam = nonAscii ? `filename="${ascii}"; filename*=${encoded}` : `filename="${ascii}"`;
+    const content =
+      typeof attachment.content === "string"
+        ? Buffer.from(attachment.content, "utf8")
+        : Buffer.from(attachment.content);
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${contentType}; ${nameParam}`,
+      `Content-Disposition: attachment; ${filenameParam}`,
+      "Content-Transfer-Encoding: base64",
+      "",
+      wrapBase64(content),
+    );
+  }
+  parts.push(`--${boundary}--`);
+  return [...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, "", ...parts].join("\r\n");
 }
