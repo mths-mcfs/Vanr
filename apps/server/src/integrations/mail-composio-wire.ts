@@ -31,9 +31,18 @@ export interface ComposioCursor {
   historyId?: string | null;
   historyStartId?: string | null;
   historyPageToken?: string | null;
+  historyPageOffset?: number;
   historyTargetId?: string | null;
+  historyPendingTargetId?: string | null;
+  listPageToken?: string | null;
+  listPageOffset?: number;
+  listMaxHistoryId?: string | null;
+  snapshotWatermarkMs?: number | null;
+  snapshotSeenAtWatermark?: string[];
   deltaLink?: string | null;
+  deltaPendingLink?: string | null;
   deltaNextLink?: string | null;
+  deltaPageOffset?: number;
   deltaSnapshotWatermarkMs?: number | null;
   pendingIds?: string[];
   ignoredIds?: string[];
@@ -58,9 +67,18 @@ export interface ComposioPollBatch {
   historyId: string | null;
   historyStartId: string | null;
   historyPageToken: string | null;
+  historyPageOffset: number;
   historyTargetId: string | null;
+  historyPendingTargetId: string | null;
+  listPageToken: string | null;
+  listPageOffset: number;
+  listMaxHistoryId: string | null;
+  snapshotWatermarkMs: number | null;
+  snapshotSeenAtWatermark: string[];
   deltaLink: string | null;
+  deltaPendingLink: string | null;
   deltaNextLink: string | null;
+  deltaPageOffset: number;
   deltaSnapshotWatermarkMs: number | null;
 }
 
@@ -72,8 +90,17 @@ const optIdList = (v: unknown) =>
       )
     : [];
 
+const optSeenList = (v: unknown) =>
+  Array.isArray(v)
+    ? [...new Set(v.filter((id): id is string => typeof id === "string" && id.length > 0))].slice(
+        -MAX_SEEN_AT_WATERMARK,
+      )
+    : [];
+
 export const optNonNegNum = (v: unknown) =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+
+const optNonNegInt = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
 
 export const isNewerHistoryId = (candidate: string, current: string | null) =>
   /^\d+$/.test(candidate) && (!current || !/^\d+$/.test(current) || BigInt(candidate) > BigInt(current));
@@ -113,6 +140,11 @@ export function parseComposioCursor(
     .slice(-MAX_SEEN_AT_WATERMARK);
   const pendingIds = optIdList(raw.pendingIds);
   const ignoredIds = optIdList(raw.ignoredIds);
+  const historyPageOffset = optNonNegInt(raw.historyPageOffset);
+  const listPageOffset = optNonNegInt(raw.listPageOffset);
+  const deltaPageOffset = optNonNegInt(raw.deltaPageOffset);
+  const snapshotWatermarkMs = optNonNegNum(raw.snapshotWatermarkMs);
+  const snapshotSeenAtWatermark = optSeenList(raw.snapshotSeenAtWatermark);
   const deltaSnapshotWatermarkMs = optNonNegNum(raw.deltaSnapshotWatermarkMs);
   const optStr = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
   return {
@@ -125,9 +157,18 @@ export function parseComposioCursor(
     historyId: optStr(raw.historyId),
     historyStartId: optStr(raw.historyStartId),
     historyPageToken: optStr(raw.historyPageToken),
+    ...(historyPageOffset > 0 ? { historyPageOffset } : {}),
     historyTargetId: optStr(raw.historyTargetId),
+    historyPendingTargetId: optStr(raw.historyPendingTargetId),
+    listPageToken: optStr(raw.listPageToken),
+    ...(listPageOffset > 0 ? { listPageOffset } : {}),
+    listMaxHistoryId: optStr(raw.listMaxHistoryId),
+    ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
+    ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
     deltaLink: optStr(raw.deltaLink),
+    deltaPendingLink: optStr(raw.deltaPendingLink),
     deltaNextLink: optStr(raw.deltaNextLink),
+    ...(deltaPageOffset > 0 ? { deltaPageOffset } : {}),
     ...(deltaSnapshotWatermarkMs !== null ? { deltaSnapshotWatermarkMs } : {}),
     ...(pendingIds.length ? { pendingIds } : {}),
     ...(ignoredIds.length ? { ignoredIds } : {}),
@@ -138,9 +179,18 @@ export interface ComposioCursorMeta {
   historyId?: string | null;
   historyStartId?: string | null;
   historyPageToken?: string | null;
+  historyPageOffset?: number;
   historyTargetId?: string | null;
+  historyPendingTargetId?: string | null;
+  listPageToken?: string | null;
+  listPageOffset?: number;
+  listMaxHistoryId?: string | null;
+  snapshotWatermarkMs?: number | null;
+  snapshotSeenAtWatermark?: string[];
   deltaLink?: string | null;
+  deltaPendingLink?: string | null;
   deltaNextLink?: string | null;
+  deltaPageOffset?: number;
   deltaSnapshotWatermarkMs?: number | null;
   pendingIds?: string[];
   ignoredIds?: string[];
@@ -164,10 +214,23 @@ export function advanceComposioCursor(
       : [...new Set([...prevSeen, step.id])].slice(-MAX_SEEN_AT_WATERMARK);
   const pick = <K extends keyof ComposioCursorMeta>(key: K, fallback: string | null | undefined) =>
     meta && Object.hasOwn(meta, key) ? (meta[key] as string | null) : (fallback ?? null);
+  const pickInt = <K extends keyof ComposioCursorMeta>(key: K, fallback: number | undefined) =>
+    meta && Object.hasOwn(meta, key) ? optNonNegInt(meta[key]) : optNonNegInt(fallback);
   const pendingIds =
     meta && Object.hasOwn(meta, "pendingIds") ? optIdList(meta.pendingIds) : (prev?.pendingIds ?? []);
   const ignoredIds =
     meta && Object.hasOwn(meta, "ignoredIds") ? optIdList(meta.ignoredIds) : (prev?.ignoredIds ?? []);
+  const historyPageOffset = pickInt("historyPageOffset", prev?.historyPageOffset);
+  const listPageOffset = pickInt("listPageOffset", prev?.listPageOffset);
+  const deltaPageOffset = pickInt("deltaPageOffset", prev?.deltaPageOffset);
+  const snapshotWatermarkMs =
+    meta && Object.hasOwn(meta, "snapshotWatermarkMs")
+      ? optNonNegNum(meta.snapshotWatermarkMs)
+      : optNonNegNum(prev?.snapshotWatermarkMs);
+  const snapshotSeenAtWatermark =
+    meta && Object.hasOwn(meta, "snapshotSeenAtWatermark")
+      ? optSeenList(meta.snapshotSeenAtWatermark)
+      : optSeenList(prev?.snapshotSeenAtWatermark);
   const deltaSnapshotWatermarkMs =
     meta && Object.hasOwn(meta, "deltaSnapshotWatermarkMs")
       ? optNonNegNum(meta.deltaSnapshotWatermarkMs)
@@ -182,9 +245,18 @@ export function advanceComposioCursor(
     historyId: pick("historyId", prev?.historyId),
     historyStartId: pick("historyStartId", prev?.historyStartId),
     historyPageToken: pick("historyPageToken", prev?.historyPageToken),
+    ...(historyPageOffset > 0 ? { historyPageOffset } : {}),
     historyTargetId: pick("historyTargetId", prev?.historyTargetId),
+    historyPendingTargetId: pick("historyPendingTargetId", prev?.historyPendingTargetId),
+    listPageToken: pick("listPageToken", prev?.listPageToken),
+    ...(listPageOffset > 0 ? { listPageOffset } : {}),
+    listMaxHistoryId: pick("listMaxHistoryId", prev?.listMaxHistoryId),
+    ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
+    ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
     deltaLink: pick("deltaLink", prev?.deltaLink),
+    deltaPendingLink: pick("deltaPendingLink", prev?.deltaPendingLink),
     deltaNextLink: pick("deltaNextLink", prev?.deltaNextLink),
+    ...(deltaPageOffset > 0 ? { deltaPageOffset } : {}),
     ...(deltaSnapshotWatermarkMs !== null ? { deltaSnapshotWatermarkMs } : {}),
     ...(pendingIds.length ? { pendingIds } : {}),
     ...(ignoredIds.length ? { ignoredIds } : {}),
@@ -273,6 +345,14 @@ const safeFailure = (message: string, uncertain: boolean) =>
   uncertain ? new MailSendUncertainError(message) : new HttpError(502, "mail.unreachable", message);
 
 const isAmbiguousStatus = (status: number) => status === 408 || status >= 500;
+
+/** Returns true when a provider/folder error indicates the message is terminally absent from the folder. */
+export function isProviderNotFoundError(err: unknown): boolean {
+  return (
+    err instanceof HttpError &&
+    (err.code === "mail.not_in_folder" || err.code === "mail.not_found" || err.status === 404)
+  );
+}
 
 /** Reads a response body as UTF-8 while enforcing a hard byte cap before allocating the full string. */
 export async function readCappedResponse(res: Response, maxBytes: number): Promise<string> {
@@ -371,6 +451,9 @@ export async function callProxy<S extends z.ZodType>(
   const status = envelope.data.status;
   const in2xx = status >= 200 && status < 300;
   if (!in2xx || (call.allowedStatuses && !call.allowedStatuses.includes(status))) {
+    if (!in2xx && status === 404 && !isSend) {
+      throw new HttpError(404, "mail.not_found", "Composio proxy returned provider status 404");
+    }
     throw safeFailure(
       `Composio proxy returned provider status ${status}`,
       isSend && (isAmbiguousStatus(status) || in2xx),

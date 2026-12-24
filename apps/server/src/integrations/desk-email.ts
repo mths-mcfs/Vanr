@@ -17,6 +17,7 @@ import {
   cursorWithMeta,
   listMessages,
   parseComposioCursor,
+  planComposioContinuation,
   pollComposioFolder,
   readMessage,
 } from "./mail-composio";
@@ -1538,7 +1539,14 @@ async function pollOneComposio(
   hooks: EmailPollHooks,
 ): Promise<number> {
   const existing = parseComposioCursor(bridge.mailCursorJson, account.id, "INBOX");
-  const batchResult = await pollComposioFolder(deps, account, "INBOX", existing);
+  const maxItems = Math.max(1, hooks.maxPerPoll);
+  const batchResult = await pollComposioFolder(
+    deps,
+    account,
+    "INBOX",
+    existing,
+    existing ? { maxItems } : undefined,
+  );
   const save = (cursor: ComposioCursor) =>
     deps.db
       .update(bridges)
@@ -1551,60 +1559,9 @@ async function pollOneComposio(
           eq(bridges.destinationEpoch, bridge.destinationEpoch),
         ),
       );
-  const hasFailures = batchResult.failedIds.length > 0;
-  const holdContinuation = {
-    historyId: existing?.historyId ?? null,
-    historyStartId: existing?.historyStartId ?? null,
-    historyPageToken: existing?.historyPageToken ?? null,
-    historyTargetId: existing?.historyTargetId ?? null,
-    deltaLink: existing?.deltaLink ?? null,
-    deltaNextLink: existing?.deltaNextLink ?? null,
-    deltaSnapshotWatermarkMs: existing?.deltaSnapshotWatermarkMs ?? null,
-  };
-  const continuationMeta = hasFailures
-    ? holdContinuation
-    : {
-        historyId: batchResult.historyId ?? existing?.historyId ?? null,
-        historyStartId: batchResult.historyStartId,
-        historyPageToken: batchResult.historyPageToken,
-        historyTargetId: batchResult.historyTargetId,
-        deltaLink: batchResult.deltaLink ?? existing?.deltaLink ?? null,
-        deltaNextLink: batchResult.deltaNextLink,
-        deltaSnapshotWatermarkMs: batchResult.deltaSnapshotWatermarkMs,
-      };
-  const canSavePagination =
-    !hasFailures &&
-    batchResult.overflowIds.length === 0 &&
-    (batchResult.historyPageToken !== null || batchResult.deltaNextLink !== null);
-  const partialContinuation = canSavePagination
-    ? {
-        historyId: existing?.historyId ?? null,
-        historyStartId: batchResult.historyPageToken
-          ? batchResult.historyStartId
-          : (existing?.historyStartId ?? null),
-        historyPageToken: batchResult.historyPageToken ?? existing?.historyPageToken ?? null,
-        historyTargetId: batchResult.historyPageToken
-          ? batchResult.historyTargetId
-          : (existing?.historyTargetId ?? null),
-        deltaLink: existing?.deltaLink ?? null,
-        deltaNextLink: batchResult.deltaNextLink ?? existing?.deltaNextLink ?? null,
-        deltaSnapshotWatermarkMs: batchResult.deltaNextLink
-          ? batchResult.deltaSnapshotWatermarkMs
-          : (existing?.deltaSnapshotWatermarkMs ?? null),
-      }
-    : holdContinuation;
+  const plan = planComposioContinuation(existing, batchResult);
   if (!existing) {
     // Baseline seen messages without firing; keep failed baseline IDs ignored so later arrivals are ingested.
-    const baselineMeta = {
-      historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
-      deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
-      deltaNextLink: null,
-      deltaSnapshotWatermarkMs: null,
-      historyStartId: null,
-      historyPageToken: null,
-      historyTargetId: null,
-      ...(hasFailures ? { ignoredIds: batchResult.failedIds } : {}),
-    };
     let cursor: ComposioCursor | null = null;
     for (const item of batchResult.items) {
       cursor = advanceComposioCursor(
@@ -1612,7 +1569,7 @@ async function pollOneComposio(
         account.id,
         "INBOX",
         { id: item.id, timestampMs: item.timestampMs ?? (Date.parse(item.date ?? "") || 0) },
-        baselineMeta,
+        plan.baselineMeta,
       );
     }
     await save(
@@ -1623,12 +1580,12 @@ async function pollOneComposio(
         lastUid: 0,
         watermarkMs: 0,
         seenAtWatermark: [],
-        ...baselineMeta,
+        ...plan.baselineMeta,
       },
     );
     return 0;
   }
-  const fresh = batchResult.items.slice(0, Math.max(1, hooks.maxPerPoll));
+  const fresh = batchResult.items.slice(0, maxItems);
   const deferredIds = [...batchResult.overflowIds, ...batchResult.items.slice(fresh.length).map((i) => i.id)];
   const prevPendingSet = new Set(existing.pendingIds ?? []);
   const pendingFailures = new Set(batchResult.failedIds);
@@ -1637,13 +1594,19 @@ async function pollOneComposio(
     if (prevPendingSet.has(item.id)) pendingCarry.add(item.id);
   }
   const nextPendingList = () => [...new Set([...pendingFailures, ...pendingCarry])];
-  const canAdvanceContinuation = () => pendingFailures.size === 0 && pendingCarry.size === 0;
   if (fresh.length === 0) {
     await save(
-      cursorWithMeta(existing, account.id, "INBOX", {
-        ...(canAdvanceContinuation() ? continuationMeta : partialContinuation),
-        pendingIds: nextPendingList(),
-      }),
+      cursorWithMeta(
+        existing,
+        account.id,
+        "INBOX",
+        plan.metaFor({
+          hasPendingFailures: pendingFailures.size > 0,
+          hasPendingCarry: pendingCarry.size > 0,
+          isFinalStep: true,
+          pendingIds: nextPendingList(),
+        }),
+      ),
     );
     return 0;
   }
@@ -1655,11 +1618,12 @@ async function pollOneComposio(
     try {
       msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
     } catch (err) {
-      // Stop advancing watermark before the failed item and keep it in pendingIds so next poll retries it.
+      // Stop advancing watermark before the failed item and keep it and its unread tail pending for retry.
       pendingFailures.add(item.id);
+      for (const rem of fresh.slice(i + 1)) pendingCarry.add(rem.id);
       await save(
         cursorWithMeta(cursor, account.id, "INBOX", {
-          ...holdContinuation,
+          ...plan.holdContinuation,
           pendingIds: nextPendingList(),
         }),
       );
@@ -1679,8 +1643,6 @@ async function pollOneComposio(
     if (res === "created") ingested++;
     pendingCarry.delete(msg.id);
     pendingFailures.delete(msg.id);
-    const remainingFailures = pendingFailures.size > 0;
-    const isLast = i === fresh.length - 1;
     cursor = advanceComposioCursor(
       cursor,
       account.id,
@@ -1690,13 +1652,13 @@ async function pollOneComposio(
         timestampMs: item.timestampMs ?? (Date.parse(msg.date ?? "") || 0),
       },
       {
-        holdWatermark: remainingFailures,
-        pendingIds: nextPendingList(),
-        ...(remainingFailures || !isLast
-          ? holdContinuation
-          : canAdvanceContinuation()
-            ? continuationMeta
-            : partialContinuation),
+        holdWatermark: pendingFailures.size > 0,
+        ...plan.metaFor({
+          hasPendingFailures: pendingFailures.size > 0,
+          hasPendingCarry: pendingCarry.size > 0,
+          isFinalStep: i === fresh.length - 1,
+          pendingIds: nextPendingList(),
+        }),
       },
     );
     await save(cursor);

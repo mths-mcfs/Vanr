@@ -9,7 +9,6 @@ import {
   type ComposioSummary,
   gmailChanged,
   gmailDraft,
-  gmailHistory,
   gmailList,
   gmailMessage,
   gmailMessageOf,
@@ -23,16 +22,20 @@ import {
   listFolders,
   type ResolvedFolder,
   readGmailMetadata,
-  readGraphMetadata,
   resolveFolderTarget,
   resolveGmailFolder,
   resolveGraphFolder,
   summaryOf,
 } from "./mail-composio-mappers";
 import {
+  type ComposioContinuationPlan,
+  EMPTY_CONTINUATION_META,
+  planComposioContinuation,
+  pollComposioFolder,
+} from "./mail-composio-poll";
+import {
   advanceComposioCursor,
   assertValidAddress,
-  assertValidGraphLink,
   assertValidOpaqueId,
   type ComposioAuth,
   type ComposioCursor,
@@ -46,14 +49,10 @@ import {
   GRAPH_ATTACHMENTS_EXPAND,
   GRAPH_MESSAGE_SELECT,
   GRAPH_METADATA_SELECT,
-  isNewAfterCursor,
-  isNewerHistoryId,
+  isProviderNotFoundError,
   MAX_LIMIT,
   MAX_PENDING_IDS,
-  MAX_POLL_ITEMS,
-  MAX_POLL_PAGES,
   OPERATION_TIMEOUT_MS,
-  PAGE_SIZE,
   parseComposioCursor,
   replyToOfRaw,
   verifyRawMatchesEnvelope,
@@ -61,6 +60,7 @@ import {
 import { buildMail } from "./mime";
 
 export type {
+  ComposioContinuationPlan,
   ComposioCursor,
   ComposioCursorMeta,
   ComposioMessage,
@@ -71,9 +71,13 @@ export type {
 export {
   advanceComposioCursor,
   cursorWithMeta,
+  EMPTY_CONTINUATION_META,
+  isProviderNotFoundError,
   listFolders,
   MAX_PENDING_IDS,
   parseComposioCursor,
+  planComposioContinuation,
+  pollComposioFolder,
   replyToOfRaw,
   resolveFolderTarget,
 };
@@ -103,338 +107,6 @@ export interface ComposioOutgoing {
   threadId?: string | null;
   date?: Date;
   messageId?: string | null;
-}
-
-// ---- cursors & incremental polling ----
-
-/**
- * Bounded, metadata-first incremental folder poll for both Gmail and Microsoft Graph.
- * Isolates per-message metadata failures into `failedIds` and retains continuation/overflow state.
- */
-export async function pollComposioFolder(
-  deps: AppDeps,
-  account: MailAccountRow,
-  folder: string,
-  cursor: ComposioCursor | null,
-  opts: { maxItems?: number; maxPages?: number } = {},
-): Promise<ComposioPollBatch> {
-  const auth = composioAuth(deps, account);
-  const signal = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
-  const maxItems = Math.min(MAX_POLL_ITEMS, Math.max(1, opts.maxItems ?? MAX_POLL_ITEMS));
-  const maxPages = Math.min(MAX_POLL_PAGES, Math.max(1, opts.maxPages ?? MAX_POLL_PAGES));
-  if (auth.provider === "gmail") {
-    return pollGmailFolder(deps, account, folder, cursor, maxItems, maxPages, signal);
-  }
-  return pollGraphFolder(deps, account, folder, cursor, maxItems, maxPages, signal);
-}
-
-async function pollGmailFolder(
-  deps: AppDeps,
-  account: MailAccountRow,
-  folder: string,
-  cursor: ComposioCursor | null,
-  maxItems: number,
-  maxPages: number,
-  signal: AbortSignal,
-): Promise<ComposioPollBatch> {
-  const label = await resolveGmailFolder(deps, account, folder, signal);
-  const ignoredSet = new Set(cursor?.ignoredIds ?? []);
-  const prevPending = (cursor?.pendingIds ?? []).filter((id) => !ignoredSet.has(id));
-  const pendingSet = new Set(prevPending);
-  const ids: string[] = [...prevPending];
-  const seenIds = new Set(ids);
-  const pushId = (id: string) => {
-    if (!seenIds.has(id) && !ignoredSet.has(id)) {
-      seenIds.add(id);
-      ids.push(id);
-    }
-  };
-  let historyId: string | null = cursor?.historyId ?? null;
-  let historyStartId: string | null = cursor?.historyStartId ?? null;
-  let historyPageToken: string | null = cursor?.historyPageToken ?? null;
-  let historyTargetId: string | null = cursor?.historyTargetId ?? null;
-  let truncated = false;
-  let usedHistory = false;
-  const startId = cursor?.historyStartId ?? cursor?.historyId ?? null;
-  if (startId) {
-    try {
-      let pageToken: string | undefined = cursor?.historyStartId
-        ? (cursor.historyPageToken ?? undefined)
-        : undefined;
-      for (let page = 0; page < maxPages; page++) {
-        // Stop before fetching a page whose additions could overflow the durable pendingIds cap.
-        if (ids.length > 0 && ids.length + PAGE_SIZE > MAX_PENDING_IDS) {
-          usedHistory = true;
-          historyStartId = startId;
-          historyPageToken = pageToken ?? null;
-          truncated = true;
-          break;
-        }
-        const params = new URLSearchParams({
-          startHistoryId: startId,
-          labelId: label.id,
-          historyTypes: "messageAdded",
-          maxResults: String(PAGE_SIZE),
-        });
-        if (pageToken) params.set("pageToken", pageToken);
-        const data = await callProxy(deps, account, gmailHistory, {
-          method: "GET",
-          endpoint: `${GMAIL}/history?${params.toString()}`,
-          signal,
-        });
-        usedHistory = true;
-        const beforeCount = ids.length;
-        const prevTargetId = historyTargetId;
-        if (data.historyId && isNewerHistoryId(data.historyId, historyTargetId)) {
-          historyTargetId = data.historyId;
-        }
-        for (const entry of data.history ?? []) {
-          for (const added of entry.messagesAdded ?? []) pushId(added.message.id);
-        }
-        if (ids.length > MAX_PENDING_IDS && beforeCount > 0) {
-          for (const rolled of ids.splice(beforeCount)) seenIds.delete(rolled);
-          historyStartId = startId;
-          historyPageToken = pageToken ?? null;
-          historyTargetId = prevTargetId;
-          truncated = true;
-          break;
-        }
-        const nextToken = data.nextPageToken || undefined;
-        if (!nextToken) {
-          if (ids.length > MAX_PENDING_IDS) {
-            historyStartId = startId;
-            historyPageToken = pageToken ?? null;
-            truncated = true;
-          } else {
-            historyId = historyTargetId ?? historyId;
-            historyStartId = null;
-            historyPageToken = null;
-            historyTargetId = null;
-            truncated = ids.length > maxItems;
-          }
-          break;
-        }
-        if (ids.length >= maxItems || page === maxPages - 1) {
-          historyStartId = startId;
-          historyPageToken = nextToken;
-          truncated = true;
-          break;
-        }
-        pageToken = nextToken;
-      }
-    } catch (err) {
-      if (!(err instanceof HttpError && err.message.includes("404"))) throw err;
-      usedHistory = false;
-      historyId = null;
-      historyStartId = null;
-      historyPageToken = null;
-      historyTargetId = null;
-    }
-  }
-  if (!usedHistory) {
-    let pageToken: string | undefined;
-    for (let page = 0; page < maxPages; page++) {
-      if (ids.length > 0 && ids.length + PAGE_SIZE > MAX_PENDING_IDS) {
-        truncated = true;
-        break;
-      }
-      const params = new URLSearchParams({ maxResults: String(PAGE_SIZE) });
-      params.append("labelIds", label.id);
-      if (cursor && cursor.watermarkMs > 0) {
-        params.set("q", `after:${Math.max(0, Math.floor(cursor.watermarkMs / 1000) - 1)}`);
-      }
-      if (pageToken) params.set("pageToken", pageToken);
-      const listed = await callProxy(deps, account, gmailList, {
-        method: "GET",
-        endpoint: `${GMAIL}/messages?${params.toString()}`,
-        signal,
-      });
-      const beforeCount = ids.length;
-      for (const item of listed.messages ?? []) pushId(item.id);
-      if (ids.length > MAX_PENDING_IDS && beforeCount > 0) {
-        for (const rolled of ids.splice(beforeCount)) seenIds.delete(rolled);
-        truncated = true;
-        break;
-      }
-      if (ids.length >= maxItems) {
-        truncated = Boolean(listed.nextPageToken) || ids.length > maxItems;
-        break;
-      }
-      if (!listed.nextPageToken) break;
-      pageToken = listed.nextPageToken;
-      if (page === maxPages - 1) truncated = true;
-    }
-  }
-  const polledIds = ids.slice(0, maxItems);
-  const overflowIds = ids.slice(maxItems);
-  const items: ComposioSummary[] = [];
-  const failedIds: string[] = [];
-  let maxListHistoryId: string | null = null;
-  for (const id of polledIds) {
-    try {
-      const summary = await readGmailMetadata(deps, account, id, label.id, signal);
-      if (!usedHistory && summary.historyId && isNewerHistoryId(summary.historyId, maxListHistoryId)) {
-        maxListHistoryId = summary.historyId;
-      }
-      if (isNewAfterCursor(summary, cursor, pendingSet, ignoredSet)) items.push(summary);
-    } catch (err) {
-      if (err instanceof HttpError && err.code === "mail.not_in_folder") continue;
-      failedIds.push(id);
-    }
-  }
-  // Never advance historyId from an arbitrary message during history mode or when pages/items remain unread.
-  if (!usedHistory && !truncated && failedIds.length === 0 && overflowIds.length === 0 && maxListHistoryId) {
-    historyId = maxListHistoryId;
-  }
-  items.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || a.id.localeCompare(b.id));
-  return {
-    items,
-    failedIds,
-    overflowIds,
-    truncated,
-    historyId,
-    historyStartId,
-    historyPageToken,
-    historyTargetId,
-    deltaLink: null,
-    deltaNextLink: null,
-    deltaSnapshotWatermarkMs: null,
-  };
-}
-
-async function pollGraphFolder(
-  deps: AppDeps,
-  account: MailAccountRow,
-  folder: string,
-  cursor: ComposioCursor | null,
-  maxItems: number,
-  maxPages: number,
-  signal: AbortSignal,
-): Promise<ComposioPollBatch> {
-  const target = await resolveGraphFolder(deps, account, folder, signal);
-  const ignoredSet = new Set(cursor?.ignoredIds ?? []);
-  const prevPending = (cursor?.pendingIds ?? []).filter((id) => !ignoredSet.has(id));
-  const pendingSet = new Set(prevPending);
-  const items: ComposioSummary[] = [];
-  const seenIds = new Set<string>();
-  const failedIds: string[] = [];
-  const overflowIds: string[] = prevPending.slice(maxItems);
-  let deltaLink: string | null = cursor?.deltaLink ?? null;
-  let deltaNextLink: string | null = cursor?.deltaNextLink ?? null;
-  const snapshotWatermarkMs = cursor?.deltaNextLink
-    ? (cursor.deltaSnapshotWatermarkMs ?? cursor.watermarkMs)
-    : (cursor?.watermarkMs ?? 0);
-  let deltaSnapshotWatermarkMs: number | null = cursor?.deltaNextLink ? snapshotWatermarkMs : null;
-  const filterCursor: ComposioCursor | null = cursor
-    ? {
-        ...cursor,
-        watermarkMs: snapshotWatermarkMs,
-        seenAtWatermark: snapshotWatermarkMs === cursor.watermarkMs ? cursor.seenAtWatermark : [],
-      }
-    : null;
-  let truncated = false;
-  for (const id of prevPending.slice(0, maxItems)) {
-    try {
-      const summary = await readGraphMetadata(deps, account, id, target.id, signal);
-      if (isNewAfterCursor(summary, filterCursor, pendingSet, ignoredSet) && !seenIds.has(summary.id)) {
-        seenIds.add(summary.id);
-        items.push(summary);
-      }
-    } catch (err) {
-      if (err instanceof HttpError && err.code === "mail.not_in_folder") continue;
-      failedIds.push(id);
-    }
-  }
-  const drainedCount = items.length;
-  const bootstrapUrl = `${GRAPH}/mailFolders/${encodeURIComponent(target.id)}/messages/delta?$select=${encodeURIComponent(GRAPH_METADATA_SELECT)}&$top=${PAGE_SIZE}`;
-  const pauseAt = (url: string) => {
-    if (url !== bootstrapUrl && url !== cursor?.deltaLink) deltaNextLink = url;
-    deltaSnapshotWatermarkMs = deltaNextLink ? snapshotWatermarkMs : null;
-    truncated = true;
-  };
-  const runGraphQuery = async (initialUrl: string) => {
-    let endpoint: string | null = initialUrl;
-    for (let page = 0; page < maxPages && endpoint; page++) {
-      if (items.length > 0 && items.length + PAGE_SIZE > MAX_PENDING_IDS) {
-        pauseAt(endpoint);
-        break;
-      }
-      const data: {
-        value: Parameters<typeof graphSummaryOf>[0][];
-        "@odata.nextLink"?: string;
-        "@odata.deltaLink"?: string;
-      } = await callProxy(deps, account, graphList, { method: "GET", endpoint, signal });
-      const beforeLen = items.length;
-      const added: string[] = [];
-      for (const row of data.value) {
-        if (row.parentFolderId !== target.id) continue;
-        const summary = graphSummaryOf(row);
-        if (seenIds.has(summary.id) || !isNewAfterCursor(summary, filterCursor, pendingSet, ignoredSet))
-          continue;
-        seenIds.add(summary.id);
-        added.push(summary.id);
-        items.push(summary);
-      }
-      if (beforeLen > 0 && items.length > MAX_PENDING_IDS) {
-        items.length = beforeLen;
-        for (const id of added) seenIds.delete(id);
-        pauseAt(endpoint);
-        break;
-      }
-      const nextLink = data["@odata.nextLink"] ? assertValidGraphLink(data["@odata.nextLink"]) : null;
-      if (nextLink) {
-        if (items.length >= maxItems || page === maxPages - 1) {
-          deltaNextLink = nextLink;
-          deltaSnapshotWatermarkMs = snapshotWatermarkMs;
-          truncated = true;
-          break;
-        }
-        endpoint = nextLink;
-        continue;
-      }
-      deltaNextLink = null;
-      deltaSnapshotWatermarkMs = null;
-      if (data["@odata.deltaLink"]) deltaLink = assertValidGraphLink(data["@odata.deltaLink"]);
-      endpoint = null;
-    }
-  };
-  if (overflowIds.length === 0 && failedIds.length === 0 && items.length < maxItems) {
-    if (cursor?.deltaNextLink || cursor?.deltaLink) {
-      try {
-        await runGraphQuery(assertValidGraphLink((cursor.deltaNextLink ?? cursor.deltaLink) as string));
-      } catch (err) {
-        if (!(err instanceof HttpError && err.message.includes("410"))) throw err;
-        deltaLink = null;
-        deltaNextLink = null;
-        deltaSnapshotWatermarkMs = null;
-        for (const item of items.slice(drainedCount)) seenIds.delete(item.id);
-        items.length = drainedCount;
-        truncated = false;
-        await runGraphQuery(bootstrapUrl);
-      }
-    } else {
-      await runGraphQuery(bootstrapUrl);
-    }
-  } else {
-    truncated = true;
-  }
-  items.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || a.id.localeCompare(b.id));
-  const overflowed = items.length > maxItems;
-  if (overflowed) overflowIds.push(...items.slice(maxItems).map((i) => i.id));
-  if ((overflowed || failedIds.length > 0) && !deltaNextLink) deltaLink = cursor?.deltaLink ?? null;
-  return {
-    items: items.slice(0, maxItems),
-    failedIds,
-    overflowIds,
-    truncated: truncated || overflowed,
-    historyId: null,
-    historyStartId: null,
-    historyPageToken: null,
-    historyTargetId: null,
-    deltaLink,
-    deltaNextLink,
-    deltaSnapshotWatermarkMs,
-  };
 }
 
 // ---- list and search ----

@@ -13,11 +13,14 @@ import { setAgentMailbox } from "../src/integrations/mail";
 import {
   listFolders,
   moveMessage,
+  parseComposioCursor,
+  planComposioContinuation,
   pollComposioFolder,
   resolveFolderTarget,
   searchMessages,
   sendMessage,
 } from "../src/integrations/mail-composio";
+import { advanceComposioCursor, cursorWithMeta } from "../src/integrations/mail-composio-wire";
 import { mailToolsFor, visible } from "../src/integrations/mail-tools";
 import {
   pollComposio,
@@ -1721,6 +1724,7 @@ describe("Composio mail runtime", () => {
         };
       });
       const byId = new Map(all.map((m) => [m.id, m]));
+      let historyCalls = 0;
       const burstFetch = Object.assign(
         async (_input: string | URL | Request, init?: RequestInit) => {
           const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
@@ -1732,6 +1736,7 @@ describe("Composio mail runtime", () => {
             });
           }
           if (url.pathname.endsWith("/history")) {
+            historyCalls++;
             const page = Number(url.searchParams.get("pageToken") ?? "0");
             const slice = all.slice(page * 100, (page + 1) * 100);
             const nextPageToken = (page + 1) * 100 < all.length ? String(page + 1) : undefined;
@@ -1779,7 +1784,8 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalBridges.id, bridgeId));
 
       const bDeps = { ...server.deps, fetchExternal: burstFetch } as AppDeps;
-      // First two polls at Codex's exact maxPerPoll=10: poll 1 leaves 490 pending + pageToken=5; poll 2 must pause before fetching page 5 (490 + 100 > 500).
+      // With maxPerPoll=10 passed to pollComposioFolder, poll 1 stops after page 0 (90 pending + pageToken=1);
+      // poll 2 drains pendingIds without calling history.list again (80 pending + pageToken=1).
       let total = await pollDeskEmailBridges(bDeps, { force: true });
       const [brP1] = await server.deps.db
         .select()
@@ -1791,9 +1797,10 @@ describe("Composio mail runtime", () => {
         historyPageToken?: string | null;
       };
       expect(total).toBe(10);
-      expect(cP1?.pendingIds).toHaveLength(490);
+      expect(historyCalls).toBe(1);
+      expect(cP1?.pendingIds).toHaveLength(90);
       expect(cP1?.historyId).toBe("100");
-      expect(cP1?.historyPageToken).toBe("5");
+      expect(cP1?.historyPageToken).toBe("1");
 
       total += await pollDeskEmailBridges(bDeps, { force: true });
       const [brP2] = await server.deps.db
@@ -1806,9 +1813,10 @@ describe("Composio mail runtime", () => {
         historyPageToken?: string | null;
       };
       expect(total).toBe(20);
-      expect(cP2?.pendingIds).toHaveLength(480);
+      expect(historyCalls).toBe(1);
+      expect(cP2?.pendingIds).toHaveLength(80);
       expect(cP2?.historyId).toBe("100");
-      expect(cP2?.historyPageToken).toBe("5");
+      expect(cP2?.historyPageToken).toBe("1");
 
       // Finish draining the remaining 580 messages in batches of 100 without losing a single one.
       configureDeskLimitsForTest({ mailMaxPerPoll: 100, mailPollMs: 60_000 });
@@ -2209,6 +2217,638 @@ describe("Composio mail runtime", () => {
         .from(schema.routineExecutions)
         .where(eq(schema.routineExecutions.routineId, routineId));
       expect(execs.map((e) => e.dedupeKey)).toEqual([`email:${account.id}:INBOX:-:m_new`]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 B1: Graph terminal-page replay with overflow uses deltaPendingLink and never re-calls D1",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 5, mailPollMs: 60_000 });
+      const t = await team();
+      const address = `r4b1-${++n}@outlook.com`;
+      const account = await accountOf(t.workspaceId, t.admin.user.id, address, "outlook");
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "R4B1",
+        mailConnectionId: account.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const d1 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d1";
+      const d2 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d2";
+      const d3 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d3";
+      const six = Array.from({ length: 6 }, (_, i) =>
+        graphMsgObj(`g${i + 1}`, address, new Date(baseMs + (i + 1) * 1000).toISOString(), `Item ${i + 1}`),
+      );
+      const g7 = graphMsgObj("g7", address, new Date(baseMs + 7000).toISOString(), "Item 7");
+      const byId = new Map([...six, g7].map((m) => [m.id, m]));
+      const deltaCalls: string[] = [];
+      const graphFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/mailFolders/inbox")) {
+            return Response.json({ status: 200, data: { id: "f-inbox", displayName: "Inbox" } });
+          }
+          if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+            return Response.json({ status: 200, data: { id: "f-trash", displayName: "Deleted Items" } });
+          }
+          if (url.pathname.includes("/messages/delta")) {
+            const tok = url.searchParams.get("$deltatoken") ?? "boot";
+            deltaCalls.push(tok);
+            // D1 ALWAYS replays the same 6-message terminal page + deltaLink D2.
+            if (tok === "d1") {
+              return Response.json({ status: 200, data: { value: six, "@odata.deltaLink": d2 } });
+            }
+            if (tok === "d2") {
+              return Response.json({ status: 200, data: { value: [g7], "@odata.deltaLink": d3 } });
+            }
+            return Response.json({ status: 200, data: { value: [], "@odata.deltaLink": d3 } });
+          }
+          const msgId = url.pathname.split("/").at(-1) ?? "";
+          const hit = byId.get(msgId);
+          if (hit) return Response.json({ status: 200, data: hit });
+          return new Response(`unexpected ${callBody.endpoint}`, { status: 404 });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const gDeps = { ...server.deps, fetchExternal: graphFetch } as AppDeps;
+
+      // Desk poller with maxPerPoll = 5 seeded at deltaLink = D1.
+      await server.deps.db
+        .update(schema.externalBridges)
+        .set({
+          mailCursorJson: {
+            accountId: account.id,
+            folder: "INBOX",
+            uidValidity: null,
+            lastUid: baseMs,
+            watermarkMs: baseMs,
+            seenAtWatermark: [],
+            deltaLink: d1,
+          },
+        })
+        .where(eq(schema.externalBridges.id, bridgeId));
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(5);
+      expect(deltaCalls).toEqual(["d1"]);
+      const [db1] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      expect(db1?.mailCursorJson).toMatchObject({
+        deltaLink: d1,
+        deltaPendingLink: d2,
+        pendingIds: ["g6"],
+      });
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
+      expect(deltaCalls).toEqual(["d1"]);
+      const [db2] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, bridgeId));
+      expect(db2?.mailCursorJson).toMatchObject({ deltaLink: d2, deltaPendingLink: null });
+      expect((db2?.mailCursorJson as { pendingIds?: string[] })?.pendingIds ?? []).toEqual([]);
+      expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
+      expect(deltaCalls).toEqual(["d1", "d2"]);
+      const deskMsgs = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      expect(new Set(deskMsgs.map((m) => m.externalMessageId)).size).toBe(7);
+
+      // Routine trigger (mail-trigger.ts, MAX_PER_POLL = 5) on the exact same replaying D1.
+      deltaCalls.length = 0;
+      await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
+        level: "read",
+        policy: { folders: ["INBOX"] },
+      });
+      const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
+      const routineId = newId("rtn");
+      await server.deps.db.insert(schema.routines).values({
+        id: routineId,
+        workspaceId: t.workspaceId,
+        name: "R4B1 watch",
+        prompt: "Check",
+        agentId: t.agent.id,
+        target: { kind: "channel", channelId: t.general },
+        trigger,
+        extraTriggers: [],
+        active: true,
+        cursor: {
+          accountId: account.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          deltaLink: d1,
+        } as typeof schema.routines.$inferInsert.cursor,
+        policy: {},
+        version: 1,
+        createdBy: t.admin.user.id,
+      });
+      const policy = {
+        folders: ["INBOX"],
+        senderAllowlist: [],
+        lookbackDays: null,
+        recipientAllowlist: [],
+        sendsPerDay: 5,
+        autoSend: false,
+        senderAddress: null,
+      };
+      const rtDeps = {
+        ...server.deps,
+        fetchExternal: graphFetch,
+        db: wrapMailboxes(server.deps.db),
+      } as AppDeps;
+      const readR = async () => {
+        const [r] = await server.deps.db
+          .select()
+          .from(schema.routines)
+          .where(eq(schema.routines.id, routineId));
+        if (!r) throw new Error("routine missing");
+        return r;
+      };
+      expect(await pollComposio(rtDeps, await readR(), t.agent.id, account, trigger, policy)).toBe(5);
+      await settle(server);
+      expect(deltaCalls).toEqual(["d1"]);
+      expect((await readR()).cursor).toMatchObject({
+        deltaLink: d1,
+        deltaPendingLink: d2,
+        pendingIds: ["g6"],
+      });
+      expect(await pollComposio(rtDeps, await readR(), t.agent.id, account, trigger, policy)).toBe(1);
+      await settle(server);
+      expect(deltaCalls).toEqual(["d1"]);
+      expect((await readR()).cursor).toMatchObject({ deltaLink: d2, deltaPendingLink: null });
+      expect(await pollComposio(rtDeps, await readR(), t.agent.id, account, trigger, policy)).toBe(1);
+      await settle(server);
+      expect(deltaCalls).toEqual(["d1", "d2"]);
+      const execs = await server.deps.db
+        .select()
+        .from(schema.routineExecutions)
+        .where(eq(schema.routineExecutions.routineId, routineId));
+      expect(new Set(execs.map((e) => e.dedupeKey)).size).toBe(7);
+
+      // Caller-slice defense in planComposioContinuation: deferred item retains deltaLink as deltaPendingLink.
+      const existingCur = parseComposioCursor(
+        {
+          accountId: account.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          deltaLink: d1,
+        },
+        account.id,
+        "INBOX",
+      );
+      const slicedPlan = planComposioContinuation(existingCur, {
+        items: six.map((m, i) => ({
+          id: m.id,
+          uid: m.id,
+          threadId: null,
+          from: "joao@client.test",
+          fromAddress: "joao@client.test",
+          subject: m.subject,
+          date: m.receivedDateTime,
+          unread: true,
+          timestampMs: baseMs + (i + 1) * 1000,
+        })),
+        failedIds: [],
+        overflowIds: [],
+        truncated: false,
+        historyId: null,
+        historyStartId: null,
+        historyPageToken: null,
+        historyPageOffset: 0,
+        historyTargetId: null,
+        historyPendingTargetId: null,
+        listPageToken: null,
+        listPageOffset: 0,
+        listMaxHistoryId: null,
+        snapshotWatermarkMs: null,
+        snapshotSeenAtWatermark: [],
+        deltaLink: d2,
+        deltaPendingLink: null,
+        deltaNextLink: null,
+        deltaPageOffset: 0,
+        deltaSnapshotWatermarkMs: null,
+      });
+      expect(
+        slicedPlan.metaFor({
+          hasPendingFailures: false,
+          hasPendingCarry: true,
+          isFinalStep: true,
+          pendingIds: ["g6"],
+        }),
+      ).toMatchObject({
+        deltaLink: d1,
+        deltaPendingLink: d2,
+        deltaNextLink: null,
+        deltaSnapshotWatermarkMs: baseMs,
+        pendingIds: ["g6"],
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 B2: provider 404 discards deleted pendingId terminally while 503 retries until recovery",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const outlook = await accountOf(t.workspaceId, t.admin.user.id, `r4b2-${++n}@outlook.com`, "outlook");
+      const d1 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d1";
+      const d2 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d2";
+      const freshMsg = graphMsgObj("g-new", outlook.address, new Date(baseMs + 2000).toISOString(), "New");
+      const transientMsg = graphMsgObj(
+        "transient-msg",
+        outlook.address,
+        new Date(baseMs + 1000).toISOString(),
+        "Recovered",
+      );
+      let transientStatus = 503;
+      const gFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/mailFolders/inbox")) {
+            return Response.json({ status: 200, data: { id: "f-inbox", displayName: "Inbox" } });
+          }
+          if (url.pathname.endsWith("/mailFolders/deleteditems")) {
+            return Response.json({ status: 200, data: { id: "f-trash", displayName: "Deleted Items" } });
+          }
+          if (url.pathname.endsWith("/messages/deleted-msg")) {
+            return Response.json({ status: 404, data: { error: { code: "ErrorItemNotFound" } } });
+          }
+          if (url.pathname.endsWith("/messages/transient-msg")) {
+            return transientStatus === 200
+              ? Response.json({ status: 200, data: transientMsg })
+              : Response.json({ status: transientStatus, data: {} });
+          }
+          if (url.pathname.includes("/messages/delta")) {
+            return Response.json({ status: 200, data: { value: [freshMsg], "@odata.deltaLink": d2 } });
+          }
+          return new Response("unexpected", { status: 404 });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const gDeps = { ...server.deps, fetchExternal: gFetch } as AppDeps;
+
+      // (a) Deleted pending message (provider 404) is dropped and never blocks delta polling.
+      const after404 = await pollComposioFolder(gDeps, outlook, "INBOX", {
+        accountId: outlook.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: [],
+        deltaLink: d1,
+        pendingIds: ["deleted-msg"],
+      });
+      expect(after404.failedIds).toEqual([]);
+      expect(after404.overflowIds).toEqual([]);
+      expect(after404.items.map((m) => m.id)).toEqual(["g-new"]);
+      expect(after404.deltaLink).toBe(d2);
+
+      // (b) Transient 503 stays pending and delivers once the provider recovers to 200.
+      const on503 = await pollComposioFolder(gDeps, outlook, "INBOX", {
+        accountId: outlook.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: [],
+        deltaLink: d1,
+        pendingIds: ["transient-msg"],
+      });
+      expect(on503.failedIds).toEqual(["transient-msg"]);
+      expect(on503.items).toEqual([]);
+      expect(on503.deltaLink).toBe(d1);
+
+      transientStatus = 200;
+      const on200 = await pollComposioFolder(gDeps, outlook, "INBOX", {
+        accountId: outlook.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: [],
+        deltaLink: d1,
+        pendingIds: on503.failedIds,
+      });
+      expect(on200.failedIds).toEqual([]);
+      expect(on200.items.map((m) => m.id)).toEqual(["transient-msg", "g-new"]);
+      expect(on200.deltaLink).toBe(d2);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 B3: Gmail 600-msg fallback list and out-of-order history pages deliver 100% with frozen snapshot",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, `r4b3-${++n}@gmail.com`, "gmail");
+      const drivePolls = async (
+        deps: AppDeps,
+        initial: NonNullable<ReturnType<typeof parseComposioCursor>>,
+        maxItems: number,
+      ) => {
+        let cur = initial;
+        const delivered: string[] = [];
+        for (let step = 0; step < 250; step++) {
+          const batch = await pollComposioFolder(deps, gmailAcct, "INBOX", cur, { maxItems });
+          const plan = planComposioContinuation(cur, batch);
+          const deferred = [...batch.overflowIds];
+          if (batch.items.length === 0) {
+            cur = cursorWithMeta(
+              cur,
+              gmailAcct.id,
+              "INBOX",
+              plan.metaFor({
+                hasPendingFailures: batch.failedIds.length > 0,
+                hasPendingCarry: deferred.length > 0,
+                isFinalStep: true,
+                pendingIds: [...new Set([...batch.failedIds, ...deferred])],
+              }),
+            );
+          } else {
+            const carry = new Set(deferred);
+            for (let i = 0; i < batch.items.length; i++) {
+              const item = batch.items[i] as (typeof batch.items)[number];
+              delivered.push(item.id);
+              carry.delete(item.id);
+              cur = advanceComposioCursor(
+                cur,
+                gmailAcct.id,
+                "INBOX",
+                { id: item.id, timestampMs: item.timestampMs ?? 0 },
+                plan.metaFor({
+                  hasPendingFailures: batch.failedIds.length > 0,
+                  hasPendingCarry: carry.size > 0,
+                  isFinalStep: i === batch.items.length - 1,
+                  pendingIds: [...new Set([...batch.failedIds, ...carry])],
+                }),
+              );
+            }
+          }
+          if (
+            (cur.pendingIds?.length ?? 0) === 0 &&
+            !cur.listPageToken &&
+            !cur.historyStartId &&
+            !cur.historyPendingTargetId &&
+            !cur.historyPageOffset &&
+            !cur.listPageOffset
+          ) {
+            return { delivered, cursor: cur };
+          }
+        }
+        throw new Error("Gmail poll did not converge");
+      };
+
+      // (a) Fallback messages.list: 600 messages across 6 pages newest-first, maxItems = 5.
+      const listAll = Array.from({ length: 600 }, (_, i) => ({
+        id: `fl_${String(600 - i).padStart(3, "0")}`,
+        ts: baseMs + (600 - i) * 1000,
+        historyId: String(300 + (600 - i)),
+      }));
+      const listById = new Map(listAll.map((m) => [m.id, m]));
+      const listQueries: string[] = [];
+      const listFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/messages")) {
+            listQueries.push(url.searchParams.get("q") ?? "");
+            const page = Number(url.searchParams.get("pageToken") ?? "0");
+            const slice = listAll.slice(page * 100, (page + 1) * 100);
+            const nextPageToken = (page + 1) * 100 < listAll.length ? String(page + 1) : undefined;
+            return Response.json({
+              status: 200,
+              data: {
+                messages: slice.map((m) => ({ id: m.id })),
+                ...(nextPageToken ? { nextPageToken } : {}),
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = listById.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              labelIds: ["INBOX"],
+              historyId: m.historyId,
+              internalDate: String(m.ts),
+              payload: {
+                headers: [
+                  { name: "From", value: "a@b.test" },
+                  { name: "Subject", value: m.id },
+                  { name: "Date", value: new Date(m.ts).toUTCString() },
+                ],
+              },
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const listRes = await drivePolls(
+        { ...server.deps, fetchExternal: listFetch } as AppDeps,
+        {
+          accountId: gmailAcct.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          historyId: null,
+        },
+        5,
+      );
+      expect(new Set(listRes.delivered).size).toBe(600);
+      expect(listRes.delivered).toHaveLength(600);
+      expect(listRes.cursor.historyId).toBe("900");
+      expect(listRes.cursor.listPageToken).toBeNull();
+      expect(listRes.cursor.snapshotWatermarkMs).toBeUndefined();
+      // Every fallback list page must query with the frozen initial watermark, never the advanced one.
+      expect(new Set(listQueries)).toEqual(new Set([`after:${Math.floor(baseMs / 1000) - 1}`]));
+
+      // (b) History pagination: 200 messages where page 2 has timestamps older than page 1.
+      const histAll = [
+        ...Array.from({ length: 100 }, (_, i) => ({
+          id: `hp1_${i}`,
+          ts: baseMs + 20_000 + i * 100,
+        })),
+        ...Array.from({ length: 100 }, (_, i) => ({
+          id: `hp2_${i}`,
+          ts: baseMs + 1_000 + i * 50,
+        })),
+      ];
+      const histById = new Map(histAll.map((m) => [m.id, m]));
+      const histFetch = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/history")) {
+            const page = Number(url.searchParams.get("pageToken") ?? "0");
+            const slice = histAll.slice(page * 100, (page + 1) * 100);
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "900",
+                history: [{ messagesAdded: slice.map((m) => ({ message: { id: m.id } })) }],
+                ...(page === 0 ? { nextPageToken: "1" } : {}),
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = histById.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              labelIds: ["INBOX"],
+              historyId: "900",
+              internalDate: String(m.ts),
+              payload: {
+                headers: [
+                  { name: "From", value: "a@b.test" },
+                  { name: "Subject", value: m.id },
+                  { name: "Date", value: new Date(m.ts).toUTCString() },
+                ],
+              },
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const histRes = await drivePolls(
+        { ...server.deps, fetchExternal: histFetch } as AppDeps,
+        {
+          accountId: gmailAcct.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          historyId: "100",
+        },
+        100,
+      );
+      expect(new Set(histRes.delivered).size).toBe(200);
+      expect(histRes.delivered).toHaveLength(200);
+      expect(histRes.cursor.historyId).toBe("900");
+      expect(histRes.cursor.snapshotWatermarkMs).toBeUndefined();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R4 SF1: oversized single first Gmail history page (501 msgs > MAX_PENDING_IDS) converges via historyPageOffset",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-14T10:00:00Z");
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, `r4sf1-${++n}@gmail.com`, "gmail");
+      const all501 = Array.from({ length: 501 }, (_, i) => ({
+        id: `ov_${String(i + 1).padStart(3, "0")}`,
+        ts: baseMs + (i + 1) * 1000,
+      }));
+      const byId = new Map(all501.map((m) => [m.id, m]));
+      const fetch501 = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/history")) {
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "900",
+                history: [{ messagesAdded: all501.map((m) => ({ message: { id: m.id } })) }],
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = byId.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              labelIds: ["INBOX"],
+              historyId: "900",
+              internalDate: String(m.ts),
+              payload: {
+                headers: [
+                  { name: "From", value: "a@b.test" },
+                  { name: "Subject", value: m.id },
+                  { name: "Date", value: new Date(m.ts).toUTCString() },
+                ],
+              },
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const deps501 = { ...server.deps, fetchExternal: fetch501 } as AppDeps;
+
+      const p1 = await pollComposioFolder(
+        deps501,
+        gmailAcct,
+        "INBOX",
+        {
+          accountId: gmailAcct.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs,
+          watermarkMs: baseMs,
+          seenAtWatermark: [],
+          historyId: "100",
+        },
+        { maxItems: 500 },
+      );
+      expect(p1.items).toHaveLength(500);
+      expect(p1.historyStartId).toBe("100");
+      expect(p1.historyPageOffset).toBe(500);
+      expect(p1.historyId).toBe("100");
+
+      const p2 = await pollComposioFolder(
+        deps501,
+        gmailAcct,
+        "INBOX",
+        {
+          accountId: gmailAcct.id,
+          folder: "INBOX",
+          uidValidity: null,
+          lastUid: baseMs + 500_000,
+          watermarkMs: baseMs + 500_000,
+          seenAtWatermark: ["ov_500"],
+          historyId: p1.historyId,
+          historyStartId: p1.historyStartId,
+          historyPageToken: p1.historyPageToken,
+          historyPageOffset: p1.historyPageOffset,
+          historyTargetId: p1.historyTargetId,
+          snapshotWatermarkMs: p1.snapshotWatermarkMs,
+          snapshotSeenAtWatermark: p1.snapshotSeenAtWatermark,
+        },
+        { maxItems: 500 },
+      );
+      expect(p2.items.map((m) => m.id)).toEqual(["ov_501"]);
+      expect(p2.historyPageOffset).toBe(0);
+      expect(p2.historyStartId).toBeNull();
+      expect(p2.historyId).toBe("900");
+      expect(new Set([...p1.items, ...p2.items].map((m) => m.id)).size).toBe(501);
     },
     SERVER_TEST_MS,
   );
