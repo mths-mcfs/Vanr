@@ -316,7 +316,7 @@ export async function pollComposio(
   const persistPendingOnly = () =>
     saveCursor(
       cursorWithMeta(existing, account.id, trigger.folder, {
-        ...plan.holdContinuation,
+        ...plan.partialContinuation,
         pendingIds: nextPendingList(),
       }),
     );

@@ -1646,7 +1646,7 @@ async function pollOneComposio(
       for (const rem of fresh.slice(i + 1)) pendingCarry.add(rem.id);
       await save(
         cursorWithMeta(cursor, account.id, "INBOX", {
-          ...plan.holdContinuation,
+          ...plan.partialContinuation,
           pendingIds: nextPendingList(),
         }),
       );

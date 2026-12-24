@@ -40,6 +40,7 @@ export interface ComposioCursor {
   listPendingTargetId?: string | null;
   snapshotWatermarkMs?: number | null;
   snapshotSeenAtWatermark?: string[];
+  recentDeliveredIds?: string[];
   deltaLink?: string | null;
   deltaPendingLink?: string | null;
   deltaNextLink?: string | null;
@@ -77,6 +78,7 @@ export interface ComposioPollBatch {
   listPendingTargetId: string | null;
   snapshotWatermarkMs: number | null;
   snapshotSeenAtWatermark: string[];
+  recentDeliveredIds: string[];
   deltaLink: string | null;
   deltaPendingLink: string | null;
   deltaNextLink: string | null;
@@ -144,6 +146,7 @@ export function parseComposioCursor(
   const deltaPageOffset = optNonNegInt(raw.deltaPageOffset);
   const snapshotWatermarkMs = optNonNegNum(raw.snapshotWatermarkMs);
   const snapshotSeenAtWatermark = optSeenList(raw.snapshotSeenAtWatermark);
+  const recentDeliveredIds = optSeenList(raw.recentDeliveredIds);
   const deltaSnapshotWatermarkMs = optNonNegNum(raw.deltaSnapshotWatermarkMs);
   const optStr = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
   return {
@@ -165,6 +168,7 @@ export function parseComposioCursor(
     listPendingTargetId: optStr(raw.listPendingTargetId),
     ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
     ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
+    ...(recentDeliveredIds.length ? { recentDeliveredIds } : {}),
     deltaLink: optStr(raw.deltaLink),
     deltaPendingLink: optStr(raw.deltaPendingLink),
     deltaNextLink: optStr(raw.deltaNextLink),
@@ -188,6 +192,7 @@ export interface ComposioCursorMeta {
   listPendingTargetId?: string | null;
   snapshotWatermarkMs?: number | null;
   snapshotSeenAtWatermark?: string[];
+  recentDeliveredIds?: string[];
   deltaLink?: string | null;
   deltaPendingLink?: string | null;
   deltaNextLink?: string | null;
@@ -232,6 +237,10 @@ export function advanceComposioCursor(
     meta && Object.hasOwn(meta, "snapshotSeenAtWatermark")
       ? optSeenList(meta.snapshotSeenAtWatermark)
       : optSeenList(prev?.snapshotSeenAtWatermark);
+  const recentDeliveredIds =
+    meta && Object.hasOwn(meta, "recentDeliveredIds")
+      ? optSeenList(meta.recentDeliveredIds)
+      : optSeenList(prev?.recentDeliveredIds);
   const deltaSnapshotWatermarkMs =
     meta && Object.hasOwn(meta, "deltaSnapshotWatermarkMs")
       ? optNonNegNum(meta.deltaSnapshotWatermarkMs)
@@ -255,6 +264,7 @@ export function advanceComposioCursor(
     listPendingTargetId: pick("listPendingTargetId", prev?.listPendingTargetId),
     ...(snapshotWatermarkMs !== null ? { snapshotWatermarkMs } : {}),
     ...(snapshotSeenAtWatermark.length ? { snapshotSeenAtWatermark } : {}),
+    ...(recentDeliveredIds.length ? { recentDeliveredIds } : {}),
     deltaLink: pick("deltaLink", prev?.deltaLink),
     deltaPendingLink: pick("deltaPendingLink", prev?.deltaPendingLink),
     deltaNextLink: pick("deltaNextLink", prev?.deltaNextLink),

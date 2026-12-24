@@ -1,8 +1,13 @@
-// Bounded incremental folder polling state machine for Composio Gmail and Microsoft Graph mailboxes,
-// plus shared continuation planning consumed by both routine email triggers and Desk email bridges.
+// Bounded incremental folder polling state machine for Composio Gmail and Microsoft Graph mailboxes.
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";
 import type { MailAccountRow } from "./mail";
+import {
+  type ComposioContinuationPlan,
+  EMPTY_BATCH_FIELDS,
+  EMPTY_CONTINUATION_META,
+  planComposioContinuation,
+} from "./mail-composio-continuation";
 import {
   type ComposioSummary,
   gmailHistory,
@@ -18,7 +23,6 @@ import {
 import {
   assertValidGraphLink,
   type ComposioCursor,
-  type ComposioCursorMeta,
   type ComposioPollBatch,
   callProxy,
   composioAuth,
@@ -31,232 +35,16 @@ import {
   MAX_PENDING_IDS,
   MAX_POLL_ITEMS,
   MAX_POLL_PAGES,
+  MAX_SEEN_AT_WATERMARK,
   OPERATION_TIMEOUT_MS,
   PAGE_SIZE,
 } from "./mail-composio-wire";
 
-const EMPTY_BATCH_FIELDS = {
-  historyId: null,
-  historyStartId: null,
-  historyPageToken: null,
-  historyPageOffset: 0,
-  historyTargetId: null,
-  historyPendingTargetId: null,
-  listPageToken: null,
-  listPageOffset: 0,
-  listMaxHistoryId: null,
-  listPendingTargetId: null,
-  snapshotWatermarkMs: null,
-  snapshotSeenAtWatermark: [] as string[],
-  deltaLink: null,
-  deltaPendingLink: null,
-  deltaNextLink: null,
-  deltaPageOffset: 0,
-  deltaSnapshotWatermarkMs: null,
-};
-
-const { historyId: _hi, deltaLink: _dl, ...EMPTY_CONTINUATION_META_OBJ } = EMPTY_BATCH_FIELDS;
-export const EMPTY_CONTINUATION_META: ComposioCursorMeta = EMPTY_CONTINUATION_META_OBJ;
+export type { ComposioContinuationPlan };
+export { EMPTY_CONTINUATION_META, planComposioContinuation };
 
 const shouldPauseBeforePage = (count: number, page: number, startOffset: number) =>
   count > 0 && count + PAGE_SIZE > MAX_PENDING_IDS && !(page === 0 && startOffset > 0);
-
-const holdOf = (existing: ComposioCursor | null): ComposioCursorMeta =>
-  existing
-    ? {
-        historyId: existing.historyId ?? null,
-        historyStartId: existing.historyStartId ?? null,
-        historyPageToken: existing.historyPageToken ?? null,
-        historyPageOffset: existing.historyPageOffset ?? 0,
-        historyTargetId: existing.historyTargetId ?? null,
-        historyPendingTargetId: existing.historyPendingTargetId ?? null,
-        listPageToken: existing.listPageToken ?? null,
-        listPageOffset: existing.listPageOffset ?? 0,
-        listMaxHistoryId: existing.listMaxHistoryId ?? null,
-        listPendingTargetId: existing.listPendingTargetId ?? null,
-        snapshotWatermarkMs: existing.snapshotWatermarkMs ?? null,
-        snapshotSeenAtWatermark: existing.snapshotSeenAtWatermark ?? [],
-        deltaLink: existing.deltaLink ?? null,
-        deltaPendingLink: existing.deltaPendingLink ?? null,
-        deltaNextLink: existing.deltaNextLink ?? null,
-        deltaPageOffset: existing.deltaPageOffset ?? 0,
-        deltaSnapshotWatermarkMs: existing.deltaSnapshotWatermarkMs ?? null,
-      }
-    : { ...EMPTY_BATCH_FIELDS };
-
-const frozenOf = (
-  wm: number | null | undefined,
-  seen: string[] | undefined,
-  existing: ComposioCursor | null,
-) => ({
-  wm: wm ?? existing?.watermarkMs ?? 0,
-  seen:
-    wm !== null && wm !== undefined
-      ? (seen ?? [])
-      : (existing?.snapshotSeenAtWatermark ?? existing?.seenAtWatermark ?? []),
-});
-
-const isGraphCursor = (c: ComposioCursor | null, b: ComposioPollBatch) =>
-  Boolean(
-    c?.deltaLink ||
-      c?.deltaPendingLink ||
-      c?.deltaNextLink ||
-      (c?.deltaPageOffset ?? 0) > 0 ||
-      c?.deltaSnapshotWatermarkMs != null ||
-      b.deltaLink ||
-      b.deltaPendingLink ||
-      b.deltaNextLink ||
-      b.deltaPageOffset > 0 ||
-      b.deltaSnapshotWatermarkMs !== null,
-  );
-
-function planPartialContinuation(
-  existing: ComposioCursor | null,
-  batchResult: ComposioPollBatch,
-  holdContinuation: ComposioCursorMeta,
-): ComposioCursorMeta {
-  if (isGraphCursor(existing, batchResult)) {
-    const hasNext = batchResult.deltaNextLink !== null || batchResult.deltaPageOffset > 0;
-    const deferredLink =
-      batchResult.deltaPendingLink ??
-      (!hasNext && batchResult.deltaLink && batchResult.deltaLink !== existing?.deltaLink
-        ? batchResult.deltaLink
-        : null);
-    const snap = frozenOf(
-      batchResult.deltaSnapshotWatermarkMs ?? existing?.deltaSnapshotWatermarkMs,
-      batchResult.deltaSnapshotWatermarkMs !== null ? batchResult.snapshotSeenAtWatermark : undefined,
-      existing,
-    );
-    if (deferredLink) {
-      return {
-        ...EMPTY_BATCH_FIELDS,
-        deltaLink: existing?.deltaLink ?? null,
-        deltaPendingLink: deferredLink,
-        deltaSnapshotWatermarkMs: snap.wm,
-        snapshotSeenAtWatermark: snap.seen,
-      };
-    }
-    return hasNext
-      ? {
-          ...EMPTY_BATCH_FIELDS,
-          deltaLink: batchResult.deltaLink,
-          deltaNextLink: batchResult.deltaNextLink,
-          deltaPageOffset: batchResult.deltaPageOffset,
-          deltaSnapshotWatermarkMs: snap.wm,
-          snapshotSeenAtWatermark: snap.seen,
-        }
-      : holdContinuation;
-  }
-  const hasHist = batchResult.historyStartId !== null || batchResult.historyPageOffset > 0;
-  const hasList = batchResult.listPageToken !== null || batchResult.listPageOffset > 0;
-  const snap = frozenOf(
-    batchResult.snapshotWatermarkMs ?? existing?.snapshotWatermarkMs,
-    batchResult.snapshotWatermarkMs !== null ? batchResult.snapshotSeenAtWatermark : undefined,
-    existing,
-  );
-  const gmailSnap = { snapshotWatermarkMs: snap.wm, snapshotSeenAtWatermark: snap.seen };
-  if (batchResult.listPendingTargetId) {
-    return {
-      ...EMPTY_BATCH_FIELDS,
-      historyId: null,
-      listPendingTargetId: batchResult.listPendingTargetId,
-      ...gmailSnap,
-    };
-  }
-  const deferredTarget =
-    batchResult.historyPendingTargetId ??
-    (!hasHist &&
-    !hasList &&
-    !batchResult.listMaxHistoryId &&
-    batchResult.historyId &&
-    batchResult.historyId !== existing?.historyId
-      ? batchResult.historyId
-      : null);
-  if (deferredTarget) {
-    return {
-      ...EMPTY_BATCH_FIELDS,
-      historyId: existing?.historyId ?? null,
-      historyPendingTargetId: deferredTarget,
-      ...gmailSnap,
-    };
-  }
-  if (hasHist) {
-    return {
-      ...EMPTY_BATCH_FIELDS,
-      historyId: existing?.historyId ?? null,
-      historyStartId: batchResult.historyStartId,
-      historyPageToken: batchResult.historyPageToken,
-      historyPageOffset: batchResult.historyPageOffset,
-      historyTargetId: batchResult.historyTargetId,
-      ...gmailSnap,
-    };
-  }
-  if (hasList || batchResult.listMaxHistoryId !== null) {
-    return {
-      ...EMPTY_BATCH_FIELDS,
-      historyId: null,
-      listPageToken: batchResult.listPageToken,
-      listPageOffset: batchResult.listPageOffset,
-      listMaxHistoryId: batchResult.listMaxHistoryId,
-      ...gmailSnap,
-    };
-  }
-  return holdContinuation;
-}
-
-export interface ComposioContinuationPlan {
-  hasFailures: boolean;
-  baselineMeta: ComposioCursorMeta;
-  holdContinuation: ComposioCursorMeta;
-  continuationMeta: ComposioCursorMeta;
-  partialContinuation: ComposioCursorMeta;
-  metaFor(opts: {
-    hasPendingFailures: boolean;
-    hasPendingCarry: boolean;
-    isFinalStep: boolean;
-    pendingIds: string[];
-  }): ComposioCursorMeta;
-}
-
-/**
- * Computes consistent cursor continuation metadata across routine triggers and Desk bridges so deferred
- * items never lose terminal checkpoints (`deltaPendingLink` / `historyPendingTargetId`) or frozen snapshots.
- */
-export function planComposioContinuation(
-  existing: ComposioCursor | null,
-  batchResult: ComposioPollBatch,
-): ComposioContinuationPlan {
-  const hasFailures = batchResult.failedIds.length > 0;
-  const holdContinuation = holdOf(existing);
-  const baselineMeta: ComposioCursorMeta = {
-    historyId: hasFailures || batchResult.truncated ? null : batchResult.historyId,
-    deltaLink: hasFailures || batchResult.truncated ? null : batchResult.deltaLink,
-    ...EMPTY_CONTINUATION_META,
-    ...(hasFailures ? { ignoredIds: batchResult.failedIds } : {}),
-  };
-  const { items: _i, failedIds: _f, overflowIds: _o, truncated: _t, ...batchMeta } = batchResult;
-  const continuationMeta: ComposioCursorMeta = hasFailures ? holdContinuation : batchMeta;
-  const partialContinuation = hasFailures
-    ? holdContinuation
-    : planPartialContinuation(existing, batchResult, holdContinuation);
-  return {
-    hasFailures,
-    baselineMeta,
-    holdContinuation,
-    continuationMeta,
-    partialContinuation,
-    metaFor({ hasPendingFailures, hasPendingCarry, isFinalStep, pendingIds }) {
-      return {
-        pendingIds,
-        ...(hasPendingFailures || !isFinalStep
-          ? holdContinuation
-          : hasPendingCarry
-            ? partialContinuation
-            : continuationMeta),
-      };
-    },
-  };
-}
 
 /**
  * Bounded, metadata-first incremental folder poll for both Gmail and Microsoft Graph.
@@ -349,6 +137,7 @@ async function pollGmailFolder(
   let listPageOffset = cursor?.listPageOffset ?? 0;
   let listMaxHistoryId: string | null = cursor?.listMaxHistoryId ?? null;
   let listPendingTargetId: string | null = cursor?.listPendingTargetId ?? null;
+  let prevRecentDelivered: string[] = cursor?.recentDeliveredIds ?? [];
   let inFallbackList = Boolean(
     listPageToken ||
       listPageOffset > 0 ||
@@ -437,6 +226,7 @@ async function pollGmailFolder(
         listPageOffset = 0;
         listMaxHistoryId = null;
         listPendingTargetId = null;
+        prevRecentDelivered = [];
       }
     }
     if (!usedHistory) {
@@ -498,10 +288,18 @@ async function pollGmailFolder(
   const overflowIds = ids.slice(maxItems);
   const items: ComposioSummary[] = [];
   const failedIds: string[] = [];
+  const seenAtWatermarkSet = new Set(snapshot.seenAtWatermark);
+  const recentDeliveredSet = new Set(prevRecentDelivered);
+  const prevPendingSet = new Set(prevPending);
   for (const id of polledIds) {
     try {
       const summary = await readGmailMetadata(deps, account, id, label.id, signal);
-      if (isNewAfterCursor(summary, filterCursor, ignoredSet)) items.push(summary);
+      const accept = usedHistory
+        ? !ignoredSet.has(summary.id) &&
+          !seenAtWatermarkSet.has(summary.id) &&
+          !(recentDeliveredSet.has(summary.id) && !prevPendingSet.has(summary.id))
+        : isNewAfterCursor(summary, filterCursor, ignoredSet);
+      if (accept) items.push(summary);
     } catch (err) {
       if (isProviderNotFoundError(err)) continue;
       failedIds.push(id);
@@ -527,6 +325,11 @@ async function pollGmailFolder(
     outSnapshotSeenAtWatermark = snapshot.seenAtWatermark;
   }
   sortSummaries(items);
+  const outRecentDeliveredIds = inFallbackList
+    ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(-MAX_SEEN_AT_WATERMARK)
+    : hasRemainingPagination || hasPendingWork
+      ? prevRecentDelivered
+      : [];
   return {
     ...EMPTY_BATCH_FIELDS,
     items,
@@ -545,6 +348,7 @@ async function pollGmailFolder(
     listPendingTargetId,
     snapshotWatermarkMs: outSnapshotWatermarkMs,
     snapshotSeenAtWatermark: outSnapshotSeenAtWatermark,
+    recentDeliveredIds: outRecentDeliveredIds,
   };
 }
 
