@@ -134,6 +134,11 @@ const uncertainNetworkSandboxes = new Set<string>();
 const effectiveCloudNetwork = (row: EnvironmentRow): NetworkPolicyFrame | null =>
   row.cloudSandboxId && uncertainNetworkSandboxes.has(row.cloudSandboxId) ? null : row.cloudNetwork;
 
+/** Test-only hook to simulate a process restart dropping in-memory uncertain sandbox tracking. */
+export function resetUncertainNetworkSandboxesForTest() {
+  uncertainNetworkSandboxes.clear();
+}
+
 /** Confirmed persisted deadline when present; legacy rows (`cloudPauseAt IS NULL`) fall back to `cloudSeenAt + idleMs`. */
 const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) =>
   row.cloudPauseAt ? row.cloudPauseAt.getTime() : (row.cloudSeenAt?.getTime() ?? 0) + idleMs;
@@ -304,11 +309,14 @@ async function closeNow(
 
 /**
  * Reconciles a cloud agent's machine against the current effective network policy.
- * - Widening on a running machine applies `setNetwork` immediately and updates `cloudNetwork`; on failure it
- *   pauses (or kills) fail-closed.
- * - Tightening (or unknown legacy `cloudNetwork`) on a running machine pauses immediately (falling back to kill)
- *   and preserves the previous `cloudNetwork` so the next admission kills and recreates cleanly.
- * - Paused machines are not woken; tightening is enforced by killing and recreating on the next admission.
+ * - Widening on a running machine writes `cloudNetwork: null` before calling `setNetwork` (write-ahead
+ *   invalidation) and updates `cloudNetwork` after success; if write-ahead fails, `setNetwork` is never called.
+ *   On `setNetwork` or final DB write failure it pauses (or kills) fail-closed while DB already holds `null`.
+ * - Tightening on a running machine pauses immediately (falling back to kill) and preserves the previous
+ *   `cloudNetwork` so the next admission kills and recreates cleanly.
+ * - Unknown (`cloudNetwork === null`) or uncertain sandboxes are always killed when the effective policy is not
+ *   `open`, even if paused/idle-settled or after a server restart; under `open` (when not uncertain in memory)
+ *   a running sandbox with `cloudNetwork === null` applies `setNetwork(id, open)` and persists `open`.
  */
 export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentId: string): Promise<boolean> {
   return oneAtATime(agentId, async () => {
@@ -322,10 +330,11 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
     const storedNetwork = effectiveCloudNetwork(row);
     const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
     if (sameNetworkPolicy(storedNetwork, network)) return true;
-    if (uncertain) {
-      // Previous widening failed ambiguously without confirmed destruction: always kill (even if paused/idle-settled).
+    if (uncertain || (row.cloudNetwork === null && network.mode !== "open")) {
+      // Previous widening failed ambiguously or DB holds unknown `cloudNetwork: null`: always kill when the
+      // policy is not `open` (or still uncertain in memory), even if paused/idle-settled or after a restart.
       const killed = await closeNow(deps, row, "kill");
-      if (!killed) {
+      if (!killed && row.cloudNetwork !== null) {
         await deps.db
           .update(agentEnvironments)
           .set({ cloudNetwork: null, updatedAt: deps.now() })
@@ -333,15 +342,27 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
           .catch((retryDbErr) => {
             log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
           });
-        return false;
       }
-      return true;
+      return killed;
     }
     if (!row.cloudSince) return true;
-    if (isNetworkTightened(storedNetwork, network)) {
+    if (network.mode !== "open" && isNetworkTightened(storedNetwork, network)) {
       return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
     }
     if (!deps.cloud) return false;
+    // Write-ahead invalidation: durably persist `cloudNetwork: null` before mutating the provider.
+    // If this write fails, abort without calling `setNetwork` so DB stays 100% truthful across restarts.
+    if (row.cloudNetwork !== null) {
+      try {
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudNetwork: null, updatedAt: deps.now() })
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+      } catch (dbErr) {
+        log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
+        return false;
+      }
+    }
     try {
       await deps.cloud.setNetwork(id, network);
       await deps.db
@@ -351,40 +372,8 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
       return true;
     } catch (err) {
       log.warn("cloud.reconcile_network_failed", { err, agentId });
-      // Invalidate immediately in memory and DB so a later switch back cannot trust the stale DB policy.
+      // DB already durably contains `cloudNetwork: null` from the write-ahead step above.
       uncertainNetworkSandboxes.add(id);
-      let cleared = false;
-      try {
-        await deps.db
-          .update(agentEnvironments)
-          .set({ cloudNetwork: null, updatedAt: deps.now() })
-          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
-        cleared = true;
-      } catch (dbErr) {
-        log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
-      }
-      if (!cleared) {
-        let killed = false;
-        try {
-          killed = await closeNow(deps, row, "kill");
-        } catch (killErr) {
-          log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
-          await deps.cloud.kill(id).catch((directErr) => {
-            if (!isNotFoundError(directErr))
-              log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
-          });
-        }
-        if (!killed) {
-          await deps.db
-            .update(agentEnvironments)
-            .set({ cloudNetwork: null, updatedAt: deps.now() })
-            .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)))
-            .catch((retryDbErr) => {
-              log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
-            });
-        }
-        return false;
-      }
       const closed = (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
       if (closed) uncertainNetworkSandboxes.delete(id);
       return closed;
@@ -510,6 +499,7 @@ async function withCloud<T>(
     let activeDeadlineAt = now.getTime() + awake;
     let closedAt = 0;
     let createdUnderNetwork: NetworkPolicyFrame | null = null;
+    let dbCloudNetwork: NetworkPolicyFrame | null = row.cloudNetwork;
     const markClosed = (at: Date) => {
       closedAt = Math.max(closedAt, at.getTime());
     };
@@ -564,6 +554,7 @@ async function withCloud<T>(
         activeDeadlineAt = freshDeadlineAt;
         deadlines.set(agentId, freshDeadlineAt);
         createdUnderNetwork = createNetwork;
+        dbCloudNetwork = null;
         return freshId;
       };
 
@@ -754,6 +745,15 @@ async function withCloud<T>(
         latestNetwork = afterRecreate;
       }
       network = latestNetwork;
+      // Write-ahead invalidation: durably persist `cloudNetwork: null` before mutating the provider.
+      // If this write fails, abort without calling `setNetwork` so DB stays 100% truthful across restarts.
+      if (dbCloudNetwork !== null) {
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudNetwork: null, updatedAt: deps.now() })
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+        dbCloudNetwork = null;
+      }
       // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
       try {
         await provider.setNetwork(id, network);
@@ -763,54 +763,9 @@ async function withCloud<T>(
           .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
       } catch (err) {
         // Fail closed even when another op is in flight: never let processes continue under stale rules.
+        // DB already durably contains `cloudNetwork: null` from the write-ahead step (or createFresh) above.
         uncertainNetworkSandboxes.add(id);
-        let invalidated = false;
         try {
-          await deps.db
-            .update(agentEnvironments)
-            .set({ cloudNetwork: null, updatedAt: deps.now() })
-            .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
-          invalidated = true;
-        } catch (dbErr) {
-          log.warn("cloud.invalidate_network_failed", { err: dbErr, agentId });
-        }
-        if (!invalidated) {
-          // Never pause when cloudNetwork could not be invalidated: kill so it can never be resumed.
-          let killed = false;
-          try {
-            const [fresh] = await deps.db
-              .select()
-              .from(agentEnvironments)
-              .where(eq(agentEnvironments.agentId, agentId));
-            if (fresh && fresh.cloudSandboxId === id) {
-              killed = await closeNow(deps, fresh, "kill");
-            } else {
-              killed = await provider.kill(id).then(
-                () => true,
-                (directErr) => {
-                  if (isNotFoundError(directErr)) return true;
-                  log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
-                  return false;
-                },
-              );
-            }
-          } catch (killErr) {
-            log.warn("cloud.invalidate_kill_failed", { err: killErr, agentId });
-            await provider.kill(id).catch((directErr) => {
-              if (!isNotFoundError(directErr))
-                log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
-            });
-          }
-          if (!killed) {
-            await deps.db
-              .update(agentEnvironments)
-              .set({ cloudNetwork: null, updatedAt: deps.now() })
-              .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)))
-              .catch((retryDbErr) => {
-                log.warn("cloud.invalidate_network_retry_failed", { err: retryDbErr, agentId });
-              });
-          }
-        } else {
           const [fresh] = await deps.db
             .select()
             .from(agentEnvironments)
@@ -819,6 +774,12 @@ async function withCloud<T>(
             const closed = (await closeNow(deps, fresh, "pause")) || (await closeNow(deps, fresh, "kill"));
             if (closed) uncertainNetworkSandboxes.delete(id);
           }
+        } catch (closeErr) {
+          log.warn("cloud.set_network_close_failed", { err: closeErr, agentId });
+          await provider.kill(id).catch((directErr) => {
+            if (!isNotFoundError(directErr))
+              log.warn("cloud.invalidate_direct_kill_failed", { err: directErr, agentId });
+          });
         }
         throw err;
       }
@@ -894,6 +855,11 @@ async function endOp(
   const { row, limits } = snap;
   const idleMs = limits.idleMinutes * MIN;
   if (!row?.cloudSince || row.cloudSandboxId !== id) return;
+  if (row.cloudNetwork === null || uncertainNetworkSandboxes.has(id)) {
+    // Never extend a sandbox whose network state is unknown or uncertain; try to destroy it or let it expire.
+    await closeNow(deps, row, "kill");
+    return;
+  }
   const leftMs =
     Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
   if (leftMs < idleMs) await closeNow(deps, row, "pause");

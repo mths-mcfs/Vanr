@@ -11,7 +11,14 @@ import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { trailEntry } from "../src/control";
-import { closeCloud, cloudCall, cloudUsageOf, reconcileCloudNetwork, splitByDay } from "../src/runners/cloud";
+import {
+  closeCloud,
+  cloudCall,
+  cloudUsageOf,
+  reconcileCloudNetwork,
+  resetUncertainNetworkSandboxesForTest,
+  splitByDay,
+} from "../src/runners/cloud";
 import { cloudProviderFor, E2BProvider, type E2BSdk } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
 import * as runtimeTools from "../src/runtime/tools";
@@ -1493,10 +1500,11 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.stateOf(firstId)).toBe("paused");
       expect(cloud.vms.get(firstId)?.network).toEqual({ mode: "open", domains: [] });
 
-      // Revert workspace back to `off`: must NOT resume the machine that may still be `open`.
-      await t.settings({ network: "off" });
+      // Revert workspace back to `off`: kills the unknown sandbox immediately and never resumes it.
       const beforeReExec = cloud.log.length;
-      const replaced = await exec(t, "echo safe-off");
+      expect((await t.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.stateOf(firstId)).toBe("gone");
+      await exec(t, "echo safe-off");
       const secondId = await machineOf(t.lia.id);
       const delta = cloud.log.slice(beforeReExec);
       expect(secondId).not.toBe(firstId);
@@ -1504,7 +1512,6 @@ describe("the cloud environment, review attacks", () => {
       expect(delta).not.toContain(`resume ${firstId}`);
       expect(delta).not.toContain(`exec ${firstId}`);
       expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
-      expect(replaced.stderr).toContain("new network policy");
 
       // (b) Running legacy machine with cloudNetwork = null under `off` and `allowlist` is replaced, never reused.
       for (const policy of [
@@ -1800,7 +1807,7 @@ describe("the cloud environment, review attacks", () => {
   );
 
   test(
-    "R3 BLOCKER 2: failed cloudNetwork invalidation forces kill (never pause) in both reconcileCloudNetwork and withCloud",
+    "R3 BLOCKER 2: write-ahead invalidation aborts before setNetwork on DB failure and fails closed on final DB write failure",
     async () => {
       const makeInvalidateFailDb = (times: number) => {
         const realDb = server.deps.db;
@@ -1838,7 +1845,9 @@ describe("the cloud environment, review attacks", () => {
         });
       };
 
-      // (a) reconcileCloudNetwork: off -> ambiguous widening to open + 1 invalidation DB failure -> killed, never paused.
+      const origSetNet = cloud.setNetwork.bind(cloud);
+
+      // (a) reconcileCloudNetwork: write-ahead DB failure aborts before provider.setNetwork is ever called.
       const t1 = await setup();
       await t1.settings({ enabled: true, network: "off" });
       await t1.toCloud();
@@ -1848,10 +1857,10 @@ describe("the cloud environment, review attacks", () => {
         .update(sandboxPolicies)
         .set({ network: "open" })
         .where(eq(sandboxPolicies.workspaceId, t1.workspaceId));
-      const origSetNet = cloud.setNetwork.bind(cloud);
-      const spy1 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
-        await origSetNet(id, net);
-        throw new Error("ambiguous reconcile failure");
+      let setNetCalls1 = 0;
+      const spy1 = spyOn(cloud, "setNetwork").mockImplementation(async (id, net) => {
+        setNetCalls1++;
+        return origSetNet(id, net);
       });
       const before1 = cloud.log.length;
       try {
@@ -1865,20 +1874,17 @@ describe("the cloud environment, review attacks", () => {
       } finally {
         spy1.mockRestore();
       }
-      const delta1 = cloud.log.slice(before1);
-      expect(delta1).not.toContain(`pause ${id1}`);
-      expect(delta1).toContain(`kill ${id1}`);
-      expect(cloud.stateOf(id1)).toBe("gone");
-      // Switching back to `off` creates a brand-new sandbox; the unsafe `open` machine is never resumed.
-      await t1.settings({ network: "off" });
-      const beforeRe1 = cloud.log.length;
-      await exec(t1, "echo fresh-off");
-      const id1Next = await machineOf(t1.lia.id);
-      expect(id1Next).not.toBe(id1);
-      expect(cloud.log.slice(beforeRe1)).not.toContain(`resume ${id1}`);
-      expect(cloud.vms.get(id1Next)?.network).toEqual({ mode: "off", domains: [] });
+      expect(setNetCalls1).toBe(0);
+      expect(cloud.log.slice(before1)).toEqual([]);
+      expect(cloud.stateOf(id1)).toBe("running");
+      expect(cloud.vms.get(id1)?.network).toEqual({ mode: "off", domains: [] });
+      const [row1] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t1.lia.id));
+      expect(row1?.cloudNetwork).toEqual({ mode: "off", domains: [] });
 
-      // (b) withCloud: off -> ambiguous widening to open + 1 invalidation DB failure -> killed, never paused.
+      // (b) withCloud: write-ahead DB failure aborts before provider.setNetwork is ever called.
       const t2 = await setup();
       await t2.settings({ enabled: true, network: "off" });
       await t2.toCloud();
@@ -1888,9 +1894,10 @@ describe("the cloud environment, review attacks", () => {
         .update(sandboxPolicies)
         .set({ network: "open" })
         .where(eq(sandboxPolicies.workspaceId, t2.workspaceId));
-      const spy2 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
-        await origSetNet(id, net);
-        throw new Error("ambiguous setNetwork failure");
+      let setNetCalls2 = 0;
+      const spy2 = spyOn(cloud, "setNetwork").mockImplementation(async (id, net) => {
+        setNetCalls2++;
+        return origSetNet(id, net);
       });
       const before2 = cloud.log.length;
       try {
@@ -1899,24 +1906,15 @@ describe("the cloud environment, review attacks", () => {
             { ...server.deps, db: makeInvalidateFailDb(1) },
             { workspaceId: t2.workspaceId, agentId: t2.lia.id, op: "exec", args: { command: "echo risky" } },
           ),
-        ).rejects.toThrow("ambiguous setNetwork failure");
+        ).rejects.toThrow("db invalidate failed");
       } finally {
         spy2.mockRestore();
       }
-      const delta2 = cloud.log.slice(before2);
-      expect(delta2).not.toContain(`pause ${id2}`);
-      expect(delta2).toContain(`kill ${id2}`);
-      expect(delta2).not.toContain(`exec ${id2}`);
-      expect(cloud.stateOf(id2)).toBe("gone");
-      await t2.settings({ network: "off" });
-      const beforeRe2 = cloud.log.length;
-      await exec(t2, "echo fresh-off-2");
-      const id2Next = await machineOf(t2.lia.id);
-      expect(id2Next).not.toBe(id2);
-      expect(cloud.log.slice(beforeRe2)).not.toContain(`resume ${id2}`);
-      expect(cloud.vms.get(id2Next)?.network).toEqual({ mode: "off", domains: [] });
+      expect(setNetCalls2).toBe(0);
+      expect(cloud.log.slice(before2)).not.toContain(`exec ${id2}`);
+      expect(cloud.vms.get(id2)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (c) Persistent DB failure during invalidation still kills directly on the provider.
+      // (c) Final DB write failure after setNetwork succeeds leaves durable cloudNetwork: null and pauses/kills fail-closed.
       const t3 = await setup();
       await t3.settings({ enabled: true, network: "off" });
       await t3.toCloud();
@@ -1926,21 +1924,39 @@ describe("the cloud environment, review attacks", () => {
         .update(sandboxPolicies)
         .set({ network: "open" })
         .where(eq(sandboxPolicies.workspaceId, t3.workspaceId));
-      const spy3 = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
-        await origSetNet(id, net);
-        throw new Error("ambiguous persistent failure");
+      const realDb = server.deps.db;
+      const failFinalWriteDb = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "update") {
+            return (...args: Parameters<typeof realDb.update>) => {
+              const q = Reflect.apply(target.update, target, args) as {
+                set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+              };
+              const origSet = q.set.bind(q);
+              q.set = (vals: Record<string, unknown>) => {
+                const sQ = origSet(vals);
+                if (vals && "cloudNetwork" in vals && vals.cloudNetwork !== null) {
+                  sQ.where = async () => {
+                    throw new Error("db final write failed");
+                  };
+                }
+                return sQ;
+              };
+              return q;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
       });
-      const failAllUpdates = makeInvalidateFailDb(10);
-      const before3 = cloud.log.length;
+      cloud.refusing.add("pause");
       try {
         expect(
-          await reconcileCloudNetwork({ ...server.deps, db: failAllUpdates }, t3.workspaceId, t3.lia.id),
-        ).toBe(false);
+          await reconcileCloudNetwork({ ...server.deps, db: failFinalWriteDb }, t3.workspaceId, t3.lia.id),
+        ).toBe(true);
       } finally {
-        spy3.mockRestore();
+        cloud.refusing.delete("pause");
       }
-      expect(cloud.log.slice(before3)).not.toContain(`pause ${id3}`);
-      expect(cloud.log.slice(before3)).toContain(`kill ${id3}`);
       expect(cloud.stateOf(id3)).toBe("gone");
     },
     SERVER_TEST_MS,
@@ -2092,47 +2108,11 @@ describe("the cloud environment, review attacks", () => {
   );
 
   test(
-    "R4 BLOCKER 2: uncertain setNetwork with failed DB invalidation and refused kill fails closed in both reconcileCloudNetwork and withCloud",
+    "R4 BLOCKER 2: uncertain setNetwork with refused pause/kill persists cloudNetwork: null via write-ahead and fails closed",
     async () => {
-      const makeInvalidateFailDb = (times: number) => {
-        const realDb = server.deps.db;
-        let remaining = times;
-        return new Proxy(realDb, {
-          get(target, prop) {
-            if (prop === "update") {
-              return (...args: Parameters<typeof realDb.update>) => {
-                const q = Reflect.apply(target.update, target, args) as {
-                  set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
-                };
-                const origSet = q.set.bind(q);
-                q.set = (vals: Record<string, unknown>) => {
-                  const sQ = origSet(vals);
-                  if (
-                    remaining > 0 &&
-                    vals &&
-                    "cloudNetwork" in vals &&
-                    vals.cloudNetwork === null &&
-                    !("cloudSandboxId" in vals)
-                  ) {
-                    sQ.where = async () => {
-                      remaining--;
-                      throw new Error("db invalidate failed");
-                    };
-                  }
-                  return sQ;
-                };
-                return q;
-              };
-            }
-            const v = Reflect.get(target, prop, target);
-            return typeof v === "function" ? v.bind(target) : v;
-          },
-        });
-      };
-
       const origSetNet = cloud.setNetwork.bind(cloud);
 
-      // (a) reconcileCloudNetwork: off -> ambiguous open + DB invalidation fails twice (DB keeps "off") + kill returns false.
+      // (a) reconcileCloudNetwork: off -> ambiguous open + pause & kill refused -> DB durably holds null, never stale off.
       const t1 = await setup();
       await t1.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t1.toCloud();
@@ -2146,21 +2126,15 @@ describe("the cloud environment, review attacks", () => {
         await origSetNet(id, net);
         throw new Error("ambiguous reconcile failure r4");
       });
+      cloud.refusing.add("pause");
       cloud.refusing.add("kill");
       try {
-        expect(
-          await reconcileCloudNetwork(
-            { ...server.deps, db: makeInvalidateFailDb(2) },
-            t1.workspaceId,
-            t1.lia.id,
-          ),
-        ).toBe(false);
-        // DB still holds stale `off` even though the sandbox is live in `open`.
-        const [stale1] = await server.deps.db
+        expect(await reconcileCloudNetwork(server.deps, t1.workspaceId, t1.lia.id)).toBe(false);
+        const [wal1] = await server.deps.db
           .select()
           .from(agentEnvironments)
           .where(eq(agentEnvironments.agentId, t1.lia.id));
-        expect(stale1?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+        expect(wal1?.cloudNetwork).toBeNull();
         expect(cloud.stateOf(id1)).toBe("running");
         expect(cloud.vms.get(id1)?.network).toEqual({ mode: "open", domains: [] });
         // Restoring `off` while kill is still refused must NOT return 200.
@@ -2168,6 +2142,7 @@ describe("the cloud environment, review attacks", () => {
         expect(cloud.stateOf(id1)).toBe("running");
       } finally {
         spy1.mockRestore();
+        cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
       // Once provider recovers, restoring `off` (even after idle expiry) kills the unsafe sandbox.
@@ -2184,7 +2159,7 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(beforeRe1)).not.toContain(`resume ${id1}`);
       expect(cloud.vms.get(id1Next)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (b) withCloud: off -> ambiguous open + DB invalidation fails twice (DB keeps "off") + kill returns false.
+      // (b) withCloud: off -> ambiguous open + pause & kill refused -> DB durably holds null, never stale off.
       const t2 = await setup();
       await t2.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t2.toCloud();
@@ -2198,29 +2173,28 @@ describe("the cloud environment, review attacks", () => {
         await origSetNet(id, net);
         throw new Error("ambiguous withCloud failure r4");
       });
+      cloud.refusing.add("pause");
       cloud.refusing.add("kill");
       try {
         await expect(
-          cloudCall(
-            { ...server.deps, db: makeInvalidateFailDb(2) },
-            {
-              workspaceId: t2.workspaceId,
-              agentId: t2.lia.id,
-              op: "exec",
-              args: { command: "echo blocked" },
-            },
-          ),
+          cloudCall(server.deps, {
+            workspaceId: t2.workspaceId,
+            agentId: t2.lia.id,
+            op: "exec",
+            args: { command: "echo blocked" },
+          }),
         ).rejects.toThrow("ambiguous withCloud failure r4");
-        const [stale2] = await server.deps.db
+        const [wal2] = await server.deps.db
           .select()
           .from(agentEnvironments)
           .where(eq(agentEnvironments.agentId, t2.lia.id));
-        expect(stale2?.cloudNetwork).toEqual({ mode: "off", domains: [] });
+        expect(wal2?.cloudNetwork).toBeNull();
         expect(cloud.stateOf(id2)).toBe("running");
         expect(cloud.vms.get(id2)?.network).toEqual({ mode: "open", domains: [] });
         expect((await t2.settings({ network: "off" })).status).toBe(502);
       } finally {
         spy2.mockRestore();
+        cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
       // After recovery and idle expiry, restoring `off` destroys the unsafe sandbox and never resumes it.
@@ -2251,21 +2225,20 @@ describe("the cloud environment, review attacks", () => {
         await origSetNet(id, net);
         throw new Error("ambiguous direct failure r4");
       });
+      cloud.refusing.add("pause");
       cloud.refusing.add("kill");
       try {
         await expect(
-          cloudCall(
-            { ...server.deps, db: makeInvalidateFailDb(2) },
-            {
-              workspaceId: t3.workspaceId,
-              agentId: t3.lia.id,
-              op: "exec",
-              args: { command: "echo blocked" },
-            },
-          ),
+          cloudCall(server.deps, {
+            workspaceId: t3.workspaceId,
+            agentId: t3.lia.id,
+            op: "exec",
+            args: { command: "echo blocked" },
+          }),
         ).rejects.toThrow("ambiguous direct failure r4");
       } finally {
         spy3.mockRestore();
+        cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
       clock += 20 * MIN;
@@ -2281,6 +2254,255 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(beforeRe3)).toContain(`kill ${id3}`);
       expect(cloud.log.slice(beforeRe3)).not.toContain(`resume ${id3}`);
       expect(cloud.vms.get(id3Next)?.network).toEqual({ mode: "off", domains: [] });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R5 BLOCKER: write-ahead cloudNetwork: null survives simulated restart and aborts before setNetwork on DB failure",
+    async () => {
+      const origSetNet = cloud.setNetwork.bind(cloud);
+
+      // (a) Running under `off` -> ambiguous widening to `open` (write-ahead writes null BEFORE setNetwork) ->
+      // refuse pause & kill -> simulated restart clears in-memory set -> restoring `off` / `allowlist` returns 502
+      // until kill succeeds, then destroys the sandbox (even after idle expiry) and never resumes it.
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await t.toCloud();
+      await exec(t, "echo seed-r5");
+      const id = await machineOf(t.lia.id);
+      let dbWhenSetNetworkCalled: unknown = "unset";
+      const spy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (sbxId, net) => {
+        const [mid] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, t.lia.id));
+        dbWhenSetNetworkCalled = mid?.cloudNetwork;
+        await origSetNet(sbxId, net);
+        throw new Error("ambiguous setNetwork r5");
+      });
+      cloud.refusing.add("pause");
+      cloud.refusing.add("kill");
+      try {
+        expect((await t.settings({ network: "open" })).status).toBe(502);
+        expect(dbWhenSetNetworkCalled).toBeNull();
+        expect(cloud.stateOf(id)).toBe("running");
+        expect(cloud.vms.get(id)?.network).toEqual({ mode: "open", domains: [] });
+
+        // Simulate server restart: wipe in-memory uncertainNetworkSandboxes.
+        resetUncertainNetworkSandboxesForTest();
+
+        // Restoring `off` or `allowlist` sees durable `cloudNetwork: null` and refuses 200 while kill fails.
+        expect((await t.settings({ network: "off" })).status).toBe(502);
+        expect(cloud.stateOf(id)).toBe("running");
+        expect(
+          (await t.settings({ network: "allowlist", permittedDomains: ["ok.example.com"] })).status,
+        ).toBe(502);
+        expect(cloud.stateOf(id)).toBe("running");
+      } finally {
+        spy.mockRestore();
+        cloud.refusing.delete("pause");
+        cloud.refusing.delete("kill");
+      }
+      // After idle expiry and provider recovery, restoring `off` kills the unsafe sandbox instead of returning 200.
+      clock += 20 * MIN;
+      await t.usage();
+      const beforeRestore = cloud.log.length;
+      expect((await t.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.log.slice(beforeRestore)).toContain(`kill ${id}`);
+      expect(cloud.stateOf(id)).toBe("gone");
+      const beforeRe = cloud.log.length;
+      await exec(t, "echo fresh-r5");
+      const nextId = await machineOf(t.lia.id);
+      expect(nextId).not.toBe(id);
+      expect(cloud.log.slice(beforeRe)).not.toContain(`resume ${id}`);
+      expect(cloud.vms.get(nextId)?.network).toEqual({ mode: "off", domains: [] });
+
+      // (b) Even when pause succeeds (only kill is refused), after restart restoring `off` forces kill (502 until recovered).
+      const tPause = await setup();
+      await tPause.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await tPause.toCloud();
+      await exec(tPause, "echo seed-r5-pause");
+      const idPause = await machineOf(tPause.lia.id);
+      const spyPause = spyOn(cloud, "setNetwork").mockImplementationOnce(async (sbxId, net) => {
+        await origSetNet(sbxId, net);
+        throw new Error("ambiguous setNetwork r5 pause");
+      });
+      cloud.refusing.add("kill");
+      try {
+        expect((await tPause.settings({ network: "open" })).status).toBe(200);
+        expect(cloud.stateOf(idPause)).toBe("paused");
+        resetUncertainNetworkSandboxesForTest();
+        expect((await tPause.settings({ network: "off" })).status).toBe(502);
+        expect(cloud.stateOf(idPause)).toBe("paused");
+      } finally {
+        spyPause.mockRestore();
+        cloud.refusing.delete("kill");
+      }
+      expect((await tPause.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.stateOf(idPause)).toBe("gone");
+
+      // (c) After restart with durable `cloudNetwork: null` on a running sandbox, `open` safely applies setNetwork and persists `open`.
+      const tOpen = await setup();
+      await tOpen.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
+      await tOpen.toCloud();
+      await exec(tOpen, "echo seed-r5-open");
+      const idOpen = await machineOf(tOpen.lia.id);
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ cloudNetwork: null })
+        .where(eq(agentEnvironments.agentId, tOpen.lia.id));
+      resetUncertainNetworkSandboxesForTest();
+      expect(await reconcileCloudNetwork(server.deps, tOpen.workspaceId, tOpen.lia.id)).toBe(true);
+      expect(cloud.stateOf(idOpen)).toBe("running");
+      const [openRow] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, tOpen.lia.id));
+      expect(openRow?.cloudNetwork).toEqual({ mode: "open", domains: [] });
+
+      // (d) Write-ahead DB failure aborts immediately before provider.setNetwork (setNetworkCalls === 0).
+      const tFail = await setup();
+      await tFail.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+      await tFail.toCloud();
+      await exec(tFail, "echo seed-r5-wal-fail");
+      const idFail = await machineOf(tFail.lia.id);
+      await server.deps.db
+        .update(sandboxPolicies)
+        .set({ network: "open" })
+        .where(eq(sandboxPolicies.workspaceId, tFail.workspaceId));
+      const realDb = server.deps.db;
+      const failWalDb = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "update") {
+            return (...args: Parameters<typeof realDb.update>) => {
+              const q = Reflect.apply(target.update, target, args) as {
+                set: (vals: Record<string, unknown>) => { where: (...w: unknown[]) => Promise<unknown> };
+              };
+              const origSet = q.set.bind(q);
+              q.set = (vals: Record<string, unknown>) => {
+                const sQ = origSet(vals);
+                if (vals && "cloudNetwork" in vals && vals.cloudNetwork === null) {
+                  sQ.where = async () => {
+                    throw new Error("wal write failed");
+                  };
+                }
+                return sQ;
+              };
+              return q;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      let setNetworkCalls = 0;
+      const spyNoCall = spyOn(cloud, "setNetwork").mockImplementation(async (sbxId, net) => {
+        setNetworkCalls++;
+        return origSetNet(sbxId, net);
+      });
+      try {
+        expect(
+          await reconcileCloudNetwork({ ...server.deps, db: failWalDb }, tFail.workspaceId, tFail.lia.id),
+        ).toBe(false);
+        await expect(
+          cloudCall(
+            { ...server.deps, db: failWalDb },
+            {
+              workspaceId: tFail.workspaceId,
+              agentId: tFail.lia.id,
+              op: "exec",
+              args: { command: "echo no" },
+            },
+          ),
+        ).rejects.toThrow("wal write failed");
+      } finally {
+        spyNoCall.mockRestore();
+      }
+      expect(setNetworkCalls).toBe(0);
+      expect(cloud.vms.get(idFail)?.network).toEqual({ mode: "off", domains: [] });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R5 SHOULD FIX: endOp never calls keepAlive on a sandbox with uncertain network and attempts kill",
+    async () => {
+      const origSetNet = cloud.setNetwork.bind(cloud);
+      const origKeepAlive = cloud.keepAlive.bind(cloud);
+      const origCall = cloud.call.bind(cloud);
+
+      const runScenario = async (recoverKillBeforeEnd: boolean) => {
+        const t = await setup();
+        await t.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
+        await t.toCloud();
+        const t0 = clock;
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const keptAlive: string[] = [];
+        const killAttempts: string[] = [];
+        const origKill = cloud.kill.bind(cloud);
+        const callSpy = spyOn(cloud, "call").mockImplementationOnce(async (sbxId, op, args, opts) => {
+          entered.resolve();
+          await release.promise;
+          return origCall(sbxId, op, args, opts);
+        });
+        const keepSpy = spyOn(cloud, "keepAlive").mockImplementation(async (sbxId, idleMs) => {
+          keptAlive.push(sbxId);
+          return origKeepAlive(sbxId, idleMs);
+        });
+        const killSpy = spyOn(cloud, "kill").mockImplementation(async (sbxId) => {
+          killAttempts.push(sbxId);
+          return origKill(sbxId);
+        });
+        const opPromise = exec(t, "true", 10 * MIN);
+        await entered.promise;
+        const id = await machineOf(t.lia.id);
+        const deadlineBefore = cloud.vms.get(id)?.pauseAt;
+        const setNetSpy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (sbxId, net) => {
+          await origSetNet(sbxId, net);
+          throw new Error("ambiguous widening during long op");
+        });
+        cloud.refusing.add("pause");
+        cloud.refusing.add("kill");
+        try {
+          expect((await t.settings({ network: "open" })).status).toBe(502);
+          expect((await t.settings({ network: "off" })).status).toBe(502);
+          expect(cloud.stateOf(id)).toBe("running");
+          expect(cloud.vms.get(id)?.network).toEqual({ mode: "open", domains: [] });
+          if (recoverKillBeforeEnd) cloud.refusing.delete("kill");
+          clock = t0 + 5 * MIN;
+          keptAlive.length = 0;
+          killAttempts.length = 0;
+          release.resolve();
+          await opPromise;
+        } finally {
+          release.resolve();
+          setNetSpy.mockRestore();
+          callSpy.mockRestore();
+          keepSpy.mockRestore();
+          killSpy.mockRestore();
+          cloud.refusing.delete("pause");
+          cloud.refusing.delete("kill");
+        }
+        expect(keptAlive).not.toContain(id);
+        expect(killAttempts).toContain(id);
+        if (recoverKillBeforeEnd) {
+          expect(cloud.stateOf(id)).toBe("gone");
+          expect(await machineOf(t.lia.id)).toBe("");
+        } else {
+          expect(cloud.stateOf(id)).toBe("running");
+          expect(cloud.vms.get(id)?.pauseAt).toBe(deadlineBefore);
+          const [row] = await server.deps.db
+            .select()
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, t.lia.id));
+          expect(row?.cloudPauseAt?.getTime()).toBe(deadlineBefore);
+        }
+      };
+
+      await runScenario(false);
+      await runScenario(true);
     },
     SERVER_TEST_MS,
   );
